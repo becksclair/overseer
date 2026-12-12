@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorAvailability } from "@overseer/operator-contract";
 import { type DaemonApprovalCommand, type DaemonToolScope } from "./daemon-tool-approvals.ts";
-import { DaemonToolPolicy, type DaemonToolResult } from "./daemon-tool-policy.ts";
+import {
+  DaemonToolPolicy,
+  daemonPolicyToolNames,
+  type DaemonToolResult,
+} from "./daemon-tool-policy.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { WatchRulesBroker } from "./watch-rules.ts";
@@ -19,6 +23,47 @@ const originalScope: DaemonToolScope = {
   connectionEpoch: 1,
   ownerId: "owner",
 };
+
+test("the current model read accepts only bounded host metadata and empty arguments", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const policy = new DaemonToolPolicy(ledger);
+    const name = "get_current_model";
+    expect(daemonPolicyToolNames).toContain(name);
+    for (const trigger of ["user", "read-only"] as const) {
+      const general = policy.bind(trigger, () => originalScope);
+      expect(general.tools.map((tool) => tool.name)).not.toContain(name);
+      expect(general.invoke(name, {})).toMatchObject({ kind: "denied" });
+    }
+    const read = policy.bindCurrentModelRead();
+    const call = { toolCallId: "fixture" };
+    const requestedModel = { model: "gpt-6.1-terra", effort: "high" } as const;
+    expect(await read.invoke(name, {}, { ...call, requestedModel })).toEqual({
+      kind: "untrusted",
+      source: "current-model",
+      data: requestedModel,
+    });
+    expect(await read.invoke(name, requestedModel, { ...call, requestedModel })).toMatchObject({
+      kind: "denied",
+    });
+    for (const metadata of [
+      undefined,
+      { ...requestedModel, model: "gpt-6 <label>" },
+      { ...requestedModel, model: "gpt-" + "x".repeat(61) },
+      { ...requestedModel, effort: "unknown" },
+      { ...requestedModel, label: "unexpected" },
+    ]) {
+      expect(
+        await read.invoke(name, {}, { ...call, requestedModel: metadata as typeof requestedModel }),
+      ).toEqual({
+        kind: "denied",
+        reason: "Current request unavailable",
+      });
+    }
+  } finally {
+    ledger.close();
+  }
+});
 
 test("reminders and daemon health require a live enrolled owner at offer and invoke", () => {
   const ledger = new Ledger(":memory:");

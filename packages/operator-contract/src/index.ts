@@ -170,6 +170,16 @@ export type OperatorCatalog = {
   }>;
 };
 
+/** Offering this native tool opts in to a bounded observation of the request that called it. */
+export const currentModelToolName = "get_current_model";
+export const requestedModelSchema = z.strictObject({
+  model: z
+    .string()
+    .max(64)
+    .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
+  effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
+});
+
 export type OperatorToolBinding = {
   tools: readonly {
     name: string;
@@ -181,7 +191,12 @@ export type OperatorToolBinding = {
   invoke(
     name: string,
     args: unknown,
-    call: { toolCallId: string; signal?: AbortSignal },
+    call: {
+      toolCallId: string;
+      signal?: AbortSignal;
+      /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
+      requestedModel?: z.infer<typeof requestedModelSchema>;
+    },
   ): Promise<unknown>;
 };
 

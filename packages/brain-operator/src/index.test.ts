@@ -2073,6 +2073,101 @@ async function effortSetup() {
 const sent = (fixture: Fixture) =>
   fixture.requests.map((r) => [r.lastUserText, r.model, r.reasoningEffort]);
 
+const modelPrompt = (commandId: string, text = "call:get_current_model {}") =>
+  ({ kind: "prompt", text, commandId }) as const;
+
+function modelTools(invoke: OperatorToolBinding["invoke"]): OperatorToolBinding {
+  return {
+    tools: ["get_current_model", "other"].map((name) => ({
+      name,
+      description: name,
+      inputSchema: operatorModelSelectionSchema.pick({}),
+    })),
+    invoke,
+  };
+}
+
+test("only the current model tool receives the normalized request that produced its call", async () => {
+  const { fixture, manager } = await routineSetup();
+  const observed: unknown[] = [];
+  const tools = modelTools(async (_name, _args, call) => {
+    observed.push(call.requestedModel);
+    return "ok";
+  });
+  for (const [model, value, expected] of [
+    ["gpt-6.1-terra", "minimal", "low"],
+    ["gpt-5.6-sol", "high", "high"],
+    ["gpt-6.1-terra", "off", "none"],
+    ["gpt-6.1-sol", "off", undefined],
+  ] as const) {
+    const operator = await manager.create(
+      `voice-${value}-${model}`,
+      1,
+      {
+        instanceId: BRAIN_PROVIDER,
+        model,
+        options: [{ id: "reasoningEffort", value }],
+      },
+      "full-access",
+    );
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("model"), { tools });
+    await untilTerminal(events);
+    const request = fixture.requests.at(-2)!;
+    expect([request.model, request.reasoningEffort]).toEqual([model, expected]);
+    expect(observed.splice(0)).toEqual([
+      { model: request.model, effort: request.reasoningEffort ?? "unspecified" },
+    ]);
+    await operator.dispatch(modelPrompt("other", "call:other {}"), { tools });
+    await untilTerminal(events);
+    expect(observed.splice(0)).toEqual([undefined]);
+  }
+  const routine = await manager.createRoutine("routine", MODEL);
+  const events = await subscribe(routine);
+  await routine.dispatch(modelPrompt("routine"), { tools });
+  await untilTerminal(events);
+  expect(observed).toEqual([undefined]);
+});
+
+test("a current model observation belongs to one run through queueing and cancellation", async () => {
+  const { operator, fixture } = await effortSetup();
+  const events = await subscribe(operator);
+  const first = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const observed: unknown[] = [];
+  const tools = modelTools(async (_name, _args, call) => {
+    observed.push(call.requestedModel?.effort);
+    first.resolve();
+    await release.promise;
+    return "ok";
+  });
+  await operator.dispatch(modelPrompt("first"), { tools, effort: "high" });
+  await first.promise;
+  await operator.dispatch(modelPrompt("queued"), { tools, effort: "low" });
+  release.resolve();
+  await untilTerminal(events);
+  await untilTerminal(events);
+  fixture.holdUntilDisconnect("wait");
+  const started = fixture.nextRequest();
+  await operator.dispatch(modelPrompt("held", "wait"), { tools, effort: "high" });
+  await started;
+  await operator.dispatch(modelPrompt("cancelled"), { tools, effort: "low" });
+  await operator.dispatch({ kind: "abort", commandId: "stop" });
+  expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
+  await operator.dispatch(modelPrompt("after"), { tools });
+  await untilTerminal(events);
+  expect(observed).toEqual(["high", "low", "medium"]);
+  expect(fixture.requests.map((r) => r.reasoningEffort)).toEqual([
+    "high",
+    "high",
+    "low",
+    "low",
+    "high",
+    "medium",
+    "medium",
+  ]);
+});
+
 describe("a run's own effort", () => {
   test("each run uses its own effort on the bound model, and an ordinary run the default, with signed history kept", async () => {
     const { fixture, operator } = await effortSetup();
