@@ -26,7 +26,12 @@ export type CompletionsRequest = {
   systemText: string;
   lastUserText: string;
   tools: number;
+  /** The output cap the request carried. */
+  maxTokens: number | undefined;
 };
+
+/** How each answer ends: without usage, cut off at its length limit, or calling a tool. */
+export type CompletionsEnding = { usage?: false; finishReason?: "length"; toolCall?: string };
 
 export function startCompletionsFixture() {
   const requests: CompletionsRequest[] = [];
@@ -37,6 +42,7 @@ export function startCompletionsFixture() {
   let failure: { status: number; body: string } | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
+  let ending: CompletionsEnding = {};
   const started: Array<() => void> = [];
 
   const server = Bun.serve({
@@ -55,6 +61,7 @@ export function startCompletionsFixture() {
         reasoning_effort?: string;
         messages?: Message[];
         tools?: unknown[];
+        max_tokens?: number;
       };
       const messages = body.messages ?? [];
       const lastUserText = text(messages.findLast((m) => m.role === "user"));
@@ -73,16 +80,37 @@ export function startCompletionsFixture() {
           .join("\n"),
         lastUserText,
         tools: body.tools?.length ?? 0,
+        maxTokens: body.max_tokens,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
+      const { usage, finishReason, toolCall } = ending;
+      const call = toolCall && {
+        tool_calls: [
+          {
+            index: 0,
+            id: "call_fixture",
+            type: "function",
+            function: { name: toolCall, arguments: "{}" },
+          },
+        ],
+      };
       const chunks = [
         ...(answer.match(/.{1,6}/gs) ?? []).map((content) => chunk({ content }, null)),
-        chunk({}, "stop"),
-        { ...chunk({}, null), choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } },
+        ...(call ? [chunk(call, null)] : []),
+        chunk({}, finishReason ?? (call ? "tool_calls" : "stop")),
+        ...(usage === false
+          ? []
+          : [
+              {
+                ...chunk({}, null),
+                choices: [],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              },
+            ]),
       ];
       const pace = delayMs;
       let done = false;
@@ -132,6 +160,9 @@ export function startCompletionsFixture() {
     },
     fail(status: number, body: string) {
       failure = { status, body };
+    },
+    end(next: CompletionsEnding) {
+      ending = next;
     },
     /** Milliseconds between streamed chunks. */
     pace(ms: number) {

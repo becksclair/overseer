@@ -20,6 +20,15 @@ export class RoutineBudget {
     this.#tokens = TOKENS_PER_REQUEST * this.#requests;
   }
 
+  /** One request and no tool calls: a toolless run's single answer, capped and never retried. */
+  static singleRequest(): RoutineBudget {
+    const budget = new RoutineBudget(1);
+    budget.#calls = 0;
+    budget.#requests = 1;
+    budget.#tokens = TOKENS_PER_REQUEST;
+    return budget;
+  }
+
   /** Called immediately before streamSimple. The provider may omit the output limit. */
   request(modelMax: number, requested = modelMax) {
     if (this.failure) throw new Error(this.failure);
