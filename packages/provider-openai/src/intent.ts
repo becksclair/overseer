@@ -15,7 +15,7 @@ export type TurnIntent =
   | "steer"
   /** Stops the work that is running, or the request waiting to run. */
   | "cancel"
-  /** Says yes to the offer to do a request that could not start once her computer answers. */
+  /** Clearly accepts the offer to hold a request for a later attempt. */
   | "queue"
   /** Mentions something the assistant could do on the computer, without asking for it. */
   | "offer"
@@ -25,8 +25,8 @@ export type TurnIntent =
   | "unsure";
 
 /**
- * A request that could not start because her computer cannot be reached: `offered` while the
- * offer to do it once it can is open, `queued` once she said yes and it waits to run.
+ * A request that could not start. It stays `offered` while awaiting her answer and becomes
+ * `queued` once she agrees to hold it for a later attempt.
  */
 export type WaitingTask =
   | { state: "offered"; instruction: string; offerId: string }
@@ -97,17 +97,15 @@ const IDLE_CHOICES = [
 
 /** What she can say about a request that could not start, by whether she has said yes to it. */
 const WAITING_CONTEXT = {
-  offered:
-    "The assistant could not do this request because her computer cannot be reached right now, and offered to do it as soon as it can be:",
-  queued: "This request is waiting to run as soon as her computer can be reached:",
+  offered: "The assistant could not start this request and offered to hold it and try later:",
+  queued: "The assistant is holding this request with her consent for a later attempt:",
 } as const;
 /** While the offer is open, her yes to it is `queue` alone, and new work is `delegate`. */
 const WAITING_CHOICES = {
   offered: [
     {
       value: "queue",
-      description:
-        "Says yes to the assistant's offer to do that request as soon as her computer can be reached",
+      description: "Clearly accepts the assistant's offer to hold that request and try later",
     },
     { value: "cancel", description: "Says no to that offer" },
   ],
