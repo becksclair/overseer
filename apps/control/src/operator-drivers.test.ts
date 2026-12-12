@@ -431,7 +431,6 @@ describe("the Anthropic quietPrep route", () => {
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
-      await rm(join(key, ".."), { recursive: true, force: true });
     }
   });
 });

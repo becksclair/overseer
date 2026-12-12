@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { OperatorContract, OperatorEvent } from "@overseer/operator-contract";
 import {
   ANTHROPIC_BASE_URL,
@@ -44,17 +44,12 @@ function withEnvironment(values: Record<string, string>) {
   });
 }
 
-/** A fixture key file, removed with its directory when the test ends. */
-async function keyFile(key?: string) {
-  const path = await fixtureAnthropicCredentials(key);
-  cleanup.push(() => rm(dirname(path), { recursive: true, force: true }));
-  return path;
-}
-
 async function setup(options: { credentialsFile?: string | false } = {}) {
   const fixture = startAnthropicFixture();
   const credentialsFile =
-    options.credentialsFile === false ? undefined : (options.credentialsFile ?? (await keyFile()));
+    options.credentialsFile === false
+      ? undefined
+      : (options.credentialsFile ?? (await fixtureAnthropicCredentials()));
   const manager = new AnthropicChildManager({
     ...(credentialsFile && { credentialsFile }),
     baseUrl: fixture.baseUrl,
@@ -208,7 +203,9 @@ describe("Anthropic children", () => {
     // Pi treats any key containing this marker as a subscription token.
     ["an API key carrying the subscription marker", "sk-ant-api03-fixture-sk-ant-oat01-00000000"],
   ])("%s in the key file is refused and nothing is sent", async (_case, key) => {
-    const { fixture, manager } = await setup({ credentialsFile: await keyFile(key) });
+    const { fixture, manager } = await setup({
+      credentialsFile: await fixtureAnthropicCredentials(key),
+    });
     await expect(manager.probe()).rejects.toMatchObject({ reason: "credential-invalid" });
     expect(await refused(await manager.createEphemeral("c", model("low"), PROMPT))).toMatchObject({
       kind: "rejected",
@@ -447,7 +444,7 @@ describe("Anthropic children", () => {
   test("the key file is refused once another credential file becomes it, by any name", async () => {
     const dir = await mkdtemp(join(tmpdir(), "overseer-anthropic-test-"));
     cleanup.push(() => rm(dir, { recursive: true, force: true }));
-    const credentialsFile = await keyFile();
+    const credentialsFile = await fixtureAnthropicCredentials();
     const brain = join(dir, "brain.json");
     await writeFile(brain, "{}", { mode: 0o600 });
     const fixture = startAnthropicFixture();

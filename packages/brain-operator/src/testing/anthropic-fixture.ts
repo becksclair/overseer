@@ -4,9 +4,9 @@
  * deltas. It records what each request asked for, including refused ones. Exported as
  * `@overseer/brain-operator/testing/anthropic` for tests only; the daemon never imports it.
  */
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { freshTestDirectory } from "./test-directory.ts";
 
 type Message = { role?: string; content?: unknown };
 
@@ -178,10 +178,9 @@ export function startAnthropicFixture() {
 /** An invented key in the Anthropic API-key shape; it opens nothing. */
 export const FIXTURE_ANTHROPIC_KEY = "sk-ant-api03-fixture-not-a-real-key-000000";
 
-/** A disposable, private Anthropic key file in a fresh temp directory. */
+/** A private Anthropic key file in a fresh temp directory, removed when the calling test finishes. */
 export async function fixtureAnthropicCredentials(key = FIXTURE_ANTHROPIC_KEY): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "overseer-anthropic-"));
-  const path = join(dir, "anthropic.json");
+  const path = join(await freshTestDirectory("overseer-anthropic-"), "anthropic.json");
   await writeFile(path, JSON.stringify({ anthropic: { type: "api_key", key } }), { mode: 0o600 });
   await chmod(path, 0o600);
   return path;

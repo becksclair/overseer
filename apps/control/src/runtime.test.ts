@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import type {
   OperatorAction,
@@ -12595,7 +12595,6 @@ async function quietPrepCall(
     fixture.stop();
     completions.stop();
     messages.stop();
-    if (anthropicKeyFile) await rm(dirname(anthropicKeyFile), { recursive: true, force: true });
   };
   return {
     fixture,
