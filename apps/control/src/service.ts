@@ -10,6 +10,7 @@ import {
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
+import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -202,6 +203,7 @@ export type ControlServiceOptions = {
   obsidianRead?: () => ObsidianReadBinding | undefined;
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
+  googleDriveRead?: GoogleDriveReadBinding;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2916,6 +2918,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.obsidianRead?.()?.bind(desktopBrainCurrent),
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
+            options.googleDriveRead?.bind(expected, desktopBrainCurrent),
           ]
         : [];
       const offered = options.portableRead?.bind({ isCurrent });
@@ -2928,6 +2931,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === createReminderTool.name ||
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
+          name === googleDriveReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )
