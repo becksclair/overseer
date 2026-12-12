@@ -1,0 +1,259 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import type { OperatorModelSelection } from "@overseer/operator-contract";
+import type { TandemPicker } from "@overseer/provider-openai";
+import type { ResolvedTandem } from "./subagents-config.ts";
+import {
+  applicableCandidates,
+  chooseTandem,
+  migrateTaskEffortChoices,
+  storedEffort,
+  TaskEffortChoices,
+  type TaskEffortSelection,
+} from "./task-effort-choice.ts";
+
+const model = (
+  effort?: string,
+  id = "gpt-brain",
+  instanceId = "brain",
+): OperatorModelSelection => ({
+  instanceId,
+  model: id,
+  options: effort === undefined ? [] : [{ id: "reasoningEffort", value: effort }],
+});
+const tandem = (name: string, selection: OperatorModelSelection): ResolvedTandem => ({
+  name,
+  description: `${name} tandem`,
+  model: selection,
+});
+const SELECTION: TaskEffortSelection = {
+  static: tandem("steady", model("medium")),
+  candidates: [tandem("quick", model("low")), tandem("deep", model("high"))],
+};
+const TASK = { commandId: "command-1", sessionId: "session-1", taskId: "task-1" };
+
+function store() {
+  const database = new Database(":memory:", { strict: true });
+  database.exec("PRAGMA foreign_keys = ON");
+  database.exec("CREATE TABLE task_dispatches (command_id TEXT PRIMARY KEY) STRICT");
+  database.query("INSERT INTO task_dispatches VALUES (?)").run(TASK.commandId);
+  migrateTaskEffortChoices(database);
+  migrateTaskEffortChoices(database);
+  return { database, choices: new TaskEffortChoices(database, () => 1) };
+}
+
+describe("task effort choices", () => {
+  test("a task is reserved once and settles once", () => {
+    const { choices } = store();
+    expect(choices.lookup(TASK.commandId)).toBeUndefined();
+    expect(choices.reserve(TASK)).toBe(true);
+    expect(choices.reserve(TASK)).toBe(false);
+    expect(choices.lookup(TASK.commandId)).toEqual({ state: "reserved" });
+
+    const chosen = { state: "chosen", name: "deep", modelId: "gpt-brain", effort: "high" } as const;
+    expect(choices.settle(TASK.commandId, chosen)).toBe(true);
+    expect(choices.settle(TASK.commandId, { state: "none", reason: "failed" })).toBe(false);
+    expect(choices.reserve(TASK)).toBe(false);
+    expect(choices.lookup(TASK.commandId)).toEqual(chosen);
+  });
+
+  test("a reservation left open is abandoned, never asked about again", () => {
+    const { choices } = store();
+    choices.reserve(TASK);
+    expect(choices.abandonUnsettled()).toBe(1);
+    expect(choices.abandonUnsettled()).toBe(0);
+    expect(choices.lookup(TASK.commandId)).toEqual({ state: "none", reason: "abandoned" });
+    expect(choices.reserve(TASK)).toBe(false);
+    expect(choices.settle(TASK.commandId, { state: "none", reason: "failed" })).toBe(false);
+  });
+
+  test("rows belong to a task dispatch and go with it", () => {
+    const { database, choices } = store();
+    expect(() => choices.reserve({ ...TASK, commandId: "unknown" })).toThrow();
+    choices.reserve(TASK);
+    database.query("DELETE FROM task_dispatches").run();
+    expect(choices.lookup(TASK.commandId)).toBeUndefined();
+  });
+
+  test("the table refuses an effort outside the set and an unsettled choice", () => {
+    const { database, choices } = store();
+    choices.reserve(TASK);
+    expect(() => database.query("UPDATE task_effort_choices SET effort = 'xhigh'").run()).toThrow();
+    expect(() =>
+      choices.settle(TASK.commandId, {
+        state: "chosen",
+        name: "deep",
+        modelId: "gpt-brain",
+        effort: "max" as "high",
+      }),
+    ).toThrow();
+    expect(() => database.query("UPDATE task_effort_choices SET state = 'none'").run()).toThrow();
+  });
+});
+
+describe("applicable candidates", () => {
+  test("applies only while the bound model and effort are the static tandem's", () => {
+    expect(applicableCandidates(SELECTION, model("medium"))?.map((c) => c.name)).toEqual([
+      "steady",
+      "quick",
+      "deep",
+    ]);
+    // A different owner setting wins: no "low means unset" assumption either way.
+    expect(applicableCandidates(SELECTION, model("low"))).toBeUndefined();
+    expect(applicableCandidates(SELECTION, model())).toBeUndefined();
+    expect(applicableCandidates(SELECTION, model("medium", "other"))).toBeUndefined();
+    expect(applicableCandidates(SELECTION, model("medium", "gpt-brain", "codex"))).toBeUndefined();
+  });
+
+  test.each([
+    ["another model", [tandem("quick", model("low", "other"))]],
+    ["another provider", [tandem("quick", model("low", "gpt-brain", "codex"))]],
+    ["the static effort again", [tandem("quick", model("medium"))]],
+    ["a repeated effort", [tandem("quick", model("low")), tandem("fast", model("low"))]],
+    ["a repeated name", [tandem("steady", model("low"))]],
+    ["an effort outside the set", [tandem("max", model("xhigh"))]],
+    ["no effort", [tandem("plain", model())]],
+  ])("a candidate on %s makes the whole option inert", (_, candidates) => {
+    expect(applicableCandidates({ ...SELECTION, candidates }, model("medium"))).toBeUndefined();
+  });
+});
+
+const chosen = (name: string, effort: "low" | "medium" | "high", modelId = "gpt-brain") =>
+  ({ state: "chosen", name, modelId, effort }) as const;
+const stuck = () => new Promise<never>(() => {});
+
+describe("stored effort", () => {
+  test("a stored choice on the bound model passes its effort", () => {
+    expect(storedEffort(chosen("deep", "high"), SELECTION, model("medium"))).toBe("high");
+    // Without the option configured, a stored choice still holds for its task.
+    expect(storedEffort(chosen("deep", "high"), undefined, model("medium"))).toBe("high");
+  });
+
+  test("passes nothing for the static tandem, another model, or no choice", () => {
+    expect(storedEffort(chosen("steady", "medium"), SELECTION, model("medium"))).toBeUndefined();
+    expect(
+      storedEffort(chosen("deep", "high", "other"), SELECTION, model("medium")),
+    ).toBeUndefined();
+    expect(
+      storedEffort(chosen("deep", "max" as "high"), SELECTION, model("medium")),
+    ).toBeUndefined();
+    expect(storedEffort({ state: "none", reason: "failed" }, SELECTION, model())).toBeUndefined();
+    expect(storedEffort({ state: "reserved" }, SELECTION, model())).toBeUndefined();
+    expect(storedEffort(undefined, SELECTION, model())).toBeUndefined();
+  });
+});
+
+describe("choosing a tandem", () => {
+  const candidates = applicableCandidates(SELECTION, model("medium"))!;
+  const run = (
+    options: { probe?: () => Promise<void>; pick?: TandemPicker; timeoutMs?: number },
+    request: { signal?: AbortSignal; stillWanted?: () => boolean } = {},
+  ) => {
+    const calls = { probe: 0, pick: [] as Parameters<TandemPicker>[0][] };
+    const outcome = chooseTandem(
+      {
+        probe: async () => {
+          calls.probe++;
+          await options.probe?.();
+        },
+        pick: async (input) => {
+          calls.pick.push(input);
+          return (options.pick ?? (async () => "deep"))(input);
+        },
+        timeoutMs: options.timeoutMs ?? 1_000,
+      },
+      {
+        excerpt: "Plan the trip",
+        candidates,
+        signal: request.signal ?? new AbortController().signal,
+        stillWanted: request.stillWanted ?? (() => true),
+      },
+    );
+    return { outcome, calls };
+  };
+
+  test("probes, then picks from names and descriptions only", async () => {
+    const { outcome, calls } = run({});
+    expect(await outcome).toEqual({ state: "chosen", tandem: candidates[2]! });
+    expect(calls.probe).toBe(1);
+    expect(calls.pick).toHaveLength(1);
+    expect(calls.pick[0]!.excerpt).toBe("Plan the trip");
+    expect(calls.pick[0]!.candidates).toEqual(
+      candidates.map(({ name, description }) => ({ name, description })),
+    );
+  });
+
+  test("a failed probe asks the picker nothing", async () => {
+    const { outcome, calls } = run({ probe: () => Promise.reject(new Error("no credential")) });
+    expect(await outcome).toEqual({ state: "none", reason: "failed" });
+    expect(calls.pick).toHaveLength(0);
+  });
+
+  test("an unknown or absent answer is unconfident; a picker that throws failed", async () => {
+    expect(await run({ pick: async () => "elsewhere" }).outcome).toEqual({
+      state: "none",
+      reason: "unconfident",
+    });
+    expect(await run({ pick: async () => undefined }).outcome).toEqual({
+      state: "none",
+      reason: "unconfident",
+    });
+    expect(
+      await run({
+        pick: async () => {
+          throw new Error("down");
+        },
+      }).outcome,
+    ).toEqual({ state: "none", reason: "failed" });
+  });
+
+  test("the deadline covers a stuck probe and a stuck pick", async () => {
+    const probe = run({ probe: stuck, timeoutMs: 20 });
+    expect(await probe.outcome).toEqual({ state: "none", reason: "timeout" });
+    expect(probe.calls.pick).toHaveLength(0);
+
+    let pickSignal: AbortSignal | undefined;
+    const pick = run({
+      pick: ({ signal }) => {
+        pickSignal = signal;
+        return stuck();
+      },
+      timeoutMs: 20,
+    });
+    expect(await pick.outcome).toEqual({ state: "none", reason: "timeout" });
+    expect(pickSignal?.aborted).toBe(true);
+  });
+
+  test("a cancel aborts a stuck probe, and a late answer is ignored", async () => {
+    const abort = new AbortController();
+    const probe = Promise.withResolvers<void>();
+    const { outcome, calls } = run({ probe: () => probe.promise }, { signal: abort.signal });
+    abort.abort();
+    expect(await outcome).toEqual({ state: "none", reason: "cancelled" });
+    probe.resolve();
+    await Bun.sleep(0);
+    expect(calls.pick).toHaveLength(0);
+  });
+
+  test("an owner or task change meanwhile ends as cancelled, its answer unused", async () => {
+    let wanted = true;
+    const afterProbe = run(
+      { probe: async () => void (wanted = false) },
+      { stillWanted: () => wanted },
+    );
+    expect(await afterProbe.outcome).toEqual({ state: "none", reason: "cancelled" });
+    expect(afterProbe.calls.pick).toHaveLength(0);
+
+    wanted = true;
+    const afterPick = run(
+      {
+        pick: async () => {
+          wanted = false;
+          return "deep";
+        },
+      },
+      { stillWanted: () => wanted },
+    );
+    expect(await afterPick.outcome).toEqual({ state: "none", reason: "cancelled" });
+  });
+});
