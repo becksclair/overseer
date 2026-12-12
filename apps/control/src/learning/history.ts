@@ -341,9 +341,26 @@ export async function acknowledge(
   })();
 }
 
+/** A learned skill that was published, but whose record could not be acknowledged. */
+export class SkillPublishedUnacknowledged extends Error {
+  override name = "SkillPublishedUnacknowledged";
+  constructor(readonly written: { name: string; sha256: string }) {
+    super(`${written.name} was written, but its completed operator task is no longer eligible`);
+  }
+}
+
+/** Still a completed eligible task, not yet reviewed, and not being deleted. */
+const unreviewed = (db: Database, sourceRef: string) =>
+  db
+    .query(`SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'
+      AND sourceRef NOT IN (SELECT source_ref FROM reviewed)`)
+    .get(sourceRef) !== null;
+
 /**
  * Save a learned skill for a record and acknowledge it. The intent is recorded first, so a run
  * that dies after the write is acknowledged by the next run if the skill still holds that write.
+ * The record is checked again in the read snapshot that publishes the skill, so a reset, deletion
+ * or other acknowledgement that commits while the write waits leaves the skill untouched.
  */
 export async function writeLearnedSkill(
   db: Database,
@@ -355,34 +372,50 @@ export async function writeLearnedSkill(
   /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
   beforeWrite?: () => void,
 ) {
-  if (
-    !db
-      .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
-      .get(sourceRef)
-  )
+  if (!unreviewed(db, sourceRef))
     throw new Error("The completed operator task is no longer eligible");
   if (expected === sha256(content))
     throw new SkillWriteError(`${name} already holds this content; skip instead`, "invalid");
+  const intent = [sourceRef, workspace, name, sha256(content)] as const;
+  const ownIntent = "source_ref = ? AND workspace = ? AND skill = ? AND sha256 = ?";
   // The intent is recorded under the write lock only once the write passed its checks, so a
   // refused or still-waiting write never leaves an intent that recovery could acknowledge.
   let recorded = false;
   const written = await writeSkill(workspace, name, content, expected, {
     onValidated: () => {
       beforeWrite?.();
-      db.query("INSERT OR REPLACE INTO skill_writes VALUES (?, ?, ?, ?)").run(
-        sourceRef,
-        workspace,
-        name,
-        sha256(content),
-      );
+      db.transaction(() => {
+        // An earlier run's write is settled by recovery, never replaced.
+        if (db.query("SELECT 1 FROM skill_writes WHERE source_ref = ?").get(sourceRef))
+          throw new SkillWriteError("An earlier write for this record has not settled", "busy");
+        db.query("INSERT INTO skill_writes VALUES (?, ?, ?, ?)").run(...intent);
+      })();
       recorded = true;
     },
+    // The ledger is in rollback-journal mode, so this read snapshot keeps another process's reset
+    // or deletion from committing until the skill is in place.
+    publish: (place) =>
+      db.transaction(() => {
+        if (!unreviewed(db, sourceRef))
+          throw new SkillWriteError(
+            "The completed operator task is no longer eligible",
+            "conflict",
+          );
+        place();
+      })(),
   }).catch((error: unknown) => {
     // Only this write's own intent: an earlier run's published write stays recoverable.
-    if (recorded) db.query("DELETE FROM skill_writes WHERE source_ref = ?").run(sourceRef);
+    if (recorded) db.query(`DELETE FROM skill_writes WHERE ${ownIntent}`).run(...intent);
     throw error;
   });
-  await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
+  try {
+    await acknowledge(db, workspace, sourceRef, { wrote: { skill: name, sha256: written.sha256 } });
+  } catch (error) {
+    if (db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef)) throw error;
+    // The published skill stays; its record is gone, so this write is never acknowledged.
+    db.query(`DELETE FROM skill_writes WHERE ${ownIntent}`).run(...intent);
+    throw new SkillPublishedUnacknowledged(written);
+  }
   return written;
 }
 

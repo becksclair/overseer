@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { T3McpError } from "@overseer/t3-operator";
 import {
@@ -9,6 +10,7 @@ import {
   openHistory,
   writeLearnedSkill,
 } from "./history.ts";
+import { Ledger } from "../ledger.ts";
 import { readSkill, sha256, writeSkill } from "./skill.ts";
 import { cleanup, databases, fixture, learnedSkill, project, recordStep } from "./test-fixture.ts";
 
@@ -588,4 +590,186 @@ test("recovery never acknowledges a write that is waiting, refused or never publ
   expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
   expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
   expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
+});
+
+const sourceChanges = {
+  reset: (ledger: Database) =>
+    ledger.exec("UPDATE operator_thread_bindings SET status = 'superseded'"),
+  deletion: (ledger: Database) =>
+    ledger.exec("INSERT INTO deletion_operation_sessions VALUES ('session')"),
+  acknowledged: (_: Database, db: Database, ref: string) => markReviewed(db, ref),
+};
+
+test.each([
+  ["creating", "before", "eligible"],
+  ["replacing", "before", "eligible"],
+  ["creating", "before", "reset"],
+  ["replacing", "before", "reset"],
+  ["creating", "after", "reset"],
+  ["replacing", "after", "reset"],
+])(
+  "recovery of a run that died %s a skill %s publishing, with its source %s, acknowledges nothing",
+  async (mode, crashed, source) => {
+    const { db, add, ledger } = fixture();
+    const workspace = project();
+    const ref = add(9);
+    const before =
+      mode === "replacing"
+        ? await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")
+        : null;
+    // The run recorded its intent, then died either before or after publishing it.
+    const content = learnedSkill("Retry twice.");
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      sha256(content),
+    );
+    const after =
+      crashed === "after"
+        ? await writeSkill(workspace, "retry-playback", content, before?.sha256 ?? "absent")
+        : before;
+    if (source === "reset") sourceChanges.reset(ledger);
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(
+      source === "eligible" ? ref : undefined,
+    );
+    expect((await readSkill(workspace, "retry-playback")).sha256).toBe(after?.sha256 ?? null);
+    expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
+  },
+);
+
+test.each(
+  Object.keys(sourceChanges).flatMap((change) => [
+    [change, "creating"],
+    [change, "replacing"],
+  ]) as [keyof typeof sourceChanges, string][],
+)("a skill write %s while it waited for the lock is refused when %s", async (change, mode) => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const before =
+    mode === "replacing"
+      ? await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")
+      : null;
+  mkdirSync(join(workspace, ".overseer-learning"), { recursive: true });
+  const holder = new Database(join(workspace, ".overseer-learning/skill-writes.sqlite"));
+  databases.push(holder);
+  holder.exec("BEGIN IMMEDIATE");
+  const writing = writeLearnedSkill(
+    db,
+    workspace,
+    ref,
+    "retry-playback",
+    learnedSkill("Retry twice."),
+    before?.sha256 ?? "absent",
+  );
+  await Bun.sleep(50);
+  sourceChanges[change](ledger, db, ref);
+  holder.exec("ROLLBACK");
+  await expect(writing).rejects.toMatchObject({
+    code: "conflict",
+    message: "The completed operator task is no longer eligible",
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(before?.sha256 ?? null);
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({
+    n: change === "acknowledged" ? 1 : 0,
+  });
+});
+
+test("a skill write rechecks its source in the snapshot that publishes it", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  // A peer acknowledges the record in the same commit as this write's intent, so only the
+  // check made while publishing can see it.
+  db.exec(`CREATE TEMP TRIGGER peer AFTER INSERT ON main.skill_writes
+    BEGIN INSERT INTO main.reviewed VALUES (NEW.source_ref); END`);
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", learnedSkill("Retry."), "absent"),
+  ).rejects.toMatchObject({
+    code: "conflict",
+    message: "The completed operator task is no longer eligible",
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBeNull();
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+});
+
+test("a skill published before its source was reset stays published and is never acknowledged", async () => {
+  const { db, add, ledger } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  const content = learnedSkill("Retry.");
+  // The reset commits once the write is published, before it is acknowledged.
+  const reset = () =>
+    queueMicrotask(() => ledger.exec("UPDATE operator_thread_bindings SET status = 'superseded'"));
+  await expect(
+    writeLearnedSkill(db, workspace, ref, "retry-playback", content, "absent", reset),
+  ).rejects.toMatchObject({
+    name: "SkillPublishedUnacknowledged",
+    written: { name: "retry-playback", sha256: sha256(content) },
+  });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(sha256(content));
+  expect(db.query("SELECT COUNT(*) AS n FROM skill_writes").get()).toEqual({ n: 0 });
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 0 });
+});
+
+test("a skill write never replaces an earlier run's unsettled write for the same record", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const ref = add(9);
+  // A run died after publishing, before its acknowledgement.
+  const earlier = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    ref,
+    workspace,
+    earlier.sha256,
+  );
+  await expect(
+    writeLearnedSkill(
+      db,
+      workspace,
+      ref,
+      "retry-playback",
+      learnedSkill("Retry twice."),
+      earlier.sha256,
+    ),
+  ).rejects.toMatchObject({ code: "busy" });
+  expect((await readSkill(workspace, "retry-playback")).sha256).toBe(earlier.sha256);
+  expect(db.query("SELECT sha256 FROM skill_writes").all()).toEqual([{ sha256: earlier.sha256 }]);
+  // Recovery then settles the earlier run's write.
+  expect(await nextEvidence(db, "local")).toBeNull();
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 1 });
+});
+
+test("the production ledger keeps the review's snapshot from letting another process reset", () => {
+  // Skill publication relies on this: in rollback-journal mode a read transaction holds off a
+  // writer in another process, which waits instead of committing.
+  const directory = project();
+  const file = join(directory, "ledger.sqlite");
+  const ledger = new Ledger(file);
+  try {
+    expect(ledger.database.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
+    const review = openHistory(file, join(directory, "reviewed.sqlite"));
+    databases.push(review);
+    const reset = () =>
+      Bun.spawnSync([
+        process.execPath,
+        "-e",
+        `const { Database } = require("bun:sqlite");
+        const writer = new Database(${JSON.stringify(file)});
+        writer.exec("PRAGMA busy_timeout = 0");
+        try { writer.exec("UPDATE operator_thread_bindings SET status = 'superseded'"); console.log("committed"); }
+        catch (error) { console.log(error.code); }`,
+      ])
+        .stdout.toString()
+        .trim();
+    review.exec("BEGIN");
+    review.query("SELECT COUNT(*) FROM tasks").get();
+    expect(reset()).toBe("SQLITE_BUSY");
+    review.exec("COMMIT");
+    expect(reset()).toBe("committed");
+  } finally {
+    ledger.close();
+  }
 });

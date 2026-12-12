@@ -894,7 +894,11 @@ describe("scheduled learning runs across processes", () => {
     const h = await harness();
     const content = learnedSkill("Reselect the speaker before resuming playback.");
     const write = `call:learning_write_skill ${JSON.stringify({ name: "retry-playback", content, expected: "absent" })}`;
-    const owner = daemon(h, "run", { LEARNING_PROMPT: write, LEARNING_CRASH_BEFORE_RECEIPT: "1" });
+    expect((await readSkill(h.paths.workspace, "retry-playback")).sha256).toBeNull();
+    const owner = daemon(h, "run", {
+      LEARNING_PROMPT: write,
+      LEARNING_CRASH_BEFORE_RECEIPT: "retry-playback",
+    });
     expect(await owner.child.exited).not.toBe(0);
     expect(owner.child.signalCode).toBe("SIGKILL");
 
