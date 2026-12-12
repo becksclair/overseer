@@ -49,8 +49,11 @@ export type QuietPrepBrain = {
     options: { admit: () => boolean },
   ): Promise<OperatorContract>;
   discard(operator: OperatorContract): Promise<void>;
-  /** The same credential check a prompt passes before it is sent; throws when it cannot run. */
-  probe(): Promise<void>;
+  /**
+   * The same credential check a prompt passes before it is sent; throws when it cannot run. The
+   * signal ends with the lane, so a check that honours it learns nothing for a child that stopped.
+   */
+  probe(signal?: AbortSignal): Promise<void>;
 };
 
 /**
@@ -232,11 +235,7 @@ export async function runQuietPrepChild(options: {
   if (adaptive) {
     // A fresh credential check, not the manager's last known state: no pick for a child that
     // could not run.
-    try {
-      await brain.probe();
-    } catch {
-      return NOT_COMPLETED;
-    }
+    if (!(await probed(brain, signal))) return NOT_COMPLETED;
     const tandem = await selectTandem(adaptive, excerpt, signal, options.current);
     if (!tandem) return NOT_COMPLETED;
     model = tandem.model;
@@ -245,6 +244,25 @@ export async function runQuietPrepChild(options: {
   }
   const result = await attemptChild(brain, model, excerpt, options);
   return result.refused ? NOT_COMPLETED : result;
+}
+
+/**
+ * Whether the credential check passed while the lane still waited. An abort ends the wait at once,
+ * even for a check that ignores its signal, and a failure it reports later is dropped.
+ */
+async function probed(brain: QuietPrepBrain, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  const stop = Promise.withResolvers<false>();
+  const stopped = () => stop.resolve(false);
+  signal.addEventListener("abort", stopped, { once: true });
+  try {
+    // Raced from the start, so a rejection that arrives after the abort is still handled.
+    return await Promise.race([brain.probe(signal).then(() => true), stop.promise]);
+  } catch {
+    return false;
+  } finally {
+    signal.removeEventListener("abort", stopped);
+  }
 }
 
 const outcomeOf = (result: Attempt) =>

@@ -197,7 +197,7 @@ describe("adaptive quietPrep selection", () => {
           },
         },
       });
-    return { fixture, credentialsFile, picks, created, run };
+    return { fixture, credentialsFile, picks, created, run, brain, manager };
   }
 
   test("the picker sees only the excerpt and candidates, once, and its tandem runs the child", async () => {
@@ -253,11 +253,16 @@ describe("adaptive quietPrep selection", () => {
   test("a lane that ends or a call that changes during the pick starts no child, whatever it answers late", async () => {
     for (const end of ["abort", "current"] as const) {
       const answer = Promise.withResolvers<string>();
-      const prep = await child(() => answer.promise);
+      const asked = Promise.withResolvers<void>();
+      const prep = await child(() => {
+        asked.resolve();
+        return answer.promise;
+      });
       const abort = new AbortController();
       let live = true;
       const run = prep.run(abort.signal, () => live);
-      await Bun.sleep(10);
+      // The lane ends while the picker is actually deciding, however long the credential check took.
+      await asked.promise;
       expect(prep.picks).toHaveLength(1);
       if (end === "abort") abort.abort();
       else live = false;
@@ -324,15 +329,89 @@ describe("adaptive quietPrep selection", () => {
   });
 
   test("an abort ends a pick that never answers at once, not at its deadline", async () => {
-    const prep = await child(() => new Promise<never>(() => {}), { timeoutMs: 10_000 });
+    const asked = Promise.withResolvers<void>();
+    const prep = await child(
+      () => {
+        asked.resolve();
+        return new Promise<never>(() => {});
+      },
+      { timeoutMs: 10_000 },
+    );
     const abort = new AbortController();
     const run = prep.run(abort.signal);
-    await Bun.sleep(10);
+    await asked.promise;
+    expect(prep.picks).toHaveLength(1);
     const aborted = Date.now();
     abort.abort();
     expect(await run).toEqual({ completed: false });
     expect(Date.now() - aborted).toBeLessThan(1_000);
     expect(prep.created).toEqual([]);
+  });
+
+  test("an abort during the credential check ends the wait at once and leaves availability alone", async () => {
+    const prep = await child(async () => "quiet-deep", { withCredential: false });
+    const before = prep.manager.availability();
+    const held = Promise.withResolvers<void>();
+    const entered: Array<AbortSignal | undefined> = [];
+    let check: Promise<void> | undefined;
+    // A credential read that stalls, then runs the real check once released.
+    prep.brain.probe = (signal) => {
+      entered.push(signal);
+      check = held.promise.then(() => prep.manager.probe(signal));
+      return check;
+    };
+    const abort = new AbortController();
+    const run = prep.run(abort.signal);
+    try {
+      // The check starts with nothing awaited before it, so it has been entered by now.
+      expect(entered).toHaveLength(1);
+      abort.abort();
+      expect(entered[0]?.aborted).toBeTrue();
+      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+        completed: false,
+      });
+    } finally {
+      held.resolve();
+    }
+    // The real check runs to its end, and it learned nothing for a caller that stopped waiting.
+    expect(
+      await check!.then(
+        () => "passed",
+        (error: unknown) => error,
+      ),
+    ).toBeInstanceOf(Error);
+    expect(prep.manager.availability()).toEqual(before);
+    expect(prep.picks).toEqual([]);
+    expect(prep.created).toEqual([]);
+    expect(prep.fixture.requests).toEqual([]);
+  });
+
+  test("a check that ignores the abort and fails later ends nothing else", async () => {
+    const prep = await child(async () => "quiet-deep");
+    const held = Promise.withResolvers<void>();
+    let entered = 0;
+    prep.brain.probe = () => {
+      entered++;
+      return held.promise;
+    };
+    const abort = new AbortController();
+    const run = prep.run(abort.signal);
+    try {
+      expect(entered).toBe(1);
+      abort.abort();
+      expect(await Promise.race([run, Bun.sleep(500).then(() => "still waiting")])).toEqual({
+        completed: false,
+      });
+    } finally {
+      // Rejected only after the lane ended.
+      held.reject(new Error("credential store unreachable"));
+    }
+    await held.promise.catch(() => {});
+    // One event-loop turn: an unhandled rejection from the late failure would fail this test here.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(prep.picks).toEqual([]);
+    expect(prep.created).toEqual([]);
+    expect(prep.fixture.requests).toEqual([]);
   });
 
   test("a credential revoked during the pick sends nothing", async () => {
