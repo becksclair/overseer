@@ -4,6 +4,12 @@ import { join } from "node:path";
 
 const defaultProjectDirectory = (home: string) => join(home, "projects", "overseer");
 
+/** Match standalone startup without creating the project or the ledger. */
+export function cliLedgerPath(environment: NodeJS.ProcessEnv, homeDirectory = homedir()) {
+  const project = environment.OVERSEER_PROJECT_DIR || defaultProjectDirectory(homeDirectory);
+  return environment.OVERSEER_DATABASE ?? join(project, ".overseer", "overseer.sqlite");
+}
+
 export async function overseerProjectDirectory(
   environment: NodeJS.ProcessEnv,
   homeDirectory = homedir(),
@@ -37,8 +43,8 @@ export async function overseerLedgerPath(
   homeDirectory = homedir(),
 ): Promise<string> {
   if (!macAppOwned || environment.OVERSEER_PROJECT_DIR) {
-    const directory = await overseerProjectDirectory(environment, homeDirectory);
-    return environment.OVERSEER_DATABASE ?? join(directory, ".overseer", "overseer.sqlite");
+    await overseerProjectDirectory(environment, homeDirectory);
+    return cliLedgerPath(environment, homeDirectory);
   }
   if (environment.OVERSEER_DATABASE !== undefined) return environment.OVERSEER_DATABASE;
 

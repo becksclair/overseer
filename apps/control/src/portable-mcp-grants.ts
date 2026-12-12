@@ -23,6 +23,36 @@ export function migratePortableMcpGrants(database: Database) {
   `);
 }
 
+/** Saved state only. No package lookup or transport verification. */
+export function savedPortableMcpGrants(database: Database) {
+  const table = database
+    .query(
+      `SELECT 1 FROM main.sqlite_schema
+       WHERE name = 'portable_mcp_grants' AND type = 'table' AND rootpage > 0`,
+    )
+    .get();
+  if (!table) throw new Error("Missing MCP grants table");
+
+  type Row = PortableMcpServerId & { invalidated: number; toolsPinned: number };
+  return database
+    .query<Row, []>(
+      `SELECT plugin, server, invalidated, tools_revision IS NOT NULL AS toolsPinned
+       FROM portable_mcp_grants ORDER BY plugin, server`,
+    )
+    .all()
+    .map(({ plugin, server, invalidated, toolsPinned }) => {
+      if (
+        typeof plugin !== "string" ||
+        !plugin.trim() ||
+        typeof server !== "string" ||
+        !server.trim() ||
+        (invalidated !== 0 && invalidated !== 1)
+      )
+        throw new Error("Invalid MCP grant");
+      return { plugin, server, invalidated: invalidated === 1, toolsPinned: toolsPinned === 1 };
+    });
+}
+
 /** Transport enablement applies to one exact plugin and server in the daemon database. */
 export class PortableMcpGrants {
   constructor(private readonly database: Database) {}

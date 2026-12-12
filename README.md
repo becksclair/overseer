@@ -911,11 +911,23 @@ Pass the same `--root` options when using an explicit plugin directory.
 ```sh
 bun run apps/control/src/main.ts plugins mcp enable example tools
 bun run apps/control/src/main.ts plugins mcp tools example tools
+bun run apps/control/src/main.ts plugins mcp grants
 bun run apps/control/src/main.ts plugins mcp disable example tools
 ```
 
 The bundled `overseerd` accepts the same commands. Set `OVERSEER_DATABASE` to the
 daemon's SQLite path when it differs from the command-line default.
+
+`plugins mcp grants` lists saved grants offline, including those for removed
+packages. Each JSON row gives the `plugin` and `server` names, whether the grant
+was marked `invalidated`, and whether a tool catalog was recorded (`toolsPinned`).
+Both flags can be true. The command does not check current availability or
+authorize a tool call. Use the names with `plugins mcp disable PLUGIN SERVER`
+to revoke a grant even after the package is gone. Neither command needs `--root`.
+
+Only an empty grants table returns `[]`. A missing or incompatible ledger, WAL
+mode or SQLite sidecar files cause an error. Listing never creates or migrates
+a ledger. If a write is in progress, retry after it finishes.
 
 Enablement records the resolved stdio command, its executable contents and configuration,
 or the Streamable HTTP endpoint and headers. Listing plugins and enabling a server
