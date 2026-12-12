@@ -178,6 +178,34 @@ function assertLoopback(baseUrl: string) {
   }
 }
 
+/** Validate startup routes against the packaged provider before a transcript store exists. */
+export function brainCatalog(): OperatorCatalog {
+  return projectBrainCatalog(openaiCodexProvider().getModels());
+}
+
+function projectBrainCatalog(available: readonly Model<any>[], search?: string): OperatorCatalog {
+  const needle = search?.toLowerCase();
+  const models = available.filter(
+    (m) => !needle || m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
+  );
+  return {
+    providers: [
+      {
+        instanceId: BRAIN_PROVIDER,
+        displayName: "ChatGPT (Overseer brain)",
+        driverKind: "brain",
+        models: models.map((m) => ({
+          id: m.id,
+          label: m.name,
+          options: m.reasoning
+            ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
+            : [],
+        })),
+      },
+    ],
+  };
+}
+
 export class BrainOperatorManager implements OperatorManagerContract {
   readonly projectId: string;
   readonly #models: MutableModels;
@@ -362,29 +390,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   async catalog(search?: string): Promise<OperatorCatalog> {
-    const needle = search?.toLowerCase();
-    const models = this.#models
-      .getModels(BRAIN_PROVIDER)
-      .filter(
-        (m) =>
-          !needle || m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
-      );
-    return {
-      providers: [
-        {
-          instanceId: BRAIN_PROVIDER,
-          displayName: "ChatGPT (Overseer brain)",
-          driverKind: "brain",
-          models: models.map((m) => ({
-            id: m.id,
-            label: m.name,
-            options: m.reasoning
-              ? [{ id: "reasoningEffort", values: [...RUN_EFFORTS], default: "medium" }]
-              : [],
-          })),
-        },
-      ],
-    };
+    return projectBrainCatalog(this.#models.getModels(BRAIN_PROVIDER), search);
   }
 
   availability(): OperatorAvailability {
