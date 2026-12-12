@@ -11,6 +11,22 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
 4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
 
+## Progress at `dfa384f7`
+
+The stage sections below keep their original plans and evidence. This list records where `main` stands.
+
+- **Stage 1: done.** The exit gate passed, including the live reconnect evidence.
+- **Stage 2: exit gate passed on merged work.** One-shot reminder (`f6d8467e`), persistent watch rules (`c9bbd294`), desktop and Android reminder clients in both directions (`670139ab`) and the remote daemon setting (`b704d8ad`). Reminder pause, resume and create cards followed.
+  - Remaining: cut the learning schedule over from its T3 scheduled task. A daemon learning executor is wired but creates no routine, and no live schedule has moved.
+- **Stage 3: first opt-in trial passed; T3 stays the default.** The driver is pinned per session generation and chosen by `OVERSEER_OPERATOR_DRIVER` or Settings.
+  - Brain tools: weather, daemon health, routine and reminder reads, watch-rule list and approved removal, reminder pause and create cards, and `memory_recall`. Automatic memory capture is a separate opt-in.
+  - Desktop brain reads: routines and Obsidian have production wiring. Fastmail, Google Calendar and Google Drive reads are wired only through test injection.
+  - The only automatic failover is the quiet-prep `fallbackTandem`.
+  - The compiled gate covers archived-brain admission, a grant re-read, cancellation and the Hindsight connection (`8d1c96f1`). Durable per-task effort choices (`dfa384f7`) await config activation.
+  - Remaining: the lazy T3 `WorkerLane` (no `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel` or `codex_lookup` yet), enforced worker exclusions in the T3 launch contract, display assets and phone tools, loading discovered plugin skills, MCP servers and hooks (discovery is inert today), the ~15-attack injection suite (only scoped policy tests so far), the A/B parity gate, live WebSocket turns, and the compiled gate's OAuth refresh and Ollama Cloud routine turn.
+- **Stage 4: early.** `overseerd plugins import` copies packages into `~/.overseer/plugins`, and the OpenCode operator adapter is retired; legacy snapshot compatibility remains.
+  - Remaining: OS automation tools and the Google App and personal connector migration.
+
 ## Governing ADRs and Evidence
 
 - [ADR 0001: Owned Brain Substrate on Pi, Bun Native Primitives, and Zod](../adr/0001-owned-brain-on-pi-and-bun.md)
