@@ -270,7 +270,159 @@ function collidingPortable(name: string) {
   return { portableRead, invocations: () => invocations };
 }
 
+const tandem = (effort: string) => ({
+  name: effort,
+  description: `${effort} effort`,
+  model: {
+    instanceId: "openai-codex",
+    model: DEFAULT_BRAIN_MODEL,
+    options: [{ id: "reasoningEffort", value: effort }],
+  },
+});
 describe("brain driver", () => {
+  test("current model reports the typed task's wire effort through history and restart", async () => {
+    const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+    const { portableRead, invocations } = collidingPortable("get_current_model");
+    const low = tandem("low");
+    let picks = 0;
+    const taskEffort = {
+      selection: { static: low, candidates: [low, tandem("high")] },
+      probe: async () => {},
+      pick: async () => (++picks === 1 ? "high" : "low"),
+    };
+    const sessionId = "model";
+    for (const [mode, turns] of [
+      ["start", { picked: "high", static: "low" }],
+      ["resume", { resumed: "low" }],
+    ] as const) {
+      // The saved Brain generation still owns this session after the default driver changes.
+      const restart = mode === "resume";
+      const ledger = openLedger(restart ? "t3" : "brain");
+      const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
+        portableRead,
+        ...(!restart && { taskEffort }),
+      });
+      const socket = await connect(runtime.port!, sessionId, {
+        type: mode,
+        owner: "desktop",
+      });
+      try {
+        for (const [id, expected] of Object.entries(turns)) {
+          const index = fixture.requests.length;
+          socket.send(task(sessionId, socket.epoch, id, "call:get_current_model {}"));
+          await until(() =>
+            outcomes(ledger, sessionId).some(
+              (e) => e.commandId === id && e.type === "TaskCompleted",
+            ),
+          );
+          const [request, result] = fixture.requests.slice(index);
+          expect(fixture.requests).toHaveLength(index + 2);
+          expect(request!.tools.filter((t) => t === "get_current_model")).toHaveLength(1);
+          expect([request!.model, request!.reasoningEffort]).toEqual([
+            DEFAULT_BRAIN_MODEL,
+            expected,
+          ]);
+          const fence = /untrusted_data_[0-9a-f]{32}/.exec(request!.instructions.join("\n"))?.[0];
+          expect(fence).toBeDefined();
+          const data = { model: request!.model, effort: request!.reasoningEffort };
+          expect(result!.toolOutputs.at(-1)).toBe(
+            `<${fence} source="current-model">${JSON.stringify(data)}</${fence}>`,
+          );
+        }
+        expect(picks).toBe(2);
+        expect(invocations()).toBe(0);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        socket.close();
+        await runtime.close();
+        ledger.close();
+      }
+    }
+  });
+
+  test.each(["android", "invalid", "handoff"] as const)(
+    "current model denies a forced or stale call (%s)",
+    async (scenario) => {
+      const deviceId = crypto.randomUUID();
+      const owner = scenario === "android" ? "android" : "desktop";
+      const { fixture, openLedger, start } = await daemonParts(() =>
+        owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
+      );
+      const ledger = openLedger("brain");
+      if (owner === "android") enrollPhone(ledger, deviceId);
+      const { portableRead, invocations } = collidingPortable("get_current_model");
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { runtime } = await start(
+        ledger,
+        undefined,
+        true,
+        undefined,
+        (manager) => {
+          if (scenario !== "handoff") return;
+          // Pause the real call between Pi issuing it and Control checking the owner.
+          const create = manager.create.bind(manager);
+          manager.create = async (...args) => {
+            const operator = await create(...args);
+            const dispatch = operator.dispatch.bind(operator);
+            operator.dispatch = (action, context) => {
+              if (context?.tools) {
+                const invoke = context.tools.invoke;
+                context.tools.invoke = async (...call) => {
+                  reached.resolve();
+                  await release.promise;
+                  return invoke(...call);
+                };
+              }
+              return dispatch(action, context);
+            };
+            return operator;
+          };
+        },
+        { portableRead },
+      );
+      const socket = await connect(
+        runtime.port!,
+        "forced",
+        { type: "start", owner },
+        owner === "android" ? `android:${deviceId}` : "original",
+      );
+      let replacement: Awaited<ReturnType<typeof connect>> | undefined;
+      try {
+        const args = scenario === "invalid" ? '{"model":"forged"}' : "{}";
+        socket.send({
+          ...task("forced", socket.epoch, "read", `call:get_current_model ${args}`),
+          source: owner,
+        });
+        if (scenario === "handoff") {
+          await reached.promise;
+          replacement = await connect(
+            runtime.port!,
+            "forced",
+            { type: "resume", owner },
+            "replacement",
+          );
+          expect(replacement.epoch).toBe(socket.epoch + 1);
+          release.resolve();
+        }
+        await until(() => outcomes(ledger, "forced").length === 1);
+        expect(fixture.requests[0]!.tools.includes("get_current_model")).toBe(owner === "desktop");
+        expect(fixture.requests[1]!.toolOutputs).toHaveLength(1);
+        const output = fixture.requests[1]!.toolOutputs[0]!;
+        expect(output).not.toContain("current-model");
+        expect(output).not.toContain(DEFAULT_BRAIN_MODEL);
+        if (scenario === "handoff") expect(output).toContain("no longer active");
+        expect(invocations()).toBe(0);
+      } finally {
+        release.resolve();
+        replacement?.close();
+        socket.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
+
   test("a generation created under the brain selector runs there, with T3 offline", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     const ledger = openLedger("brain");

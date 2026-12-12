@@ -2980,6 +2980,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const desktopBrainReads = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
+            daemonTools.bindCurrentModelRead(),
             options.obsidianRead?.()?.bind(desktopBrainCurrent),
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
