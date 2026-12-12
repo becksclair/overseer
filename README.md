@@ -676,6 +676,35 @@ Existing Brain transcripts keep their original instructions. Use Reset to start 
 new generation with the current selection. T3, scheduled routines and child runs
 keep their own prompts.
 
+### Draft a message from an imported command on Mac
+
+With **Bundled on this Mac**, opt in when importing a new package into the default
+local directory. The preview lists eligible names under `desktopCommands`.
+
+```sh
+overseerd plugins import /path/to/package --desktop-commands --preview
+overseerd plugins import /path/to/package --desktop-commands
+```
+
+Open **Imported commands** in an empty composer with no attachments. Choose a command
+and review the full text. **Insert** copies that preview into your draft. Edit or
+discard it, or press **Send** to submit it as your request to the current session’s
+operator and model, including T3 where selected. Only use text you trust and have
+permission to share. Normal tools, approvals, history and configured capture still
+apply. The chooser never executes code, fills in placeholders or changes the system prompt.
+
+Only plain UTF-8 `commands/NAME.md` files up to 4,096 bytes qualify. Use a simple
+ASCII name and LF line endings. Frontmatter, hidden controls and reserved fence
+syntax are unsupported. The preview trims outer whitespace just like Send.
+Import writes a private `.overseer-commands.json` receipt alongside the installed
+manifest. The chooser checks the selected file against that receipt before preview.
+Ordinary and older imports stay unchanged and out of the chooser. Custom roots and
+remote service mode are unsupported. The local plugin directory and its ancestors must
+be free of symlinks. Desktop imports allow 64 commands per package and a total of
+256 packages and 256 commands. If an import is interrupted, check that no desktop
+import is running before removing an empty `~/.overseer/plugins/.overseer-desktop-import`
+directory with `rmdir`.
+
 ### Read an exact Obsidian note
 
 Set `OVERSEER_OBSIDIAN_VAULT_ROOT` to the absolute path of a vault directory or

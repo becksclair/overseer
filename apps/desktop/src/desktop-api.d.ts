@@ -112,6 +112,11 @@ interface Window {
       preview(clientId: string, scope: unknown): Promise<SettingsResponse>;
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
+    localCommands: boolean;
+    commands: {
+      list(): Promise<Array<{ label: string; id: string }> | null>;
+      preview(id: string): Promise<string | null>;
+    };
     attachments: {
       pick(request: {
         requestId: string;

@@ -576,6 +576,7 @@ function createWindow() {
     icon: path.join(bundleRoot, "app-icon.png"),
     webPreferences: {
       preload: path.join(bundleRoot, "preload.cjs"),
+      additionalArguments: ownsDaemon ? ["--overseer-local-commands"] : [],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -587,6 +588,30 @@ function createWindow() {
   const fromDesktopPage = (event: IpcMainInvokeEvent) =>
     event.senderFrame === window.webContents.mainFrame &&
     event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
+  if (ownsDaemon)
+    window.webContents.ipc.handle("desktop-commands", async (event, id?: unknown) => {
+      if (!fromDesktopPage(event)) return null;
+      const args = ["plugins", "desktop-commands"];
+      if (id !== undefined) {
+        if (typeof id !== "string" || !/^[0-9a-f]{64}$/.test(id)) return null;
+        args.push(id);
+      }
+      try {
+        const { stdout } = await openFile(
+          path.join(process.resourcesPath, "..", "Helpers", "overseerd"),
+          args,
+          {
+            env: { HOME: os.homedir() },
+            cwd: "/",
+            timeout: 5000,
+            maxBuffer: 65536,
+          },
+        );
+        return JSON.parse(stdout);
+      } catch {
+        return null;
+      }
+    });
   const githubPreview = createGithubPreviewLookup();
   window.webContents.ipc.handle("github-preview", (event, href) => {
     if (!fromDesktopPage(event)) return null;
