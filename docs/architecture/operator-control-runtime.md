@@ -203,6 +203,36 @@ The adapter subscribes only to the active voice session's recorded operator thre
 
 Interim assistant text, arbitrary permission metadata, SDK envelopes, hidden reasoning, credentials, and raw tool payloads do not enter the ledger. A control client may submit commands only with the source established during its authenticated desktop/Android bootstrap. Steering, cancellation, approval, and question-response commands require a task ID and must match both the session and task identity of the active task.
 
+## Retrying a watch event
+
+Admin clients send `POST /v1/watch-events`. Give each occurrence its own nonblank `eventId`, unique across sources in the same ledger. Save the original JSON until the daemon responds. After a timeout, disconnect or `503`, back off and resend the same body, including the original `observedAt` if supplied. If you omitted the timestamp, keep omitting it. Without a stable ID the daemon treats each attempt as a new event.
+
+```json
+{
+  "source": "build",
+  "kind": "failed",
+  "eventId": "build:471:failed",
+  "subjectId": "build:471",
+  "summary": "The release build failed."
+}
+```
+
+| Response                      | What the sender should do                                                                                                               |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `201` with `duplicate: false` | Stop. The daemon recorded a delivery decision. A nudge can remain unread if no call accepts it.                                         |
+| `200` with `duplicate: true`  | Stop. The daemon already recorded the ID or combined the alert with another for the same source and `subjectId` in the last 60 seconds. |
+| `503`                         | Retry later. Another daemon may still be classifying the event, the ledger may be busy or the pending queue may be full.                |
+| `400`                         | Check the input. If the ID is pending with different content, retry the original event unchanged. A new occurrence needs a new ID.      |
+| `403`                         | Check admin access. Connector events also require a verified read-only background lane.                                                 |
+
+Rules run first. Unmatched T3 events of kind `waiting_approval`, `waiting_question`, `completed` or `failed` request a nudge locally. Other unmatched events can send their source, kind, title and summary to OpenAI Decisions. A failed request falls back to a badge. An uncertain verdict stays silent.
+
+Before calling Decisions for a stable ID, the daemon saves a pending claim with a digest of the normalized input. A matching retry can recover a badge when the daemon detects the original process has exited or the claim is at least 30 seconds old. Recovery needs the sender's retry and does not call Decisions again. Alert coalescing happens **after** classification, so different IDs for the same subject can still incur separate charges.
+
+`GET /v1/watch-rules` returns the 50 newest unread badges by default, oldest first within that group. `DELETE /v1/watch-rules/unread` clears **all** unread badges, including those outside that view. It keeps their IDs for deduplication.
+
+Deduplication is bounded. The daemon keeps the latest 1,000 alerts and 1,000 other events separately by default. When all 1,000 pending claims are in use, a new claim can evict one at least 24 hours old. Replaying a forgotten ID can trigger another classification.
+
 ## Running and validating
 
 ```bash
