@@ -41,6 +41,7 @@ export function startCodexSseFixture() {
   let held: string | undefined;
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   const started: Array<() => void> = [];
+  const refreshes: Array<{ grantType: string | null; refreshToken: string | null }> = [];
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -49,6 +50,19 @@ export function startCodexSseFixture() {
       // Test-only progress probe, so a compiled client can wait for its request to land.
       if (new URL(req.url).pathname === "/backend-api/__state") {
         return Response.json({ requests: requests.length, cancelled });
+      }
+      // Stand-in for the OAuth token endpoint; each refresh rotates to the same fixed token.
+      if (new URL(req.url).pathname === "/oauth/token" && req.method === "POST") {
+        const form = new URLSearchParams(await req.text());
+        refreshes.push({
+          grantType: form.get("grant_type"),
+          refreshToken: form.get("refresh_token"),
+        });
+        return Response.json({
+          access_token: ROTATED_TOKEN,
+          refresh_token: ROTATED_REFRESH,
+          expires_in: 3600,
+        });
       }
       if (new URL(req.url).pathname !== "/backend-api/codex/responses" || req.method !== "POST") {
         return new Response("not found", { status: 404 });
@@ -138,7 +152,11 @@ export function startCodexSseFixture() {
 
   return {
     baseUrl: `http://127.0.0.1:${server.port}/backend-api`,
+    /** Loopback OAuth token endpoint, answering every refresh with `ROTATED_TOKEN`. */
+    tokenUrl: `http://127.0.0.1:${server.port}/oauth/token`,
     requests,
+    /** Refresh requests the token endpoint received, oldest first. */
+    refreshes,
     /** Responses the client closed before their final event. */
     get cancelled() {
       return cancelled;
@@ -268,8 +286,18 @@ export function fakeCodexToken(signature = "fixture"): string {
   ].join(".");
 }
 
-/** A temp owner-only credential file, optionally holding a valid fake codex credential. */
-export async function fixtureCredentials(withCredential = true): Promise<string> {
+/** The access and refresh tokens the fixture's token endpoint hands out. */
+export const ROTATED_TOKEN = fakeCodexToken("rotated");
+export const ROTATED_REFRESH = "fixture-refresh-rotated";
+
+/**
+ * A temp owner-only credential file, optionally holding a fake codex credential that is valid
+ * for an hour, or already expired with `expired`.
+ */
+export async function fixtureCredentials(
+  withCredential = true,
+  { expired = false } = {},
+): Promise<string> {
   const path = join(await mkdtemp(join(tmpdir(), "brain-operator-")), "credentials.json");
   const credentials = withCredential
     ? {
@@ -277,7 +305,7 @@ export async function fixtureCredentials(withCredential = true): Promise<string>
           type: "oauth",
           access: fakeCodexToken(),
           refresh: "fixture-refresh",
-          expires: Date.now() + 3_600_000,
+          expires: Date.now() + (expired ? -60_000 : 3_600_000),
         },
       }
     : {};
