@@ -2123,7 +2123,8 @@ describe("a run's own effort", () => {
 
   test("an aborted run's effort, and a queued one the abort cleared, never reach a later run", async () => {
     const { fixture, operator } = await effortSetup();
-    fixture.pace(30);
+    // The answer is held until the abort disconnects it, so the abort always lands first.
+    fixture.holdUntilDisconnect("long");
     const events = await subscribe(operator);
     const started = fixture.nextRequest();
     await operator.dispatch({ kind: "prompt", text: "long", commandId: "c1" }, { effort: "high" });
@@ -2134,7 +2135,6 @@ describe("a run's own effort", () => {
     );
     await operator.dispatch({ kind: "abort", commandId: "a1" });
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("cancelled");
-    fixture.pace(0);
     await operator.dispatch({ kind: "prompt", text: "after", commandId: "c3" });
     expect(texts(await untilTerminal(events))).toEqual(["Echo: after"]);
     expect(sent(fixture)).toEqual([
@@ -2163,11 +2163,31 @@ describe("a run's own effort", () => {
   test("an effort the bound model does not offer is refused with nothing recorded or sent", async () => {
     const { fixture, transcripts, operator } = await effortSetup();
     const before = transcripts.commits.length;
+    // Refused before the credential is even read.
+    const reads = spyOn(FileCredentialStore.prototype, "read");
+    cleanup.push(() => reads.mockRestore());
     const unsupported = { effort: "max" } as unknown as { effort: "high" };
     expect(
       await operator.dispatch({ kind: "prompt", text: "x", commandId: "c1" }, unsupported),
     ).toMatchObject({ kind: "rejected", reason: "this brain model takes no such effort" });
+    expect(reads).not.toHaveBeenCalled();
     expect(transcripts.commits).toHaveLength(before);
     expect(fixture.requests).toEqual([]);
+  });
+
+  test("each dispatch keeps the effort it was given, even if the caller changes the context later", async () => {
+    const { fixture, operator } = await effortSetup();
+    const events = await subscribe(operator);
+    const context: { effort: "high" | "low" } = { effort: "high" };
+    const first = operator.dispatch({ kind: "prompt", text: "one", commandId: "c1" }, context);
+    context.effort = "low";
+    const second = operator.dispatch({ kind: "prompt", text: "two", commandId: "c2" }, context);
+    await Promise.all([first, second]);
+    await untilTerminal(events);
+    await untilTerminal(events);
+    expect(fixture.requests.map((r) => [r.lastUserText, r.reasoningEffort])).toEqual([
+      ["one", "high"],
+      ["two", "low"],
+    ]);
   });
 });

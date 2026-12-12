@@ -801,9 +801,9 @@ class BrainOperator implements OperatorContract {
     } else {
       // One action at a time, so two prompts cannot both find the agent idle.
       const epoch = this.#aborts;
-      result = this.#dispatching.then(() =>
-        this.#attempt(action, epoch, context?.tools, context?.effort),
-      );
+      // Read now: a caller that reuses or changes the context later cannot change this dispatch.
+      const { tools, effort } = context ?? {};
+      result = this.#dispatching.then(() => this.#attempt(action, epoch, tools, effort));
       this.#dispatching = result.catch(() => undefined);
     }
     this.#results.set(action.commandId, result);
@@ -1044,7 +1044,11 @@ class BrainOperator implements OperatorContract {
     return true;
   }
 
-  /** Hands a recorded run to Pi, with exactly the tools and effort its batch brought. */
+  /**
+   * Hands a recorded run to Pi, with exactly the tools and effort its batch brought. Pi notes the
+   * effort on the run's assistant messages as history for replay; no pending effort or change to
+   * the generation's default is ever recorded, so a restarted thread runs at the default.
+   */
   #begin({ messages, tools, effort }: Batch) {
     this.#agent.state.tools = tools ?? [];
     this.#runEffort = effort;
