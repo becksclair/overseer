@@ -1,0 +1,994 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { T3McpError, type CodingWorkerBinding, type CodingWorkerHost } from "@overseer/t3-operator";
+import { z } from "zod";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { Ledger } from "./ledger.ts";
+import { createControlService } from "./service.ts";
+import { resetBoundSession, startBoundSession } from "./test-support.ts";
+import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
+
+const operatorBinding = (threadGeneration: number) =>
+  ({
+    voiceSessionId: "voice-1",
+    threadGeneration,
+    contextEpoch: threadGeneration,
+    opencodeSessionId: `operator-${threadGeneration}`,
+    directory: "/project",
+    agent: "overseer",
+    providerId: "openai",
+    modelId: "gpt-5.6-terra",
+    variant: "low",
+  }) as const;
+const workerBinding: CodingWorkerBinding = {
+  projectId: "project-synthetic",
+  instanceId: "claude",
+  model: "claude-model",
+  namespace: "namespace-a",
+};
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), "overseerd-worker-lane-"));
+  const path = join(home, "ledger.sqlite");
+  const ledger = new Ledger(path);
+  const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", operatorBinding(1));
+  const scope = (threadGeneration = 1): DaemonToolScope => ({
+    sessionId: "voice-1",
+    taskId: "task-1",
+    dispatchId: "dispatch-1",
+    threadGeneration,
+    contextEpoch: threadGeneration,
+    connectionEpoch: epoch,
+    ownerId: "owner",
+  });
+  let resets = 0;
+  const reset = () => {
+    resets++;
+    resetBoundSession(
+      ledger,
+      {
+        protocolVersion: 1,
+        sessionId: "voice-1",
+        provider: "openai",
+        connectionEpoch: epoch,
+        eventId: `reset-event-${resets}`,
+        commandId: `reset-command-${resets}`,
+        source: "desktop",
+        ingestionPolicy: "eligible",
+        createdAt: "2026-12-12T10:00:00.000Z",
+        type: "SessionReset",
+        payload: { expectedThreadGeneration: resets, expectedContextEpoch: resets },
+      },
+      operatorBinding(resets + 1),
+    );
+  };
+  const calls: unknown[][] = [];
+  const fail: Partial<Record<keyof CodingWorkerHost, "ambiguous" | "definite" | "unreachable">> =
+    {};
+  /** Runs once inside the named host call, after it is recorded: a racing event. */
+  const during: Partial<Record<keyof CodingWorkerHost, () => void>> = {};
+  const state = {
+    binding: workerBinding as CodingWorkerBinding | undefined,
+    running: true,
+    /** The worker keeps running after an interrupt request. */
+    stuck: false,
+  };
+  const record =
+    <K extends keyof CodingWorkerHost>(name: K, reply: () => unknown) =>
+    async (...args: unknown[]) => {
+      calls.push([name, ...args]);
+      const event = during[name];
+      delete during[name];
+      event?.();
+      const failure = fail[name];
+      if (failure === "unreachable") throw new T3McpError(`${name} failed`, "definite", failure);
+      if (failure) throw new T3McpError(`${name} failed`, failure);
+      return reply();
+    };
+  const host = {
+    binding: async () => {
+      const event = during.binding;
+      delete during.binding;
+      event?.();
+      return state.binding;
+    },
+    launch: record("launch", () => "worker-thread"),
+    send: record("send", () => undefined),
+    read: record("read", () => ({
+      status: state.running ? "running" : "interrupted",
+      running: state.running,
+      latest: "Working on it",
+    })),
+    interrupt: record("interrupt", () => {
+      if (!state.stuck) state.running = false;
+    }),
+  } as CodingWorkerHost;
+  const lanes: ReturnType<typeof createCodingWorkerLane>[] = [];
+  const lane = async (ledgerFor = ledger) => {
+    const created = createCodingWorkerLane({ ledger: ledgerFor, host });
+    lanes.push(created);
+    await created.start();
+    return created;
+  };
+  /** A job not yet confirmed stopped, which blocks deleting its session's history. */
+  const outstanding = (from = ledger) =>
+    from.database
+      .query("SELECT 1 FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')")
+      .get() !== null;
+  const names = () => calls.map(([name]) => name);
+  return {
+    path,
+    ledger,
+    scope,
+    reset,
+    calls,
+    names,
+    fail,
+    during,
+    state,
+    lane,
+    outstanding,
+    [Symbol.dispose]() {
+      for (const created of lanes) created[Symbol.dispose]();
+      ledger.close();
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+const call = (toolCallId: string) => ({ toolCallId });
+type Started = { kind: "result"; jobId: string; status: string };
+
+test("the lane needs the full owner opt-in and T3's worker binding", async () => {
+  let incomplete = 0;
+  expect(codingWorkerTarget({}, () => incomplete++)).toBeUndefined();
+  expect(
+    codingWorkerTarget({ OVERSEER_CODING_PROJECT_ID: "project" }, () => incomplete++),
+  ).toBeUndefined();
+  expect(incomplete).toBe(1);
+  expect(
+    codingWorkerTarget(
+      {
+        OVERSEER_CODING_PROJECT_ID: "project",
+        OVERSEER_CODING_INSTANCE_ID: "claude",
+        OVERSEER_CODING_MODEL: "claude-model",
+      },
+      () => incomplete++,
+    ),
+  ).toEqual({ projectId: "project", instanceId: "claude", model: "claude-model" });
+
+  using local = fixture();
+  local.state.binding = undefined;
+  const lane = await local.lane();
+  expect(lane.bind(local.scope(), () => true)).toBeUndefined();
+  local.state.binding = workerBinding;
+  await lane.start();
+  expect(lane.bind(local.scope(), () => true)?.tools.map((t) => t.name)).toEqual([
+    "delegate_coding",
+    "coding_status",
+    "coding_steer",
+    "coding_cancel",
+  ]);
+});
+
+test("a job runs under its own ids and only its session generation can reach it", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const started = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix the synthetic fixture" },
+    call("call-1"),
+  )) as Started;
+  expect(started.status).toBe("started");
+  const { jobId } = started;
+  const launchId = `overseer-worker:${jobId}`;
+  expect(local.calls).toEqual([
+    ["launch", launchId, "Overseer coding job"],
+    ["send", "worker-thread", "Fix the synthetic fixture", `${launchId}:task`],
+  ]);
+
+  expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { status: "running", running: true, latest: "Working on it", job: "open" },
+  });
+  expect(
+    await tools.invoke("coding_steer", { jobId, message: "Run lint" }, call("call-3")),
+  ).toEqual({ kind: "result", status: "sent" });
+  expect(local.calls.at(-1)).toEqual([
+    "send",
+    "worker-thread",
+    "Run lint",
+    `overseer-worker:${jobId}:call-3`,
+  ]);
+
+  // The model cannot widen the request, and another generation or a stale run reaches nothing.
+  for (const args of [
+    { task: "x", projectId: "other" },
+    { task: "x", model: "other" },
+    { task: " " },
+  ])
+    expect(await tools.invoke("delegate_coding", args, call("call-4"))).toMatchObject({
+      kind: "denied",
+    });
+  const later = lane.bind(local.scope(2), () => true)!;
+  for (const name of ["coding_status", "coding_steer", "coding_cancel"])
+    expect(
+      await later.invoke(
+        name,
+        name === "coding_steer" ? { jobId, message: "x" } : { jobId },
+        call("call-5"),
+      ),
+    ).toMatchObject({
+      kind: "denied",
+    });
+  const stale = lane.bind(local.scope(), () => false)!;
+  expect(await stale.invoke("coding_cancel", { jobId }, call("call-6"))).toMatchObject({
+    kind: "denied",
+  });
+  expect(local.calls).toHaveLength(4);
+
+  expect(await tools.invoke("coding_cancel", { jobId }, call("call-7"))).toEqual({
+    kind: "result",
+    status: "stopped",
+  });
+  expect(local.calls.slice(-2)).toEqual([
+    ["interrupt", "worker-thread", `${launchId}:cancel`],
+    ["read", "worker-thread"],
+  ]);
+  expect(
+    await tools.invoke("coding_steer", { jobId, message: "More" }, call("call-8")),
+  ).toMatchObject({ kind: "denied" });
+  expect(local.outstanding()).toBe(false);
+});
+
+test("a failed launch sends nothing, and a refused task stops the new worker", async () => {
+  for (const failure of ["definite", "ambiguous"] as const) {
+    using local = fixture();
+    local.fail.launch = failure;
+    const tools = (await local.lane()).bind(local.scope(), () => true)!;
+    expect(await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"))).toMatchObject(
+      { kind: "denied" },
+    );
+    expect(local.names()).toEqual(["launch"]);
+    expect(local.outstanding()).toBe(false);
+  }
+  using local = fixture();
+  local.fail.send = "definite";
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  expect(await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"))).toMatchObject({
+    kind: "denied",
+  });
+  expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
+  expect(local.outstanding()).toBe(false);
+});
+
+test("an unconfirmed send is replayed under its id after a restart with the same binding", async () => {
+  using local = fixture();
+  local.fail.send = "ambiguous";
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const { jobId, status } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  expect(status).toBe("unconfirmed");
+  expect(
+    await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2")),
+  ).toEqual({ kind: "denied", reason: "The previous instruction is not confirmed" });
+  // The refused steer never sent its own message.
+  expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
+  expect(local.outstanding()).toBe(true);
+
+  local.fail.send = undefined;
+  local.calls.length = 0;
+  const reopened = new Ledger(local.path);
+  try {
+    await local.lane(reopened);
+    expect(local.calls).toEqual([
+      ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
+    ]);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("a changed worker binding never replays and leaves the job for the owner in T3", async () => {
+  for (const changed of [
+    { namespace: "namespace-b" },
+    { model: "other-model" },
+    { projectId: "other-project" },
+  ]) {
+    using local = fixture();
+    local.fail.send = "ambiguous";
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    local.fail.send = undefined;
+    local.state.binding = { ...workerBinding, ...changed };
+    await lane.start();
+    expect(local.names()).toEqual(["launch", "send"]);
+    expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
+      kind: "untrusted",
+      source: "coding-worker",
+      data: { job: "manual", earlierInstruction: "unknown" },
+    });
+    expect(await tools.invoke("coding_cancel", { jobId }, call("call-3"))).toEqual({
+      kind: "result",
+      status: "manual",
+    });
+    // A manual job's thread is not read either.
+    expect(local.names()).toEqual(["launch", "send"]);
+    expect(local.outstanding()).toBe(false);
+  }
+});
+
+test("status reads a job only under its own binding, even with nothing pending", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const started = async (id: string) =>
+    ((await tools.invoke("delegate_coding", { task: "Fix it" }, call(id))) as Started).jobId;
+  const open = await started("call-1");
+  const settled = await started("call-2");
+  await tools.invoke("coding_cancel", { jobId: settled }, call("call-3"));
+  const reads = () => local.names().filter((name) => name === "read").length;
+  const before = reads();
+
+  // An outage is transient: no content and no state change.
+  local.state.binding = undefined;
+  expect(await tools.invoke("coding_status", { jobId: open }, call("call-4"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { job: "open" },
+  });
+  // A changed target: the open job is left to the owner in T3 and the settled one stays stopped,
+  // and neither thread is read, stopped or sent to.
+  local.state.binding = { ...workerBinding, projectId: "other-project" };
+  const interrupts = local.names().filter((name) => name === "interrupt").length;
+  expect(await tools.invoke("coding_status", { jobId: open }, call("call-5"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { job: "manual" },
+  });
+  expect(await tools.invoke("coding_status", { jobId: settled }, call("call-6"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { job: "stopped" },
+  });
+  expect(reads()).toBe(before);
+  expect(local.names().filter((name) => name === "interrupt")).toHaveLength(interrupts);
+  expect(local.names().filter((name) => name === "send")).toHaveLength(2);
+});
+
+test("a stop waits for T3 and stays pending until it confirms", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  local.state.binding = undefined;
+  expect(await tools.invoke("coding_cancel", { jobId }, call("call-2"))).toEqual({
+    kind: "result",
+    status: "stopping",
+  });
+  local.state.binding = workerBinding;
+  local.fail.interrupt = "ambiguous";
+  await lane.start();
+  expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toMatchObject({
+    data: { job: "stopping" },
+  });
+  expect(local.outstanding()).toBe(true);
+  // T3 accepts the stop, but the run has not ended yet.
+  local.fail.interrupt = undefined;
+  local.state.stuck = true;
+  await lane.start();
+  expect(await tools.invoke("coding_status", { jobId }, call("call-4"))).toMatchObject({
+    data: { job: "stopping", running: true },
+  });
+  expect(local.outstanding()).toBe(true);
+  local.state.stuck = false;
+  await lane.start();
+  expect(await tools.invoke("coding_status", { jobId }, call("call-5"))).toMatchObject({
+    data: { job: "stopped", running: false },
+  });
+  expect(local.outstanding()).toBe(false);
+  // Each sweep and each status on a stopping job retries the stop.
+  expect(local.names().filter((name) => name === "interrupt")).toHaveLength(5);
+});
+
+test("a refused read neither confirms a stop nor reaches the model", async () => {
+  using local = fixture();
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  local.fail.read = "definite";
+  expect(await tools.invoke("coding_cancel", { jobId }, call("call-2"))).toEqual({
+    kind: "result",
+    status: "stopping",
+  });
+  expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { job: "stopping" },
+  });
+  expect(local.outstanding()).toBe(true);
+});
+
+test("a sign-in during a replay or a stop leaves the worker unread and the job with T3", async () => {
+  for (const during of ["send", "interrupt"] as const) {
+    using local = fixture();
+    local.fail.send = "ambiguous";
+    const tools = (await local.lane()).bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    local.fail.send = undefined;
+    local.during[during] = () => {
+      local.state.binding = { ...workerBinding, namespace: "namespace-b" };
+    };
+    const tool = during === "send" ? "coding_status" : "coding_cancel";
+    const result = await tools.invoke(tool, { jobId }, call("call-2"));
+    expect(local.names()).not.toContain("read");
+    expect(local.outstanding()).toBe(false);
+    if (tool === "coding_status")
+      expect(result).toEqual({
+        kind: "untrusted",
+        source: "coding-worker",
+        data: { job: "manual" },
+      });
+    else expect(result).toEqual({ kind: "result", status: "manual" });
+  }
+});
+
+test("a sign-in after a confirmed stop leaves the job stopped and unread", async () => {
+  using local = fixture();
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  expect(await tools.invoke("coding_cancel", { jobId }, call("call-2"))).toMatchObject({
+    status: "stopped",
+  });
+  const reads = local.names().filter((name) => name === "read").length;
+  // T3's binding changes after status has checked it, before the read.
+  local.during.binding = () => {
+    local.during.binding = () => {
+      local.state.binding = { ...workerBinding, namespace: "namespace-b" };
+    };
+  };
+  expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toEqual({
+    kind: "untrusted",
+    source: "coding-worker",
+    data: { job: "stopped" },
+  });
+  expect(local.names().filter((name) => name === "read")).toHaveLength(reads);
+});
+
+test("without the opt-in, outstanding jobs are handed to T3 untouched", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  local.fail.send = "ambiguous";
+  const tools = lane.bind(local.scope(), () => true)!;
+  await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"));
+  local.fail.send = undefined;
+  await tools.invoke("delegate_coding", { task: "Fix that" }, call("call-2"));
+  local.state.stuck = true;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix more" },
+    call("call-3"),
+  )) as Started;
+  await tools.invoke("coding_cancel", { jobId }, call("call-4"));
+  local.ledger.database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+       instance_id, model, state, created_at)
+     SELECT 'lost', session_id, thread_generation, namespace, project_id, instance_id, model,
+       'launching', created_at FROM coding_worker_jobs LIMIT 1`,
+  );
+  lane[Symbol.dispose]();
+  const calls = local.calls.length;
+  releaseCodingWorkers(local.ledger);
+  expect(local.calls).toHaveLength(calls);
+  expect(local.outstanding()).toBe(false);
+  expect(
+    local.ledger.database
+      .query<[string, null, number], []>(
+        "SELECT state, send_id, delivery_unknown FROM coding_worker_jobs ORDER BY state, delivery_unknown",
+      )
+      .values(),
+  ).toEqual([
+    ["manual", null, 0],
+    ["manual", null, 0],
+    ["manual", null, 1],
+    ["stopped", null, 0],
+  ]);
+  expect(() =>
+    local.ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    }),
+  ).not.toThrow();
+});
+
+test("a reset stops the previous generation's jobs, retrying until T3 confirms", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  local.reset();
+  local.fail.interrupt = "ambiguous";
+  await lane.start();
+  expect(local.calls.at(-1)).toEqual([
+    "interrupt",
+    "worker-thread",
+    `overseer-worker:${jobId}:cancel`,
+  ]);
+  expect(local.outstanding()).toBe(true);
+  local.fail.interrupt = undefined;
+  await lane.start();
+  expect(local.outstanding()).toBe(false);
+});
+
+test("a reset racing a launch or a steer sends nothing to the old generation's worker", async () => {
+  {
+    using local = fixture();
+    let current = true;
+    const tools = (await local.lane()).bind(local.scope(), () => current)!;
+    local.during.launch = () => {
+      local.reset();
+      current = false;
+    };
+    expect(await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"))).toMatchObject(
+      { kind: "denied" },
+    );
+    // The worker never got its task, so it is left idle without a stop.
+    expect(local.names()).toEqual(["launch"]);
+    expect(local.outstanding()).toBe(false);
+  }
+  {
+    using local = fixture();
+    let current = true;
+    const tools = (await local.lane()).bind(local.scope(), () => current)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    // Reset lands after the steer was admitted but before its message goes out.
+    local.state.binding = new Proxy(workerBinding, {
+      get(target, key, receiver) {
+        if (key === "namespace" && current) {
+          local.reset();
+          current = false;
+        }
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(
+      await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2")),
+    ).toMatchObject({ kind: "denied" });
+    expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
+  }
+});
+
+test("a launch lost before its receipt is closed with its task unsent after a restart", async () => {
+  using local = fixture();
+  local.ledger.database
+    .query(
+      `INSERT INTO coding_worker_jobs
+        (job_id, session_id, thread_generation, namespace, project_id, instance_id, model,
+         state, send_id, send_text, created_at)
+       VALUES ('00000000-0000-4000-8000-000000000001', 'voice-1', 1, 'namespace-a',
+         'project-synthetic', 'claude', 'claude-model', 'launching', 'launch:task', 'Fix it', 0)`,
+    )
+    .run();
+  expect(local.outstanding()).toBe(true);
+  local.ledger.close();
+  const reopened = new Ledger(local.path);
+  try {
+    await local.lane(reopened);
+    expect(local.calls).toEqual([]);
+    expect(local.outstanding(reopened)).toBe(false);
+    expect(
+      reopened.database.query("SELECT state, send_id, send_text FROM coding_worker_jobs").all(),
+    ).toEqual([{ state: "stopped", send_id: null, send_text: null }]);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("new work whose authority ends at the send boundary is dropped unsent", async () => {
+  {
+    using local = fixture();
+    const lane = await local.lane();
+    const aborted = new AbortController();
+    const tools = lane.bind(local.scope(), () => true)!;
+    // The task's own binding read is the last await before its send.
+    local.during.launch = () => {
+      local.during.binding = () => aborted.abort();
+    };
+    expect(
+      await tools.invoke(
+        "delegate_coding",
+        { task: "Fix it" },
+        { toolCallId: "call-1", signal: aborted.signal },
+      ),
+    ).toMatchObject({ kind: "denied" });
+    expect(local.names()).toEqual(["launch"]);
+    await lane.start();
+    expect(local.names()).toEqual(["launch"]);
+  }
+  {
+    using local = fixture();
+    const lane = await local.lane();
+    let owner = true;
+    const tools = lane.bind(local.scope(), () => owner)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    local.during.binding = () => {
+      owner = false;
+    };
+    expect(
+      await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2")),
+    ).toMatchObject({ kind: "denied" });
+    await lane.start();
+    expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
+  }
+});
+
+test("a closed lane starts no host call and leaves an in-flight send recoverable", async () => {
+  {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.during.launch = () => {
+      local.during.binding = () => lane[Symbol.dispose]();
+    };
+    expect(await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"))).toMatchObject(
+      { kind: "denied" },
+    );
+    expect(local.names()).toEqual(["launch"]);
+    expect(await tools.invoke("delegate_coding", { task: "Again" }, call("call-2"))).toMatchObject({
+      kind: "denied",
+    });
+    expect(local.names()).toEqual(["launch"]);
+  }
+  {
+    // Shutdown closes the ledger while a sweep waits on T3; the sweep must not touch it.
+    using local = fixture();
+    const lane = await local.lane();
+    local.during.binding = () => {
+      lane[Symbol.dispose]();
+      local.ledger.close();
+    };
+    await lane.start();
+  }
+  {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.during.send = () => lane[Symbol.dispose]();
+    expect(await tools.invoke("delegate_coding", { task: "Fix it" }, call("call-1"))).toMatchObject(
+      { kind: "denied" },
+    );
+    const [, , , sendId] = local.calls.find(([name]) => name === "send")!;
+    local.calls.length = 0;
+    local.ledger.close();
+    const reopened = new Ledger(local.path);
+    try {
+      await local.lane(reopened);
+      expect(local.calls).toEqual([["send", "worker-thread", "Fix it", sendId]]);
+    } finally {
+      reopened.close();
+    }
+  }
+});
+
+test("fresh work revoked while T3 is offline or the lane closes is never sent after reopen", async () => {
+  for (const interrupt of ["offline", "dispose"] as const) {
+    for (const work of ["task", "steer"] as const) {
+      using local = fixture();
+      const lane = await local.lane();
+      let owner = true;
+      const tools = lane.bind(local.scope(), () => owner)!;
+      let jobId: string | undefined;
+      if (work === "steer")
+        ({ jobId } = (await tools.invoke(
+          "delegate_coding",
+          { task: "Fix it" },
+          call("call-1"),
+        )) as Started);
+      // The last binding read before the send: T3 goes offline and the request is revoked, or
+      // the daemon shuts the lane down.
+      const revoke = () => {
+        if (interrupt === "offline") {
+          owner = false;
+          local.state.binding = undefined;
+        } else lane[Symbol.dispose]();
+      };
+      if (work === "task") local.during.launch = () => (local.during.binding = revoke);
+      else local.during.binding = revoke;
+      expect(
+        await (work === "task"
+          ? tools.invoke("delegate_coding", { task: "Fix it" }, call("call-2"))
+          : tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2"))),
+      ).toMatchObject({ kind: "denied" });
+      const sends = () => local.calls.filter(([name]) => name === "send").length;
+      const before = sends();
+      local.state.binding = workerBinding;
+      local.ledger.close();
+      const reopened = new Ledger(local.path);
+      try {
+        await local.lane(reopened);
+        expect(sends()).toBe(before);
+        expect(local.outstanding(reopened)).toBe(work === "steer");
+      } finally {
+        reopened.close();
+      }
+    }
+  }
+});
+
+test("an outstanding job blocks deleting its history but never Reset", async () => {
+  using local = fixture();
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  const preview = () =>
+    local.ledger.createDeletionPreview("actor-1", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+  expect(preview).toThrow("outstanding coding job");
+  expect(local.ledger.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
+    hasOutstandingWork: false,
+  });
+  await tools.invoke("coding_cancel", { jobId }, call("call-2"));
+  expect(preview).not.toThrow();
+});
+
+test("an unreachable T3 during a replay keeps the earlier send pending", async () => {
+  using local = fixture();
+  local.fail.send = "ambiguous";
+  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  local.fail.send = "unreachable";
+  expect(
+    await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2")),
+  ).toEqual({ kind: "denied", reason: "The previous instruction is not confirmed" });
+  local.fail.send = undefined;
+  expect(
+    await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-3")),
+  ).toEqual({ kind: "result", status: "sent" });
+  expect(
+    local.calls.filter(([name]) => name === "send").map(([, , text, id]) => [text, id]),
+  ).toEqual([
+    ["Fix it", `overseer-worker:${jobId}:task`],
+    ["Fix it", `overseer-worker:${jobId}:task`],
+    ["Fix it", `overseer-worker:${jobId}:task`],
+    ["Then lint", `overseer-worker:${jobId}:call-3`],
+  ]);
+});
+
+test("a sweep hands an open job to T3 once its binding changes", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("call-1"),
+  )) as Started;
+  local.state.binding = { ...workerBinding, namespace: "namespace-b" };
+  await lane.start();
+  expect(local.outstanding()).toBe(false);
+  expect(local.names()).toEqual(["launch", "send"]);
+  local.state.binding = { ...workerBinding };
+  expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toMatchObject({
+    data: { job: "manual" },
+  });
+});
+
+test("status settles a stopping job and reads only under the binding it ends with", async () => {
+  {
+    using local = fixture();
+    const tools = (await local.lane()).bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    local.state.stuck = true;
+    expect(await tools.invoke("coding_cancel", { jobId }, call("call-2"))).toMatchObject({
+      status: "stopping",
+    });
+    local.state.stuck = false;
+    expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toMatchObject({
+      data: { job: "stopped", running: false },
+    });
+    expect(local.outstanding()).toBe(false);
+  }
+  {
+    using local = fixture();
+    local.fail.send = "ambiguous";
+    const tools = (await local.lane()).bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("call-1"),
+    )) as Started;
+    // T3 goes away between status's own binding check and the replay's.
+    local.during.binding = () => {
+      local.during.binding = () => {
+        local.state.binding = undefined;
+      };
+    };
+    expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
+      kind: "untrusted",
+      source: "coding-worker",
+      data: { job: "open", lastInstruction: "unconfirmed" },
+    });
+    expect(local.names()).not.toContain("read");
+  }
+});
+
+test("Control offers coding workers only to the desktop owner's typed task on Brain", async () => {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const deviceId = crypto.randomUUID();
+  const enrollment = ledger.createAndroidEnrollmentTicket({
+    origin: "https://fixture.invalid",
+    displayName: "Fixture",
+  });
+  ledger.enrollAndroidDevice({
+    ticket: JSON.parse(enrollment.payload).ticket,
+    deviceId,
+    credential: "a".repeat(43),
+    displayName: "Fixture",
+  });
+  const scopes = new Map<string, DaemonToolScope>();
+  const sockets: WebSocket[] = [];
+  const service = createControlService({
+    ledger,
+    authenticate: (request) =>
+      request.headers.has("x-fixture-device") ? { kind: "device", deviceId } : { kind: "admin" },
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    afterCommit(command, _result, scope) {
+      if (scope) scopes.set(command.sessionId, scope);
+    },
+    activeToolDispatch: (sessionId) => scopes.get(sessionId),
+    codingWorkers: {
+      bind: () => ({
+        tools: [
+          { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },
+        ],
+        invoke: async () => ({ kind: "result" }),
+      }),
+    },
+    // A plugin cannot shadow a lane tool.
+    portableRead: {
+      bind: () => ({
+        tools: [
+          { name: "coding_cancel", description: "Collision", inputSchema: z.strictObject({}) },
+        ],
+        async invoke() {
+          throw new Error("Portable read shadowed the lane");
+        },
+      }),
+    },
+  });
+  async function connect(sessionId: string, owner: "desktop" | "android") {
+    const Socket = WebSocket as unknown as new (
+      url: string,
+      options: Bun.WebSocketOptions,
+    ) => WebSocket;
+    const socket = new Socket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: owner === "android" ? { "x-fixture-device": "yes" } : {},
+    });
+    sockets.push(socket);
+    const ready = Promise.withResolvers<number>();
+    const committed = Promise.withResolvers<void>();
+    socket.addEventListener("open", () =>
+      socket.send(JSON.stringify({ type: "start", sessionId, provider: "openai", owner })),
+    );
+    socket.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data));
+      if (message.type === "session") ready.resolve(message.connectionEpoch);
+      if (message.type === "command") committed.resolve();
+      if (message.type === "error") {
+        ready.reject(new Error(JSON.stringify(message.error)));
+        committed.reject(new Error(JSON.stringify(message.error)));
+      }
+    });
+    const connectionEpoch = await ready.promise;
+    socket.send(
+      JSON.stringify({
+        protocolVersion: 1,
+        sessionId,
+        provider: "openai",
+        connectionEpoch,
+        eventId: `event-${sessionId}`,
+        commandId: `command-${sessionId}`,
+        taskId: `task-${sessionId}`,
+        source: owner,
+        ingestionPolicy: "eligible",
+        createdAt: new Date().toISOString(),
+        type: "TaskSteer",
+        payload: { instruction: "Fix the synthetic fixture" },
+      }),
+    );
+    await committed.promise;
+  }
+  const laneTools = (sessionId: string, trigger: "user" | "read-only" = "user") =>
+    service
+      .bindOperatorTools(scopes.get(sessionId)!, trigger, Promise.resolve(true), () => true)!
+      .tools.map(({ name }) => name)
+      .filter((name) => name.startsWith("delegate_") || name.startsWith("coding_"));
+  try {
+    await connect("fixture-device", "android");
+    expect(laneTools("fixture-device")).toEqual([]);
+    ledger.transitionTaskDispatch("command-fixture-device", "pending", "completed");
+
+    ledger.operatorDriver = "t3";
+    await connect("fixture-t3", "desktop");
+    expect(laneTools("fixture-t3")).toEqual([]);
+    ledger.transitionTaskDispatch("command-fixture-t3", "pending", "completed");
+    ledger.operatorDriver = "brain";
+
+    await connect("fixture-admin", "desktop");
+    expect(laneTools("fixture-admin", "read-only")).toEqual([]);
+    expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+  } finally {
+    for (const socket of sockets) socket.close();
+    await service.close();
+    ledger.close();
+  }
+});
+
+test("schema 52 adds coding worker jobs to an existing ledger", () => {
+  using local = fixture();
+  local.ledger.database.exec(
+    "DROP INDEX coding_worker_jobs_outstanding; DROP TABLE coding_worker_jobs; PRAGMA user_version = 51",
+  );
+  local.ledger.close();
+  const upgraded = new Ledger(local.path);
+  try {
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
+    expect(upgraded.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
+      sessionId: "voice-1",
+      hasOutstandingWork: false,
+    });
+  } finally {
+    upgraded.close();
+  }
+});

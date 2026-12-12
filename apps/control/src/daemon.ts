@@ -26,6 +26,7 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener, StartupError } from "./daemon-config.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
@@ -272,6 +273,18 @@ async function startDaemon(
   const hindsight = configureHindsight(ledger.database, process.env, (message) =>
     console.error("Hindsight configuration", message),
   );
+  const codingTarget = codingWorkerTarget(process.env, () =>
+    console.error("Coding workers need OVERSEER_CODING_PROJECT_ID, _INSTANCE_ID and _MODEL"),
+  );
+  const codingWorkers =
+    codingTarget &&
+    createCodingWorkerLane({
+      ledger,
+      host: t3Operators.codingWorkerHost(codingTarget),
+      onError: (error) => console.error("Coding worker lane", errorMessage(error)),
+    });
+  if (codingWorkers) void codingWorkers.start();
+  else releaseCodingWorkers(ledger);
   // T3 stays the default. New generations are pinned to the selected driver; the brain runs only
   // when the daemon also has its credential.
   ledger.operatorDriver = operatorDriver;
@@ -454,6 +467,7 @@ async function startDaemon(
     triageWatchEvent: createWatchTriage(decisions),
     hindsight,
     obsidianRead: () => obsidian,
+    codingWorkers,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
       ledger.database,
@@ -555,6 +569,7 @@ async function startDaemon(
   return async () => {
     closing = true;
     obsidian?.[Symbol.dispose]();
+    codingWorkers?.[Symbol.dispose]();
     try {
       await stopHindsight();
     } finally {

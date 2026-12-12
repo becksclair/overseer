@@ -11,6 +11,7 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
+import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import {
   obsidianFindNotesToolName,
   obsidianReadNoteToolName,
@@ -210,6 +211,8 @@ export type ControlServiceOptions = {
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
+  /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
+  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2998,6 +3001,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
             options.googleDriveRead?.bind(expected, desktopBrainCurrent),
+            options.codingWorkers?.bind(expected, desktopBrainCurrent),
           ]
         : [];
       const offered = options.portableRead?.bind({ isCurrent });
@@ -3005,6 +3009,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ({ name }) =>
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
+          workerLaneToolNames.includes(name) ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||

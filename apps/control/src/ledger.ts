@@ -115,6 +115,7 @@ import {
   writeOperatorDriverOverride,
 } from "./operator-driver-override.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
+import { migrateCodingWorkerJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   isDaemonApprovalId,
@@ -1149,6 +1150,11 @@ export class Ledger {
       this.transaction(() => {
         migrateWatchRules(this.database);
         this.database.exec("PRAGMA user_version = 51");
+      });
+    if (version < 52)
+      this.transaction(() => {
+        migrateCodingWorkerJobs(this.database);
+        this.database.exec("PRAGMA user_version = 52");
       });
   }
 
@@ -3069,8 +3075,10 @@ export class Ledger {
     const request = deletionPreviewRequestSchema.parse(input);
     return this.transaction(() => {
       const snapshot = this.deletionSnapshotInside(request.scope, androidDeviceId);
-      for (const session of snapshot.sessions)
+      for (const session of snapshot.sessions) {
         this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
+        this.assertNoCodingWorkersInside(session.session_id);
+      }
       const now = Date.now();
       const token = randomBytes(32).toString("base64url");
       const expiresAt = now + DELETION_PREVIEW_TTL_MS;
@@ -3149,8 +3157,10 @@ export class Ledger {
         throw new Error("Deletion session generation changed");
       if (snapshot.targetFingerprint !== preview.target_fingerprint)
         throw new Error("Deletion thread target set changed");
-      for (const session of snapshot.sessions)
+      for (const session of snapshot.sessions) {
         this.assertSessionLifecycleIdleInside(session.session_id, "History deletion");
+        this.assertNoCodingWorkersInside(session.session_id);
+      }
 
       const deletionOperationId = randomUUID();
       const now = new Date().toISOString();
@@ -6512,6 +6522,21 @@ export class Ledger {
       `)
       .get();
     if (frozen) throw new Error(`History is frozen for delete-all ${frozen.deletion_operation_id}`);
+  }
+
+  /**
+   * A coding job not yet confirmed stopped keeps its session's history, which holds the only
+   * record of its worker. Reset stays allowed, since Reset is what stops the job.
+   */
+  private assertNoCodingWorkersInside(sessionId: string): void {
+    const outstanding = this.database
+      .query<{ found: number }, [string]>(`
+        SELECT 1 AS found FROM coding_worker_jobs
+        WHERE session_id = ? AND state IN ('launching', 'open', 'cancelling') LIMIT 1
+      `)
+      .get(sessionId);
+    if (outstanding !== null)
+      throw new Error("History deletion is blocked by an outstanding coding job");
   }
 
   private assertSessionLifecycleIdleInside(sessionId: string, action: string): void {
