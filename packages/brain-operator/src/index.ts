@@ -28,6 +28,7 @@ import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { cleanupSessionResources } from "@earendil-works/pi-ai/session-resources";
 import {
+  currentModelToolName,
   idleAbortEventId,
   OperatorBackendError,
   OperatorUnavailableError,
@@ -47,6 +48,7 @@ import {
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import { FileCredentialStore } from "./credential-store.ts";
+import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
 import {
   OLLAMA_CLOUD_BASE_URL,
@@ -1028,10 +1030,10 @@ class BrainOperator implements OperatorContract {
         }
         // Converted before admission, so a binding Pi cannot take is refused with nothing recorded.
         // A steer joins a run that already has its tools, so only a prompt that starts one brings any.
-        let runTools: AgentTool[] = [];
+        let runTools: Batch["tools"];
         if (tools && action.delivery !== "steer" && this.#nonce) {
           try {
-            runTools = agentTools(tools, this.#nonce);
+            runTools = agentTools(tools, this.#nonce, !ROUTINE_THREAD.test(this.target.threadId));
           } catch {
             return { kind: "rejected", commandId, reason: "the brain could not take these tools" };
           }
@@ -1109,7 +1111,8 @@ class BrainOperator implements OperatorContract {
    * the generation's default is ever recorded, so a restarted thread runs at the default.
    */
   #begin({ messages, tools, effort }: Batch) {
-    this.#agent.state.tools = tools ?? [];
+    this.#agent.state.tools = tools?.definitions ?? [];
+    this.#agent.onPayload = tools?.onPayload;
     this.#runEffort = effort;
     this.#agent.state.thinkingLevel = effort ?? this.#defaultEffort;
     this.#running = true;
@@ -1133,6 +1136,7 @@ class BrainOperator implements OperatorContract {
     this.#piRun = false;
     // A dispatch's tools and effort end with its run.
     this.#agent.state.tools = [];
+    this.#agent.onPayload = undefined;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
     this.#runEffort = undefined;
@@ -1399,7 +1403,7 @@ class BrainOperator implements OperatorContract {
 /** Prompts that start one run together, and the tools that run may call. */
 type Batch = {
   messages: AgentMessage[];
-  tools?: AgentTool[];
+  tools?: ReturnType<typeof agentTools>;
   /** The host's effort for this run; without one it runs at the generation's default. */
   effort?: OperatorDispatchContext["effort"];
 };
@@ -1465,8 +1469,17 @@ export function firstPrivateRead(records: Iterable<{ sequence: number; payload: 
 }
 
 /** Pi's view of a dispatch's tools. Failures reach the model without their text. */
-function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
-  return binding.tools.map(({ name, description, inputSchema, validateRawArguments }) => {
+function agentTools(binding: OperatorToolBinding, nonce: string, foreground: boolean) {
+  // A queued batch gets its own closure. Pi snapshots onPayload with the tools when the run starts.
+  let observed: ReturnType<typeof requestedModel>;
+  const onPayload: Agent["onPayload"] =
+    foreground && binding.tools.some((t) => t.name === currentModelToolName)
+      ? (body, model) => {
+          observed = requestedModel(body, model.id);
+        }
+      : undefined;
+  const definitions = binding.tools.map((tool) => {
+    const { name, description, inputSchema, validateRawArguments } = tool;
     // What the model sends is parsed as input, so defaulted fields stay optional.
     const parameters: Record<string, unknown> = inputSchema.toJSONSchema({ io: "input" });
     delete parameters.$schema;
@@ -1485,7 +1498,11 @@ function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
       replay: "never",
       execute: async (toolCallId, args, signal) => {
         try {
-          const call = { toolCallId, ...(signal && { signal }) };
+          const call = {
+            toolCallId,
+            ...(signal && { signal }),
+            ...(name === currentModelToolName && observed && { requestedModel: observed }),
+          };
           return toolResult(await abortable(() => binding.invoke(name, args, call), signal), nonce);
         } catch {
           // Includes a result that cannot be serialized: no failure's own text reaches the model.
@@ -1494,6 +1511,7 @@ function agentTools(binding: OperatorToolBinding, nonce: string): AgentTool[] {
       },
     } satisfies AgentTool;
   });
+  return { definitions, onPayload };
 }
 
 /**

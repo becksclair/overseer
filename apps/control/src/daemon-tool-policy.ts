@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
+  currentModelToolName,
   operatorAvailabilitySchema,
+  requestedModelSchema,
   type OperatorAvailability,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
@@ -28,6 +30,14 @@ const listReminders = {
     "List a bounded view of scheduled, paused, and unread reminders for the current owner.",
   risk: "read-only",
   inputSchema: z.strictObject({}),
+} as const;
+const getCurrentModel = {
+  name: currentModelToolName,
+  description:
+    "Read the model ID and reasoning effort Overseer requested for this turn. Unspecified means the request omitted effort. The provider's internal choices are unknown.",
+  risk: "read-only",
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true,
 } as const;
 const listRoutines = {
   name: "list_routines",
@@ -65,6 +75,7 @@ export const daemonPolicyToolNames: readonly string[] = [
   removeWatchRule.name,
   listReminders.name,
   listRoutines.name,
+  getCurrentModel.name,
   getCallWeather.name,
   getDaemonHealth.name,
 ];
@@ -105,6 +116,20 @@ export class DaemonToolPolicy {
   private isLiveOwner(scope: DaemonToolScope): boolean {
     // actionSession checks the current Android enrollment as well as release and handoff.
     return this.ledger.actionSession(scope.sessionId)?.epoch === scope.connectionEpoch;
+  }
+
+  /** Only the service's desktop Brain registry offers this read. No fallback to saved settings. */
+  bindCurrentModelRead(): OperatorToolBinding {
+    return {
+      tools: [getCurrentModel],
+      invoke: async (name, args, call) => {
+        if (name !== getCurrentModel.name || !getCurrentModel.inputSchema.safeParse(args).success)
+          return { kind: "denied", reason: "Invalid model lookup arguments" };
+        const request = requestedModelSchema.safeParse(call.requestedModel);
+        if (!request.success) return { kind: "denied", reason: "Current request unavailable" };
+        return { kind: "untrusted", source: "current-model", data: request.data };
+      },
+    };
   }
 
   /** Only the service's desktop Brain registry can establish this narrower authority. */
