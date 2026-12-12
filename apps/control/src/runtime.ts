@@ -1027,9 +1027,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         true;
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
-  const deviceContext = (sessionId: string) =>
+  const deviceContext = (sessionId: string, operator: OperatorContract) =>
     localDeviceContext(
-      service.conversationDeviceContext(sessionId),
+      service.conversationDeviceContext(sessionId, driverOf(operator.target)),
       currentSurroundings(sessionId),
     );
 
@@ -1791,7 +1791,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           answered = slot.beginSend(claimed);
           const action = promptAction(
             claimed,
-            deviceContext(claimed.sessionId),
+            deviceContext(claimed.sessionId, operator),
             attachments!,
             promptText,
           );
@@ -2251,7 +2251,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         result = await dispatchFollowup(operator, currentTask, {
           kind: "prompt",
           text: claimed.instruction,
-          deviceContext: deviceContext(claimed.sessionId),
+          deviceContext: deviceContext(claimed.sessionId, operator),
           commandId: claimed.steerId,
           ingestionPolicy: currentTask.ingestionPolicy,
           delivery: "steer",
@@ -3325,7 +3325,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         kind: "prompt",
         commandId,
         text: SEND_BACK[kind].prompt,
-        deviceContext: deviceContext(task.sessionId),
+        deviceContext: deviceContext(task.sessionId, operator),
         ingestionPolicy: task.ingestionPolicy,
         delivery: "queue",
       });

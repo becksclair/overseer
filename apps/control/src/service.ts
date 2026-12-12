@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { OperatorDriverOverride } from "./operator-driver-override.ts";
+import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
 import {
@@ -442,11 +443,18 @@ function describeConversationDevice(
   owner: SessionOwner | null,
   hasMapActions: boolean,
   intentActions = false,
+  driver?: OperatorDriver,
 ): string {
   if (owner !== "desktop" && owner !== "android")
-    return "Overseer has no current conversation device. A device action needs a connected owner.";
+    return driver === "brain"
+      ? "Overseer has no current conversation device."
+      : "Overseer has no current conversation device. A device action needs a connected owner.";
   const device =
     owner === "android" ? "Android phone" : hasMapActions ? "Mac (macOS)" : "desktop computer";
+  const identity = `Overseer conversation device: ${device}.`;
+  // A connected device can support actions that the Brain cannot call.
+  if (driver === "brain") return identity;
+
   const directions =
     hasMapActions && owner === "desktop"
       ? "For walking directions on this Mac, default to Google Maps in the browser. Use the native Apple Maps app when requested. Only send walking directions to the enrolled Android phone when explicitly asked. Report queued directions as pending. Say the notification is ready to tap only after the phone confirms posting it."
@@ -457,7 +465,7 @@ function describeConversationDevice(
   const intents = intentActions
     ? " For another Android app, ask the operator to discover its actions with find_android_intents and use run_android_intent with a matching candidate."
     : "";
-  return `Overseer conversation device: ${device}. ${directions}${nearby}${intents}${owner === "desktop" ? " Report an open only when the device confirms it." : ""}`;
+  return `${identity} ${directions}${nearby}${intents}${owner === "desktop" ? " Report an open only when the device confirms it." : ""}`;
 }
 
 // Only device-authenticated calls can bind a logical call to an Android call service.
@@ -747,13 +755,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
       },
     };
   }
-  function conversationDeviceContext(sessionId: string): string {
+  function conversationDeviceContext(sessionId: string, driver?: OperatorDriver): string {
     const owner = latestSessionOwner(ledger.database, sessionId);
     const target = sessionActionTarget(sessionId);
     return describeConversationDevice(
       owner,
       !!target?.socket && target.session.owner === owner,
       owner === "android" && target?.socket?.data.intentActions,
+      driver,
     );
   }
   async function callLocality(sessionId: string, epoch: number) {
