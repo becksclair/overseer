@@ -13939,9 +13939,11 @@ const ended = (events: { type: string }[]) =>
 
 describe("a typed task's effort choice", () => {
   // Sessions start the brain at low effort, so the static tandem matches an untouched setting.
+  // As the subagents file resolves it: the static tandem is one of the candidates.
+  const STEADY = brainTandem("steady", "low");
   const SELECTION: TaskEffortSelection = {
-    static: brainTandem("steady", "low"),
-    candidates: [brainTandem("careful", "medium"), brainTandem("deep", "high")],
+    static: STEADY,
+    candidates: [STEADY, brainTandem("careful", "medium"), brainTandem("deep", "high")],
   };
   const SESSION = "effort-session";
 
@@ -14116,13 +14118,18 @@ describe("a typed task's effort choice", () => {
         selection: {
           ...SELECTION,
           static: brainTandem("steady", "medium"),
-          candidates: [brainTandem("deep", "high")],
+          candidates: [brainTandem("steady", "medium"), brainTandem("deep", "high")],
         },
       },
     ],
     [
       "a candidate runs on another model",
-      { selection: { ...SELECTION, candidates: [brainTandem("deep", "high", "another-model")] } },
+      {
+        selection: {
+          ...SELECTION,
+          candidates: [STEADY, brainTandem("deep", "high", "another-model")],
+        },
+      },
     ],
   ] as const)("nothing is probed or picked when %s", async (_, options) => {
     const d = await daemon(options as Parameters<typeof daemon>[0]);
@@ -14269,7 +14276,17 @@ describe("a typed task's effort choice", () => {
       {
         selection: {
           static: brainTandem("deep", "high"),
-          candidates: [brainTandem("steady", "low")],
+          candidates: [brainTandem("deep", "high"), brainTandem("steady", "low")],
+        },
+      },
+    ],
+    // The static tandem is renamed to the picked name, at the default effort.
+    [
+      "renamed",
+      {
+        selection: {
+          static: brainTandem("deep", "low"),
+          candidates: [brainTandem("deep", "low"), brainTandem("careful", "medium")],
         },
       },
     ],

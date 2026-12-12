@@ -175,9 +175,10 @@ const effortOf = (model: OperatorModelSelection) =>
 
 /**
  * The picker's candidates when the option applies to this bound model, or undefined to leave it
- * inert. It applies only while the bound model and its effort are still the static tandem's, so
- * an owner who set anything else keeps it; and only when every candidate runs on that model at
- * its own effort, so a choice can change nothing but the effort.
+ * inert. As the subagents file defines it, `candidates` is the whole list and includes the static
+ * tandem. It applies only while the bound model and its effort are still the static tandem's, so
+ * an owner who set anything else keeps it; and only when there are at least two candidates, each
+ * on that model at its own effort, so a choice can change nothing but the effort.
  */
 export function applicableCandidates(
   selection: TaskEffortSelection,
@@ -186,7 +187,10 @@ export function applicableCandidates(
   const base = selection.static.model;
   if (bound.instanceId !== base.instanceId || bound.model !== base.model) return undefined;
   if (effortOf(bound) !== effortOf(base)) return undefined;
-  const candidates = [selection.static, ...selection.candidates];
+  const { candidates } = selection;
+  if (candidates.length < 2) return undefined;
+  const listed = candidates.find((candidate) => candidate.name === selection.static.name);
+  if (!listed || effortOf(listed.model) !== effortOf(base)) return undefined;
   const names = new Set(candidates.map((candidate) => candidate.name));
   const efforts = new Set(candidates.map((candidate) => effortOf(candidate.model)));
   if (names.size !== candidates.length || efforts.size !== candidates.length) return undefined;

@@ -1676,7 +1676,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               name: outcome.tandem.name,
               modelId: outcome.tandem.model.model,
               // The static tandem is stored without an effort: the generation's own stands.
-              ...(outcome.tandem !== config.selection.static && {
+              ...(outcome.tandem.name !== config.selection.static.name && {
                 effort: effortOfTandem(outcome.tandem),
               }),
             },

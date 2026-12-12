@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import type { TandemPicker } from "@overseer/provider-openai";
-import type { ResolvedTandem } from "./subagents-config.ts";
+import { DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
+import { quietPrepCandidates, type ResolvedTandem } from "./subagents-config.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -26,10 +28,18 @@ const tandem = (name: string, selection: OperatorModelSelection): ResolvedTandem
   description: `${name} tandem`,
   model: selection,
 });
+// As the subagents file resolves it: the static tandem is one of the candidates.
+const STEADY = tandem("steady", model("medium"));
 const SELECTION: TaskEffortSelection = {
-  static: tandem("steady", model("medium")),
-  candidates: [tandem("quick", model("low")), tandem("deep", model("high"))],
+  static: STEADY,
+  candidates: [STEADY, tandem("quick", model("low")), tandem("deep", model("high"))],
 };
+const fileTandem = (effort: string, description: string) => ({
+  provider: BRAIN_PROVIDER,
+  model: DEFAULT_BRAIN_MODEL,
+  effort,
+  description,
+});
 const TASK = { commandId: "command-1", sessionId: "session-1", taskId: "task-1" };
 
 function store() {
@@ -125,8 +135,37 @@ describe("applicable candidates", () => {
     ["a repeated name", [tandem("steady", model("low"))]],
     ["an effort outside the set", [tandem("max", model("xhigh"))]],
     ["no effort", [tandem("plain", model())]],
-  ])("a candidate on %s makes the whole option inert", (_, candidates) => {
+  ])("a candidate on %s makes the whole option inert", (_, others) => {
+    const candidates = [STEADY, ...others];
     expect(applicableCandidates({ ...SELECTION, candidates }, model("medium"))).toBeUndefined();
+  });
+
+  test.each([
+    [
+      "the static tandem is not listed",
+      [tandem("quick", model("low")), tandem("deep", model("high"))],
+    ],
+    [
+      "the listed static entry has another effort",
+      [tandem("steady", model("low")), tandem("deep", model("high"))],
+    ],
+    ["the static tandem is the only candidate", [STEADY]],
+  ])("inert when %s", (_, candidates) => {
+    expect(applicableCandidates({ ...SELECTION, candidates }, model("medium"))).toBeUndefined();
+  });
+
+  test("applies to the selection the subagents file resolves to", async () => {
+    const catalog = await new BrainOperatorManager({ systemPrompt: "Test." }).catalog();
+    const selection = quietPrepCandidates(
+      {
+        tandems: { steady: fileTandem("low", "Everyday"), deep: fileTandem("high", "Careful") },
+        static: "steady",
+        candidates: ["steady", "deep"],
+      },
+      catalog,
+    );
+    const bound = selection.static.model;
+    expect(applicableCandidates(selection, bound)?.map((c) => c.name)).toEqual(["steady", "deep"]);
   });
 });
 
