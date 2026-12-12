@@ -50,7 +50,8 @@ async function skillDirectory(workspace: string, name: string, write = false) {
 }
 
 async function absentOrRead(path: string) {
-  // The skills directory is resolved already, so ENOTDIR means the skill's own path is a file.
+  // ENOTDIR here means some component of the skill's path is not a directory, so no skill file
+  // is at this path.
   const stats = await lstat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
