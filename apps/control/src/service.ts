@@ -2750,12 +2750,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
                       ? daemonToolScope(command.sessionId, socket)
                       : undefined,
                   );
-              // Only a fresh approved move changes a due time, so only it re-arms the clock.
+              // Only a fresh approved move can change a due time, so only it re-arms the clock.
+              // An indeterminate one may have applied, and an extra re-arm is harmless.
               if (
                 !lookup &&
                 !result.duplicate &&
                 command.payload.decision === "approve" &&
-                result.outcome.status === "succeeded"
+                (result.outcome.status === "succeeded" || result.outcome.status === "indeterminate")
               )
                 reminders.changed();
               socket.send(JSON.stringify({ type: "command", commandId, ...result }));

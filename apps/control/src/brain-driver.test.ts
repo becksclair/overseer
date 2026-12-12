@@ -1232,7 +1232,7 @@ describe("brain driver", () => {
     }
   }, 20_000);
 
-  test("a desktop Brain task moves a one-off reminder only after the owner allows its card, re-arming the clock both ways", async () => {
+  test("a desktop Brain task moves a one-off reminder only after the owner allows its card, re-arming the clock", async () => {
     const authorization = "Bearer synthetic-move-fixture";
     const { fixture, openLedger, start } = await daemonParts(
       (request) => request.headers.get("authorization") === authorization,
@@ -1242,7 +1242,7 @@ describe("brain driver", () => {
     const now = Date.now();
     const second = (offset: number) => new Date(Math.ceil((now + offset) / 1000) * 1000);
     // Postponed past the test: the clock is armed for its old instant when the move lands.
-    const postponedFrom = second(8_000).toISOString();
+    const postponedFrom = second(12_000).toISOString();
     const { reminder: postponed } = store.create(
       { title: "Synthetic postponed", dueAt: postponedFrom, timezone: "UTC" },
       now,
@@ -1326,7 +1326,7 @@ describe("brain driver", () => {
 
       const postponedTo = second(120_000).toISOString();
       await move("postpone", postponed.id, postponedTo, 1);
-      const advancedTo = new Date(Math.ceil((Date.now() + 2_000) / 1000) * 1000).toISOString();
+      const advancedTo = new Date(Math.ceil((Date.now() + 4_000) / 1000) * 1000).toISOString();
       await move("advance", advanced.id, advancedTo, 2);
       expect(store.scheduled()).toEqual(
         expect.arrayContaining([
@@ -1336,7 +1336,9 @@ describe("brain driver", () => {
       );
 
       // The re-armed clock delivers the earlier move at its new instant, not a minute later.
-      await until(() => fired().length === 1, 6_000);
+      await until(() => fired().length === 1, 8_000);
+      // Without a re-arm the clock would first wake at the postponed reminder's old instant.
+      expect(Date.now()).toBeLessThan(Date.parse(postponedFrom));
       expect(fired()).toEqual(["Synthetic advanced"]);
       // The postponed one stays silent through its old instant.
       await until(() => Date.now() > Date.parse(postponedFrom) + 1_500, 10_000);
@@ -1349,7 +1351,7 @@ describe("brain driver", () => {
       await runtime.close();
       ledger.close();
     }
-  }, 25_000);
+  }, 30_000);
 
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
     const authorization = "Bearer first-use-fixture";
