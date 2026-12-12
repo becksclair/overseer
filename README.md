@@ -399,11 +399,11 @@ description = "Picks quotes from the conversation"
 
 - **New recipient.** Opting in sends the same conversation excerpt to Anthropic. The daemon says so on stdout at startup.
 - **An API key in its own file.** Put the key in a file named by `OVERSEER_ANTHROPIC_CREDENTIALS` as `{"anthropic": {"type": "api_key", "key": "sk-ant-api..."}}`, with the same file rules as Ollama Cloud's. Only an Anthropic API key is accepted; a Claude subscription token is refused. The variable is required, and startup checks the file and refuses the brain's or Ollama Cloud's credential file under any name. The daemon reads it again before every child, so removing it stops the next child.
-- **Fails closed.** Startup stops, and later children are refused, while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, federation settings, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG`, `PI_CACHE_RETENTION` or `BUN_CONFIG_VERBOSE_FETCH` is set; the error names only the variable. Each child sends one request with no tools, betas, prompt caching or retries, up to 2,048 output tokens; an answer that calls a tool fails the check without another request. Requests go only to the pinned endpoint and never follow a redirect. An error response is reported by status alone. The route can't be a [picked](#picked-per-check) candidate.
+- **Fails closed.** Startup stops, and later children are refused, while `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, federation settings, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_LOG`, `PI_CACHE_RETENTION` or `BUN_CONFIG_VERBOSE_FETCH` is set; the error names only the variable. Each child sends one request with no tools, betas, prompt caching or retries, up to 2,048 output tokens; an answer that calls a tool fails the check without another request. Requests go only to the pinned endpoint and never follow a redirect. An error response is reported by status alone.
 
 #### Picked per check
 
-Instead of one tandem, you can define two to four brain tandems and let OpenAI's Decisions API choose one for each check. `quietPrep.tandem` stays the default:
+OpenAI's Decisions API can pick from two to four model and effort combinations for each check. Choose one provider for the whole list (`openai-codex`, `ollama-cloud` or `anthropic`). Include the default `quietPrep.tandem` in the list. The daemon rejects mixed providers and combinations outside the selected provider's catalog.
 
 ```toml
 version = 1
@@ -428,10 +428,9 @@ picker = "decisions"
 candidates = ["quiet-fast", "quiet-deep"]
 ```
 
-- **What Decisions sees.** Each picked check sends one request to the metered Decisions API with the same bounded excerpt the child gets, plus each candidate's name and description. It is billed to `OPENAI_API_KEY`, like the other Decisions judges. The daemon says so on stdout at startup.
-- **Once per check, after the credential check.** Without a usable brain credential the picker sends nothing to Decisions. The pick is never repeated or retried on another tandem.
-- **The default otherwise.** An unconfident answer, a name outside the candidates, a failed request or no answer within 1.5 seconds runs the default tandem. A hang-up, replacement or owner change during the pick starts no child, whatever Decisions answers; the request is cancelled when the check ends, or at the deadline.
-- **Brain tandems only.** Every candidate must be an `openai-codex` tandem the brain offers, defined exactly once, and the default must be one of them. Ollama Cloud stays a static route. A missing credential, a timeout, an unusable answer or a cancellation never brings in another provider or credential: the check runs on the default tandem or not at all.
+- **Who receives the excerpt.** Even on Ollama Cloud or Anthropic, picking sends the bounded conversation excerpt to OpenAI's metered Decisions API as well as to the selected provider. Decisions also receives the candidate names and descriptions. The daemon announces the picker at startup. To skip this extra request and its charge to `OPENAI_API_KEY`, leave out the adaptive section and define only the default tandem for this check.
+- **Once per check.** The daemon checks the selected provider's credential before asking Decisions. If that check fails, it sends neither request. Anthropic also requires a usable key at startup. Only a [static route](#static-fallback) can specify a fallback.
+- **When the default runs.** If the pick fails, takes longer than 1.5 seconds, returns an unlisted name or lacks confidence, the check uses its default model and effort. If the call ends, gets replaced or changes owner during selection, the daemon ignores the result and starts no child.
 
 #### Static fallback
 
