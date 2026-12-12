@@ -529,14 +529,23 @@ describe("scheduled learning runs", () => {
     expect(ownerLost(null, self)).toBe(false);
     expect(ownerLost({ ...gone, host: "another-host" }, self)).toBe(false);
     expect(ownerLost({ ...self, instance: "peer" }, self)).toBe(false);
-    // Unless this runs as root, which may signal any process.
-    if (process.getuid?.() !== 0)
-      expect(ownerLost({ ...self, instance: "peer", pid: 1, started: "x" }, self)).toBe(false);
     expect(ownerLost({ ...self, instance: "peer", started: "" }, self)).toBe(false);
+
+    const reused = { ...self, instance: "peer", started: gone.started };
+    const probe = spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+    });
+    try {
+      expect(ownerLost(reused, self)).toBe(false);
+      expect(probe).toHaveBeenCalledWith(self.pid, 0);
+    } finally {
+      probe.mockRestore();
+    }
+
     // Owners certainly gone: an exited process, this process's own instance, or a reused pid.
     expect(ownerLost(gone, self)).toBe(true);
     expect(ownerLost(self, self)).toBe(true);
-    expect(ownerLost({ ...self, instance: "peer", started: gone.started }, self)).toBe(true);
+    expect(ownerLost(reused, self)).toBe(true);
 
     expect(await executor.reconcile(claim, null, { ...gone, host: "another-host" })).toEqual({
       status: "unknown",
