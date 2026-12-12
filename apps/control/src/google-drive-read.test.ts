@@ -50,7 +50,14 @@ function fixture(reply = () => Response.json(metadata), token?: Dependencies["ac
 }
 
 test("one fixed metadata request and only the selected Doc's untrusted timestamp across rebinds", async () => {
-  const { bind, invoke, tokens, requests, binding } = fixture();
+  let tokenSignal: AbortSignal | undefined;
+  const { bind, invoke, tokens, requests, binding } = fixture(
+    undefined,
+    async (accountId, signal) => {
+      tokenSignal = signal;
+      return { accountId, token: "fixture" };
+    },
+  );
   expect(binding.tools.map((tool) => tool.name)).toEqual([name]);
   expect(binding.tools[0]?.validateRawArguments).toBe(true);
   const duplicate = bind()!;
@@ -59,6 +66,7 @@ test("one fixed metadata request and only the selected Doc's untrusted timestamp
   expect(await first).toEqual(projected);
   expect(bind()).toBeUndefined();
   expect(tokens).toEqual([selection.accountId]);
+  expect(requests[0]![1].signal).toBe(tokenSignal);
   expect(requests).toEqual([
     [
       "https://www.googleapis.com/drive/v3/files/doc_1-A?fields=id%2CmimeType%2Ctrashed%2CmodifiedTime",
@@ -199,8 +207,8 @@ test("sanitizes errors and bounds the decoded response across chunks", async () 
     expect(await fixture(reply).invoke()).toEqual(unavailable);
 });
 
-test("discard a response after revocation and cancel a stalled body on abort", async () => {
-  for (const abort of [true, false]) {
+test("discard a response after revocation or reselection and cancel a stalled body on abort", async () => {
+  for (const cause of ["abort", "revocation", "reselection"]) {
     const controller = new AbortController();
     const stream = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
     let cancelled = false;
@@ -220,14 +228,15 @@ test("discard a response after revocation and cancel a stalled body on abort", a
     );
     const pending = f.invoke(controller.signal);
     const source = await stream.promise;
-    if (abort) controller.abort();
+    if (cause === "abort") controller.abort();
     else {
-      f.live.authorized = false;
+      if (cause === "reselection") f.live.selection.revision++;
+      else f.live.authorized = false;
       source.enqueue(new TextEncoder().encode(JSON.stringify(metadata)));
       source.close();
     }
-    expect(await pending).toMatchObject({ kind: "denied" });
-    if (abort) expect(cancelled).toBe(true);
+    expect(await pending).toEqual({ kind: "denied", reason: "Drive read is no longer authorized" });
+    if (cause === "abort") expect(cancelled).toBe(true);
   }
 });
 
