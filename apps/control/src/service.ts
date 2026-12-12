@@ -2766,6 +2766,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const desktopBrainReads =
         trigger === "user" && hasDesktopBrainOwner()
           ? [
+              daemonTools.bindRoutineRead(),
               options.obsidianRead?.()?.bind(desktopBrainCurrent),
               options.fastmailRead?.bind(desktopBrainCurrent),
             ]

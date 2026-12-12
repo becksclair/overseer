@@ -1019,6 +1019,22 @@ export class ReminderStore {
       .map(reminderItem);
   }
 
+  /** Anonymous action schedules only. Reading them must not settle due slots or inspect runs. */
+  foregroundRoutines() {
+    const rows = this.#database
+      .query<Pick<RoutineRow, "paused_at" | "next_due_at">, [number]>(
+        `SELECT paused_at, next_due_at FROM routines
+          WHERE action IS NOT NULL AND (next_due_at IS NOT NULL OR paused_at IS NOT NULL)
+          ORDER BY created_at DESC, routine_id ASC LIMIT ?`,
+      )
+      .all(FOREGROUND_LIST_LIMIT + 1);
+    return foregroundPage(rows, (row) =>
+      row.paused_at === null
+        ? { state: "active" as const, nextDueAt: iso(row.next_due_at!) }
+        : { state: "paused" as const },
+    );
+  }
+
   /** Current reminder state for the foreground tool, with no scheduler side effects. */
   foregroundList() {
     const fetchLimit = FOREGROUND_LIST_LIMIT + 1;
