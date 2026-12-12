@@ -51,6 +51,12 @@ export type AmbiguousEventTriager = (
   event: Omit<WatchEventRecord, "delivery">,
 ) => Promise<WatchDeliveryAction | undefined>;
 
+type PendingCommit = {
+  digest?: string;
+  commit: Promise<WatchEventRecord | undefined>;
+  recoverIfExpired?: () => void;
+};
+
 export interface WatchRulesBrokerOptions {
   store?: WatchRuleStore;
   /** Optional LLM triage (`gpt-6-luna` Decisions) invoked only when no deterministic rule matches. */
@@ -80,13 +86,7 @@ function cleanText(value: string, max: number): string {
  */
 export class WatchRulesBroker {
   private readonly store: WatchRuleStore;
-  private readonly pendingCommits = new Map<
-    string,
-    {
-      digest?: string;
-      commit: Promise<WatchEventRecord | undefined>;
-    }
-  >();
+  private readonly pendingCommits = new Map<string, PendingCommit>();
   private owner?: RoutineOwner;
   private readonly triageAmbiguous?: AmbiguousEventTriager;
   private readonly readOnlyConnectorLaneAvailable: boolean;
@@ -199,15 +199,19 @@ export class WatchRulesBroker {
     const pending = this.pendingCommits.get(eventId);
     if (pending) {
       requireSameInput(pending.digest, digest);
+      pending.recoverIfExpired?.();
       await pending.commit;
       return undefined;
     }
     if (this.store.hasSeen(eventId)) return undefined;
-    const commit = Promise.resolve().then(() => this.classifyAndRecord(event, digest));
-    this.pendingCommits.set(eventId, { digest, commit });
+    const attempt: PendingCommit = {
+      digest,
+      commit: Promise.resolve().then(() => this.classifyAndRecord(event, attempt)),
+    };
+    this.pendingCommits.set(eventId, attempt);
     let record: WatchEventRecord | undefined;
     try {
-      record = await commit;
+      record = await attempt.commit;
     } finally {
       this.pendingCommits.delete(eventId);
     }
@@ -225,8 +229,9 @@ export class WatchRulesBroker {
 
   private async classifyAndRecord(
     event: Omit<WatchEventRecord, "delivery">,
-    digest?: string,
+    pending: PendingCommit,
   ): Promise<WatchEventRecord | undefined> {
+    const { digest } = pending;
     const claim = digest ? this.store.triageClaim(event.eventId) : null;
     if (claim) {
       requireSameInput(claim.digest, digest);
@@ -248,12 +253,21 @@ export class WatchRulesBroker {
     let delivery: WatchDeliveryAction = matched?.action ?? "silent";
     let token: string | undefined;
     if (!matched && this.triageAmbiguous) {
+      let recovery: Promise<"badge"> | undefined;
       if (digest && !isFreeT3WatchEvent(event)) {
-        token = this.store.claimTriage(event.eventId, digest, this.triageOwner, this.now());
+        const claimedAt = this.now();
+        token = this.store.claimTriage(event.eventId, digest, this.triageOwner, claimedAt);
         if (!token) return;
+        // A retry can end the wait, but every local caller still shares one SQLite commit.
+        const fallback = Promise.withResolvers<"badge">();
+        recovery = fallback.promise;
+        pending.recoverIfExpired = () => {
+          if (this.now() - claimedAt >= RECOVER_AFTER_MS) fallback.resolve("badge");
+        };
       }
       try {
-        delivery = (await this.triageAmbiguous(event)) ?? delivery;
+        const answer = this.triageAmbiguous(event);
+        delivery = (await (recovery ? Promise.race([answer, recovery]) : answer)) ?? delivery;
       } catch (error) {
         this.onError?.(error);
         delivery = "badge";

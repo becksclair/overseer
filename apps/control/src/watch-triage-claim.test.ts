@@ -177,25 +177,79 @@ test("a live peer gets 503, recovery beats a late answer even after a rule chang
   expect(standalone.unreadBadges()).toEqual([]);
 });
 
-test("a failed settlement rolls back the claim deletion and recovery coalesces normally", async () => {
+test("a same-broker retry at the deadline settles all waiters before a late nudge", async () => {
+  let now = 0;
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<"nudge">();
+  const delivered: WatchEventRecord[] = [];
+  let calls = 0;
+  const broker = new WatchRulesBroker({
+    now: () => now,
+    triageAmbiguous: () => {
+      calls++;
+      started.resolve();
+      return response.promise;
+    },
+    onDeliver: (event) => delivered.push(event),
+  });
+  const first = broker.ingest(build);
+  await started.promise;
+  now = 29_999;
+  const joined = broker.ingest(build);
+  await Bun.sleep(0);
+  expect(delivered).toEqual([]);
+  now++;
+  await expect(broker.ingest({ ...build, title: "Changed" })).rejects.toThrow("different input");
+  expect(delivered).toEqual([]);
+  const retry = broker.ingest(build);
+  await Bun.sleep(0);
+  const beforeAnswer = broker.unreadBadges();
+  broker.clearUnread();
+  response.resolve("nudge");
+  const result = await first;
+  expect(result?.delivery).toBe("badge");
+  expect(beforeAnswer).toEqual([result!]);
+  expect(await joined).toBeUndefined();
+  expect(await retry).toBeUndefined();
+  expect(delivered).toEqual([result!]);
+  expect(broker.unreadBadges()).toEqual([]);
+  expect(calls).toBe(1);
+});
+
+test("a failed deadline commit rejects all waiters and leaves the claim for coalesced recovery", async () => {
   using db = new Database(":memory:");
   migrateWatchRules(db);
   const store = new WatchRuleStore(db);
+  let now = 0;
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<"nudge">();
   let calls = 0;
   const broker = new WatchRulesBroker({
     store,
-    triageAmbiguous: async () => {
+    now: () => now,
+    triageAmbiguous: () => {
       calls++;
-      return "nudge";
+      started.resolve();
+      return response.promise;
     },
   });
   db.exec(
     "CREATE TRIGGER reject_event BEFORE INSERT ON watch_events BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
   );
-  await expect(broker.ingest(build)).rejects.toThrow("fixture failure");
+  const first = broker.ingest(build);
+  await started.promise;
+  now = 30_000;
+  const retry = broker.ingest(build);
+  const outcomes = await Promise.allSettled([first, retry]);
+  for (const outcome of outcomes) {
+    expect(outcome).toMatchObject({ status: "rejected", reason: { message: "fixture failure" } });
+  }
   expect(store.triageClaim(build.eventId)).not.toBeNull();
   expect(store.hasSeen(build.eventId)).toBe(false);
   db.exec("DROP TRIGGER reject_event");
+  response.resolve("nudge");
+  await Bun.sleep(0);
+  expect(store.hasSeen(build.eventId)).toBe(false);
   broker.addRule({ name: "Related", action: "badge", kinds: ["related"] });
   await broker.ingest({ ...build, eventId: "related", kind: "related" });
   expect(await broker.ingest(build)).toBeUndefined();
