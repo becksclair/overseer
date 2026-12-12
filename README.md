@@ -955,6 +955,20 @@ Set `OVERSEER_CODING_PROJECT_ID` to a T3 project other than the operator's proje
 `OVERSEER_CODING_INSTANCE_ID` and `OVERSEER_CODING_MODEL` to the provider instance and model
 that should run workers. The option is off by default. A partial setting is ignored and logged.
 
+Workers normally use the operator's T3 connection. To route just these jobs to a second local
+T3 server, add both settings below and use the project and model IDs from that server.
+
+```sh
+OVERSEER_CODING_T3_ORIGIN=http://127.0.0.1:3774
+OVERSEER_CODING_T3_CREDENTIAL=/absolute/path/to/worker-t3-mcp-client.json
+```
+
+Use the exact HTTP origin with a numeric loopback address and a separate sign-in for that
+origin. The worker and operator project directories must be disjoint. If either setting is
+present, a missing or expired grant, an unreachable server or an unsupported policy leaves
+coding unavailable. Overseer never falls back to the operator for these jobs. Ordinary tasks,
+thread inspection and watches continue to use the original T3 connection.
+
 Overseer offers `delegate_coding`, `coding_status`, `coding_steer` and `coding_cancel` only
 during an admitted typed request from the owning admin desktop session on the brain driver. It
 offers them only while T3 advertises its enforced coding worker policy for that instance. That

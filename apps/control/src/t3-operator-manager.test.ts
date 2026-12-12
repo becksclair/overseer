@@ -16,7 +16,7 @@ import {
   type OperatorTarget,
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
-import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
+import { CODING_WORKER_POLICY, T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
 import { createControlService } from "./service.ts";
 import {
   LazyT3OperatorManager,
@@ -159,6 +159,7 @@ test("an unavailable skills directory reports the installation failure and allow
 
 /** A local T3 Code stand-in that answers the project and thread reads the operator needs. */
 function t3StandIn(workspaceRoot: string, port = 0) {
+  const calls: string[] = [];
   let projectReads = 0;
   let hold: Promise<void> | undefined;
   let refuseProject = false;
@@ -167,6 +168,7 @@ function t3StandIn(workspaceRoot: string, port = 0) {
     port,
     async fetch(request) {
       const { id, method, params } = await request.json();
+      if (method === "tools/call") calls.push(params.name);
       if (id === undefined) return new Response(null, { status: 202 });
       let structuredContent: unknown = {};
       if (method === "tools/call" && params.name === "t3_project_read") {
@@ -185,6 +187,7 @@ function t3StandIn(workspaceRoot: string, port = 0) {
     },
   });
   return {
+    calls,
     origin: server.url.origin,
     port: server.port,
     get projectReads() {
@@ -199,6 +202,132 @@ function t3StandIn(workspaceRoot: string, port = 0) {
     stop: () => server.stop(true),
   };
 }
+
+test("a separate coding host gets only worker traffic and never installs operator skills", async () => {
+  const fixture = await lazyFixture();
+  const operator = t3StandIn(fixture.workspaceRoot);
+  const projectId = "worker";
+  const target = { projectId, instanceId: "claude", model: "fixture" };
+  const workspace = join(fixture.workspaceRoot, "..", "worker");
+  const credentialPath = join(workspace, "..", "worker.json");
+  const calls: string[] = [];
+  const thread = { threadId: "job", projectId, archived: false, runCount: 0, status: "idle" };
+  let projectRoot = workspace;
+  let session = "worker-session";
+  let unexpectedAuth = 0;
+  let redirect = false;
+  let revoked = false;
+  using fork = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.headers.get("authorization") !== `Bearer ${session}`) unexpectedAuth++;
+      if (revoked) return new Response(null, { status: 403 });
+      if (redirect) return Response.redirect(`${operator.origin}/mcp`, 307);
+      const { id, method, params } = await request.json();
+      if (id === undefined) return new Response(null, { status: 202 });
+      if (method === "tools/call") calls.push(params.name);
+      const replies: Record<string, unknown> = {
+        t3_project_read: { id: projectId, workspaceRoot: projectRoot },
+        orchestrator_capabilities: {
+          workerNamespace: session,
+          providers: [{ providerInstanceId: "claude", workerPolicies: [CODING_WORKER_POLICY] }],
+        },
+        t3_worker_launch: {
+          ...params.arguments,
+          threadId: "job",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          resumed: false,
+        },
+        t3_thread_read: { thread },
+        t3_thread_send: { threadId: "job", messageId: "msg", runId: "run", delivery: "sent" },
+      };
+      return Response.json(
+        { jsonrpc: "2.0", id, result: { structuredContent: replies[params.name] } },
+        { headers: { "mcp-session-id": session } },
+      );
+    },
+  });
+  const origin = fork.url.origin;
+  const store = (address = origin, expiresAt = Date.now() + 60_000) =>
+    writeFile(
+      credentialPath,
+      JSON.stringify({ origin: address, clientId: "test", accessToken: session, expiresAt }),
+      { mode: 0o600 },
+    );
+  const host = fixture.manager.codingWorkerHost(target, { origin, credentialPath });
+  try {
+    await mkdir(workspace);
+    await fixture.writeCredential(operator.origin);
+    await fixture.manager.probe();
+    await expect(host.binding()).rejects.toThrow();
+    expect(calls).toEqual([]);
+    await store();
+    expect(await host.binding()).toEqual({ ...target, namespace: session });
+    const id = await host.launch("start", "title");
+    await host.send(id, "task", "first");
+    expect((await host.read(id)).status).toBe("idle");
+    await host.interrupt(id, "stop");
+    expect(calls).toEqual([
+      "orchestrator_capabilities",
+      "t3_project_read",
+      "t3_worker_launch",
+      "t3_thread_read",
+      "t3_thread_send",
+      "t3_thread_read",
+      "t3_thread_interrupt",
+    ]);
+    expect(await readdir(workspace)).toEqual([]);
+
+    // A replacement session needs new capabilities before it can touch a thread.
+    const before = calls.length;
+    session = "new-worker-session";
+    await store();
+    await expect(host.send(id, "later", "next")).rejects.toThrow();
+    await store(operator.origin);
+    await expect(host.binding()).rejects.toThrow();
+    const sameServer = fixture.manager.codingWorkerHost(target, {
+      origin: operator.origin,
+      credentialPath,
+    });
+    await expect(sameServer.binding()).rejects.toThrow(/separate/i);
+    await store(origin, Date.now() - 1);
+    await expect(host.binding()).rejects.toThrow();
+    expect(calls).toHaveLength(before);
+    await store();
+    expect((await host.binding())?.namespace).toBe(session);
+    expect(unexpectedAuth).toBe(0);
+
+    projectRoot = fixture.workspaceRoot;
+    await expect(host.binding()).rejects.toThrow(/operator/i);
+    await expect(host.read(id)).rejects.toThrow();
+    projectRoot = workspace;
+    revoked = true;
+    await expect(host.binding()).rejects.toMatchObject({
+      code: "unauthorized",
+      kind: "definite",
+      message: expect.stringContaining("OVERSEER_CODING_T3_CREDENTIAL"),
+    });
+    revoked = false;
+    redirect = true;
+    await expect(host.binding()).rejects.toThrow();
+    await expect(fixture.manager.codingWorkerHost(target, { origin }).binding()).rejects.toThrow();
+    await expect(
+      fixture.manager.codingWorkerHost(target, { credentialPath }).binding(),
+    ).rejects.toThrow();
+    await fork.stop(true);
+    await expect(host.binding()).rejects.toThrow();
+    await fixture.manager.probe();
+    expect(fixture.manager.availabilitySnapshot().status).toBe("available");
+    expect(operator.calls).toEqual(["t3_project_read", "t3_project_read"]);
+    await fixture.manager.codingWorkerHost(target).binding();
+    expect(operator.calls.at(-1)).toBe("orchestrator_capabilities");
+  } finally {
+    operator.stop();
+    await fixture.cleanup();
+  }
+});
 
 const target: OperatorTarget = {
   projectId: "project",
