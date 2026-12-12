@@ -82,6 +82,8 @@ export function learningRoutineTools({
         skipped: number;
         refused: number;
       };
+      /** True while the last evidence read failed and no later read has succeeded. */
+      unserved(): boolean;
       close(): Promise<void>;
     } {
       // A malformed limit falls back to the hard maximum rather than lifting it.
@@ -89,6 +91,7 @@ export function learningRoutineTools({
         ? Math.min(limit, LEARNING_RECORD_LIMIT)
         : LEARNING_RECORD_LIMIT;
       const counts = { served: 0, written: 0, skipped: 0, refused: 0 };
+      let unserved = false;
       let closed = false;
       let db: Database | undefined;
       // The record being settled. A disposition applies only to the record current when it was asked.
@@ -114,7 +117,16 @@ export function learningRoutineTools({
           case "learning_next_evidence": {
             if (current) return untrusted(current);
             if (counts.served >= allowance) return { kind: "exhausted" };
-            const packet = await nextEvidence(history(), "local");
+            let packet: Awaited<ReturnType<typeof nextEvidence>>;
+            try {
+              packet = await nextEvidence(history(), "local");
+            } catch (error) {
+              // Opening the review state and recovery included: the evidence could not be read.
+              unserved = true;
+              throw error;
+            }
+            // Only a genuine read, a record or an empty queue, settles an earlier failed one.
+            unserved = false;
             if (!live()) return inactive;
             if (!packet) return { kind: "empty" };
             current = packet;
@@ -178,6 +190,7 @@ export function learningRoutineTools({
       return {
         tools,
         counts: () => ({ runId, ...counts }),
+        unserved: () => unserved,
         invoke(name, args, { signal }) {
           const record = current;
           const live = () => !closed && !signal?.aborted && isCurrent();
