@@ -253,10 +253,10 @@ picker = "decisions"
 candidates = ["quiet-fast", "quiet-deep"]
 ```
 
-- **What Decisions sees.** The same bounded excerpt the child gets, plus each candidate's name and description. It uses `OPENAI_API_KEY`, like the other Decisions judges. The daemon says so on stdout at startup.
+- **What Decisions sees.** Each picked check sends one request to the metered Decisions API with the same bounded excerpt the child gets, plus each candidate's name and description. It is billed to `OPENAI_API_KEY`, like the other Decisions judges. The daemon says so on stdout at startup.
 - **Once per check, after the credential check.** Without a usable brain credential nothing is sent to Decisions. The pick is never repeated or retried on another tandem.
 - **The default otherwise.** An unconfident answer, a name outside the candidates, a failed request or no answer within 1.5 seconds runs the default tandem. A hang-up, replacement or owner change during the pick starts no child, whatever Decisions answers; the request is cancelled when the check ends, or at the deadline.
-- **Brain tandems only.** Every candidate must be an `openai-codex` tandem the brain offers, defined exactly once, and the default must be one of them. Ollama Cloud stays a static route.
+- **Brain tandems only.** Every candidate must be an `openai-codex` tandem the brain offers, defined exactly once, and the default must be one of them. Ollama Cloud stays a static route. A missing credential, a timeout, an unusable answer or a cancellation never brings in another provider or credential: the check runs on the default tandem or not at all.
 
 ## Voice configuration
 
