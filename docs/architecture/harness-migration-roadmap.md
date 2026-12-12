@@ -11,6 +11,23 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
 4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
 
+## Progress at `b436b758`
+
+The stage sections below keep their original plans and evidence. This list records where `main` stands.
+
+- **Stage 1: done.** The exit gate passed, including the live reconnect evidence.
+- **Stage 2: exit gate passed on merged work.** One-shot reminder (`f6d8467e`), persistent watch rules (`c9bbd294`), desktop and Android reminder clients in both directions (`670139ab`) and the remote daemon setting (`b704d8ad`). Reconfirmed on `a5ee8762` with T3 offline, both from source and from an extracted macOS helper: a reminder stopped before due and restarted late surfaced as one overdue item at its original time, acknowledgement cleared it across two authenticated clients in each direction, it did not repeat after a later restart, and watch dedup persisted after clearing. Reminder pause and create cards and a desktop Resume control followed.
+  - Remaining: cut the learning schedule over from its T3 scheduled task. The daemon learning executor and the administrator's provision and activate routes are implemented, but startup creates no routine, and a live cutover is unverified.
+- **Stage 3: first opt-in trial passed; T3 stays the default.** The driver is pinned per session generation and chosen by `OVERSEER_OPERATOR_DRIVER` or Settings.
+  - Brain tools: weather, daemon health, routine and reminder reads, watch-rule list and approved removal, reminder pause and create cards, `memory_recall`, and the configured `portable_status` read. Automatic memory capture is a separate opt-in.
+  - Desktop brain reads: routines and Obsidian have production wiring. Fastmail, Google Calendar and Google Drive reads are wired only through test injection.
+  - Portable plugins: discovery is inert. One reviewed rule can be selected for the brain, an explicitly enabled MCP server can back an approved selected read, and on a Mac using the bundled daemon, imported commands and one explicitly selected skill per package can produce editable drafts.
+  - The only automatic failover is the quiet-prep `fallbackTandem`, for a missing or expired credential before sending.
+  - The compiled gate covers archived-brain admission, a grant re-read, cancellation and the Hindsight connection (`8d1c96f1`). Typed-task effort selection is durable and opt-in through configuration (`a5ee8762`).
+  - Remaining: the lazy T3 `WorkerLane` (no `delegate_coding`, `coding_status`, `coding_steer`, `coding_cancel` or `codex_lookup` yet), enforced worker exclusions in the T3 launch contract, display assets and phone tools, broader portable MCP tools, plugin skill and command support beyond editable drafts, and explicitly enabled hooks, the ~15-attack injection suite (only scoped policy tests so far), the A/B parity gate, live WebSocket turns, and the compiled gate's OAuth refresh and Ollama Cloud routine turn.
+- **Stage 4: early.** `overseerd plugins import` copies packages into `~/.overseer/plugins`, and the OpenCode operator adapter is retired; legacy snapshot compatibility remains.
+  - Remaining: OS automation tools and the Google App and personal connector migration.
+
 ## Governing ADRs and Evidence
 
 - [ADR 0001: Owned Brain Substrate on Pi, Bun Native Primitives, and Zod](../adr/0001-owned-brain-on-pi-and-bun.md)
