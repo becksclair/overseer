@@ -2,7 +2,7 @@
 
 Goal: settle the three Pi `1.6.0` WebSocket gotchas from [ADR 0001](../adr/0001-owned-brain-on-pi-and-bun.md) before `@overseer/brain-operator` builds on them. The roadmap calls this the [Stage 3 pre-flight gate](../architecture/harness-migration-roadmap.md#stage-3-pre-flight-gate--pi-websocket-foundation-hardening). First, observe each defect on the pinned version. Patch Pi only when a wrapper cannot fix it.
 
-**Verdict: no Pi patch is needed.** All three issues can be fixed in the wrapper. Its lifecycle and recovery logic passes the compiled gate against a local Codex mock. The live WebSocket turn is **unverified**: the spike's Codex credential expired on 2026-12-09, and refreshing it would rewrite the store. The first opt-in trial stays on SSE.
+**Verdict: no Pi patch is needed.** The wrapper passed the compiled lifecycle and recovery checks against a local Codex mock. The preflight skipped the live WebSocket turn because the credential expired on 2026-12-09 and the check opens the store read-only.
 
 ## Environment
 
@@ -68,6 +68,6 @@ Compile time was about 150 ms.
 
 ## Not covered
 
-- **Live WebSocket turn: unverified.** The spike credential expired. The rerunnable command is above. It should be signed off separately before WebSocket is offered as an opt-in. Until then, the brain's first opt-in path uses SSE.
+- **Live WebSocket turn: unverified.** The spike credential had expired at the time of this preflight. The [first opt-in trial](../architecture/harness-migration-roadmap.md#first-opt-in-trial) subsequently passed over SSE. Run the separate live transport check above before offering WebSocket.
 - **macOS packaging:** run locally on this Mac. CI runs only the Linux deterministic gate.
 - **Proxies:** Pi subclasses `WebSocket` to pass a `proxy` option. This gate does not set a proxy.
