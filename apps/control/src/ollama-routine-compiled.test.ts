@@ -234,9 +234,9 @@ test("the compiled routine runner sends nothing without its own key", async () =
 
 test("a compiled run killed mid-request is recovered as indeterminate and never resent", async () => {
   const h = await harness();
-  // The answer's first chunk is held for a minute, longer than the test, so the run cannot finish
-  // before it is killed; the request's arrival is the signal to kill it.
-  h.fixture.pace(60_000);
+  // The answer is held, unsent, so the run cannot finish before it is killed; the request's arrival
+  // is the signal to kill it. Stopping the fixture releases the hold even if an assertion fails.
+  h.fixture.hold();
   const arrived = h.fixture.nextRequest();
   const child = h.start("run");
   expect(await Promise.race([arrived.then(() => "request"), child.exited.then(() => "exit")])).toBe(
