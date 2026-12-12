@@ -266,7 +266,9 @@ describe("a review that could not read its evidence", () => {
     expect(receipt.terminal).toEqual({ kind: "failed", message: UNSERVED });
     // After a restart, the recorded receipt gives the same outcome.
     const claim = h.ledger.database
-      .query<RoutineClaim, []>("SELECT run_id AS runId FROM routine_executions")
+      .query<Parameters<typeof executor.reconcile>[0], []>(
+        "SELECT run_id AS runId FROM routine_executions",
+      )
       .get()!;
     expect(await executor.reconcile(claim, null, null)).toEqual({
       status: "failed",
