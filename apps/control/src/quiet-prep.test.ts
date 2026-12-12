@@ -253,11 +253,16 @@ describe("adaptive quietPrep selection", () => {
   test("a lane that ends or a call that changes during the pick starts no child, whatever it answers late", async () => {
     for (const end of ["abort", "current"] as const) {
       const answer = Promise.withResolvers<string>();
-      const prep = await child(() => answer.promise);
+      const asked = Promise.withResolvers<void>();
+      const prep = await child(() => {
+        asked.resolve();
+        return answer.promise;
+      });
       const abort = new AbortController();
       let live = true;
       const run = prep.run(abort.signal, () => live);
-      await Bun.sleep(10);
+      // The lane ends while the picker is actually deciding, however long the credential check took.
+      await asked.promise;
       expect(prep.picks).toHaveLength(1);
       if (end === "abort") abort.abort();
       else live = false;
@@ -324,10 +329,18 @@ describe("adaptive quietPrep selection", () => {
   });
 
   test("an abort ends a pick that never answers at once, not at its deadline", async () => {
-    const prep = await child(() => new Promise<never>(() => {}), { timeoutMs: 10_000 });
+    const asked = Promise.withResolvers<void>();
+    const prep = await child(
+      () => {
+        asked.resolve();
+        return new Promise<never>(() => {});
+      },
+      { timeoutMs: 10_000 },
+    );
     const abort = new AbortController();
     const run = prep.run(abort.signal);
-    await Bun.sleep(10);
+    await asked.promise;
+    expect(prep.picks).toHaveLength(1);
     const aborted = Date.now();
     abort.abort();
     expect(await run).toEqual({ completed: false });
