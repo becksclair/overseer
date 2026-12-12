@@ -1569,7 +1569,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const step = learningRoutineMatch[1];
         try {
           if (!step && request.method === "GET")
-            // One read, so the routine and its runs agree.
+            // One read, so the routine and its runs agree. Nothing inside may open a ledger write.
             return json(
               ledger.database.transaction(() => {
                 const routine = reminders.executorRoutine(LEARNING_EXECUTOR);

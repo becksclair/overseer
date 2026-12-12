@@ -521,8 +521,10 @@ async function activatedLearning() {
   const runner = h.ledger.reminders.routineRunner({ learning: executor });
   cleanups.push(() => runner.stop());
   /** Fires what is due at `now` (missed if before `runningSince`), then starts claimed runs. */
-  const fire = async (now: number, runningSince = now - 1_000) => {
+  const claim = (now: number, runningSince = now - 1_000) =>
     h.ledger.reminders.fireDue(now, runningSince);
+  const fire = async (now: number, runningSince?: number) => {
+    claim(now, runningSince);
     runner.drain();
     await settle();
   };
@@ -539,17 +541,23 @@ async function activatedLearning() {
         h.ledger.database.query(`SELECT * FROM ${table} ORDER BY rowid`).all(),
       ]),
     );
-  return { ...h, id, first: Date.parse(nextDueAt!), executor, fire, finish, runs, tables };
+  return { ...h, id, first: Date.parse(nextDueAt!), executor, claim, fire, finish, runs, tables };
 }
 
 describe("learning routine run status", () => {
   test("an active routine shows whether its latest review ran, failed or is still open", async () => {
-    const { call, routine, first, executor, fire, finish, runs, tables } =
+    const { call, routine, first, executor, claim, fire, finish, runs, tables } =
       await activatedLearning();
     expect(await runs()).toEqual({});
 
-    await fire(first);
+    // Claimed, as at startup before the runner starts it, then running.
+    claim(first);
     const day1 = { dueAt: iso(first), slotCount: 1 };
+    expect(await runs()).toEqual({
+      latest: { occurrence: "run", ...day1 },
+      open: { ...day1, state: "claimed" },
+    });
+    await fire(first);
     expect(await routine()).toMatchObject({ state: "active", nextDueAt: iso(first + DAY) });
     expect(await runs()).toEqual({
       latest: { occurrence: "run", ...day1 },
@@ -657,6 +665,16 @@ describe("learning routine run status", () => {
     expect(await runs()).toEqual({
       latest: { occurrence: "skipped", dueAt: iso(first), slotCount: 3 },
     });
+  });
+
+  test("a run found running again after an interruption is not reported interrupted", async () => {
+    const { ledger, id, first, runs } = await activatedLearning();
+    const runId = interruptedRun(ledger, id, first);
+    // As a later reconcile records it: running, with interrupted_at left behind.
+    ledger.database
+      .query("UPDATE routine_executions SET state = 'running' WHERE run_id = ?")
+      .run(runId);
+    expect((await runs())!.open).toEqual({ dueAt: iso(first), slotCount: 1, state: "running" });
   });
 
   test("a claimed run without an execution record is unknown, never open", async () => {

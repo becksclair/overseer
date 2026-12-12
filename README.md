@@ -181,12 +181,15 @@ carries `runs`, read together with the routine:
 
 - `latest` is the newest occurrence. It is a `run`, an `overlap` (skipped because a review was
   still open) or `skipped`, with its due time and how many slots it covers (`slotCountIsLowerBound`
-  when too many to count). A run with no execution record shows `execution: "unknown"`.
+  when too many to count). A catch-up run's `dueAt` is the first slot it covers. A run with no
+  execution record shows `execution: "unknown"`.
 - `open` is the review still open, if any: claimed, starting, running or indeterminate, and
-  `interrupted` once its process is known to have stopped.
+  `interrupted` while it stays indeterminate after its process was found stopped.
 - `lastSettled` is the newest review that completed or failed, and when it settled.
 
-Error text stays out of this summary. The device-facing
+When `latest` is a run, its `dueAt` matches `open` while it is in flight and `lastSettled` once it
+has finished. Error text stays out of this summary; `pausedBy` still explains a run that paused
+the routine. The device-facing
 `/v1/routines/:id/enable` cannot resume a routine its administrator paused.
 
 #### Choose a model and effort for scheduled learning

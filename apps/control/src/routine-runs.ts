@@ -220,7 +220,12 @@ export type RoutineRunSummary = {
     /** A claimed run with no execution record, which the clock never leaves. */
     execution?: "unknown";
   };
-  open?: SlotCount & { dueAt: string; state: RoutineExecutionState; interrupted?: true };
+  open?: SlotCount & {
+    dueAt: string;
+    state: "claimed" | "starting" | "running" | "indeterminate";
+    /** Still indeterminate after its process was found stopped; only then may it be acknowledged. */
+    interrupted?: true;
+  };
   lastSettled?: SlotCount & { dueAt: string; state: "completed" | "failed"; settledAt: string };
 };
 
@@ -237,7 +242,10 @@ const slotCount = (row: SummaryRow): SlotCount => ({
 
 const NEWEST = "ORDER BY r.due_at DESC, r.claimed_at DESC, r.run_id LIMIT 1";
 
-/** Reads `routineId`'s run summary. Call inside a transaction to read it with the routine. */
+/**
+ * Reads an executor routine's run summary. Reads only: call it inside a read transaction to see it
+ * with the routine.
+ */
 export function routineRunSummary(database: Database, routineId: string): RoutineRunSummary {
   const latest = database
     .query<SummaryRow & { occurrence_key: string; executed: number }, [string]>(
@@ -282,9 +290,11 @@ export function routineRunSummary(database: Database, routineId: string): Routin
     ...(open && {
       open: {
         dueAt: new Date(open.due_at).toISOString(),
-        state: open.state,
+        state: open.state as NonNullable<RoutineRunSummary["open"]>["state"],
         ...slotCount(open),
-        ...(open.interrupted_at !== null && { interrupted: true as const }),
+        // A reconcile that later finds it running leaves interrupted_at behind.
+        ...(open.state === "indeterminate" &&
+          open.interrupted_at !== null && { interrupted: true as const }),
       },
     }),
     ...(settled && {
