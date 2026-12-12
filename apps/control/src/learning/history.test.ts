@@ -777,6 +777,8 @@ test("the production ledger keeps the review's snapshot from letting another pro
 const skillFile = (workspace: string) => join(workspace, ".agents/skills/retry-playback/SKILL.md");
 const intents = (db: Database) => db.query("SELECT sha256 FROM skill_writes").all();
 const receipts = (db: Database) => db.query("SELECT COUNT(*) AS n FROM reviewed").get();
+const otherSkill = (step: string) =>
+  learnedSkill(step).replace("name: retry-playback", "name: other-skill");
 
 test("a refused write withdraws its intent before it releases the write lock", async () => {
   const { db, add } = fixture();
@@ -798,26 +800,117 @@ test("a refused write withdraws its intent before it releases the write lock", a
   expect(receipts(db)).toEqual({ n: 0 });
 });
 
-test.each(["withdrawn", "replaced"])(
-  "recovery leaves an intent %s after it was listed to the writer that holds it",
-  async (change) => {
+test.each([
+  ["withdrawn", "present"],
+  ["withdrawn", "absent"],
+  ["replaced", "present"],
+  ["replaced", "absent"],
+])(
+  "recovery leaves an intent %s after it was listed to its own writer, with the old skill %s",
+  async (change, old) => {
     const { db, add } = fixture();
     const workspace = project();
     const ref = add(9);
-    // A published write recovery would acknowledge, if the intent were still the one it listed.
-    const written = await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent");
-    const insert = db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)");
-    insert.run(ref, workspace, written.sha256);
+    // The listed write is published when its skill is present, so a stale listing would
+    // acknowledge it; otherwise a stale listing would delete whatever intent is there.
+    const listed =
+      old === "present"
+        ? (await writeSkill(workspace, "retry-playback", learnedSkill("Retry."), "absent")).sha256
+        : sha256(learnedSkill("Retry."));
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      ref,
+      workspace,
+      listed,
+    );
     const recovering = nextEvidence(db, "local");
-    db.exec("DELETE FROM skill_writes");
-    if (change === "replaced") insert.run(ref, workspace, sha256(learnedSkill("Retry twice.")));
+    const replacement = sha256(otherSkill("Other."));
+    db.transaction(() => {
+      db.exec("DELETE FROM skill_writes");
+      if (change === "replaced")
+        db.query("INSERT INTO skill_writes VALUES (?, ?, 'other-skill', ?)").run(
+          ref,
+          workspace,
+          replacement,
+        );
+    })();
     expect((await recovering)?.sourceRef).toBe(ref);
     expect(receipts(db)).toEqual({ n: 0 });
-    expect(intents(db)).toEqual(
-      change === "replaced" ? [{ sha256: sha256(learnedSkill("Retry twice.")) }] : [],
+    expect(intents(db)).toEqual(change === "replaced" ? [{ sha256: replacement }] : []);
+    // The next recovery settles the replacement on its own merits: other-skill was never written.
+    expect((await nextEvidence(db, "local"))?.sourceRef).toBe(ref);
+    expect(intents(db)).toEqual([]);
+    expect(receipts(db)).toEqual({ n: 0 });
+  },
+);
+
+test.each(["before", "after"])(
+  "a write for another record waits for an unsettled write of the same skill that died %s publishing",
+  async (crashed) => {
+    const { db, add } = fixture();
+    const workspace = project();
+    const [a, b] = [add(9), add(10)];
+    const content = learnedSkill("Retry.");
+    // A recorded its intent, then died before or after publishing it.
+    db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+      a,
+      workspace,
+      sha256(content),
+    );
+    const current =
+      crashed === "after"
+        ? (await writeSkill(workspace, "retry-playback", content, "absent")).sha256
+        : "absent";
+    // B proposes a change to the skill as it currently stands, through another spelling of the
+    // same workspace: identical bytes before A published, different bytes after.
+    const proposed = crashed === "after" ? learnedSkill("Retry twice.") : content;
+    const write = () =>
+      writeLearnedSkill(db, join(workspace, "."), b, "retry-playback", proposed, current);
+    await expect(write()).rejects.toMatchObject({ code: "busy" });
+    expect(intents(db)).toEqual([{ sha256: sha256(content) }]);
+    expect((await readSkill(workspace, "retry-playback")).sha256).toBe(
+      current === "absent" ? null : current,
+    );
+    // Recovery settles A on its own merits, acknowledging it only if A's write was published.
+    await nextEvidence(db, "local");
+    expect(db.query("SELECT source_ref AS ref FROM reviewed").all()).toEqual(
+      crashed === "after" ? [{ ref: a }] : [],
+    );
+    expect(intents(db)).toEqual([]);
+    // Then B's write goes ahead.
+    expect((await write()).sha256).toBe(sha256(proposed));
+    expect(db.query("SELECT source_ref AS ref FROM reviewed ORDER BY ref").all()).toEqual(
+      (crashed === "after" ? [a, b] : [b]).toSorted().map((ref) => ({ ref })),
     );
   },
 );
+
+test("an unsettled write of one skill does not hold up a write of another", async () => {
+  const { db, add } = fixture();
+  const workspace = project();
+  const [a, b] = [add(9), add(10)];
+  db.query("INSERT INTO skill_writes VALUES (?, ?, 'retry-playback', ?)").run(
+    a,
+    workspace,
+    sha256(learnedSkill("Retry.")),
+  );
+  const content = otherSkill("Other.");
+  expect((await writeLearnedSkill(db, workspace, b, "other-skill", content, "absent")).sha256).toBe(
+    sha256(content),
+  );
+  expect(intents(db)).toEqual([{ sha256: sha256(learnedSkill("Retry.")) }]);
+});
+
+// Type-level: an async callback could await while it holds the review snapshot. Never called.
+const asyncCallbacks = (workspace: string) => [
+  // @ts-expect-error -- publish must place the file synchronously.
+  writeSkill(workspace, "x", "", "absent", { publish: async (place) => place() }),
+  // @ts-expect-error -- onValidated must finish synchronously.
+  writeSkill(workspace, "x", "", "absent", { onValidated: async () => {} }),
+];
+
+test("skill publication accepts only synchronous callbacks", () => {
+  expect(asyncCallbacks).toBeFunction();
+});
 
 test("a write that fails after publishing keeps its intent for recovery and is not a refusal", async () => {
   const { db, add } = fixture();

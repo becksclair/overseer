@@ -394,12 +394,19 @@ export async function writeLearnedSkill(
     // refused or still-waiting write never leaves an intent that recovery could acknowledge.
     onValidated: () => {
       beforeWrite?.();
-      // An earlier run's write is settled by recovery, never replaced.
+      // An earlier run's write, for this record or for any skill of this name, is settled by
+      // recovery, never replaced. Matching the name alone also covers another spelling of the
+      // same workspace.
       const recorded = db
-        .query("INSERT INTO skill_writes VALUES (?, ?, ?, ?) ON CONFLICT (source_ref) DO NOTHING")
-        .run(...intent);
+        .query(`INSERT INTO skill_writes SELECT ?, ?, ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM skill_writes WHERE skill = ?)
+          ON CONFLICT (source_ref) DO NOTHING`)
+        .run(...intent, name);
       if (!recorded.changes)
-        throw new SkillWriteError("An earlier write for this record has not settled", "busy");
+        throw new SkillWriteError(
+          "An earlier write for this record or skill has not settled",
+          "busy",
+        );
     },
     // The ledger is in rollback-journal mode, so this read snapshot keeps another process's reset
     // or deletion from committing until the skill is in place.

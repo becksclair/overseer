@@ -131,10 +131,10 @@ export async function writeSkill(
     publish = (place) => place(),
   }: {
     waitMs?: number;
-    /** Runs under the lock once the new file is written and synced, before it is published. */
-    onValidated?: () => void;
+    /** Runs synchronously under the lock once the new file is written and synced, before it is published. */
+    onValidated?: () => undefined;
     /** Puts the file in place by calling `place`, synchronously, or throws to refuse. */
-    publish?: (place: () => undefined) => void;
+    publish?: (place: () => undefined) => undefined;
   } = {},
 ) {
   // A lone surrogate would be written as U+FFFD, so the file could never hold this content.
