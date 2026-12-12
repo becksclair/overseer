@@ -39,7 +39,11 @@ import {
   operatorUnavailableReason,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
-import { localMediaLinks } from "@overseer/operator-contract/display";
+import {
+  DISPLAY_SUMMARY,
+  localMediaLinks,
+  spokenRichReply,
+} from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
 import { latestSessionOwner, latestSessionOwnerEventId } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
@@ -602,12 +606,25 @@ function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): str
     : "The operator rejected the dispatch";
 }
 
-function normalizedTerminalOutput(event: EventEnvelope): GeminiTerminalResult {
+/** T3 already separates display and speech. The Brain keeps the full reply for chat and review. */
+function voiceSummary(ledger: Ledger, sessionId: string, text: string): string {
+  if (ledger.operatorGeneration(sessionId)?.driver !== "brain") return text;
+  try {
+    return spokenRichReply(text) ?? text;
+  } catch {
+    // A reply the Markdown parser cannot handle is still available in chat.
+    return DISPLAY_SUMMARY;
+  }
+}
+
+function normalizedTerminalOutput(ledger: Ledger, event: EventEnvelope): GeminiTerminalResult {
   switch (event.type) {
     case "TaskCompleted":
       return {
         status: "completed",
-        ...(event.payload.summary ? { summary: event.payload.summary } : {}),
+        ...(event.payload.summary
+          ? { summary: voiceSummary(ledger, event.sessionId, event.payload.summary) }
+          : {}),
       };
     case "TaskFailed":
       return {
@@ -903,9 +920,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const terminalOutputForVoice = (event: EventEnvelope) => {
     const rest = event.taskId ? toldEarlier.get(event.taskId) : undefined;
     if (rest === undefined || event.type !== "TaskCompleted")
-      return normalizedTerminalOutput(event);
+      return normalizedTerminalOutput(ledger, event);
     toldEarlier.delete(event.taskId!);
-    return { status: "completed", summary: rest.join("\n\n"), earlierPartsTold: true };
+    return {
+      status: "completed",
+      summary: voiceSummary(ledger, event.sessionId, rest.join("\n\n")),
+      earlierPartsTold: true,
+    };
   };
   // Android announces its logical call before the SDP POST. One intent per session
   // lets Hang Up fence delayed requests even before the provider sees the offer.
@@ -1108,7 +1129,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         generation: gemini.generation,
         providerCallId: delegation.providerCallId,
         name: "delegate_to_operator",
-        result: normalizedTerminalOutput(event),
+        result: normalizedTerminalOutput(ledger, event),
       };
       const call = gemini.calls.get(delegation.providerCallId);
       if (call && call.name === "delegate_to_operator") call.result = message.result;
@@ -3243,7 +3264,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         voiceSessionId: delegation.sessionId,
         providerSessionId: delegation.providerSessionId,
         providerCallId: delegation.providerCallId,
-        output,
+        output:
+          typeof output.summary === "string"
+            ? { ...output, summary: voiceSummary(ledger, task.sessionId, output.summary) }
+            : output,
         createResponse: false,
       });
       return true;
