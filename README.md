@@ -125,9 +125,8 @@ preserves an existing `kate-learn/SKILL.md`, including any local edits.
 Each run checks up to twelve completed tasks from the last seven days in current foreground
 session bindings, compares them with existing skills, and saves justified changes automatically.
 It skips tasks with a delivered or possibly delivered mid-task correction because the ledger
-stores that correction without an ingestion policy. The review checkpoint lives in
-`.overseer-learning/reviewed.sqlite`. A failed review resumes from the last acknowledged
-record within the review window. The schedule reports changes in its own T3 thread.
+stores that correction without an ingestion policy. A failed review resumes from the last
+acknowledged record within the review window. The schedule reports changes in its own T3 thread.
 
 #### Moving the schedule into the daemon
 
@@ -135,12 +134,35 @@ The daemon can run the same review as its own routine on the brain driver. Only 
 may run the review at a time. The daemon cannot see the T3 task, so this handoff is manual. Every
 step uses the control token (administrator only). The routes are under `/v1/routines/learning`.
 
+**Before switching either way**, verify that the installed T3 reader and daemon use the same
+three absolute paths. Separate checkpoints can repeat reviews even with a shared ledger.
+
+- **Operator workspace** — Match the daemon's `OVERSEER_T3_WORKSPACE` to the installed
+  workspace (default `~/.overseer/operator`). Offline learning cannot infer a custom
+  workspace from `OVERSEER_T3_PROJECT_ID`.
+- **Ledger** — Match `--database` to the daemon's live `OVERSEER_DATABASE` or its default.
+  The installer and standalone daemon default to `.overseer/overseer.sqlite` under
+  `OVERSEER_PROJECT_DIR` (default `~/projects/overseer`). With neither override, the bundled
+  Mac daemon uses `~/Library/Application Support/Overseer/overseer.sqlite`, falling back to
+  the existing project ledger if the app ledger is absent.
+- **Checkpoint** — The daemon defaults to `.overseer-learning/reviewed.sqlite` under its
+  workspace. Set `OVERSEER_LEARNING_STATE` to the same absolute file in both environments
+  if you use a custom checkpoint.
+
+Installer flags `--workspace` and `--database` override `OVERSEER_T3_WORKSPACE` and `OVERSEER_DATABASE`.
+The installed reader saves all three defaults, including the checkpoint under the install
+workspace. The T3 task's environment overrides each independently at run time. Changing
+only the workspace leaves the saved checkpoint path in effect. The bundled daemon fills
+unset path variables from `~/.overseer/daemon.env`. The reader does not load that file.
+
 1. `POST /v1/routines/learning/preview {cron, timezone, limit?}` validates the schedule, shows
    the next three slots and the current routine, and writes nothing.
 2. `PUT /v1/routines/learning {clientRequestId, cron, timezone, limit?}` creates the one learning
    routine, paused. Retrying with the same `clientRequestId` returns it.
 3. Disable the T3 learning task, and confirm that no learning review is queued or running in T3.
-4. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
+4. Verify the three paths above. If they differ, keep both schedules paused until you resolve
+   the mismatch. Preserve both checkpoints. Do not reset, delete or guess how to merge them.
+5. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
    its next future slot. Slots that passed while it was paused are never run.
 
 For a daemon review of up to `N` records (`limit` from 1 to 12, default 12), the brain can
@@ -161,7 +183,8 @@ records a failure if the review cannot finish, keeps acknowledged writes and nev
 that run. A later occurrence can pick up records still awaiting review.
 
 To hand the review back to T3, call `POST /v1/routines/learning/pause {revision}`. This is
-refused while a run is still open. Re-enable the T3 task only after the pause succeeds.
+refused while a run is still open. Re-enable the T3 task only after the pause succeeds and
+you have verified that all three paths still match.
 
 A stopped daemon is not a paused routine. When the daemon restarts, an active routine runs one
 catch-up review for the slots it missed.
@@ -172,9 +195,8 @@ this closes the run as failed, keeps its explanation, and leaves the routine pau
 scheduled. Any other open run must settle first. To resume the review in the daemon instead,
 acknowledge the run with `acknowledgeRun` on `POST /v1/routines/:id/enable`.
 
-To move the review to the daemon again later, activate the same routine. The review checkpoint
-and learned skills are kept, so neither scheduler repeats a reviewed record. Pausing never
-replays or resumes a run.
+To move the review to the daemon again later, repeat the handoff checks and activate the
+same routine. Pausing preserves the checkpoint and learned skills without replaying a run.
 
 `GET /v1/routines/learning` shows the routine's state. Once it is provisioned, the response also
 carries `runs`, read together with the routine:
