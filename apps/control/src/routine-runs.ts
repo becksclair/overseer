@@ -30,6 +30,9 @@ export type RoutineClaim = {
 
 export type RoutineOutcome = { status: "completed" } | { status: "failed"; error: string };
 
+/** An executor that dispatches after admission may still get an uncertain start response. */
+export type RoutineSettlement = RoutineOutcome | { status: "indeterminate"; reason: string };
+
 /** What the runner tells a start about its own bookkeeping. */
 export type RoutineStart = {
   /**
@@ -48,7 +51,7 @@ export type RoutineExecutor = {
   start(
     claim: RoutineClaim,
     run: RoutineStart,
-  ): Promise<{ ref: string; settled: Promise<RoutineOutcome> }>;
+  ): Promise<{ ref: string; settled: Promise<RoutineSettlement> }>;
   /**
    * Reports what became of a run, from its receipt and `owner`, the process that reserved its
    * start. Must never start work. `unknown` leaves the run alone (its owner may still be live);
@@ -528,9 +531,9 @@ export class RoutineRunner {
       else this.#markIndeterminate(row, this.#now(), describe(error));
       return;
     }
-    // Unrecorded, the run's outcome is left to its receipt; nothing here awaits it.
-    const unwatched = () => void started.settled.catch(() => {});
-    if (this.#closed) return unwatched();
+    // Observe rejection even if recording admission throws. Only an admitted run is watched below.
+    void started.settled.catch(() => {});
+    if (this.#closed) return;
     // A peer's recovery may already have marked this run indeterminate, or recorded it running
     // from a receipt without knowing its ref. A settled outcome that won the race stands.
     const running = this.#database
@@ -540,13 +543,16 @@ export class RoutineRunner {
             OR (state = 'running' AND ref IS NULL))`,
       )
       .run(started.ref, row.run_id).changes;
-    if (!running) return unwatched();
+    if (!running) return;
     admit(true);
     // Awaited outside the start, so a long run does not hold up `stop()`.
     this.#watching.add(row.run_id);
     void started.settled
       .then((outcome) => {
-        if (!this.#closed) this.#settle(row.run_id, ["running"], outcome);
+        if (this.#closed) return;
+        if (outcome.status === "indeterminate")
+          this.#markIndeterminate(row, this.#now(), outcome.reason);
+        else this.#settle(row.run_id, ["running"], outcome);
       })
       // The run began but its outcome was lost, or could not be recorded; its receipt decides later.
       .catch((error: unknown) => this.#onError?.(error))

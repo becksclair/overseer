@@ -14,6 +14,7 @@ import {
   type RoutineClaim,
   type RoutineExecutor,
   type RoutineOutcome,
+  type RoutineSettlement,
   type RoutineStart,
 } from "./routine-runs.ts";
 import {
@@ -108,13 +109,12 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
       isCurrent: () => !ended && !!recordedRunning.get(runId, ref),
       limit,
     });
-    // No tool acts until the runner has durably recorded this run as running under its ref.
-    const admitted: OperatorToolBinding = {
+    const runTools: OperatorToolBinding = {
       tools: binding.tools,
       invoke: async (name, args, call) =>
-        (await run.admitted) && !ended
-          ? binding.invoke(name, args, call)
-          : { kind: "denied", reason: "The learning run is not active" },
+        ended
+          ? { kind: "denied", reason: "The learning run is not active" }
+          : binding.invoke(name, args, call),
     };
     const controller = new AbortController();
     const finish = async () => {
@@ -129,29 +129,35 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
       }
     };
     let events: AsyncIterable<OperatorEvent>;
-    let result: Awaited<ReturnType<OperatorContract["dispatch"]>>;
     try {
       events = await operator.events(controller.signal);
-      result = await operator.dispatch(
-        {
-          kind: "prompt",
-          text: options.prompt ?? LEARNING_REVIEW_PROMPT,
-          commandId: runId,
-          ingestionPolicy: "exclude",
-        },
-        { tools: admitted },
-      );
     } catch (error) {
       await finish();
       throw error;
     }
-    if (result.kind !== "accepted") {
-      await finish();
-      if (result.kind === "rejected") throw new RoutineNotStartedError(result.reason);
-      throw new Error(result.reason);
-    }
-    const settled = (async (): Promise<RoutineOutcome> => {
+    // The runner needs our ref to admit the run. Until then even a text-only dispatch could
+    // leave a successful Brain receipt for work the runner never authorized.
+    const settled = (async (): Promise<RoutineSettlement> => {
       try {
+        if (!(await run.admitted) || !recordedRunning.get(runId, ref))
+          return { status: "failed", error: "The learning run was not admitted" };
+        let result: Awaited<ReturnType<OperatorContract["dispatch"]>>;
+        try {
+          result = await operator.dispatch(
+            {
+              kind: "prompt",
+              text: options.prompt ?? LEARNING_REVIEW_PROMPT,
+              commandId: runId,
+              ingestionPolicy: "exclude",
+            },
+            { tools: runTools },
+          );
+        } catch (error) {
+          return { status: "indeterminate", reason: describe(error) };
+        }
+        if (result.kind === "rejected") return { status: "failed", error: result.reason };
+        if (result.kind === "indeterminate")
+          return { status: "indeterminate", reason: result.reason };
         for await (const event of events) if (TERMINAL.has(event.kind)) return outcomeOf(event);
         throw new Error("The learning run ended without an outcome");
       } finally {

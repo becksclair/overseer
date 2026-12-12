@@ -549,6 +549,40 @@ describe("routine runs", () => {
     expect(await seen("late")).toEqual({ admitted: false, row: { state: "starting", ref: null } });
   });
 
+  test("a failed running write still observes a late settlement rejection", async () => {
+    const ledger = new Ledger(await ledgerPath());
+    cleanups.push(() => ledger.close());
+    learning(ledger);
+    ledger.reminders.fireDue(nineInMadrid(10), nineInMadrid(10) - HOUR);
+    ledger.database
+      .exec(`CREATE TEMP TRIGGER deny_running BEFORE UPDATE OF state ON routine_executions
+      WHEN NEW.state = 'running' BEGIN SELECT RAISE(ABORT, 'running write failed'); END`);
+    const late = Promise.withResolvers<RoutineOutcome>();
+    const admission = Promise.withResolvers<boolean>();
+    const errors: unknown[] = [];
+    const routines = ledger.reminders.routineRunner(
+      {
+        fixture: {
+          async start(_claim, run) {
+            admission.resolve(run.admitted);
+            return { ref: "fixture", settled: late.promise };
+          },
+          async reconcile() {
+            return { status: "unknown" };
+          },
+        },
+      },
+      { onError: (error) => errors.push(error) },
+    );
+    cleanups.push(() => routines.stop());
+    routines.drain();
+    expect(await admission.promise).toBe(false);
+    late.reject(new Error("late rejection"));
+    await settle();
+    expect(errors.map(String)).toEqual([expect.stringContaining("running write failed")]);
+    expect(routines.executions()).toMatchObject([{ state: "starting" }]);
+  });
+
   test("an owned start is left to its receipt, and never reconciled by the runner starting it", async () => {
     const path = await ledgerPath();
     const first = new Ledger(path);
