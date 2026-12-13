@@ -1890,6 +1890,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // whose receipt the operator would answer with. It fails unsent; its own receipt stays.
     if (!result && sharedReceipt(claimed.commandId, claimed.commandId, "task"))
       result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
+    // A restart can leave an accepted contact task pending. Never send its generic prompt
+    // without the owner's one-use selection, which only existed in the original call.
+    if (
+      !result &&
+      claimed.requiresContactSelection &&
+      foregroundTools?.contactNamePrefix === undefined
+    )
+      result = { kind: "rejected", commandId: claimed.commandId, reason: CONTACT_UNAVAILABLE };
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -2072,7 +2080,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       {
         eventId: `dispatch-failed:${claimed.commandId}`,
         source: "operator",
-        ingestionPolicy: "eligible",
+        ingestionPolicy: claimed.requiresContactSelection ? "exclude" : "eligible",
         type: "TaskFailed",
         payload: unreached
           ? {

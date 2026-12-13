@@ -531,6 +531,7 @@ export type TaskDispatch = {
   connectionEpoch: number;
   instruction: string;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
+  requiresContactSelection?: true;
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -3433,7 +3434,12 @@ export class Ledger {
     // The full request hash fences retries. Keep the one-use selection out of durable history.
     const stored =
       command.type === "TaskSteer" && command.payload.contactNamePrefix !== undefined
-        ? { ...command, payload: { instruction: command.payload.instruction } }
+        ? {
+            ...command,
+            payload: { instruction: command.payload.instruction },
+            // Private receipt marker. The generic instruction alone cannot authorize recovery.
+            requiresContactSelection: true,
+          }
         : command;
     this.database
       .query(`
@@ -6704,8 +6710,9 @@ export class Ledger {
 
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
     const receipt = this.database
-      .query<{ eligible: number }, [string]>(`
-        SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible
+      .query<{ eligible: number; contact: number }, [string]>(`
+        SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
+               json_extract(envelope_json, '$.requiresContactSelection') IS 1 AS contact
         FROM command_receipts WHERE command_id = ?
       `)
       .get(row.command_id);
@@ -6720,6 +6727,7 @@ export class Ledger {
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
+      ...(receipt?.contact && { requiresContactSelection: true as const }),
       ...(transcriptTail ? { transcriptTail } : {}),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),

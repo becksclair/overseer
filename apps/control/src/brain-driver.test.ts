@@ -30,6 +30,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { gmailLabelRead, gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
+import { configureGoogleContactsRead } from "./personal-read-startup.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -1109,12 +1110,56 @@ describe("brain driver", () => {
     }
   });
 
+  test.each([true, false])(
+    "pending contact instruction on restart (selection: %s)",
+    async (selected) => {
+      const { fixture, openLedger, start } = await daemonParts();
+      const before = openLedger("brain");
+      const id = "contact-recovery";
+      const epoch = before.startSessionConnection(id, "openai", "desktop", SETTINGS);
+      const original = {
+        ...task(id, epoch, "read", CONTACT_LOOKUP_INSTRUCTION),
+        ingestionPolicy: "exclude",
+        payload: {
+          instruction: CONTACT_LOOKUP_INSTRUCTION,
+          ...(selected && { contactNamePrefix: "Zéli" }),
+        },
+      };
+      before.commitCommand(original);
+      expect(before.taskDispatchForCommand("read")?.state).toBe("pending");
+      before.close();
+
+      const after = openLedger("brain");
+      const { runtime, t3 } = await start(after);
+      try {
+        await until(() => outcomes(after, id).length === 1);
+        expect(fixture.requests).toHaveLength(selected ? 0 : 1);
+        expect(t3.actions).toEqual([]);
+        if (selected) {
+          expect(outcomes(after, id)[0]).toMatchObject({
+            type: "TaskFailed",
+            ingestionPolicy: "exclude",
+            payload: { code: "operator_rejected", retryable: false },
+          });
+          expect(after.commitCommand(original).duplicate).toBe(true);
+          expect(after.recoverTaskDispatches()).toEqual([]);
+          expect(outcomes(after, id)).toHaveLength(1);
+        } else {
+          expect(outcomes(after, id)[0]?.type).toBe("TaskCompleted");
+        }
+      } finally {
+        await runtime.close();
+        after.close();
+      }
+    },
+  );
+
   test.each(["admin", "device", "absent", "unselected", "revoked", "t3"] as const)(
     "selected Contacts names through TaskSteer and Pi (%s)",
     async (scenario) => {
       const deviceId = crypto.randomUUID();
       const owner = scenario === "device" ? "android" : "desktop";
-      const { fixture, openLedger, start } = await daemonParts(() =>
+      const { directory, fixture, openLedger, start } = await daemonParts(() =>
         owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
       );
       const sessionId = "contacts";
@@ -1190,15 +1235,39 @@ describe("brain driver", () => {
       const read = {
         bind: (_expected: typeof scope, isAuthorized: () => boolean, prefix?: string) => {
           if (!prefix) throw new Error("An ordinary task must never bind Contacts");
-          return scenario === "revoked" ? undefined : adapter.bind(prefix, isAuthorized);
+          return adapter.bind(prefix, isAuthorized);
         },
       };
+      let lookup: OperatorRuntimeOptions["googleContactsRead"] =
+        scenario === "absent" ? undefined : read;
+      const config = join(directory, "contacts.json");
+      if (scenario === "revoked") {
+        writeFileSync(
+          config,
+          JSON.stringify({
+            clientId: "fixture-client.apps.googleusercontent.com",
+            clientSecret: "fixture-contacts-secret",
+            refreshToken: "1//fixture-contacts-refresh",
+            groupResourceName: group,
+          }),
+          { mode: 0o600 },
+        );
+        lookup = configureGoogleContactsRead(
+          { OVERSEER_GOOGLE_CONTACTS_READ_CONFIG: config },
+          {
+            fetch: async () => {
+              tokens++;
+              throw new Error("No request expected");
+            },
+          },
+        );
+      }
       const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
       if (owner === "android") enrollPhone(ledger, deviceId);
       const { portableRead, invocations } = collidingPortable(name);
       const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
         portableRead,
-        googleContactsRead: scenario === "absent" ? undefined : read,
+        googleContactsRead: lookup,
       });
       const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
       const expected = { matches: [{ displayName: "Ada Fixture" }], incomplete: false };
@@ -1223,6 +1292,7 @@ describe("brain driver", () => {
         }
         const sent = scenario === "admin";
         if (scenario === "revoked") {
+          rmSync(config);
           control.send(selected);
           await until(() => outcomes(ledger, sessionId).length === 1);
           expect(outcomes(ledger, sessionId)[0]).toMatchObject({

@@ -475,7 +475,7 @@ export function configureGoogleContactsRead(
       selectedPrefix?: string,
     ): OperatorToolBinding | undefined {
       const key = daemonToolScopeKey(expected);
-      if (selectedPrefix === undefined) return;
+      if (selectedPrefix === undefined || !current()) return;
       if (attempted.get(key)) {
         attempted.set(key, true, isAuthorized);
         return;

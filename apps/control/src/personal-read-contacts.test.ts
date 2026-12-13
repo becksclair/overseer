@@ -185,8 +185,10 @@ test.each([
   ],
 ])("a config later %s revokes the read before any exchange", async (_, change) => {
   const { configure, path, tokenRequests, people } = await fixture();
-  const binding = configure()!.bind(scopeOf("a"), () => true, "Ada")!;
+  const startup = configure()!;
+  const binding = startup.bind(scopeOf("a"), () => true, "Ada")!;
   await change(path);
+  expect(startup.bind(scopeOf("b"), () => true, "Ada")).toBeUndefined();
   expect(await binding.invoke(googleContactsReadToolName, {}, call)).toEqual(revoked);
   expect(tokenRequests).toEqual([]);
   expect(people).toEqual([]);
