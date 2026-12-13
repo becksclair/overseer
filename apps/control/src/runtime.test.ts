@@ -7896,9 +7896,14 @@ function cancelTask(connectionEpoch: number) {
   };
 }
 
-test.each(["connected", "sideband-timeout", "ambiguous-send"])(
+test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
   "a spoken watch lookup is read-only and its terminal result goes to the originating call once (%s)",
   async (scenario) => {
+    const countOnly = scenario === "count-only";
+    const connected = scenario === "connected" || countOnly;
+    const summary = countOnly
+      ? "I ran the check directly.\n\nResult: 0 active watch rules."
+      : "No. The fixture watch is active.";
     const bindings: (OperatorToolBinding | undefined)[] = [];
     const firstLookup = Promise.withResolvers<unknown>();
     class VoiceLookupOperator extends FakeOperator {
@@ -7957,7 +7962,7 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
         delegatedTurnGapMs: 5,
         ackWindowMs: 0,
         reconnectMinMs: 5,
-        workingNudgeMs: scenario === "connected" ? [5, 5] : [],
+        workingNudgeMs: connected ? [5, 5] : [],
       },
       classify: async () => "delegate",
       onTurn: (turn) => runtime.recordVoiceTurn(turn),
@@ -8006,7 +8011,9 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       });
     };
     try {
-      const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
+      const rule = countOnly
+        ? undefined
+        : runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });
       original.socket.send(JSON.stringify({ type: "start", ...session }));
       const { connectionEpoch } = await original.type("session");
       const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
@@ -8016,8 +8023,22 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       });
       expect(offer.status).toBe(200);
       expect(instructions).toContain("until the matching result arrives");
-      ask("Are all my watch rules gone?", 0, "first-lookup");
-      expect(await firstLookup.promise).toEqual({ kind: "result", rules: [rule] });
+      if (countOnly) {
+        const [waiting, result] = instructions.split("When a result arrives:");
+        expect(waiting).toContain("Acknowledge once");
+        expect(waiting).toContain("A hum, a trailing thought or a quiet pause");
+        expect(result).toContain(
+          "If she explicitly asked for just the count and the result fully answers her request without needing anything from her, say only the number once and stop.",
+        );
+      }
+      ask(
+        countOnly
+          ? "How many active watch rules do I have? Just the count."
+          : "Are all my watch rules gone?",
+        0,
+        "first-lookup",
+      );
+      expect(await firstLookup.promise).toEqual({ kind: "result", rules: rule ? [rule] : [] });
       const foreground = bindings[0]!;
       const admitted = runtime.ledger.delegationForProviderCall(
         sessionId,
@@ -8029,7 +8050,7 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       expect(
         await foreground.invoke(
           "remove_watch_rule",
-          { ruleId: rule.id },
+          { ruleId: rule?.id ?? "missing" },
           { toolCallId: "voice-remove" },
         ),
       ).toMatchObject({ kind: "denied" });
@@ -8050,17 +8071,18 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       ).toMatchObject({ kind: "denied" });
 
       // Hold the answer through both busy cues. Neither may suggest a finding.
-      if (scenario === "connected") await until(() => commentary().length >= 2);
+      if (connected) await until(() => commentary().length >= 2);
       const cues = commentary();
-      expect(cues).toHaveLength(scenario === "connected" ? 2 : 0);
+      expect(cues).toHaveLength(connected ? 2 : 0);
+      if (connected) expect(cues[0]?.content).toContain("hum");
       for (const cue of cues) {
         expect(cue.delegation_id).toBe("first-lookup");
         expect(cue.content).toContain("quiet");
-        expect(cue.content).not.toMatch(/\b(yes|no|none|zero|active|got it)\b/i);
+        expect(cue.content).not.toMatch(/\b(yes|no|none|zero|\d+|active|got it)\b/i);
       }
 
       if (scenario === "sideband-timeout") disconnectSideband!();
-      operatorReply(operator, "watch-result", "No. The fixture watch is active.");
+      operatorReply(operator, "watch-result", summary);
       operatorFinish(operator, "watch-completed");
       operatorFinish(operator, "watch-completed");
       const callbackState = () =>
@@ -8073,7 +8095,7 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
       }
       const expectedState = scenario === "ambiguous-send" ? "indeterminate" : "sent";
       await until(() => callbackState() === expectedState);
-      if (scenario !== "connected") {
+      if (!connected) {
         const expectedReconnections = scenario === "sideband-timeout" ? 2 : 1;
         disconnectSideband!();
         await reconnectSideband();
@@ -8090,7 +8112,7 @@ test.each(["connected", "sideband-timeout", "ambiguous-send"])(
         ...cues,
         expect.objectContaining({
           delegation_id: "first-lookup",
-          content: "No. The fixture watch is active.",
+          content: summary,
         }),
       ]);
 
