@@ -1610,6 +1610,19 @@ describe("Decisions judges", () => {
     expect(await createWatchTriage({ apiKey: "key", fetch: refused })(t3)).toBe("nudge");
   });
 
+  test("the reply judge passes through a bare zero and asks about each requested result", async () => {
+    const result = answering([{ choice: "partial", confidence: 0.2 }]);
+    const judge = createReplyJudge({ apiKey: "key", fetch: result.fetcher });
+    expect(await judge({ asked: ["Check active watch rules. Just the count."], reply: "0" })).toBe(
+      "complete",
+    );
+    const { input } = result.bodies[0];
+    expect(input[0].content).toContain(
+      "A count can be just a number, including 0. Check each requested result separately.",
+    );
+    expect(input.at(-1).content[0].text).toBe("0");
+  });
+
   test("a reply is partial only on a confident verdict", async () => {
     const input = { asked: ["Count the files", "And name the branch"], reply: "Two hundred" };
     const partial = answering([{ choice: "partial", confidence: 0.9 }]);
