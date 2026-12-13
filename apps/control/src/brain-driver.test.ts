@@ -15,7 +15,11 @@ import {
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
-import { DEFAULT_VOICE_SETTINGS, type VoiceSettings } from "@overseer/protocol";
+import {
+  CONTACT_LOOKUP_INSTRUCTION,
+  DEFAULT_VOICE_SETTINGS,
+  type VoiceSettings,
+} from "@overseer/protocol";
 import { OpenAiLiveGateway, type ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
 import { z } from "zod";
@@ -23,7 +27,10 @@ import { command, startHindsightStub, task } from "./brain-driver-fixture.ts";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { gmailLabelRead, gmailLabelReadToolName } from "./gmail-label-read.ts";
+import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
+import { configureGoogleContactsRead } from "./personal-read-startup.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -228,15 +235,18 @@ async function connect(
   await new Promise<void>((resolve) =>
     socket.addEventListener("open", () => resolve(), { once: true }),
   );
+  const errors: string[] = [];
   const session = Promise.withResolvers<number>();
   socket.addEventListener("message", ({ data }) => {
     const message = JSON.parse(String(data));
     if (message.type === "session") session.resolve(message.connectionEpoch);
+    if (message.type === "error") errors.push(message.error.message);
   });
   socket.send(JSON.stringify({ sessionId, provider: "openai", ...init }));
   const epoch = await session.promise;
   return {
     epoch,
+    errors,
     send: (message: unknown) => socket.send(JSON.stringify(message)),
     close: () => socket.close(),
   };
@@ -1099,6 +1109,435 @@ describe("brain driver", () => {
       }
     }
   });
+
+  test.each([true, false])(
+    "pending contact instruction on restart (selection: %s)",
+    async (selected) => {
+      const { fixture, openLedger, start } = await daemonParts();
+      const before = openLedger("brain");
+      const id = "contact-recovery";
+      const epoch = before.startSessionConnection(id, "openai", "desktop", SETTINGS);
+      const original = {
+        ...task(id, epoch, "read", CONTACT_LOOKUP_INSTRUCTION),
+        ingestionPolicy: "exclude",
+        payload: {
+          instruction: CONTACT_LOOKUP_INSTRUCTION,
+          ...(selected && { contactNamePrefix: "Zéli" }),
+        },
+      };
+      before.commitCommand(original);
+      expect(before.taskDispatchForCommand("read")?.state).toBe("pending");
+      before.close();
+
+      const after = openLedger("brain");
+      const { runtime, t3 } = await start(after);
+      try {
+        await until(() => outcomes(after, id).length === 1);
+        expect(fixture.requests).toHaveLength(selected ? 0 : 1);
+        expect(t3.actions).toEqual([]);
+        if (selected) {
+          expect(outcomes(after, id)[0]).toMatchObject({
+            type: "TaskFailed",
+            ingestionPolicy: "exclude",
+            payload: { code: "operator_rejected", retryable: false },
+          });
+          expect(after.commitCommand(original).duplicate).toBe(true);
+          expect(after.recoverTaskDispatches()).toEqual([]);
+          expect(outcomes(after, id)).toHaveLength(1);
+        } else {
+          expect(outcomes(after, id)[0]?.type).toBe("TaskCompleted");
+        }
+      } finally {
+        await runtime.close();
+        after.close();
+      }
+    },
+  );
+
+  test.each(["admin", "device", "absent", "unselected", "revoked", "t3"] as const)(
+    "selected Contacts names through TaskSteer and Pi (%s)",
+    async (scenario) => {
+      const deviceId = crypto.randomUUID();
+      const owner = scenario === "device" ? "android" : "desktop";
+      const { directory, fixture, openLedger, start } = await daemonParts(() =>
+        owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
+      );
+      const sessionId = "contacts";
+      const ownerId = owner === "android" ? `android:${deviceId}` : "fixture-owner";
+      const scope = {
+        sessionId,
+        ownerId,
+        taskId: "task-read",
+        dispatchId: "read",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        connectionEpoch: 1,
+      };
+      const name = googleContactsReadToolName;
+      fixture.callToolFor(CONTACT_LOOKUP_INSTRUCTION, name);
+      const group = "contactGroups/fixtureGroup";
+      const email = "contact-fixture@example.invalid";
+      let tokens = 0;
+      const requests: string[] = [];
+      const adapter = googleContactsRead(
+        { groupResourceName: group },
+        {
+          async accessToken() {
+            tokens++;
+            return "contacts-fixture-token";
+          },
+          async fetch(url) {
+            requests.push(url);
+            if (url.includes("people:batchGet"))
+              return Response.json({
+                responses: [
+                  {
+                    requestedResourceName: "people/c1",
+                    person: {
+                      names: [
+                        {
+                          metadata: { source: { type: "CONTACT" } },
+                          givenName: "Zélie",
+                          displayName: "Ada Fixture",
+                        },
+                      ],
+                      emailAddresses: [{ value: email }],
+                      phoneNumbers: [{ value: "+1 555 0100" }],
+                    },
+                  },
+                  {
+                    requestedResourceName: "people/c2",
+                    person: {
+                      names: [
+                        { metadata: { source: { type: "CONTACT" } }, displayName: "Grace Fixture" },
+                      ],
+                    },
+                  },
+                  {
+                    requestedResourceName: "people/c3",
+                    person: {
+                      names: [
+                        { metadata: { source: { type: "PROFILE" } }, displayName: "Zélie Profile" },
+                      ],
+                    },
+                  },
+                ],
+              });
+            return Response.json({
+              resourceName: group,
+              groupType: "USER_CONTACT_GROUP",
+              memberCount: 3,
+              memberResourceNames: ["people/c1", "people/c2", "people/c3"],
+            });
+          },
+        },
+      );
+      const read = {
+        bind: (_expected: typeof scope, isAuthorized: () => boolean, prefix?: string) => {
+          if (!prefix) throw new Error("An ordinary task must never bind Contacts");
+          return adapter.bind(prefix, isAuthorized);
+        },
+      };
+      let lookup: OperatorRuntimeOptions["googleContactsRead"] =
+        scenario === "absent" ? undefined : read;
+      const config = join(directory, "contacts.json");
+      if (scenario === "revoked") {
+        writeFileSync(
+          config,
+          JSON.stringify({
+            clientId: "fixture-client.apps.googleusercontent.com",
+            clientSecret: "fixture-contacts-secret",
+            refreshToken: "1//fixture-contacts-refresh",
+            groupResourceName: group,
+          }),
+          { mode: 0o600 },
+        );
+        lookup = configureGoogleContactsRead(
+          { OVERSEER_GOOGLE_CONTACTS_READ_CONFIG: config },
+          {
+            fetch: async () => {
+              tokens++;
+              throw new Error("No request expected");
+            },
+          },
+        );
+      }
+      const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+      if (owner === "android") enrollPhone(ledger, deviceId);
+      const { portableRead, invocations } = collidingPortable(name);
+      const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
+        portableRead,
+        googleContactsRead: lookup,
+      });
+      const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
+      const expected = { matches: [{ displayName: "Ada Fixture" }], incomplete: false };
+      const selected = {
+        ...task(sessionId, control.epoch, scope.dispatchId, CONTACT_LOOKUP_INSTRUCTION),
+        ingestionPolicy: "exclude",
+        payload: { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: "Zéli" },
+      };
+      try {
+        if (scenario === "admin") {
+          const readonly = runtime.bindOperatorTools(
+            scope,
+            "read-only",
+            Promise.resolve(true),
+            () => true,
+          )!;
+          expect(readonly.tools.map((tool) => tool.name)).not.toContain(name);
+          expect(await readonly.invoke(name, {}, { toolCallId: "read-only" })).not.toMatchObject({
+            kind: "untrusted",
+          });
+          expect([tokens, requests.length]).toEqual([0, 0]);
+        }
+        const sent = scenario === "admin";
+        if (scenario === "revoked") {
+          rmSync(config);
+          control.send(selected);
+          await until(() => outcomes(ledger, sessionId).length === 1);
+          expect(outcomes(ledger, sessionId)[0]).toMatchObject({
+            type: "TaskFailed",
+            payload: { message: "Contact lookup is unavailable." },
+          });
+          expect(fixture.requests).toHaveLength(0);
+          expect(tokens).toBe(0);
+          return;
+        }
+        if (scenario === "device" || scenario === "absent" || scenario === "t3") {
+          control.send(selected);
+          await until(() => control.errors.length > 0);
+          expect(control.errors[0]).toMatch(/source does not match|not configured|Brain session/);
+          expect(ledger.commandResult(selected)).toBeNull();
+          expect(tokens).toBe(0);
+          if (scenario === "t3") {
+            expect(t3.actions).toEqual([]);
+            return;
+          }
+        }
+        control.send(
+          sent
+            ? selected
+            : {
+                ...task(sessionId, control.epoch, scope.dispatchId, CONTACT_LOOKUP_INSTRUCTION),
+                source: owner,
+              },
+        );
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
+        expect(offered).toEqual(sent ? [name] : []);
+        expect(tokens).toBe(sent ? 1 : 0);
+        expect(requests).toHaveLength(sent ? 2 : 0);
+        if (sent) {
+          expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+          const fence = /untrusted_data_[0-9a-f]{32}/.exec(
+            fixture.requests[0]!.instructions.join("\n"),
+          )?.[0];
+          expect(fence).toBeDefined();
+          // Only the matching contact's display name crosses; email, phone and profile names do not.
+          expect(fixture.requests[1]!.toolOutputs).toEqual([
+            `<${fence} source="google-contacts">${JSON.stringify(expected)}</${fence}>`,
+          ]);
+          expect(captured(ledger, sessionId)).toEqual([]);
+          expect(fixture.requests[0]!.lastUserText).toBe(CONTACT_LOOKUP_INSTRUCTION);
+          const receipt = ledger.database
+            .query("SELECT envelope_json FROM command_receipts WHERE command_id = 'read'")
+            .get();
+          expect(JSON.stringify(receipt)).toContain(CONTACT_LOOKUP_INSTRUCTION);
+          expect(JSON.stringify(receipt)).not.toContain("Zéli");
+          expect(JSON.stringify(ledger.taskDispatchForCommand(scope.dispatchId))).not.toContain(
+            "Zéli",
+          );
+          expect(JSON.stringify(ledger.replay(sessionId, 0))).not.toContain("Zéli");
+        }
+        expect(JSON.stringify(fixture.requests)).not.toContain(email);
+        expect(JSON.stringify(fixture.requests)).not.toContain("Zéli");
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toContain("Ada Fixture");
+        expect(invocations()).toBe(0);
+        expect(t3.created).toEqual([]);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+        await runtime.close();
+        ledger.close();
+      }
+
+      // The selection expires even if the connector survives. Its result stays in chat, so
+      // later answers that repeat it stay out of automatic memory capture.
+      if (scenario !== "admin") return;
+      const prior = fixture.requests[1]!.toolOutputs[0]!;
+      for (const turn of [1, 2]) {
+        const reopened = openLedger("brain");
+        const next = await start(reopened, undefined, true, undefined, undefined, {
+          googleContactsRead: read,
+        });
+        const resumed = await connect(next.runtime.port!, sessionId);
+        try {
+          const changed = {
+            ...selected,
+            payload: { ...selected.payload, contactNamePrefix: "Grace" },
+          };
+          expect(reopened.commandResult(selected)?.duplicate).toBe(true);
+          expect(() => reopened.commandResult(changed)).toThrow("command_id_reuse");
+          resumed.send(selected);
+          resumed.send(changed);
+          await until(() => resumed.errors.length === 1);
+          expect(resumed.errors[0]).toContain("command_id_reuse");
+          fixture.answer(() => "Ada Fixture");
+          resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the contact"));
+          await until(() => outcomes(reopened, sessionId).length === turn + 1);
+          expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
+          const request = fixture.requests.at(-1)!;
+          expect(request.tools).not.toContain(name);
+          expect(request.toolOutputs).toContain(prior);
+          expect(captured(reopened, sessionId)).not.toContainEqual(
+            expect.objectContaining({ text: expect.stringContaining("Ada Fixture") }),
+          );
+          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
+            Array(turn).fill("user"),
+          );
+          expect([tokens, requests.length]).toEqual([1, 2]);
+          expect(next.t3.created).toEqual([]);
+          expect(next.t3.actions).toEqual([]);
+        } finally {
+          resumed.close();
+          await next.runtime.close();
+          reopened.close();
+        }
+      }
+    },
+  );
+
+  test.each(["admin", "device", "absent"] as const)(
+    "selected Gmail label counts through TaskSteer and Pi (%s)",
+    async (scenario) => {
+      const deviceId = crypto.randomUUID();
+      const owner = scenario === "device" ? "android" : "desktop";
+      const { fixture, openLedger, start } = await daemonParts(() =>
+        owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
+      );
+      const sessionId = "gmail";
+      const ownerId = owner === "android" ? `android:${deviceId}` : "fixture-owner";
+      const scope = {
+        sessionId,
+        ownerId,
+        taskId: "task-read",
+        dispatchId: "read",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        connectionEpoch: 1,
+      };
+      const name = gmailLabelReadToolName;
+      let tokens = 0;
+      const requests: string[] = [];
+      const read = gmailLabelRead(scope, {
+        selection: () => ({ labelId: "Label_fixture", revision: 1 }),
+        async accessToken() {
+          tokens++;
+          return "gmail-fixture-token";
+        },
+        async fetch(url) {
+          requests.push(url);
+          return Response.json({
+            id: "Label_fixture",
+            type: "user",
+            messagesTotal: 5193,
+            messagesUnread: 4271,
+            threadsTotal: 6011,
+            name: "Private label name",
+          });
+        },
+      });
+      const ledger = openLedger("brain");
+      if (owner === "android") enrollPhone(ledger, deviceId);
+      const { portableRead, invocations } = collidingPortable(name);
+      const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
+        portableRead,
+        gmailLabelRead: scenario === "absent" ? undefined : read,
+      });
+      const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
+      const expected = { messagesTotal: 5193, messagesUnread: 4271 };
+      try {
+        if (scenario === "admin") {
+          const readonly = runtime.bindOperatorTools(
+            scope,
+            "read-only",
+            Promise.resolve(true),
+            () => true,
+          )!;
+          expect(readonly.tools.map((tool) => tool.name)).not.toContain(name);
+          expect(await readonly.invoke(name, {}, { toolCallId: "read-only" })).not.toMatchObject({
+            kind: "untrusted",
+          });
+          expect([tokens, requests.length]).toEqual([0, 0]);
+        }
+        const instruction = `call:${name} {}`;
+        control.send({
+          ...task(sessionId, control.epoch, scope.dispatchId, instruction),
+          source: owner,
+        });
+        await until(() => outcomes(ledger, sessionId).length === 1);
+        const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
+        const sent = scenario === "admin";
+        expect(offered).toEqual(sent ? [name] : []);
+        expect(tokens).toBe(sent ? 1 : 0);
+        expect(requests).toHaveLength(sent ? 1 : 0);
+        if (sent) {
+          expect(outcomes(ledger, sessionId)[0]?.type).toBe("TaskCompleted");
+          const fence = /untrusted_data_[0-9a-f]{32}/.exec(
+            fixture.requests[0]!.instructions.join("\n"),
+          )?.[0];
+          expect(fence).toBeDefined();
+          // Only the two message counts cross; the label name and thread counts do not.
+          expect(fixture.requests[1]!.toolOutputs).toEqual([
+            `<${fence} source="gmail">${JSON.stringify(expected)}</${fence}>`,
+          ]);
+          expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+        }
+        expect(JSON.stringify(fixture.requests)).not.toContain("Private label name");
+        expect(JSON.stringify(fixture.requests)).not.toContain("6011");
+        if (!sent) expect(JSON.stringify(fixture.requests)).not.toContain("4271");
+        expect(invocations()).toBe(0);
+        expect(t3.created).toEqual([]);
+        expect(t3.actions).toEqual([]);
+      } finally {
+        control.close();
+        await runtime.close();
+        ledger.close();
+      }
+
+      // The connector is gone on restart, but its result stays in this generation's chat, so
+      // later answers that repeat it stay out of automatic memory capture.
+      if (scenario !== "admin") return;
+      const prior = fixture.requests[1]!.toolOutputs[0]!;
+      for (const turn of [1, 2]) {
+        const reopened = openLedger("brain");
+        const next = await start(reopened);
+        const resumed = await connect(next.runtime.port!, sessionId);
+        try {
+          fixture.answer(() => "4271 unread");
+          resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the count"));
+          await until(() => outcomes(reopened, sessionId).length === turn + 1);
+          expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
+          const request = fixture.requests.at(-1)!;
+          expect(request.tools).not.toContain(name);
+          expect(request.toolOutputs).toContain(prior);
+          expect(captured(reopened, sessionId)).not.toContainEqual(
+            expect.objectContaining({ text: expect.stringContaining("4271") }),
+          );
+          expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
+            Array(turn + 1).fill("user"),
+          );
+          expect([tokens, requests.length]).toEqual([1, 1]);
+          expect(next.t3.created).toEqual([]);
+          expect(next.t3.actions).toEqual([]);
+        } finally {
+          resumed.close();
+          await next.runtime.close();
+          reopened.close();
+        }
+      }
+    },
+  );
 
   test("an Obsidian note reaches the brain as fenced untrusted text, its inert marker escaped", async () => {
     const authorization = "Bearer synthetic-obsidian-fixture";

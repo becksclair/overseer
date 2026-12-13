@@ -10,6 +10,8 @@ import {
   googleCalendarReadToolName,
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
+import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { gmailLabelReadToolName, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import {
@@ -192,6 +194,15 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
   >;
 };
 
+/** The owner's selected Contacts lookup for one dispatch, or nothing when none is selected. */
+export type GoogleContactsReadBinding = {
+  bind(
+    expected: DaemonToolScope,
+    isAuthorized: () => boolean,
+    selectedPrefix?: string,
+  ): OperatorToolBinding | undefined;
+};
+
 export type ControlServiceOptions = {
   port?: number;
   hostname?: string;
@@ -211,6 +222,8 @@ export type ControlServiceOptions = {
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
   googleDriveRead?: GoogleDriveReadBinding;
+  googleContactsRead?: GoogleContactsReadBinding;
+  gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">;
   handoffPush?: HandoffPush;
@@ -2878,6 +2891,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 { taskId: command.taskId, dispatchId: command.commandId },
                 socket,
               );
+              if (command.payload.contactNamePrefix !== undefined) {
+                if (!foregroundToolScope || !hasDesktopBrainOwner(command.sessionId))
+                  throw new Error(
+                    "Contact lookup requires the current desktop owner and a Brain session.",
+                  );
+                if (!options.googleContactsRead)
+                  throw new Error("Contacts is not configured for this desktop.");
+              }
             }
           }
           const result = ledger.commitCommand(command, decide, publish, undefined, data.clientId);
@@ -2944,6 +2965,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       admissionAccepted: Promise<boolean>,
       isCurrentRun: () => boolean,
       callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
+      selectedPrefix?: string,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -3001,6 +3023,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
             options.googleDriveRead?.bind(expected, desktopBrainCurrent),
+            selectedPrefix === undefined
+              ? undefined
+              : options.googleContactsRead?.bind(expected, desktopBrainCurrent, selectedPrefix),
+            options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             options.codingWorkers?.bind(expected, desktopBrainCurrent),
           ]
         : [];
@@ -3017,6 +3043,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === fastmailReadToolName ||
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
+          name === googleContactsReadToolName ||
+          name === gmailLabelReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,
       )

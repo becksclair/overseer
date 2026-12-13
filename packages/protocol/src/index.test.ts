@@ -3,6 +3,7 @@ import {
   applyVoiceWorkStatusDelivery,
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
+  CONTACT_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   operatorReasoningChoice,
@@ -1077,6 +1078,35 @@ const attachmentCommand = (attachmentIds: string[]) => ({
 });
 
 describe("protocol envelopes", () => {
+  test("a contact selection is a bounded desktop-only task without extra context", () => {
+    const command = {
+      ...base,
+      type: "TaskSteer",
+      commandId: "contact-command",
+      taskId: "contact-task",
+      source: "desktop",
+      ingestionPolicy: "exclude",
+      payload: { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: "é".repeat(32) },
+    } as const;
+    expect(parseCommandEnvelope(command)).toEqual(command);
+    for (const contactNamePrefix of ["", " ", "é".repeat(33), "A\tB", "\ud800"]) {
+      expect(() =>
+        parseCommandEnvelope({ ...command, payload: { ...command.payload, contactNamePrefix } }),
+      ).toThrow();
+    }
+    for (const extra of [
+      { instruction: "other" },
+      { attachmentIds: ["a"] },
+      { includeTranscriptTail: true },
+    ])
+      expect(() =>
+        parseCommandEnvelope({ ...command, payload: { ...command.payload, ...extra } }),
+      ).toThrow();
+    for (const source of ["android", "openai", "operator"])
+      expect(() => parseCommandEnvelope({ ...command, source })).toThrow();
+    expect(() => parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" })).toThrow();
+  });
+
   test("accepts ordered attachment IDs and rejects duplicates or overflow", () => {
     expect(parseCommandEnvelope(attachmentCommand(["one", "two"]))).toMatchObject({
       payload: { attachmentIds: ["one", "two"] },

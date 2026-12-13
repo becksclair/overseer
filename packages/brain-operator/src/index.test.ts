@@ -1417,6 +1417,7 @@ describe("brain tools", () => {
   test.each([
     ["google-calendar", { title: "Private event" }, "Private event"],
     ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
+    ["gmail", { messagesTotal: 5193, messagesUnread: 4271 }, "4271"],
     [
       "coding-worker",
       { status: "idle", latest: "Synthetic worker reply" },
