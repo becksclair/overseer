@@ -3,9 +3,11 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
+import { CONTACT_LOOKUP_INSTRUCTION } from "@overseer/protocol";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { googleContactsReadToolName } from "./google-contacts-read.ts";
 
 const token = "fixture-control-token";
 const fastmail = {
@@ -44,7 +46,20 @@ const gmail = {
     labelId: "Label_fixture",
   },
 };
-const sources = [fastmail, calendar, gmail];
+const prefix = "Fictitious Prefix";
+const contacts = {
+  variable: "OVERSEER_GOOGLE_CONTACTS_READ_CONFIG",
+  file: "contacts.json",
+  tool: googleContactsReadToolName,
+  disclosure: "selected Google contact group",
+  config: {
+    clientId: "fixture-client.apps.googleusercontent.com",
+    clientSecret: "fixture-contacts-secret",
+    refreshToken: "1//fixture-contacts-refresh",
+    groupResourceName: "contactGroups/fixtureGroup",
+  },
+};
+const sources = [fastmail, calendar, gmail, contacts];
 const secrets = [
   fastmail.config.token,
   fastmail.config.mailboxId,
@@ -53,6 +68,11 @@ const secrets = [
   calendar.config.calendarId,
   gmail.config.clientSecret,
   gmail.config.refreshToken,
+  gmail.config.labelId,
+  contacts.config.clientSecret,
+  contacts.config.refreshToken,
+  contacts.config.groupResourceName,
+  prefix,
 ];
 
 type ModelRequest = { tools?: { name: string }[]; input: { tools?: { name: string }[] }[] };
@@ -103,15 +123,25 @@ async function readUntil(stdout: ReadableStream<Uint8Array>, line: string) {
   return { output, found: true, rest };
 }
 
-test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar", "unsafe Gmail"] as const)(
+test.each([
+  "configured",
+  "selected contact",
+  "unset",
+  "unsafe Fastmail",
+  "unsafe Calendar",
+  "unsafe Gmail",
+  "unsafe Contacts",
+] as const)(
   "a fresh daemon with %s personal read startup",
   async (configuration) => {
+    const selected = configuration === "selected contact";
     const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
     const credentials = await fixtureCredentials();
     const unsafeSource = {
       "unsafe Fastmail": fastmail,
       "unsafe Calendar": calendar,
       "unsafe Gmail": gmail,
+      "unsafe Contacts": contacts,
     }[configuration as string];
     for (const source of sources) {
       const path = join(home, source.file);
@@ -182,7 +212,7 @@ test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar", "unsafe 
       }
       expect(started.found).toBe(true);
       for (const { disclosure } of sources)
-        expect(started.output.includes(disclosure)).toBe(configuration === "configured");
+        expect(started.output.includes(disclosure)).toBe(configuration !== "unset");
 
       const completion = Promise.withResolvers<void>();
       const Socket = WebSocket as unknown as new (
@@ -213,9 +243,11 @@ test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar", "unsafe 
               taskId: "task-fixture",
               type: "TaskSteer",
               source: "desktop",
-              ingestionPolicy: "eligible",
+              ingestionPolicy: selected ? "exclude" : "eligible",
               createdAt: new Date().toISOString(),
-              payload: { instruction: "Is there mail about the synthetic order?" },
+              payload: selected
+                ? { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: prefix }
+                : { instruction: "Is there mail about the synthetic order?" },
             }),
           );
         if (message.type === "error") completion.reject(new Error(JSON.stringify(message.error)));
@@ -233,7 +265,9 @@ test.each(["configured", "unset", "unsafe Fastmail", "unsafe Calendar", "unsafe 
       expect(requests.length).toBeGreaterThan(0);
       for (const request of requests) {
         for (const { tool } of sources)
-          expect(toolNames(request).includes(tool)).toBe(configuration === "configured");
+          expect(toolNames(request).includes(tool)).toBe(
+            tool === googleContactsReadToolName ? selected : configuration !== "unset",
+          );
         for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
       }
       daemon.kill();

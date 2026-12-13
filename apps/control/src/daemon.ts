@@ -24,6 +24,7 @@ import {
   configureFastmailRead,
   configureGmailLabelRead,
   configureGoogleCalendarRead,
+  configureGoogleContactsRead,
 } from "./personal-read-startup.ts";
 import { reserveControlListener, type AuthPrincipal } from "./service.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -183,10 +184,12 @@ async function startDaemon(
   // Opt-in only: owner-named private files, refused at startup when unsafe or invalid.
   let fastmailRead: ReturnType<typeof configureFastmailRead>;
   let googleCalendarRead: ReturnType<typeof configureGoogleCalendarRead>;
+  let googleContactsRead: ReturnType<typeof configureGoogleContactsRead>;
   let gmailLabelRead: ReturnType<typeof configureGmailLabelRead>;
   try {
     fastmailRead = configureFastmailRead(process.env);
     googleCalendarRead = configureGoogleCalendarRead(process.env);
+    googleContactsRead = configureGoogleContactsRead(process.env);
     gmailLabelRead = configureGmailLabelRead(process.env);
   } catch (error) {
     throw new StartupError(errorMessage(error), { cause: error });
@@ -195,6 +198,8 @@ async function startDaemon(
     console.log("The desktop Brain can search subjects in the selected Fastmail mailbox");
   if (googleCalendarRead)
     console.log("The desktop Brain can list upcoming events in the selected Google calendar");
+  if (googleContactsRead)
+    console.log("The desktop Brain can look up names within the selected Google contact group");
   if (gmailLabelRead)
     console.log("The desktop Brain can count messages with the selected Gmail label");
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
@@ -494,6 +499,7 @@ async function startDaemon(
     obsidianRead: () => obsidian,
     fastmailRead,
     googleCalendarRead,
+    googleContactsRead,
     gmailLabelRead,
     codingWorkers,
     portableRead: portableMcp?.configuredPortableMcpRead(
