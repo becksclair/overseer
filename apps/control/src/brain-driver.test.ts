@@ -957,6 +957,7 @@ describe("brain driver", () => {
     "wrong-task",
     "invalid",
     "trashed",
+    "repick",
     "reconnect",
   ] as const)("selected Drive timestamp through TaskSteer and Pi (%s)", async (scenario) => {
     const deviceId = crypto.randomUUID();
@@ -978,10 +979,11 @@ describe("brain driver", () => {
     const name = googleDriveReadToolName;
     const modifiedTime = "2026-12-01T04:30:01Z";
     const releaseToken = Promise.withResolvers<void>();
+    let revision = 1;
     let tokens = 0;
     let requests = 0;
     const read = googleDriveRead(scope, {
-      selection: () => ({ accountId: "fixture-account", fileId: "fixture-doc", revision: 1 }),
+      selection: () => ({ accountId: "fixture-account", fileId: "fixture-doc", revision }),
       async accessToken(accountId) {
         tokens++;
         if (scenario === "reconnect") await releaseToken.promise;
@@ -989,6 +991,8 @@ describe("brain driver", () => {
       },
       async fetch() {
         requests++;
+        // The owner picked the same Doc again while the first response was in flight.
+        if (scenario === "repick") revision++;
         return Response.json({
           id: "fixture-doc",
           mimeType: "application/vnd.google-apps.document",
@@ -1046,7 +1050,7 @@ describe("brain driver", () => {
       }
       await until(() => outcomes(ledger, sessionId).length === 1);
       const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
-      const sent = scenario === "admin" || scenario === "trashed";
+      const sent = scenario === "admin" || scenario === "trashed" || scenario === "repick";
       const acquired = sent || scenario === "reconnect";
       expect(offered).toEqual(acquired || scenario === "invalid" ? [name] : []);
       expect(tokens).toBe(acquired ? 1 : 0);
@@ -1061,9 +1065,15 @@ describe("brain driver", () => {
           `<${fence} source="google-drive">${JSON.stringify({ modifiedTime })}</${fence}>`,
         ]);
         expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+        const next = fixture.requests.length;
+        control.send(task(sessionId, control.epoch, "follow-up", "Check the selected Doc again"));
+        await until(() => outcomes(ledger, sessionId).length === 2);
+        expect(outcomes(ledger, sessionId)[1]?.type).toBe("TaskCompleted");
+        expect(fixture.requests[next]!.tools).not.toContain(name);
+        expect([tokens, requests]).toEqual([1, 1]);
       } else {
         expect(JSON.stringify(fixture.requests)).not.toContain(modifiedTime);
-        if (scenario === "trashed" || scenario === "invalid")
+        if (scenario === "trashed" || scenario === "invalid" || scenario === "repick")
           expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual([
             "user",
             "assistant",
@@ -1090,14 +1100,18 @@ describe("brain driver", () => {
       const resumed = await connect(next.runtime.port!, sessionId);
       try {
         fixture.answer(() => modifiedTime);
-        resumed.send(task(sessionId, resumed.epoch, `repeat-${turn}`, "Repeat the timestamp"));
-        await until(() => outcomes(reopened, sessionId).length === turn + 1);
-        expect(outcomes(reopened, sessionId).at(-1)?.type).toBe("TaskCompleted");
+        const id = `repeat-${turn}`;
+        resumed.send(task(sessionId, resumed.epoch, id, "Repeat the timestamp"));
+        await until(() =>
+          outcomes(reopened, sessionId).some(
+            (e) => e.commandId === id && e.type === "TaskCompleted",
+          ),
+        );
         const request = fixture.requests.at(-1)!;
         expect(request.tools).not.toContain(name);
         expect(request.toolOutputs).toContain(prior);
         expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-          Array(turn + 1).fill("user"),
+          Array(turn + 2).fill("user"),
         );
         expect([tokens, requests]).toEqual([1, 1]);
         expect(next.t3.created).toEqual([]);
