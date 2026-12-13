@@ -17,6 +17,7 @@ import {
 } from "@overseer/operator-contract";
 import {
   CONTACT_LOOKUP_INSTRUCTION,
+  DRIVE_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
   type VoiceSettings,
 } from "@overseer/protocol";
@@ -30,7 +31,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { gmailLabelRead, gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
-import { configureGoogleContactsRead } from "./personal-read-startup.ts";
+import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
@@ -954,6 +955,9 @@ describe("brain driver", () => {
     "admin",
     "device",
     "absent",
+    "ordinary",
+    "t3",
+    "revoked",
     "wrong-task",
     "invalid",
     "trashed",
@@ -962,7 +966,7 @@ describe("brain driver", () => {
   ] as const)("selected Drive timestamp through TaskSteer and Pi (%s)", async (scenario) => {
     const deviceId = crypto.randomUUID();
     const owner = scenario === "device" ? "android" : "desktop";
-    const { fixture, openLedger, start } = await daemonParts(() =>
+    const { directory, fixture, openLedger, start } = await daemonParts(() =>
       owner === "android" ? { kind: "device", deviceId } : { kind: "admin" },
     );
     const sessionId = "drive";
@@ -977,6 +981,8 @@ describe("brain driver", () => {
       connectionEpoch: 1,
     };
     const name = googleDriveReadToolName;
+    const instruction = DRIVE_LOOKUP_INSTRUCTION;
+    fixture.callToolFor(instruction, name, scenario === "invalid" ? { fileId: "other" } : {});
     const modifiedTime = "2026-12-01T04:30:01Z";
     const releaseToken = Promise.withResolvers<void>();
     let revision = 1;
@@ -1002,12 +1008,35 @@ describe("brain driver", () => {
         });
       },
     });
-    const ledger = openLedger("brain");
+    const config = join(directory, "drive.json");
+    let lookup = scenario === "absent" ? undefined : read;
+    if (scenario === "revoked") {
+      writeFileSync(
+        config,
+        JSON.stringify({
+          clientId: "fixture-client.apps.googleusercontent.com",
+          clientSecret: "fixture-drive-secret",
+          refreshToken: "1//fixture-drive-refresh",
+          fileId: "fixture-doc",
+        }),
+        { mode: 0o600 },
+      );
+      lookup = configureGoogleDriveRead(
+        { OVERSEER_GOOGLE_DRIVE_READ_CONFIG: config },
+        {
+          fetch: async () => {
+            requests++;
+            return Response.error();
+          },
+        },
+      );
+    }
+    const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
     if (owner === "android") enrollPhone(ledger, deviceId);
     const { portableRead, invocations } = collidingPortable(name);
     const { runtime, t3 } = await start(ledger, undefined, true, undefined, undefined, {
       portableRead,
-      googleDriveRead: scenario === "absent" ? undefined : read,
+      googleDriveRead: lookup,
     });
     const control = await connect(runtime.port!, sessionId, { type: "start", owner }, ownerId);
     let replacement: Awaited<ReturnType<typeof connect>> | undefined;
@@ -1018,30 +1047,36 @@ describe("brain driver", () => {
           "read-only",
           Promise.resolve(true),
           () => true,
+          undefined,
+          { kind: "drive" },
         )!;
         expect(readonly.tools.map((tool) => tool.name)).not.toContain(name);
         expect(await readonly.invoke(name, {}, { toolCallId: "read-only" })).not.toMatchObject({
           kind: "untrusted",
         });
-        const rejected = runtime.bindOperatorTools(
-          scope,
-          "user",
-          Promise.resolve(false),
-          () => true,
-        )!;
-        expect(rejected.tools.map((tool) => tool.name)).toContain(name);
-        expect(await rejected.invoke(name, {}, { toolCallId: "rejected" })).toMatchObject({
-          kind: "denied",
-        });
         expect([tokens, requests]).toEqual([0, 0]);
       }
-      const args = scenario === "invalid" ? { fileId: "other" } : {};
-      const instruction = `call:${name} ${JSON.stringify(args)}`;
-      control.send({
+      const selected = {
         ...task(sessionId, control.epoch, scope.dispatchId, instruction),
         taskId: scenario === "wrong-task" ? "other" : scope.taskId,
-        source: owner,
-      });
+        ingestionPolicy: "exclude",
+        payload: { instruction, driveLookup: true },
+      };
+      if (scenario === "revoked") rmSync(config);
+      control.send(
+        scenario === "ordinary"
+          ? task(sessionId, control.epoch, scope.dispatchId, instruction)
+          : selected,
+      );
+      if (scenario === "device" || scenario === "absent" || scenario === "t3") {
+        await until(() => control.errors.length > 0);
+        expect(control.errors[0]).toMatch(/source does not match|not configured|Brain session/);
+        expect(ledger.commandResult(selected)).toBeNull();
+        expect(fixture.requests).toHaveLength(0);
+        expect(t3.actions).toEqual([]);
+        expect([tokens, requests]).toEqual([0, 0]);
+        return;
+      }
       if (scenario === "reconnect") {
         await until(() => tokens === 1);
         replacement = await connect(runtime.port!, sessionId);
@@ -1049,6 +1084,16 @@ describe("brain driver", () => {
         releaseToken.resolve();
       }
       await until(() => outcomes(ledger, sessionId).length === 1);
+      if (scenario === "wrong-task" || scenario === "revoked") {
+        expect(outcomes(ledger, sessionId)[0]).toMatchObject({
+          type: "TaskFailed",
+          payload: { message: "Drive lookup is unavailable." },
+          ingestionPolicy: "exclude",
+        });
+        expect(fixture.requests).toHaveLength(0);
+        expect([tokens, requests]).toEqual([0, 0]);
+        return;
+      }
       const offered = fixture.requests[0]!.tools.filter((tool) => tool === name);
       const sent = scenario === "admin" || scenario === "trashed" || scenario === "repick";
       const acquired = sent || scenario === "reconnect";
@@ -1064,7 +1109,7 @@ describe("brain driver", () => {
         expect(fixture.requests[1]!.toolOutputs).toEqual([
           `<${fence} source="google-drive">${JSON.stringify({ modifiedTime })}</${fence}>`,
         ]);
-        expect(captured(ledger, sessionId)).toEqual([{ role: "user", text: instruction }]);
+        expect(captured(ledger, sessionId)).toEqual([]);
         const next = fixture.requests.length;
         control.send(task(sessionId, control.epoch, "follow-up", "Check the selected Doc again"));
         await until(() => outcomes(ledger, sessionId).length === 2);
@@ -1073,11 +1118,7 @@ describe("brain driver", () => {
         expect([tokens, requests]).toEqual([1, 1]);
       } else {
         expect(JSON.stringify(fixture.requests)).not.toContain(modifiedTime);
-        if (scenario === "trashed" || scenario === "invalid" || scenario === "repick")
-          expect(captured(ledger, sessionId).map((turn) => turn.role)).toEqual([
-            "user",
-            "assistant",
-          ]);
+        if (scenario !== "ordinary") expect(captured(ledger, sessionId)).toEqual([]);
       }
       expect(invocations()).toBe(0);
       expect(t3.created).toEqual([]);
@@ -1111,7 +1152,7 @@ describe("brain driver", () => {
         expect(request.tools).not.toContain(name);
         expect(request.toolOutputs).toContain(prior);
         expect(captured(reopened, sessionId).map((entry) => entry.role)).toEqual(
-          Array(turn + 2).fill("user"),
+          Array(turn + 1).fill("user"),
         );
         expect([tokens, requests]).toEqual([1, 1]);
         expect(next.t3.created).toEqual([]);
@@ -1124,19 +1165,22 @@ describe("brain driver", () => {
     }
   });
 
-  test.each([true, false])(
-    "pending contact instruction on restart (selection: %s)",
-    async (selected) => {
+  test.each(["drive", "contact", "ordinary"] as const)(
+    "pending lookup instruction on restart (%s)",
+    async (kind) => {
+      const selected = kind !== "ordinary";
+      const instruction = kind === "drive" ? DRIVE_LOOKUP_INSTRUCTION : CONTACT_LOOKUP_INSTRUCTION;
       const { fixture, openLedger, start } = await daemonParts();
       const before = openLedger("brain");
-      const id = "contact-recovery";
+      const id = "lookup-recovery";
       const epoch = before.startSessionConnection(id, "openai", "desktop", SETTINGS);
       const original = {
-        ...task(id, epoch, "read", CONTACT_LOOKUP_INSTRUCTION),
+        ...task(id, epoch, "read", instruction),
         ingestionPolicy: "exclude",
         payload: {
-          instruction: CONTACT_LOOKUP_INSTRUCTION,
-          ...(selected && { contactNamePrefix: "Zéli" }),
+          instruction,
+          ...(kind === "contact" && { contactNamePrefix: "Zéli" }),
+          ...(kind === "drive" && { driveLookup: true }),
         },
       };
       before.commitCommand(original);

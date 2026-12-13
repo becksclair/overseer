@@ -194,6 +194,9 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
   >;
 };
 
+/** Only the live desktop command carries the owner's choice, never the prompt or a receipt. */
+export type DesktopLookup = { kind: "contact"; prefix: string } | { kind: "drive" };
+
 /** The owner's selected Contacts lookup for one dispatch, or nothing when none is selected. */
 export type GoogleContactsReadBinding = {
   bind(
@@ -2891,12 +2894,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 { taskId: command.taskId, dispatchId: command.commandId },
                 socket,
               );
-              if (command.payload.contactNamePrefix !== undefined) {
+              const { driveLookup, contactNamePrefix } = command.payload;
+              if (driveLookup || contactNamePrefix !== undefined) {
                 if (!foregroundToolScope || !hasDesktopBrainOwner(command.sessionId))
                   throw new Error(
-                    "Contact lookup requires the current desktop owner and a Brain session.",
+                    "This lookup requires the current desktop owner and a Brain session.",
                   );
-                if (!options.googleContactsRead)
+                if (driveLookup && !options.googleDriveRead)
+                  throw new Error("Drive is not configured for this desktop.");
+                if (contactNamePrefix !== undefined && !options.googleContactsRead)
                   throw new Error("Contacts is not configured for this desktop.");
               }
             }
@@ -2965,7 +2971,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       admissionAccepted: Promise<boolean>,
       isCurrentRun: () => boolean,
       callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
-      selectedPrefix?: string,
+      lookup?: DesktopLookup,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -3022,10 +3028,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             options.obsidianRead?.()?.bind(desktopBrainCurrent),
             options.fastmailRead?.bind(desktopBrainCurrent),
             options.googleCalendarRead?.bind(desktopBrainCurrent),
-            options.googleDriveRead?.bind(expected, desktopBrainCurrent),
-            selectedPrefix === undefined
-              ? undefined
-              : options.googleContactsRead?.bind(expected, desktopBrainCurrent, selectedPrefix),
+            lookup?.kind === "drive"
+              ? options.googleDriveRead?.bind(expected, desktopBrainCurrent)
+              : lookup?.kind === "contact"
+                ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
+                : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             options.codingWorkers?.bind(expected, desktopBrainCurrent),
           ]

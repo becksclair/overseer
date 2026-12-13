@@ -198,8 +198,8 @@ export function startCodexSseFixture() {
       answerWith = answer;
     },
     /** Request a tool for an exact, application-defined prompt without changing the recorded input. */
-    callToolFor(prompt: string, name: string) {
-      toolCalls.set(prompt, `call:${name} {}`);
+    callToolFor(prompt: string, name: string, args: Record<string, unknown> = {}) {
+      toolCalls.set(prompt, `call:${name} ${JSON.stringify(args)}`);
     },
     /** Answers every request with `status` and `body`, as a provider error would. */
     fail(status: number, body: string) {

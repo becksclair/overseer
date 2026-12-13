@@ -3,11 +3,12 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCredentials } from "@overseer/brain-operator/testing";
-import { CONTACT_LOOKUP_INSTRUCTION } from "@overseer/protocol";
+import { CONTACT_LOOKUP_INSTRUCTION, DRIVE_LOOKUP_INSTRUCTION } from "@overseer/protocol";
 import { fastmailReadToolName } from "./fastmail-read.ts";
 import { gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { googleDriveReadToolName } from "./google-drive-read.ts";
 
 const token = "fixture-control-token";
 const fastmail = {
@@ -59,7 +60,19 @@ const contacts = {
     groupResourceName: "contactGroups/fixtureGroup",
   },
 };
-const sources = [fastmail, calendar, gmail, contacts];
+const drive = {
+  variable: "OVERSEER_GOOGLE_DRIVE_READ_CONFIG",
+  file: "drive.json",
+  tool: googleDriveReadToolName,
+  disclosure: "selected Google Doc",
+  config: {
+    clientId: "fixture-client.apps.googleusercontent.com",
+    clientSecret: "fixture-drive-secret",
+    refreshToken: "1//fixture-drive-refresh",
+    fileId: "fixture-drive-doc",
+  },
+};
+const sources = [fastmail, calendar, gmail, contacts, drive];
 const secrets = [
   fastmail.config.token,
   fastmail.config.mailboxId,
@@ -72,6 +85,9 @@ const secrets = [
   contacts.config.clientSecret,
   contacts.config.refreshToken,
   contacts.config.groupResourceName,
+  drive.config.clientSecret,
+  drive.config.refreshToken,
+  drive.config.fileId,
   prefix,
 ];
 
@@ -126,15 +142,18 @@ async function readUntil(stdout: ReadableStream<Uint8Array>, line: string) {
 test.each([
   "configured",
   "selected contact",
+  "selected doc",
   "unset",
   "unsafe Fastmail",
   "unsafe Calendar",
   "unsafe Gmail",
   "unsafe Contacts",
+  "unsafe Drive",
 ] as const)(
   "a fresh daemon with %s personal read startup",
   async (configuration) => {
-    const selected = configuration === "selected contact";
+    const contactSelected = configuration === "selected contact";
+    const docSelected = configuration === "selected doc";
     const home = await mkdtemp(join(tmpdir(), "overseerd-personal-read-"));
     const credentials = await fixtureCredentials();
     const unsafeSource = {
@@ -142,6 +161,7 @@ test.each([
       "unsafe Calendar": calendar,
       "unsafe Gmail": gmail,
       "unsafe Contacts": contacts,
+      "unsafe Drive": drive,
     }[configuration as string];
     for (const source of sources) {
       const path = join(home, source.file);
@@ -243,11 +263,13 @@ test.each([
               taskId: "task-fixture",
               type: "TaskSteer",
               source: "desktop",
-              ingestionPolicy: selected ? "exclude" : "eligible",
+              ingestionPolicy: contactSelected || docSelected ? "exclude" : "eligible",
               createdAt: new Date().toISOString(),
-              payload: selected
+              payload: contactSelected
                 ? { instruction: CONTACT_LOOKUP_INSTRUCTION, contactNamePrefix: prefix }
-                : { instruction: "Is there mail about the synthetic order?" },
+                : docSelected
+                  ? { instruction: DRIVE_LOOKUP_INSTRUCTION, driveLookup: true }
+                  : { instruction: "Is there mail about the synthetic order?" },
             }),
           );
         if (message.type === "error") completion.reject(new Error(JSON.stringify(message.error)));
@@ -266,7 +288,11 @@ test.each([
       for (const request of requests) {
         for (const { tool } of sources)
           expect(toolNames(request).includes(tool)).toBe(
-            tool === googleContactsReadToolName ? selected : configuration !== "unset",
+            tool === googleContactsReadToolName
+              ? contactSelected
+              : tool === googleDriveReadToolName
+                ? docSelected
+                : configuration !== "unset",
           );
         for (const secret of secrets) expect(JSON.stringify(request)).not.toContain(secret);
       }

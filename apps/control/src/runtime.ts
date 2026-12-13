@@ -47,6 +47,7 @@ import {
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
+import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { latestSessionOwner, latestSessionOwnerEventId } from "./ledger-projections.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import { T3ThreadWatcher, type T3ThreadWatcherOptions } from "./t3-thread-watcher.ts";
@@ -85,6 +86,7 @@ import {
 import {
   createControlService,
   type ControlServiceOptions,
+  type DesktopLookup,
   type OpenAiCallRequest,
   type PreparedSession,
   type SessionBootstrap,
@@ -614,6 +616,7 @@ function operatorUnreachable(error: unknown): boolean {
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
 const CONTACT_UNAVAILABLE = "Contact lookup is unavailable.";
+const DRIVE_UNAVAILABLE = "Drive lookup is unavailable.";
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
 /** The suffixes of the IDs the runtime derives from a task's: its send-backs and their aborts. */
@@ -631,7 +634,8 @@ const closingError = () =>
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   if (result.kind === "indeterminate")
     return "Operator dispatch is indeterminate and requires reconciliation";
-  if (result.reason === CONTACT_UNAVAILABLE) return CONTACT_UNAVAILABLE;
+  if (result.reason === CONTACT_UNAVAILABLE || result.reason === DRIVE_UNAVAILABLE)
+    return result.reason;
   return result.reason === NOT_SENT.reason
     ? "The operator could not be reached, so nothing was sent"
     : "The operator rejected the dispatch";
@@ -1868,7 +1872,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       foregroundTools?: {
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
-        contactNamePrefix?: string;
+        lookup?: DesktopLookup;
         isCurrent?: () => boolean;
       };
     } = {},
@@ -1897,14 +1901,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // whose receipt the operator would answer with. It fails unsent; its own receipt stays.
     if (!result && sharedReceipt(claimed.commandId, claimed.commandId, "task"))
       result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
-    // A restart can leave an accepted contact task pending. Never send its generic prompt
-    // without the owner's one-use selection, which only existed in the original call.
-    if (
-      !result &&
-      claimed.requiresContactSelection &&
-      foregroundTools?.contactNamePrefix === undefined
-    )
-      result = { kind: "rejected", commandId: claimed.commandId, reason: CONTACT_UNAVAILABLE };
+    // A restart loses the one-use selection. A stored prompt never authorizes another lookup.
+    const lookup = claimed.requiredLookup;
+    const lookupFailure = lookup === "drive" ? DRIVE_UNAVAILABLE : CONTACT_UNAVAILABLE;
+    if (!result && lookup && lookup !== foregroundTools?.lookup?.kind)
+      result = { kind: "rejected", commandId: claimed.commandId, reason: lookupFailure };
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -1974,16 +1975,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   !claimed.foregroundToolsClosed &&
                   (foregroundTools.isCurrent?.() ?? true),
                 callWeather,
-                foregroundTools.contactNamePrefix,
+                foregroundTools.lookup,
               );
             if (
-              foregroundTools?.contactNamePrefix !== undefined &&
-              !tools?.tools.some((tool) => tool.name === googleContactsReadToolName)
+              lookup &&
+              !tools?.tools.some(
+                (tool) =>
+                  tool.name ===
+                  (lookup === "drive" ? googleDriveReadToolName : googleContactsReadToolName),
+              )
             ) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
-                reason: CONTACT_UNAVAILABLE,
+                reason: lookupFailure,
               };
             } else {
               const effort = taskEffort(claimed, operator);
@@ -2088,7 +2093,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       {
         eventId: `dispatch-failed:${claimed.commandId}`,
         source: "operator",
-        ingestionPolicy: claimed.requiresContactSelection ? "exclude" : "eligible",
+        ingestionPolicy: claimed.requiredLookup ? "exclude" : "eligible",
         type: "TaskFailed",
         payload: unreached
           ? {
@@ -3340,7 +3345,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
               trigger: "user",
-              contactNamePrefix: command.payload.contactNamePrefix,
+              lookup: command.payload.driveLookup
+                ? { kind: "drive" }
+                : command.payload.contactNamePrefix !== undefined
+                  ? { kind: "contact", prefix: command.payload.contactNamePrefix }
+                  : undefined,
             },
           });
           return;

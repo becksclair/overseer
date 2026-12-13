@@ -296,6 +296,26 @@
           </div>
         </div>
       </dialog>
+      <dialog
+        class="lifecycle-dialog"
+        id="drive-dialog"
+        aria-labelledby="drive-title"
+        aria-describedby="drive-disclosure"
+      >
+        <div class="lifecycle-dialog__content">
+          <h2 id="drive-title">Check the selected Google Doc?</h2>
+          <p id="drive-disclosure">
+            Share its last modified time with Brain once. The time can stay in this conversation.
+            Overseer won’t read the document text.
+          </p>
+          <div class="approval-actions">
+            <button type="button" class="button" id="drive-cancel" autofocus>Cancel</button>
+            <button type="button" class="button button--primary" id="drive-check">
+              Check time
+            </button>
+          </div>
+        </div>
+      </dialog>
       <dialog class="lifecycle-dialog" id="command-dialog" aria-labelledby="command-title">
         <div class="lifecycle-dialog__content">
           <h2 id="command-title">Imported commands and skills</h2>

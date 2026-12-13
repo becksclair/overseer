@@ -78,7 +78,7 @@ import {
   expireComposerFiles,
 } from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
-import { contactSelection, opensContactDialog } from "./contact-selection.ts";
+import { desktopLookup, lookupCommand } from "./personal-lookup.ts";
 import {
   VoiceOrb,
   type VoiceOrbActivity,
@@ -2634,56 +2634,65 @@ cancelButton.addEventListener("click", () => {
 });
 
 const contactDialog = element<HTMLDialogElement>("#contact-dialog");
+const driveDialog = element<HTMLDialogElement>("#drive-dialog");
 const contactPrefix = element<HTMLInputElement>("#contact-prefix");
-let selectContact: ReturnType<typeof contactSelection> | undefined;
+
+for (const [dialog, cancel, confirm] of [
+  [contactDialog, "#contact-cancel", "#contact-find"],
+  [driveDialog, "#drive-cancel", "#drive-check"],
+] as const) {
+  element(cancel).addEventListener("click", () => dialog.close());
+  element(confirm).addEventListener("click", () => dialog.close("confirmed"));
+}
 
 async function submitComposer(instruction: string, attachmentIds: string[]) {
-  if (!opensContactDialog(instruction, window.overseer.localCommands, !!attachmentIds.length))
+  const lookup = lookupCommand(instruction, window.overseer.localCommands, !!attachmentIds.length);
+  if (!lookup)
     return delegate((taskId) => sendCommand("TaskSteer", { instruction, attachmentIds }, taskId));
-  if (contactDialog.open) return;
+
   const owner = await ensureComposerControl();
   if (
     taskInput.value.trim() !== instruction ||
     composerAttachments.size ||
     activeTaskId ||
-    contactDialog.open
+    contactDialog.open ||
+    driveDialog.open
   )
     return;
-  selectContact = contactSelection(owner);
-  contactPrefix.value = "";
-  contactDialog.showModal();
-}
 
-contactDialog.addEventListener("close", () => {
-  selectContact = undefined;
+  const select = desktopLookup(owner, lookup);
+  const dialog = lookup === "/drive" ? driveDialog : contactDialog;
   contactPrefix.value = "";
-});
-element("#contact-cancel").addEventListener("click", () => contactDialog.close());
-element("#contact-find").addEventListener("click", () => {
-  const select = selectContact;
-  if (!select || !contactDialog.open) return;
+  // Escape preserves the previous return value, so clear it on every open.
+  dialog.returnValue = "";
+  dialog.showModal();
+  await new Promise<void>((resolve) =>
+    dialog.addEventListener("close", () => resolve(), { once: true }),
+  );
   const prefix = contactPrefix.value;
-  contactDialog.close();
-  void delegate((taskId) =>
+  contactPrefix.value = "";
+  if (dialog.returnValue !== "confirmed") return;
+
+  return delegate((taskId) =>
     queueCommand(async () => {
       const current =
         !controlLost &&
         identity?.sessionId === sessionSelection.sessionId &&
         !composerAttachments.size &&
-        taskInput.value.trim() === "/contact"
+        taskInput.value.trim() === lookup
           ? identity
           : undefined;
       const command = select(prefix, current, taskId, voiceProvider);
-      // A name selection belongs to this connection only. Never retry across a reconnect.
+      // The confirmation belongs to this connection only. Never retry across a reconnect.
       const result = await window.overseer.control.send(command);
       if (result.uncertain)
         throw new Error(
-          "Contact lookup delivery is uncertain. Check the conversation before trying again.",
+          "Lookup delivery is uncertain. Check the conversation before trying again.",
         );
-      if (!result.sent) throw new Error(result.reason ?? "Contact lookup was not sent.");
+      if (!result.sent) throw new Error(result.reason ?? "Lookup was not sent.");
     }),
-  ).catch(showError);
-});
+  );
+}
 
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();

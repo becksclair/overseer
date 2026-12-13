@@ -4,6 +4,7 @@ import {
   androidDeviceListResponseSchema,
   androidEnrollmentQrResponseSchema,
   CONTACT_LOOKUP_INSTRUCTION,
+  DRIVE_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   operatorReasoningChoice,
@@ -1096,6 +1097,32 @@ describe("protocol envelopes", () => {
     }
     for (const extra of [
       { instruction: "other" },
+      { attachmentIds: ["a"] },
+      { includeTranscriptTail: true },
+    ])
+      expect(() =>
+        parseCommandEnvelope({ ...command, payload: { ...command.payload, ...extra } }),
+      ).toThrow();
+    for (const source of ["android", "openai", "operator"])
+      expect(() => parseCommandEnvelope({ ...command, source })).toThrow();
+    expect(() => parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" })).toThrow();
+  });
+
+  test("a Drive confirmation is a single desktop request with no file or extra context", () => {
+    const command = {
+      ...base,
+      type: "TaskSteer",
+      commandId: "drive-command",
+      taskId: "drive-task",
+      source: "desktop",
+      ingestionPolicy: "exclude",
+      payload: { instruction: DRIVE_LOOKUP_INSTRUCTION, driveLookup: true },
+    } as const;
+    expect(parseCommandEnvelope(command)).toEqual(command);
+    for (const extra of [
+      { instruction: "other" },
+      { driveLookup: "other-doc" },
+      { contactNamePrefix: "A" },
       { attachmentIds: ["a"] },
       { includeTranscriptTail: true },
     ])

@@ -531,7 +531,7 @@ export type TaskDispatch = {
   connectionEpoch: number;
   instruction: string;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
-  requiresContactSelection?: true;
+  requiredLookup?: "contact" | "drive";
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -3433,12 +3433,15 @@ export class Ledger {
     const receiptState = outcome.status === "accepted" ? "succeeded" : outcome.status;
     // The full request hash fences retries. Keep the one-use selection out of durable history.
     const stored =
-      command.type === "TaskSteer" && command.payload.contactNamePrefix !== undefined
+      command.type === "TaskSteer" &&
+      (command.payload.contactNamePrefix !== undefined || command.payload.driveLookup)
         ? {
             ...command,
             payload: { instruction: command.payload.instruction },
             // Private receipt marker. The generic instruction alone cannot authorize recovery.
-            requiresContactSelection: true,
+            ...(command.payload.driveLookup
+              ? { requiresDriveSelection: true }
+              : { requiresContactSelection: true }),
           }
         : command;
     this.database
@@ -6710,9 +6713,11 @@ export class Ledger {
 
   private mapDispatch(row: TaskDispatchRow): TaskDispatch {
     const receipt = this.database
-      .query<{ eligible: number; contact: number }, [string]>(`
+      .query<{ eligible: number; lookup: TaskDispatch["requiredLookup"] | null }, [string]>(`
         SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
-               json_extract(envelope_json, '$.requiresContactSelection') IS 1 AS contact
+               CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
+                    WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
+               END AS lookup
         FROM command_receipts WHERE command_id = ?
       `)
       .get(row.command_id);
@@ -6727,7 +6732,7 @@ export class Ledger {
       connectionEpoch: row.connection_epoch,
       instruction: row.instruction,
       ingestionPolicy: receipt?.eligible ? "eligible" : "exclude",
-      ...(receipt?.contact && { requiresContactSelection: true as const }),
+      ...(receipt?.lookup && { requiredLookup: receipt.lookup }),
       ...(transcriptTail ? { transcriptTail } : {}),
       state: row.state,
       ...(row.last_error ? { lastError: row.last_error } : {}),

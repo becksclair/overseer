@@ -10,20 +10,20 @@ import {
   type GoogleCalendarReadBinding,
 } from "./google-calendar-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
+import { googleDriveRead, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import { gmailLabelRead, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 
 const fastmailVariable = "OVERSEER_FASTMAIL_READ_CONFIG";
 const calendarVariable = "OVERSEER_GOOGLE_CALENDAR_READ_CONFIG";
 const contactsVariable = "OVERSEER_GOOGLE_CONTACTS_READ_CONFIG";
+const driveVariable = "OVERSEER_GOOGLE_DRIVE_READ_CONFIG";
 const gmailVariable = "OVERSEER_GOOGLE_GMAIL_READ_CONFIG";
 /** Each Google read holds its own grant; no two may share a refresh token. */
-const googleVariables = [calendarVariable, contactsVariable, gmailVariable] as const;
+const googleVariables = [calendarVariable, contactsVariable, driveVariable, gmailVariable] as const;
 /** Files that hold a route's grant. Each personal read's grant must be its own file. */
 const credentialVariables = [
   fastmailVariable,
-  calendarVariable,
-  contactsVariable,
-  gmailVariable,
+  ...googleVariables,
   "OVERSEER_BRAIN_CREDENTIALS",
   "OVERSEER_OLLAMA_CREDENTIALS",
   "OVERSEER_ANTHROPIC_CREDENTIALS",
@@ -60,6 +60,7 @@ const contactsSchema = z.strictObject({
   ...googleGrant,
   groupResourceName: z.string().regex(/^contactGroups\/[A-Za-z0-9_-]{1,128}$/u),
 });
+const driveSchema = z.strictObject({ ...googleGrant, fileId: id });
 // The adapter accepts only a user label in the reply; this bounds the configured id.
 const gmailSchema = z.strictObject({
   ...googleGrant,
@@ -71,6 +72,7 @@ const maxGoogleConfigBytes = 8192;
 const tokenUrl = "https://oauth2.googleapis.com/token";
 const calendarScope = "https://www.googleapis.com/auth/calendar.events.readonly";
 const contactsScope = "https://www.googleapis.com/auth/contacts.readonly";
+const driveScope = "https://www.googleapis.com/auth/drive.file";
 const gmailScope = "https://www.googleapis.com/auth/gmail.metadata";
 const maxTokenReplyBytes = 8192;
 const tokenDeadlineMs = 5_000;
@@ -508,6 +510,38 @@ export function configureGoogleContactsRead(
   };
 }
 
+/** A new config file is a new selection, even if the owner picks the same Doc again. */
+export function configureGoogleDriveRead(
+  environment: NodeJS.ProcessEnv,
+  dependencies: GoogleDependencies = {},
+): GoogleDriveReadBinding | undefined {
+  const config = ownerConfig(
+    environment,
+    driveVariable,
+    driveSchema,
+    maxGoogleConfigBytes,
+    (initial, current) => initial === current,
+  );
+  if (!config) return;
+  refuseSharedGrant(environment, driveVariable, config.initial.refreshToken);
+  const { current } = config;
+  const tokens = googleTokens(current, driveScope, dependencies);
+  // The account is pinned by this grant. No additional Google identity scope is needed.
+  const accountId = crypto.randomUUID();
+  const doc = { accountId, fileId: config.initial.fileId, revision: 1 };
+  return googleDispatches(current, tokens, (expected) =>
+    googleDriveRead(expected, {
+      selection: () => (current() ? doc : undefined),
+      async accessToken(requested, signal) {
+        if (requested !== accountId) return;
+        const token = await tokens.accessToken(signal);
+        if (token) return { accountId, token };
+      },
+      fetch: dependencies.fetch ?? fetch,
+    }),
+  );
+}
+
 /**
  * The selected Gmail label's message counts, only when the owner names a private config file
  * holding an Overseer-owned OAuth client, a refresh token granted only gmail.metadata (no other
@@ -534,7 +568,24 @@ export function configureGmailLabelRead(
   // The label is fixed for the process, so the selection revision never changes; a changed file
   // revokes it instead, and restoring the startup contents restores it, as for Calendar.
   const selection = () => (current() ? { labelId, revision: 1 } : undefined);
-  const reads = dispatchRegistry<ReturnType<typeof gmailLabelRead>>();
+  return googleDispatches(current, tokens, (expected) =>
+    gmailLabelRead(expected, {
+      selection,
+      accessToken: tokens.accessToken,
+      fetch: dependencies.fetch ?? fetch,
+    }),
+  );
+}
+
+type DispatchRead = GoogleDriveReadBinding | GmailLabelReadBinding;
+
+/** Rebinding a live dispatch shares the adapter's single attempt and token cache. */
+function googleDispatches(
+  current: () => GoogleGrant | undefined,
+  tokens: { drop(): void },
+  create: (expected: DaemonToolScope) => DispatchRead,
+): DispatchRead {
+  const reads = dispatchRegistry<DispatchRead>();
   return {
     bind(expected, isAuthorized) {
       const key = daemonToolScopeKey(expected);
@@ -542,11 +593,7 @@ export function configureGmailLabelRead(
       if (!read) {
         try {
           // The adapter reads the selection again and throws if the file changed in between.
-          read = gmailLabelRead(expected, {
-            selection,
-            accessToken: tokens.accessToken,
-            fetch: dependencies.fetch ?? fetch,
-          });
+          read = create(expected);
         } catch {
           return;
         }

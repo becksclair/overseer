@@ -949,9 +949,9 @@ relative paths. An incomplete result means a candidate could not be inspected
 or a result limit was reached. An empty result only covers the configured list.
 A subsequent exact read checks the selected note again.
 
-### Read selected mail, calendar and contacts
+### Read selected mail, calendar, contacts and Drive metadata
 
-Four personal reads are off by default. Each is enabled by one daemon setting that names the
+Five personal reads are off by default. Each is enabled by one daemon setting that names the
 absolute path of a JSON file you create, and each offers one tool during an admitted request from
 the owning admin desktop session on the brain driver. Overseer never provisions these grants or
 runs a sign-in for them.
@@ -962,6 +962,7 @@ runs a sign-in for them.
 | `OVERSEER_GOOGLE_CALENDAR_READ_CONFIG` | grant fields, `calendarId` (not `primary`)         | `calendar_list_upcoming` returns up to ten upcoming events with titles, times and status         |
 | `OVERSEER_GOOGLE_CONTACTS_READ_CONFIG` | grant fields, `groupResourceName` (your own group) | `contacts_find_name` returns up to five matching display names from the group's first 50 members |
 | `OVERSEER_GOOGLE_GMAIL_READ_CONFIG`    | grant fields, `labelId` (your own label)           | `gmail_label_count` returns total and unread message counts for the label                        |
+| `OVERSEER_GOOGLE_DRIVE_READ_CONFIG`    | grant fields, `fileId` (one selected Google Doc)   | `drive_doc_modified_time` returns only the document's last modification time                     |
 
 For Google, supply your own OAuth client's `clientId`, `clientSecret` and `refreshToken`.
 This example shows the four fields in a Calendar file.
@@ -977,7 +978,7 @@ This example shows the four fields in a Calendar file.
 
 Request offline access separately for each Google read. Append exactly one scope name to
 `https://www.googleapis.com/auth/`. Use `calendar.events.readonly` for Calendar,
-`contacts.readonly` for Contacts or `gmail.metadata` for Gmail. Enable the matching API in
+`contacts.readonly` for Contacts, `gmail.metadata` for Gmail or `drive.file` for Drive. Enable the matching API in
 the Google Cloud project. Calendar needs both the
 [Calendar API and Calendar MCP API](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server).
 In Google's personal mode setup, select **Use this client for an AI-powered agent**.
@@ -1000,7 +1001,8 @@ contents. Requests go only to fixed Fastmail and Google endpoints, without proxi
 The daemon rechecks the file during each lookup. Removing it, making it public or changing its
 selection or Google grant withholds the result, even during a lookup. The next lookup uses a
 rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
-restore the original file to resume reads. Each request gets at most one read per tool.
+restore the original file to resume reads, except for Drive as described below. Each request
+gets at most one read per tool.
 
 For Contacts, set `groupResourceName` to the group's resource name, such as `contactGroups/abc123`.
 Each lookup also needs a name you choose for that request. In the packaged Mac app running its own
@@ -1011,9 +1013,22 @@ typed after `/contact` is refused. The prefix can match the start of the display
 or family name. Matching is case-sensitive. The model receives matching display names and they
 can remain in the conversation.
 
+For Drive, enable the Drive and Picker APIs. During the separate OAuth grant, use the
+[desktop picker](https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker)
+to choose one Google Doc. Save the single returned `picked_file_ids` value as `fileId` alongside
+the grant fields. Google's [`drive.file` scope](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+also permits creating files and editing files shared with the app. Overseer makes one metadata
+GET for the configured ID, checks that the file is a Google Doc outside the trash and returns
+only `modifiedTime`. It never lists files or fetches document text. Restart after rewriting or
+replacing the config file, even if you pick the same document again.
+
+In the packaged Mac app with its own daemon, open a Brain session and send `/drive` alone,
+without attachments. **Check time** authorizes the lookup for that request. Cancel leaves the
+draft intact. An ordinary message, a reconnect or a daemon restart cannot authorize a read.
+
 The configured model and the local brain transcript receive these results as untrusted data. They
 stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
-memory](#using-hindsight-memory). Google Drive has a tested adapter but no daemon setting.
+memory](#using-hindsight-memory).
 
 ### Delegate coding to a restricted T3 worker
 
@@ -1199,7 +1214,7 @@ replay.
 
 After a personal read, **the answer and later assistant replies stay out of automatic
 memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
-Google Contacts, Gmail and the test-only Google Drive adapter. An excluded turn or a private
+Google Contacts, Gmail and Google Drive. An excluded turn or a private
 briefing added to a voice request also stops reply capture. A denied or unavailable read alone
 doesn't change capture.
 
