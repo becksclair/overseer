@@ -1062,6 +1062,8 @@ export type AttachmentMetadata = z.infer<typeof attachmentMetadataSchema>;
 
 export const CONTACT_LOOKUP_INSTRUCTION =
   "Look up the name I selected in Google Contacts. Report matching display names or tell me if the lookup is unavailable.";
+export const DRIVE_LOOKUP_INSTRUCTION =
+  "Check when the Google Doc I selected was last modified. Report the time from this lookup or tell me if it is unavailable.";
 export const contactNamePrefixSchema = z
   .string()
   .refine(
@@ -1090,6 +1092,7 @@ const commandPayloadSchemas = {
     .object({
       instruction: z.string().min(1),
       contactNamePrefix: contactNamePrefixSchema.optional(),
+      driveLookup: z.literal(true).optional(),
       includeTranscriptTail: z.boolean().optional(),
       attachmentIds: z
         .array(z.string().min(1))
@@ -1304,14 +1307,16 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
   .superRefine((value, context) => {
     if (
       value.type === "TaskSteer" &&
-      value.payload.contactNamePrefix !== undefined &&
+      (value.payload.contactNamePrefix !== undefined || value.payload.driveLookup) &&
       (value.source !== "desktop" ||
         value.ingestionPolicy !== "exclude" ||
-        value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION ||
+        (value.payload.contactNamePrefix !== undefined &&
+          value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION) ||
+        (value.payload.driveLookup && value.payload.instruction !== DRIVE_LOOKUP_INSTRUCTION) ||
         value.payload.attachmentIds?.length ||
         value.payload.includeTranscriptTail)
     )
-      context.addIssue({ code: "custom", message: "Invalid desktop contact lookup" });
+      context.addIssue({ code: "custom", message: "Invalid desktop lookup" });
 
     if (
       (value.type === "TaskSteer" ||

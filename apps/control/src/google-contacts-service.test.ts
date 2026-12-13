@@ -180,7 +180,10 @@ test("Control offers the selected Contacts read only to the current admin deskto
   ) => {
     const scope = scopes.get(sessionId);
     expect(scope).toBeDefined();
-    return service.bindOperatorTools(scope!, trigger, accepted, () => true, undefined, "Ada")!;
+    return service.bindOperatorTools(scope!, trigger, accepted, () => true, undefined, {
+      kind: "contact",
+      prefix: "Ada",
+    })!;
   };
   const names = (binding: ReturnType<typeof offered>) => binding.tools.map(({ name }) => name);
   const read = (binding: ReturnType<typeof offered>) =>
