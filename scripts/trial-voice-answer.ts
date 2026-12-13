@@ -19,16 +19,20 @@ function words(text: string) {
 }
 
 // Strip only known leading cues. A line can contain both a hum and a verdict.
-const sounds = /^(?:(?:hums?|humming|h*m+|doo|too|o+h)(?: |$))+/u;
-const aside =
-  /^(?:let me check|one (?:sec(?:ond)?|moment)|let s see+|come on you|be nice to me|don t you dare|okay where are you where are you)(?: |$)/u;
+const cues =
+  /^(?:(?:hums?|humming|h*m+h?|doo|too|o+h|oop|um+|let me check|one (?:sec(?:ond)?|moment)|let s see+|come on(?: you)?|be nice to me|don t you dare|okay where are you where are you|o?kay|stay there)(?: |$))+/u;
 const verdict = /\b(?:yes|no|none|zero|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/u;
+
+function ordered(lines: readonly { at: number }[]) {
+  return lines.every(({ at }, i) => Number.isFinite(at) && (i === 0 || lines[i - 1]!.at <= at));
+}
 
 /**
  * Score a "say just the count" trial (zero or one) from question through quiet tail.
- * After measureVoicePair, identify the terminal commentary independently (the trace omits
- * call IDs) and supply its trace time as callbackAt. The only other commentary must
- * be the two working cues. Align all listener annotations for the assistant to the same
+ * After measureVoicePair matches, supply the matching delegation's sent time as callbackAt
+ * (created_at plus callbackMs). Browser confirmation can trail the first transcript delta.
+ * The only other commentary must be the two working cues. Align the daemon timestamp,
+ * browser events and all listener annotations for the assistant to the same
  * clock using the original recording. Split cues and facts at their own onsets. Omit
  * playout if alignment is uncertain. Neither bytes nor transcript arrival prove playout.
  */
@@ -42,24 +46,26 @@ export function checkDelayedVoiceAnswer(trial: Trial) {
     commentary[0]!.at < commentary[1]!.at &&
     commentary[1]!.at < callbackAt &&
     Number.isFinite(callbackAt) &&
-    commentary[2]!.at === callbackAt;
+    Number.isFinite(commentary[2]!.at) &&
+    commentary[2]!.at >= callbackAt;
 
   function score(lines?: readonly Speech[]) {
-    if (!delayed || !expected || !lines || lines.some((line) => !Number.isFinite(line.at)))
+    if (!delayed || (expected !== "zero" && expected !== "one") || !lines || !ordered(lines))
       return { outcome: "unverified" };
 
     let match: { outcome: "matched"; afterCallbackMs?: number } | undefined;
     let uncertain = false;
     for (const { at, text } of lines) {
       const phrase = words(text);
-      const answer = phrase.replace(sounds, "").replace(aside, "");
+      if (match && phrase) return { outcome: "mismatch" };
+      const answer = phrase.replace(cues, "");
       if (!answer) continue;
       if (answer !== expected && !verdict.test(answer)) {
         uncertain = true;
         continue;
       }
       if (at <= callbackAt) return { outcome: "early" };
-      if (match || answer !== expected) return { outcome: "mismatch" };
+      if (answer !== expected) return { outcome: "mismatch" };
 
       // A grouped line's timestamp can belong to a leading wait cue.
       match = { outcome: "matched" };
@@ -69,8 +75,16 @@ export function checkDelayedVoiceAnswer(trial: Trial) {
     return match ?? { outcome: "mismatch" };
   }
 
+  // Group the two sides separately. A waiting cue cannot date the answer, and a
+  // word straddling the send must not be reconstructed as a timely answer.
+  const transcript = ordered(voiceEvents)
+    ? [
+        ...conversation(voiceEvents.filter((event) => event.at <= callbackAt)),
+        ...conversation(voiceEvents.filter((event) => event.at > callbackAt)),
+      ].filter((line) => line.who === "Kate")
+    : undefined;
   return {
-    transcript: score(conversation(voiceEvents).filter((line) => line.who === "Kate")),
+    transcript: score(transcript),
     playout: score(playout),
     receivedAudioBytes,
   };

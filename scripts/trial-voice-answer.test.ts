@@ -116,3 +116,77 @@ test("requires both cue markers before the independently identified callback", (
     expect(report.playout.outcome).toBe("unverified");
   }
 });
+
+test("scores relative to the daemon send when the browser reports commentary after text", () => {
+  for (const lag of [0, 2]) {
+    const voiceEvents = [
+      said(1_000, "'Kay, let's seee. Hmm-hmm. Come on. Be nice to me. Ooh."),
+      commentary(9_000),
+      said(9_100, "Mmh. Mm-hm-mm-hm."),
+      commentary(29_000),
+      said(29_200, "Too-too, too..."),
+      said(35_680, "0"),
+      commentary(35_680 + lag),
+    ];
+    const scored = checkDelayedVoiceAnswer({ ...trial, voiceEvents });
+    expect(scored.transcript).toEqual({ outcome: "matched", afterCallbackMs: 680 });
+    expect(scored.playout).toEqual({ outcome: "matched", afterCallbackMs: 700 });
+    const repeated = [...voiceEvents, said(36_680, "None at all.")];
+    expect(checkDelayedVoiceAnswer({ ...trial, voiceEvents: repeated }).transcript.outcome).toBe(
+      "mismatch",
+    );
+    const late = checkDelayedVoiceAnswer({ ...trial, voiceEvents, callbackAt: 35_800 });
+    expect(late.playout.outcome).toBe("unverified");
+    expect(late.transcript.outcome).toBe("unverified");
+  }
+});
+
+test("preserves uncertainty about unfamiliar speech and rejects extras after the count", () => {
+  for (const [text, outcome] of [
+    ["Um. Okay. Stay there. [hum]", "matched"],
+    ["Okay. Hmm. No.", "early"],
+    ["I might have found something.", "unverified"],
+  ] as const) {
+    const playout = [{ at: 1_500, text }, ...trial.playout.slice(1)];
+    expect(checkDelayedVoiceAnswer({ ...trial, playout }).playout.outcome).toBe(outcome);
+  }
+  for (const text of ["What were you expecting?", "Let me check."]) {
+    const playout = [...trial.playout, { at: 37_100, text }];
+    expect(checkDelayedVoiceAnswer({ ...trial, playout }).playout.outcome).toBe("mismatch");
+  }
+});
+
+test("a cue before send does not backdate the next word, even if confirmation comes later", () => {
+  for (const [before, after, expected] of [
+    ["Hmm.", " Zero.", { outcome: "matched", afterCallbackMs: 680 }],
+    ["No.", " Zero.", { outcome: "early" }],
+    ["Ze", "ro.", { outcome: "unverified" }],
+  ] as const) {
+    const score = checkDelayedVoiceAnswer({
+      ...trial,
+      voiceEvents: [
+        commentary(9_000),
+        commentary(29_000),
+        said(34_900, before),
+        said(35_680, after),
+        commentary(35_682),
+      ],
+    }).transcript;
+    expect(score).toEqual(expected);
+  }
+});
+
+test("a clock that runs backward invalidates only the affected evidence", () => {
+  const voiceEvents = [
+    ...trial.voiceEvents.slice(0, -2),
+    said(35_500, "Hmm."),
+    said(34_900, "Zero."),
+  ];
+  const transcript = checkDelayedVoiceAnswer({ ...trial, voiceEvents });
+  expect(transcript.transcript.outcome).toBe("unverified");
+  expect(transcript.playout.outcome).toBe("matched");
+  const playout = [{ at: 36_000, text: "Hmm." }, ...trial.playout];
+  const audio = checkDelayedVoiceAnswer({ ...trial, playout });
+  expect(audio.transcript.outcome).toBe("matched");
+  expect(audio.playout.outcome).toBe("unverified");
+});
