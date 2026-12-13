@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { firstPrivateRead } from "@overseer/brain-operator";
+import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
@@ -65,13 +65,16 @@ export function startHindsightCapture({
   `)
     .all();
 
-  // Only an older daemon can have queued these answers. A read before the cursor still
-  // influenced them. Keep the local transcript intact and account for each skipped row.
+  // Only an older daemon can have queued these answers. A read or background before the cursor
+  // still influenced them. Keep the local transcript intact and account for each skipped row.
   const stopAnswers = new Map<string, number>();
-  const messages = database.query<{ sequence: number; payload: string }, [string, number, number]>(`
-    SELECT sequence, payload FROM brain_transcript_entries
+  const messages = database.query<
+    { sequence: number; kind: string; payload: string },
+    [string, number, number]
+  >(`
+    SELECT sequence, kind, payload FROM brain_transcript_entries
     WHERE voice_session_id = ? AND thread_generation = ? AND sequence < ?
-      AND kind = 'message' AND capture_role IS NULL
+      AND kind IN ('message', 'interrupted')
     ORDER BY sequence
   `);
   for (const { voiceSessionId, threadGeneration, lastAnswer } of pending) {
@@ -95,9 +98,10 @@ export function startHindsightCapture({
           scope,
           ({ sessionId: voiceSessionId, threadGeneration }, after, limit) => {
             const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
-            if (first === undefined) return page;
+            // Her words carrying an earlier runtime's background stay local, wherever they fall.
             return page.map((row) =>
-              row.sequence > first && row.capture?.role === "assistant"
+              (row.capture?.role === "user" && legacyBackground(row.capture.text)) ||
+              (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
                 ? { sequence: row.sequence, capture: null }
                 : row,
             );
