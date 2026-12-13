@@ -49,7 +49,7 @@ describe("persona packages", () => {
         .toSorted((a, b) => a.id.localeCompare(b.id)),
     ).toEqual([
       { id: "base", revision: 4 },
-      { id: "sky", revision: 9 },
+      { id: "sky", revision: 10 },
     ]);
     const base = registry.get("base");
     const sky = registry.get("sky");
@@ -145,10 +145,20 @@ describe("persona packages", () => {
   test("Kate's waiting cues leave the answer open until the result lands", () => {
     const live = loadBundledPersonas().get("sky").raw.live;
     const cues = /When your hands are full:(.*?)\n- Make the sounds/s.exec(live)?.[1];
-    expect(cues).toContain("hum a few notes");
-    expect(cues).toContain("hmm-hmm");
-    expect(cues).toContain("then quiet");
-    expect(cues).not.toMatch(/\b(yes|no|yeah|gotcha|got it)\b/i);
+    for (const cue of [
+      "hum a few notes",
+      "doo doo doo",
+      "too too, too…",
+      "where are you…",
+      "come on, you",
+      "let's seeee",
+      "hmm-hmm",
+      "ooh…",
+      "then quiet",
+    ])
+      expect(cues).toContain(cue);
+    expect(cues).not.toMatch(/\b(yes|no|yeah|gotcha|got it|ah, there)\b/i);
+    expect(live).toMatch(/- When it lands, .*"ah, there"/);
   });
 
   test("gives an OpenAI Live call rules that name no tools", () => {

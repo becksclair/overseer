@@ -7987,6 +7987,7 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
       },
       timing: {
         delegatedTurnGapMs: 5,
+        assistantTurnGapMs: 10_000, // Longer than the callback assertion's deadline.
         ackWindowMs: 0,
         reconnectMinMs: 5,
         workingNudgeMs: connected ? [5, 5] : [],
@@ -8054,9 +8055,10 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
         const [waiting, result] = instructions.split("When a result arrives:");
         expect(waiting).toContain("Acknowledge once");
         expect(waiting).toContain("A hum, a trailing thought or a quiet pause");
-        expect(result).toContain(
-          "If she explicitly asked for just the count and the result fully answers her request without needing anything from her, say only the number once and stop.",
-        );
+        expect(result).toContain("let it interrupt you, even mid-phrase");
+        expect(result).toContain("in the same breath");
+        expect(result).toContain("give her the number once");
+        expect(result).toContain("no other words");
       }
       ask(
         countOnly
@@ -8108,6 +8110,14 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
         expect(cue.content).not.toMatch(/\b(yes|no|none|zero|\d+|active|got it)\b/i);
       }
 
+      // The result should reach Live even in the middle of a waiting phrase.
+      if (countOnly)
+        push!({
+          type: "session.output_transcript.delta",
+          delta: "Hmm, where are you…",
+          start_ms: 500,
+          end_ms: 800,
+        });
       if (scenario === "sideband-timeout") disconnectSideband!();
       operatorReply(operator, "watch-result", summary);
       operatorFinish(operator, "watch-completed");

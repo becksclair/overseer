@@ -321,7 +321,7 @@ export function createReplyJudge(options: DecisionsOptions): ReplyJudge {
         [
           {
             role: "developer",
-            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (asking her first, waiting, an order of steps) is not a result, and neither is small talk.",
+            text: "A user asked her assistant for work on her computer, possibly in several messages. The assistant's reply follows. Judge only whether the results she wanted are all there. How she wanted the work done (asking her first, waiting, an order of steps) is not a result, and neither is small talk. A count can be just a number, including 0. Check each requested result separately.",
           },
           ...asked.map((text) => ({ role: "user" as const, text })),
           { role: "assistant", text: reply },

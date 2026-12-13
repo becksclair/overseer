@@ -4485,7 +4485,7 @@ describe("SQLite ledger", () => {
     });
     expect(ledger.personaCatalog()).toEqual([
       expect.objectContaining({ id: "base", revision: 4 }),
-      expect.objectContaining({ id: "sky", revision: 9 }),
+      expect.objectContaining({ id: "sky", revision: 10 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
