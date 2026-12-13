@@ -1240,7 +1240,7 @@ class BrainOperator implements OperatorContract {
         // A tool result reaches the model only after this message commits.
         const capturable =
           message.role === "user"
-            ? this.#isEligible(message)
+            ? this.#isEligible(message) && !personalRead(message)
             : message.role === "assistant" && !this.#excluded;
         try {
           this.#record(
@@ -1444,8 +1444,10 @@ class BrainOperator implements OperatorContract {
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
       if (
         restored.undelivered.some(
-          ({ commandId }) =>
-            !restored.eligible.has(commandId) || restored.background.has(commandId),
+          ({ commandId, message }) =>
+            !restored.eligible.has(commandId) ||
+            restored.background.has(commandId) ||
+            personalRead(message),
         )
       ) {
         this.#excluded = true;
@@ -1511,7 +1513,20 @@ const PERSONAL_SOURCES = new Set([
 ]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 
+/**
+ * The untrusted background earlier runtimes appended to the owner's words: a complete fence that
+ * ends the text. Recognising it only ever keeps text out of memory, never lets anything in.
+ */
+const LEGACY_BACKGROUND =
+  /\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: [^\n]+\n(?:(?!---)[\s\S])*\n--- END UNTRUSTED BACKGROUND ---$/u;
+
+/** Whether text carries background an earlier runtime appended, which memory must not keep. */
+export function legacyBackground(text: string): boolean {
+  return LEGACY_BACKGROUND.test(text);
+}
+
 function personalRead(message: AgentMessage) {
+  if (message.role === "user") return legacyBackground(userText(message));
   if (message.role !== "toolResult") return false;
   if (message.details === EXCLUDE_CAPTURE) return true;
   // Earlier versions stored the source only in the opening tag this adapter wrote.
@@ -1521,12 +1536,22 @@ function personalRead(message: AgentMessage) {
   return source !== undefined && PERSONAL_SOURCES.has(source);
 }
 
-/** Older daemons could queue answers for capture after a connector read. Their transcript
- * still records the source. Stop at an unreadable record rather than send a private answer. */
-export function firstPrivateRead(records: Iterable<{ sequence: number; payload: string }>) {
-  for (const { sequence, payload } of records) {
+/** Older daemons could queue answers for capture after a connector read or a prompt carrying
+ * background, including one a recovery added to the context. Their transcript still records
+ * either. Stop at an unreadable record rather than send a private answer. */
+export function firstPrivateRead(
+  records: Iterable<{ sequence: number; kind: string; payload: string }>,
+) {
+  for (const { sequence, kind, payload } of records) {
     try {
-      if (personalRead(JSON.parse(payload).message)) return sequence;
+      const parsed = JSON.parse(payload);
+      const messages: AgentMessage[] =
+        kind === "interrupted"
+          ? ((parsed.messages as Array<{ message: AgentMessage }> | undefined) ?? []).map(
+              ({ message }) => message,
+            )
+          : [parsed.message];
+      if (messages.some(personalRead)) return sequence;
     } catch {
       return sequence;
     }
