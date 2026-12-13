@@ -956,15 +956,15 @@ absolute path of a JSON file you create, and each offers one tool during an admi
 the owning admin desktop session on the brain driver. Overseer never provisions these grants or
 runs a sign-in for them.
 
-| Setting                                | File fields                                        | Tool and result                                                                                                   |
-| -------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `OVERSEER_FASTMAIL_READ_CONFIG`        | `accountId`, `mailboxId`, `apiUrl`, `token`        | `fastmail_search_subjects`: up to five subjects and received times, newest first, matching the model's search     |
-| `OVERSEER_GOOGLE_CALENDAR_READ_CONFIG` | grant fields, `calendarId` (not `primary`)         | `calendar_list_upcoming`: up to ten upcoming events with titles, times and status                                 |
-| `OVERSEER_GOOGLE_CONTACTS_READ_CONFIG` | grant fields, `groupResourceName` (your own group) | `contacts_find_name`: up to five names among the group's first 50 members that start with your input (exact case) |
-| `OVERSEER_GOOGLE_GMAIL_READ_CONFIG`    | grant fields, `labelId` (your own label)           | `gmail_label_count`: the label's total and unread message counts                                                  |
+| Setting                                | File fields                                        | Tool and result                                                                                  |
+| -------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `OVERSEER_FASTMAIL_READ_CONFIG`        | `accountId`, `mailboxId`, `apiUrl`, `token`        | `fastmail_search_subjects` returns up to five matching subjects and received times, newest first |
+| `OVERSEER_GOOGLE_CALENDAR_READ_CONFIG` | grant fields, `calendarId` (not `primary`)         | `calendar_list_upcoming` returns up to ten upcoming events with titles, times and status         |
+| `OVERSEER_GOOGLE_CONTACTS_READ_CONFIG` | grant fields, `groupResourceName` (your own group) | `contacts_find_name` returns up to five matching display names from the group's first 50 members |
+| `OVERSEER_GOOGLE_GMAIL_READ_CONFIG`    | grant fields, `labelId` (your own label)           | `gmail_label_count` returns total and unread message counts for the label                        |
 
-The Google grant fields are `clientId`, `clientSecret` and `refreshToken` for an OAuth client you
-own, for example:
+For Google, supply your own OAuth client's `clientId`, `clientSecret` and `refreshToken`.
+This example shows the four fields in a Calendar file.
 
 ```json
 {
@@ -975,14 +975,21 @@ own, for example:
 }
 ```
 
-Give each Google read its own grant with only one scope: `calendar.events.readonly`,
-`contacts.readonly` or `gmail.metadata`. Request offline access and enable the matching API, plus
-the Calendar MCP API for Calendar. Overseer exchanges the refresh token at `oauth2.googleapis.com`
-for a short-lived access token, keeps it in memory only, and refuses it unless Google reports
-exactly that one scope. A client in Google's Testing status issues refresh tokens that expire after
-seven days. For Fastmail, create an API token with read-only Mail access and nothing else.
-`accountId` must be your primary mail account, and `apiUrl` must be one of Fastmail's API URLs,
-matching the one your session reports.
+Request offline access separately for each Google read. Append exactly one scope name to
+`https://www.googleapis.com/auth/`. Use `calendar.events.readonly` for Calendar,
+`contacts.readonly` for Contacts or `gmail.metadata` for Gmail. Enable the matching API in
+the Google Cloud project. Calendar needs both the
+[Calendar API and Calendar MCP API](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server).
+In Google's personal mode setup, select **Use this client for an AI-powered agent**.
+Overseer exchanges the refresh token at `oauth2.googleapis.com` for a short-lived access token,
+keeps it in memory only, and refuses it unless Google reports exactly the expected scope.
+For these scopes, an external app in Google's Testing status gets
+[refresh tokens that expire after seven days](https://developers.google.com/identity/protocols/oauth2#expiration).
+
+For Fastmail, create an API token with read-only Mail access. Use your primary mail account's
+`accountId` and copy the exact `apiUrl` from the JMAP session response. Supported hosts are
+`api.fastmail.com`, `jmap.fastmail.com` and `ams.api.fastmail.com`, each with the path `/jmap/api/`
+over HTTPS.
 
 Use a separate file for each read. It must be a regular file owned by the daemon user, readable
 only by that user (for example mode `0600`), with one hard link and exactly the listed fields. No
@@ -990,18 +997,19 @@ two reads, and no other Overseer credential, may share a file, and no two Google
 refresh token. Otherwise startup stops, naming the settings involved but never the path or
 contents. Requests go only to fixed Fastmail and Google endpoints, without proxies or redirects.
 
-Every check during a call reads the file again. Removing it, opening its permissions, or changing
-its selection or Google grant withholds the result, even for a call in flight. A rotated Fastmail
-token is used from the next call. To change a selection or Google grant, restart the daemon; until
-then the read stays withheld unless the file is restored. Each request gets at most one read per
-tool.
+The daemon rechecks the file during each lookup. Removing it, making it public or changing its
+selection or Google grant withholds the result, even during a lookup. The next lookup uses a
+rotated Fastmail token. Restart the daemon to change a selection or Google grant. Until then,
+restore the original file to resume reads. Each request gets at most one read per tool.
 
-Contacts also needs a name you choose for that request. In the packaged Mac app running its own
+For Contacts, set `groupResourceName` to the group's resource name, such as `contactGroups/abc123`.
+Each lookup also needs a name you choose for that request. In the packaged Mac app running its own
 daemon, with no task running and no attachments, send `/contact` by itself and enter the start of a
 name in the dialog. **Find** sends one generic task, with the name kept out of the prompt and
 memory capture. The selection is used once and never reused after a reconnect or restart. A name
-typed after `/contact` is refused. Matching names are shared with the model and can remain in the
-conversation.
+typed after `/contact` is refused. The prefix can match the start of the display name, given name
+or family name. Matching is case-sensitive. The model receives matching display names and they
+can remain in the conversation.
 
 The configured model and the local brain transcript receive these results as untrusted data. They
 stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
@@ -1189,13 +1197,17 @@ unavailable before a write starts, capture retries the pending turn. Capture use
 same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
 replay.
 
-An excluded turn or a result from Obsidian, Fastmail, Google Calendar, Google Contacts,
-Gmail or Google Drive stops automatic capture of assistant replies for the rest of that
-generation. All but Google Drive are available to the desktop brain when configured.
-Capture also skips replies queued by older versions after a personal read. Denied or
-unavailable reads leave capture unchanged. Eligible user text
-is still captured. Reset starts a fresh generation that can capture both eligible user
-text and assistant replies. Existing Hindsight memories and local transcripts stay intact.
+After a personal read, **the answer and later assistant replies stay out of automatic
+memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
+Google Contacts, Gmail and the test-only Google Drive adapter. An excluded turn or a private
+briefing added to a voice request also stops reply capture. A denied or unavailable read alone
+doesn't change capture.
+
+Eligible requests still contribute your own words, including text you paste. The daemon keeps
+any briefing it adds out of memory. If an older version queued your words and a briefing in
+one message, the entire message stays local to the conversation. The same exclusion applies
+to queued replies after a personal read or briefing. Reset starts a fresh generation. These
+rules leave chat, the local transcript and existing Hindsight memories intact.
 
 ## Documentation
 
