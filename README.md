@@ -949,6 +949,64 @@ relative paths. An incomplete result means a candidate could not be inspected
 or a result limit was reached. An empty result only covers the configured list.
 A subsequent exact read checks the selected note again.
 
+### Read selected mail, calendar and contacts
+
+Four personal reads are off by default. Each is enabled by one daemon setting that names the
+absolute path of a JSON file you create, and each offers one tool during an admitted request from
+the owning admin desktop session on the brain driver. Overseer never provisions these grants or
+runs a sign-in for them.
+
+| Setting                                | File fields                                        | Tool and result                                                                                                   |
+| -------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_FASTMAIL_READ_CONFIG`        | `accountId`, `mailboxId`, `apiUrl`, `token`        | `fastmail_search_subjects`: up to five subjects and received times, newest first, matching the model's search     |
+| `OVERSEER_GOOGLE_CALENDAR_READ_CONFIG` | grant fields, `calendarId` (not `primary`)         | `calendar_list_upcoming`: up to ten upcoming events with titles, times and status                                 |
+| `OVERSEER_GOOGLE_CONTACTS_READ_CONFIG` | grant fields, `groupResourceName` (your own group) | `contacts_find_name`: up to five names among the group's first 50 members that start with your input (exact case) |
+| `OVERSEER_GOOGLE_GMAIL_READ_CONFIG`    | grant fields, `labelId` (your own label)           | `gmail_label_count`: the label's total and unread message counts                                                  |
+
+The Google grant fields are `clientId`, `clientSecret` and `refreshToken` for an OAuth client you
+own, for example:
+
+```json
+{
+  "clientId": "EXAMPLE.apps.googleusercontent.com",
+  "clientSecret": "EXAMPLE-SECRET",
+  "refreshToken": "EXAMPLE-REFRESH-TOKEN",
+  "calendarId": "EXAMPLE-CALENDAR-ID"
+}
+```
+
+Give each Google read its own grant with only one scope: `calendar.events.readonly`,
+`contacts.readonly` or `gmail.metadata`. Request offline access and enable the matching API, plus
+the Calendar MCP API for Calendar. Overseer exchanges the refresh token at `oauth2.googleapis.com`
+for a short-lived access token, keeps it in memory only, and refuses it unless Google reports
+exactly that one scope. A client in Google's Testing status issues refresh tokens that expire after
+seven days. For Fastmail, create an API token with read-only Mail access and nothing else.
+`accountId` must be your primary mail account, and `apiUrl` must be one of Fastmail's API URLs,
+matching the one your session reports.
+
+Use a separate file for each read. It must be a regular file owned by the daemon user, readable
+only by that user (for example mode `0600`), with one hard link and exactly the listed fields. No
+two reads, and no other Overseer credential, may share a file, and no two Google reads may share a
+refresh token. Otherwise startup stops, naming the settings involved but never the path or
+contents. Requests go only to fixed Fastmail and Google endpoints, without proxies or redirects.
+
+Every check during a call reads the file again. Removing it, opening its permissions, or changing
+its selection or Google grant withholds the result, even for a call in flight. A rotated Fastmail
+token is used from the next call. To change a selection or Google grant, restart the daemon; until
+then the read stays withheld unless the file is restored. Each request gets at most one read per
+tool.
+
+Contacts also needs a name you choose for that request. In the packaged Mac app running its own
+daemon, with no task running and no attachments, send `/contact` by itself and enter the start of a
+name in the dialog. **Find** sends one generic task, with the name kept out of the prompt and
+memory capture. The selection is used once and never reused after a reconnect or restart. A name
+typed after `/contact` is refused. Matching names are shared with the model and can remain in the
+conversation.
+
+The configured model and the local brain transcript receive these results as untrusted data. They
+stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
+memory](#using-hindsight-memory). Google Drive has a tested adapter but no daemon setting.
+
 ### Delegate coding to a restricted T3 worker
 
 Set `OVERSEER_CODING_PROJECT_ID` to a T3 project other than the operator's project. Also set
@@ -1131,11 +1189,11 @@ unavailable before a write starts, capture retries the pending turn. Capture use
 same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
 replay.
 
-An excluded turn or a result from Obsidian, Fastmail, Google Calendar, Google Contacts
-or Google Drive stops automatic capture of assistant replies for the rest of that
-generation. Of these sources, only Obsidian is currently available to the desktop
-brain when configured. Capture also skips replies queued by older versions after a
-personal read. Denied or unavailable reads leave capture unchanged. Eligible user text
+An excluded turn or a result from Obsidian, Fastmail, Google Calendar, Google Contacts,
+Gmail or Google Drive stops automatic capture of assistant replies for the rest of that
+generation. All but Google Drive are available to the desktop brain when configured.
+Capture also skips replies queued by older versions after a personal read. Denied or
+unavailable reads leave capture unchanged. Eligible user text
 is still captured. Reset starts a fresh generation that can capture both eligible user
 text and assistant replies. Existing Hindsight memories and local transcripts stay intact.
 

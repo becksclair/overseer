@@ -49,7 +49,7 @@ The desktop Brain offers `delegate_coding`, `coding_status`, `coding_steer` and 
 
 `overseerd plugins import` copies packages into `~/.overseer/plugins`. The OpenCode operator adapter is retired. Legacy snapshot compatibility remains.
 
-The desktop Brain can read configured Obsidian notes. Only tests supply the Fastmail, Google Calendar and Google Drive bindings. Google Contacts has a tested adapter for looking up names in a selected group but no daemon binding. OS automation, Google App verification and the wider personal connector migration remain open.
+The desktop Brain can read configured Obsidian notes. Owners can also opt in to [four scoped reads](../../README.md#read-selected-mail-calendar-and-contacts): Fastmail subjects in one mailbox, upcoming events in one Google calendar, names in one Google contact group chosen through a one-use desktop `/contact` selection, and one Gmail label's message counts. Each uses its own owner-provided grant (Google grants must hold exactly one scope), and a result stops automatic memory capture of later replies until Reset. Google Drive remains test-only. OS automation, Google App verification and the wider personal connector migration remain open.
 
 ## Governing ADRs and Evidence
 
