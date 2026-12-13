@@ -3,6 +3,7 @@ import { chmod, stat, writeFile } from "node:fs/promises";
 import {
   idleAbortEventId,
   operatorModelSelectionSchema,
+  type OperatorAction,
   type OperatorContract,
   type OperatorEvent,
   type OperatorToolBinding,
@@ -138,6 +139,27 @@ async function runOnce(operator: OperatorContract, commandId: string) {
 
 const texts = (events: OperatorEvent[]) =>
   events.flatMap((e) => (e.kind === "assistant-text" ? [e.text] : []));
+
+/** What memory capture may keep, in commit order. */
+const captures = (transcripts: ReturnType<typeof memoryTranscripts>) =>
+  transcripts.commits.flatMap((c) => c.record.capture ?? []);
+/** Runs one eligible prompt to its end and returns its answer text. */
+const runPrompt = async (
+  operator: OperatorContract,
+  commandId: string,
+  text: string,
+  extra: Partial<Extract<OperatorAction, { kind: "prompt" }>> = {},
+) => {
+  const events = await subscribe(operator);
+  await operator.dispatch({
+    kind: "prompt",
+    text,
+    commandId,
+    ingestionPolicy: "eligible",
+    ...extra,
+  });
+  return texts(await untilTerminal(events)).join("");
+};
 
 describe("brain operator", () => {
   test("admission, turns and reported events are committed before they take effect", async () => {
@@ -331,6 +353,162 @@ describe("brain operator", () => {
     expect(transcripts.commits.flatMap((c) => c.record.capture ?? [])).toEqual([
       { role: "user", text: "public start" },
     ]);
+  });
+
+  describe("host background", () => {
+    const background =
+      "--- BEGIN UNTRUSTED BACKGROUND ---\nSynthetic Contact (1 unread): zebra-4417\n--- END UNTRUSTED BACKGROUND ---";
+    test("reaches the model and the chat, keeps her words capturable, and keeps answers out of memory across restart", async () => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      const before = await setup({ fixture, transcripts: transcripts.store });
+      fixture.answer(() => "Reply about zebra-4417");
+      await runPrompt(before.operator, "c1", "Draft a reply", {
+        background,
+        deviceContext: "Voice call",
+      });
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual([
+        "Draft a reply",
+        "Device context: Voice call",
+        background,
+      ]);
+      expect(captures(transcripts)).toEqual([{ role: "user", text: "Draft a reply" }]);
+      const target = before.operator.target;
+      expect(JSON.stringify(transcripts.threads.get(target.threadId))).toContain("zebra-4417");
+      await before.manager.close();
+
+      // The background stays in this generation's chat, so later answers stay out of memory.
+      const { manager } = await setup({ fixture, transcripts: transcripts.store });
+      fixture.answer(() => "Again: zebra-4417");
+      expect(await runPrompt(await manager.bind(target), "c2", "What was that?")).toBe(
+        "Again: zebra-4417",
+      );
+      expect(fixture.requests.at(-1)!.userTexts).toEqual(["Draft a reply", "What was that?"]);
+      expect(captures(transcripts)).toEqual([
+        { role: "user", text: "Draft a reply" },
+        { role: "user", text: "What was that?" },
+      ]);
+
+      // A Reset starts a generation without it.
+      fixture.answer(() => "Clean");
+      await runPrompt(await manager.create("voice-1", 2, MODEL), "c3", "Hello");
+      expect(captures(transcripts).slice(2)).toEqual([
+        { role: "user", text: "Hello" },
+        { role: "assistant", text: "Clean" },
+      ]);
+    });
+
+    test("an ordinary eligible prompt keeps its answer capturable", async () => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      const { operator } = await setup({ fixture, transcripts: transcripts.store });
+      fixture.answer(() => "Plain answer");
+      await runPrompt(operator, "c1", "Plain request");
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Plain request"]);
+      expect(captures(transcripts)).toEqual([
+        { role: "user", text: "Plain request" },
+        { role: "assistant", text: "Plain answer" },
+      ]);
+    });
+
+    test("a steer with background keeps the rest of its run's answers out of memory", async () => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      const { operator } = await setup({ fixture, transcripts: transcripts.store });
+      const events = await subscribe(operator);
+      fixture.pace(50);
+      const started = fixture.nextRequest();
+      await operator.dispatch({
+        kind: "prompt",
+        text: "public start",
+        commandId: "c1",
+        ingestionPolicy: "eligible",
+      });
+      await started;
+      await operator.dispatch({
+        kind: "prompt",
+        text: "also this",
+        commandId: "c2",
+        ingestionPolicy: "eligible",
+        background,
+        delivery: "steer",
+      });
+      await untilTerminal(events);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["also this", background]);
+      expect(captures(transcripts)).toEqual([
+        { role: "user", text: "public start" },
+        { role: "user", text: "also this" },
+      ]);
+    });
+
+    test("a prompt with background queued behind a run keeps only the earlier answer capturable", async () => {
+      const fixture = startCodexSseFixture();
+      const transcripts = memoryTranscripts(fixture);
+      const { operator } = await setup({ fixture, transcripts: transcripts.store });
+      const events = await subscribe(operator);
+      fixture.pace(50);
+      fixture.answer((text) => `Answer to ${text}`);
+      const started = fixture.nextRequest();
+      await operator.dispatch({
+        kind: "prompt",
+        text: "First",
+        commandId: "c1",
+        ingestionPolicy: "eligible",
+      });
+      await started;
+      await operator.dispatch({
+        kind: "prompt",
+        text: "Second",
+        commandId: "c2",
+        ingestionPolicy: "eligible",
+        background,
+      });
+      await untilTerminal(events);
+      await untilTerminal(events);
+      expect(fixture.requests.at(-1)!.userBlocks).toEqual(["Second", background]);
+      expect(captures(transcripts)).toEqual([
+        { role: "user", text: "First" },
+        { role: "assistant", text: "Answer to First" },
+        { role: "user", text: "Second" },
+      ]);
+    });
+
+    test.each([true, false])(
+      "a prompt admitted before a restart and never started keeps answers out of memory: %p",
+      async (withBackground) => {
+        const fixture = startCodexSseFixture();
+        const transcripts = memoryTranscripts(fixture);
+        const before = await setup({ fixture, transcripts: transcripts.store });
+        await runPrompt(before.operator, "c1", "First");
+        const target = before.operator.target;
+        await before.manager.close();
+        const text = withBackground ? ["Draft a reply", background] : ["Draft a reply"];
+        transcripts.store.commit(target.threadId, {
+          kind: "admission",
+          payload: JSON.stringify({
+            commandId: "c2",
+            eligible: true,
+            ...(withBackground && { background: true }),
+            message: {
+              role: "user",
+              content: text.map((t) => ({ type: "text", text: t })),
+              timestamp: 1,
+            },
+          }),
+        });
+
+        const { manager } = await setup({ fixture, transcripts: transcripts.store });
+        const operator = await manager.bind(target);
+        await untilTerminal(await subscribe(operator, { resume: true }));
+        const before2 = captures(transcripts).length;
+        fixture.answer(() => "Follow-up answer");
+        await runPrompt(operator, "c3", "Next");
+        expect(captures(transcripts).slice(before2)).toEqual([
+          { role: "user" as const, text: "Next" },
+          ...(withBackground ? [] : [{ role: "assistant" as const, text: "Follow-up answer" }]),
+        ]);
+      },
+    );
   });
 
   test("a turn whose admission cannot be committed is rejected and never sent", async () => {

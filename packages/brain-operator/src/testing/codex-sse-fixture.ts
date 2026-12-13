@@ -17,6 +17,8 @@ export type FixtureRequest = {
   deviceContext: string;
   inputItems: number;
   userTexts: string[];
+  /** Every text block of the last user message, in order. */
+  userBlocks: string[];
   /** Pi's per-session key, as sent on the wire. */
   promptCacheKey: string | undefined;
   /** Tools the model may call at the end of the input: declared, and not announced as removed. */
@@ -94,6 +96,7 @@ export function startCodexSseFixture() {
         deviceContext: lastUser(input, 1),
         inputItems: input.length,
         userTexts: input.filter((i) => i.role === "user").map((i) => lastUser([i])),
+        userBlocks: userBlocks(input),
         promptCacheKey: body.prompt_cache_key,
         tools: offeredTools(body.tools ?? [], input),
         toolOutputs: input.filter((i) => i.type === "function_call_output").map(outputText),
@@ -221,6 +224,13 @@ export function startCodexSseFixture() {
     nextRequest: () => new Promise<void>((resolve) => started.push(resolve)),
     stop: () => server.stop(true),
   };
+}
+
+function userBlocks(input: Item[]): string[] {
+  const content = input.findLast((item) => item.role === "user")?.content;
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((c: Item) => (typeof c.text === "string" ? [c.text] : []));
 }
 
 function lastUser(input: Item[], block = 0): string {

@@ -792,6 +792,8 @@ class BrainOperator implements OperatorContract {
   readonly #commands = new WeakMap<AgentMessage, string>();
   /** Commands whose receipt allows memory capture; any other policy keeps them out of it. */
   readonly #eligible = new Set<string>();
+  /** Commands whose prompt carried host background, which memory keeps out with later answers. */
+  readonly #background = new Set<string>();
   /**
    * Once a private prompt or connector result enters context, every later answer in this
    * generation could repeat it. Eligible user prompts are still captured independently.
@@ -1031,7 +1033,7 @@ class BrainOperator implements OperatorContract {
         ) {
           return { kind: "rejected", commandId, reason: "this brain model takes no such effort" };
         }
-        const message = userMessage(action.text, action.deviceContext);
+        const message = userMessage(action.text, action.deviceContext, action.background);
         // Every prompt is admitted against a usable credential, including steers and queued ones.
         const unavailable = await this.#deps.checkAuth();
         if (unavailable) {
@@ -1065,6 +1067,7 @@ class BrainOperator implements OperatorContract {
           }
         }
         const eligible = action.ingestionPolicy === "eligible";
+        const background = action.background !== undefined;
         const idle = !this.#running;
         try {
           // Admitted durably before anything is accepted or sent, with whether memory may keep it.
@@ -1072,6 +1075,7 @@ class BrainOperator implements OperatorContract {
           this.#record("admission", {
             commandId,
             eligible,
+            ...(background && { background }),
             message,
             ...(idle && { run: this.#runs + 1 }),
           });
@@ -1080,10 +1084,11 @@ class BrainOperator implements OperatorContract {
         }
         this.#commands.set(message, commandId);
         if (eligible) this.#eligible.add(commandId);
+        if (background) this.#background.add(commandId);
         if (idle) this.#begin({ messages: [message], tools: runTools, effort });
         else if (action.delivery === "steer" && this.#piRun) {
           // From here on the run's answers may draw on this prompt.
-          if (!eligible) this.#excluded = true;
+          if (this.#shapesAnswers(message)) this.#excluded = true;
           this.#agent.steer(message);
           this.#steered.push(message);
         } else this.#queued.push({ messages: [message], tools: runTools, effort });
@@ -1143,7 +1148,7 @@ class BrainOperator implements OperatorContract {
     this.#agent.state.thinkingLevel = effort ?? this.#defaultEffort;
     this.#running = true;
     this.#piRun = true;
-    if (messages.some((m) => !this.#isEligible(m))) this.#excluded = true;
+    if (messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
     this.#sawText = false;
     this.#steered = [];
     this.#terminal = undefined;
@@ -1251,7 +1256,7 @@ class BrainOperator implements OperatorContract {
           this.#lose();
           throw error;
         }
-        if ((message.role === "user" && !this.#isEligible(message)) || personalRead(message))
+        if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
         // Pi awaits this listener before any tool starts. Throw outside the storage catch so
         // the recorded response survives and Pi ends the run without executing a partial batch.
@@ -1319,6 +1324,12 @@ class BrainOperator implements OperatorContract {
   #isEligible(message: AgentMessage): boolean {
     const commandId = this.#commands.get(message);
     return commandId !== undefined && this.#eligible.has(commandId);
+  }
+
+  /** Once in the context, memory must not keep the answers this prompt could shape. */
+  #shapesAnswers(message: AgentMessage): boolean {
+    const id = this.#commands.get(message);
+    return id === undefined || !this.#eligible.has(id) || this.#background.has(id);
   }
 
   /** Commits one record when the thread has a durable transcript. */
@@ -1431,7 +1442,12 @@ class BrainOperator implements OperatorContract {
       });
       const added = restored.undelivered.map(({ message }) => message);
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
-      if (restored.undelivered.some(({ commandId }) => !restored.eligible.has(commandId))) {
+      if (
+        restored.undelivered.some(
+          ({ commandId }) =>
+            !restored.eligible.has(commandId) || restored.background.has(commandId),
+        )
+      ) {
         this.#excluded = true;
       }
     } catch {
@@ -1613,9 +1629,11 @@ function abortable<T>(work: () => Promise<T>, signal: AbortSignal | undefined): 
   });
 }
 
-function userMessage(text: string, deviceContext?: string): AgentMessage {
+function userMessage(text: string, deviceContext?: string, background?: string): AgentMessage {
   const content = [{ type: "text" as const, text }];
   if (deviceContext) content.push({ type: "text", text: `Device context: ${deviceContext}` });
+  // A separate block after hers, so what memory may keep of the turn stays her words alone.
+  if (background !== undefined) content.push({ type: "text", text: background });
   return { role: "user", content, timestamp: Date.now() };
 }
 
@@ -1624,7 +1642,7 @@ function textOf(message: AgentMessage): string {
   return message.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
 }
 
-/** What the user said: the first text block, without the device context that follows it. */
+/** What the user said: the first text block, without the context and background that follow it. */
 function userText(message: AgentMessage): string {
   if (message.role !== "user") return "";
   if (typeof message.content === "string") return message.content;
@@ -1673,6 +1691,8 @@ function restore(records: BrainTranscriptRecord[]) {
   /** Admitted prompts by command, with their record number. */
   const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
   const eligible = new Set<string>();
+  /** Commands whose prompt carried host background. */
+  const background = new Set<string>();
   /** Commands whose prompt is in the context. */
   const delivered = new Set<string>();
   /** Commands a run took up, or that an outcome already closed. */
@@ -1694,8 +1714,9 @@ function restore(records: BrainTranscriptRecord[]) {
     }
     consumed.add(commandId);
     delivered.add(commandId);
-    // Once in the context, a prompt memory must not keep shapes every later answer.
-    if (!eligible.has(commandId)) excluded = true;
+    // Once in the context, a prompt memory must not keep, or one carrying background, shapes
+    // every later answer.
+    if (!eligible.has(commandId) || background.has(commandId)) excluded = true;
   };
   const startRun = (at: number, number: number, commandIds: string[]) => {
     runs = number;
@@ -1717,6 +1738,7 @@ function restore(records: BrainTranscriptRecord[]) {
           message: payload.message as AgentMessage | undefined,
         });
         if (payload.eligible === true) eligible.add(commandId);
+        if (payload.background === true) background.add(commandId);
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
         return;
@@ -1766,6 +1788,7 @@ function restore(records: BrainTranscriptRecord[]) {
     messages,
     admitted: [...admitted.keys(), ...aborts],
     eligible,
+    background,
     excluded,
     runs,
     run,

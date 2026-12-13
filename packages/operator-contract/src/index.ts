@@ -55,6 +55,12 @@ export type OperatorAction =
       text: string;
       /** Runtime context from the authenticated Overseer session, independent of the user request. */
       deviceContext?: string;
+      /**
+       * Untrusted facts the host found for this request, set only by Overseer and never part of
+       * what the owner said. An operator that keeps memory keeps the owner's words capturable, but
+       * neither this nor any later answer that could draw on it.
+       */
+      background?: string;
       commandId: string;
       /** Policy on the task's original receipt, including for steers and retries. */
       ingestionPolicy?: CommandEnvelope["ingestionPolicy"];

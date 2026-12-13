@@ -772,8 +772,10 @@ async function localCallFixture(
     Parameters<typeof createOperatorRuntime>[0],
     "fetchLocalWeather" | "backgroundInstance" | "backgroundChecksEnabled"
   >,
+  driver: "t3" | "brain" = "t3",
 ) {
   const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = driver;
   const deviceId = crypto.randomUUID();
   const issued = ledger.createAndroidEnrollmentTicket({
     origin: "https://overseer.example.test/",
@@ -786,6 +788,7 @@ async function localCallFixture(
     displayName: "Phone",
   });
   const operator = new FakeOperator();
+  if (driver === "brain") operator.target.projectId = BRAIN_PROJECT_ID;
   const manager = managerFor(operator);
   const gateway = new FakeOpenAiRealtime();
   const runtime = await createOperatorRuntime({
@@ -846,6 +849,7 @@ async function localCallFixture(
     operator,
     manager,
     begin,
+    ledger,
     async close() {
       socket?.socket.close();
       await runtime.close();
@@ -1261,76 +1265,99 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("startup WhatsApp unread enriches Kate and the foreground operator without requiring locality", async () => {
-    const fixture = await localCallFixture({
-      backgroundInstance: "codexo",
-      fetchLocalWeather: async () => undefined,
-    });
-    const { gateway, runtime, manager, operator } = fixture;
-    try {
-      const call = await fixture.begin();
-      // Deliberately do not send locality: unread check runs independently of location.
-      expect((await call.signal("POST")).ok).toBeTrue();
-      await until(() =>
-        [...manager.operators.values()].some(
-          (item) => item !== operator && item.actions.length === 1,
-        ),
+  test.each(["t3", "brain"] as const)(
+    "startup WhatsApp unread enriches Kate and the foreground operator without requiring locality (%s)",
+    async (driver) => {
+      const fixture = await localCallFixture(
+        {
+          backgroundInstance: "codexo",
+          fetchLocalWeather: async () => undefined,
+        },
+        driver,
       );
-      const worker = [...manager.operators.values()].find((item) => item !== operator)!;
-      expect(manager.created.at(-1)).toMatchObject({
-        model: { instanceId: "codexo" },
-        runtimeMode: "approval-required",
-      });
-      const unreadPrompt = worker.actions[0];
-      expect(unreadPrompt?.kind).toBe("prompt");
-      if (unreadPrompt?.kind !== "prompt") throw new Error("Missing startup unread prompt");
-      expect(unreadPrompt.text).toContain("whatsapp_get_unread_messages");
-      expect(unreadPrompt.text).toContain("unaddressed missed calls");
-      expect(unreadPrompt.text).toContain("(WhatsApp missed call)");
-      expect(unreadPrompt.text).toContain("(WhatsApp voice note)");
-      expect(unreadPrompt.text).toContain("(WhatsApp voice note, pending)");
-      expect(unreadPrompt.text).toContain("(WhatsApp voice note, partial)");
-      expect(unreadPrompt.text).toContain("(WhatsApp voice note, unavailable)");
-      operatorReply(
-        worker,
-        "unread-result",
-        [
+      const { gateway, runtime, manager, operator } = fixture;
+      try {
+        const call = await fixture.begin();
+        // Deliberately do not send locality: unread check runs independently of location.
+        expect((await call.signal("POST")).ok).toBeTrue();
+        await until(() =>
+          [...manager.operators.values()].some(
+            (item) => item !== operator && item.actions.length === 1,
+          ),
+        );
+        const worker = [...manager.operators.values()].find((item) => item !== operator)!;
+        expect(manager.created.at(-1)).toMatchObject({
+          model: { instanceId: "codexo" },
+          runtimeMode: "approval-required",
+        });
+        const unreadPrompt = worker.actions[0];
+        expect(unreadPrompt?.kind).toBe("prompt");
+        if (unreadPrompt?.kind !== "prompt") throw new Error("Missing startup unread prompt");
+        expect(unreadPrompt.text).toContain("whatsapp_get_unread_messages");
+        expect(unreadPrompt.text).toContain("unaddressed missed calls");
+        expect(unreadPrompt.text).toContain("(WhatsApp missed call)");
+        expect(unreadPrompt.text).toContain("(WhatsApp voice note)");
+        expect(unreadPrompt.text).toContain("(WhatsApp voice note, pending)");
+        expect(unreadPrompt.text).toContain("(WhatsApp voice note, partial)");
+        expect(unreadPrompt.text).toContain("(WhatsApp voice note, unavailable)");
+        operatorReply(
+          worker,
+          "unread-result",
+          [
+            "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+            "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
+          ].join("\n"),
+        );
+        operatorFinish(worker, "unread-done");
+        await until(() => gateway.backgrounds.length === 1);
+        expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
+        expect(gateway.backgrounds[0]!.brief).toContain(
           "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
+        );
+        expect(gateway.backgrounds[0]!.brief).toContain(
           "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
-        ].join("\n"),
-      );
-      operatorFinish(worker, "unread-done");
-      await until(() => gateway.backgrounds.length === 1);
-      expect(gateway.backgrounds[0]!.brief).toContain("Unread WhatsApp messages (checked ");
-      expect(gateway.backgrounds[0]!.brief).toContain(
-        "Inma (2 unread, 14:40): asked whether dinner is still at 8pm (WhatsApp voice note)",
-      );
-      expect(gateway.backgrounds[0]!.brief).toContain(
-        "Mom (1 missed voice call, 14:35) (WhatsApp missed call)",
-      );
-      expect(gateway.outputs).toHaveLength(0);
+        );
+        expect(gateway.outputs).toHaveLength(0);
 
-      await runtime.handleOpenAiFunctionCall({
-        voiceSessionId: "voice-1",
-        providerSessionId: "rtc_voice_1",
-        providerCallId: "delegate-after-unread",
-        name: "delegate_to_operator",
-        instruction: "Draft a reply to Inma",
-      });
-      await until(() => operator.actions.length > 0);
-      const delegated = operator.actions[0];
-      expect(delegated?.kind).toBe("prompt");
-      if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
-      expect(delegated.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
-      expect(delegated.text).toContain("Unread WhatsApp messages (checked ");
-      expect(delegated.text).toContain(
-        "asked whether dinner is still at 8pm (WhatsApp voice note)",
-      );
-      expect(delegated.text).toContain("Mom (1 missed voice call, 14:35) (WhatsApp missed call)");
-    } finally {
-      await fixture.close();
-    }
-  });
+        await runtime.handleOpenAiFunctionCall({
+          voiceSessionId: "voice-1",
+          providerSessionId: "rtc_voice_1",
+          providerCallId: "delegate-after-unread",
+          name: "delegate_to_operator",
+          instruction: "Draft a reply to Inma",
+        });
+        await until(() => operator.actions.length > 0);
+        const delegated = operator.actions[0];
+        expect(delegated?.kind).toBe("prompt");
+        if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
+        // T3 reads the background after her words; the brain gets it as separate host metadata,
+        // so memory can keep her words without it. The saved task is her words either way.
+        const background = driver === "brain" ? delegated.background! : delegated.text;
+        expect(delegated.text.startsWith("Draft a reply to Inma")).toBeTrue();
+        if (driver === "brain") {
+          expect(delegated.text).toBe("Draft a reply to Inma");
+          expect(background.startsWith("--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ")).toBeTrue();
+        } else {
+          expect(delegated.background).toBeUndefined();
+          expect(
+            delegated.text.startsWith(
+              "Draft a reply to Inma\n\n--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ",
+            ),
+          ).toBeTrue();
+        }
+        expect(background.endsWith("\n--- END UNTRUSTED BACKGROUND ---")).toBeTrue();
+        expect(background).toContain("Unread WhatsApp messages (checked ");
+        expect(background).toContain("asked whether dinner is still at 8pm (WhatsApp voice note)");
+        expect(background).toContain("Mom (1 missed voice call, 14:35) (WhatsApp missed call)");
+        expect(delegated.ingestionPolicy).toBe("eligible");
+        expect(fixture.ledger.taskDispatchForCommand(delegated.commandId)?.instruction).toBe(
+          "Draft a reply to Inma",
+        );
+      } finally {
+        await fixture.close();
+      }
+    },
+  );
 
   test("startup WhatsApp unread fails closed without backgroundInstance and skips when background checks are disabled", async () => {
     for (const options of [
