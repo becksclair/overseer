@@ -95,6 +95,16 @@ test("weak cancellation abstains, and late or divergent answers save nothing", a
   }
 });
 
+test("two abstentions agree without saving a request", async () => {
+  const sample = await measure(
+    1000,
+    words,
+    [prediction("last", 1250, "cancel", 0.4)],
+    [{ start: 2000, at: 2200, intent: "unsure" }],
+  );
+  expect(sample).toMatchObject({ trigger: "unsure", standalone: "unsure", savedMs: 0 });
+});
+
 test("the negated cancel keeps the shipped steer exception without crediting a match", async () => {
   const last = prediction("last", 2185, "steer", 0.34);
   last.answers[0]!.probabilities[0]!.probability = 0.56;

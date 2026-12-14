@@ -1,7 +1,8 @@
 /**
  * One paid, synthetic WebRTC call. See docs/spikes/live-decisions-2026-12-14.md.
- * The existing gateway runs unchanged. Only its standalone verdict reaches the
- * simulated operator. Never connect this probe to a real operator or microphone.
+ * The existing gateway runs unchanged, and only its routing reaches the simulated
+ * operator. Trigger predictions are recorded and never acted on. Never connect this
+ * probe to a real operator or microphone.
  */
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -141,10 +142,8 @@ async function probe(page: Page, dir: string, key: string, name: Case, shadow: b
       return fetch(url, { ...init, body: JSON.stringify(body), redirect: "error" });
     },
     async socketFactory(url, options) {
-      if (socket) {
-        failed = true;
-        throw new Error("Reattachment invalidates this sample");
-      }
+      // A second socket voids the sample, but the gateway still needs it to end the paid session.
+      if (socket) failed = true;
       const BunWebSocket = WebSocket as unknown as new (
         url: string,
         options?: { headers?: Record<string, string> },
@@ -176,6 +175,9 @@ async function probe(page: Page, dir: string, key: string, name: Case, shadow: b
         }
       });
       return {
+        get readyState() {
+          return ws.readyState;
+        },
         send: (data) => ws.send(data),
         close: () => ws.close(),
         on: (event, fn) => ws.addEventListener(event, fn),
