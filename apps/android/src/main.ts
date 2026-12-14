@@ -870,7 +870,7 @@ function stopTarget() {
     acceptedTaskId && acceptedTaskId === activeTaskId ? activeTaskId : undefined,
   );
 }
-function setActivity(value: "idle" | "connecting" | "listening" | "thinking" | "speaking") {
+function setActivity(value: VoiceOrbActivity | "connecting") {
   document.documentElement.dataset.activity = value;
   activity.hidden = value === "idle";
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
@@ -1781,8 +1781,10 @@ async function startOpenAiMedia(
     voiceCall.isCurrent(generation) &&
     thread.target?.sessionId === current.sessionId &&
     thread.target.provider === "openai";
-  const speaking = new LiveSpeakingState((active) => {
-    if (isCurrent()) setActivity(active ? "speaking" : "listening");
+  const speaking = new LiveSpeakingState((next) => {
+    if (!isCurrent() || liveSpeaking !== speaking) return;
+    interruptButton.disabled = next === "standby";
+    setActivity(next);
   });
   liveSpeaking = speaking;
   if (acceptance && !replacing) {
@@ -2417,7 +2419,9 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         }
         voiceCall.assertCurrent(generation);
         callAudio.showControls(options?.assistant === true);
-        interruptButton.disabled = current.provider === "openai" && !openAiMedia?.sessionStarted;
+        interruptButton.disabled =
+          current.provider === "openai" &&
+          (!openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby");
       },
       () => releaseVoice(true, false),
     );
@@ -3032,11 +3036,7 @@ function syncVoiceUiAfterAction() {
   renderCatalog();
   if (voiceCall.phase === "active" && activeProvider === "openai") {
     setActivity(
-      openAiMedia?.sessionStarted
-        ? document.documentElement.dataset.activity === "speaking"
-          ? "speaking"
-          : "listening"
-        : "connecting",
+      openAiMedia?.sessionStarted ? (liveSpeaking?.activity ?? "listening") : "connecting",
     );
   } else setActivity(voiceCall.phase === "active" ? "listening" : "idle");
 }

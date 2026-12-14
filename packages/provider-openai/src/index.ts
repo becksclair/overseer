@@ -100,7 +100,7 @@ type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respons
  */
 export class AcknowledgementFailed extends Error {
   constructor(
-    readonly status: "steered" | "answered" | "queued",
+    readonly status: keyof typeof ACKNOWLEDGED,
     options?: ErrorOptions,
   ) {
     super(`The ${status} acknowledgement did not reach the call`, options);
@@ -151,6 +151,13 @@ export type LiveTurn = {
   endMs: number;
   /** True for visual Q&A turns that must stay excluded from operator dialogue tails and lookups. */
   visual?: boolean;
+};
+
+export type LiveStandbyChange = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  eventId: string;
+  standby: boolean;
 };
 
 export type AndroidScreenOffer = {
@@ -214,6 +221,8 @@ export type LiveGatewayOptions = {
   snapshotConnectionEpoch?: (voiceSessionId: string) => number | undefined;
   /** Every finished turn of either speaker, for the session record. */
   onTurn?: (turn: LiveTurn) => void;
+  /** Standby changes inference only. The WebRTC call and its sideband stay attached. */
+  onStandby?: (change: LiveStandbyChange) => void;
   /**
    * How the voice model hears that work is still running: spoken-update `commentary` (the
    * default, which tends to draw a busy sound or a filler line), silent `thinking`, or `off`.
@@ -251,6 +260,8 @@ export type LiveGatewayOptions = {
     voiceSessionId: string;
     providerSessionId: string;
     seconds?: number;
+    activeSeconds?: number;
+    pausedSeconds?: number;
     contextRatio?: number;
   }) => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
@@ -329,6 +340,7 @@ type ActiveCall = {
   providerSessionId: string;
   socket?: Socket;
   connected: boolean;
+  standby?: boolean;
   closed: boolean;
   providerEnded?: boolean;
   reconnectAttempt: number;
@@ -404,7 +416,7 @@ const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 // Not "its result is included": the operator may have answered only part, and the voice model
 // fills a gap it believes was answered.
 const FOLDED =
-  "This was passed to the same work as the earlier request. Its answer is known only if that result states it.";
+  "This was passed to the same work as the earlier request. Its answer is known only if that result states it. No separate reply.";
 const VISUAL_ARMED_NOTE =
   "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.";
 const ANDROID_SCREEN_OFFER_NOTE =
@@ -412,7 +424,7 @@ const ANDROID_SCREEN_OFFER_NOTE =
 const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer active.";
 const VISUAL_FAILED_NOTE = "Visual inspection failed and is no longer active.";
 const VISUAL_ALREADY_ANSWERED =
-  "That visual question was already handled by the screen inspection lane.";
+  "That visual question was already handled by the screen inspection lane. Do not repeat it.";
 /**
  * What the voice model is told while work runs, one per update. A commentary append is spoken
  * in her own words, so each one cues a busy sound rather than a status she would repeat.
@@ -486,6 +498,9 @@ const ACKNOWLEDGED = {
   steered: "Her addition was passed on to the running work.",
   answered: "Her answer was passed on and the work is going on.",
   queued: "Tell her briefly that you're holding the request and will try when you can.",
+  not_queued: "Nothing was set aside to do later. Do not say it was.",
+  cancellation_requested: "Cancellation was requested. Do not say it has stopped until confirmed.",
+  cancellation_refused: "The cancellation request failed. Tell her briefly.",
 } as const;
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
@@ -686,6 +701,8 @@ export class OpenAiLiveGateway {
         JSON.stringify({
           session: {
             model: OPENAI_LIVE_MODEL,
+            wake_policy: { type: "speech", vad_threshold: 0.5 },
+            idle_timeout_s: 12,
             instructions,
             audio: { output: { voice: input.persona.voice } },
             delegation: { type: "client" },
@@ -981,10 +998,13 @@ export class OpenAiLiveGateway {
     if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
     else if (event.type === "session.delegation.created")
-      this.delegated(call, event.delegation?.id);
+      this.delegated(call, event.delegation?.id, event.event_id);
+    else if (event.type === "session.paused" || event.type === "session.resumed")
+      this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "session.closed") {
       call.providerEnded = true;
+      if (event.usage) this.usage(call, event);
       this.closeCall(call.voiceSessionId);
     } else if (event.type === "error")
       this.opts.onError?.(
@@ -994,11 +1014,13 @@ export class OpenAiLiveGateway {
 
   private usage(call: ActiveCall, event: Record<string, any>): void {
     const compaction = call.meter.observe(event);
-    const seconds = event.usage?.seconds;
+    const { seconds, active_seconds, paused_seconds } = event.usage ?? {};
     this.opts.onUsage?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
       ...(typeof seconds === "number" ? { seconds } : {}),
+      ...(typeof active_seconds === "number" ? { activeSeconds: active_seconds } : {}),
+      ...(typeof paused_seconds === "number" ? { pausedSeconds: paused_seconds } : {}),
       ...(call.meter.ratio !== undefined ? { contextRatio: call.meter.ratio } : {}),
     });
     if (!compaction) return;
@@ -1026,8 +1048,25 @@ export class OpenAiLiveGateway {
     });
   }
 
+  private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
+    if (call.standby === standby) return;
+    call.standby = standby;
+    if (!standby) call.lastTranscriptAt = Date.now();
+    this.scheduleIdleNudge(call);
+    this.opts.onStandby?.({
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      eventId: typeof eventId === "string" ? eventId : crypto.randomUUID(),
+      standby,
+    });
+    if (!standby) this.flushPendingVisualAnswers(call);
+  }
+
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
+    // A reattach can miss session.resumed. New speech or a new handoff proves Live is awake.
+    if (call.standby && role === "user" && event.delta.trim())
+      this.setStandby(call, false, event.event_id);
     call.lastTranscriptAt = Date.now();
     // She is speaking, so any acknowledgement owed has started.
     if (role === "assistant") call.ackDueUntil = undefined;
@@ -1209,9 +1248,11 @@ export class OpenAiLiveGateway {
   }
 
   /** The voice model asked for work. Tie the request to the words it belongs to. */
-  private delegated(call: ActiveCall, delegationId: unknown): void {
+  private delegated(call: ActiveCall, delegationId: unknown, eventId: unknown): void {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
+    if (call.delegations.has(delegationId)) return;
     call.delegations.add(delegationId);
+    if (call.standby) this.setStandby(call, false, eventId);
     call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
     if (speaking) {
@@ -1228,7 +1269,10 @@ export class OpenAiLiveGateway {
       return;
     }
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
-    if (call.orphan) clearTimeout(call.orphan.timer);
+    if (call.orphan) {
+      clearTimeout(call.orphan.timer);
+      this.fold(call, call.orphan.delegationId);
+    }
     const orphan = {
       delegationId,
       timer: setTimeout(() => {
@@ -1236,17 +1280,18 @@ export class OpenAiLiveGateway {
         call.orphan = undefined;
         const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
         const turn = call.dialogue[index];
-        if (!turn) return;
+        if (!turn)
+          return this.tell(call, delegationId, "No request came through. Ask her to repeat it.");
         const held = call.heldBack.get(turn);
-        if (held) return void this.append(call, "thinking", delegationId, held);
+        if (held) return this.tell(call, delegationId, held);
         const visual = call.visualTurns.get(turn);
         if (visual) {
           if (visual.cleared) {
-            this.append(call, "thinking", delegationId, VISUAL_CLEARED_NOTE);
+            this.append(call, "conclude", delegationId, VISUAL_CLEARED_NOTE);
           } else if (visual.failed) {
-            this.append(call, "thinking", delegationId, VISUAL_FAILED_NOTE);
+            this.append(call, "conclude", delegationId, VISUAL_FAILED_NOTE);
           } else if (visual.answered) {
-            this.append(call, "thinking", delegationId, VISUAL_ALREADY_ANSWERED);
+            this.append(call, "conclude", delegationId, VISUAL_ALREADY_ANSWERED);
           } else {
             visual.delegationIds.add(delegationId);
           }
@@ -1598,7 +1643,7 @@ export class OpenAiLiveGateway {
       if (state.androidScreen && state.delegationIds.size === 0)
         this.sendAndroidScreenNotice(call, state.androidScreen.signal, VISUAL_FAILED_NOTE);
       for (const id of state.delegationIds) {
-        if (!this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
+        if (!this.append(call, "conclude", id, VISUAL_FAILED_NOTE)) {
           (state.pendingFailDelegations ??= new Set()).add(id);
         }
       }
@@ -1785,7 +1830,7 @@ export class OpenAiLiveGateway {
     if (state.androidScreen && state.delegationIds.size === 0)
       this.sendAndroidScreenNotice(call, state.androidScreen.signal, VISUAL_CLEARED_NOTE);
     for (const id of state.delegationIds) {
-      if (!this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
+      if (!this.append(call, "conclude", id, VISUAL_CLEARED_NOTE)) {
         (state.pendingClearDelegations ??= new Set()).add(id);
       }
     }
@@ -1803,13 +1848,14 @@ export class OpenAiLiveGateway {
     const state = call.visualTurnsById.get(input.turnId);
     if (!state || state.cleared || state.answered || state.failed) return false;
     if (this.sendVisualAnswer(call, state, input.summary)) return true;
-    // Retain the answer for sideband reconnect delivery while the call and turn stay valid.
+    // Keep it revocable until the sideband is back and Live is awake.
     state.pendingSummary = input.summary;
     return false;
   }
 
   private sendVisualAnswer(call: ActiveCall, state: VisualTurnState, summary: string): boolean {
-    if (call.closed || state.cleared || state.answered || state.failed) return false;
+    if (call.closed || call.standby || state.cleared || state.answered || state.failed)
+      return false;
     const ids = [...state.delegationIds];
     const primaryId = ids[0];
     if (!this.append(call, "commentary", primaryId, summary)) return false;
@@ -1822,7 +1868,7 @@ export class OpenAiLiveGateway {
     if (call.open.assistant) call.open.assistant.visualAnswer = true;
     call.expectVisualAssistantTurn = true;
     for (const extraId of ids.slice(1)) {
-      this.append(call, "thinking", extraId, VISUAL_ALREADY_ANSWERED);
+      this.append(call, "conclude", extraId, VISUAL_ALREADY_ANSWERED);
     }
     // Wait a full quiet beat after delivering a visual answer so queued watch nudges never
     // collide at delay=0 before Live starts speaking the answer.
@@ -1837,7 +1883,7 @@ export class OpenAiLiveGateway {
       if (state.failed && state.pendingFailDelegations?.size) {
         const pendingIds = Array.from(state.pendingFailDelegations);
         for (const id of pendingIds) {
-          if (this.append(call, "thinking", id, VISUAL_FAILED_NOTE)) {
+          if (this.append(call, "conclude", id, VISUAL_FAILED_NOTE)) {
             state.pendingFailDelegations.delete(id);
           }
         }
@@ -1846,7 +1892,7 @@ export class OpenAiLiveGateway {
       if (state.cleared && state.pendingClearDelegations?.size) {
         const pendingIds = Array.from(state.pendingClearDelegations);
         for (const id of pendingIds) {
-          if (this.append(call, "thinking", id, VISUAL_CLEARED_NOTE)) {
+          if (this.append(call, "conclude", id, VISUAL_CLEARED_NOTE)) {
             state.pendingClearDelegations.delete(id);
           }
         }
@@ -1918,19 +1964,23 @@ export class OpenAiLiveGateway {
       // They reached the work, so she is not told they did not.
       if (error instanceof AcknowledgementFailed)
         return this.tell(call, providerCallId, ACKNOWLEDGED[error.status]);
+      if (delegationId && (name === "queue_operator_task" || name === "cancel_operator_task"))
+        return this.tell(
+          call,
+          delegationId,
+          "You could not confirm that change. Tell her briefly.",
+        );
       if (name !== "delegate_to_operator" && name !== "steer_operator") return;
       // Nothing started or reached the work, so nothing will report back: say so instead of
       // leaving her waiting.
       if (name === "delegate_to_operator") this.endWork(call, providerCallId);
       else if (call.work) call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
-      this.append(
-        call,
-        "commentary",
-        providerCallId,
+      const failure =
         name === "steer_operator"
           ? "That did not reach the work that is running, and nothing new was started. Tell her so in a few words, and that she can ask again once it is done."
-          : "That request could not be started.",
-      );
+          : "That request could not be started.";
+      if (delegationId) this.tell(call, delegationId, failure);
+      else this.append(call, "commentary", undefined, failure);
     }
   }
 
@@ -1940,7 +1990,7 @@ export class OpenAiLiveGateway {
     const delay = this.timing.workingNudgeMs[work.nudges];
     if (delay === undefined || kind === "off") return;
     work.timer = setTimeout(() => {
-      if (call.work !== work || call.closed) return;
+      if (call.work !== work || call.closed || call.standby) return;
       this.append(call, kind, work.callId, STILL_WORKING[work.nudges % STILL_WORKING.length]!);
       work.nudges += 1;
       this.scheduleNudge(call, work);
@@ -2026,6 +2076,8 @@ export class OpenAiLiveGateway {
     if (!text) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
+    // Standby falls back to a badge, but it still supersedes any queued older update.
+    if (call.standby) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
     call.idleNudges.push({
       ...(key ? { key } : {}),
@@ -2058,7 +2110,7 @@ export class OpenAiLiveGateway {
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
-    if (call.closed || call.idleNudges.length === 0) return;
+    if (call.closed || call.standby || call.idleNudges.length === 0) return;
     const quietRemaining = Math.max(
       0,
       this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
@@ -2096,7 +2148,7 @@ export class OpenAiLiveGateway {
     if (work?.callId !== callId) return;
     if (work.timer) clearTimeout(work.timer);
     call.work = undefined;
-    for (const folded of work.folded) this.append(call, "thinking", folded, FOLDED);
+    for (const folded of work.folded) this.tell(call, folded, FOLDED);
     // Restart the quiet window before releasing post-work nudges so they never collide with the spoken task result.
     call.lastTranscriptAt = Date.now();
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
@@ -2105,28 +2157,35 @@ export class OpenAiLiveGateway {
   /** Close a delegation for words already acted on together with that work. */
   private fold(call: ActiveCall, delegationId: string): void {
     if (call.work) call.work.folded.push(delegationId);
-    else this.append(call, "thinking", delegationId, FOLDED);
+    else this.tell(call, delegationId, FOLDED);
   }
 
   /**
    * Add to the session: `commentary` is spoken, `thinking` is silent context, `instructions` is
-   * standing guidance.
+   * standing guidance. Use `conclude` for context that must release a native handoff.
    */
   private append(
     call: ActiveCall,
-    kind: "commentary" | "thinking" | "instructions",
+    kind: "commentary" | "thinking" | "instructions" | "conclude",
     delegationId: string | undefined,
     content: string,
   ): boolean {
     if (!call.connected || !call.socket) return false;
+    // A native delegation holds Live awake until its own commentary, even for
+    // cancelled or folded work. A local action has no hold to release. Keep
+    // those bookkeeping notes silent when there is no native id.
+    const nativeId = delegationId && call.delegations.has(delegationId) ? delegationId : null;
+    // endWork releases the id for the final commentary. Questions and partial
+    // results leave it open, just like the scheduled nudges.
+    const pending =
+      nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
+    if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
       call.socket.send(
         JSON.stringify({
           type: `session.${kind}.append`,
           event_id: `overseer_${kind}_${++call.appends}`,
-          // Only ids this session issued are accepted; anything else is session-wide.
-          delegation_id:
-            delegationId !== undefined && call.delegations.has(delegationId) ? delegationId : null,
+          delegation_id: kind === "commentary" && pending ? null : nativeId,
           content: clip(
             content,
             MAX_APPEND_CHARS,
@@ -2144,7 +2203,7 @@ export class OpenAiLiveGateway {
 
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
   private tell(call: ActiveCall, delegationId: string, note: string): void {
-    if (!this.append(call, "thinking", delegationId, note))
+    if (!this.append(call, "conclude", delegationId, note))
       call.untold.push({ delegationId, note });
   }
 
@@ -2169,7 +2228,7 @@ export class OpenAiLiveGateway {
     ) as Record<string, unknown>;
     const id = input.providerCallId;
     // A result that does not reach the call is reported, so it is not recorded as delivered.
-    const deliver = (kind: "commentary" | "thinking", content: string) => {
+    const deliver = (kind: "commentary" | "thinking" | "conclude", content: string) => {
       if (!this.append(call, kind, id, content))
         throw Object.assign(new Error("sideband send failed"), { code: "send-failed" });
     };
@@ -2183,7 +2242,10 @@ export class OpenAiLiveGateway {
         deliver("commentary", `The rest of the result is in: ${trimmed(output.summary)}`);
         told(trimmed(output.summary));
       } else
-        deliver("thinking", "That work has now finished. She has already been told all of it.");
+        deliver(
+          "conclude",
+          "That work has now finished. She has already heard the whole answer. Do not repeat it.",
+        );
     } else if (output.status === "completed") {
       this.endWork(call, id);
       const summary = trimmed(output.summary);
@@ -2203,7 +2265,7 @@ export class OpenAiLiveGateway {
       told(failure);
     } else if (output.status === "cancelled") {
       this.endWork(call, id);
-      deliver("thinking", "That work was cancelled. Nothing more will come of it.");
+      deliver("conclude", "That work was cancelled. Nothing more will come of it.");
     } else if (output.status === "unavailable") {
       this.endWork(call, id);
       deliver(
@@ -2211,18 +2273,20 @@ export class OpenAiLiveGateway {
         "Tell her briefly that you couldn't start this right now. Ask if she'd like you to hold the request and try when you can. Wait for a clear yes.",
       );
     } else if (output.status === "queued") deliver("commentary", ACKNOWLEDGED.queued);
-    else if (output.status === "not_queued")
-      deliver("thinking", "Nothing was set aside to do later. Do not say it was.");
-    else if (output.status === "cancellation_requested")
-      deliver("thinking", "The running work is being cancelled.");
-    else if (output.status === "steered") deliver("thinking", ACKNOWLEDGED.steered);
+    else if (
+      output.status === "not_queued" ||
+      output.status === "cancellation_requested" ||
+      output.status === "cancellation_refused"
+    )
+      deliver("conclude", ACKNOWLEDGED[output.status]);
+    else if (output.status === "steered") deliver("conclude", ACKNOWLEDGED.steered);
     else if (output.status === "partial") {
       deliver(
         "commentary",
         `Part of the result is in, and the rest is still being worked on: ${trimmed(output.summary)}`,
       );
       if (trimmed(output.summary)) told(`(partial) ${trimmed(output.summary)}`);
-    } else if (output.status === "answered") deliver("thinking", ACKNOWLEDGED.answered);
+    } else if (output.status === "answered") deliver("conclude", ACKNOWLEDGED.answered);
     else if (output.status === "answer_refused")
       deliver(
         "commentary",

@@ -15,7 +15,7 @@ import {
  */
 
 export type VoiceOrbPhase = "inactive" | "starting" | "active";
-export type VoiceOrbActivity = "idle" | "listening" | "thinking" | "speaking";
+export type VoiceOrbActivity = "idle" | "listening" | "thinking" | "speaking" | "standby";
 
 export interface VoiceOrbState {
   phase: VoiceOrbPhase;
@@ -278,6 +278,7 @@ export function isPointInsideOrb(
 export function resolveVoiceOrbState(phase: VoiceOrbPhase, activity: VoiceOrbActivity) {
   if (phase === "inactive") return { listen: 0, think: 0, speak: 0 };
   if (phase === "starting") return { listen: 0, think: 1, speak: 0 };
+  if (activity === "standby") return { listen: 0.15, think: 0, speak: 0 };
   if (activity === "thinking") return { listen: 0.65, think: 1, speak: 0 };
   if (activity === "speaking") return { listen: 0.2, think: 0, speak: 1 };
   return { listen: 1, think: 0, speak: 0 };
@@ -554,7 +555,10 @@ export class VoiceOrb {
   };
 
   private isStandbyIdle() {
-    return this.state.activity === "idle" && this.state.phase === "active";
+    return (
+      (this.state.activity === "idle" || this.state.activity === "standby") &&
+      this.state.phase === "active"
+    );
   }
 
   private stop() {
@@ -734,7 +738,7 @@ export class VoiceOrb {
 
   private updateAudio(delta: number, time: number) {
     const bands = this.bands;
-    if (this.published) {
+    if (this.published && this.state.activity !== "standby") {
       bands[0] = this.published.low;
       bands[1] = this.published.mid;
       bands[2] = this.published.high;

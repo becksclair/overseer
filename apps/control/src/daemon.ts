@@ -388,6 +388,7 @@ async function startDaemon(
         | "waitingTask"
         | "offerPassed"
         | "recordVoiceTurn"
+        | "recordVoiceStandby"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -430,14 +431,21 @@ async function startDaemon(
     process.env.OVERSEER_WORKING_NUDGES === "off"
       ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
       : {}),
-    onUsage: ({ seconds, contextRatio }) =>
+    onUsage: ({ seconds, activeSeconds, pausedSeconds, contextRatio }) =>
       console.log(
-        `Live usage: ${seconds ?? "?"} s, context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
+        `Live usage: ${seconds ?? "?"} billable s (active ${activeSeconds ?? "?"}, standby ${pausedSeconds ?? "?"}), context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
       ),
     onContextCompacted: ({ before, after }) =>
       console.log(
         `Live context compacted: ${(before * 100).toFixed(1)}% -> ${(after * 100).toFixed(1)}%; work and recent results restated`,
       ),
+    onStandby(change) {
+      try {
+        voice?.recordVoiceStandby(change);
+      } catch (error) {
+        console.error("Voice standby could not be recorded", errorMessage(error));
+      }
+    },
     onTurn(turn) {
       try {
         voice?.recordVoiceTurn(turn);

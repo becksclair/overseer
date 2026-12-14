@@ -1979,7 +1979,7 @@ function interruptSpeech() {
     setActivity("listening");
     return;
   }
-  if (!eventChannel || eventChannel.channel.readyState !== "open") return;
+  if (!eventChannel || eventChannel.channel.readyState !== "open" || activity === "standby") return;
   eventChannel.send(liveAppendEvent("instructions", LIVE_INTERRUPT_INSTRUCTION));
   setActivity("listening");
 }
@@ -2352,9 +2352,11 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   let playbackIsAudible: (() => boolean) | undefined;
   watchForFarewell(() => playbackIsAudible?.() ?? true);
   liveContext = new LiveContextMeter();
-  liveSpeaking = new LiveSpeakingState((speaking) =>
-    setActivity(speaking ? "speaking" : "listening"),
-  );
+  liveSpeaking = new LiveSpeakingState((next) => {
+    if (currentChannel.readyState !== "open") return;
+    interruptButton.disabled = next === "standby";
+    setActivity(next);
+  });
   currentChannel.addEventListener("message", (event) => {
     if (running && eventChannel === currentEvents) handleRealtime(String(event.data));
   });
@@ -2362,7 +2364,9 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
     if (running && eventChannel === currentEvents) {
       closeFarewell();
       interruptButton.disabled = true;
+      setActivity("idle");
       setVoiceStatus("Voice disconnected");
+      if (bubbleClient.active()) void exitVoiceBubble().catch(showError);
     }
   });
   for (const track of microphone.getAudioTracks()) currentPeer.addTrack(track, microphone);

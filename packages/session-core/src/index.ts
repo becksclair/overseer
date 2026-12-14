@@ -99,6 +99,9 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
     case "SessionOwnerChanged":
       next.owner = event.payload.owner;
       return next;
+    case "VoiceStandbyChanged":
+      // Advance the replay cursor, but only the current media channel drives the orb.
+      return next;
     case "UserTurnFinal":
     case "AssistantTurnFinal":
       if (event.type === "AssistantTurnFinal" && event.payload.displayed) return next;

@@ -7,6 +7,7 @@ import {
   createReplyJudge,
   createWatchTriage,
   LiveContextMeter,
+  LiveSpeakingState,
   OpenAiLiveGateway,
   type FunctionCall,
   type LiveTurn,
@@ -58,6 +59,8 @@ function harness(
   const sent: any[] = [];
   const calls: FunctionCall[] = [];
   const turns: LiveTurn[] = [];
+  const standby: unknown[] = [];
+  const usage: unknown[] = [];
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
   const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
@@ -112,6 +115,8 @@ function harness(
       if (state.callError) throw state.callError;
     },
     onTurn: (turn) => turns.push(turn),
+    onStandby: (change) => standby.push(change),
+    onUsage: (sample) => usage.push(sample),
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
@@ -147,6 +152,8 @@ function harness(
     sent,
     calls,
     turns,
+    standby,
+    usage,
     errors,
     recordings,
     classified,
@@ -176,7 +183,62 @@ function harness(
   };
 }
 
+test("standby outranks transcript tails and their timers until speech resumes", async () => {
+  const states: string[] = [];
+  const live = new LiveSpeakingState((activity) => states.push(activity), 5);
+  const delta = { type: "session.output_transcript.delta", delta: "Hmm" };
+  live.handle(delta);
+  live.handle({ type: "session.paused" });
+  live.handle({ type: "session.paused" });
+  live.handle(delta);
+  await Bun.sleep(20);
+  expect(states).toEqual(["speaking", "standby"]);
+  expect(live.activity).toBe("standby");
+  live.handle({ type: "session.resumed" });
+  live.handle(delta);
+  live.handle({ type: "session.resumed" });
+  expect(live.activity).toBe("speaking");
+  await Bun.sleep(20);
+  expect(states).toEqual(["speaking", "standby", "listening", "speaking", "listening"]);
+  live.handle(delta);
+  live.close();
+  await Bun.sleep(20);
+  expect(states.at(-1)).toBe("speaking");
+});
+
 describe("OpenAiLiveGateway", () => {
+  test("standby leaves the call attached, with distinct transitions and cumulative usage", async () => {
+    const live = harness();
+    await live.start();
+    const recipient = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    const pause = { type: "session.paused", event_id: "pause-1" };
+    live.push(pause);
+    live.push({ type: "session.paused" });
+    expect(live.gateway.isCallActive(recipient)).toBeTrue();
+    // An unsolicited update cannot wake the call. Let the broker fall back to a badge.
+    const notification = { ...recipient, content: "The build finished." };
+    expect(live.gateway.enqueueIdleNudge(notification)).toBeFalse();
+    live.push({
+      type: "session.usage.updated",
+      usage: { seconds: 31, active_seconds: 18, paused_seconds: 13 },
+    });
+    live.push({ type: "session.resumed", event_id: "wake-1" });
+    live.push(pause); // delayed sideband replay
+    expect(live.gateway.enqueueIdleNudge(notification)).toBeTrue();
+    expect(live.standby).toEqual([
+      { ...recipient, eventId: "pause-1", standby: true },
+      { ...recipient, eventId: "wake-1", standby: false },
+    ]);
+    expect(live.usage).toEqual([
+      { ...recipient, seconds: 31, activeSeconds: 18, pausedSeconds: 13 },
+    ]);
+    expect(live.turns).toEqual([]);
+    expect(live.calls).toEqual([]);
+    live.gateway.closeCall("voice-1");
+    live.push({ type: "session.paused" });
+    expect(live.standby).toHaveLength(2);
+  });
+
   test.each([true, false])(
     "a local hangup starts no operator work (delegated: %s)",
     async (delegated) => {
@@ -200,6 +262,8 @@ describe("OpenAiLiveGateway", () => {
     expect(transport).toEqual({ type: "webrtc", sdp: SDP });
     expect(session).toMatchObject({
       model: "gpt-live-1.1",
+      wake_policy: { type: "speech", vad_threshold: 0.5 },
+      idle_timeout_s: 12,
       instructions: "Be Kate.",
       audio: { output: { voice: "marin" } },
       delegation: { type: "client" },
@@ -301,6 +365,25 @@ describe("OpenAiLiveGateway", () => {
     expect(live.calls).toHaveLength(1);
   });
 
+  test.each([
+    { status: "cancelled" },
+    { status: "completed", earlierPartsTold: true, summary: "" },
+  ])("concludes $status work even when no further answer is due", async (output) => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    live.say("Please check the branch.");
+    live.delegate("item_1");
+    await Bun.sleep(30);
+    expect(live.calls).toHaveLength(1);
+    await live.gateway.sendFunctionOutput({
+      voiceSessionId: "voice-1",
+      providerSessionId: "live_1",
+      providerCallId: "item_1",
+      output,
+    });
+    expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
+  });
+
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
     const live = harness({ intent: "steer" });
     await live.start();
@@ -318,16 +401,16 @@ describe("OpenAiLiveGateway", () => {
       output: { status: "completed", summary: "main, and the last commit is abc." },
     });
     expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_2", content: expect.stringContaining("No separate reply") },
       { delegation_id: "item_1", content: "main, and the last commit is abc." },
     ]);
-    expect(live.appends("thinking").map((frame) => frame.delegation_id)).toEqual(["item_2"]);
     await live.gateway.sendFunctionOutput({
       voiceSessionId: "voice-1",
       providerSessionId: "live_1",
       providerCallId: "overseer_local",
       output: { status: "failed", message: "no such repo" },
     });
-    expect(live.appends("commentary")[1]).toMatchObject({
+    expect(live.appends("commentary").at(-1)).toMatchObject({
       delegation_id: null,
       content: "It failed, and it will not be tried again. The reason given: no such repo",
     });
@@ -427,7 +510,7 @@ describe("OpenAiLiveGateway", () => {
     live.delegate("item_maybe");
     await Bun.sleep(40);
     expect(live.calls).toEqual([]);
-    expect(live.appends("thinking")).toMatchObject([
+    expect(live.appends("commentary")).toMatchObject([
       {
         delegation_id: "item_maybe",
         content:
@@ -475,7 +558,7 @@ describe("OpenAiLiveGateway", () => {
       expect(live.calls).toEqual([]);
 
       live.socket().onopen();
-      expect(live.appends("thinking")).toMatchObject([
+      expect(live.appends("commentary")).toMatchObject([
         { delegation_id: "item_maybe", content: note },
       ]);
     },
@@ -496,11 +579,11 @@ describe("OpenAiLiveGateway", () => {
     judged.resolve();
     await Bun.sleep(40);
     expect(live.calls.map(({ name }) => name)).toEqual(["queue_operator_task"]);
-    expect(live.appends("thinking")).toEqual([]);
+    expect(live.appends("commentary")).toEqual([]);
 
     live.socket().onopen();
-    expect(live.appends("commentary")).toEqual([]);
-    expect(live.appends("thinking")).toMatchObject([
+    expect(live.appends("thinking")).toEqual([]);
+    expect(live.appends("commentary")).toMatchObject([
       {
         delegation_id: "item_yes",
         content: "Tell her briefly that you're holding the request and will try when you can.",
@@ -694,6 +777,24 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("thinking").at(-1)?.content).toContain("Thread one finished.");
   });
 
+  test("a newer badge in standby supersedes speech waiting for a quiet moment", async () => {
+    const live = harness();
+    await live.start();
+    const update = (content: string, key: string) =>
+      live.gateway.enqueueIdleNudge({ voiceSessionId: "voice-1", content, key });
+    expect(update("Waiting for approval", "build")).toBeTrue();
+    expect(update("Other update", "another")).toBeTrue();
+    live.push({ type: "session.paused" });
+    expect(update("Already approved", "build")).toBeFalse();
+    await Bun.sleep(70);
+    expect(live.appends("commentary")).toBeEmpty();
+    live.push({ type: "session.resumed" });
+    await Bun.sleep(100);
+    expect(live.appends("commentary")).toMatchObject([
+      { content: expect.stringContaining("Other update") },
+    ]);
+  });
+
   test("a queued spoken watch update is replaced by a newer one about the same thing", async () => {
     const live = harness();
     await live.start();
@@ -794,7 +895,7 @@ describe("OpenAiLiveGateway", () => {
     await Bun.sleep(100);
     expect(live.appends("commentary")).toMatchObject([
       {
-        delegation_id: "item_1",
+        delegation_id: null,
         content: firstBusyCue,
       },
     ]);
@@ -825,18 +926,19 @@ describe("OpenAiLiveGateway", () => {
     await report({ status: "question", prompt: "Which checkout?", choices: ["overseer", "brave"] });
     expect(live.appends("commentary")).toMatchObject([
       {
-        delegation_id: "item_1",
+        delegation_id: null,
         content:
           "The work cannot go on until she answers this. Ask her conversationally, in your own words, with the choices folded into the question: Which checkout? (Choices: overseer; brave.)",
       },
     ]);
     await report({ status: "partial", summary: "You're on main." });
     expect(live.appends("commentary").at(-1)).toMatchObject({
+      delegation_id: null,
       content: "Part of the result is in, and the rest is still being worked on: You're on main.",
     });
     await report({ status: "answer_refused" });
     expect(live.appends("commentary").at(-1)).toMatchObject({
-      delegation_id: "item_1",
+      delegation_id: null,
       content: expect.stringContaining("did not get through"),
     });
     // None of these ends the work: it is still kept alive in the call.
@@ -964,7 +1066,7 @@ describe("OpenAiLiveGateway", () => {
       live.delegate("item_1");
       await Bun.sleep(80);
       expect(live.calls).toEqual([]);
-      expect(live.appends("thinking")).toMatchObject([
+      expect(live.appends("commentary")).toMatchObject([
         { delegation_id: "item_1", content: expect.stringContaining(says) },
       ]);
     }
@@ -1126,7 +1228,7 @@ describe("OpenAiLiveGateway", () => {
     await Bun.sleep(80);
     expect(live.calls).toEqual([]);
     expect(
-      live.appends("thinking").map((frame) => [frame.delegation_id, frame.content.slice(0, 26)]),
+      live.appends("commentary").map((frame) => [frame.delegation_id, frame.content.slice(0, 26)]),
     ).toEqual([
       ["item_1", "This needs no work on her "],
       ["item_2", "This needs no work on her "],
@@ -1173,10 +1275,118 @@ describe("OpenAiLiveGateway", () => {
     live.say("Also check the release notes.");
     live.delegate("item_1");
     await Bun.sleep(40);
-    expect(live.appends("commentary")).toEqual([]);
-    expect(live.appends("thinking")).toMatchObject([
+    expect(live.appends("thinking")).toEqual([]);
+    expect(live.appends("commentary")).toMatchObject([
       { delegation_id: "item_1", content: "Her addition was passed on to the running work." },
     ]);
+  });
+
+  test("a fresh handoff after reattachment recovers a wake missing from replay", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [] } });
+    await live.start();
+    try {
+      live.push({ type: "session.paused" });
+      live.socket().onclose();
+      await live.gateway.waitUntilConnected(
+        { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+        500,
+      );
+      expect(live.standby).toMatchObject([{ standby: true }]);
+      live.delegate("new");
+      expect(live.standby).toMatchObject([{ standby: true }, { standby: false }]);
+      live.say("Count the rules.");
+      live.push({ type: "session.resumed" });
+      await Bun.sleep(40);
+      expect(live.calls).toMatchObject([{ name: "delegate_to_operator", providerCallId: "new" }]);
+      live.push({ type: "session.paused" });
+      live.delegate("new");
+      expect(live.standby).toMatchObject([
+        { standby: true },
+        { standby: false },
+        { standby: true },
+      ]);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("fresh speech recovers a missing resume even without a native handoff", async () => {
+    const live = harness();
+    await live.start();
+    try {
+      const first = { type: "session.input_transcript.delta", event_id: "first", delta: "Hi" };
+      live.push(first);
+      live.push({ type: "session.paused" });
+      live.push(first);
+      live.reply("Old audio tail");
+      expect(live.standby).toMatchObject([{ standby: true }]);
+      live.say("Hi again");
+      expect(live.standby).toMatchObject([{ standby: true }, { standby: false }]);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("a local handoff cannot queue a working sound during standby", async () => {
+    const live = harness({ intent: "delegate", timing: { workingNudgeMs: [30] } });
+    await live.start();
+    try {
+      live.say("Count the files.");
+      await Bun.sleep(40);
+      live.push({ type: "session.paused" });
+      await Bun.sleep(120);
+      expect(live.calls).toMatchObject([{ name: "delegate_to_operator" }]);
+      expect(live.appends("commentary")).toBeEmpty();
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test.each([
+    ["cancellation_requested", "Cancellation was requested"],
+    ["cancellation_refused", "The cancellation request failed."],
+  ] as const)("a disconnected %s releases its native id on reattach", async (status, message) => {
+    const live = harness({ intent: "cancel", timing: { reconnectMinMs: 40, reconnectMaxMs: 40 } });
+    await live.start();
+    try {
+      live.state.activeTask = "Long work";
+      const sent = Promise.withResolvers<void>();
+      live.state.callGate = sent.promise;
+      live.say("Stop that.");
+      live.delegate("stop");
+      await Bun.sleep(35);
+      expect(live.calls).toMatchObject([{ name: "cancel_operator_task" }]);
+      live.socket().onclose();
+      live.state.callError = new AcknowledgementFailed(status);
+      sent.resolve();
+      await live.gateway.waitUntilConnected(
+        { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+        500,
+      );
+      expect(live.appends("commentary")).toMatchObject([
+        { delegation_id: "stop", content: expect.stringContaining(message) },
+      ]);
+      expect(live.calls).toHaveLength(1);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("a failed native cancellation closes its handoff without claiming success", async () => {
+    const live = harness({ intent: "cancel" });
+    await live.start();
+    try {
+      live.state.activeTask = "Long work";
+      live.state.failCalls = true;
+      live.say("Cancel it.");
+      live.delegate("stop");
+      await Bun.sleep(50);
+      expect(live.appends("commentary")).toMatchObject([
+        { delegation_id: "stop", content: expect.stringContaining("could not confirm") },
+      ]);
+    } finally {
+      live.gateway.closeAll();
+    }
   });
 
   test("ignores events replayed after a re-attach", async () => {
@@ -1365,7 +1575,10 @@ describe("OpenAiLiveGateway", () => {
       providerCallId: "item_1",
       output: { status: "completed", summary: "main" },
     });
-    expect(live.appends("thinking").map((frame) => frame.delegation_id)).toEqual(["item_2"]);
+    expect(live.appends("commentary")).toMatchObject([
+      { delegation_id: "item_2", content: expect.stringContaining("No separate reply") },
+      { delegation_id: "item_1", content: "main" },
+    ]);
   });
 
   test("a late delegation for words already acted on does not act on them again", async () => {
