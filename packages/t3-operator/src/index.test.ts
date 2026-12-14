@@ -112,6 +112,7 @@ function fakeT3() {
   const calls: Call[] = [];
   const overrides = new Map<string, Override[]>();
   const uploads: Array<{ mime: string | null; bytes: Buffer }> = [];
+  let latestRunStart: string;
   let position = 0;
 
   const handle = async (tool: string, args: Record<string, any>): Promise<Reply> => {
@@ -159,7 +160,7 @@ function fakeT3() {
           thread,
           recentRuns:
             args.runLimit > 0 && thread.latestRunId
-              ? [{ runId: thread.latestRunId, requestedAt: "2026-01-01T00:00:00.000Z" }]
+              ? [{ runId: thread.latestRunId, requestedAt: latestRunStart }]
               : [],
           items: after.map(textPage),
           nextPosition: after.at(-1)?.position ?? null,
@@ -282,7 +283,8 @@ function fakeT3() {
       items.push(item);
       return item;
     },
-    startRun(runId: string) {
+    startRun(runId: string, requestedAt = "2026-01-01T00:00:00.000Z") {
+      latestRunStart = requestedAt;
       thread.latestRunId = runId;
       thread.activeRunId = runId;
       thread.status = "running";
@@ -1432,6 +1434,56 @@ describe("T3Operator.events", () => {
     expect(t3.calls.filter((call) => call.tool === "t3_thread_configure")).toEqual([
       { tool: "t3_thread_configure", args: { threadId: "child" } },
     ]);
+  });
+
+  test("a subagent can gain its details after another run starts", async () => {
+    const t3 = setup();
+    const abort = new AbortController();
+    const operator = await t3.manager().bind(target);
+    const events = await operator.events(abort.signal);
+    t3.startRun("first");
+    const item = Object.assign(t3.item("first", "subagent", "running"), {
+      title: "/root/check",
+      updatedAt: "2026-01-01T00:00:04.000Z",
+    });
+    t3.override("t3_thread_list", () => ({ threads: [], nextCursor: null }));
+    const [started] = await collect(events, (rows) => rows.length > 0);
+    expect(started).toMatchObject({ subagent: { status: "running" } });
+
+    t3.finishRun();
+    t3.startRun("second", "2026-01-01T00:00:06.000Z");
+    item.status = "completed";
+    item.updatedAt = "2026-01-01T00:00:09.000Z";
+    const startedAt = "2026-01-01T00:00:02.000Z";
+    t3.override("t3_thread_list", () => ({
+      threads: [
+        {
+          threadId: "child",
+          projectId: PROJECT,
+          parentThreadId: target.threadId,
+          relationshipToParent: "subagent",
+          createdAt: startedAt,
+          title: item.title,
+          providerInstanceId: MODEL.instanceId,
+          model: MODEL.model,
+        },
+      ],
+      nextCursor: null,
+    }));
+    t3.override("t3_thread_configure", () => ({
+      modelSelection: { ...MODEL, options: [{ id: "reasoningEffort", value: "high" }] },
+    }));
+    const [finished] = await collect(events, (rows) => rows.length > 0);
+    abort.abort();
+    expect(finished).toMatchObject({
+      subagent: {
+        status: "completed",
+        startedAt,
+        provider: MODEL.instanceId,
+        model: MODEL.model,
+        reasoningEffort: "high",
+      },
+    });
   });
 
   test("a settled tool without display content is paged once while earlier work holds the cursor", async () => {
