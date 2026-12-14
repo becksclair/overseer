@@ -332,6 +332,8 @@ type Subscription = {
   busyPeriod: boolean;
   /** The operator's dispatch count as of the last poll that read the thread after it. */
   dispatchesSeen: number;
+  /** A pending subagent can outlive its parent run before its child thread appears. */
+  runStarts: Map<string, string>;
   runsWithText: Set<string | null>;
   displaysByRun: Map<string | null, string[]>;
   displayReadFailures: Map<string, number>;
@@ -675,6 +677,7 @@ export class T3Operator implements OperatorContract {
       // Recovery always ends the outstanding turn, even on a thread that never ran.
       busyPeriod: resume || threadIsBusy(initial.thread),
       dispatchesSeen: dispatches,
+      runStarts: new Map(initial.recentRuns?.map((run) => [run.runId, run.requestedAt])),
       runsWithText: new Set(),
       displaysByRun: new Map(),
       displayReadFailures: new Map(),
@@ -722,7 +725,7 @@ export class T3Operator implements OperatorContract {
     const threadId = this.target.threadId;
     // A send that returns while this read is in flight is counted by the next poll instead.
     const dispatches = this.#dispatches;
-    const page = await this.#readAfter(state.cursor);
+    const page = await this.#readAfter(state);
     for (const item of page.items) {
       if (IGNORED_ITEM_TYPES.has(item.type)) continue;
       const itemRun = item.runId ?? page.thread.latestRunId ?? null;
@@ -754,7 +757,7 @@ export class T3Operator implements OperatorContract {
           endedAt: finished ? item.updatedAt : undefined,
         };
         if (!subagent.model || !subagent.reasoningEffort) {
-          const runStart = page.recentRuns?.find((run) => run.runId === item.runId)?.requestedAt;
+          const runStart = item.runId ? state.runStarts.get(item.runId) : undefined;
           Object.assign(subagent, await this.#subagentMetadata(item, runStart));
         }
         const retryMetadataAt =
@@ -927,6 +930,7 @@ export class T3Operator implements OperatorContract {
     // Abandon unfinished replies and move past them, so they are not re-read forever.
     state.pendingItems.clear();
     state.subagents.clear();
+    state.runStarts.clear();
     state.displayReadFailures.clear();
     state.cursor = Math.max(state.cursor, page.items.at(-1)?.position ?? state.cursor);
     const runId = thread.latestRunId ?? "thread";
@@ -1036,16 +1040,19 @@ export class T3Operator implements OperatorContract {
     return metadata;
   }
 
-  async #readAfter(cursor: number): Promise<ThreadRead & { items: ThreadItem[] }> {
+  async #readAfter(state: Subscription): Promise<ThreadRead & { items: ThreadItem[] }> {
     const items: ThreadItem[] = [];
-    let after = cursor;
+    let after = state.cursor;
     let page: ThreadRead;
     do {
       page = await this.#read({
         afterPosition: after,
+        // Forward reads omit recent runs by default.
+        runLimit: 1,
         limit: READ_PAGE_LIMIT,
         maxCharsPerItem: MAX_TEXT_CHARS,
       });
+      for (const run of page.recentRuns ?? []) state.runStarts.set(run.runId, run.requestedAt);
       const batch = (page.items ?? []).toSorted((a, b) => a.position - b.position);
       items.push(...batch);
       after = batch.at(-1)?.position ?? after;
