@@ -1043,6 +1043,8 @@ export class T3Operator implements OperatorContract {
     do {
       page = await this.#read({
         afterPosition: after,
+        // Forward reads omit the run start needed to match subagents by default.
+        runLimit: 1,
         limit: READ_PAGE_LIMIT,
         maxCharsPerItem: MAX_TEXT_CHARS,
       });

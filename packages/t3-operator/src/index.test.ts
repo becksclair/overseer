@@ -157,9 +157,10 @@ function fakeT3() {
         const after = items.filter((item) => item.position > args.afterPosition);
         return {
           thread,
-          recentRuns: thread.latestRunId
-            ? [{ runId: thread.latestRunId, requestedAt: "2026-01-01T00:00:00.000Z" }]
-            : [],
+          recentRuns:
+            args.runLimit > 0 && thread.latestRunId
+              ? [{ runId: thread.latestRunId, requestedAt: "2026-01-01T00:00:00.000Z" }]
+              : [],
           items: after.map(textPage),
           nextPosition: after.at(-1)?.position ?? null,
           hasMore: false,
