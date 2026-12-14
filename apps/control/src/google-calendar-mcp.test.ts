@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
+import { atDeadline } from "./test-support.ts";
 
 const endpoint = "https://calendarmcp.googleapis.com/mcp/v1self";
 const calendarId = "fixture-calendar@example.invalid";
@@ -326,26 +327,42 @@ test("the read deadline bounds a stalled token, handshake and tool response", as
     },
   }).bind(() => true);
   const cancelled = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const reading = [Promise.withResolvers<AbortSignal>(), Promise.withResolvers<AbortSignal>()];
   const phases = ["initialize", "tools/call"];
   const harnesses = phases.map((phase, index) =>
-    fixture((message) => {
+    fixture((message, signal) => {
       if (message.method !== phase) return;
-      return new Response(new ReadableStream({ cancel: () => cancelled[index]!.resolve() }), {
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        // With no buffer, pull runs only once the reply body is being read.
+        new ReadableStream(
+          {
+            pull: () => reading[index]!.resolve(signal),
+            cancel: () => cancelled[index]!.resolve(),
+          },
+          { highWaterMark: 0 },
+        ),
+        { headers: { "content-type": "application/json" } },
+      );
     }),
   );
   expect(
-    await Promise.all([
-      tokenBinding.invoke(googleCalendarReadToolName, {}, call),
-      ...harnesses.map((harness) => harness.read()),
-    ]),
+    await atDeadline(
+      5_000,
+      () =>
+        Promise.all([
+          tokenBinding.invoke(googleCalendarReadToolName, {}, call),
+          ...harnesses.map((harness) => harness.read()),
+        ]),
+      async () => [
+        await tokenSignal.promise,
+        ...(await Promise.all(reading.map(({ promise }) => promise))),
+      ],
+    ),
   ).toEqual([unavailable, unavailable, unavailable]);
-  expect((await tokenSignal.promise).aborted).toBe(true);
   expect(tokenFixtureSends).toBe(0);
   await Promise.all(cancelled.map(({ promise }) => promise));
   expect(harnesses.map(({ sent }) => sent.map(({ message }) => message.method))).toEqual([
     ["initialize"],
     ["initialize", "notifications/initialized", "tools/call"],
   ]);
-}, 8_000);
+});

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { googleDriveRead, googleDriveReadToolName as name } from "./google-drive-read.ts";
+import { atDeadline } from "./test-support.ts";
 
 const scope = {
   sessionId: "voice",
@@ -241,21 +242,40 @@ test("discard a response after revocation or reselection and cancel a stalled bo
 });
 
 test("the deadline applies to a stalled token as well as a stalled body", async () => {
-  const token = fixture(undefined, () => new Promise(() => {}));
+  const tokenSignal = Promise.withResolvers<AbortSignal>();
+  const token = fixture(undefined, (_accountId, signal) => {
+    tokenSignal.resolve(signal);
+    return new Promise(() => {});
+  });
+  const reading = Promise.withResolvers<void>();
   let cancelled = false;
   const body = fixture(
     () =>
       new Response(
-        new ReadableStream({
-          cancel() {
-            cancelled = true;
+        // With no buffer, pull runs only once the read is waiting on the body.
+        new ReadableStream(
+          {
+            pull: () => reading.resolve(),
+            cancel() {
+              cancelled = true;
+            },
           },
-        }),
+          { highWaterMark: 0 },
+        ),
         { headers: { "content-type": "application/json" } },
       ),
   );
-  expect(await Promise.all([token.invoke(), body.invoke()])).toEqual([unavailable, unavailable]);
+  expect(
+    await atDeadline(
+      5_000,
+      () => Promise.all([token.invoke(), body.invoke()]),
+      async () => {
+        await reading.promise;
+        return [await tokenSignal.promise, body.requests[0]![1].signal!];
+      },
+    ),
+  ).toEqual([unavailable, unavailable]);
   expect(token.requests).toEqual([]);
   expect(body.requests).toHaveLength(1);
   expect(cancelled).toBe(true);
-}, 8_000);
+});

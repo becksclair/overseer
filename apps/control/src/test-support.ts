@@ -1,3 +1,4 @@
+import { expect, jest } from "bun:test";
 import type { Provider, SessionOwner, VoiceSettings } from "@overseer/protocol";
 import type { Ledger, OperatorBinding } from "./ledger.ts";
 
@@ -29,4 +30,37 @@ export function resetBoundSession(ledger: Ledger, command: unknown, binding: Ope
   if (!result.duplicate && !ledger.bindOperatorThread(binding))
     throw new Error(`Thread ${binding.opencodeSessionId} could not be bound after Reset`);
   return result;
+}
+
+// Fake timers leave setImmediate real, so this still lets pending reads run.
+const macrotask = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * Prove a read's fixed deadline on a fake clock: `start` begins the read, and `stalled` resolves
+ * with the signals it waits on once it has stopped. Neither the result nor any signal may finish a
+ * millisecond early, and every signal must abort exactly at the deadline.
+ */
+export async function atDeadline<T>(
+  deadlineMs: number,
+  start: () => Promise<T>,
+  stalled: () => Promise<readonly AbortSignal[]>,
+): Promise<T> {
+  jest.useFakeTimers();
+  try {
+    let settled = false;
+    const result = start().finally(() => (settled = true));
+    const signals = await stalled();
+    await macrotask();
+
+    jest.advanceTimersByTime(deadlineMs - 1);
+    await macrotask();
+    expect(settled).toBe(false);
+    expect(signals.map(({ aborted }) => aborted)).toEqual(signals.map(() => false));
+
+    jest.advanceTimersByTime(1);
+    expect(signals.map(({ aborted }) => aborted)).toEqual(signals.map(() => true));
+    return await result;
+  } finally {
+    jest.useRealTimers();
+  }
 }
