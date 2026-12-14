@@ -22,7 +22,12 @@ function harness(daemon: { current: OperatorDriverSetting }) {
       const { expectedRevision, driver } = body as { expectedRevision: number; driver: null };
       if (expectedRevision !== daemon.current.revision)
         return { available: false, reason: "stale", code: "revision_conflict" };
-      daemon.current = setting({ revision: expectedRevision + 1, override: driver });
+      daemon.current = setting({
+        ...daemon.current,
+        revision: expectedRevision + 1,
+        override: driver,
+        effective: driver ?? daemon.current.environment,
+      });
       return { available: true, body: daemon.current };
     },
     render: (view) => views.push(view),
@@ -32,6 +37,19 @@ function harness(daemon: { current: OperatorDriverSetting }) {
 }
 
 describe("operator driver form", () => {
+  test("the configured Fireworks route is visible for both Environment and Brain", async () => {
+    const { form, views, notes } = harness({
+      current: setting({ environment: "brain", effective: "brain", brain_provider: "fireworks" }),
+    });
+    await form.load();
+    expect(views[0]?.choices.map((choice) => choice.label)).toEqual([
+      "Environment (Brain · Fireworks)",
+      "T3 Code",
+      "Brain · Fireworks",
+    ]);
+    await form.save("brain");
+    expect(notes.at(-1)).toContain("Brain · Fireworks");
+  });
   test("shows the environment as a real choice and saves it as a clear", async () => {
     const daemon = { current: setting({ revision: 3, override: "t3" }) };
     const { form, puts, views } = harness(daemon);

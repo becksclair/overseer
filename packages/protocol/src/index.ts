@@ -717,6 +717,8 @@ export const operatorDriverSettingSchema = z
     effective: operatorDriverSchema,
     /** Whether a brain credential file is configured; it is not read or checked. */
     brain_credentials_configured: z.boolean(),
+    /** Present when the foreground Brain uses the metered Fireworks route. */
+    brain_provider: z.literal("fireworks").optional(),
   })
   .strict();
 export type OperatorDriverSetting = z.infer<typeof operatorDriverSettingSchema>;

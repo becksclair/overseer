@@ -2,7 +2,10 @@ import { type OperatorDriverSetting, operatorDriverSettingSchema } from "@overse
 
 /** The select's value for no override; the shared select treats an empty value as unselected. */
 export const ENVIRONMENT_DRIVER = "environment";
-const LABELS = { t3: "T3 Code", brain: "Brain" } as const;
+function driverLabel(driver: OperatorDriverSetting["effective"], setting: OperatorDriverSetting) {
+  if (driver === "t3") return "T3 Code";
+  return setting.brain_provider === "fireworks" ? "Brain · Fireworks" : "Brain";
+}
 
 type ControlResponse =
   | { available: true; body: unknown }
@@ -16,14 +19,14 @@ export function driverView(setting: OperatorDriverSetting): DriverView {
     choices: [
       {
         value: ENVIRONMENT_DRIVER,
-        label: `Environment (${LABELS[setting.environment]})`,
+        label: `Environment (${driverLabel(setting.environment, setting)})`,
         disabled: false,
       },
-      { value: "t3", label: LABELS.t3, disabled: false },
+      { value: "t3", label: driverLabel("t3", setting), disabled: false },
       // The daemon refuses the brain without a credential; a saved choice still shows as selected.
       {
         value: "brain",
-        label: configured ? LABELS.brain : "Brain (no credential configured)",
+        label: configured ? driverLabel("brain", setting) : "Brain (no credential configured)",
         disabled: !configured,
       },
     ],
@@ -58,7 +61,8 @@ export function operatorDriverForm(io: {
       driver: value === ENVIRONMENT_DRIVER ? null : value,
     });
     if (result.available) {
-      io.note(`Saved · new sessions and Reset use ${LABELS[show(result.body).effective]}`);
+      const current = show(result.body);
+      io.note(`Saved · new sessions and Reset use ${driverLabel(current.effective, current)}`);
       return;
     }
     if (result.code !== "revision_conflict") {

@@ -3065,6 +3065,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
       brainCredentialsConfigured: options.brainCredentialsConfigured,
+      brainProvider: options.brainProvider,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);

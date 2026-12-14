@@ -268,6 +268,7 @@ export type ControlServiceOptions = {
   geminiEnabled?: boolean;
   /** Whether the daemon was given a brain credential file; it is not read or checked here. */
   brainCredentialsConfigured?: boolean;
+  brainProvider?: "fireworks";
   onSession?: (session: {
     voiceCallId?: string | null;
     sessionId: string;
@@ -2122,6 +2123,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           environment: ledger.operatorDriver,
           effective: override.driver ?? ledger.operatorDriver,
           brain_credentials_configured: options.brainCredentialsConfigured === true,
+          ...(options.brainProvider && { brain_provider: options.brainProvider }),
         });
         if (request.method === "GET")
           try {

@@ -1,8 +1,19 @@
-import { requestedModelSchema } from "@overseer/operator-contract";
+import { FIREWORKS_BRAIN_MODEL, requestedModelSchema } from "@overseer/operator-contract";
 
 /** Project only provider request fields. Never retain the body, which includes conversation text. */
 export function requestedModel(body: unknown, modelId: string) {
   if (!body || typeof body !== "object" || !("model" in body) || body.model !== modelId) return;
+  if (modelId === FIREWORKS_BRAIN_MODEL) {
+    if (
+      !("messages" in body) ||
+      !Array.isArray(body.messages) ||
+      !body.messages.length ||
+      !("reasoning_effort" in body) ||
+      body.reasoning_effort !== "high"
+    )
+      return;
+    return { model: modelId, effort: "high" } as const;
+  }
   if (!("input" in body) || !Array.isArray(body.input)) return;
   // Pi appends this turn's configuration after any historical ones. With that format the
   // top-level effort is a constant for cache reuse. Older models use the top level directly.
