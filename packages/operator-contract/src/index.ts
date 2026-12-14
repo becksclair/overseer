@@ -178,11 +178,17 @@ export type OperatorCatalog = {
 
 /** Offering this native tool opts in to a bounded observation of the request that called it. */
 export const currentModelToolName = "get_current_model";
+/** The only non-Codex model whose exact wire ID the foreground observation can return. */
+export const FIREWORKS_BRAIN_MODEL =
+  "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
 export const requestedModelSchema = z.strictObject({
-  model: z
-    .string()
-    .max(64)
-    .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
+  model: z.union([
+    z
+      .string()
+      .max(64)
+      .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
+    z.literal(FIREWORKS_BRAIN_MODEL),
+  ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });
 

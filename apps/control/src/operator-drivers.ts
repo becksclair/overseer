@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import {
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
+  FIREWORKS_PROVIDER,
+  FIREWORKS_BRAIN_MODEL,
   BrainOperatorManager,
   type BrainTranscripts,
   OllamaCloudChildManager,
@@ -85,14 +87,39 @@ export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): O
   throw new Error(`OVERSEER_OPERATOR_DRIVER must be t3 or brain, not ${JSON.stringify(value)}`);
 }
 
-export type BrainDriver = { manager: BrainOperatorManager; model: string };
+/** The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks. */
+export type BrainDriver = {
+  manager: BrainOperatorManager;
+  model: string;
+  foreground?: typeof FIREWORKS_PROVIDER;
+};
+
+/** Validate the pair before opening the ledger. A stray key never switches providers. */
+export function fireworksKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
+  const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
+  if (environment.OVERSEER_BRAIN_MODEL !== FIREWORKS_BRAIN_MODEL) {
+    if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
+    return undefined;
+  }
+  if (!file || !isAbsolute(file))
+    throw new Error("Fireworks Brain needs an absolute OVERSEER_FIREWORKS_KEY_FILE");
+  if (environment.OVERSEER_BRAIN_BASE_URL)
+    throw new Error("Fireworks Brain does not accept OVERSEER_BRAIN_BASE_URL");
+  if (
+    environment.OVERSEER_BRAIN_CREDENTIALS &&
+    sameFile(file, environment.OVERSEER_BRAIN_CREDENTIALS)
+  )
+    throw new Error("Fireworks Brain requires a separate key file");
+  return file;
+}
 
 /**
- * The brain sends work only with the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
+ * By default the brain uses the owner-only credential file in `OVERSEER_BRAIN_CREDENTIALS`.
  * Without it, its threads still resume from their transcripts, so recovered work ends and frees
  * the operator, and every prompt is rejected as unavailable. `OVERSEER_BRAIN_MODEL` names its
  * model. `OVERSEER_BRAIN_BASE_URL` replaces the provider endpoint for loopback tests; the brain
- * package rejects any other host.
+ * package rejects any other host. The opt-in Fireworks foreground route has its own key and
+ * fixed endpoint. A bound target always resumes using the provider saved with that target.
  */
 export function brainFromEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -106,7 +133,9 @@ export function brainFromEnvironment(
   sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
   foregroundRule?: string,
 ): BrainDriver {
+  const fireworksKeyFile = fireworksKeyFromEnvironment(environment);
   const manager = new BrainOperatorManager({
+    ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
       credentialsFile: environment.OVERSEER_BRAIN_CREDENTIALS,
     }),
@@ -123,7 +152,9 @@ export function brainFromEnvironment(
     ...(routineTranscripts && { routineTranscripts }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
-  return { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
+  return fireworksKeyFile
+    ? { manager, model: DEFAULT_BRAIN_MODEL, foreground: FIREWORKS_PROVIDER }
+    : { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
 }
 
 /**
@@ -213,14 +244,21 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #t3: OperatorManagerContract;
   readonly #brain: BrainOperatorManager;
   readonly #brainModel: string;
+  readonly #brainProvider: string;
   readonly #generationDriver: GenerationDriver;
 
-  constructor(t3: OperatorManagerContract, brain: BrainDriver, generationDriver: GenerationDriver) {
+  constructor(
+    t3: OperatorManagerContract,
+    brain: BrainDriver,
+    generationDriver: GenerationDriver,
+    private readonly boundProvider?: (sessionId: string, generation: number) => string | undefined,
+  ) {
     if (brain.manager.projectId !== BRAIN_PROJECT_ID)
       throw new Error(`The brain manager must use project ${BRAIN_PROJECT_ID}`);
     this.#t3 = t3;
     this.#brain = brain.manager;
     this.#brainModel = brain.model;
+    this.#brainProvider = brain.foreground ?? BRAIN_PROVIDER;
     this.#generationDriver = generationDriver;
   }
 
@@ -232,12 +270,19 @@ export class OperatorDrivers implements OperatorManagerContract {
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
       return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
-    // The session's T3 model names a T3 provider's model; the brain keeps only its effort.
-    const brainModel: OperatorModelSelection = {
-      instanceId: BRAIN_PROVIDER,
-      model: this.#brainModel,
-      options: model.options.filter((option) => option.id === "reasoningEffort"),
-    };
+    // Only the Codex route inherits a T3 effort. Fireworks always requests high.
+    const brainModel: OperatorModelSelection =
+      this.#brainProvider === FIREWORKS_PROVIDER
+        ? {
+            instanceId: FIREWORKS_PROVIDER,
+            model: FIREWORKS_BRAIN_MODEL,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          }
+        : {
+            instanceId: BRAIN_PROVIDER,
+            model: this.#brainModel,
+            options: model.options.filter((option) => option.id === "reasoningEffort"),
+          };
     // Without a credential the thread still opens; each prompt is then rejected as unavailable.
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode);
   }
@@ -300,7 +345,10 @@ export class OperatorDrivers implements OperatorManagerContract {
   /** A held request can only run on the driver that would create its thread. */
   async probeGeneration(voiceSessionId: string, threadGeneration: number): Promise<void> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) === "brain")
-      return this.#brain.probe();
+      return this.#brain.probe(
+        undefined,
+        this.boundProvider?.(voiceSessionId, threadGeneration) ?? this.#brainProvider,
+      );
     await this.#t3.probe?.();
   }
 
@@ -309,7 +357,7 @@ export class OperatorDrivers implements OperatorManagerContract {
       await this.#t3.probe?.();
     } catch (error) {
       // T3 is down; queued work may still be for the brain.
-      await this.#brain.probe().catch(() => Promise.reject(error));
+      await this.#brain.probe(undefined, this.#brainProvider).catch(() => Promise.reject(error));
     }
   }
 

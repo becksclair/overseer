@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { chmod, stat, writeFile } from "node:fs/promises";
+import { chmod, stat, writeFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { freshTestDirectory } from "./testing/test-directory.ts";
+import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import {
   idleAbortEventId,
   operatorModelSelectionSchema,
@@ -12,6 +15,8 @@ import { createModels } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_PROVIDER,
   BrainOperatorManager,
   brainRunReceipt,
   legacyBackground,
@@ -2334,6 +2339,214 @@ function modelTools(invoke: OperatorToolBinding["invoke"]): OperatorToolBinding 
     invoke,
   };
 }
+
+describe("Fireworks foreground Brain", () => {
+  const selection = {
+    instanceId: FIREWORKS_PROVIDER,
+    model: FIREWORKS_BRAIN_MODEL,
+    options: [{ id: "reasoningEffort", value: "high" }],
+  };
+  async function setupFireworks() {
+    const keyFile = join(await freshTestDirectory("fireworks-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const fixture = startCompletionsFixture();
+    const codex = startCodexSseFixture();
+    const transcripts = memoryTranscripts();
+    const credentialsFile = await fixtureCredentials();
+    const open = () => {
+      const manager = new BrainOperatorManager({
+        systemPrompt: "Fixture prompt",
+        credentialsFile,
+        baseUrl: codex.baseUrl,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fixture.baseUrl,
+        transcripts: transcripts.store,
+        routineTranscripts: memoryTranscripts().store,
+      });
+      cleanup.push(() => void manager.close());
+      return manager;
+    };
+    cleanup.push(
+      () => fixture.stop(),
+      () => codex.stop(),
+    );
+    const manager = open();
+    const operator = await manager.create("session", 1, selection);
+    return { keyFile, manager, fixture, codex, operator, open, transcripts };
+  }
+
+  test("a tool round trip reports the exact high request, then reopens once with the same transcript", async () => {
+    const { fixture, manager, codex, operator, open, transcripts, keyFile } =
+      await setupFireworks();
+    const observed: unknown[] = [];
+    fixture.end({ toolCall: "get_current_model" });
+    const tools = modelTools(async (_name, _args, call) => {
+      observed.push(call.requestedModel);
+      fixture.end({});
+      return "verified";
+    });
+    const events = await subscribe(operator);
+    expect((await operator.dispatch(modelPrompt("m1"), { tools })).kind).toBe("accepted");
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(observed).toEqual([{ model: selection.model, effort: "high" }]);
+    expect(fixture.requests).toHaveLength(2);
+    for (const request of fixture.requests) {
+      expect(request).toMatchObject({
+        model: selection.model,
+        reasoningEffort: "high",
+        tools: 2,
+        authorization: "Bearer fw_synthetic",
+        maxTokens: 8192,
+      });
+      expect(request.fields).not.toContain("store");
+      expect(request.fields).not.toContain("input");
+    }
+    expect(fixture.requests[1]!.roles).toEqual(["system", "user", "assistant", "tool"]);
+    await manager.close();
+    await writeFile(keyFile, "fw_rotated\n");
+    const reopened = open();
+    const resumed = await reopened.bind(operator.target);
+    await resumed.dispatch(modelPrompt("m1"), { tools });
+    expect(fixture.requests).toHaveLength(2);
+    await runOnce(resumed, "next");
+    expect(fixture.requests).toHaveLength(3);
+    expect(fixture.requests[2]).toMatchObject({
+      roles: ["system", "user", "assistant", "tool", "assistant", "user"],
+      authorization: "Bearer fw_rotated",
+    });
+    expect(JSON.stringify(transcripts.commits)).not.toContain("fw_");
+    expect(codex.requests).toHaveLength(0);
+    await runOnce(await reopened.createRoutine("review", MODEL), "scheduled");
+    expect(codex.requests).toHaveLength(1);
+    expect(fixture.requests).toHaveLength(3);
+  });
+
+  test("a closing think tag after a tool call keeps the prefix out of replies, capture and replay", async () => {
+    const { fixture, operator, transcripts, manager, open } = await setupFireworks();
+    fixture.answer(() => "<think>hidden prefix</think>");
+    fixture.end({ toolCall: "get_current_model" });
+    const tools = modelTools(async () => {
+      fixture.answer(() => "hidden prefix</think>\n\nZero.");
+      fixture.end({});
+      return "verified";
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch({ ...modelPrompt("tagged"), ingestionPolicy: "eligible" }, { tools });
+    const completed = await untilTerminal(events);
+    expect(texts(completed)).toEqual(["Zero."]);
+    expect(completed.at(-1)?.kind).toBe("completed");
+    expect(fixture.requests).toHaveLength(2);
+    expect(JSON.stringify(transcripts.commits)).not.toContain("hidden prefix");
+    expect(
+      transcripts.commits.flatMap(({ record }) =>
+        record.capture?.role === "assistant" ? [record.capture.text] : [],
+      ),
+    ).toEqual(["Zero."]);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    expect(texts(await untilTerminal(await subscribe(resumed, { resume: true })))).toEqual([
+      "Zero.",
+    ]);
+    expect(fixture.requests).toHaveLength(2);
+  });
+
+  for (const [reason, reply] of [
+    ["length", "unfinished reasoning without a tag"],
+    ["stop", "<think>unfinished reasoning"],
+    ["stop", "   "],
+  ] as const) {
+    test(`Fireworks needs an answer after tool narration (${reason}, ${reply.trim() || "blank"})`, async () => {
+      const { fixture, operator, transcripts } = await setupFireworks();
+      fixture.answer(() => "I'll check.");
+      fixture.end({ toolCall: "get_current_model" });
+      const tools = modelTools(async () => {
+        fixture.answer(() => reply);
+        fixture.end({ finishReason: reason });
+        return "verified";
+      });
+      const events = await subscribe(operator);
+      await operator.dispatch(
+        { ...modelPrompt("cut-short"), ingestionPolicy: "eligible" },
+        { tools },
+      );
+      const result = await untilTerminal(events);
+      expect(fixture.requests).toHaveLength(2);
+      expect(texts(result)).toEqual(["I'll check."]);
+      expect(result.at(-1)?.kind).toBe("failed");
+      expect(JSON.stringify(transcripts.commits)).not.toContain("unfinished reasoning");
+      expect(captures(transcripts).filter((entry) => entry.role === "assistant")).toEqual([
+        { role: "assistant", text: "I'll check." },
+      ]);
+    });
+  }
+
+  test("an unfinished inline thought never becomes an answer", async () => {
+    const { fixture, operator, transcripts } = await setupFireworks();
+    fixture.answer(() => "<think>hidden text");
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("unfinished"));
+    const completed = await untilTerminal(events);
+    expect(texts(completed)).toEqual([]);
+    expect(completed.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify(transcripts.commits)).not.toContain("hidden text");
+  });
+
+  test("the stored key is mandatory even with Codex available, and it is rechecked after a tool call", async () => {
+    const { fixture, operator, keyFile, codex } = await setupFireworks();
+    fixture.end({ toolCall: "get_current_model" });
+    const tools = modelTools(async () => {
+      await rm(keyFile);
+      return "do not forward";
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("first"), { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+    expect(await operator.dispatch(modelPrompt("missing"))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-missing",
+    });
+    await writeFile(keyFile, "fw_private");
+    await chmod(keyFile, 0o644);
+    expect(await operator.dispatch(modelPrompt("exposed"))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-invalid",
+    });
+    await chmod(keyFile, 0o600);
+    await writeFile(keyFile, "other-provider");
+    expect(await operator.dispatch(modelPrompt("other"))).toMatchObject({
+      kind: "rejected",
+      unavailable: "credential-invalid",
+    });
+    expect(codex.requests).toHaveLength(0);
+    expect(fixture.requests).toHaveLength(1);
+  });
+
+  test("route, mode, effort and retries are bounded, including with another provider present", async () => {
+    const { manager, fixture, codex, operator, transcripts } = await setupFireworks();
+    await expect(manager.bind({ ...operator.target, model: MODEL })).rejects.toThrow(
+      "provider changed",
+    );
+    await expect(manager.create("session", 2, { ...selection, model: "unlisted" })).rejects.toThrow(
+      "foreground",
+    );
+    await expect(manager.create("session", 2, { ...selection, options: [] })).rejects.toThrow(
+      "high",
+    );
+    await expect(manager.createRoutine("routine", selection)).rejects.toThrow("foreground");
+    await expect(manager.createEphemeral("child", selection, "test")).rejects.toThrow("foreground");
+    expect((await operator.dispatch(modelPrompt("override"), { effort: "low" })).kind).toBe(
+      "rejected",
+    );
+    expect(fixture.requests).toHaveLength(0);
+    fixture.fail(429, "sensitive echoed request");
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("attempt"));
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(1);
+    expect(JSON.stringify(transcripts.commits)).not.toContain("sensitive echoed request");
+    expect(codex.requests).toHaveLength(0);
+  });
+});
 
 test("only the current model tool receives the normalized request that produced its call", async () => {
   const { fixture, manager } = await routineSetup();

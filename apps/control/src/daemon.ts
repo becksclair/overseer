@@ -41,6 +41,7 @@ import { LazyT3OperatorManager } from "./t3-operator-manager.ts";
 import {
   anthropicFromEnvironment,
   brainFromEnvironment,
+  fireworksKeyFromEnvironment,
   OperatorDrivers,
   operatorDriverFromEnvironment,
   ollamaCloudFromEnvironment,
@@ -210,6 +211,7 @@ async function startDaemon(
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
+  fireworksKeyFromEnvironment(process.env);
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -373,8 +375,15 @@ async function startDaemon(
     transcripts: ledger.routineTranscripts,
     owner: routineOwner,
   });
-  const operators = new OperatorDrivers(t3Operators, brain, (voiceSessionId, threadGeneration) =>
-    ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+  const operators = new OperatorDrivers(
+    t3Operators,
+    brain,
+    (voiceSessionId, threadGeneration) =>
+      ledger.operatorGenerationDriver(voiceSessionId, threadGeneration),
+    (id, generation) => {
+      const current = ledger.operatorBinding(id);
+      return current?.threadGeneration === generation ? current.providerId : undefined;
+    },
   );
   // The gateway and the runtime need each other; the runtime is bound once it exists.
   let voice:
@@ -547,7 +556,8 @@ async function startDaemon(
     revokeAndroidDevice: (deviceId) => ledger.revokeAndroidDevice(deviceId),
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
-    brainCredentialsConfigured: Boolean(process.env.OVERSEER_BRAIN_CREDENTIALS),
+    brainCredentialsConfigured: Boolean(brain.foreground || process.env.OVERSEER_BRAIN_CREDENTIALS),
+    brainProvider: brain.foreground,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,

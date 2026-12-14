@@ -48,6 +48,10 @@ import {
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
 import { FileCredentialStore } from "./credential-store.ts";
+import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
+import { FIREWORKS_PROVIDER, fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
+export { FIREWORKS_PROVIDER } from "./fireworks.ts";
+export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
 import {
@@ -57,7 +61,6 @@ import {
   ollamaCloudAmbientSettings,
   ollamaCloudProvider,
   pinnedCompletionsFetch,
-  PrivateApiKeyFile,
 } from "./ollama-cloud.ts";
 
 export {
@@ -96,6 +99,10 @@ function admittedFetch(admit: () => boolean, base: typeof fetch | undefined): ty
 }
 
 export type BrainOperatorOptions = {
+  /** Private, single-line Fireworks key for the pinned foreground route only. */
+  fireworksKeyFile?: string;
+  /** Test fixture only. Never read from the daemon environment. */
+  fireworksTestBaseUrl?: string;
   /**
    * Owner-only credential file. Never `~/.codex/auth.json`. Without one, threads still resume from
    * their transcripts, and every prompt is rejected as unavailable.
@@ -210,6 +217,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly projectId: string;
   readonly #models: MutableModels;
   readonly #options: BrainOperatorOptions;
+  #fireworks?: ReturnType<typeof fireworksRoute>;
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
   #availability: OperatorAvailability = { status: "connecting" };
@@ -222,6 +230,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       oauthFlowsRegistered = true;
     }
     if (options.baseUrl !== undefined) assertLoopback(options.baseUrl);
+    if (options.fireworksTestBaseUrl !== undefined) assertLoopback(options.fireworksTestBaseUrl);
     this.#options = options;
     this.projectId = options.projectId ?? "brain";
     // OAuth only: the codex provider has no environment API-key path to fall back to.
@@ -237,7 +246,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     voiceSessionId: string,
     threadGeneration: number,
     model: OperatorModelSelection,
-    // The brain has no tools yet, so every runtime mode behaves the same.
+    // Tool access is scoped per dispatch by the host.
     _runtimeMode?: OperatorThreadMode,
   ): Promise<OperatorContract> {
     const threadId = `${voiceSessionId}/${threadGeneration}`;
@@ -307,7 +316,11 @@ export class BrainOperatorManager implements OperatorManagerContract {
     if (EPHEMERAL_THREAD.test(target.threadId))
       throw new OperatorBackendError(`brain ephemeral thread ${target.threadId} is not bindable`);
     const live = this.#own(target);
-    if (live) return live;
+    if (live) {
+      if (live.target.model.instanceId !== target.model.instanceId)
+        throw new OperatorBackendError("Brain thread provider changed");
+      return live;
+    }
     // Without a durable transcript, a thread from an earlier daemon cannot be resumed.
     if (target.projectId !== this.projectId || !this.#options.transcripts) {
       throw new OperatorBackendError(`brain thread ${target.threadId} is not active`);
@@ -336,7 +349,19 @@ export class BrainOperatorManager implements OperatorManagerContract {
     admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
-    const piModel = this.#model(model);
+    const fireworks = model.instanceId === FIREWORKS_PROVIDER ? this.#fireworksRoute() : undefined;
+    if (
+      fireworks &&
+      (policy.budget ||
+        policy.toolless ||
+        model.model !== fireworks.model.id ||
+        model.options.length !== 1 ||
+        thinkingLevel(model) !== "high")
+    )
+      throw new OperatorBackendError(
+        "Fireworks requires the foreground Brain router with high effort",
+      );
+    const piModel = fireworks?.model ?? this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
     while (existing?.closing) {
@@ -344,22 +369,27 @@ export class BrainOperatorManager implements OperatorManagerContract {
       this.#assertOpen();
       existing = this.#operators.get(threadId);
     }
-    if (existing) return existing;
+    if (existing) {
+      if (existing.target.model.instanceId !== model.instanceId)
+        throw new OperatorBackendError("Brain thread provider changed");
+      return existing;
+    }
     // A loopback override must not be redirected elsewhere with the prompt and token.
     const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
-        models: this.#models,
+        models: fireworks?.models ?? this.#models,
         model: piModel,
         thinkingLevel: thinkingLevel(model),
         systemPrompt,
         ...policy,
-        checkAuth: () => this.#checkAuth(),
+        checkAuth: () => this.#checkAuth(undefined, model.instanceId),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: admit ? admittedFetch(admit, pinned) : pinned,
+        fetch: fireworks?.fetch ?? (admit ? admittedFetch(admit, pinned) : pinned),
+        ...(fireworks && { streamOptions: fireworks.streamOptions, efforts: fireworks.efforts }),
         transcripts,
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
@@ -403,8 +433,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return this.#availability;
   }
 
-  async probe(signal?: AbortSignal): Promise<void> {
-    const unavailable = await this.#checkAuth(signal);
+  async probe(signal?: AbortSignal, provider: string = BRAIN_PROVIDER): Promise<void> {
+    const unavailable = await this.#checkAuth(signal, provider);
     if (unavailable) throw new OperatorUnavailableError(unavailable);
   }
 
@@ -430,9 +460,29 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return this.#options.baseUrl ? { ...model, baseUrl: this.#options.baseUrl } : model;
   }
 
+  #fireworksRoute() {
+    const { fireworksKeyFile, credentialsFile, fireworksTestBaseUrl } = this.#options;
+    return (this.#fireworks ??= fireworksRoute(
+      fireworksKeyFile,
+      credentialsFile ? [credentialsFile] : [],
+      fireworksTestBaseUrl,
+    ));
+  }
+
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */
-  async #checkAuth(signal?: AbortSignal): Promise<OperatorUnavailableReason | undefined> {
-    const reason = await checkProviderAuth(this.#models, BRAIN_PROVIDER, signal);
+  async #checkAuth(
+    signal: AbortSignal | undefined,
+    provider: string,
+  ): Promise<OperatorUnavailableReason | undefined> {
+    const fireworks = provider === FIREWORKS_PROVIDER;
+    const reason =
+      fireworks && completionsAmbientSettings().length > 0
+        ? "credential-invalid"
+        : await checkProviderAuth(
+            fireworks ? this.#fireworksRoute().models : this.#models,
+            provider,
+            signal,
+          );
     // A caller that stopped waiting learned nothing about the provider's availability.
     signal?.throwIfAborted();
     this.#availability = reason ? { status: "unavailable", reason } : { status: "available" };
@@ -720,7 +770,7 @@ type OperatorDeps = {
   systemPrompt: () => string;
   /** An ephemeral child's: any dispatch that brings tools is rejected before admission. */
   toolless?: boolean;
-  /** An API-key child's route efforts for its model; a run may not ask for any other. */
+  /** A route may restrict the run to a subset of the general effort choices. */
   efforts?: ReadonlySet<string>;
   budget?: RoutineBudget;
   /** A routine run's `createRoutine` completion check. */
@@ -770,7 +820,7 @@ class BrainOperator implements OperatorContract {
   /** Set once close has settled the run and published its terminal event. */
   #ended = false;
   /** Whether the current run produced any assistant text. */
-  #sawText = false;
+  #hasReply = false;
   /**
    * Set when a record of the current run could not be committed. Nothing uncommitted is reported
    * except the run's failure, and Pi's context is rebuilt from the committed records before the
@@ -1149,7 +1199,7 @@ class BrainOperator implements OperatorContract {
     this.#running = true;
     this.#piRun = true;
     if (messages.some((m) => this.#shapesAnswers(m))) this.#excluded = true;
-    this.#sawText = false;
+    this.#hasReply = false;
     this.#steered = [];
     this.#terminal = undefined;
     void this.#agent.prompt(messages).then(
@@ -1223,6 +1273,8 @@ class BrainOperator implements OperatorContract {
         return;
       case "message_end": {
         const message = event.message;
+        if (message.role === "assistant" && this.#deps.model.provider === FIREWORKS_PROVIDER)
+          separateFireworksAnswer(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Pi's own results (an unknown tool, invalid arguments, an abort) can echo what the model
           // sent, unfenced. Pi sends this same object once this event settles.
@@ -1270,8 +1322,12 @@ class BrainOperator implements OperatorContract {
             message.content.some((block) => block.type === "toolCall"))
         )
           throw new Error("Expected a complete answer without tools");
+        // Fireworks narration before a tool can't stand in for a missing final answer.
+        this.#hasReply =
+          this.#deps.model.provider === FIREWORKS_PROVIDER
+            ? message.stopReason === "stop" && !!text
+            : this.#hasReply || !!text;
         if (!text) return;
-        this.#sawText = true;
         const messageID = message.responseId ?? `${this.#eventPrefix}:r${this.#runs}:${this.#seq}`;
         this.#emit({ kind: "assistant-text", ...this.#ids(), messageID, text, finalized: true });
         return;
@@ -1291,7 +1347,7 @@ class BrainOperator implements OperatorContract {
             ...this.#ids(),
             message: "The brain's provider returned an error",
           };
-        } else if (!this.#sawText) {
+        } else if (!this.#hasReply) {
           this.#terminal = {
             kind: "failed",
             ...this.#ids(),

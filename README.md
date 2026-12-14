@@ -289,19 +289,32 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 
 T3 Code stays the default operator. `overseerd` can instead run new operator contexts on its own brain (`@overseer/brain-operator`, on Pi). Each session generation is pinned to a driver when it is created, at session start or Reset. Changing the selector affects only generations created afterwards: an existing session keeps running on the driver it started with.
 
-| Variable                     | Effect                                                                                                                                                                                              |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `OVERSEER_OPERATOR_DRIVER`   | `t3` (default when unset) or `brain`, for new generations. Any other value stops startup.                                                                                                           |
-| `OVERSEER_BRAIN_CREDENTIALS` | An owner-only credential file. The brain sends nothing without it; with it missing, expired or invalid, each brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
-| `OVERSEER_BRAIN_MODEL`       | The brain's model (default `gpt-6.1-terra`). The session's reasoning effort carries over.                                                                                                           |
+| Variable                      | Effect                                                                                                                                                                                                                |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OVERSEER_OPERATOR_DRIVER`    | `t3` (default when unset) or `brain`, for new generations. Any other value stops startup.                                                                                                                             |
+| `OVERSEER_BRAIN_CREDENTIALS`  | An owner-only Codex credential file. The Codex brain sends nothing without it; with it missing, expired or invalid, each Codex brain prompt is refused as unavailable, and interrupted brain work still ends cleanly. |
+| `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high.                                                                                               |
+| `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
+
+To use Fireworks DeepSeek V4.1 Flash Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon. The first line chooses Brain for new sessions and Reset unless the desktop driver setting overrides it.
+
+```dotenv
+OVERSEER_OPERATOR_DRIVER=brain
+OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast
+OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
+```
+
+Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. SDK retries are disabled. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. That extra attempt can incur charges.
+
+Bound threads keep their original provider across restart. To switch new work back to T3 while keeping existing Fireworks threads usable, select T3 in desktop settings or set `OVERSEER_OPERATOR_DRIVER=t3` with the desktop choice on Environment. Keep the model and key file configured until those Fireworks sessions are finished. Voice, scheduled learning, quiet checks and supervised coding workers keep their separate routes.
 
 The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
 
-**Choosing it in Settings.** Settings > Operator driver offers Environment (whatever `OVERSEER_OPERATOR_DRIVER` says), T3 Code or Brain. The choice is stored in the daemon's database and applies to every session's new generations, like the variable it overrides. An existing session keeps its driver until you Reset it. Brain stays disabled until the daemon has `OVERSEER_BRAIN_CREDENTIALS` set; the daemon reads that setting at startup, so restart Overseer after adding it.
+**Choosing it in Settings.** Settings > Operator driver offers Environment (whatever `OVERSEER_OPERATOR_DRIVER` says), T3 Code or Brain. The choice is stored in the daemon's database and applies to every session's new generations, like the variable it overrides. An existing session keeps its driver until you Reset it. The Brain option names Fireworks when selected and stays disabled without a credential path. Restart Overseer after setting the Codex credential path or the Fireworks model and key path.
 
 #### Signing the brain in
 
-The brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a Mac install, run this in Terminal:
+The Codex brain uses its own ChatGPT sign-in, never the Codex CLI's. To create it on a Mac install, run this in Terminal:
 
 ```sh
 /Applications/Overseer.app/Contents/Helpers/overseerd --brain-sign-in

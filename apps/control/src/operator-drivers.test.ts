@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { link, mkdtemp, rm, symlink } from "node:fs/promises";
+import { link, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrainOperatorManager } from "@overseer/brain-operator";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
   type OperatorContract,
   type OperatorManagerContract,
@@ -22,6 +22,7 @@ import {
   brainFromEnvironment,
   DEFAULT_BRAIN_MODEL,
   driverOf,
+  fireworksKeyFromEnvironment,
   type GenerationDriver,
   ollamaCloudFromEnvironment,
   OperatorDrivers,
@@ -100,6 +101,67 @@ async function brain() {
 }
 
 describe("operator drivers", () => {
+  test("a partial Fireworks selection cannot switch to an unrelated credential or endpoint", () => {
+    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+    const selected = {
+      OVERSEER_BRAIN_MODEL: model,
+      OVERSEER_FIREWORKS_KEY_FILE: "/fixture/private.key",
+    };
+    expect(fireworksKeyFromEnvironment({})).toBeUndefined();
+    for (const invalid of [
+      { OVERSEER_BRAIN_MODEL: model },
+      { OVERSEER_FIREWORKS_KEY_FILE: selected.OVERSEER_FIREWORKS_KEY_FILE },
+      { ...selected, OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" },
+      { ...selected, OVERSEER_FIREWORKS_KEY_FILE: "relative.key" },
+      { ...selected, OVERSEER_BRAIN_CREDENTIALS: selected.OVERSEER_FIREWORKS_KEY_FILE },
+      { ...selected, OVERSEER_BRAIN_BASE_URL: "http://127.0.0.1:8081" },
+    ])
+      expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
+  });
+  test("Fireworks is a fixed high foreground route, independent of stored T3 options and Codex", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "fireworks-driver-"));
+    const key = join(directory, "api.key");
+    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+    await writeFile(key, "fw_test-only\n", { mode: 0o600 });
+    const t3 = fakeT3();
+    const configured = brainFromEnvironment(
+      {
+        OVERSEER_BRAIN_MODEL: model,
+        OVERSEER_FIREWORKS_KEY_FILE: key,
+        OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      },
+      NO_TRANSCRIPTS,
+    );
+    const drivers = new OperatorDrivers(t3.manager, configured, pinned);
+    try {
+      expect((await drivers.create("voice-1", 1, T3_MODEL, "full-access")).target).toEqual(
+        T3_TARGET,
+      );
+      const thread = await drivers.create("voice-1", 2, T3_MODEL, "full-access");
+      expect(thread.target.model).toEqual({
+        instanceId: "fireworks",
+        model,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      expect(configured.model).toBe(DEFAULT_BRAIN_MODEL);
+      expect((await drivers.bind(BRAIN_TARGET)).target.model).toEqual(BRAIN_MODEL);
+      await drivers.probeGeneration("voice-1", 2);
+      await rm(key);
+      await expect(drivers.probeGeneration("voice-1", 2)).rejects.toBeInstanceOf(
+        OperatorUnavailableError,
+      );
+      const refused = await thread.dispatch({
+        kind: "prompt",
+        commandId: "removed",
+        text: "do not send",
+      });
+      expect(refused.kind).toBe("rejected");
+      expect(t3.calls).toEqual(["create"]);
+    } finally {
+      await drivers.close();
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
   test("generations go to the driver they were pinned to, and targets to their project's", async () => {
     const t3 = fakeT3();
     const drivers = new OperatorDrivers(t3.manager, await brain(), pinned);
@@ -178,6 +240,20 @@ describe("operator drivers", () => {
       await drivers.probeGeneration("voice-1", 2);
       await expect(drivers.probeGeneration("voice-2", 2)).rejects.toMatchObject({
         reason: "unreachable",
+      });
+    } finally {
+      await drivers.close();
+    }
+  });
+
+  test("a held Brain request probes its bound provider even after switching back to Codex", async () => {
+    const drivers = new OperatorDrivers(fakeT3().manager, await brain(), pinned, (id, generation) =>
+      id === "voice-1" && generation === 2 ? FIREWORKS_PROVIDER : undefined,
+    );
+    try {
+      // The daemon has a usable Codex credential, but the original Fireworks key is gone.
+      await expect(drivers.probeGeneration("voice-1", 2)).rejects.toMatchObject({
+        reason: "credential-missing",
       });
     } finally {
       await drivers.close();
