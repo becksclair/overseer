@@ -1141,6 +1141,7 @@ const eventPayloadSchemas = {
     replayFrom: z.number().int().nonnegative().optional(),
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
+  VoiceStandbyChanged: z.strictObject({ standby: z.boolean() }),
   UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
@@ -1259,6 +1260,10 @@ export const eventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("SessionOwnerChanged"),
     payload: eventPayloadSchemas.SessionOwnerChanged,
+  }),
+  z.object({
+    type: z.literal("VoiceStandbyChanged"),
+    payload: eventPayloadSchemas.VoiceStandbyChanged,
   }),
   z.object({ type: z.literal("UserTurnFinal"), payload: eventPayloadSchemas.UserTurnFinal }),
   z.object({

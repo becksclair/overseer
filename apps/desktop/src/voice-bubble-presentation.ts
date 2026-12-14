@@ -7,7 +7,13 @@ export interface VoiceBubblePresentation {
   audio: VoiceOrbAudioBands;
 }
 
-const activities = new Set<VoiceOrbActivity>(["idle", "listening", "thinking", "speaking"]);
+const activities = new Set<VoiceOrbActivity>([
+  "idle",
+  "listening",
+  "thinking",
+  "speaking",
+  "standby",
+]);
 
 export function parseVoiceBubblePresentation(
   input: unknown,

@@ -1,41 +1,50 @@
 /**
  * What a client of a GPT-Live call needs from its data channel. The call's turn logic and its
- * transcript live in the control daemon; a client only shows whether the assistant is speaking
+ * transcript live in the control daemon; a client shows the assistant's activity
  * and may put a few things into the call. Browser-safe.
  */
 
-/**
- * Tracks whether the assistant is speaking. A Live session has no speech start or stop events,
- * so speaking is inferred from the assistant's transcript arriving. Feed it every parsed event.
- */
+type LiveActivity = "listening" | "speaking" | "standby";
+
+/** Live reports standby explicitly. Infer speaking from the assistant's transcript. */
 export class LiveSpeakingState {
-  readonly #onChange: (speaking: boolean) => void;
+  readonly #onChange: (activity: LiveActivity) => void;
   readonly #holdMs: number;
   #timer: ReturnType<typeof setTimeout> | undefined;
-  #speaking = false;
+  #activity: LiveActivity = "listening";
 
   /** `holdMs` is the quiet after the last word before the assistant counts as listening again. */
-  constructor(onChange: (speaking: boolean) => void, holdMs = 1_200) {
+  constructor(onChange: (activity: LiveActivity) => void, holdMs = 1_200) {
     this.#onChange = onChange;
     this.#holdMs = holdMs;
   }
 
+  get activity(): LiveActivity {
+    return this.#activity;
+  }
+
+  #set(next: LiveActivity): void {
+    if (this.#activity === next) return;
+    this.#activity = next;
+    this.#onChange(next);
+  }
+
   handle(event: Record<string, unknown>): void {
-    if (event.type !== "session.output_transcript.delta") return;
-    if (!this.#speaking) {
-      this.#speaking = true;
-      this.#onChange(true);
+    if (event.type === "session.paused") {
+      clearTimeout(this.#timer);
+      this.#set("standby");
+    } else if (this.#activity === "standby") {
+      if (event.type === "session.resumed") this.#set("listening");
+    } else if (event.type === "session.output_transcript.delta") {
+      clearTimeout(this.#timer);
+      this.#timer = setTimeout(() => this.#set("listening"), this.#holdMs);
+      this.#set("speaking");
     }
-    clearTimeout(this.#timer);
-    this.#timer = setTimeout(() => {
-      this.#speaking = false;
-      this.#onChange(false);
-    }, this.#holdMs);
   }
 
   close(): void {
     clearTimeout(this.#timer);
-    this.#speaking = false;
+    this.#activity = "listening";
   }
 }
 

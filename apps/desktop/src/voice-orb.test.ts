@@ -19,6 +19,11 @@ describe("resolveVoiceOrbState", () => {
       think: 0,
       speak: 0,
     });
+    expect(resolveVoiceOrbState("active", "standby")).toEqual({
+      listen: 0.15,
+      think: 0,
+      speak: 0,
+    });
     expect(resolveVoiceOrbState("active", "thinking")).toEqual({
       listen: 0.65,
       think: 1,

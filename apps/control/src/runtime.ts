@@ -5,6 +5,7 @@ import type {
   AndroidScreenOffer,
   AnswerPicker,
   FunctionCall,
+  LiveStandbyChange,
   NarrationJudge,
   ReplyJudge,
   VisualQuestion,
@@ -1035,6 +1036,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     owner: "desktop" | "android";
     state: "ready" | "closed";
     pendingMediaReplacement?: boolean;
+    standby?: boolean;
     surroundings?: CallSurroundings;
     screen?: AndroidScreenOffer;
     voiceCallId?: string;
@@ -1247,7 +1249,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
-    if (!realtime) return;
+    if (!realtime || openAi.standby) return;
     const offerRevision = openAi.offerRevision;
     try {
       await realtime.waitUntilConnected(recipient);
@@ -1262,6 +1264,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       materializeExpiredTerminal(event);
       return;
     }
+    // A missed native hand-off can leave only a local task. Live accepts commentary
+    // in standby but cannot speak it. Leave that callback eligible until speech wakes it.
+    if (openAi.standby) return;
     const claimed = ledger.claimDelegationCallback(
       delegation.delegationId,
       delegation.sessionId,
@@ -3456,10 +3461,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.onError?.(error);
       return false;
     }
+    const connection = openAiConnections.get(task.sessionId);
     if (
       !delegation ||
       delegation.callbackState !== "waiting_terminal" ||
-      openAiConnections.get(task.sessionId)?.providerSessionId !== delegation.providerSessionId
+      connection?.providerSessionId !== delegation.providerSessionId ||
+      (output.status === "partial" && connection.standby)
     )
       return false;
     try {
@@ -4658,19 +4665,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           providerCallId: call.providerCallId,
           output: { status: offer ? "queued" : "not_queued" },
         });
-      await (offer ? delivered("queued", tell) : tell());
+      await delivered(offer ? "queued" : "not_queued", tell);
       return;
     }
     if (call.name === "cancel_operator_task") {
       // Her no to an offer ends that offer alone; it does not stop work, held or running.
       if (call.offerId !== undefined) {
         if (connection.offer?.id === call.offerId) endOffer(connection);
-        await options.openAiRealtime!.sendFunctionOutput({
-          voiceSessionId: call.voiceSessionId,
-          providerSessionId: call.providerSessionId,
-          providerCallId: call.providerCallId,
-          output: { status: "not_queued" },
-        });
+        await delivered("not_queued", () =>
+          options.openAiRealtime!.sendFunctionOutput({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            providerCallId: call.providerCallId,
+            output: { status: "not_queued" },
+          }),
+        );
         return;
       }
       // A cancel of the held request names it: it may have started, or another held one may run.
@@ -4680,16 +4689,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? slot.task
           : queuedTask(call.voiceSessionId, call.taskId);
       if (!task) throw new Error("No matching active task to cancel");
-      await commitVoiceControl(call, connection.connectionEpoch, task, {
+      const outcome = await commitVoiceControl(call, connection.connectionEpoch, task, {
         type: "TaskCancel",
         payload: { reason: "User explicitly requested cancellation by voice" },
       });
-      await options.openAiRealtime!.sendFunctionOutput({
-        voiceSessionId: call.voiceSessionId,
-        providerSessionId: call.providerSessionId,
-        providerCallId: call.providerCallId,
-        output: { status: "cancellation_requested" },
-      });
+      const status = outcome === "rejected" ? "cancellation_refused" : "cancellation_requested";
+      await delivered(status, () =>
+        options.openAiRealtime!.sendFunctionOutput({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId: call.providerCallId,
+          output: { status },
+        }),
+      );
       return;
     }
     if (!call.instruction) throw new Error("Delegation instruction is missing");
@@ -4795,6 +4807,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     offerPassed(sessionId: string, offerId: string) {
       const connection = openAiConnections.get(sessionId);
       if (connection?.offer?.id === offerId) endOffer(connection);
+    },
+    /** The provider can pause inference while retaining the same live connection. */
+    recordVoiceStandby(change: LiveStandbyChange) {
+      const connection = openAiConnections.get(change.voiceSessionId);
+      if (!connection || connection.providerSessionId !== change.providerSessionId) return;
+      const eventId = `standby:${change.providerSessionId}:${change.eventId}`;
+      if (ledger.hasEvent(eventId)) return;
+      connection.standby = change.standby;
+      if (!change.standby)
+        void handleOpenAiSidebandReconnected(change).catch((error) => options.onError?.(error));
+      ledger.appendEvent(
+        change.voiceSessionId,
+        connection.connectionEpoch,
+        {
+          eventId,
+          source: "openai",
+          ingestionPolicy: "exclude",
+          type: "VoiceStandbyChanged",
+          payload: { standby: change.standby },
+        },
+        service.publish,
+      );
     },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {

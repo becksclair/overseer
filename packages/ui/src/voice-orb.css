@@ -7,6 +7,19 @@
   overflow: visible;
 }
 
+.voice-orb[data-activity="standby"] {
+  opacity: 0.72;
+  filter: saturate(0.5);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .voice-orb {
+    transition:
+      opacity 240ms ease,
+      filter 240ms ease;
+  }
+}
+
 .voice-orb__effect,
 .voice-orb__canvas {
   position: absolute;

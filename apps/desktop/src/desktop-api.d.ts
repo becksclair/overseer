@@ -65,7 +65,7 @@ interface Window {
       hide(): Promise<Availability>;
       present(presentation: {
         epoch: number;
-        activity: "idle" | "listening" | "thinking" | "speaking";
+        activity: import("@overseer/ui").VoiceOrbActivity;
         text: string;
         audio: { low: number; mid: number; high: number; overall: number };
       }): Promise<Availability>;

@@ -7026,6 +7026,64 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("a partial in standby stays in the final answer on wake", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      partialReplyDelayMs: 20,
+    });
+    try {
+      runtime.recordVoiceStandby({ ...voiceCall, eventId: "pause", standby: true });
+      operatorReply(operator, "first", "You are on main.");
+      await Bun.sleep(80);
+      expect(openAiRealtime.outputs).toBeEmpty();
+      operatorFinish(operator, "run-1:completed");
+      await until(
+        () =>
+          runtime.ledger.taskDispatchForCommand(operator.actions[0]!.commandId)?.state ===
+          "completed",
+      );
+      runtime.recordVoiceStandby({ ...voiceCall, eventId: "wake", standby: false });
+      await until(() => openAiRealtime.outputs.length > 0);
+      expect(openAiRealtime.outputs.map(({ output }) => output)).toEqual([
+        { status: "completed", summary: "You are on main." },
+      ]);
+    } finally {
+      await close();
+    }
+  });
+
+  test.each(["accepted", "rejected"] as const)(
+    "a disconnected cancellation acknowledgement preserves the %s outcome",
+    async (kind) => {
+      const operator = new DeferredAbortOperator();
+      const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+      try {
+        openAiRealtime.sendFunctionOutput = async () => {
+          throw Object.assign(new Error("sideband unavailable"), {
+            code: "unavailable-before-send",
+          });
+        };
+        const cancelling = runtime.handleOpenAiFunctionCall({
+          ...voiceCall,
+          providerCallId: "cancel-call",
+          name: "cancel_operator_task",
+        });
+        await until(() => operator.actions.some((action) => action.kind === "abort"));
+        const commandId = operator.actions.at(-1)!.commandId;
+        operator.resolveAbort(
+          kind === "rejected" ? { kind, commandId, reason: "refused" } : { kind, commandId },
+        );
+        await expect(cancelling).rejects.toBeInstanceOf(AcknowledgementFailed);
+        await expect(cancelling).rejects.toMatchObject({
+          status: kind === "accepted" ? "cancellation_requested" : "cancellation_refused",
+        });
+        expect(operator.actions.map((action) => action.kind)).toEqual(["prompt", "abort"]);
+      } finally {
+        await close();
+      }
+    },
+  );
+
   test("replies spoken together as one part all stay in the result", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, close } = await voiceTask(operator, {
@@ -7923,11 +7981,11 @@ function cancelTask(connectionEpoch: number) {
   };
 }
 
-test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
+test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-send"])(
   "a spoken watch lookup is read-only and its terminal result goes to the originating call once (%s)",
   async (scenario) => {
     const countOnly = scenario === "count-only";
-    const connected = scenario === "connected" || countOnly;
+    const connected = scenario === "connected" || countOnly || scenario === "standby";
     const summary = countOnly
       ? "I ran the check directly.\n\nResult: 0 active watch rules."
       : "No. The fixture watch is active.";
@@ -7994,6 +8052,7 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
       },
       classify: async () => "delegate",
       onTurn: (turn) => runtime.recordVoiceTurn(turn),
+      onStandby: (change) => runtime.recordVoiceStandby(change),
       activeTask: (sessionId) => runtime.activeTaskInstruction(sessionId),
       onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
       async onSidebandReconnected(recipient) {
@@ -8052,6 +8111,26 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
       expect(offer.status).toBe(200);
       expect(instructions).toContain("until the matching result arrives");
       if (countOnly) {
+        push!({ type: "session.paused", event_id: "standby" });
+        push!({ type: "session.resumed", event_id: "wake" });
+        push!({ type: "session.paused", event_id: "standby" });
+        runtime.recordVoiceStandby({
+          voiceSessionId: sessionId,
+          providerSessionId: "old-call",
+          eventId: "old-standby",
+          standby: true,
+        });
+        const changes = runtime.ledger
+          .replay(sessionId, 0)
+          .events.filter((event) => event.type === "VoiceStandbyChanged");
+        expect(changes).toMatchObject(
+          [true, false].map((standby) => ({
+            connectionEpoch,
+            ingestionPolicy: "exclude",
+            source: "openai",
+            payload: { standby },
+          })),
+        );
         const [waiting, result] = instructions.split("When a result arrives:");
         expect(waiting).toContain("Acknowledge once");
         expect(waiting).toContain("A hum, a trailing thought or a quiet pause");
@@ -8105,7 +8184,9 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
       expect(cues).toHaveLength(connected ? 2 : 0);
       if (connected) expect(cues[0]?.content).toContain("hum");
       for (const cue of cues) {
-        expect(cue.delegation_id).toBe("first-lookup");
+        // A commentary append naming the delegation releases Live's hold on standby.
+        // Only the final answer may do that, including after sideband recovery.
+        expect(cue.delegation_id).toBeNull();
         expect(cue.content).toContain("quiet");
         expect(cue.content).not.toMatch(/\b(yes|no|none|zero|\d+|active|got it)\b/i);
       }
@@ -8118,12 +8199,25 @@ test.each(["connected", "count-only", "sideband-timeout", "ambiguous-send"])(
           start_ms: 500,
           end_ms: 800,
         });
+      if (scenario === "standby") push!({ type: "session.paused" });
       if (scenario === "sideband-timeout") disconnectSideband!();
       operatorReply(operator, "watch-result", summary);
       operatorFinish(operator, "watch-completed");
       operatorFinish(operator, "watch-completed");
       const callbackState = () =>
         runtime.ledger.delegationForTask(sessionId, admitted.taskId)?.callbackState;
+      if (scenario === "standby") {
+        // Even a reconnect cannot wake Live. Keep the result eligible until speech resumes.
+        await until(() => callbackState() === "eligible" || callbackState() === "sent");
+        await runtime.handleOpenAiSidebandReconnected({
+          voiceSessionId: sessionId,
+          providerSessionId: "local-voice-lookup",
+        });
+        expect(callbackState()).toBe("eligible");
+        expect(commentary()).toEqual(cues);
+        push!({ type: "session.resumed" });
+        push!({ type: "session.resumed" });
+      }
       if (scenario === "sideband-timeout") {
         await until(() => timedOut);
         expect(callbackState()).toBe("eligible");

@@ -10,6 +10,9 @@ const presentation = {
 
 describe("voice bubble presentation fencing", () => {
   test("accepts only the active lifecycle epoch", () => {
+    const standby = { ...presentation, activity: "standby" as const };
+    expect(parseVoiceBubblePresentation(standby, 3, true)).toEqual(standby);
+    expect(parseVoiceBubblePresentation(standby, 4, true)).toBeUndefined();
     expect(parseVoiceBubblePresentation(presentation, 3, true)).toEqual(presentation);
     expect(parseVoiceBubblePresentation(presentation, 4, true)).toBeUndefined();
     expect(parseVoiceBubblePresentation(presentation, 3, false)).toBeUndefined();

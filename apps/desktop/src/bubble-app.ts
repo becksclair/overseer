@@ -49,7 +49,8 @@ function scheduleRegions() {
 window.overseerBubble.onPresentation((presentation) => {
   const needsRegions = presentation.active && !active;
   active = presentation.active;
-  text.textContent = presentation.text || "Listening…";
+  text.textContent =
+    presentation.activity === "standby" ? "Standby" : presentation.text || "Listening…";
   orb.setAudioBands(presentation.audio);
   orb.setState({ phase: active ? "active" : "inactive", activity: presentation.activity });
   const snap = presentation.snapshot;

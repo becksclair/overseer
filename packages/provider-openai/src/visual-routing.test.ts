@@ -241,10 +241,10 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
 
     // Late delegation was closed immediately as visual-already-answered, NOT folded into operator work!
     const lateClose = socket.sent.find(
-      (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_late",
+      (m) => m.type === "session.commentary.append" && m.delegation_id === "del_vis_late",
     );
     expect(lateClose).toBeDefined();
-    expect(String(lateClose?.content)).toContain("screen inspection");
+    expect(String(lateClose?.content)).toContain("Do not repeat");
 
     // Completing operator task must NOT emit FOLDED for `del_vis_late`.
     await gateway.sendFunctionOutput({
@@ -254,10 +254,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
       output: { status: "completed", summary: "Tests passed." },
     });
     const foldedForLate = socket.sent.filter(
-      (m) =>
-        m.type === "session.thinking.append" &&
-        m.delegation_id === "del_vis_late" &&
-        String(m.content).includes("same work"),
+      (m) => m.delegation_id === "del_vis_late" && String(m.content).includes("same work"),
     );
     expect(foldedForLate).toHaveLength(0);
     gateway.closeAll();
@@ -402,7 +399,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(
       socket.sent.some(
         (event) =>
-          event.type === "session.thinking.append" &&
+          event.type === "session.commentary.append" &&
           JSON.stringify(event).includes("del_clear_open") &&
           JSON.stringify(event).includes("capture was cleared"),
       ),
@@ -444,7 +441,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     // Open delegation was closed with cleared note, and delayed answer is rejected.
     expect(
       socket.sent.some(
-        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_cleared_1",
+        (m) => m.type === "session.commentary.append" && m.delegation_id === "del_cleared_1",
       ),
     ).toBe(true);
     expect(
@@ -455,9 +452,51 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
         summary: "Cleared secret content should never be spoken.",
       }),
     ).toBe(false);
-    expect(socket.sent.some((m) => m.type === "session.commentary.append")).toBe(false);
+    expect(socket.sent.filter((m) => m.type === "session.commentary.append")).toMatchObject([
+      {
+        delegation_id: "del_cleared_1",
+        content: "The screen capture was cleared and is no longer active.",
+      },
+    ]);
+    expect(JSON.stringify(socket.sent)).not.toContain("Cleared secret content");
     gateway.closeAll();
   });
+
+  test.each([false, true])(
+    "standby holds a visual answer until wake unless cleared (clear=%s)",
+    async (clear) => {
+      const { gateway, socket, visualQuestions } = await setupCall();
+      try {
+        gateway.armVisualSnapshot({ voiceSessionId: "sess-vis", armedUntil: Date.now() + 10_000 });
+        socket.emit({
+          type: "session.input_transcript.delta",
+          event_id: "ask",
+          delta: "What do you see?",
+          start_ms: 100,
+          end_ms: 300,
+        });
+        await Bun.sleep(80);
+        expect(visualQuestions).toHaveLength(1);
+        const answers = () => socket.sent.filter((m) => m.type === "session.commentary.append");
+        socket.emit({ type: "session.paused", event_id: "sleep" });
+        expect(
+          gateway.deliverVisualAnswer({
+            voiceSessionId: "sess-vis",
+            providerSessionId: "live_vis_1",
+            turnId: visualQuestions[0]!.turnId,
+            summary: "Private screen result.",
+          }),
+        ).toBe(false);
+        expect(answers()).toBeEmpty();
+        if (clear) gateway.clearVisualSnapshot({ voiceSessionId: "sess-vis" });
+        socket.emit({ type: "session.resumed", event_id: "wake" });
+        socket.emit({ type: "session.resumed", event_id: "replay" });
+        expect(answers().map((m) => m.content)).toEqual(clear ? [] : ["Private screen result."]);
+      } finally {
+        gateway.closeAll();
+      }
+    },
+  );
 
   test("visual answer arriving during a transient sideband disconnect replays after reconnect", async () => {
     const sockets: FakeSocket[] = [];
@@ -598,7 +637,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(
       socket.sent.some(
         (m) =>
-          m.type === "session.thinking.append" &&
+          m.type === "session.commentary.append" &&
           m.delegation_id === "del_after_clear" &&
           String(m.content).includes("cleared"),
       ),
@@ -1457,7 +1496,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(errors).toHaveLength(1);
     expect(
       failSocket.sent.some(
-        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_fail",
+        (m) => m.type === "session.commentary.append" && m.delegation_id === "del_vis_fail",
       ),
     ).toBe(true);
     expect(
@@ -1531,7 +1570,7 @@ describe("OpenAiLiveGateway capture-armed visual routing (Phase 1a)", () => {
     expect(reconnectSockets.length).toBeGreaterThanOrEqual(2);
     expect(
       reconnectSockets[1]!.sent.some(
-        (m) => m.type === "session.thinking.append" && m.delegation_id === "del_vis_fail_reconn",
+        (m) => m.type === "session.commentary.append" && m.delegation_id === "del_vis_fail_reconn",
       ),
     ).toBe(true);
     reconnGw.closeAll();
