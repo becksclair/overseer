@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
+import { atDeadline } from "./test-support.ts";
 
 const group = "contactGroups/fixture-family";
 const members = ["people/c1", "people/c2", "people/c3", "people/c4", "people/c5"];
@@ -362,27 +363,49 @@ test("denies stale scope before token access and discards a late response", asyn
 });
 
 test("the same deadline bounds a stalled second request", async () => {
-  const started = performance.now();
+  const dispatched = Promise.withResolvers<void>();
+  const { read, requests } = fixture([
+    () => Response.json(groupReply()),
+    () => {
+      dispatched.resolve();
+      return new Promise<Response>(() => {});
+    },
+  ]);
   expect(
-    await lookUp([() => Response.json(groupReply()), () => new Promise<Response>(() => {})]),
+    await atDeadline(
+      5_000,
+      () => read.bind("Priya", () => true).invoke(googleContactsReadToolName, {}, call),
+      async () => {
+        await dispatched.promise;
+        return [requests[1]!.init.signal!];
+      },
+    ),
   ).toEqual(unavailable);
-  expect(performance.now() - started).toBeLessThan(7_000);
-}, 8_000);
+  expect(requests.map(({ url }) => url)).toEqual([groupUrl, batchUrl(members)]);
+});
 
 test("one deadline bounds a stalled token source that ignores cancellation", async () => {
   const requests: string[] = [];
+  const tokenSignal = Promise.withResolvers<AbortSignal>();
   const read = googleContactsRead(
     { groupResourceName: group },
     {
-      accessToken: () => new Promise(() => {}),
+      accessToken(signal) {
+        tokenSignal.resolve(signal);
+        return new Promise(() => {});
+      },
       async fetch(url) {
         requests.push(url);
         return Response.json(groupReply());
       },
     },
   );
-  expect(await read.bind("Priya", () => true).invoke(googleContactsReadToolName, {}, call)).toEqual(
-    unavailable,
-  );
+  expect(
+    await atDeadline(
+      5_000,
+      () => read.bind("Priya", () => true).invoke(googleContactsReadToolName, {}, call),
+      async () => [await tokenSignal.promise],
+    ),
+  ).toEqual(unavailable);
   expect(requests).toEqual([]);
-}, 8_000);
+});

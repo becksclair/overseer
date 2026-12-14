@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
+import { atDeadline } from "./test-support.ts";
 
 const core = "urn:ietf:params:jmap:core";
 const mail = "urn:ietf:params:jmap:mail";
@@ -243,15 +244,23 @@ test("denies invalid arguments and stale scope before token access, and discards
 
 test("one deadline bounds a stalled token source that ignores cancellation", async () => {
   const requests: string[] = [];
+  const tokenSignal = Promise.withResolvers<AbortSignal>();
   const read = fastmailRead(selection, {
-    accessToken: () => new Promise(() => {}),
+    accessToken(signal) {
+      tokenSignal.resolve(signal);
+      return new Promise(() => {});
+    },
     async fetch(url) {
       requests.push(url);
       return Response.json(session);
     },
   });
   expect(
-    await read.bind(() => true).invoke(fastmailReadToolName, { subject: "Synthetic" }, call),
+    await atDeadline(
+      5_000,
+      () => read.bind(() => true).invoke(fastmailReadToolName, { subject: "Synthetic" }, call),
+      async () => [await tokenSignal.promise],
+    ),
   ).toEqual(unavailable);
   expect(requests).toEqual([]);
-}, 8_000);
+});
