@@ -80,6 +80,12 @@ import {
   writeConnectionPreference,
 } from "./connection-preference.ts";
 import {
+  CLIENT_COMPUTER_USE_TYPE,
+  CLIENT_DESKTOP_SPEECH_TYPE,
+  validateClientComputerUseMessage,
+  validateClientDesktopSpeechMessage,
+} from "./main-runtime-computer-use.ts";
+import {
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   problemReportRequestSchema,
@@ -108,6 +114,7 @@ type PendingControlCommand = {
 type ControlSocketRecord = {
   socket: WebSocketClient;
   clientId: string;
+  ownedDesktop: boolean;
   pending: Map<string, PendingControlCommand>;
   identity?: DesktopControlIdentity;
   openaiDataChannelId?: number;
@@ -960,17 +967,20 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   if (geminiCoordinator.hasDifferentSession(event.sender.id, bootstrap.sessionId))
     closeGemini(event.sender.id);
   closeControl(event.sender.id);
+  const ownedDesktop = Boolean(
+    ownsDaemon &&
+    daemon &&
+    ownedRoute &&
+    event.senderFrame === event.sender.mainFrame &&
+    snapshotUiByWindow.has(event.sender.id),
+  );
   let socket;
   try {
     socket = new WebSocketClient(controlUrl(), {
       headers: {
         Authorization: `Bearer ${token}`,
         "X-Client-Id": bootstrap.clientId,
-        ...(ownsDaemon &&
-        daemon &&
-        ownedRoute &&
-        event.senderFrame === event.sender.mainFrame &&
-        snapshotUiByWindow.has(event.sender.id)
+        ...(ownedDesktop && daemon
           ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance }
           : {}),
         ...(bootstrap.provider === "openai"
@@ -989,6 +999,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   const record: ControlSocketRecord = {
     socket,
     clientId: bootstrap.clientId,
+    ownedDesktop,
     pending: new Map(),
     pendingGeminiSessionRaw: undefined,
   };
@@ -1331,12 +1342,35 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
   });
 });
 
+function sendControlFrame(socket: WebSocketClient, payload: unknown): Promise<ControlSendResult> {
+  return new Promise((resolve) => {
+    socket.send(JSON.stringify(payload), (error) => {
+      resolve(error ? { sent: false, reason: error.message } : { sent: true });
+    });
+  });
+}
+
 ipcMain.handle("control-send", (event, message) => {
   const record = controlSockets.get(event.sender.id);
   if (!record || record.socket.readyState !== WebSocketClient.OPEN)
     return { sent: false, reason: "control is disconnected" };
   const payload = JSON.stringify(message);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
+  if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
+    const validated = validateClientDesktopSpeechMessage(message, record.identity);
+    if (!validated.ok) return { sent: false, reason: validated.reason };
+    return sendControlFrame(record.socket, validated.payload);
+  }
+  if (message?.type === CLIENT_COMPUTER_USE_TYPE) {
+    const validated = validateClientComputerUseMessage(message, {
+      ownedDesktop: record.ownedDesktop,
+      isMainDesktopWindow:
+        event.senderFrame === event.sender.mainFrame && snapshotUiByWindow.has(event.sender.id),
+      identity: record.identity,
+    });
+    if (!validated.ok) return { sent: false, reason: validated.reason };
+    return sendControlFrame(record.socket, validated.payload);
+  }
   if (
     message?.type === "ClientAck" ||
     message?.type === "client.delivery.read" ||

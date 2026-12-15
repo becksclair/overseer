@@ -217,6 +217,13 @@
             <div id="reminder-pause-root" hidden></div>
             <div id="reminder-create-root" hidden></div>
             <div id="reminder-move-root" hidden></div>
+            <p id="computer-use-description" class="computer-use-tooltip" role="tooltip" hidden></p>
+            <span
+              id="computer-use-live"
+              class="computer-use-sr-only"
+              role="status"
+              aria-live="polite"
+            ></span>
             <form class="task-form" id="task-form">
               <div class="attachment-list" id="attachment-list" aria-live="polite"></div>
               <button
@@ -247,6 +254,32 @@
                   disabled
                 >
                   <span id="command-icon" aria-hidden="true"></span>
+                </button>
+                <button
+                  id="computer-use-toggle"
+                  class="icon-button icon-button--computer-use"
+                  type="button"
+                  aria-label="Computer Use: Off"
+                  aria-pressed="false"
+                  aria-describedby="computer-use-description"
+                  hidden
+                  disabled
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <rect x="2" y="3" width="20" height="14" rx="2" />
+                    <path d="M8 21h8M12 17v4" />
+                    <path d="M10 7.5l5.5 3-2.6.8-.9 2.7z" />
+                  </svg>
                 </button>
                 <span id="operator-picker-root"></span>
                 <button

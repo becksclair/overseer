@@ -1,0 +1,201 @@
+import { describe, expect, test } from "bun:test";
+import {
+  CLIENT_COMPUTER_USE_TYPE,
+  CLIENT_DESKTOP_SPEECH_TYPE,
+  validateClientComputerUseMessage,
+  validateClientDesktopSpeechMessage,
+} from "./main-runtime-computer-use.ts";
+
+describe("main-runtime control bridge validation", () => {
+  const identity = { sessionId: "session-1", connectionEpoch: 3 };
+
+  describe("client.computer-use", () => {
+    test("accepts valid enable/disable messages for owned local Mac desktop and strips extra fields", () => {
+      for (const enabled of [true, false]) {
+        const result = validateClientComputerUseMessage(
+          {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled,
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            extraField: "must-not-forward",
+          },
+          { ownedDesktop: true, isMainDesktopWindow: true, identity },
+        );
+        expect(result).toEqual({
+          ok: true,
+          payload: {
+            type: "client.computer-use",
+            enabled,
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+        });
+      }
+    });
+
+    test("rejects when not local app-owned desktop or not main desktop window", () => {
+      const validBody = {
+        type: CLIENT_COMPUTER_USE_TYPE,
+        enabled: true,
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+      };
+      expect(
+        validateClientComputerUseMessage(validBody, {
+          ownedDesktop: false,
+          isMainDesktopWindow: true,
+          identity,
+        }),
+      ).toEqual({ ok: false, reason: "Computer Use requires the local desktop app." });
+      expect(
+        validateClientComputerUseMessage(validBody, {
+          ownedDesktop: true,
+          isMainDesktopWindow: false,
+          identity,
+        }),
+      ).toEqual({ ok: false, reason: "Computer Use requires the local desktop app." });
+    });
+
+    test("rejects missing identity, mismatched session/epoch, or invalid types", () => {
+      const cases = [
+        {
+          message: {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled: true,
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+          current: undefined,
+        },
+        {
+          message: {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled: true,
+            sessionId: "session-other",
+            connectionEpoch: 3,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled: true,
+            sessionId: "session-1",
+            connectionEpoch: 2,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled: "true",
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_COMPUTER_USE_TYPE,
+            enabled: true,
+            sessionId: "session-1",
+            connectionEpoch: 0,
+          },
+          current: { sessionId: "session-1", connectionEpoch: 0 },
+        },
+      ];
+      for (const { message, current } of cases) {
+        expect(
+          validateClientComputerUseMessage(message, {
+            ownedDesktop: true,
+            isMainDesktopWindow: true,
+            identity: current,
+          }),
+        ).toEqual({ ok: false, reason: "Computer Use toggle is stale" });
+      }
+    });
+  });
+
+  describe("client.desktop-speech", () => {
+    test("accepts start and end speech edges matching identity and strips extras", () => {
+      for (const phase of ["start", "end"] as const) {
+        const result = validateClientDesktopSpeechMessage(
+          {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase,
+            sessionId: identity.sessionId,
+            connectionEpoch: identity.connectionEpoch,
+            injected: 123,
+          },
+          identity,
+        );
+        expect(result).toEqual({
+          ok: true,
+          payload: {
+            type: "client.desktop-speech",
+            phase,
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+        });
+      }
+    });
+
+    test("fails closed with 'speech edge is stale' when identity, epoch, session, or phase is invalid", () => {
+      const invalidCases = [
+        {
+          message: {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase: "start",
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+          current: undefined,
+        },
+        {
+          message: {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase: "start",
+            sessionId: "session-2",
+            connectionEpoch: 3,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase: "end",
+            sessionId: "session-1",
+            connectionEpoch: 4,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase: "middle",
+            sessionId: "session-1",
+            connectionEpoch: 3,
+          },
+          current: identity,
+        },
+        {
+          message: {
+            type: CLIENT_DESKTOP_SPEECH_TYPE,
+            phase: "start",
+            sessionId: "session-1",
+            connectionEpoch: 3.5,
+          },
+          current: identity,
+        },
+      ];
+      for (const { message, current } of invalidCases) {
+        expect(validateClientDesktopSpeechMessage(message, current)).toEqual({
+          ok: false,
+          reason: "speech edge is stale",
+        });
+      }
+    });
+  });
+});

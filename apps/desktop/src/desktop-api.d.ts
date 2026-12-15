@@ -114,6 +114,7 @@ interface Window {
       retry(clientId: string, deletionOperationId: string): Promise<SettingsResponse>;
     };
     localCommands: boolean;
+    localComputerUse: boolean;
     commands: {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;
