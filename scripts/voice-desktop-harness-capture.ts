@@ -388,6 +388,20 @@ export function clientCapture() {
       clock.push(...drained.clock);
       playout.push(...drained.playout);
     },
+    /**
+     * When everything arrived, with no audio: what `finish` judged the pauses by. Buffers and
+     * clock readings are on the page's clock; the playout readings start with epoch milliseconds.
+     */
+    timing: () => ({
+      startAt: last?.startAt ?? null,
+      endAt: last?.endAt ?? null,
+      bufferFields: ["taken", "samples", "read"],
+      buffers,
+      clockFields: ["wall", "page"],
+      clock,
+      playoutFields: ["wall", "played", "concealed", "removed", "inserted", "badPackets"],
+      playout,
+    }),
     /** `callEndedAt`, in epoch milliseconds, is when both sides may stop. */
     finish(callEndedAt?: number): ClientRecording {
       const miss = (problem: string, rest: Partial<ClientRecording> = {}): ClientRecording => ({
@@ -665,45 +679,70 @@ const NOISE_MATCH = 0.95;
 /**
  * The caller's pauses, judged by the noise between the words. Played from a loop, it comes back
  * exactly one period later if nothing was lost in between, and early by what was lost if anything
- * was. That holds only while less than a period can be missing. Under speech it cannot be read, so
- * the nearest quiet moments on either side decide for every pause between them.
+ * was. That holds only while less than a period can be missing. Speech hides the noise, and so does
+ * the end of a word, which is quiet too. So this looks on from each pause until two quiet moments
+ * around it do compare, and they decide for every pause between them.
  */
 function judgeByNoise(shifts: readonly Shift[], source: Int16Array): Verdict[] {
-  const quiet: boolean[] = [];
   const step = NOISE_WINDOW / 2;
-  const isQuiet = (start: number) =>
-    (quiet[start / step] ??= source
-      .subarray(start, start + NOISE_WINDOW)
-      .every((sample) => Math.abs(sample) <= NOISE_PEAK));
-  /** How long the track was held up between two samples, as far as it matters. */
-  const heldBetween = (from: number, to: number, near: number) => {
-    let sum = 0;
-    for (let at = near; at >= 0 && shifts[at]!.index > from && sum < 1_000; at -= 1)
-      sum += shifts[at]!.ms;
-    for (let at = near + 1; at < shifts.length && shifts[at]!.index < to && sum < 1_000; at += 1)
-      sum += shifts[at]!.ms;
-    return sum;
+  const isQuiet = remember((start) =>
+    source.subarray(start, start + NOISE_WINDOW).every((sample) => Math.abs(sample) <= NOISE_PEAK),
+  );
+  /** How long the track was held up before each pause, and in all. */
+  const heldMs = [0];
+  for (const { ms } of shifts) heldMs.push(heldMs.at(-1)! + ms);
+  /** How many pauses come before a sample. */
+  const pausesBefore = (index: number) => {
+    let [low, high] = [0, shifts.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (shifts[middle]!.index < index) low = middle + 1;
+      else high = middle;
+    }
+    return low;
   };
-  return shifts.map(({ index }, position) => {
+
+  /** What two windows so many periods apart say about the pauses between them. */
+  const compared = Array.from({ length: 31 }, (_, periods) =>
+    remember((after) => {
+      const before = after - periods * NOISE_PERIOD;
+      const held = heldMs[pausesBefore(after + NOISE_WINDOW)]! - heldMs[pausesBefore(before)]!;
+      return held < 1_000 - SHIFT_MS ? lostBetween(source, before, after, held) : undefined;
+    }),
+  );
+
+  return shifts.map(({ index }) => {
     const last = Math.min(source.length - NOISE_WINDOW, index + 30 * RATE);
     for (let after = Math.ceil(index / step) * step; after <= last; after += step) {
-      const behind = after - index + NOISE_WINDOW;
-      let before = after - Math.ceil(behind / NOISE_PERIOD) * NOISE_PERIOD;
-      if (before < 0) break;
       if (!isQuiet(after)) continue;
-      while (before >= 0 && !isQuiet(before)) before -= NOISE_PERIOD;
-      if (before < 0) continue;
-      const heldMs = heldBetween(before, after + NOISE_WINDOW, position);
-      if (heldMs >= 1_000 - SHIFT_MS) return "unproven";
-      if (alike(source, before, after) >= NOISE_MATCH) return "present";
-      // Tracks lose whole buffers.
-      const limitMs = Math.min(heldMs + BUFFER_MS, (index - before - NOISE_WINDOW) / 16);
-      for (let lostMs = BUFFER_MS; lostMs <= limitMs; lostMs += BUFFER_MS)
-        if (alike(source, before + lostMs * 16, after) >= NOISE_MATCH) return "lost";
-      return "unproven";
+      let periods = Math.ceil((after - index + NOISE_WINDOW) / NOISE_PERIOD);
+      const before = () => after - periods * NOISE_PERIOD;
+      while (periods < compared.length && before() >= 0 && !isQuiet(before())) periods += 1;
+      if (periods >= compared.length || before() < 0) continue;
+      const lostMs = compared[periods]!(after);
+      if (lostMs === 0) return "present";
+      // What matched must itself lie before the pause.
+      if (lostMs !== undefined && before() + lostMs * 16 + NOISE_WINDOW <= index) return "lost";
     }
     return "unproven";
   });
+}
+
+/** How much is missing between two windows of the noise, or undefined if they do not compare. */
+function lostBetween(source: Int16Array, before: number, after: number, heldMs: number) {
+  // Tracks lose whole buffers, and no more than they were held up for.
+  for (let lostMs = 0; lostMs <= heldMs + BUFFER_MS; lostMs += BUFFER_MS)
+    if (alike(source, before + lostMs * 16, after) >= NOISE_MATCH) return lostMs;
+  return undefined;
+}
+
+/** Keeps each answer, since many pauses ask about the same moments. */
+function remember<T>(answer: (at: number) => T): (at: number) => T {
+  const known = new Map<number, T>();
+  return (at) => {
+    if (!known.has(at)) known.set(at, answer(at));
+    return known.get(at)!;
+  };
 }
 
 /** The correlation of two windows: 1 for the same noise, near 0 for any other. */
@@ -718,10 +757,16 @@ function alike(source: Int16Array, one: number, other: number) {
   return first && second ? both / Math.sqrt(first * second) : 0;
 }
 
+/** The count and the track are read up to a buffer apart, but not in every one of this many. */
+const READINGS = 10;
+/** About three seconds of them: longer than a stall upsets the count. */
+const SETTLED_READINGS = 32;
+
 /**
- * The assistant's pauses, judged by WebRTC's own count of what it played. If that and what the track
- * delivered grow by the same amount across a pause, everything played is in the recording. Packets
- * lost or thrown away around it leave the pause unproven, for what they held was never played.
+ * The assistant's pauses, judged by WebRTC's own count of what it played. Where the track delivered
+ * less than that, audio is missing from the recording. In a stall the count can run ahead for a
+ * while, but a loss is never made up, so only a shortfall that lasts is one. Packets lost or thrown
+ * away around a pause leave it unproven, for what they held was never played.
  */
 function judgeByPlayout(
   shifts: readonly Shift[],
@@ -733,21 +778,34 @@ function judgeByPlayout(
   const readings = playout.map(([at, played, , , , badPackets]) => {
     for (; next < buffers.length && buffers[next]![0] <= at; next += 1)
       delivered += buffers[next]![1];
-    return { aheadMs: played - delivered / 16, delivered, badPackets };
+    return { shortMs: played - delivered / 16, delivered, badPackets };
   });
-  // The two are read up to a buffer apart, so one reading can be short by one. The most of ten is not.
-  const ahead = (some: typeof readings) => Math.max(...some.map(({ aheadMs }) => aheadMs));
+  /** The least that is missing at any time in these readings. */
+  const missing = (some: typeof readings) =>
+    least(
+      some
+        .slice(READINGS - 1)
+        .map((_, from) =>
+          Math.max(...some.slice(from, from + READINGS).map((each) => each.shortMs)),
+        ),
+    );
   let split = 0;
-  return shifts.map(({ index }) => {
+  const verdicts = shifts.map(({ index }): Verdict => {
     while (split < readings.length && readings[split]!.delivered <= index) split += 1;
-    if (split < 10 || readings.length - split < 10) return "unproven";
-    const [before, after] = [readings.slice(split - 10, split), readings.slice(split, split + 10)];
-    const lostMs = ahead(after) - ahead(before);
+    if (split < READINGS || readings.length - split < READINGS) return "unproven";
+    const before = readings.slice(Math.max(0, split - SETTLED_READINGS), split);
+    const after = readings.slice(split, split + SETTLED_READINGS);
+    const lostMs = missing(after) - missing(before);
     if (lostMs >= SHIFT_MS) return "lost";
-    return lostMs > -SHIFT_MS && after.at(-1)!.badPackets === before[0]!.badPackets
+    return lostMs > -SHIFT_MS &&
+      after[READINGS - 1]!.badPackets === before.at(-READINGS)!.badPackets
       ? "present"
       : "unproven";
   });
+  // The whole call has the last word: if it is short and no pause is to blame, none is cleared.
+  const inAll =
+    missing(readings.slice(-SETTLED_READINGS)) - missing(readings.slice(0, SETTLED_READINGS));
+  return inAll < SHIFT_MS || verdicts.includes("lost") ? verdicts : verdicts.map(() => "unproven");
 }
 
 function playoutTotals(playout: readonly Playout[]) {

@@ -28,8 +28,8 @@
  *
  * Writes report.json, recording.wav (partner left, Kate right, as sent and received in the app,
  * from report.audioStartMs on, silent where nothing came), recording.m4a (both mixed),
- * recording-provider.wav (the provider's copy), desktop-trace.jsonl and a filtered daemon.log to
- * the evidence folder.
+ * recording-provider.wav (the provider's copy), capture-timing.json (when each buffer arrived),
+ * desktop-trace.jsonl and a filtered daemon.log to the evidence folder.
  *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -71,6 +71,7 @@ import {
   assertGuest,
   cueListener,
   CUES,
+  deltaTimes,
   fillScene,
   holdsImage,
   ledgerEvidence,
@@ -233,6 +234,11 @@ function reportCapture(report: Record<string, unknown>, heard: ClientRecording) 
     report.recordingError = `The recording is not whole: ${heard.interruption}`;
 }
 
+const saveTiming = (capture: ReturnType<typeof clientCapture>, evidence: string) =>
+  writeFile(join(evidence, "capture-timing.json"), `${JSON.stringify(capture.timing())}\n`, {
+    mode: 0o600,
+  });
+
 /** Keeps the stereo recording and a mix of it, and returns when each side was heard. */
 async function saveRecording(
   report: Record<string, unknown>,
@@ -312,6 +318,7 @@ async function rehearse() {
       { at: connectedAt, name: "call.connected" },
       { at: endedAt, name: "call.ended" },
     ];
+    await saveTiming(capture, evidence);
     const heard = capture.finish(endedAt);
     reportCapture(report, heard);
     if (!heard.wav) throw new Error(heard.problem);
@@ -644,6 +651,7 @@ async function main() {
         if (path) providerCopy = await readFile(path);
       });
     await collect("recording", async () => {
+      await saveTiming(capture, selected.evidence);
       const heard = capture.finish(markers.find(({ name }) => name === "call.ended")?.at);
       reportCapture(report, heard);
       // The provider's copy has the voices but not when they were heard, so it has no start time.
@@ -707,6 +715,7 @@ async function main() {
   report.markers = markers;
   report.voiceStartMs = events[0]?.at ?? null;
   report.voiceEvents = utterances(events);
+  report.deltaTimes = deltaTimes(events);
   const results = outcomes.map(({ name, optional, check }) => ({
     name,
     optional,

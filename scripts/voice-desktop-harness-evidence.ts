@@ -311,6 +311,17 @@ export function utterances(events: readonly PageEvent[]): UtteranceEvent[] {
   return kept;
 }
 
+/**
+ * When each piece of transcript arrived, in epoch milliseconds, and how long it was, by event type.
+ * `utterances` joins the pieces, which hides the pauses between them. None of the words are kept.
+ */
+export function deltaTimes(events: readonly PageEvent[]) {
+  const times: Record<string, Array<[at: number, characters: number]>> = {};
+  for (const { at, type, transcript } of events)
+    if (transcript !== undefined) (times[type] ??= []).push([at, transcript.length]);
+  return times;
+}
+
 /** The numbers of a usage report, and nothing else it may carry. */
 export function usageNumbers(usage: unknown): Record<string, number> {
   if (!isRecord(usage)) return {};

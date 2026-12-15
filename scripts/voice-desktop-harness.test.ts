@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   assertGuest,
   cueListener,
+  deltaTimes,
   CUES,
   fillScene,
   holdsImage,
@@ -358,10 +359,66 @@ describe("the recording made in the page", () => {
     ]);
   });
 
-  test("a pause in the first second has nothing before it to be judged by", () => {
-    const early = finish([drained({ caller: side(1_000, 2_000, heldUp([500, 20])) })]);
-    expect(early.pauses!.caller).toEqual([{ startMs: 500, ms: 20, samples: "unproven" }]);
+  test("a pause at the very start has nothing before it to be judged by", () => {
+    const early = finish([drained({ caller: side(1_000, 2_000, heldUp([50, 20])) })]);
+    expect(early.pauses!.caller).toEqual([{ startMs: 50, ms: 20, samples: "unproven" }]);
     expect(early.interruption).toContain("the caller's side is missing up to 20 ms");
+  });
+
+  /** Joe 3: the end of a word is quiet too, and hides the noise for a while after it. */
+  const fading = (each: Side, from: number, to: number): Side => {
+    const samples = new Int16Array(new Uint8Array(Buffer.from(each.pcm, "base64")).buffer);
+    for (let at = from * 16; at < to * 16; at += 1) samples[at]! += at % 80 < 40 ? 25 : -25;
+    return { ...each, pcm: Buffer.from(samples.buffer).toString("base64") };
+  };
+
+  test("the end of a word does not stop the caller's pause from being judged", () => {
+    const heldUnderSpeech = fading(side(1_000, 2_000, heldUp([1_500, 20])), 2_000, 2_600);
+    const whole = finish([drained({ caller: heldUnderSpeech })]);
+    expect(whole.pauses!.caller).toEqual([{ startMs: 1_500, ms: 20, samples: "present" }]);
+    expect(whole.interruption).toBeUndefined();
+    // With a buffer gone, the same quiet moments show the loss.
+    const cut = fading(side(1_000, 2_000, dropped(1_500, 1_510)), 2_000, 2_600);
+    const short = finish([drained({ caller: cut })]);
+    expect(short.pauses!.caller).toEqual([{ startMs: 1_500, ms: 10, samples: "lost" }]);
+    expect(short.interruption).toContain("the caller's side lost audio");
+  });
+
+  /** WebRTC's count running ahead or behind for a while, as readings in a stall do. */
+  const counting = (playout: Drained["playout"], from: number, to: number, ms: number) =>
+    playout.map(([at, played, ...rest]): Drained["playout"][number] => [
+      at,
+      at - wall >= from && at - wall < to ? played + ms : played,
+      ...rest,
+    ]);
+
+  test("only a shortfall that lasts is a loss on the assistant's side", () => {
+    // Joe 3: the count ran ahead for half a second after a long pause, then came back.
+    const taken = heldUp([2_500, 20], [2_700, 10], [3_300, 10]);
+    const assistant = side(2_500, 4_000, taken);
+    const ahead = counting(playoutOf(taken), 2_500, 3_300, 10);
+    const whole = finish([drained({ assistant, playout: ahead })]);
+    expect(whole.pauses!.assistant.map(({ samples }) => samples)).toEqual([
+      "present",
+      "present",
+      "present",
+    ]);
+    expect(whole.interruption).toBeUndefined();
+
+    // A real loss under the same readings never comes back.
+    const without = side(2_500, 4_000, dropped(2_700, 2_710));
+    const short = finish([
+      drained({ assistant: without, playout: counting(playoutOf(), 2_500, 3_300, 10) }),
+    ]);
+    expect(short.pauses!.assistant).toEqual([{ startMs: 2_700, ms: 10, samples: "lost" }]);
+  });
+
+  test("a loss that the readings around it hide still shows over the whole call", () => {
+    const assistant = side(2_500, 4_000, dropped(2_000, 2_010));
+    const behind = counting(playoutOf(), 2_000, 3_500, -10);
+    const result = finish([drained({ assistant, playout: behind })]);
+    expect(result.pauses!.assistant).toEqual([{ startMs: 2_000, ms: 10, samples: "unproven" }]);
+    expect(result.interruption).toContain("no proof that nothing was lost");
   });
 
   test("a pause with nothing to judge it by counts as missing audio", () => {
@@ -459,6 +516,18 @@ describe("the recording made in the page", () => {
     }
   });
 
+  test("keeps when every buffer arrived, and no audio", () => {
+    const capture = clientCapture();
+    capture.add(drained());
+    const kept = capture.timing();
+    expect(kept).toMatchObject({ startAt: 500, endAt: 6_500 });
+    expect(kept.buffers.caller[1]).toEqual([510, 160, 513]);
+    expect(kept.buffers.assistant).toHaveLength(600);
+    expect(kept.clock[1]).toEqual([wall + 250, 750]);
+    expect(kept.playout[1]).toEqual([wall + 93, 100, 0, 0, 0, 0]);
+    expect(JSON.stringify(kept)).not.toContain(drained().caller.pcm.slice(0, 40));
+  });
+
   test("says when the page itself stalled", () => {
     const stalled = drained();
     stalled.clock.splice(10, 3);
@@ -525,6 +594,23 @@ const said = (after: number, transcript: string, type = "session.output_transcri
 });
 
 describe("what is kept", () => {
+  test("keeps when each piece of transcript arrived, without the words", () => {
+    const type = "session.output_transcript.delta";
+    const times = deltaTimes([
+      { at: 1_000, type, transcript: "Hello" },
+      { at: 1_040, type: "session.usage.updated" },
+      { at: 1_350, type, transcript: " there" },
+      { at: 1_400, type: `partner.${type}`, transcript: "Hi" },
+    ]);
+    expect(times).toEqual({
+      [type]: [
+        [1_000, 5],
+        [1_350, 6],
+      ],
+      [`partner.${type}`]: [[1_400, 2]],
+    });
+  });
+
   test("transcript pieces become utterances that voice:transcript reads the same", () => {
     const events = [
       { at: 5_000, type: "session.started" },
