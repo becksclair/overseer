@@ -1,0 +1,188 @@
+import Capacitor
+import Foundation
+
+/// A control connection belongs to exactly one selected thread.
+@MainActor final class Control {
+  private static let commands: Set<String> = [
+    "ClientAck", "TaskSteer", "TaskCancel", "ApprovalRespond", "DraftRespond", "DraftEdit",
+    "QuestionRespond",
+    "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
+    "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
+    "client.command.lookup",
+    "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call",
+  ]
+
+  private weak var plugin: CAPPlugin?
+  private var socket: URLSessionWebSocketTask?
+  private var runner: Task<Void, Never>?
+  private let request: URLRequest
+  private let sessionId: String
+  private let provider: String
+  private var callId: String?
+  private let name: String
+  private var cursor: Int
+  private var epoch = 0
+  private var established = false
+  private var ready = false
+  private var receivedSession = false
+  private var refused = false
+
+  init(_ plugin: CAPPlugin, _ device: Enrollment, _ call: CAPPluginCall) throws {
+    self.plugin = plugin
+    sessionId = try call.required("sessionId")
+    provider = try call.required("provider")
+    callId = call.getString("voiceCallId")
+    name = device.displayName
+    cursor = call.getInt("afterSequence") ?? 0
+    guard ["openai", "gemini"].contains(provider), cursor >= 0 else {
+      throw DeviceError("Invalid control session")
+    }
+    var request = try device.request("/v1/control", socket: true)
+    if provider == "openai" { request.setValue("4", forHTTPHeaderField: "X-Overseer-OpenAI-Dcid") }
+    self.request = request
+  }
+
+  func owns(_ call: CAPPluginCall) -> Bool {
+    ready && call.getString("sessionId") == sessionId && call.getInt("connectionEpoch") == epoch
+      && (call.methodName != "createOpenAiCall"
+        || (callId != nil && call.getString("voiceCallId") == callId))
+  }
+
+  // Keep the thread (including reconnects) but never resume an ended voice call.
+  func releaseVoice() -> Bool {
+    guard established, runner != nil else { return false }
+    callId = nil
+    return true
+  }
+
+  func close() {
+    runner?.cancel()
+    runner = nil
+    socket?.cancel(with: .normalClosure, reason: nil)
+    socket = nil
+    ready = false
+  }
+
+  func start(_ mode: String) throws {
+    guard mode == "start" || mode == "resume" else { throw DeviceError("Invalid session mode") }
+    runner = Task {
+      var delay = 1
+      while !Task.isCancelled {
+        let current = DeviceAPI.session.webSocketTask(with: request)
+        current.maximumMessageSize = 4 * 1024 * 1024
+        socket = current
+        ready = false
+        receivedSession = false
+        if established {
+          plugin?.notifyListeners(
+            "controlStatus",
+            data: [
+              "state": "reconnecting", "sessionId": sessionId,
+              "provider": provider, "afterSequence": cursor,
+            ])
+        }
+        current.resume()
+        let watchdog = Task {
+          try await Task.sleep(for: .seconds(7))
+          if !ready {
+            current.cancel()
+            return
+          }
+          while !Task.isCancelled {
+            try await Task.sleep(for: .seconds(10))
+            current.sendPing { error in if error != nil { current.cancel() } }
+          }
+        }
+        do {
+          var first: [String: Any] = [
+            "type": established ? "resume" : mode,
+            "owner": "android", "sessionId": sessionId, "provider": provider,
+            "afterSequence": cursor,
+            "actionApprovalCards": 1, "draftCards": 1,
+            "callDevice": ["kind": "ipad", "name": name],
+          ]
+          if let callId {
+            first["voiceCallId"] = callId
+          } else if provider == "gemini" {
+            first["voiceCallId"] = NSNull()
+          }
+          let data = try JSONSerialization.data(withJSONObject: first)
+          try await current.send(.string(String(decoding: data, as: UTF8.self)))
+          try Task.checkCancellation()
+          plugin?.notifyListeners("controlStatus", data: ["state": "connected"])
+          while !Task.isCancelled {
+            let frame = try await current.receive()
+            try Task.checkCancellation()
+            guard case .string(let text) = frame else {
+              throw DeviceError("Unexpected control frame")
+            }
+            try receive(text)
+          }
+        } catch {
+          current.cancel()
+        }
+        watchdog.cancel()
+        guard !Task.isCancelled else { return }
+        socket = nil
+        let status = (current.response as? HTTPURLResponse)?.statusCode ?? 0
+        let code = current.closeCode.rawValue
+        let terminal = refused || [4003, 1008, 1009].contains(code) || [401, 403].contains(status)
+        plugin?.notifyListeners(
+          "controlStatus", data: ["state": "closed", "terminal": terminal, "code": code])
+        guard established && !terminal else {
+          established = false
+          return
+        }
+        if ready { delay = 1 }
+        ready = false
+        try? await Task.sleep(for: .seconds(delay))
+        delay = min(16, 2 * delay)
+      }
+    }
+  }
+
+  private func receive(_ text: String) throws {
+    guard let value = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+      let type = value["type"] as? String
+    else { throw DeviceError("Invalid message") }
+    if type == "session" {
+      guard value["sessionId"] as? String == sessionId, value["owner"] as? String == "android",
+        value["provider"] as? String == provider, let next = value["connectionEpoch"] as? Int,
+        next > epoch
+      else {
+        refused = true
+        throw DeviceError("Session changed")
+      }
+      epoch = next
+      receivedSession = true
+    } else if type == "event", let event = value["event"] as? [String: Any],
+      event["type"] as? String == "SessionReady", receivedSession, value["replay"] as? Bool != true,
+      event["sessionId"] as? String == sessionId, event["connectionEpoch"] as? Int == epoch
+    {
+      ready = true
+      established = true
+    } else if type == "error" && !ready {
+      refused = true
+    }
+    plugin?.notifyListeners("controlMessage", data: ["message": text])
+    if refused { throw DeviceError("Session refused") }
+  }
+
+  func send(_ text: String) async throws {
+    guard let socket, receivedSession, text.utf8.count <= 4 * 1024 * 1024,
+      let value = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+      let type = value["type"] as? String, Self.commands.contains(type)
+    else {
+      throw DeviceError("Control is unavailable")
+    }
+    try await socket.send(.string(text))
+    guard socket === self.socket else { throw DeviceError("Control session changed") }
+    // Only advance after the renderer acknowledges applying an event.
+    if type == "ClientAck", value["sessionId"] as? String == sessionId,
+      value["connectionEpoch"] as? Int == epoch, let payload = value["payload"] as? [String: Any],
+      let sequence = payload["throughSequence"] as? Int
+    {
+      cursor = max(cursor, sequence)
+    }
+  }
+}

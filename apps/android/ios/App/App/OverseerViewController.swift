@@ -1,0 +1,314 @@
+import AVFoundation
+import Capacitor
+import WebKit
+
+final class OverseerViewController: CAPBridgeViewController {
+  private let audio = CallAudio()
+  private let media = VoicePeer()
+  private let device = DevicePlugin()
+
+  override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+  override func capacitorDidLoad() {
+    // Capacitor installs its handler on all frames. Chat artifacts run in child frames.
+    if let webView {
+      let controller = webView.configuration.userContentController
+      controller.removeScriptMessageHandler(forName: "bridge")
+      if let handler = webView.navigationDelegate as? WKScriptMessageHandler,
+        let origin = bridge?.config.localURL
+      {
+        controller.add(AppMessages(handler, origin), name: "bridge")
+      }
+    }
+    bridge?.registerPluginInstance(device)
+    bridge?.registerPluginInstance(audio)
+    bridge?.registerPluginInstance(media)
+    device.audio = audio
+    media.audio = audio
+  }
+
+  override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration)
+    -> WKWebViewConfiguration
+  {
+    let config = super.webViewConfiguration(for: instanceConfiguration)
+    config.setURLSchemeHandler(Assets(), forURLScheme: "overseer-asset")
+    return config
+  }
+
+  func background() {
+    device.foreground = false
+    if audio.id == nil { device.suspend() }
+  }
+
+  func foreground() {
+    device.foreground = true
+    device.notifyListeners("foregroundReady", data: ["resuming": audio.id != nil])
+  }
+}
+
+private final class AppMessages: NSObject, WKScriptMessageHandler {
+  private weak var handler: WKScriptMessageHandler?
+  private let origin: URL
+
+  init(_ handler: WKScriptMessageHandler, _ origin: URL) {
+    self.handler = handler
+    self.origin = origin
+  }
+
+  func userContentController(
+    _ controller: WKUserContentController, didReceive message: WKScriptMessage
+  ) {
+    guard message.frameInfo.isMainFrame, let url = message.frameInfo.request.url,
+      url.scheme == origin.scheme, url.host == origin.host, url.port == origin.port
+    else { return }
+    handler?.userContentController(controller, didReceive: message)
+  }
+}
+
+/// Asset URLs are separate from the app origin. No bearer token enters the document.
+private final class Assets: NSObject, WKURLSchemeHandler {
+  private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+  func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+    let key = ObjectIdentifier(task)
+    tasks[key] = Task { @MainActor in
+      defer { tasks[key] = nil }
+      do {
+        guard let device = try Enrollment.load(), let url = task.request.url,
+          url.host == "chat", url.pathComponents.count == 3
+        else { throw URLError(.badURL) }
+        let request = try DeviceAPI.asset(
+          device, sessionId: url.pathComponents[1], id: url.pathComponents[2])
+        let (data, response) = try await DeviceAPI.perform(request)
+        guard !Task.isCancelled else { return }
+        guard let type = response.value(forHTTPHeaderField: "Content-Type") else {
+          throw URLError(.badServerResponse)
+        }
+        var headers = [
+          "Content-Type": type, "Content-Length": String(data.count),
+          "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        ]
+        if let policy = response.value(forHTTPHeaderField: "Content-Security-Policy"),
+          !policy.isEmpty
+        {
+          headers["Content-Security-Policy"] = policy
+        } else if response.mimeType == "text/html" {
+          throw URLError(.badServerResponse)
+        }
+        guard
+          let asset = HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil, headerFields: headers)
+        else { throw URLError(.badServerResponse) }
+        task.didReceive(asset)
+        task.didReceive(data)
+        task.didFinish()
+      } catch {
+        if !Task.isCancelled { task.didFailWithError(URLError(.cannotLoadFromNetwork)) }
+      }
+    }
+  }
+
+  func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+    tasks.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+  }
+}
+
+func methods(_ names: [String]) -> [CAPPluginMethod] {
+  names.map { CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise) }
+}
+
+@objc(DevicePlugin)
+final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
+  let identifier = "DevicePlugin"
+  let jsName = "SecureCredential"
+  let pluginMethods = methods([
+    "status", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
+    "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
+    "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
+    "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
+    "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "getReminders",
+    "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
+    "createGeminiEphemeralToken", "uploadChatAttachment",
+  ])
+  weak var audio: CallAudio?
+  @MainActor var foreground = true
+  @MainActor private var control: Control?
+  @MainActor private let scanner = PairingScanner()
+
+  @MainActor func suspend() {
+    control?.close()
+    control = nil
+    notifyListeners("foregroundLost", data: [:])
+  }
+
+  @objc func status(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        let device = try Enrollment.load()
+        call.resolve(device?.status ?? ["enrolled": false])
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func scanEnrollment(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let parent = bridge?.viewController else { throw DeviceError("Camera unavailable") }
+        try await scanner.show(from: parent) { value in
+          guard let value else {
+            call.reject("Cancelled", "CANCELLED")
+            return
+          }
+          Task {
+            do { call.resolve(try await Enrollment.pair(Data(value.utf8)).status) } catch {
+              call.fail(error)
+            }
+          }
+        }
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func revoke(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        if let device = try Enrollment.load() {
+          var request = try device.request("/v1/android/devices/self")
+          request.httpMethod = "DELETE"
+          do { _ = try await DeviceAPI.perform(request) } catch let error as DeviceError
+            where error.code == "HTTP_401"
+          {}
+          control?.close()
+          control = nil
+          try Enrollment.remove()
+        }
+        call.resolve(["revoked": true])
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc override func checkPermissions(_ call: CAPPluginCall) {
+    let permission = AVAudioApplication.shared.recordPermission
+    call.resolve([
+      "microphone": permission == .granted ? "granted" : permission == .denied ? "denied" : "prompt"
+    ])
+  }
+
+  @objc override func requestPermissions(_ call: CAPPluginCall) {
+    AVAudioApplication.requestRecordPermission { allowed in
+      call.resolve(["microphone": allowed ? "granted" : "denied"])
+    }
+  }
+
+  @objc func connectControl(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let device = try Enrollment.load() else {
+          throw DeviceError("Enroll this iPad first")
+        }
+        let next = try Control(self, device, call)
+        control?.close()
+        control = next
+        try next.start(call.required("mode"))
+        call.resolve(["state": "connecting"])
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func disconnectControl(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      if call.getBool("afterVoice") == true, foreground, control?.releaseVoice() == true {
+        call.resolve(["closed": false])
+        return
+      }
+      control?.close()
+      control = nil
+      call.resolve(["closed": true])
+    }
+  }
+
+  @objc func sendControl(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let control else { throw DeviceError("No control session") }
+        try await control.send(call.required("message"))
+        call.resolve(["sent": true])
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func saveChatAsset(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let device = try Enrollment.load(), let parent = bridge?.viewController else {
+          throw DeviceError("No enrolled device")
+        }
+        let request = try DeviceAPI.asset(
+          device, sessionId: call.required("sessionId"), id: call.required("assetId"))
+        let (data, _) = try await DeviceAPI.perform(request)
+        let name = (try call.required("filename") as NSString).lastPathComponent
+        guard !["", "/", ".", ".."].contains(name) else { throw DeviceError("Invalid filename") }
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appending(path: name)
+        try data.write(to: file)
+        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = parent.view
+        sheet.popoverPresentationController?.sourceRect = CGRect(
+          origin: parent.view.center, size: .zero)
+        sheet.completionWithItemsHandler = { _, _, _, _ in
+          try? FileManager.default.removeItem(at: folder)
+        }
+        parent.present(sheet, animated: true)
+        call.resolve()
+      } catch { call.fail(error) }
+    }
+  }
+
+  private func execute(_ call: CAPPluginCall) {
+    Task { @MainActor in
+      do {
+        guard let device = try Enrollment.load() else {
+          throw DeviceError("Enroll this iPad first")
+        }
+        if ["createOpenAiCall", "createGeminiEphemeralToken", "uploadChatAttachment"].contains(
+          call.methodName),
+          control?.owns(call) != true
+        {
+          throw DeviceError("Control session changed")
+        }
+        if call.methodName == "createOpenAiCall", audio?.id != call.getString("voiceCallId") {
+          throw DeviceError("Voice call ended")
+        }
+        let request = try DeviceAPI.request(device, call)
+        let (data, _) = try await DeviceAPI.perform(request, operation: call.methodName)
+        if data.isEmpty {
+          call.resolve()
+          return
+        }
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+          throw DeviceError("Unexpected response from Overseer")
+        }
+        call.resolve(value)
+      } catch { call.fail(error) }
+    }
+  }
+
+  @objc func getSessionCatalogStatus(_ call: CAPPluginCall) { execute(call) }
+  @objc func getSessionCatalogPage(_ call: CAPPluginCall) { execute(call) }
+  @objc func getSessionCatalogItem(_ call: CAPPluginCall) { execute(call) }
+  @objc func previewHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
+  @objc func retryHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
+  @objc func getOperatorModel(_ call: CAPPluginCall) { execute(call) }
+  @objc func setOperatorModel(_ call: CAPPluginCall) { execute(call) }
+  @objc func getSettingsCapabilities(_ call: CAPPluginCall) { execute(call) }
+  @objc func getDefaultSettings(_ call: CAPPluginCall) { execute(call) }
+  @objc func patchDefaultSettings(_ call: CAPPluginCall) { execute(call) }
+  @objc func getReminders(_ call: CAPPluginCall) { execute(call) }
+  @objc func ackReminderItem(_ call: CAPPluginCall) { execute(call) }
+  @objc func resumeReminder(_ call: CAPPluginCall) { execute(call) }
+  @objc func createOpenAiCall(_ call: CAPPluginCall) { execute(call) }
+  @objc func endOpenAiCall(_ call: CAPPluginCall) { execute(call) }
+  @objc func createGeminiEphemeralToken(_ call: CAPPluginCall) { execute(call) }
+  @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }
+}

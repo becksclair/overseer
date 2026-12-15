@@ -1092,3 +1092,19 @@ button:active:not(:disabled) {
   color: var(--glass-accent);
   background: var(--glass-rose);
 }
+
+:root[data-platform="ipad"] .task-form textarea {
+  font-size: 1rem;
+}
+
+@media (min-width: 44rem) {
+  :root[data-platform="ipad"] .chat-drawer:not([hidden]) {
+    width: min(52rem, calc(100% - 2rem));
+    margin-inline: auto;
+  }
+
+  :root[data-platform="ipad"] .chat-drawer__content {
+    --drawer-content-left: 1.25rem;
+    --drawer-content-right: 1.25rem;
+  }
+}

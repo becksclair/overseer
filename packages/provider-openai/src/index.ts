@@ -625,7 +625,7 @@ export class OpenAiLiveGateway {
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
     /** Android identifies the logical call even when it calls right back on the same thread. */
     isMediaReconnect?: boolean;
-    callDevice?: { kind: "desktop" | "phone" | "watch"; name?: string };
+    callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
     settings?: VoiceSettings;
     persona: { effectiveLiveInstructions: string; voice: string };
     contextSnapshot?: ContextSnapshot;

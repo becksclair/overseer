@@ -720,7 +720,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
   const control = async (
     type: "start" | "resume",
     voiceCallId?: string,
-    callDevice?: { kind: "phone" | "watch"; name?: string },
+    callDevice?: { kind: "phone" | "watch" | "ipad"; name?: string },
   ) => {
     socket?.socket.close();
     socket = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
@@ -2246,6 +2246,24 @@ describe("operator runtime", () => {
       expect(gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
         "Unexpected watch",
       );
+    } finally {
+      await close();
+    }
+  });
+
+  test("an enrolled iPad supplies its call identity without Android actions", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    try {
+      const id = crypto.randomUUID();
+      const ipad = { kind: "ipad", name: "Test iPad" } as const;
+      const epoch = await control("start", id, ipad);
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      expect(gateway.created[0]).toHaveProperty("callDevice", ipad);
+      const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
+      expect(instructions).toContain("Overseer conversation device: iPad (iPadOS)");
+      expect(instructions).toContain('"Test iPad"');
+      expect(instructions).not.toContain("find_android_intents");
+      expect((await call("DELETE", epoch, id)).ok).toBeTrue();
     } finally {
       await close();
     }

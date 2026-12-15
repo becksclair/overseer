@@ -704,6 +704,21 @@ Live spike commands are strict gates: missing required provider access or a fail
 
 The coordinator-owned child fixture proves one child issue, bounded status/blocker/decision/completed reporting, semantic rejection of raw/private worker content, coordinator-authored structured-question routing, owning-client status recovery after control reconnect, exact-message report reconciliation after daemon/ledger restart, one-time durable consumption, parent-authority fencing, and explicit late-result retrieval after the provider call expires. The runtime seam is intentionally not a generic worker launcher: the owning coordinator integration supplies the bounded child execution and receives the opaque report capability as control metadata, never prompt prose.
 
+### Install Overseer on iPad
+
+The iPadOS 17+ client shares the mobile UI in `apps/android`. On a Mac with Xcode, an Apple development identity, and a paired iPad in Developer Mode, run the following from the repository root. Replace the example with the iPad's name. If Xcode has multiple development identities, set `OVERSEER_APPLE_TEAM` to the team ID first.
+
+```bash
+bun install
+bun run ios:install "My iPad"
+```
+
+This syncs the web app, builds and verifies a signed debug app, installs it and launches it. Use `bun run ios:build` for the signed build alone. If iPadOS blocks first launch, trust the development profile under Settings → General → VPN & Device Management. A Personal Team profile lasts seven days. Rerun the install command to refresh the build without deleting the app.
+
+Connect the iPad to Tailscale. On the daemon host, generate a one-use mobile enrollment code with `bun run android:enroll:qr https://host.tailnet.ts.net "My iPad"` using the daemon's actual HTTPS origin. Scan it in Overseer. The device stores its own credential in Keychain.
+
+Use ⌘J for chat, ⌘L for sessions, ⌘, for settings and ⌘Return to send. The app uses native WebRTC for OpenAI voice. Keep Gemini in the foreground. Android assistant, screen capture, intents, location sharing and problem reports are unavailable on iPad.
+
 ### Build Android on macOS
 
 Install mise and the Android SDK command-line tools through Android Studio. With the default Mac SDK location, build the debug APK from the repository root:
