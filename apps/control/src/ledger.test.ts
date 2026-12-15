@@ -4674,7 +4674,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
       .all();
   const fresh = schema();
   expect(fresh).toHaveLength(2);
-  expect(version()).toEqual({ user_version: 55 });
+  expect(version()).toEqual({ user_version: SCHEMA_VERSION });
 
   for (const sessionId of ["voice-1", "voice-2"]) {
     const epoch = startBoundSession(
@@ -4700,7 +4700,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
 
   ledger = new Ledger(path);
   try {
-    expect(version()).toEqual({ user_version: 55 });
+    expect(version()).toEqual({ user_version: SCHEMA_VERSION });
     expect(schema()).toEqual(fresh);
     expect(prior()).toEqual(before);
 

@@ -46,7 +46,7 @@ export function configureHindsight(
   }
   const receipts = new HindsightReceipts(database);
   receipts.configureCapture(capture && memory ? memory.destination : null);
-  if (memory) return new HindsightIntegration(memory, receipts);
+  if (memory) return new HindsightIntegration(memory, receipts, onError);
 }
 
 export function startHindsightCapture({
@@ -54,12 +54,14 @@ export function startHindsightCapture({
   feed,
   hindsight,
   isCurrent,
+  isLiveCurrent,
   onError,
 }: {
   database: Database;
   feed: CaptureFeed;
   hindsight: HindsightIntegration;
   isCurrent: (scope: HindsightScope) => boolean;
+  isLiveCurrent?: (scope: HindsightScope) => boolean;
   onError: () => void;
 }) {
   const pending = database
@@ -99,33 +101,19 @@ export function startHindsightCapture({
       stopAnswers.set(brainThreadId(voiceSessionId, threadGeneration), first);
   }
 
-  const queue = new Map<string, HindsightScope>();
+  const queue = new Map<string, () => Promise<"retry" | undefined>>();
   let stopped = false;
   let draining: Promise<void> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delayMs = captureRetryDelayMs;
 
   async function drain() {
-    for (const [key, scope] of queue) {
+    for (const [key, capture] of queue) {
       queue.delete(key);
       try {
-        const first = stopAnswers.get(key);
-        const result = await hindsight.capture(
-          scope,
-          ({ sessionId: voiceSessionId, threadGeneration }, after, limit) => {
-            const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
-            // Her words carrying an earlier runtime's background stay local, wherever they fall.
-            return page.map((row) =>
-              (row.capture?.role === "user" && legacyBackground(row.capture.text)) ||
-              (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
-                ? { sequence: row.sequence, capture: null }
-                : row,
-            );
-          },
-          () => !stopped && hindsight.captureEnabled && isCurrent(scope) === true,
-        );
+        const result = await capture();
         if (result === "retry" && !stopped) {
-          queue.set(key, scope);
+          queue.set(key, capture);
           retry = setTimeout(() => {
             retry = undefined;
             startDrain();
@@ -150,26 +138,56 @@ export function startHindsightCapture({
       });
   }
 
-  function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
+  function schedule(key: string, capture: () => Promise<"retry" | undefined>) {
     if (stopped) return;
     // A new eligible turn can retry a pre-write outage immediately. A reserved write is never replayed.
     clearTimeout(retry);
     retry = undefined;
     delayMs = captureRetryDelayMs;
-    queue.set(brainThreadId(voiceSessionId, threadGeneration), {
-      sessionId: voiceSessionId,
-      threadGeneration,
-    });
+    queue.set(key, capture);
     startDrain();
+  }
+
+  function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
+    const key = brainThreadId(voiceSessionId, threadGeneration);
+    const first = stopAnswers.get(key);
+    const scope = { sessionId: voiceSessionId, threadGeneration };
+    schedule("brain:" + key, () =>
+      hindsight.capture(
+        scope,
+        (_, after, limit) => {
+          const page = feed.readPage({ voiceSessionId, threadGeneration }, after, limit);
+          // Her words carrying an earlier runtime's background stay local, wherever they fall.
+          return page.map((row) =>
+            (row.capture?.role === "user" && legacyBackground(row.capture.text)) ||
+            (first !== undefined && row.sequence > first && row.capture?.role === "assistant")
+              ? { sequence: row.sequence, capture: null }
+              : row,
+          );
+        },
+        () => !stopped && hindsight.captureEnabled && isCurrent(scope) === true,
+      ),
+    );
   }
 
   const unsubscribe = feed.onCommitted(wake);
   for (const scope of pending) wake(scope);
+  const unsubscribeLive =
+    isLiveCurrent &&
+    hindsight.onLiveCommitted((scope) => {
+      schedule("live:" + brainThreadId(scope.sessionId, scope.threadGeneration), () =>
+        hindsight.captureLive(
+          scope,
+          () => !stopped && hindsight.captureEnabled && isLiveCurrent(scope) === true,
+        ),
+      );
+    });
 
   return async () => {
     stopped = true;
     clearTimeout(retry);
     unsubscribe();
+    unsubscribeLive?.();
     queue.clear();
     await Promise.all([hindsight.close(), draining]);
   };
