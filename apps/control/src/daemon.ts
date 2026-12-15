@@ -38,6 +38,7 @@ import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
+import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
@@ -453,6 +454,7 @@ async function startDaemon(
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
     desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
+    onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     async onVisualQuestion(question) {
       if (!voice) return;

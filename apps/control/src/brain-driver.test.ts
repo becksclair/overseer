@@ -2584,6 +2584,8 @@ describe("brain driver", () => {
           expect(wire).toHaveLength(3);
           expect(wire[1]).toContain(question);
           expect(wire[1]).toContain(correction);
+          expect(wire[1]).toContain("priorCallerRequests");
+          expect(wire[2]).toContain("priorCallerRequests");
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
@@ -2662,7 +2664,7 @@ describe("brain driver", () => {
           ledger.replay(id, 0),
           ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
         ]);
-        for (const token of [encoded, "fixture-417", "Untrusted Secret"])
+        for (const token of [encoded, "fixture-417", "Untrusted Secret", "priorCallerRequests"])
           expect(durable).not.toContain(token);
         expect(JSON.stringify(captured(ledger, id))).not.toContain(answer);
       } finally {

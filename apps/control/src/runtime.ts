@@ -3134,6 +3134,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (!native) return;
               return bindDesktop(native, run, {
                 readOnly,
+                references: q.desktopReferences,
                 admitted,
                 current,
                 progress: (text) => answer(text, true),
