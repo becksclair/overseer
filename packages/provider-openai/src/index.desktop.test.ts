@@ -113,6 +113,121 @@ async function fixture(
   };
 }
 
+test("with Computer Use off, another onset preserves an ordinary request under review", async () => {
+  const f = await fixture("read");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.speak("Check my calendar for tomorrow", "calendar");
+  await Bun.sleep(35);
+  expect(f.judged).toHaveLength(1);
+  f.state.intent = "none";
+  f.speak("Thanks");
+  verdict.resolve("delegate");
+  await Bun.sleep(55);
+  expect(f.work.map((call) => call.name)).toEqual(["delegate_to_operator"]);
+  expect(f.turns.map((turn) => turn.text)).toEqual(["Check my calendar for tomorrow", "Thanks"]);
+  expect(f.reads).toEqual([]);
+  expect(f.actions).toEqual([]);
+});
+
+test("a wordless edge leaves a pending ordinary request eligible for recovery, without its own handoff", async () => {
+  const f = await fixture("read", "desktop", 20, 200);
+  f.state.intent = "delegate";
+  f.speak("Check my calendar for tomorrow");
+  await Bun.sleep(30);
+  expect(f.judged).toHaveLength(0);
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(245);
+  expect(f.work.map((call) => call.name)).toEqual(["delegate_to_operator"]);
+  expect(f.turns.map((turn) => turn.text)).toEqual(["Check my calendar for tomorrow"]);
+  expect(f.reads).toEqual([]);
+});
+
+test("a superseded read cannot inspect a window or become ordinary work", async () => {
+  const f = await fixture("read");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.speak("Read the open window", "old");
+  await Bun.sleep(30);
+  f.state.intent = "none";
+  f.speak("Thanks");
+  verdict.resolve("visual");
+  await Bun.sleep(50);
+  expect(f.reads).toEqual([]);
+  expect(f.work).toEqual([]);
+  expect(f.turns.map((turn) => turn.text)).toEqual(["Thanks"]);
+});
+
+test("an uncertain classification keeps the ordinary handoff and steer when Computer Use is off", async () => {
+  const f = await fixture("read");
+  f.state.intent = "unsure";
+  f.speak("Check whether the nightly build passed", "build");
+  await Bun.sleep(35);
+  f.state.activeTask = "Check on the build";
+  f.speak("Include Linux", "linux");
+  await Bun.sleep(35);
+  expect(f.work.map((call) => call.name)).toEqual(["delegate_to_operator", "steer_operator"]);
+  expect(f.actions).toEqual([]);
+  expect(f.reads).toEqual([]);
+});
+
+test("a wordless interruption that cancels ongoing desktop work tells the caller", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open Notes", "notes");
+  await Bun.sleep(30);
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(40);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.sent.filter((item) => item.content.includes("stopped"))).toHaveLength(1);
+  expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(40);
+  expect(f.sent.filter((item) => item.content.includes("stopped"))).toHaveLength(1);
+});
+
+test("losing desktop eligibility mid-speech does not mute ordinary requests", async () => {
+  const f = await fixture();
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open the old app");
+  f.state.mode = undefined;
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  f.state.intent = "delegate";
+  f.speak("Check the build", "build");
+  await Bun.sleep(30);
+  expect(f.work.map((call) => call.name)).toEqual(["delegate_to_operator"]);
+  expect(f.turns.map((turn) => turn.text)).toEqual(["Check the build"]);
+  expect(f.actions).toEqual([]);
+});
+
+test("the ordinary steer threshold applies only outside a desktop interaction", async () => {
+  const classify = createDecisionsClassifier({
+    apiKey: "dummy",
+    fetch: (async (_input, _init) =>
+      Response.json({
+        answers: [
+          {
+            choice: "other_work",
+            confidence: 0.62,
+            probabilities: [{ value: "other_work", probability: 0.62 }],
+          },
+        ],
+      })) as typeof fetch,
+  });
+  const ordinary = {
+    dialogue: [{ role: "user" as const, text: "Include Friday" }],
+    activeTask: "Check my calendar",
+    desktopMode: "read" as const,
+    allowVisual: true,
+  };
+  expect(await classify(ordinary)).toBe("steer");
+  expect(await classify({ ...ordinary, desktopActive: true })).toBe("unsure");
+  expect(await classify({ ...ordinary, desktopMode: "on" })).toBe("unsure");
+});
+
 test("a named Mac window gets one private read with Computer Use off and no armed snapshot", async () => {
   const f = await fixture("read");
   f.speak("What does the Atlas window in Notes say?");

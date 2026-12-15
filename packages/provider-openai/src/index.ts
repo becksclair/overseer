@@ -308,6 +308,8 @@ type DesktopSpeech = {
   /** Native handoffs received after onset but before the first transcribed word. */
   early?: string[];
   finished?: boolean;
+  /** A later onset retired screen authority, but an ordinary handoff may still finish. */
+  ordinaryOnly?: boolean;
   noTranscript?: Timer;
   /** A handoff can arrive while the caller's finished turn is being judged. */
   handoff?: { ids: string[]; wake?: () => void };
@@ -390,7 +392,7 @@ type ActiveCall = {
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
-  unclaimed?: Array<{ request: Request; timer: Timer; settle(): void }>;
+  unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   /** A delegation whose words have not arrived yet. */
   orphan?: { delegationId: string; timer: Timer };
   /** Delegation ids the Live session issued; only these may be named in an append. */
@@ -1146,14 +1148,23 @@ export class OpenAiLiveGateway {
     });
   }
 
+  private awaitingDesktopOnset(call: ActiveCall): boolean {
+    if (call.awaitDesktopOnset && !this.desktopMode(call)) call.awaitDesktopOnset = undefined;
+    return !!call.awaitDesktopOnset;
+  }
+
   private beginDesktopSpeech(call: ActiveCall): DesktopSpeech | undefined {
     const mode = this.desktopMode(call);
     if (!mode) return;
     const previous = call.desktopSpeech;
     clearTimeout(previous?.noTranscript);
     if (previous && !previous.finished) return previous;
-    // A second interruption cannot resume work past an unresolved first one.
-    if (previous) this.endDesktopSpeech(call, "cancel");
+    if (previous) {
+      // An idle read-capable call still accepts ordinary work. Retire only the
+      // earlier turn's screen access. Never resume past an unresolved intervention.
+      previous.ordinaryOnly = mode === "read" && previous.mode === "read" && !call.desktopWork;
+      this.endDesktopSpeech(call, previous.ordinaryOnly ? "resume" : "cancel");
+    }
     const speech = { turnId: crypto.randomUUID(), mode };
     call.desktopSpeech = speech;
     this.desktopPhase(call, "start", speech.turnId);
@@ -1189,7 +1200,16 @@ export class OpenAiLiveGateway {
           ? Math.max(this.timing.userTurnGapMs, this.timing.orphanDelegationMs)
           : this.timing.userTurnGapMs;
       speech.noTranscript = setTimeout(() => {
-        if (call.desktopSpeech === speech) this.endDesktopSpeech(call, "cancel");
+        if (call.desktopSpeech !== speech) return;
+        const stopped = !!call.desktopWork;
+        this.endDesktopSpeech(call, "cancel");
+        if (stopped)
+          this.append(
+            call,
+            "commentary",
+            undefined,
+            "I couldn't make that out, so I stopped working on your Mac.",
+          );
       }, grace);
     }
     return true;
@@ -1205,9 +1225,12 @@ export class OpenAiLiveGateway {
     if (speech && call.unclaimed) {
       const waiting = call.unclaimed.find(({ request }) => request.turn.desktopSpeech === speech);
       if (waiting) {
-        call.unclaimed.splice(call.unclaimed.indexOf(waiting), 1);
         clearTimeout(waiting.timer);
-        waiting.settle();
+        if (speech.ordinaryOnly) waiting.recover();
+        else {
+          call.unclaimed.splice(call.unclaimed.indexOf(waiting), 1);
+          waiting.settle();
+        }
       }
     }
     if (phase !== "resume") call.desktopRequest = undefined;
@@ -1218,7 +1241,7 @@ export class OpenAiLiveGateway {
 
   private heard(call: ActiveCall, role: "user" | "assistant", event: Record<string, any>): void {
     if (typeof event.delta !== "string" || !event.delta) return;
-    if (role === "user" && call.awaitDesktopOnset) return;
+    if (role === "user" && this.awaitingDesktopOnset(call)) return;
     // Take the hold before waking Live can flush a pending desktop result.
     const speech =
       role === "user" && event.delta.trim() && !call.open.user?.text.trim()
@@ -1453,7 +1476,7 @@ export class OpenAiLiveGateway {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
     if (call.delegations.has(delegationId)) return;
     call.delegations.add(delegationId);
-    if (call.awaitDesktopOnset) return this.tell(call, delegationId, DESKTOP_RETIRED);
+    if (this.awaitingDesktopOnset(call)) return this.tell(call, delegationId, DESKTOP_RETIRED);
     if (call.standby) this.setStandby(call, false, eventId);
     call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
@@ -1722,15 +1745,17 @@ export class OpenAiLiveGateway {
       // ahead of a turn that recovery hands off or inspects visually.
       const unclaimed = (call.unclaimed ??= []);
       await new Promise<void>((settle) => {
+        const recover = () => {
+          const index = unclaimed.indexOf(waiting);
+          if (index < 0) return;
+          unclaimed.splice(index, 1);
+          void this.recover(call, request, dialogue).finally(settle);
+        };
         const waiting = {
           request,
           settle,
-          timer: setTimeout(() => {
-            const index = unclaimed.indexOf(waiting);
-            if (index < 0) return;
-            unclaimed.splice(index, 1);
-            void this.recover(call, request, dialogue).finally(settle);
-          }, this.timing.missedDelegationMs),
+          recover,
+          timer: setTimeout(recover, this.timing.missedDelegationMs),
         };
         unclaimed.push(waiting);
       });
@@ -1860,7 +1885,12 @@ export class OpenAiLiveGateway {
           (!this.opts.activeTask?.(call.voiceSessionId) && !this.waiting(call).waitingTask));
       const blocked =
         action && (speech.mode !== "on" || !delegationId || !this.opts.onDesktopRequest);
-      if (!current || changed || stop || intent === "unsure" || blocked) {
+      const idleRead = speech.mode === "read" && !call.desktopWork;
+      if (!changed && idleRead && speech.ordinaryOnly && !action && intent !== "visual" && !stop) {
+        this.promoteNonVisualTurn(call, turn);
+        return false;
+      }
+      if (!current || changed || stop || (intent === "unsure" && !idleRead) || blocked) {
         call.claimed.add(turn);
         if (current) this.endDesktopSpeech(call, "cancel");
         const note =
@@ -1913,7 +1943,7 @@ export class OpenAiLiveGateway {
       return true;
     }
     // An unrelated phone turn follows ordinary Android routing even when the classifier abstains.
-    if (turn.androidScreen || intent !== "unsure") this.promoteNonVisualTurn(call, turn);
+    if (speech || turn.androidScreen || intent !== "unsure") this.promoteNonVisualTurn(call, turn);
     return false;
   }
 

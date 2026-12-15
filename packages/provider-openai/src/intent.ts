@@ -341,7 +341,20 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
         return answer.choice as TurnIntent;
       }
-      if (desktopMode) return "unsure";
+      if (desktopMode === "on" || desktopActive) return "unsure";
+      if (desktopMode === "read") {
+        // The Mac judge calls ordinary work "other_work" even on a call where
+        // Computer Use is off. Apply the same steer threshold on that choice.
+        if (
+          activeTask &&
+          answer.choice === "other_work" &&
+          (answer.probabilities.other_work ?? 0) >= STEER_WHEN_UNSURE
+        )
+          return "steer";
+        const { none = 0, offer = 0 } = answer.probabilities;
+        if (!activeTask && none + offer >= MIN_CONFIDENCE) return offer >= none ? "offer" : "none";
+        return "unsure";
+      }
       // Sure it is neither work, visual inspection, nor about the waiting request, but split
       // between offering and talking.
       const {
