@@ -272,7 +272,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "desktop",
           description:
-            "Direct request requiring interaction with the Mac UI. Includes Finder tasks (move, copy, rename or organize local files and folders), opening apps, navigating windows, clicking and typing. Includes working in a canvas or document app, even in a browser: draw, edit, save, export a picture, reopen and check a saved drawing. Includes explicit continuations and corrections such as changing the destination of a move.",
+            desktopActive && desktopHeld
+              ? "A different Mac operation or a change to the goal, destination or target, not continuing the original one."
+              : "Direct request requiring interaction with the Mac UI. Includes Finder tasks (move, copy, rename or organize local files and folders), opening apps, navigating windows, clicking and typing. Includes working in a canvas or document app, even in a browser: draw, edit, save, export a picture, reopen and check a saved drawing. Includes explicit continuations and corrections such as changing the destination of a move.",
         },
         {
           value: "unsure",
@@ -306,7 +308,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "resume",
           description:
-            "Explicitly identifies the paused goal and directs continuing it unchanged, withdrawing any proposed change. Never mere assent, encouragement, a new target or an unspecified go-ahead.",
+            "Go ahead with the identified original task unchanged. Requires an explicit request to continue that goal, not mere assent or encouragement.",
         });
     }
     try {
@@ -317,7 +319,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             role: "developer",
             text: desktopActive
               ? desktopHeld
-                ? "A Mac task is paused for clarification. Only an explicit instruction to keep the identified original goal unchanged resolves that pause without a new request."
+                ? "A Mac task is paused. When asked to carry on with the identified original request unchanged, choose resume. A progress question keeps it paused."
                 : "A voice call between a user and her assistant. A desktop request is currently in progress on the Mac."
               : activeTask
                 ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
@@ -350,14 +352,28 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
-          ...dialogue,
+          ...(desktopReference
+            ? [
+                {
+                  role: "user" as const,
+                  text:
+                    "Prior requests for reference only: " +
+                    JSON.stringify(dialogue.slice(0, -1).map((turn) => turn.text)),
+                },
+                {
+                  role: "developer" as const,
+                  text: "Which intent does the NEXT utterance express? Do not repeat the prior request. Acknowledging or encouraging ongoing work is conversation.",
+                },
+                ...dialogue.slice(-1),
+              ]
+            : dialogue),
         ],
         [
           {
             name: "intent",
             instructions:
               desktopMode && desktopHandoff
-                ? "Route this live handoff by what the caller explicitly asked for. Distinguish reading what is visible from operating the UI and other work. A handoff carries no permission or target itself."
+                ? "Classify the last utterance. This handoff is a routing hint only. The caller could be asking a question, requesting or correcting work, chatting or stopping the task."
                 : activeTask
                   ? "What does the user's last turn ask for, relative to the work that is running?"
                   : "What does the user's last turn ask for?",

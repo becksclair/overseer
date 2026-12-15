@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
+import type { DesktopRouteReason } from "@overseer/provider-openai";
 
 const kinds = [
   "route",
@@ -40,20 +41,22 @@ const statuses = [
   "final",
   "blocked",
 ] as const;
-const routes = new Set([
-  "read",
-  "action",
-  "conversation",
-  "status",
-  "stop",
-  "uncertain",
-  "missing_handoff",
-  "disabled",
-  "stale",
-  "no_transcript",
-  "ordinary",
-  "expired",
-]);
+const routes = new Set<string>(
+  Object.keys({
+    read: true,
+    action: true,
+    conversation: true,
+    status: true,
+    stop: true,
+    uncertain: true,
+    missing_handoff: true,
+    disabled: true,
+    stale: true,
+    no_transcript: true,
+    ordinary: true,
+    expired: true,
+  } satisfies Record<DesktopRouteReason, true>),
+);
 const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
   `observe capture screenshot list_windows focus_window read click double_click right_click drag

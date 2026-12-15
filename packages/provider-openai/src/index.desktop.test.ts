@@ -759,7 +759,7 @@ test("a wordless edge times out closed and cannot donate a handoff to later spee
   expect(f.work).toEqual([]);
 });
 
-test("a real stop clears the reference and an ambiguous fragment asks for the full request", async () => {
+test("a real stop clears the reference and asks only for the missing action", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.speak(finderMove, "move");
@@ -774,7 +774,8 @@ test("a real stop clears the reference and an ambiguous fragment asks for the fu
   f.speak("Ready.");
   await Bun.sleep(40);
   expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual(["Ready."]);
-  expect(f.sent.at(-1)?.content).toContain("full request");
+  expect(f.sent.at(-1)?.content).toContain("What would you like me to do");
+  expect(JSON.stringify(f.sent)).not.toContain("full request");
   expect(f.actions).toHaveLength(1);
   expect(f.work).toEqual([]);
 });
@@ -1287,6 +1288,35 @@ test("overlapping speech respects an outstanding conversation, stop or uncertain
     expect(f.actions).toHaveLength(1);
     expect(f.work).toEqual([]);
   }
+});
+
+test("the classifier sees the current utterance alone after the reference, even on a stray handoff", async () => {
+  const spoken = "I'll finish the book while you carry on.";
+  const prior = "Sort the receipts in the Finance window.";
+  const classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      const roles = body.input.map((message: { role: string }) => message.role);
+      expect(roles.slice(-3)).toEqual(["user", "developer", "user"]);
+      expect(body.input.at(-1).content).toEqual([{ type: "input_text", text: spoken }]);
+      expect(JSON.stringify(body.input.at(-3))).toContain(prior);
+      expect(body.questions).toHaveLength(1);
+      return Response.json({ answers: [{ choice: "none", confidence: 0.98 }] });
+    }) as typeof fetch,
+  });
+  const result = await classify({
+    desktopMode: "on",
+    desktopActive: true,
+    desktopReference: true,
+    allowVisual: true,
+    desktopHandoff: true,
+    dialogue: [
+      { role: "user", text: prior },
+      { role: "user", text: spoken },
+    ],
+  });
+  expect(result).toBe("none");
 });
 
 test("the semantic route offers unchanged continuation only while held, with full confidence", async () => {
