@@ -26,6 +26,7 @@ import { getMacLocation } from "./mac-location.ts";
 import {
   captureMacRegionSnapshot,
   captureMacWindowSnapshot,
+  listEligibleMacWindows,
   parsePolicyFromEnv,
   readMacSelectedText,
 } from "./mac-snapshot.ts";
@@ -595,7 +596,7 @@ function createWindow() {
   const fromDesktopPage = (event: IpcMainInvokeEvent) =>
     event.senderFrame === window.webContents.mainFrame &&
     event.senderFrame.url.split(/[?#]/, 1)[0] === rendererPage;
-  if (ownsDaemon)
+  if (ownsDaemon) {
     window.webContents.ipc.handle("desktop-commands", async (event, id?: unknown) => {
       if (!fromDesktopPage(event)) return null;
       const args = ["plugins", "desktop-commands"];
@@ -619,6 +620,20 @@ function createWindow() {
         return null;
       }
     });
+    window.webContents.ipc.handle("desktop-eligible-windows", async (event) => {
+      if (!fromDesktopPage(event))
+        return {
+          status: "unavailable" as const,
+          reason: "forbidden",
+          message: "Window list must come from the desktop window.",
+        };
+      return listEligibleMacWindows({
+        bundleRoot,
+        excludePid: process.pid,
+        policy: parsePolicyFromEnv(process.env),
+      });
+    });
+  }
   const githubPreview = createGithubPreviewLookup();
   window.webContents.ipc.handle("github-preview", (event, href) => {
     if (!fromDesktopPage(event)) return null;

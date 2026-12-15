@@ -58,6 +58,39 @@ struct SelectionSuccess: Codable {
     let windowTitle: String
 }
 
+struct EligibleWindowItem: Codable {
+    let pid: Int32
+    let id: Int
+    let bundleId: String
+    let ownerName: String
+    let title: String
+}
+
+let ownAppBundles: Set<String> = [
+    "com.heliasar.overseer",
+]
+
+let systemChromeBundles: Set<String> = [
+    "com.apple.dock",
+    "com.apple.windowmanager",
+    "com.apple.systemuiserver",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui",
+    "com.apple.loginwindow",
+    "com.apple.spotlight",
+    "com.apple.screencaptureui",
+]
+
+let systemChromeOwners: Set<String> = [
+    "Dock",
+    "Window Server",
+    "SystemUIServer",
+    "Control Center",
+    "Wallpaper",
+]
+
+let maxListedWindows = 64
+
 let defaultDeniedBundles: Set<String> = [
     "com.1password.1password",
     "com.agilebits.onepassword7",
@@ -133,6 +166,43 @@ func splitCsv(_ raw: String?) -> [String] {
 
 func bundleIdForPid(_ pid: Int32) -> String? {
     NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+}
+
+func isValidBundleId(_ raw: String) -> Bool {
+    guard !raw.isEmpty, raw.count <= 255 else { return false }
+    guard !raw.hasSuffix("."), !raw.contains("..") else { return false }
+    let bytes = raw.utf8
+    guard let first = bytes.first,
+          (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || (first >= 48 && first <= 57) else {
+        return false
+    }
+    return bytes.allSatisfy { byte in
+        (byte >= 65 && byte <= 90) ||
+        (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) ||
+        byte == 46 || byte == 95 || byte == 45
+    }
+}
+
+func matchesBundleOrSubBundle(_ bundleLower: String, excluded: Set<String>) -> Bool {
+    excluded.contains { prefix in
+        bundleLower == prefix || bundleLower.hasPrefix("\(prefix).")
+    }
+}
+
+func cleanMetadataText(_ raw: String, maxLength: Int) -> String {
+    let normalized = raw
+        .unicodeScalars
+        .map { scalar -> String in
+            if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar) {
+                return " "
+            }
+            return String(scalar)
+        }
+        .joined()
+        .split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
+    return String(normalized.prefix(maxLength))
 }
 
 /// Windows overlapping `rect`. `forPolicy` keeps every visible window at any layer (including the
@@ -634,6 +704,97 @@ case "preflight":
         accessibilityGranted: AXIsProcessTrusted()
     ))
 
+case "list-windows":
+    // CG metadata-only enumeration: no screenshot, no screen capture, no AX reads, no app activation.
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        fail("window_list_unavailable", "Could not enumerate windows for policy verification; declined fail-closed.")
+    }
+    let ownPid = ProcessInfo.processInfo.processIdentifier
+    let excludePid = flags["--exclude-pid"].flatMap { Int32($0) }
+    var excludedOwnBundles = ownAppBundles
+    for bundle in splitCsv(flags["--exclude-bundle-id"]) {
+        excludedOwnBundles.insert(bundle)
+    }
+    if let excludePid,
+       let callerBundle = bundleIdForPid(excludePid)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !callerBundle.isEmpty {
+        excludedOwnBundles.insert(callerBundle)
+    }
+    let defaultDeniedLower = Set(defaultDeniedBundles.map { $0.lowercased() })
+    let messagingLower = Set(messagingBundles.map { $0.lowercased() })
+    let browserLower = Set(browserBundles.map { $0.lowercased() })
+    let extraDeniedBundles = Set(splitCsv(flags["--denied-bundles"]))
+    let deniedTitles = splitCsv(flags["--denied-titles"])
+    let deniedDomains = splitCsv(flags["--denied-domains"])
+
+    var eligible: [EligibleWindowItem] = []
+    var seenKeys: Set<String> = []
+
+    for entry in list {
+        if eligible.count >= maxListedWindows { break }
+        guard let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+              pid > 0,
+              pid != ownPid,
+              excludePid == nil || pid != excludePid!,
+              let layer = entry[kCGWindowLayer as String] as? Int,
+              layer == 0,
+              let windowId = entry[kCGWindowNumber as String] as? Int,
+              windowId > 0, windowId <= 4_294_967_295,
+              let alpha = entry[kCGWindowAlpha as String] as? Double,
+              alpha > 0,
+              let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+              let bw = boundsDict["Width"] as? Double,
+              let bh = boundsDict["Height"] as? Double,
+              bw >= 80, bh >= 60 else { continue }
+        if let sharingState = entry[kCGWindowSharingState as String] as? Int,
+           sharingState == Int(CGWindowSharingType.none.rawValue) {
+            continue
+        }
+        let rawOwner = (entry[kCGWindowOwnerName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawOwner.isEmpty, !systemChromeOwners.contains(rawOwner) else { continue }
+        // Fail closed on missing or invalid bundle identity.
+        guard let bundleId = bundleIdForPid(pid)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              isValidBundleId(bundleId) else { continue }
+        let bundleIdLower = bundleId.lowercased()
+        if matchesBundleOrSubBundle(bundleIdLower, excluded: excludedOwnBundles) { continue }
+        if systemChromeBundles.contains(bundleIdLower) { continue }
+        if matchesBundleOrSubBundle(bundleIdLower, excluded: defaultDeniedLower) ||
+           matchesBundleOrSubBundle(bundleIdLower, excluded: extraDeniedBundles) { continue }
+        if matchesBundleOrSubBundle(bundleIdLower, excluded: messagingLower) { continue }
+
+        // Decline browser windows fail-closed when a domain denylist is configured (no AX reads).
+        if !deniedDomains.isEmpty && matchesBundleOrSubBundle(bundleIdLower, excluded: browserLower) {
+            continue
+        }
+
+        let cgTitle = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if cgTitle == "Window" && bw < 110 && bh < 32 { continue }
+
+        // Require a verifiable CG title when a title denylist is configured (no AX reads).
+        if !deniedTitles.isEmpty {
+            let titleLower = cgTitle.lowercased()
+            if titleLower.isEmpty { continue }
+            if deniedTitles.contains(where: { titleLower.contains($0) }) { continue }
+        }
+
+        let key = "\(pid):\(windowId)"
+        if seenKeys.contains(key) { continue }
+        seenKeys.insert(key)
+
+        let ownerName = cleanMetadataText(rawOwner, maxLength: 160)
+        guard !ownerName.isEmpty else { continue }
+        let displayTitle = cleanMetadataText(cgTitle, maxLength: 200)
+        eligible.append(EligibleWindowItem(
+            pid: pid,
+            id: windowId,
+            bundleId: bundleId,
+            ownerName: ownerName,
+            title: displayTitle
+        ))
+    }
+
+    writeJson(eligible)
+
 case "capture-window":
     guard CGPreflightScreenCaptureAccess() else {
         fail("screen_recording_denied", "Allow Screen Recording for Overseer in System Settings.")
@@ -778,7 +939,6 @@ case "capture-region":
     }
     _ = validateIntersecting(postIntersecting, preHosts)
 
-    let systemChromeOwners: Set<String> = ["Dock", "Window Server", "SystemUIServer", "Control Center", "Wallpaper"]
     let primaryWindow =
         labelWindows.first(where: { !systemChromeOwners.contains($0.ownerName) && $0.bounds.width >= 80 && $0.bounds.height >= 60 }) ??
         labelWindows.first(where: { !systemChromeOwners.contains($0.ownerName) }) ??

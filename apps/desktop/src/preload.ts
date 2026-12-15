@@ -22,6 +22,8 @@ async function problemReportReply(
   return result.body;
 }
 
+const localCommands = process.argv.includes("--overseer-local-commands");
+
 contextBridge.exposeInMainWorld("overseer", {
   updates: {
     check: () => ipcRenderer.send("release-update-check"),
@@ -96,10 +98,20 @@ contextBridge.exposeInMainWorld("overseer", {
     retry: (clientId: string, deletionOperationId: string) =>
       ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
   },
-  localCommands: process.argv.includes("--overseer-local-commands"),
+  localCommands,
   commands: {
     list: () => ipcRenderer.invoke("desktop-commands"),
     preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),
+  },
+  windows: {
+    list: () =>
+      localCommands
+        ? ipcRenderer.invoke("desktop-eligible-windows")
+        : Promise.resolve({
+            status: "unavailable",
+            reason: "local_only",
+            message: "Window observation requires the local desktop app.",
+          }),
   },
   attachments: {
     pick: (request: unknown) => ipcRenderer.invoke("attachments-pick", request),

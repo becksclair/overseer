@@ -316,6 +316,46 @@
           </div>
         </div>
       </dialog>
+      <dialog
+        class="lifecycle-dialog"
+        id="look-dialog"
+        aria-labelledby="look-title"
+        aria-describedby="look-disclosure"
+      >
+        <div class="lifecycle-dialog__content">
+          <div class="look-dialog__header">
+            <h2 id="look-title">Share one window image?</h2>
+            <button type="button" class="button look-dialog__refresh" id="look-refresh">
+              Refresh
+            </button>
+          </div>
+          <p id="look-disclosure">
+            Send exactly one image of the selected window to Fireworks once for a description. The
+            description can stay in this conversation. Overseer will not click, type, or switch to
+            that window.
+          </p>
+          <p class="look-dialog__status" id="look-status" role="status" aria-live="polite"></p>
+          <div
+            class="look-window-list"
+            id="look-list"
+            role="listbox"
+            aria-label="Eligible windows"
+            hidden
+          ></div>
+          <div class="approval-actions">
+            <button type="button" class="button" id="look-cancel" autofocus>Cancel</button>
+            <button
+              type="button"
+              class="button button--primary"
+              id="look-confirm"
+              aria-describedby="look-disclosure"
+              disabled
+            >
+              Share one image
+            </button>
+          </div>
+        </div>
+      </dialog>
       <dialog class="lifecycle-dialog" id="command-dialog" aria-labelledby="command-title">
         <div class="lifecycle-dialog__content">
           <h2 id="command-title">Imported commands and skills</h2>
