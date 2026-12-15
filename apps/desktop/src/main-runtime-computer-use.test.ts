@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
 import {
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
@@ -30,6 +31,12 @@ describe("main-runtime control bridge validation", () => {
             sessionId: "session-1",
             connectionEpoch: 3,
           },
+        });
+        expect(result.ok && computerUseControlSchema.parse(result.payload)).toEqual({
+          type: "client.computer-use",
+          enabled,
+          sessionId: "session-1",
+          connectionEpoch: 3,
         });
       }
     });
@@ -138,6 +145,12 @@ describe("main-runtime control bridge validation", () => {
             sessionId: "session-1",
             connectionEpoch: 3,
           },
+        });
+        expect(result.ok && desktopSpeechSchema.parse(result.payload)).toEqual({
+          type: "client.desktop-speech",
+          phase,
+          sessionId: "session-1",
+          connectionEpoch: 3,
         });
       }
     });

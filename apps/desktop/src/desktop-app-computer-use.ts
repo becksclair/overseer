@@ -1,23 +1,10 @@
-export type ComputerUseIdentity = {
-  sessionId: string;
-  connectionEpoch: number;
-};
+import {
+  computerUseStateSchema,
+  type ComputerUseControl,
+  type ComputerUseState,
+} from "@overseer/protocol";
 
-export type ClientComputerUseMessage = {
-  type: "client.computer-use";
-  enabled: boolean;
-  sessionId: string;
-  connectionEpoch: number;
-};
-
-export type ComputerUseStateMessage = {
-  type: "computer-use.state";
-  enabled: boolean;
-  available: boolean;
-  sessionId: string;
-  connectionEpoch: number;
-  reason?: string;
-};
+export type ComputerUseIdentity = Pick<ComputerUseControl, "sessionId" | "connectionEpoch">;
 
 export type ComputerUseView = {
   visible: boolean;
@@ -36,7 +23,7 @@ export type ComputerUseView = {
 export type ComputerUseControllerOptions = {
   supported: boolean;
   ensureControl: () => Promise<ComputerUseIdentity>;
-  send: (message: ClientComputerUseMessage) => Promise<{ sent: boolean; reason?: string }>;
+  send: (message: ComputerUseControl) => Promise<{ sent: boolean; reason?: string }>;
   onRender: (view: ComputerUseView) => void;
   onError?: (message: string) => void;
   timeoutMs?: number;
@@ -76,28 +63,9 @@ function normalizeSentence(value: string | undefined): string | undefined {
   return /[.!?]$/u.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
-export function parseComputerUseStateMessage(raw: unknown): ComputerUseStateMessage | null {
-  if (typeof raw !== "object" || raw === null) return null;
-  const candidate = raw as Record<string, unknown>;
-  if (candidate.type !== "computer-use.state") return null;
-  if (typeof candidate.enabled !== "boolean") return null;
-  if (typeof candidate.available !== "boolean") return null;
-  if (typeof candidate.sessionId !== "string" || candidate.sessionId.length === 0) return null;
-  if (
-    typeof candidate.connectionEpoch !== "number" ||
-    !Number.isInteger(candidate.connectionEpoch) ||
-    candidate.connectionEpoch < 1
-  )
-    return null;
-  if (candidate.reason !== undefined && typeof candidate.reason !== "string") return null;
-  return {
-    type: "computer-use.state",
-    enabled: candidate.enabled,
-    available: candidate.available,
-    sessionId: candidate.sessionId,
-    connectionEpoch: candidate.connectionEpoch,
-    ...(candidate.reason !== undefined ? { reason: candidate.reason } : {}),
-  };
+export function parseComputerUseStateMessage(raw: unknown): ComputerUseState | null {
+  const parsed = computerUseStateSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 export function createComputerUseController(options: ComputerUseControllerOptions) {
@@ -113,7 +81,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
   } = options;
 
   let identity: ComputerUseIdentity | undefined;
-  let staged: ComputerUseStateMessage | undefined;
+  let staged: ComputerUseState | undefined;
   let enabled = false;
   let available = true;
   let reason: string | undefined;
@@ -130,6 +98,16 @@ export function createComputerUseController(options: ComputerUseControllerOption
       clearTimer(pendingTimer);
       pendingTimer = undefined;
     }
+  }
+
+  function clearConnectionState(nextIdentity?: ComputerUseIdentity) {
+    identity = nextIdentity
+      ? { sessionId: nextIdentity.sessionId, connectionEpoch: nextIdentity.connectionEpoch }
+      : undefined;
+    enabled = false;
+    available = true;
+    reason = undefined;
+    error = undefined;
   }
 
   function buildDescription(): string {
@@ -217,29 +195,47 @@ export function createComputerUseController(options: ComputerUseControllerOption
     }, timeoutMs);
   }
 
+  async function dispatchToggle(seq: number, bound: ComputerUseIdentity, target: boolean) {
+    const fallbackError = target
+      ? "Couldn't turn Computer Use on."
+      : "Couldn't turn Computer Use off.";
+    armConfirmationTimeout(seq, bound, target);
+    try {
+      const result = await send({
+        type: "client.computer-use",
+        enabled: target,
+        sessionId: bound.sessionId,
+        connectionEpoch: bound.connectionEpoch,
+      });
+      if (requestSeq !== seq || !sameIdentity(identity, bound)) return;
+      if (!result.sent) {
+        clearPendingTimer();
+        pendingTarget = undefined;
+        reportFailure(result.reason ?? fallbackError);
+      }
+    } catch (cause) {
+      if (requestSeq !== seq || !sameIdentity(identity, bound)) return;
+      clearPendingTimer();
+      pendingTarget = undefined;
+      reportFailure(cause instanceof Error ? cause.message : fallbackError);
+    }
+  }
+
   function reset(announceOff = false) {
     requestSeq += 1;
     clearPendingTimer();
     const wasEnabled = enabled;
-    identity = undefined;
     staged = undefined;
-    enabled = false;
-    available = true;
-    reason = undefined;
     pendingTarget = undefined;
     awaitingConnect = false;
-    error = undefined;
+    clearConnectionState();
     emit(announceOff && wasEnabled ? "Computer Use turned off." : "");
   }
 
   function prepareConnect() {
     clearPendingTimer();
-    identity = undefined;
     staged = undefined;
-    enabled = false;
-    available = true;
-    reason = undefined;
-    error = undefined;
+    clearConnectionState();
     if (awaitingConnect && pendingTarget === true) {
       emit();
       return;
@@ -250,7 +246,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
     emit("");
   }
 
-  function receiveState(message: ComputerUseStateMessage) {
+  function receiveState(message: ComputerUseState) {
     if (!supported) return;
     if (!identity) {
       staged = message;
@@ -271,11 +267,10 @@ export function createComputerUseController(options: ComputerUseControllerOption
       } else {
         clearPendingTimer();
         pendingTarget = undefined;
-        if (message.enabled || !message.available) {
-          error = undefined;
-        } else {
-          error = reason ?? "Computer Use stayed off.";
-        }
+        error =
+          message.enabled || !message.available
+            ? undefined
+            : (reason ?? "Computer Use stayed off.");
       }
     } else if (pendingTarget === false) {
       // Wait for an authoritative off confirmation; a concurrent state snapshot still reporting
@@ -312,11 +307,7 @@ export function createComputerUseController(options: ComputerUseControllerOption
     }
     const pendingStaged = staged;
     staged = undefined;
-    identity = { sessionId: next.sessionId, connectionEpoch: next.connectionEpoch };
-    enabled = false;
-    available = true;
-    reason = undefined;
-    error = undefined;
+    clearConnectionState(next);
     if (pendingStaged && sameIdentity(identity, pendingStaged)) {
       receiveState(pendingStaged);
       return;
@@ -347,81 +338,46 @@ export function createComputerUseController(options: ComputerUseControllerOption
         emit("Computer Use is off.");
         return;
       }
-      const bound = identity;
       pendingTarget = false;
       emit("Turning Computer Use off.");
-      armConfirmationTimeout(seq, bound, false);
-      try {
-        const result = await send({
-          type: "client.computer-use",
-          enabled: false,
-          sessionId: bound.sessionId,
-          connectionEpoch: bound.connectionEpoch,
-        });
-        if (requestSeq !== seq || !sameIdentity(identity, bound)) return;
-        if (!result.sent) {
-          clearPendingTimer();
-          pendingTarget = undefined;
-          reportFailure(result.reason ?? "Couldn't turn Computer Use off.");
-        }
-      } catch (cause) {
-        if (requestSeq !== seq || !sameIdentity(identity, bound)) return;
-        clearPendingTimer();
-        pendingTarget = undefined;
-        reportFailure(cause instanceof Error ? cause.message : "Couldn't turn Computer Use off.");
-      }
+      await dispatchToggle(seq, identity, false);
       return;
     }
 
     pendingTarget = true;
     emit("Turning Computer Use on.");
-    try {
-      let bound = identity;
-      if (!bound) {
+    let bound = identity;
+    if (!bound) {
+      try {
         awaitingConnect = true;
         const connected = await ensureControl();
         awaitingConnect = false;
         if (requestSeq !== seq) return;
         if (!sameIdentity(identity, connected)) bindConnection(connected);
         bound = identity;
-        if (!bound || !sameIdentity(bound, connected)) {
-          pendingTarget = undefined;
-          emit();
-          return;
-        }
-        if (enabled) {
-          pendingTarget = undefined;
-          emit();
-          return;
-        }
-        if (!available || blockedBySession) {
+        if (
+          !bound ||
+          !sameIdentity(bound, connected) ||
+          enabled ||
+          !available ||
+          blockedBySession
+        ) {
           pendingTarget = undefined;
           emit();
           return;
         }
         pendingTarget = true;
         emit();
-      }
-      armConfirmationTimeout(seq, bound, true);
-      const result = await send({
-        type: "client.computer-use",
-        enabled: true,
-        sessionId: bound.sessionId,
-        connectionEpoch: bound.connectionEpoch,
-      });
-      if (requestSeq !== seq || !sameIdentity(identity, bound)) return;
-      if (!result.sent) {
+      } catch (cause) {
+        awaitingConnect = false;
+        if (requestSeq !== seq) return;
         clearPendingTimer();
         pendingTarget = undefined;
-        reportFailure(result.reason ?? "Couldn't turn Computer Use on.");
+        reportFailure(cause instanceof Error ? cause.message : "Couldn't turn Computer Use on.");
+        return;
       }
-    } catch (cause) {
-      awaitingConnect = false;
-      if (requestSeq !== seq) return;
-      clearPendingTimer();
-      pendingTarget = undefined;
-      reportFailure(cause instanceof Error ? cause.message : "Couldn't turn Computer Use on.");
     }
+    await dispatchToggle(seq, bound, true);
   }
 
   emit("");

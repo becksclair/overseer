@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import type { ComputerUseControl } from "@overseer/protocol";
 import {
   bindComputerUseButton,
   createComputerUseController,
   parseComputerUseStateMessage,
-  type ClientComputerUseMessage,
   type ComputerUseIdentity,
   type ComputerUseView,
 } from "./desktop-app-computer-use.ts";
@@ -129,6 +129,22 @@ describe("parseComputerUseStateMessage", () => {
         connectionEpoch: 1,
         reason: 42,
       },
+      {
+        type: "computer-use.state",
+        enabled: false,
+        available: true,
+        sessionId: "s-1",
+        connectionEpoch: 1,
+        reason: "x".repeat(201),
+      },
+      {
+        type: "computer-use.state",
+        enabled: true,
+        available: true,
+        sessionId: "s-1",
+        connectionEpoch: 1,
+        extra: "strict-object-rejects-unknown-keys",
+      },
     ]) {
       expect(parseComputerUseStateMessage(invalid)).toBeNull();
     }
@@ -138,7 +154,7 @@ describe("parseComputerUseStateMessage", () => {
 describe("createComputerUseController", () => {
   test("hides and disables the button when unsupported (non-local or non-Mac)", async () => {
     const views: ComputerUseView[] = [];
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     const controller = createComputerUseController({
       supported: false,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 1 }),
@@ -169,7 +185,7 @@ describe("createComputerUseController", () => {
   });
 
   test("starts off by default with authoritative server state and complete authority copy", async () => {
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     const timers = createFakeTimers();
     const controller = createComputerUseController({
       supported: true,
@@ -239,7 +255,7 @@ describe("createComputerUseController", () => {
   });
 
   test("establishes composer control when toggled on while idle and preserves explicit enable", async () => {
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     const timers = createFakeTimers();
     let controller!: ReturnType<typeof createComputerUseController>;
 
@@ -285,7 +301,7 @@ describe("createComputerUseController", () => {
   });
 
   test("never silently restores ON after reconnect, reset, owner change, or session switch", async () => {
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     const controller = createComputerUseController({
       supported: true,
       ensureControl: async () => ({ sessionId: "s-1", connectionEpoch: 2 }),
@@ -327,7 +343,7 @@ describe("createComputerUseController", () => {
   });
 
   test("keeps Off always accessible even when unavailable, blocked by session, or pending on", async () => {
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     const timers = createFakeTimers();
     const controller = createComputerUseController({
       supported: true,
@@ -503,7 +519,7 @@ describe("createComputerUseController", () => {
   });
 
   test("cancels pending connect when user clicks off before ensureControl resolves", async () => {
-    const sent: ClientComputerUseMessage[] = [];
+    const sent: ComputerUseControl[] = [];
     let resolveConnect!: (identity: ComputerUseIdentity) => void;
     let controller!: ReturnType<typeof createComputerUseController>;
 
@@ -619,12 +635,15 @@ describe("DOM binding, markup, keyboard, and theme checks", () => {
     expect(mainRuntime).toContain("validateClientComputerUseMessage");
     expect(mainRuntime).toContain("validateClientDesktopSpeechMessage");
 
-    // Theme tokens, high contrast, forced colors, focus-visible, reduced motion, narrow viewport.
+    // Theme tokens, high contrast, forced colors, focus-visible, reduced motion, narrow viewport,
+    // and Liquid Glass pane layering compatibility (.chat-drawer z-index: 30 < glass panes 60/61).
     expect(ambientCss).toContain(".icon-button--computer-use:focus-visible");
     expect(ambientCss).toContain('.icon-button--computer-use[aria-pressed="true"]');
     expect(ambientCss).toContain("@media (prefers-contrast: more)");
     expect(ambientCss).toContain("@media (forced-colors: active)");
     expect(ambientCss).toContain("@media (prefers-reduced-motion: reduce)");
     expect(ambientCss).toContain("@media (max-width: 460px)");
+    expect(ambientCss).toContain(".panel-scrollbar");
+    expect(ambientCss).toMatch(/\.computer-use-tooltip\s*\{[^}]*z-index:\s*25;/s);
   });
 });
