@@ -6,6 +6,34 @@ import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
 
+type Action = Extract<SkyDesktopResult, { kind: "action" }>;
+
+const proven = {
+  window_focused: "The window is in front.",
+  app_window: "The app has a window open.",
+  text: "The typed text is in the field.",
+  value: "The control's value matches the one that was set.",
+  state: "The control is in the expected state.",
+  window_closed: "The window is no longer open.",
+};
+
+/** Spoken to the caller, so it is fixed text. It never repeats what the screen showed. */
+function progressText({ action, completed, effect, proof }: Action) {
+  if (proof?.kind === "window_closed")
+    return completed
+      ? proven.window_closed
+      : "The window is no longer open, but the last input is unconfirmed.";
+  if (effect === "verified" && proof) return proven[proof.kind];
+  if (!completed) return "The last input may not have gone through.";
+  if (effect === "changed") return "The window looks different, but the result is unconfirmed.";
+  if (effect === "unchanged") return "The window looks the same after the last input.";
+  if (action === "desktop_launch_app")
+    return "The app was asked to open, but no window is confirmed yet.";
+  if (action === "desktop_activate_window")
+    return "The window was asked to come forward, but that is unconfirmed.";
+  return "The last input was sent, but its effect is unconfirmed.";
+}
+
 /** Constrain the scope outside the model. A spoken question only gets one image, even while on. */
 export function bindDesktop(
   native: SkyDesktop,
@@ -27,20 +55,32 @@ export function bindDesktop(
   let applied = false;
   let supported = false;
   let retry: string | undefined;
+  let progress: { text: string; isCurrent: () => boolean } | undefined;
   const current = () => run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
+  /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
+  const beforeSend = async () => {
+    if (!(await ready())) return false;
+    const next = progress;
+    progress = undefined;
+    if (next && run.dispatchable() && next.isCurrent())
+      options.progress(`${next.text} The task is still open.`);
+    return true;
+  };
   const id = run.id;
   run.signal.addEventListener("abort", () => native.dispose(), { once: true });
   if (run.signal.aborted) native.dispose();
 
   function response(
     result: SkyDesktopResult,
+    signal: AbortSignal,
     stepId: string,
     operation: string,
     durationMs: number,
   ) {
     const view = "observation" in result ? result.observation : undefined;
     const { png, ...frame } = view ?? {};
+    const isCurrent = () => current() && (!view || native.isLatest(view.id));
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
@@ -78,11 +118,10 @@ export function bindDesktop(
           status: verified ? "verified" : view ? "ok" : "failed",
         });
         if (actions === 1 || actions % 6 === 0)
-          options.progress(
-            verified
-              ? "The latest control change was confirmed. The task is still open."
-              : "I am checking the desktop result. The task is still open.",
-          );
+          progress = {
+            text: progressText(result),
+            isCurrent: () => !signal.aborted && isCurrent(),
+          };
       } else {
         desktopTelemetry({
           kind: "capture",
@@ -99,11 +138,7 @@ export function bindDesktop(
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),
       };
-      return desktopObservation({
-        png,
-        data,
-        isCurrent: () => current() && (!view || native.isLatest(view.id)),
-      });
+      return desktopObservation({ png, data, isCurrent });
     } catch (error) {
       png?.fill(0);
       throw error;
@@ -132,7 +167,7 @@ export function bindDesktop(
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
         return supported && current();
       },
-      beforeSend: ready,
+      beforeSend,
       onRejected: (stage) =>
         desktopTelemetry({ kind: "failure", id, status: "failed", operation: stage }),
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
@@ -156,13 +191,15 @@ export function bindDesktop(
         desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
       desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
       desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
+      // A new step makes the previous readback old news.
+      progress = undefined;
       const start = performance.now();
       const result = await native.invoke(name, args, {
         signal,
         isCurrent: current,
         input: { ready, dispatchable: run.dispatchable },
       });
-      return response(result, stepId, operation, performance.now() - start);
+      return response(result, signal, stepId, operation, performance.now() - start);
     },
   };
 }
