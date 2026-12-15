@@ -22,6 +22,7 @@ const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_VISUAL_ANSWER = 8_000;
 const MAX_STEPS = 16;
 const MAX_STEP_BYTES = 4096;
+const MAX_HISTORY_BYTES = 1536;
 const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
@@ -406,17 +407,136 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
     case "observe":
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
-    default:
+    case "type_text":
+    case "set_value":
+    case "draw":
+    case "activate_window":
+    case "launch_app":
       return step;
   }
 }
 
-type PriorStep = ReturnType<typeof actionAttempt> & {
+type PriorStep = NonNullable<ReturnType<typeof actionAttempt>> & {
   captured: boolean;
   control?: string;
   windowTitle?: string;
   selected?: string[];
 };
+type VerifiedInput = {
+  input: string;
+  proofKind: string;
+  windowTitle?: string;
+  control?: string;
+  operation?: string;
+};
+
+// Only projections which already went to this dispatch's provider are eligible.
+// The summary overlaps the rolling tail. Counts describe matching observations
+// and input attempts, never current state, clipboard contents or task success.
+class StepHistory {
+  readonly recent: PriorStep[] = [];
+  #truncated = false;
+  #firstWindowTitle?: string;
+  #firstSelection?: Pick<PriorStep, "windowTitle" | "selected">;
+  #previousTitle?: string;
+  readonly #titles = new Map<string, number>();
+  readonly #proofs = new Map<string, VerifiedInput>();
+  readonly #attempts = new Map<string, PriorStep & { count: number }>();
+
+  add(step: PriorStep, single: boolean) {
+    const { windowTitle, selected, effect } = step;
+    this.#firstWindowTitle ??= windowTitle;
+    if (selected) this.#firstSelection ??= { windowTitle, selected };
+    // Independent siblings have proposal order, not a navigation order.
+    if (single && windowTitle && windowTitle !== this.#previousTitle) {
+      this.#previousTitle = windowTitle;
+      remember(
+        this.#titles,
+        windowTitle,
+        (this.#titles.get(windowTitle) ?? 0) + 1,
+        this.#firstWindowTitle,
+        this.#firstSelection?.windowTitle,
+      );
+    }
+    if (effect === "verified" && "proofKind" in step && step.proofKind) {
+      const proof = {
+        input: step.input,
+        proofKind: step.proofKind,
+        windowTitle,
+        control: step.control,
+        operation: "operation" in step ? step.operation : undefined,
+      };
+      remember(this.#proofs, JSON.stringify(proof), proof);
+    } else if (
+      effect &&
+      (effect !== "changed" ||
+        ("key" in step && step.key) ||
+        step.control ||
+        "x" in step ||
+        "from_x" in step)
+    ) {
+      const key = JSON.stringify(step);
+      remember(this.#attempts, key, { ...step, count: (this.#attempts.get(key)?.count ?? 0) + 1 });
+    }
+    this.recent.push(step);
+    while (
+      this.recent.length > MAX_STEPS ||
+      Buffer.byteLength(JSON.stringify({ priorSteps: this.recent })) > MAX_STEP_BYTES
+    ) {
+      this.recent.shift();
+      this.#truncated = true;
+    }
+  }
+
+  summary(ids: Set<string>, edits: Set<string>) {
+    if (!this.#truncated) return;
+    // A once-visible label can subsequently collide with a typed edit or token.
+    const allowed = (s?: string) => s === undefined || !!displayName(s, ids, edits);
+    const safe = ({ windowTitle, control, selected }: Partial<PriorStep>) =>
+      allowed(windowTitle) && allowed(control) && (!selected || selected.every(allowed));
+    const verifiedInputs = [...this.#proofs.values()].toReversed().filter(safe).slice(0, 3);
+    const titleRevisits = [...this.#titles]
+      .toReversed()
+      .filter(([title, n]) => n > 1 && allowed(title))
+      .slice(0, 3)
+      .map(([windowTitle, visits]) => ({ windowTitle, count: visits - 1 }));
+    const attempts = [...this.#attempts.values()]
+      .toReversed()
+      .filter((step) => (step.effect !== "changed" || step.count > 1) && safe(step));
+    // Keep the most repeated approach beside the latest attempts.
+    const frequent = attempts.toSorted((a, b) => b.count - a.count)[0];
+    const attemptsByInput = frequent
+      ? [frequent, ...attempts.filter((step) => step !== frequent).slice(0, 3)]
+      : [];
+    const history = {
+      firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
+      firstSelection:
+        this.#firstSelection && safe(this.#firstSelection) ? this.#firstSelection : undefined,
+      verifiedInputs: verifiedInputs.length ? verifiedInputs : undefined,
+      titleRevisits: titleRevisits.length ? titleRevisits : undefined,
+      attemptsByInput: attemptsByInput.length ? attemptsByInput : undefined,
+    };
+    while (Buffer.byteLength(JSON.stringify(history)) > MAX_HISTORY_BYTES) {
+      const rows = [attemptsByInput, titleRevisits, verifiedInputs].toSorted(
+        (a, b) => b.length - a.length,
+      )[0]!;
+      if (!rows.length) break;
+      rows.pop();
+    }
+    return Object.values(history).some(Boolean) ? history : undefined;
+  }
+}
+
+function remember<T>(
+  map: Map<string, T>,
+  key: string,
+  value: T,
+  ...pinned: (string | undefined)[]
+) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_STEPS) map.delete([...map.keys()].find((k) => !pinned.includes(k))!);
+}
 
 /** One dispatch. The agent sees only sanitized calls and fixed receipts. Only the
  * provider sees the latest raw batch and a bounded projection of prior steps. */
@@ -433,7 +553,7 @@ export class ObservationRun {
   readonly #names: string[];
   readonly #desktop: OperatorToolBinding["desktop"];
   readonly #ids = new Set<string>();
-  readonly #steps?: PriorStep[];
+  #steps?: StepHistory;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
 
@@ -448,7 +568,7 @@ export class ObservationRun {
       this.#desktop &&
       this.#names.some((name) => name !== "desktop_list_windows" && name !== "desktop_observe")
     )
-      this.#steps = [];
+      this.#steps = new StepHistory();
   }
 
   current() {
@@ -484,7 +604,7 @@ export class ObservationRun {
     this.#ids.clear();
     this.#edits.clear();
     this.#attempted.clear();
-    if (this.#steps) this.#steps.length = 0;
+    this.#steps = undefined;
     this.#closed = true;
     this.#batch = [];
     this.#releaseGrants();
@@ -570,8 +690,13 @@ export class ObservationRun {
       const snapshot: unknown = desktop ? JSON.parse(JSON.stringify(data)) : undefined;
       if (desktop) this.#rememberIds(snapshot);
       let text = desktop ? this.fence(snapshot) : label;
-      if (slot === this.#batch.at(-1) && this.#steps?.length)
-        text += "\n" + this.fence({ priorSteps: this.#steps });
+      if (slot === this.#batch.at(-1) && this.#steps?.recent.length)
+        text +=
+          "\n" +
+          this.fence({
+            priorSteps: this.#steps.recent,
+            historyThroughPriorSteps: this.#steps.summary(this.#ids, this.#edits),
+          });
       const receipt = desktop ? this.fence(desktopReceipt(snapshot, !!image)) : label;
       slot.frame = { ...pending, label, text, image, receipt, data: snapshot };
       ready.resolve(receipt);
@@ -589,19 +714,19 @@ export class ObservationRun {
   // an element with its label now, before releasing the observation it refers to.
   #rememberStep(frame: Frame, next: Slot[]) {
     if (!this.#steps) return;
+    const attempt = actionAttempt(frame.original, frame.data);
+    if (!attempt) return;
     const view = readback(frame, next, this.#ids, this.#edits);
-    this.#steps.push({
-      ...actionAttempt(frame.original, frame.data),
-      control: frame.control,
-      captured: !!frame.image,
-      windowTitle: view?.windowTitle,
-      selected: view?.selected,
-    });
-    while (
-      this.#steps.length > MAX_STEPS ||
-      Buffer.byteLength(JSON.stringify({ priorSteps: this.#steps })) > MAX_STEP_BYTES
-    )
-      this.#steps.shift();
+    this.#steps.add(
+      {
+        ...attempt,
+        control: frame.control,
+        captured: !!frame.image,
+        windowTitle: view?.windowTitle,
+        selected: view?.selected,
+      },
+      this.#batch.length === 1,
+    );
   }
 
   async verify(localId?: string) {
@@ -888,7 +1013,7 @@ export class ObservationRun {
     if (desktop) {
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         /[a-z0-9+/_-]{64}/iu.test(text.replaceAll(/[\r\n]/gu, ""))

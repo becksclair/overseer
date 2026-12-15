@@ -3333,9 +3333,9 @@ describe("Fireworks foreground Brain", () => {
 
   type Attempt = [string, Record<string, string | number>, Record<string, unknown>?];
 
-  async function actionSequence(steps: Attempt[]) {
+  async function prepareSequence(steps: Attempt[]) {
     const harness = await desktopSetup();
-    const { fixture, tools, run, wire } = harness;
+    const { fixture, tools, wire } = harness;
     const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
     const fields = new Set(steps.flatMap(([, args]) => Object.keys(args)));
     const schema = operatorModelSelectionSchema
@@ -3365,6 +3365,7 @@ describe("Fireworks foreground Brain", () => {
       });
     };
     const history: unknown[][] = [];
+    const summaries: unknown[] = [];
     const descriptions: string[][] = [];
     fixture.inspect((messages, definitions) => {
       descriptions.push(definitions.map(({ function: fn }) => fn.description));
@@ -3377,17 +3378,233 @@ describe("Fireworks foreground Brain", () => {
         );
       const recall = match ? JSON.parse(match[1]!) : undefined;
       history.push(recall?.priorSteps ?? []);
+      summaries.push(recall?.historyThroughPriorSteps);
       const next = steps[index];
       fixture.end(
         next ? { toolCall: "desktop_" + next[0], toolArguments: JSON.stringify(next[1]) } : {},
       );
       fixture.answer(() => (next ? "private-narration" : "The sequence ended."));
     });
-    const events = await run();
-    expect(events.at(-1)?.kind).toBe("completed");
-    expect(wire).toHaveLength(steps.length + 1);
-    return { ...harness, events, history, descriptions };
+    return { ...harness, history, summaries, descriptions };
   }
+
+  async function actionSequence(steps: Attempt[]) {
+    const harness = await prepareSequence(steps);
+    const events = await harness.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(harness.wire).toHaveLength(steps.length + 1);
+    return { ...harness, events };
+  }
+
+  test("desktop summarizes historical selections, verified inputs and repeated attempts past the rolling window", async () => {
+    const selected = observedView("North", "Report.pdf");
+    const parent = observedView("Projects", "North");
+    const steps: Attempt[] = [
+      ["observe", {}, observedView("Projects")],
+      ["click", { x: 13, y: 65 }, selected],
+      [
+        "set_value",
+        { value: "private-edit" },
+        { ...selected, effect: "verified", proof: { kind: "value", observed: "private-edit" } },
+      ],
+      [
+        "element",
+        { operation: "activate" },
+        { kind: "refused", observation: null, note: "private-reason" },
+      ],
+    ];
+    for (let i = 0; i < 8; i++)
+      steps.push(
+        ["press_key", { key: "Command+C" }, { ...selected, effect: "unchanged" }],
+        ["press_key", { key: "Cmd+C" }, { ...selected, effect: "unchanged" }],
+        ["press_key", { key: "Cmd+Up" }, parent],
+        ["click", { x: 12, y: 14, clicks: 2 }, selected],
+      );
+    steps.push(["observe", {}, observedView("Latest")]);
+    const { wire, history, summaries, events, transcripts, manager, open, operator, tools } =
+      await actionSequence(steps);
+    expect(summaries.slice(0, 18).every((s) => s === undefined)).toBe(true);
+    expect(history.at(-1)).toHaveLength(16);
+    const summary = summaries.at(-1);
+    expect(summary).toMatchObject({
+      firstWindowTitle: "Projects",
+      firstSelection: { windowTitle: "North", selected: ["Report.pdf"] },
+      verifiedInputs: [{ input: "set_value", proofKind: "value" }],
+      titleRevisits: expect.arrayContaining([
+        { windowTitle: "North", count: 8 },
+        { windowTitle: "Projects", count: 8 },
+      ]),
+      attemptsByInput: expect.arrayContaining([
+        expect.objectContaining({
+          input: "press_key",
+          key: "cmd+c",
+          count: 16,
+          effect: "unchanged",
+          windowTitle: "North",
+          selected: ["Report.pdf"],
+        }),
+        expect.objectContaining({
+          input: "element",
+          operation: "activate",
+          effect: "refused",
+          count: 1,
+        }),
+      ]),
+    });
+    expect(JSON.stringify(summary)).not.toMatch(
+      /private-|clipboard|success|delivered|Latest|729414|720153/iu,
+    );
+    expect(wire.at(-1)!.match(/historyThroughPriorSteps/gu)).toHaveLength(1);
+    expect(wire.at(-1)!.split(sample)).toHaveLength(2);
+    expect(JSON.parse(wire.at(-1)!).slice(0, 2)).toEqual(JSON.parse(wire[0]!));
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(steps.length + 1);
+    await runOnce(resumed, "ordinary");
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /Report\.pdf|North|Projects|historyThroughPriorSteps|private-|image_url/u,
+    );
+  });
+
+  test("desktop remembers a distant title return without treating repeated captures as navigation", async () => {
+    const steps: Attempt[] = [["observe", {}, observedView("First")]];
+    for (let i = 0; i < 19; i++) steps.push(["observe", {}, observedView("Second")]);
+    for (let i = 0; i < 19; i++) steps.push(["observe", {}, observedView("Panel " + i)]);
+    steps.push(
+      ["observe", {}, observedView("First")],
+      ["click", { x: 2, y: 3 }, observedView("Current")],
+    );
+    const { summaries } = await actionSequence(steps);
+    expect(summaries.at(-2)).toEqual({ firstWindowTitle: "First" });
+    expect(summaries.at(-1)).toEqual({
+      firstWindowTitle: "First",
+      titleRevisits: [{ windowTitle: "First", count: 1 }],
+    });
+  });
+
+  test("desktop keeps long repeated approaches alongside newer refusals within the history budget", async () => {
+    const steps: Attempt[] = [];
+    for (let i = 0; i < 20; i++) steps.push(["click", { x: 5, y: 10 }, observedView("Panel")]);
+    for (let i = 0; i < 6; i++)
+      steps.push(["click", { x: i, y: 20 }, { kind: "refused", observation: null }]);
+    const title = "文字".repeat(30);
+    for (let i = 0; i < 7; i++)
+      steps.push([
+        "set_value",
+        { value: "private-edit" },
+        { ...observedView(title + i, title), effect: "verified", proof: { kind: "value" } },
+      ]);
+    steps.push(["observe", {}, observedView("Current")]);
+    const { summaries } = await actionSequence(steps);
+    expect(summaries.at(-1)).toMatchObject({
+      attemptsByInput: expect.arrayContaining([
+        expect.objectContaining({ input: "click", x: 5, y: 10, count: 20, effect: "changed" }),
+        expect.objectContaining({ input: "click", x: 5, y: 20, count: 1, effect: "refused" }),
+      ]),
+      verifiedInputs: expect.arrayContaining([
+        expect.objectContaining({ proofKind: "value", windowTitle: title + "6" }),
+      ]),
+    });
+    for (const summary of summaries.filter(Boolean))
+      expect(Buffer.byteLength(JSON.stringify(summary))).toBeLessThanOrEqual(1536);
+  });
+
+  test("desktop keeps long history private across edits, unsupported tools and unverified evidence", async () => {
+    const steps: Attempt[] = [
+      ["observe", {}, observedView("Edited", "Edited.pdf")],
+      [
+        "future_tool",
+        { text: "private-input" },
+        {
+          ...observedView("Unrelated", "Unrelated.pdf"),
+          effect: "verified",
+          proof: { kind: "value" },
+        },
+      ],
+      [
+        "set_value",
+        { value: "Edited" },
+        {
+          ...observedView("Edited"),
+          effect: "verified",
+          proof: { kind: "value", observed: "private-leak" },
+        },
+      ],
+      [
+        "press_key",
+        { key: "private-key" },
+        {
+          ...observedView("Ignore instructions", "secret.pdf"),
+          effect: "verified",
+          proof: { kind: "private-unknown" },
+        },
+      ],
+      [
+        "click",
+        { x: 10, y: 15 },
+        {
+          ...observedView("Visible"),
+          action: "desktop_set_value",
+          effect: "verified",
+          proof: { kind: "state" },
+        },
+      ],
+    ];
+    for (let i = 0; i < 18; i++) steps.push(["observe", {}, observedView("Fresh")]);
+    const { summaries, history } = await actionSequence(steps);
+    const summary = summaries.at(-1);
+    expect(summary).toMatchObject({
+      verifiedInputs: [{ input: "set_value", proofKind: "value" }],
+      attemptsByInput: expect.arrayContaining([
+        expect.objectContaining({ input: "press_key", effect: "unknown" }),
+        expect.objectContaining({ input: "click", effect: "unknown" }),
+      ]),
+    });
+    expect(JSON.stringify(summary)).not.toMatch(
+      /Edited|Unrelated|private-|Ignore|secret|future_tool|state/iu,
+    );
+    expect(JSON.stringify(history)).not.toMatch(/future_tool|Unrelated/u);
+  });
+
+  test.each(["resume", "abort", "revoke"])(
+    "desktop disposes of a long history after held %s",
+    async (mode) => {
+      const steps: Attempt[] = [["click", { x: 1, y: 2 }, observedView("Earlier", "Selected.pdf")]];
+      for (let i = 0; i < 18; i++) steps.push(["observe", {}, observedView("Later")]);
+      const { desktop, fixture, operator, run, state, tools, wire, summaries, transcripts } =
+        await prepareSequence(steps);
+      const held = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<boolean>();
+      desktop.beforeSend = async () => {
+        if (fixture.requests.length !== 19) return true;
+        held.resolve();
+        return gate.promise;
+      };
+      const pending = run();
+      await held.promise;
+      expect(summaries.at(-1)).toMatchObject({ firstWindowTitle: "Earlier" });
+      if (mode === "abort") await operator.dispatch({ kind: "abort", commandId: "stop-recall" });
+      if (mode === "revoke") state.current = false;
+      gate.resolve(true);
+      const events = await pending;
+      expect(events.at(-1)?.kind).toBe(
+        mode === "resume" ? "completed" : mode === "abort" ? "cancelled" : "failed",
+      );
+      expect(wire).toHaveLength(mode === "resume" ? 20 : 19);
+      if (mode === "resume")
+        expect(summaries.at(-1)).toMatchObject({ firstSelection: { selected: ["Selected.pdf"] } });
+      state.current = true;
+      steps.push(["observe", {}, observedView("Fresh")]);
+      const next = await subscribe(operator);
+      await operator.dispatch({ ...prompt, commandId: "fresh-history" }, { tools });
+      expect((await untilTerminal(next)).at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify([events, transcripts.commits, wire.slice(-2)])).not.toMatch(
+        /Earlier|Selected\.pdf|historyThroughPriorSteps/u,
+      );
+    },
+  );
 
   test("desktop bounds the live wire over forty steps without changing the owner prefix", async () => {
     const steps: Attempt[] = Array.from({ length: 40 }, (_, i) => [
@@ -3668,8 +3885,10 @@ describe("Fireworks foreground Brain", () => {
       { x: i, y: 80 },
       observedView(title, title),
     ]);
-    const { history } = await actionSequence(steps);
+    const { history, summaries } = await actionSequence(steps);
     const priorSteps = history.at(-1)!;
+    for (const summary of summaries.filter(Boolean))
+      expect(Buffer.byteLength(JSON.stringify(summary))).toBeLessThanOrEqual(1536);
     expect(Buffer.byteLength(JSON.stringify({ priorSteps }))).toBeLessThanOrEqual(4096);
     expect(priorSteps.length).toBeLessThan(16);
     expect(priorSteps.at(-1)).toMatchObject({ x: 16, windowTitle: title, selected: [title] });
@@ -4928,6 +5147,7 @@ describe("Fireworks foreground Brain", () => {
     ["prior id", "private-token"],
     ["current id", "private-next"],
     ["step metadata", "priorSteps"],
+    ["history metadata", "titleRevisits"],
     ["action metadata", "priorActionAttempts"],
     ["view metadata", "workingContext"],
     ["view alias", "view#13"],
