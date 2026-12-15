@@ -69,6 +69,7 @@ function actionKeys({ name, arguments: args }: ToolCall) {
   if (
     name === "desktop_list_windows" ||
     name === "desktop_observe" ||
+    name === "desktop_inspect_elements" ||
     name === "desktop_list_folder" ||
     name === "desktop_find_entries" ||
     name === "desktop_entry_metadata"
@@ -273,6 +274,10 @@ function reportedEffect(name: string, data: unknown) {
 /** What a read showed, without the observation id that is new on every capture. Pixels alone
  * do not count, so a blinking cursor is not news. A refused read shows nothing. */
 function readEvidence({ original, data }: Frame) {
+  if (original.name === "desktop_inspect_elements") {
+    if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "elements") return;
+    return digest({ ...data, observationId: undefined, next: undefined });
+  }
   if (original.name !== "desktop_list_windows" && original.name !== "desktop_observe") return;
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
   const shot = "observation" in data ? data.observation : undefined;
@@ -578,6 +583,7 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
         ].find((op) => op === args.operation),
       };
     case "observe":
+    case "inspect_elements":
     case "list_windows":
       return { input, effect: step.effect === "refused" ? step.effect : undefined };
     case "type_text":
@@ -849,7 +855,12 @@ export class ObservationRun {
     this.#desktop = binding.desktop;
     if (
       this.#desktop &&
-      this.#names.some((name) => name !== "desktop_list_windows" && name !== "desktop_observe")
+      this.#names.some(
+        (name) =>
+          name !== "desktop_list_windows" &&
+          name !== "desktop_observe" &&
+          name !== "desktop_inspect_elements",
+      )
     )
       this.#steps = new StepHistory();
   }
@@ -1428,6 +1439,14 @@ export class ObservationRun {
       ])
         if (typeof value === "string" && value) this.#ids.add(value);
     }
+    if (
+      "kind" in data &&
+      data.kind === "elements" &&
+      "next" in data &&
+      typeof data.next === "string" &&
+      data.next
+    )
+      this.#ids.add(data.next);
     if ("observationId" in data && typeof data.observationId === "string" && data.observationId)
       this.#ids.add(data.observationId);
     const observation = "observation" in data ? data.observation : data;

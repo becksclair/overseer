@@ -538,6 +538,102 @@ test("never-dispatched inputs have correlated refusals but no repetition history
   expect(sent).toBe(2);
 });
 
+test.each([true, false])(
+  "the latest element page keeps the same private grant and provides no new image (read %s)",
+  async (reading) => {
+    let lookups = 0;
+    const p = proposalFixture(async (name, args) => {
+      if (name === "desktop_observe") {
+        lookups++;
+        p.state.latest = "held";
+        return {
+          kind: "observation",
+          observation: {
+            id: "held",
+            window: draft,
+            width: 10,
+            height: 10,
+            accessibility: "complete",
+            omitted: 1,
+            elements: [],
+            png: new Uint8Array(pixels),
+          },
+        };
+      }
+      if (name !== "desktop_inspect_elements") throw Error("Unexpected input");
+      if ("cursor" in (args as object))
+        return { kind: "refused", code: "UnknownCursor", reason: "Unknown continuation." };
+      return {
+        kind: "elements",
+        observationId: "held",
+        elements: [],
+        remaining: 0,
+      };
+    }, reading);
+    const read = "desktop_inspect_elements";
+    expect(p.binding.tools.some((tool) => tool.name === read)).toBe(true);
+    await inspectStep(await p.batch([["desktop_observe", { app: "Notes" }]])[0]);
+    const pages = await Promise.all(
+      p.batch([
+        [read, { observation: "held", cursor: "bad" }],
+        [read, { observation: "held" }],
+      ]),
+    );
+    const [bad, current] = await Promise.all(pages.map(inspectStep));
+    expect(bad!.data).toMatchObject({ kind: "refused", code: "UnknownCursor" });
+    expect(current).toMatchObject({
+      current: true,
+      data: { kind: "elements", observationId: "held" },
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(reading);
+    if (reading)
+      await expect(Promise.resolve(p.batch([["desktop_observe", {}]])[0])).rejects.toThrow(
+        "outside the live grant",
+      );
+    const page = await p.batch([[read, { observation: "held" }]])[0];
+    p.state.latest = "replacement";
+    expect((await inspectStep(page))?.current).toBe(false);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    expect(p.state.progress).toHaveLength(0);
+    expect(lookups).toBe(1);
+    p.run.finish();
+  },
+);
+
+test("a bad inspection cursor never lets a later sibling send input", async () => {
+  const calls: string[] = [];
+  const p = proposalFixture(async (name) => {
+    calls.push(name);
+    return { kind: "refused", code: "UnknownCursor", reason: "Unknown continuation." };
+  });
+  const result = await Promise.all(
+    p.batch([
+      ["desktop_inspect_elements", { observation: "held", cursor: "bad" }],
+      ["desktop_press_key", { observation: "held", key: "cmd+s" }],
+    ]),
+  );
+  expect(calls).toEqual(["desktop_inspect_elements"]);
+  expect((await inspectStep(result[1]))?.data).toMatchObject({
+    kind: "refused",
+    code: "PriorStepIncomplete",
+  });
+});
+
+test("a page already in hand is invalid when the owner stops the task", async () => {
+  const p = proposalFixture(async () => ({
+    kind: "elements",
+    observationId: "held",
+    elements: [],
+    remaining: 0,
+  }));
+  p.state.latest = "held";
+  const page = await p.batch([["desktop_inspect_elements", { observation: "held" }]])[0];
+  p.access.speech(owner, "start");
+  p.access.speech(owner, "cancel");
+  expect((await inspectStep(page))?.current).toBe(false);
+});
+
 test("one-shot read instructions do not invite grouping multiple looks", () => {
   const p = proposalFixture(async () => {
     throw new Error("not called");

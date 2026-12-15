@@ -253,6 +253,8 @@ const box = (y: number, x = 10, width = 100, height = 10) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
 
+const offscreen = { bounds: { x: 0, y: 500, width: 9, height: 9, space: "stream_pixels" } };
+
 const entry = (index: number, extra: Json = {}) =>
   element(index, "list_item", `Entry ${index} ${"x".repeat(24)}`, {
     semantic_actions: ["focus", "activate", "select"],
@@ -269,6 +271,36 @@ async function attempt(name: string, args: object) {
 }
 
 const click = (observation: string) => invoke("desktop_click", { observation, x: 1, y: 1 });
+
+async function inspect(args: object, input?: Parameters<SkyDesktop["invoke"]>[2]["input"]) {
+  const result = await desktop.invoke("desktop_inspect_elements", args, {
+    isCurrent: () => true,
+    input,
+  });
+  if (result.kind !== "elements") throw new Error(JSON.stringify(result));
+  return result;
+}
+
+/** Follows the cursors to the end, as a model would. */
+async function inspectAll(observation: string, find?: string) {
+  const pages = [await inspect({ observation, find })];
+  for (let { next } = pages[0]!; next; { next } = pages.at(-1)!) {
+    pages.push(await inspect({ observation, cursor: next }));
+    if (pages.length > 500) throw new Error("The pages never end");
+  }
+  return pages;
+}
+
+const manyWindows = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({
+    window_id: String(100 + i),
+    pid: 43,
+    app_id: "com.example.Paint",
+    wm_class: "Paint",
+    title: `Canvas ${i}`,
+    focused: false,
+    hidden: false,
+  }));
 
 async function until(condition: () => boolean) {
   for (let i = 0; i < 400; i++) {
@@ -455,8 +487,6 @@ describe("selection", () => {
   });
 
   describe("a window with more elements than fit", () => {
-    const offscreen = { bounds: { x: 0, y: 500, width: 9, height: 9, space: "stream_pixels" } };
-
     test("lists every row of a long list, the selected one in full", async () => {
       service.elements = Array.from({ length: 160 }, (_, i) =>
         entry(i, i === 158 ? { ...flags("selected"), ...offscreen } : {}),
@@ -555,6 +585,206 @@ describe("selection", () => {
       expect(observation.elements.some(({ brief }) => brief)).toBe(true);
       expect(JSON.stringify({ ...observation, png: undefined })).not.toContain("hunter2");
     });
+  });
+
+  describe("reading on in the same capture", () => {
+    test("reaches every element a large selection crowded out, without asking the service", async () => {
+      service.elements = Array.from({ length: 2000 }, (_, i) =>
+        entry(i, i < 1500 ? { ...flags("selected"), ...offscreen } : {}),
+      );
+      const { id, omitted, note } = await observe();
+      expect(omitted).toBeGreaterThan(0);
+      expect(note).toContain("desktop_inspect_elements");
+      const before = service.requests.length;
+
+      const pages = await inspectAll(id);
+      const read = pages.flatMap(({ elements }) => elements);
+      expect(read.map((item) => item.id)).toEqual(Array.from({ length: 2000 }, (_, i) => i));
+      expect(read.every((item) => item.label && item.actions && item.box && !item.brief)).toBe(
+        true,
+      );
+      expect(pages.every(({ elements }) => textSize(elements) <= 16_000)).toBe(true);
+      expect(pages.at(-1)).toMatchObject({ remaining: 0 });
+      let seen = 0;
+      for (const { elements, remaining } of pages) {
+        seen += elements.length;
+        expect(remaining).toBe(2000 - seen);
+      }
+      expect(service.requests).toHaveLength(before);
+
+      // Nothing was spent, so an element found this way can be used at once.
+      expectAction(
+        await invoke("desktop_element", { observation: id, element: 1999, operation: "activate" }),
+      );
+    });
+
+    test("find narrows the pages, and its cursor keeps that filter", async () => {
+      service.elements = Array.from({ length: 600 }, (_, i) =>
+        entry(i, i % 2 ? { role: "cell" } : {}),
+      );
+      const { id } = await observe();
+      const pages = await inspectAll(id, "CELL");
+      expect(pages.length).toBeGreaterThan(1);
+      expect(pages.flatMap(({ elements }) => elements).map((item) => item.id)).toEqual(
+        Array.from({ length: 300 }, (_, i) => i * 2 + 1),
+      );
+      const cursor = pages[0]!.next;
+      expect(await inspect({ observation: id, find: "CELL", cursor })).toEqual(pages[1]!);
+      expect(
+        await invoke("desktop_inspect_elements", { observation: id, find: "row", cursor }),
+      ).toMatchObject({ kind: "refused", code: "UnknownCursor" });
+    });
+
+    test("gives a long filename whole where the observation shortens it", async () => {
+      const name = `${"Quarterly report ".repeat(14)}final.pdf`;
+      service.elements = [element(0, "list_item", name)];
+      const { id, elements, note } = await observe();
+      expect(elements[0]!.label).toEndWith("…");
+      expect(note).toContain("Longer labels and values are cut");
+      expect((await inspect({ observation: id })).elements[0]!.label).toBe(name);
+    });
+
+    test("an element larger than a page continues until its text and actions are complete", async () => {
+      const value = `${'"quoted"\n😀'.repeat(4000)}end`;
+      const actions = ["set_value", "focus"];
+      service.elements = [
+        element(0, "button", "Before"),
+        element(1, "text", "Body", { value, semantic_actions: actions }),
+        element(2, "button", "After"),
+      ];
+      const { id } = await observe();
+      const pages = await inspectAll(id);
+      const body = pages.flatMap(({ elements }) => elements).filter((item) => item.id === 1);
+      expect(pages.every(({ elements }) => textSize(elements) <= 16_000)).toBe(true);
+      expect(body.length).toBeGreaterThan(2);
+      expect(body.map((item) => item.value ?? "").join("")).toBe(value);
+      expect(
+        body.every((item) => !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(item.value ?? "")),
+      ).toBe(true);
+      expect(body.flatMap((item) => item.actions ?? [])).toEqual(actions);
+      expect(body.map((item) => !!item.partial)).toEqual(body.map((_, i) => i < body.length - 1));
+      expect(body.map((item) => !!item.continued)).toEqual(body.map((_, i) => i > 0));
+      expect(pages.at(-1)!.elements.at(-1)).toMatchObject({ id: 2, label: "After" });
+    });
+
+    test("never shows or matches a secure value", async () => {
+      service.elements = [
+        element(0, "text", "Passphrase", { ...flags("password"), value: "hunter2" }),
+        element(1, "text", "Token", { text: { content: "hunter2", content_suppressed: true } }),
+      ];
+      const { id } = await observe();
+      const { elements } = await inspect({ observation: id });
+      expect(elements.map(({ label }) => label)).toEqual(["Passphrase", "Token"]);
+      expect(JSON.stringify(elements)).not.toContain("hunter2");
+      expect(await inspect({ observation: id, find: "hunter2" })).toMatchObject({
+        elements: [],
+        remaining: 0,
+      });
+    });
+
+    test("a repeated cursor gives the same page, and one from another observation is refused", async () => {
+      service.elements = Array.from({ length: 600 }, (_, i) => entry(i));
+      const old = await observe();
+      const { next: cursor } = await inspect({ observation: old.id });
+      const page = await inspect({ observation: old.id, cursor });
+      expect(await inspect({ observation: old.id, cursor })).toEqual(page);
+
+      const { id } = await observe();
+      for (const foreign of [cursor, "made-up"])
+        expect(
+          await invoke("desktop_inspect_elements", { observation: id, cursor: foreign }),
+        ).toMatchObject({ kind: "refused", code: "UnknownCursor" });
+      for (const observation of [old.id, "made-up"])
+        expect(await invoke("desktop_inspect_elements", { observation, cursor })).toMatchObject({
+          kind: "refused",
+          code: "StaleObservation",
+        });
+    });
+
+    test("an action before it in the same batch retires the observation", async () => {
+      const { id } = await observe();
+      const [, read] = await Promise.all([
+        click(id),
+        invoke("desktop_inspect_elements", { observation: id }),
+      ]);
+      expect(read).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    });
+
+    test("cursors survive an action the service refused before input", async () => {
+      service.elements = Array.from({ length: 600 }, (_, i) => entry(i));
+      const { id } = await observe();
+      const { next: cursor } = await inspect({ observation: id });
+      service.act = () => ({ type: "error", code: "InvalidRequest", message: "Private" });
+      expect(await invoke("desktop_press_key", { observation: id, key: "Nope" })).toMatchObject({
+        kind: "refused",
+      });
+      expect((await inspect({ observation: id, cursor })).elements.length).toBeGreaterThan(0);
+    });
+
+    test("waits while the caller speaks, then answers from the same capture", async () => {
+      const { id } = await observe();
+      const before = service.requests.length;
+      const quiet = Promise.withResolvers<boolean>();
+      let answered = false;
+      const reading = inspect(
+        { observation: id },
+        { ready: () => quiet.promise, dispatchable: () => true, speechEpoch: () => 1 },
+      ).finally(() => (answered = true));
+      await Bun.sleep(15);
+      expect(answered).toBe(false);
+      quiet.resolve(true);
+      expect((await reading).elements).toHaveLength(5);
+      expect(service.requests).toHaveLength(before);
+    });
+
+    test("gives nothing once the grant ends, even during a hold, and a retry can succeed", async () => {
+      const { id } = await observe();
+      const before = service.requests.length;
+      let current = true;
+      const quiet = Promise.withResolvers<boolean>();
+      const held = desktop.invoke(
+        "desktop_inspect_elements",
+        { observation: id },
+        {
+          isCurrent: () => current,
+          input: { ready: () => quiet.promise, dispatchable: () => true, speechEpoch: () => 0 },
+        },
+      );
+      await Bun.sleep(5);
+      current = false;
+      quiet.resolve(true);
+      expect(await held).toEqual({ kind: "cancelled", dispatched: false });
+      expect(
+        await invoke("desktop_inspect_elements", { observation: id }, AbortSignal.abort()),
+      ).toEqual({ kind: "cancelled", dispatched: false });
+      expect((await inspect({ observation: id })).elements).toHaveLength(5);
+      expect(service.requests).toHaveLength(before);
+
+      desktop.dispose();
+      expect(await invoke("desktop_inspect_elements", { observation: id })).toEqual({
+        kind: "cancelled",
+        dispatched: false,
+      });
+    });
+  });
+
+  test("a long window list says what it leaves out and can be continued", async () => {
+    service.windows = manyWindows(230);
+    const refused = await invoke("desktop_observe", { app: "Paint" });
+    expect(refused).toMatchObject({ code: "AmbiguousApp", windowsOmitted: 130 });
+
+    const ids: number[] = [];
+    const counts: number[] = [];
+    for (let skip: number | undefined = 0; skip !== undefined;) {
+      const page = await invoke("desktop_list_windows", { app: "Paint", skip });
+      if (page.kind !== "windows") throw new Error(JSON.stringify(page));
+      ids.push(...page.windows.map(({ window_id }) => window_id));
+      counts.push(page.omitted);
+      skip = page.next;
+    }
+    expect(ids).toEqual(Array.from({ length: 230 }, (_, i) => 100 + i));
+    // The last page alone does not show every window, so it must not read as a complete list.
+    expect(counts).toEqual([130, 130, 200]);
   });
 
   test("refuses an image of another window", async () => {

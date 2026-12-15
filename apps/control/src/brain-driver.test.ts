@@ -2462,6 +2462,14 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
+        if (scenario === "read" && wire.length === 2) {
+          fixture.end({
+            toolCall: "desktop_inspect_elements",
+            toolArguments: JSON.stringify({ observation: "fixture-417", find: "label" }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
         if (
           scenario === "cycle" ||
           wire.length === 1 ||
@@ -2512,6 +2520,13 @@ describe("brain driver", () => {
               },
               async invoke(name) {
                 calls.push(name);
+                if (name === "desktop_inspect_elements")
+                  return {
+                    kind: "elements",
+                    observationId: "fixture-417",
+                    elements: [{ id: 737, role: "button", label: "private-page-label-425" }],
+                    remaining: 0,
+                  };
                 if (
                   scenario === "revoke" ||
                   scenario === "stop" ||
@@ -2727,7 +2742,11 @@ describe("brain driver", () => {
           expect(sent.join("")).not.toContain(answer);
         } else {
           await until(() => sent.some((e) => e.includes(answer)), 3000);
-          expect(wire).toHaveLength(2);
+          expect(wire).toHaveLength(scenario === "read" ? 3 : 2);
+          if (scenario === "read") {
+            expect(wire[2]).toContain("private-page-label-425");
+            expect(wire[2]).not.toContain(encoded);
+          }
           expect(wire[1]).toContain(encoded);
           expect(wire[1]).toContain("Untrusted Secret");
           expect(wire[1]).toContain(question);
@@ -2739,20 +2758,22 @@ describe("brain driver", () => {
           expect(final?.hostLabel).toBe(scenario === "act" ? "verified" : "observed");
           expect(png.every((b) => b === 0)).toBe(true);
           expect(disposed).toBe(true);
-          expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
+          expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 3 : skyDesktopTools.length);
         }
         expect(calls).toEqual(
-          scenario === "fresh-status"
-            ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-            : scenario === "cycle"
-              ? Array(3).fill("desktop_activate_window")
-              : isReplacement
-                ? ["desktop_observe", "desktop_activate_window"]
-                : [
-                    scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                      ? "desktop_activate_window"
-                      : "desktop_observe",
-                  ],
+          scenario === "read"
+            ? ["desktop_observe", "desktop_inspect_elements"]
+            : scenario === "fresh-status"
+              ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
+              : scenario === "cycle"
+                ? Array(3).fill("desktop_activate_window")
+                : isReplacement
+                  ? ["desktop_observe", "desktop_activate_window"]
+                  : [
+                      scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                        ? "desktop_activate_window"
+                        : "desktop_observe",
+                    ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);
@@ -2766,7 +2787,13 @@ describe("brain driver", () => {
           ledger.replay(id, 0),
           ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
         ]);
-        for (const token of [encoded, "fixture-417", "Untrusted Secret", "priorCallerRequests"])
+        for (const token of [
+          encoded,
+          "fixture-417",
+          "Untrusted Secret",
+          "priorCallerRequests",
+          "private-page-label-425",
+        ])
           expect(durable).not.toContain(token);
         expect(JSON.stringify(captured(ledger, id))).not.toContain(answer);
       } finally {

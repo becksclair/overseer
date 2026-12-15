@@ -62,7 +62,7 @@ const routes = new Set<string>(
 const edges = new Set(["start", "end"]);
 const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
-  `observe capture screenshot list_windows focus_window read click double_click right_click drag
+  `observe inspect_elements capture screenshot list_windows focus_window read click double_click right_click drag
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle

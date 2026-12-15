@@ -45,6 +45,10 @@ export type SkyDesktopElement = {
   box?: [number, number, number, number];
   /** Listed without its actions, box and any value beside its label. Its id still works. */
   brief?: true;
+  /** Inspection only: the rest of this element's text or actions is on the next page. */
+  partial?: true;
+  /** Inspection only: the text and actions here follow on from the previous page. */
+  continued?: true;
 };
 export type SkyDesktopObservation = {
   /** The only id the next action accepts. A later observation or action retires it. */
@@ -54,7 +58,7 @@ export type SkyDesktopObservation = {
   width: number;
   height: number;
   elements: SkyDesktopElement[];
-  /** Elements left out of the list entirely. `desktop_observe` with `find` reaches them. */
+  /** Elements left out of the list entirely. `desktop_inspect_elements` reaches them. */
   omitted: number;
   /** Says what the list leaves out, when it leaves anything out. */
   note?: string;
@@ -69,7 +73,16 @@ export type SkyDesktopProof = {
   observed: string;
 };
 export type SkyDesktopResult =
-  | { kind: "windows"; windows: SkyDesktopWindow[]; omitted: number }
+  /** `omitted` counts every matching window not listed here, skipped ones too. `next` continues. */
+  | { kind: "windows"; windows: SkyDesktopWindow[]; omitted: number; next?: number }
+  /** More of the newest observation, from memory. `remaining` includes a partial last element. */
+  | {
+      kind: "elements";
+      observationId: string;
+      elements: SkyDesktopElement[];
+      remaining: number;
+      next?: string;
+    }
   | { kind: "observation"; observation: SkyDesktopObservation }
   | {
       kind: "action";
@@ -91,6 +104,8 @@ export type SkyDesktopResult =
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
       windows?: SkyDesktopWindow[];
+      /** How many more there were. `desktop_list_windows` lists them. */
+      windowsOmitted?: number;
     }
   /** No input was delivered. */
   | {
@@ -99,6 +114,8 @@ export type SkyDesktopResult =
       reason: string;
       observation?: SkyDesktopObservation;
       windows?: SkyDesktopWindow[];
+      /** How many more there were. `desktop_list_windows` lists them. */
+      windowsOmitted?: number;
     }
   /** The caller aborted or lost authority. With `dispatched`, input may have taken effect. */
   | { kind: "cancelled"; dispatched: boolean };
@@ -123,14 +140,27 @@ export type SkyDesktop = {
   dispose(): void;
 };
 
-type Observed = { id: string; window: SkyWindow; shot: Omit<SkyShot, "png">; speechEpoch: number };
+type Observed = {
+  id: string;
+  window: SkyWindow;
+  shot: Omit<SkyShot, "png">;
+  speechEpoch: number;
+  /** Where each cursor handed out for this observation continues. */
+  pages: Map<string, Place>;
+};
+/** `offset` counts into one element's text and actions, for an element larger than a page. */
+type Place = { find?: string; element: number; offset: number };
+type ObservedAction = Exclude<
+  Extract<SkyDesktopCall, { args: { observation: string } }>,
+  { name: "desktop_inspect_elements" }
+>;
 type Step = { input: MacOperation } | { accessibility: AxOperation };
 type Plan = { steps: Step[] } | { code: string };
 type ImageSize = { width: number; height: number };
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
   Extract<SkyDesktopResult, { kind: "action" }>,
-  "effect" | "proof" | "observation" | "windows"
+  "effect" | "proof" | "observation" | "windows" | "windowsOmitted"
 >;
 
 /** A window left alone this long is observed again before input. */
@@ -138,7 +168,7 @@ const OBSERVATION_LIFETIME_MS = 120_000;
 /** A second look for apps that had not drawn yet. */
 const SETTLE_AGAIN_MS = 250;
 const MAX_WINDOWS = 100;
-/** Every step resends this list, so its text is bounded. The number of elements is not. */
+/** Bounds the text of one list or page. The number of elements is not bounded. */
 const MAX_ELEMENT_CHARS = 16_000;
 const MAX_LABEL_CHARS = 200;
 
@@ -148,6 +178,7 @@ const reasons: Record<string, string> = {
   SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
   AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
   WindowNotFound: "No open window matches.",
+  UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
   UnknownElement: "The observation has no such element.",
   ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
   PointOutsideImage: "The point lies outside the observed image.",
@@ -220,7 +251,13 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   }
 
   function publish(window: SkyWindow, { png, ...shot }: SkyShot, speechEpoch: number) {
-    const observed = { id: `${session}-${++sequence}`, window, shot, speechEpoch };
+    const observed = {
+      id: `${session}-${++sequence}`,
+      window,
+      shot,
+      speechEpoch,
+      pages: new Map(),
+    };
     keep(observed);
     return { observed, png };
   }
@@ -251,16 +288,30 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     await previous;
     if (!isLive(live)) return cancelled(false);
     const found = choose(windows, args, selected);
-    if ("code" in found)
-      return refused(found.code, { windows: found.windows.slice(0, MAX_WINDOWS).map(describe) });
+    if ("code" in found) return refused(found.code, attached(found.windows));
     const { observed, png } = await see(found.window, live);
     return { kind: "observation" as const, observation: view(observed, png, args.find) };
   }
 
-  async function act(
-    call: Extract<SkyDesktopCall, { args: { observation: string } }>,
+  /** Reads on in the capture already held, so it asks nothing of the service and spends nothing. */
+  async function inspect(
+    { observation, find, cursor }: SkyDesktopArguments<"desktop_inspect_elements">,
     live: Live,
   ): Promise<SkyDesktopResult> {
+    if (!(await inputGrant(live))) return cancelled(false);
+    const held = latest;
+    if (held?.id !== observation) return refused("StaleObservation");
+    const place = cursor ? held.pages.get(cursor) : { find, element: 0, offset: 0 };
+    if (!place || (find && find !== place.find)) return refused("UnknownCursor");
+
+    const { next, ...page } = pageElements(held.shot, place);
+    if (!next) return { kind: "elements", observationId: observation, ...page };
+    const token = `${observation}.${Bun.hash(JSON.stringify(next)).toString(36)}`;
+    held.pages.set(token, next);
+    return { kind: "elements", observationId: observation, ...page, next: token };
+  }
+
+  async function act(call: ObservedAction, live: Live): Promise<SkyDesktopResult> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
@@ -322,7 +373,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!delivered && outcome.kind === "stale") return refused("StaleObservation");
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
-      keep({ ...base, id: before.id });
+      keep({ ...base, id: before.id, pages: before.pages });
       const unknownKey = call.name === "desktop_press_key" && outcome.code === "InvalidRequest";
       return refused(outcome.code, unknownKey ? { reason: badKey } : {});
     }
@@ -383,7 +434,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       siblings && (!open || siblings.some(({ windowId }) => !knownBefore.has(windowId)));
     const extra = {
       ...(observation && { observation }),
-      ...(listed && { windows: siblings.slice(0, MAX_WINDOWS).map(describe) }),
+      ...(listed && attached(siblings)),
     };
     if (open === false)
       return {
@@ -460,7 +511,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       }),
       ...("code" in outcome && { code: outcome.code }),
       ...(seen && { observation: view(seen.observed, seen.png) }),
-      ...(launch && !window && { windows: owned.slice(0, MAX_WINDOWS).map(describe) }),
+      ...(launch && !window && attached(owned)),
     };
   }
 
@@ -474,12 +525,19 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       switch (call.name) {
         case "desktop_list_windows": {
           const windows = matching(await list(live), call.args.app);
+          const skip = call.args.skip ?? 0;
+          const page = windows.slice(skip, skip + MAX_WINDOWS).map(describe);
+          const end = skip + page.length;
           return {
             kind: "windows",
-            windows: windows.slice(0, MAX_WINDOWS).map(describe),
-            omitted: Math.max(0, windows.length - MAX_WINDOWS),
+            windows: page,
+            omitted: windows.length - page.length,
+            ...(end < windows.length && { next: end }),
           };
         }
+        case "desktop_inspect_elements":
+          await previous;
+          return await inspect(call.args, live);
         case "desktop_observe":
           return await observe(call.args, live, previous);
         case "desktop_activate_window":
@@ -505,7 +563,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         isCurrent,
         input,
       };
-      const discovery = call.name === "desktop_list_windows" || call.name === "desktop_observe";
+      const discovery =
+        call.name === "desktop_list_windows" ||
+        call.name === "desktop_observe" ||
+        call.name === "desktop_inspect_elements";
       const previous = captured;
       const result = (discovery ? written : idle).then(() => run(call, live, previous));
       // Barriers hold no pixels. Even a failed lookup must wait for an earlier capture before
@@ -513,7 +574,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       const done = result.then(() => {});
       if (discovery) {
         idle = Promise.all([idle, done]).then(() => {});
-        if (call.name === "desktop_observe")
+        if (call.name === "desktop_observe" || call.name === "desktop_inspect_elements")
           captured = Promise.all([previous, done]).then(() => {});
       } else {
         written = captured = idle = done;
@@ -563,7 +624,10 @@ function cancelled(dispatched: boolean) {
 function refused(
   code: string,
   extra: Partial<
-    Pick<Extract<SkyDesktopResult, { kind: "refused" }>, "reason" | "observation" | "windows">
+    Pick<
+      Extract<SkyDesktopResult, { kind: "refused" }>,
+      "reason" | "observation" | "windows" | "windowsOmitted"
+    >
   > = {},
 ) {
   return { kind: "refused" as const, code, reason: reasons[code] ?? unavailable, ...extra };
@@ -618,10 +682,7 @@ function choose(
 const input = (operation: MacOperation): Step => ({ input: operation });
 
 /** Resolves a call against the observation the model chose from, before any input. */
-function planned(
-  call: Extract<SkyDesktopCall, { args: { observation: string } }>,
-  { shot }: Observed,
-): Plan {
+function planned(call: ObservedAction, { shot }: Observed): Plan {
   const inside = ({ x, y }: { x: number; y: number }) => x < shot.width && y < shot.height;
   const aimed = (
     { x, y, element }: { x?: number; y?: number; element?: number },
@@ -904,6 +965,15 @@ function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWind
   };
 }
 
+/** Windows that accompany another result, with a count of those that do not fit. */
+function attached(windows: SkyWindow[]) {
+  const windowsOmitted = Math.max(0, windows.length - MAX_WINDOWS);
+  return {
+    windows: windows.slice(0, MAX_WINDOWS).map(describe),
+    ...(windowsOmitted && { windowsOmitted }),
+  };
+}
+
 function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find);
@@ -918,16 +988,14 @@ function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
   };
 }
 
-/**
- * Labelled or operable elements, in window order. All share one text budget: as many as possible
- * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
- * or the focus, and any dialog, comes first in both, then what is visible.
- */
-function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
+/** Labelled or operable elements in window order, with secure text already withheld. */
+function eligible(elements: SkyElement[], find: string | undefined) {
   const wanted = find?.toLowerCase();
-  const useful = elements.flatMap((element) => {
-    const value = valueOf(element);
+  return elements.flatMap((element) => {
     const label = element.name || element.description;
+    const shown = valueOf(element);
+    // Some controls take their label from their value.
+    const value = shown === label ? undefined : shown;
     const actions = element.semantic_actions;
     if (!label && !value && !actions.length) return [];
     if (
@@ -938,7 +1006,96 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
     const states = element.state_flags.filter(
       (flag) => !["ax", "enabled", "focusable"].includes(flag),
     );
-    const { bounds } = element;
+    return { element, label, value, actions, states };
+  });
+}
+
+function boxOf({ bounds }: SkyElement) {
+  if (bounds?.space !== "stream_pixels") return;
+  const { x, y, width, height } = bounds;
+  return [x, y, width, height].map(Math.round) as [number, number, number, number];
+}
+
+/** One page of elements in full, in id order. An element larger than a page spans several. */
+function pageElements(
+  { elements }: Observed["shot"],
+  { find, element: first, offset }: Place,
+): { elements: SkyDesktopElement[]; remaining: number; next?: Place } {
+  const rest = eligible(elements, find).filter(({ element }) => element.element_index >= first);
+  const page: SkyDesktopElement[] = [];
+  let left = MAX_ELEMENT_CHARS - 1;
+  for (const [position, item] of rest.entries()) {
+    const from = position ? 0 : offset;
+    const whole = detail(item, from);
+    const size = JSON.stringify(whole).length + 1;
+    if (size <= left) {
+      page.push(whole);
+      left -= size;
+      continue;
+    }
+    const next = { find, element: item.element.element_index, offset: from };
+    const remaining = rest.length - position;
+    if (page.length) return { elements: page, remaining, next };
+    const to = largestFit(item, from);
+    return { elements: [detail(item, from, to)], remaining, next: { ...next, offset: to } };
+  }
+  return { elements: page, remaining: 0 };
+}
+
+type Eligible = ReturnType<typeof eligible>[number];
+
+/** The label, the value and the actions count as one sequence, which `from` and `to` cut. */
+function detail(
+  { element, label, value, actions, states }: Eligible,
+  from = 0,
+  to = Number.POSITIVE_INFINITY,
+): SkyDesktopElement {
+  const name = label ?? "";
+  const content = value ?? "";
+  const valueEnd = name.length + content.length;
+  const part = <T extends { slice(start: number, end: number): T }>(whole: T, at: number) =>
+    whole.slice(Math.max(0, from - at), Math.max(0, to - at));
+  const labelPart = part(name, 0);
+  const valuePart = part(content, name.length);
+  // No operation accepts an action name long enough to be cut here.
+  const actionPart = part(actions, valueEnd).map(clip);
+  const box = from ? undefined : boxOf(element);
+  return {
+    id: element.element_index,
+    role: clip(element.role),
+    ...(labelPart && { label: labelPart }),
+    ...(valuePart && { value: valuePart }),
+    ...(!from && states.length && { states }),
+    ...(actionPart.length && { actions: actionPart }),
+    ...(box && { box }),
+    ...(from && { continued: true as const }),
+    ...(to < valueEnd + actions.length && { partial: true as const }),
+  };
+}
+
+/** The furthest cut of one element that still fits a page. It always moves forward. */
+function largestFit(item: Eligible, from: number) {
+  const text = `${item.label ?? ""}${item.value ?? ""}`;
+  let low = from + 1;
+  let high = text.length + item.actions.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (JSON.stringify(detail(item, from, middle)).length + 2 <= MAX_ELEMENT_CHARS) low = middle;
+    else high = middle - 1;
+  }
+  // Keep the two halves of a character such as an emoji together.
+  const splits = /[\uD800-\uDBFF]/.test(text.charAt(low - 1));
+  return splits && low - 1 > from ? low - 1 : low;
+}
+
+/**
+ * Labelled or operable elements, in window order. All share one text budget: as many as possible
+ * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
+ * or the focus, and any dialog, comes first in both, then what is visible.
+ */
+function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
+  const useful = eligible(elements, find).map(({ element, label, value, actions, states }) => {
+    const box = boxOf(element);
     const short: SkyDesktopElement = {
       id: element.element_index,
       role: clip(element.role),
@@ -947,16 +1104,9 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
     };
     const full: SkyDesktopElement = {
       ...short,
-      ...(value && value !== label && { value: clip(value) }),
+      ...(value && { value: clip(value) }),
       ...(actions.length && { actions }),
-      ...(bounds?.space === "stream_pixels" && {
-        box: [bounds.x, bounds.y, bounds.width, bounds.height].map(Math.round) as [
-          number,
-          number,
-          number,
-          number,
-        ],
-      }),
+      ...(box && { box }),
     };
     const brief: SkyDesktopElement = { ...short, brief: true };
     const fullSize = JSON.stringify(full).length + 1;
@@ -966,6 +1116,7 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
       full,
       listed: complete ? full : brief,
       size: complete ? fullSize : briefSize,
+      cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
       detail: complete ? 0 : fullSize - briefSize,
       visible: !!visibleCenter(element, { width, height }),
       holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
@@ -995,7 +1146,10 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
   const notes = [
     listed.some(({ brief }) => brief) &&
       "Elements marked brief may also have a value, actions and a box. Their ids still work.",
-    omitted && `${omitted} more elements are not listed. Observing again with find can list them.`,
+    [...chosen].some(({ cut }) => cut) && "Longer labels and values are cut.",
+    omitted && `${omitted} more elements are not listed.`,
   ].filter((text) => typeof text === "string");
+  if (notes.length)
+    notes.push("desktop_inspect_elements gives the rest from this same observation.");
   return { elements: listed, omitted, ...(notes.length && { note: notes.join(" ") }) };
 }

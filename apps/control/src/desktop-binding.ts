@@ -27,10 +27,12 @@ const fileNotice = {
 
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
+const INSPECT = "desktop_inspect_elements";
 const DIALOG = "A dialog is open.";
 const dialogKey = (window?: WindowId) =>
   window ? `dialog:${window.pid}:${window.window_id}` : DIALOG;
-const isRead = (name: string) => name === LIST || name === OBSERVE || isDesktopFileRead(name);
+const isRead = (name: string) =>
+  name === LIST || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
 
 /** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
 const milestones = new Map([
@@ -278,7 +280,9 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
     /** Returns whether an input had an effect that its own readback shows. */
     record(name: string, args: unknown, result: SkyDesktopResult): boolean {
       const call = parseSkyDesktopCall(name, args);
-      if (result.kind === "cancelled") return false;
+      // Reading a page of the held frame changes neither the proof nor the grant.
+      if (result.kind === "cancelled" || result.kind === "elements" || name === INSPECT)
+        return false;
       if (result.kind === "windows") {
         const app = call?.name === LIST ? call.args.app : undefined;
         check({ ...result, app }, ({ list }) => reading || list);
@@ -314,7 +318,7 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
           windows &&
           fact?.kind === "closed" &&
           (call.args.pid === undefined || sameWindow(call.args as WindowId, fact.window)) &&
-          shows(fact, { windows, omitted: 0, app: call.args.app })
+          shows(fact, { windows, omitted: result.windowsOmitted ?? 0, app: call.args.app })
         )
           return false;
         const denied = code === "PermissionRequired";
@@ -423,7 +427,7 @@ export function bindDesktop(
   const reading = options.readOnly || run.mode === "read";
   const files = reading ? undefined : options.files;
   const tools = reading
-    ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE)
+    ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE || name === INSPECT)
     : files
       ? [...native.tools, ...files.tools]
       : native.tools;
@@ -562,13 +566,15 @@ export function bindDesktop(
     const { png, ...frame } = view ?? {};
     // Older frames from this one response remain evidence, never authority for a new input.
     // The entire group expires when the host advances beyond its last actual snapshot.
-    if (group && view) group.latest = view.id;
+    const snapshot = result.kind === "elements" ? result.observationId : view?.id;
+    if (group && snapshot) group.latest = snapshot;
     // A launch may consume the last snapshot without producing another. The older
     // picture is historical evidence only. A replacement from outside still revokes it.
     else if (
       group &&
       operation !== "list_windows" &&
       operation !== "observe" &&
+      operation !== "inspect_elements" &&
       native.isLatest(undefined)
     )
       group.latest = undefined;
@@ -577,7 +583,7 @@ export function bindDesktop(
       (!group || proposal === group) &&
       // During a sibling's native input the single service snapshot is temporarily
       // absent. Only local encoding can proceed. Before send the final snapshot must match.
-      (!view || !!group?.remaining || native.isLatest(group ? group.latest : view.id));
+      (!snapshot || !!group?.remaining || native.isLatest(group ? group.latest : snapshot));
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
@@ -585,7 +591,8 @@ export function bindDesktop(
       // an action is independent of its proof, and cannot prove the action by itself.
       if (
         group &&
-        (result.kind === "refused" ||
+        ((result.kind === "refused" &&
+          !(reading && operation === "inspect_elements" && result.code === "UnknownCursor")) ||
           (result.kind === "action" && (!result.completed || result.effect === "unknown")))
       )
         group.blocked = true;
@@ -736,7 +743,7 @@ export function bindDesktop(
       !(await options.admitted) ||
       !(await ready()) ||
       call.signal.aborted ||
-      (reading && observed && !group)
+      (reading && observed && !group && name !== INSPECT)
     )
       throw new Error("Desktop request is outside the live grant");
     const signal = AbortSignal.any([call.signal, run.signal]);
@@ -783,7 +790,7 @@ export function bindDesktop(
       desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
-    if (!group || (name !== LIST && !progress?.file)) progress = undefined;
+    if (!group || (name !== LIST && name !== INSPECT && !progress?.file)) progress = undefined;
     const start = performance.now();
     if (name === OBSERVE) observed = true;
     if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
@@ -863,7 +870,7 @@ const desktopAnswer =
   "Give a short spoken answer. Include any specific blocker or missing detail. Omit links, images and internal IDs.";
 const readInstructions = [
   desktopScope,
-  "Observe one window once and answer from what you can verify.",
+  "Observe one window once. Read any remaining elements with desktop_inspect_elements on that observation and answer from what you can verify.",
   desktopAnswer,
 ].join(" ");
 
