@@ -5691,6 +5691,20 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("a refused file lookup neither spends nor replenishes a malformed proposal correction", async () => {
+    const stale = { kind: "refused", code: "StaleEntry" };
+    const first = await fileSetup([fileFind, badId, fileList], [stale, entries]);
+    expect((await first.run()).at(-1)?.kind).toBe("completed");
+    expect(first.calls).toEqual([fileFind[0], fileList[0]]);
+    const second = await fileSetup(
+      [fileList, badId, fileFind, badTool, fileMove],
+      [entries, stale, moved],
+    );
+    expect((await second.run()).at(-1)?.kind).toBe("failed");
+    expect(second.calls).toEqual([fileList[0], fileFind[0]]);
+    expect(second.rejections).toEqual([["unknown_tool"]]);
+  });
+
   test("desktop file results with fresh handles and cursors alone do not replenish repair", async () => {
     const { run, calls, rejections } = await fileSetup(
       [fileList, badId, fileList, badTool, fileMove],

@@ -447,7 +447,11 @@ export function bindDesktop(
   let uncertainFile = false;
   let fileReport: "observed" | "effect" | undefined;
   let verifiedFile = false;
-  let fileRefusal: string | undefined;
+  // A new successful lookup settles a missed read. A successful write can
+  // only settle an earlier refusal for that exact source.
+  const refusedChanges = new Map<string, string>();
+  let refusedRead: { notice: string; group?: Proposal } | undefined;
+  const fileRefusal = () => refusedChanges.values().next().value ?? refusedRead?.notice;
   const current = () => !uncertainFile && run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
   /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
@@ -470,6 +474,8 @@ export function bindDesktop(
   function dispose() {
     native.dispose();
     files?.dispose();
+    refusedChanges.clear();
+    refusedRead = undefined;
   }
   if (run.signal.aborted) dispose();
   else run.signal.addEventListener("abort", dispose, { once: true });
@@ -479,7 +485,7 @@ export function bindDesktop(
   // input and cannot erase proof of a different step in the same request.
   function reportScope(claim?: "observed" | "effect") {
     if (evidence.awaitingReadback()) return;
-    const partial = !!fileRefusal || !!proposal?.blocked || evidence.hasRefusal();
+    const partial = !!fileRefusal() || !!proposal?.blocked || evidence.hasRefusal();
     if (partial && (reading || claim !== "observed")) return;
     if (claim === "observed" && (fileReport || verifiedFile || evidence.supports(claim)))
       return partial ? "partial" : "observed";
@@ -498,6 +504,7 @@ export function bindDesktop(
 
   function fileResponse(
     result: DesktopFilesResult,
+    source: string | undefined,
     signal: AbortSignal,
     stepId: string,
     operation: string,
@@ -512,6 +519,8 @@ export function bindDesktop(
       throw new Error("Desktop work is no longer current");
     }
 
+    if (result.kind !== "refused" && (!group || refusedRead?.group !== group))
+      refusedRead = undefined;
     if (result.kind === "action") {
       // Files and Finder share a world. An earlier screenshot cannot target
       // anything after a rename, including a sibling from the same proposal.
@@ -529,7 +538,7 @@ export function bindDesktop(
       }
       fileReport = "effect";
       verifiedFile = true;
-      fileRefusal = undefined;
+      if (source) refusedChanges.delete(source);
       const text =
         result.proof.kind === "file_moved"
           ? "I verified that the file reached its destination and left the original folder."
@@ -537,10 +546,12 @@ export function bindDesktop(
       if (status && status !== text && options.progress("", true) !== false) status = undefined;
       progress = { text, key: text, file: true, silent: reported.has(text), isCurrent };
     } else if (result.kind === "refused") {
-      fileRefusal = fileNotice[result.code];
+      const notice = fileNotice[result.code];
+      if (source) refusedChanges.set(source, notice);
+      else refusedRead = { notice, group };
       if (group) {
         group.blocked = true;
-        group.refusal ??= fileRefusal;
+        group.refusal ??= notice;
       }
       desktopTelemetry({ kind: "failure", ...step, status: "blocked" });
     } else {
@@ -695,7 +706,7 @@ export function bindDesktop(
         const scope = reportScope(claim);
         if (!scope) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
-          const refusal = proposal?.refusal ?? fileRefusal ?? evidence.refusal();
+          const refusal = proposal?.refusal ?? fileRefusal() ?? evidence.refusal();
           if (refusal && current())
             options.stopped?.(verifiedFile ? "I verified a file change. " + refusal : refusal);
         }
@@ -813,7 +824,16 @@ export function bindDesktop(
     };
     if (files?.tools.some((tool) => tool.name === name)) {
       const result = await files.invoke(name, args, { ...live, toolCallId: stepId });
-      return fileResponse(result, signal, stepId, operation, performance.now() - start, group);
+      const source = (args as { source?: unknown } | null)?.source;
+      return fileResponse(
+        result,
+        typeof source === "string" && kind === "action" ? source : undefined,
+        signal,
+        stepId,
+        operation,
+        performance.now() - start,
+        group,
+      );
     }
     const result = await native.invoke(name, args, live);
     if (result.kind === "action") fileReport = undefined;

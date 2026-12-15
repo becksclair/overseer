@@ -162,6 +162,50 @@ test.skipIf(process.platform !== "darwin")(
 );
 
 test.skipIf(process.platform !== "darwin")(
+  "a successful new read settles a stale file lookup without hiding a later verified change",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
+    expect(denied).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    const [root] = await p.batch([list, {}]);
+    expect(root).toMatchObject({ kind: "entries" });
+    expect(p.binding.desktop!.canReport!()).toBe(true);
+    expect(p.scopes.at(-1)).toBe("observed");
+    expect(p.notices).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "only resolving the blocked source clears a collision, even across intervening reads and writes",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Ready", "other.txt"), "control");
+    writeFileSync(path("Inbox", "third.txt"), "third");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const change = (name: string, new_name?: string) =>
+      p.batch([move, { source: entry(input, name), folder, ...(new_name && { new_name }) }]);
+    expect((await change("sample.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect((await change("other.txt"))[0]).toMatchObject({ code: "DestinationExists" });
+    await p.batch([list, {}]);
+    expect((await change("third.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("Nothing was replaced");
+    expect((await change("other.txt", "second copy.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Ready", "second copy.txt"), "utf8")).toBe("second");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "a GUI refusal leaves file proof available for a partial report",
   async () => {
     const { files } = directory();

@@ -1032,7 +1032,9 @@ export class ObservationRun {
       if (file) {
         frame.fileStep = file.step;
         if (file.step.effect === "refused" || file.step.effect === "unknown") {
-          blocked = true;
+          // A failed lookup supplied no evidence and sent no input. It cannot
+          // refill a spent correction or spend one that is still available.
+          if (actionKeys(frame.original).length) blocked = true;
           continue;
         }
       }
