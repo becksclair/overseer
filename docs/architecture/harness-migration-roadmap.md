@@ -36,7 +36,19 @@ The 7.6.0 baseline includes opt-in Fireworks Brain, stock T3 coding and one-wind
 3. **One live conversation.** GPT-Live carries the owner’s words, progress, corrections and checked outcomes. The foreground operator interprets images and chooses actions. Hold further dispatch locally on speech onset. Check the target again after interruption and verify the effect or cancellation before reporting it.
 4. **Real guest proof.** Joe uses the Vesper voice in a disposable Mac. Record both voices and the guest video. Compare the move, untouched files, drawing, exported file and reopened artifact to independent expectations. Include status, correction, stop and unrelated speech. Align tool events with the recorded audio. Keep the synthetic evaluation recording separate from production data.
 
-On December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a random six-digit image through Brain and the live Fireworks router. A separate disposable Mac test verified denial without Screen Recording, then captured one synthetic window with Screen Recording alone. The installed Sky CUA service produced WebP. The adapter removed the temporary file, converted the image to PNG and verified the same PNG reached Pi’s outgoing request at a local fixture. No guest screenshot went to a live provider.
+On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
+
+| Per challenge unless marked total | 7.6.0 | Foreground image |
+| --- | ---: | ---: |
+| Provider requests | 3 | 2 |
+| Median first provider token | 361 ms | 346 ms |
+| Median first final-answer text from dispatch | 1,361 ms | 870 ms |
+| Median dispatch to completion | 1,362 ms | 879 ms |
+| Reported cache reads, total tokens | 1,660 of 17,486 | 772 of 14,740 |
+
+The continuation preserved its prompt prefix. The provider reported fewer cached tokens on these small prompts. These timings exclude native capture and audio playback. They do not measure performance on real windows.
+
+Earlier on December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a random six-digit image through Brain and the live Fireworks router. A separate disposable Mac test verified denial without Screen Recording, then captured one synthetic window with Screen Recording alone. The installed Sky CUA service produced WebP. The adapter removed the temporary file, converted the image to PNG and verified the same PNG reached Pi’s outgoing request at a local fixture. No guest screenshot went to a live provider.
 
 - Brain tools include weather, daemon health, routine and reminder reads, the reminder cards above, watch-rule listing and approved removal, and `memory_recall`. Automatic memory capture is a separate opt-in.
 - On typed tasks from the desktop owner, `get_current_model` reports the requested model and effort (`a9d0f7a2`). `get_session_voice` reports the conversation's saved provider and voice, even outside a call (`d66195ea`).
@@ -65,9 +77,7 @@ Brain does not offer `codex_lookup`, since no enforced read-only connector bound
 
 ### Stage 4 is underway
 
-**On hold until the macOS migration and Stage 3 both finish.** Keep one GPT-Live conversation and microphone owner. First prove that one fresh Mac observation is heard on the original call. Bind the call owner, session and epoch separately from the Mac grant, process, window, observation revision and expiry. Drop stale results and queued speech on revocation, target switch or owner change. A phone or watch cannot grant Mac access. Then test one explicitly approved reversible effect with independent readback.
-
-For later cancellable plans, pause dispatch locally on interruption and resolve intent from speech, including unrelated speech. Verify the actual state before claiming a stop or completion. Keep transcript guesses and optional latest-only local previews outside the authority path. Measure interruption, recognition, verified guest effects, actual playback and false claims separately. These follow-ons are outside the current release.
+**Scope updated December 15.** The owner moved native Mac control, interruption and live voice verification into Stage 3. Bind the call owner, session and epoch separately from the Mac grant, process, window, observation revision and expiry. A watch or phone cannot grant Mac access. A transcript guess or a passive preview cannot authorize an action. Cross-device control and wider personal automation remain separate.
 
 `overseerd plugins import` copies packages into `~/.overseer/plugins`. The OpenCode operator adapter is retired. Legacy snapshot compatibility remains.
 
