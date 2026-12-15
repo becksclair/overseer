@@ -1378,11 +1378,24 @@ untrusted text with any associated source context.
 
 For stock fixtures only, `OVERSEER_HINDSIGHT_CAPTURE=1` enables automatic capture.
 On either route the first enable, re-enable or destination change starts at the current
-transcript position. Only eligible, finalized text from active Brain generations is
-captured. Restarting with the same destination resumes the existing queue, even before
+transcript position. Restarting with the same destination resumes the existing queue, even before
 a client reconnects. A temporary outage before dispatch leaves the turn pending.
 Unconfirmed writes are recorded and skipped on replay. Collective requires a matching
 terminal receipt before marking a write complete.
+
+The daemon retains eligible Brain text and ordinary GPT-Live conversation. On a call,
+it waits for a finished exchange, an ordinary conversation decision and a later turn or
+hang-up. It uses references to already committed final speech. It never uses the audio
+or scans earlier calls. Either operator may be selected for ordinary conversation.
+Delegated work uses the Brain capture path when applicable, so the same question is
+not added again as Live speech. Interrupted, superseded, desktop and visual exchanges,
+tool results and uncertain replay are excluded.
+
+The caller's eligible new words can still be saved when Kate has private context.
+For example, the Mac and mobile apps normally provide a device name at startup. In
+that case automatic Live capture keeps only the caller's side. A location, a device time
+zone, prior dialogue or a private briefing also keeps Kate's replies out for that call.
+A clean call with no private context can retain both speakers.
 
 After a personal read, **the answer and later assistant replies stay out of automatic
 memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
