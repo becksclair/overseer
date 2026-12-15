@@ -89,13 +89,17 @@ export function muxDesktopVideo({ video, audio, output, videoStartMs, audioStart
         "copy",
         "-c:a",
         "aac",
+        // The default two-loop encoder stalled on a 16 kHz rehearsal after
+        // applying the measured delay. Keep sample timing and video unchanged.
+        "-aac_coder",
+        "fast",
         "-af",
         `${align},atrim=duration=${duration / 1000}`,
         "-movflags",
         "+faststart",
         copy,
       ],
-      { stdio: "ignore", timeout: 120_000 },
+      { stdio: "ignore", timeout: 120_000, killSignal: "SIGKILL" },
     );
     if (result.status !== 0) return { ok: false, offsetMs, error: "ffmpeg-failed" };
     // Atomic no-clobber publication, even if an input was also passed as output.

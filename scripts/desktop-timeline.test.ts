@@ -325,6 +325,52 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
   },
 );
 
+test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+  "a 16 kHz rehearsal keeps the full pre-roll, both tones and the quiet tail",
+  () => {
+    fixture((dir) => {
+      const video = join(dir, "rehearsal.mp4");
+      const audio = join(dir, "tones.m4a");
+      const output = join(dir, "aligned.mp4");
+      ffmpeg("-f", "lavfi", "-i", "color=size=32x32:duration=12:rate=10", "-c:v", "mpeg4", video);
+      ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=16000:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=16000:duration=1",
+        "-filter_complex",
+        "[0]adelay=1000:all=1[a];[1]adelay=3000:all=1[b];[a][b]amix=inputs=2,apad=pad_dur=1",
+        "-c:a",
+        "aac",
+        audio,
+      );
+      // Actual positive clock offset from a rehearsal where re-encoding stalled.
+      const offsetMs = 6022;
+      expect(
+        muxDesktopVideo({ video, audio, output, videoStartMs: 0, audioStartMs: offsetMs }),
+      ).toEqual({ ok: true, offsetMs });
+      const decoded = ffmpeg("-i", output, "-map", "0:a", "-ar", "16000", "-f", "s16le", "-");
+      const pcm = new Int16Array(decoded.buffer, decoded.byteOffset, decoded.length / 2);
+      const loud = (ms: number) =>
+        pcm.slice(ms * 16, (ms + 10) * 16).some((n) => Math.abs(n) > 500);
+      expect([7000, 7030, 8050, 9000, 9030, 10050, 10900].map(loud)).toEqual([
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+      ]);
+      expect(pcm.length).toBeGreaterThanOrEqual(11000 * 16);
+    });
+  },
+);
+
 const id = "0123456789abcdef0123";
 const annotation = { id, segment: 0, startMs: 600, endMs: 740, outcome: "verified" } as const;
 const live = {
