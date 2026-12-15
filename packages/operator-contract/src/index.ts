@@ -209,6 +209,20 @@ export type OperatorToolBinding = {
     /** Require fresh evidence before an answer can enter the conversation. */
     canReport?: () => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
+    /** First rejection only. Never includes provider, argument, or result content. */
+    onRejected?: (
+      stage:
+        | "transport"
+        | "invalid_tool"
+        | "missing_observation"
+        | "invalid_output"
+        | "raw_arguments"
+        | "pi_validation"
+        | "call_binding"
+        | "authority"
+        | "host_invoke"
+        | "tool_result",
+    ) => void;
   };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
   verifyObservation?: () => Promise<boolean>;

@@ -28,6 +28,7 @@ import {
   type BrainTranscripts,
 } from "./index.ts";
 import { FileCredentialStore } from "./credential-store.ts";
+import { ObservationRun } from "./computer-use.ts";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -3083,13 +3084,14 @@ describe("Fireworks foreground Brain", () => {
     const empty = operatorModelSelectionSchema.pick({}).strict();
     const names = ["desktop_list_windows", "desktop_observe", "desktop_type_text"];
     const schemas = [
-      empty,
+      empty.extend({ app: field.max(200).optional() }),
       empty.extend({ app: field }),
       empty.extend({ observation: field, text: field }),
     ];
     const calls: unknown[] = [];
     const wire: string[] = [];
     const usage: unknown[] = [];
+    const rejections: unknown[][] = [];
     const gates: number[] = [];
     const first = pngBytes();
     const second = Buffer.from(await new Bun.Image(first).resize(2, 2).png().bytes());
@@ -3101,6 +3103,9 @@ describe("Fireworks foreground Brain", () => {
       beforeSend: async () => {
         gates.push(fixture.requests.length);
         return true;
+      },
+      onRejected: (...args: unknown[]) => {
+        rejections.push(args);
       },
       onUsage: (entry: unknown) => {
         usage.push(entry);
@@ -3185,6 +3190,7 @@ describe("Fireworks foreground Brain", () => {
       calls,
       wire,
       usage,
+      rejections,
       gates,
       first,
       second,
@@ -3202,6 +3208,7 @@ describe("Fireworks foreground Brain", () => {
       fixture,
       gates,
       usage,
+      rejections,
       first,
       second,
       encoded,
@@ -3237,6 +3244,7 @@ describe("Fireworks foreground Brain", () => {
       },
     ]);
     expect(gates).toEqual([0, 1, 2, 3]);
+    expect(rejections).toEqual([]);
     expect(usage).toHaveLength(4);
     for (const entry of usage)
       expect(entry).toEqual({ inputTokens: 18, outputTokens: 4, cachedTokens: 6 });
@@ -3443,7 +3451,7 @@ describe("Fireworks foreground Brain", () => {
   );
 
   test.each(["abort", "revoke", "deny", "resume"])("desktop held send handles %s", async (kind) => {
-    const { operator, desktop, run, state, calls, fixture, first, transcripts } =
+    const { operator, desktop, run, state, calls, fixture, first, transcripts, rejections } =
       await desktopSetup();
     const waiting = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<boolean>();
@@ -3464,6 +3472,7 @@ describe("Fireworks foreground Brain", () => {
     expect(seen.at(-1)?.kind).toBe(
       kind === "abort" ? "cancelled" : kind === "resume" ? "completed" : "failed",
     );
+    expect(rejections).toEqual(kind === "resume" ? [] : [["authority"]]);
     expect(calls).toHaveLength(kind === "resume" ? 3 : 2);
     expect(fixture.requests).toHaveLength(kind === "resume" ? 4 : 2);
     expect(first.some(Boolean)).toBe(false);
@@ -3492,7 +3501,7 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test("desktop consumes a late result after abort without another send", async () => {
-    const { tools, first, operator, run, wire } = await desktopSetup();
+    const { tools, first, operator, run, wire, rejections } = await desktopSetup();
     const started = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<unknown>();
     tools.invoke = () => {
@@ -3505,8 +3514,24 @@ describe("Fireworks foreground Brain", () => {
     expect((await result).at(-1)?.kind).toBe("cancelled");
     gate.resolve(desktopObservation({ png: first, data: {}, isCurrent: () => true }));
     await Bun.sleep(0);
+    expect(rejections).toEqual([["authority"]]);
     expect(first.some(Boolean)).toBe(false);
     expect(wire).toHaveLength(1);
+  });
+
+  test("desktop fails closed when the host still needs evidence after a valid list", async () => {
+    const { tools, fixture, run, calls, transcripts, rejections } = await desktopSetup();
+    tools.desktop!.canReport = () => false;
+    fixture.inspect(() => {
+      fixture.end(fixture.requests.length === 1 ? { toolCall: "desktop_list_windows" } : {});
+      fixture.answer(() => "private-no-evidence");
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(rejections).toEqual([["missing_observation"]]);
+    expect(fixture.requests).toHaveLength(2);
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
   });
 
   test.each(["with", "without"])(
@@ -3574,7 +3599,7 @@ describe("Fireworks foreground Brain", () => {
   test.each(["forged", "wrong kind", "stale", "spent"])(
     "desktop rejects %s results",
     async (kind) => {
-      const { tools, run, wire, first, transcripts } = await desktopSetup();
+      const { tools, run, wire, first, transcripts, rejections } = await desktopSetup();
       const token =
         kind === "spent" || kind === "stale"
           ? desktopObservation({
@@ -3593,6 +3618,7 @@ describe("Fireworks foreground Brain", () => {
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
       expect(wire).toHaveLength(1);
+      expect(rejections).toEqual([[kind === "stale" ? "authority" : "tool_result"]]);
       expect(toolResults(transcripts)[0]?.isError).toBe(true);
       expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
         /private-|iVBOR|A screenshot was captured/u,
@@ -3604,7 +3630,7 @@ describe("Fireworks foreground Brain", () => {
   test.each(["parallel", "unknown", "bad args", "invalid JSON"])(
     "desktop rejects %s before invoking the host",
     async (kind) => {
-      const { fixture, run, calls, transcripts } = await desktopSetup();
+      const { fixture, run, calls, transcripts, rejections } = await desktopSetup();
       fixture.inspect(() => {});
       fixture.end({
         toolCall:
@@ -3624,6 +3650,94 @@ describe("Fireworks foreground Brain", () => {
       expect(events.at(-1)?.kind).toBe("failed");
       expect(fixture.requests).toHaveLength(1);
       expect(calls).toEqual([]);
+      expect(rejections).toEqual([
+        [kind === "parallel" || kind === "unknown" ? "invalid_tool" : "raw_arguments"],
+      ]);
+      expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
+    },
+  );
+
+  test.each([
+    ["omitted", undefined, true],
+    ["named", "private-app", true],
+    ["blank", "", false],
+    ["null", null, false],
+    ["wrong type", 42, false],
+    ["oversize", "x".repeat(201), false],
+  ] as const)("desktop list validates a %s filter before dispatch", async (_kind, app, valid) => {
+    const { tools, fixture, run, calls, transcripts, usage, rejections } = await desktopSetup();
+    tools.tools = tools.tools.slice(0, 2);
+    fixture.inspect(() => {
+      const first = fixture.requests.length === 1;
+      fixture.end(
+        first ? { toolCall: "desktop_list_windows", toolArguments: JSON.stringify({ app }) } : {},
+      );
+      fixture.answer(() => (first ? "private-content" : "The list is ready."));
+    });
+    const events = await run();
+    expect(events.map((e) => e.kind)).toEqual(
+      valid ? ["progress", "assistant-text", "completed"] : ["progress", "failed"],
+    );
+    expect(fixture.requests).toHaveLength(valid ? 2 : 1);
+    expect(usage).toHaveLength(valid ? 2 : 1);
+    expect(rejections).toEqual(valid ? [] : [["raw_arguments"]]);
+    if (valid)
+      expect(calls).toEqual([
+        {
+          name: "desktop_list_windows",
+          args: app === undefined ? {} : { app },
+          toolCallId: "call_fixture",
+          untrustedSources: undefined,
+        },
+      ]);
+    else {
+      expect(calls).toEqual([]);
+      expect(toolResults(transcripts)[0].content[0].text).toBe("The tool failed");
+    }
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /private-|call_fixture|raw_arguments/u,
+    );
+  });
+
+  test.each(["pi_validation", "call_binding", "host_invoke", "transport", "missing_observation"])(
+    "desktop rejects once at %s without echoing errors or retrying",
+    async (stage) => {
+      const { tools, fixture, run, calls, transcripts, desktop, rejections } = await desktopSetup();
+      if (stage === "pi_validation") {
+        // A valid raw call meets a stricter JSON schema at Pi's separate validation step.
+        const schema = tools.tools[0]!.inputSchema;
+        const json = schema.toJSONSchema({ io: "input" });
+        const spy = spyOn(schema, "toJSONSchema").mockReturnValue({ ...json, required: ["app"] });
+        cleanup.push(() => spy.mockRestore());
+      } else if (stage === "call_binding") {
+        const invoke = ObservationRun.prototype.invoke;
+        const spy = spyOn(ObservationRun.prototype, "invoke").mockImplementation(function (
+          this: ObservationRun,
+          name,
+          args,
+          call,
+        ) {
+          return invoke.call(this, name, args, { ...call, toolCallId: "private-wrong-id" });
+        });
+        cleanup.push(() => spy.mockRestore());
+      } else if (stage === "host_invoke") {
+        tools.invoke = async () => {
+          throw new Error("private-host");
+        };
+      } else {
+        fixture.inspect(() => {});
+        if (stage === "transport") fixture.fail(429, "private-provider");
+        else fixture.answer(() => "private-no-tool");
+      }
+      desktop.onRejected = (...args) => {
+        rejections.push(args);
+        throw new Error("private-diagnostic");
+      };
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(rejections).toEqual([[stage]]);
+      expect(fixture.requests).toHaveLength(1);
+      expect(calls).toHaveLength(0);
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
     },
   );
@@ -3654,11 +3768,12 @@ describe("Fireworks foreground Brain", () => {
     ["encoded image", sample],
     ["old image fragment", sample.slice(18, 82)],
   ])("desktop suppresses sensitive answer (%s)", async (_kind, echo) => {
-    const { run, state, transcripts } = await desktopSetup();
+    const { run, state, transcripts, rejections } = await desktopSetup();
     state.final = `The result is ${echo}`;
     const events = await run();
     expect(events.at(-1)?.kind).toBe("failed");
     expect(texts(events)).toEqual([]);
+    expect(rejections).toEqual([["invalid_output"]]);
     expect(JSON.stringify(transcripts.commits)).not.toContain(echo);
   });
 

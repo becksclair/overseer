@@ -1311,14 +1311,17 @@ class BrainOperator implements OperatorContract {
         // changed during inference, discard it before it enters history or reaches the UI.
         const observation = this.#observation;
         if (observation && message.role === "toolResult") {
-          const valid =
-            !message.isError &&
-            message.details === EXCLUDE_CAPTURE &&
-            FROM_ADAPTER.has(message.content) &&
-            (await observation.verify());
-          if (!valid) Object.assign(message, toolText(TOOL_FAILED, true));
+          const trustedAdapter =
+            message.details === EXCLUDE_CAPTURE && FROM_ADAPTER.has(message.content);
+          if (message.isError || !trustedAdapter || !(await observation.verify())) {
+            observation.reportRejection(
+              message.isError ? undefined : trustedAdapter ? "authority" : "tool_result",
+            );
+            Object.assign(message, toolText(TOOL_FAILED, true));
+          }
         }
         if (observation && message.role === "assistant" && !observation.current()) {
+          observation.reportRejection("authority");
           message.content = [];
           if (message.stopReason !== "aborted") {
             message.stopReason = "error";
@@ -1850,7 +1853,10 @@ function agentTools(
       ...(validateRawArguments && {
         prepareArguments(args: unknown) {
           if (observation) args = observation.arguments(name);
-          if (!inputSchema.safeParse(args).success) throw new Error("Invalid tool arguments");
+          if (!inputSchema.safeParse(args).success) {
+            observation?.reportRejection("raw_arguments");
+            throw new Error("Invalid tool arguments");
+          }
           return args;
         },
       }),
@@ -1874,6 +1880,7 @@ function agentTools(
             return toolResult(await binding.invoke(name, args, call), nonce);
           }, signal);
         } catch {
+          if (signal?.aborted) observation?.reportRejection("authority");
           // Includes a result that cannot be serialized: no failure's own text reaches the model.
           return toolText(TOOL_FAILED, true);
         }

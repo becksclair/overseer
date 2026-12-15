@@ -25,6 +25,8 @@ type Call = { localId: string; original: ToolCall };
 type Frame = Call & { text: string; label: string; receipt: string; image?: string };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
+type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
+type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
 
 const unavailable = () => new Error("Computer observation unavailable");
 
@@ -48,6 +50,8 @@ export class ObservationRun {
   #pending?: Call;
   #next?: Frame;
   #prefix?: string;
+  #stage: Rejection = "authority";
+  #rejected = false;
   readonly #names: string[];
   readonly #desktop: OperatorToolBinding["desktop"];
   readonly #ids = new Set<string>();
@@ -72,6 +76,23 @@ export class ObservationRun {
     }
   }
 
+  // Pi turns several different failures into the same error result. Track the boundary
+  // crossed by this serial call, without inspecting any exception or tool error text.
+  reportRejection(stage = this.#stage) {
+    if (this.#rejected) return;
+    this.#rejected = true;
+    try {
+      this.#desktop?.onRejected?.(stage);
+    } catch {
+      // A diagnostic must never affect the outcome.
+    }
+  }
+
+  #failure(stage: Rejection) {
+    this.#stage = stage;
+    return unavailable();
+  }
+
   release() {
     this.#ids.clear();
     this.#releaseFrame();
@@ -86,26 +107,23 @@ export class ObservationRun {
 
   /** Pi emits tool_execution_start before this hook. The event therefore carries only {}. */
   arguments(name: string) {
-    if (this.#pending?.original.name !== name || !this.current()) throw unavailable();
+    if (this.#pending?.original.name !== name) throw this.#failure("call_binding");
+    if (!this.current()) throw this.#failure("authority");
     return this.#pending.original.arguments;
   }
 
   async invoke(name: string, args: unknown, call: HostCall) {
     const pending = this.#pending;
     const run = call.signal;
-    if (
-      !pending ||
-      pending.localId !== call.toolCallId ||
-      pending.original.name !== name ||
-      !run ||
-      run.aborted ||
-      !this.current()
-    )
-      throw unavailable();
+    if (!pending || pending.localId !== call.toolCallId || pending.original.name !== name)
+      throw this.#failure("call_binding");
+    if (!run || run.aborted || !this.current()) throw this.#failure("authority");
     // The last observation has been used. Its expiry must not cancel the next capture.
     this.#releaseFrame();
     call.toolCallId = pending.original.id;
+    this.#stage = "host_invoke";
     const result = await this.binding.invoke(name, args, call);
+    this.#stage = "tool_result";
     // Always claim, even after cancellation, to erase late host results.
     const ready = Promise.withResolvers<string>();
     const use = async (input: {
@@ -116,19 +134,20 @@ export class ObservationRun {
     }) => {
       const { png, data, isCurrent } = input;
       const signal = AbortSignal.any([run, input.signal]);
-      if (signal.aborted || (this.#desktop ? data === undefined : !png)) throw unavailable();
+      if (signal.aborted) throw this.#failure("authority");
+      if (this.#desktop ? data === undefined : !png) throw unavailable();
       const released = Promise.withResolvers<void>();
       this.#grant = {
         signal,
         current: () => !signal.aborted && isCurrent(),
         release: released.resolve,
       };
-      if (!this.current()) throw unavailable();
+      if (!this.current()) throw this.#failure("authority");
       const image =
         png === undefined
           ? undefined
           : await abortable(() => encode(png, () => !signal.aborted && this.current()), signal);
-      if (!this.current()) throw unavailable();
+      if (!this.current()) throw this.#failure("authority");
       const label = this.fence({
         tool: name,
         toolCallId: pending.original.id,
@@ -163,16 +182,18 @@ export class ObservationRun {
   }
 
   async stream(ctx: TranscriptContext, options?: SimpleStreamOptions) {
+    this.#stage = "authority";
+    const signal = this.#grant?.signal ?? options?.signal;
     try {
       const { models, model } = this.route;
       const desktop = this.#desktop;
       const frame = this.#next;
       this.#next = undefined;
-      const signal = this.#grant?.signal ?? options?.signal;
       if (!signal || signal.aborted || !this.current() || !!this.#prefix !== !!frame)
         throw unavailable();
       if (desktop && (await abortable(() => desktop.beforeSend(), signal)) !== true)
         throw unavailable();
+      this.#stage = "transport";
       if (signal.aborted || !this.current() || completionsAmbientSettings().length)
         throw unavailable();
 
@@ -223,7 +244,9 @@ export class ObservationRun {
         outputTokens: usage.output,
         cachedTokens: usage.cacheRead,
       });
-      if (frame && !(await this.verify())) throw unavailable();
+      if (frame && !(await this.verify())) throw this.#failure("authority");
+      if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
+      this.#stage = "invalid_output";
       const content = this.#content(answer, frame);
       const clean = createAssistantMessageEventStream();
       clean.end({
@@ -239,6 +262,7 @@ export class ObservationRun {
       });
       return clean;
     } catch {
+      this.reportRejection(signal?.aborted || !this.current() ? "authority" : this.#stage);
       throw unavailable();
     }
   }
@@ -246,23 +270,27 @@ export class ObservationRun {
   #content(answer: AssistantMessage, frame?: Frame): AssistantMessage["content"] {
     const desktop = this.#desktop;
     if (answer.stopReason === "toolUse" && (desktop || !frame)) {
+      this.#stage = "invalid_tool";
       const calls = answer.content.filter((part) => part.type === "toolCall");
       const original = calls[0];
       if (
         calls.length !== 1 ||
         !original ||
-        original.argumentsError ||
         !this.#names.includes(original.name) ||
         !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(original.id)
       )
         throw unavailable();
+      if (original.argumentsError) throw this.#failure("raw_arguments");
       const localId = desktop ? `call_${crypto.randomUUID().replaceAll("-", "")}` : original.id;
       const { type, id, name, arguments: args } = original;
       if (desktop) this.#ids.add(id);
       this.#pending = { localId, original: { type, id, name, arguments: args } };
+      this.#stage = "pi_validation";
       return [{ type: "toolCall", id: localId, name: original.name, arguments: {} }];
     }
-    if (!frame || (desktop?.canReport && desktop.canReport() !== true)) throw unavailable();
+    if (answer.stopReason !== "stop") throw unavailable();
+    if (!frame || (desktop?.canReport && desktop.canReport() !== true))
+      throw this.#failure("missing_observation");
     const text = observationText(answer, frame.image);
     if (desktop) {
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
@@ -393,7 +421,7 @@ async function encode(png: Uint8Array, current: () => boolean) {
 }
 
 function observationText(answer: AssistantMessage, data?: string) {
-  if (answer.stopReason !== "stop" || answer.content.some((part) => part.type === "toolCall"))
+  if (answer.content.some((part) => part.type === "toolCall"))
     throw new Error("Incomplete observation");
   separateFireworksAnswer(answer);
   const text = answer.content
