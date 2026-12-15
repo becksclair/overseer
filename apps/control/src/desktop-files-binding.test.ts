@@ -146,6 +146,7 @@ test.skipIf(process.platform !== "darwin")(
     await p.batch([windows, { app: "Finder" }]);
     const [again] = await p.batch([list, {}]);
     expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
+    expect(again).not.toHaveProperty("reviewVerifiedChange");
     expect(again).toMatchObject({ entries: (root as Listings).entries });
     expect(p.status).toEqual([]);
     const [child] = await p.batch([list, { folder: entry(again, "Inbox") }]);
@@ -267,6 +268,11 @@ test.skipIf(process.platform !== "darwin")(
     expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
     expect(readFileSync(path("Inbox", "other.txt"), "utf8")).toBe("second");
     expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("untouched");
+    await p.batch([list, { folder }]);
+    const [remaining] = await p.batch([list, { folder }]);
+    expect(remaining).toHaveProperty("repetition");
+    expect(remaining).not.toHaveProperty("reviewVerifiedChange");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
   },
 );
 
@@ -499,8 +505,10 @@ test.skipIf(process.platform !== "darwin")(
     expect(p.scopes.at(-1)).toBe("verified");
     const [lookedAgain] = await p.batch([list, { folder: dest }]);
     expect(lookedAgain).not.toHaveProperty("reportScope");
+    expect(lookedAgain).not.toHaveProperty("reviewVerifiedChange");
     const [repeated] = await p.batch([list, { folder: dest }]);
     expect(repeated).toMatchObject({
+      reviewVerifiedChange: true,
       repetition: expect.stringContaining("verified file changes"),
     });
     expect(JSON.stringify((repeated as { repetition: string }).repetition)).not.toContain(
@@ -515,6 +523,10 @@ test.skipIf(process.platform !== "darwin")(
     const [stale] = await p.batch([move, { source, folder: dest }]);
     expect(stale).toMatchObject({ kind: "refused", code: "StaleEntry" });
     expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    // A retired handle is a failed lookup. Reading afresh settles that lookup.
+    const [found] = await p.batch([list, { folder: dest }]);
+    expect(found).toHaveProperty("reviewVerifiedChange", true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
     p.access.set(owner, false);
     await expect(p.batch([list, {}])).rejects.toThrow();
   },

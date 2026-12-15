@@ -5779,6 +5779,48 @@ describe("Fireworks foreground Brain", () => {
     return harness;
   }
 
+  test("desktop repeated file lookups carry the host check only after a real verified change", async () => {
+    const check = "Desktop host check.";
+    const repeat = {
+      ...entries,
+      reviewVerifiedChange: true,
+      repetition: "private-never-as-an-instruction",
+    };
+    const { wire, run, transcripts, operator } = await fileSetup(
+      [fileList, fileMove, fileList, fileFind, fileStat],
+      [repeat, moved, entries, repeat, metadata],
+    );
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    const last = wire.slice(0, 6).map((row) => JSON.parse(row).at(-1).content);
+    expect(last.map((text) => typeof text === "string" && text.includes(check))).toEqual([
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+    ]);
+    const note = (last[4] as string).split(check)[1]!;
+    expect(note).toContain("If the request is complete");
+    expect(note).not.toMatch(/untrusted|private|Report.pdf|tool_call|call_id/iu);
+    expect(last[4] as string).toContain('"proofKind":"file_moved"');
+    await runOnce(operator, "after-completed-step");
+    expect(JSON.stringify([wire.at(-1), transcripts.commits])).not.toContain(check);
+  });
+
+  test("desktop repeated file lookups do not promote a mismatched proof or a correction", async () => {
+    const check = "Desktop host check.";
+    const repeat = { ...entries, reviewVerifiedChange: true };
+    const mismatch = { ...moved, proof: { ...moved.proof, sourceAbsent: false } };
+    const a = await fileSetup([fileMove, fileList], [mismatch, repeat]);
+    await a.run();
+    expect(a.wire.join("")).not.toContain(check);
+    const b = await fileSetup([fileMove, fileList, badId, fileStat], [moved, repeat, metadata]);
+    await b.run();
+    expect(b.wire.filter((v) => v.includes(check))).toHaveLength(1);
+    expect(b.wire.at(-1)).not.toContain(check);
+  });
+
   test("desktop file history connects folder checks without inventory, arguments or capabilities", async () => {
     for (const [folderName, keep] of [
       ["Inbox", true],

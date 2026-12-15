@@ -591,6 +591,8 @@ export function bindDesktop(
         ...result,
         ...scope,
         ...(repeated && {
+          ...(fileReport === "effect" &&
+            reportScope("effect") === "verified" && { reviewVerifiedChange: true }),
           repetition: verifiedFile
             ? "This check returned the same page. Use the verified file changes in the history. They already include a source and destination check. Report completed steps now unless you have another distinct step to do. Report any conflict or blocker."
             : "This folder check returned the same page. Use a listed folder handle to check another location, or inspect related folders together. A browser may have saved a download elsewhere. Check its actual location before exporting again. If blocked, report what you can verify.",

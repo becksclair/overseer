@@ -651,6 +651,24 @@ class StepHistory {
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
+  // Only after the binding confirms that each read returned an unchanged
+  // page, and this dispatch actually delivered an independently proven effect.
+  reviewFileChange(frames: Frame[], ids: Set<string>, edits: Set<string>) {
+    return (
+      frames.every(
+        (frame) =>
+          frame.data &&
+          typeof frame.data === "object" &&
+          "reviewVerifiedChange" in frame.data &&
+          frame.data.reviewVerifiedChange === true &&
+          fileResult(frame, ids, edits)?.step.entryCount !== undefined,
+      ) &&
+      Array.from(this.#proofs.values()).some(
+        ({ proofKind }) => proofKind === "file_moved" || proofKind === "file_renamed",
+      )
+    );
+  }
+
   add(step: PriorStep, single: boolean) {
     const { windowTitle, selected, observedSelectedCount, selectionPartial, effect } = step;
     this.#firstWindowTitle ??= windowTitle;
@@ -1176,8 +1194,17 @@ export class ObservationRun {
           }
           if (desktop) {
             const { fits, latest } = desktopBudget(body, images, this.route);
-            if (frames.length && this.#steps)
-              latest.content += this.#steps.project(this.#ids, this.#edits, this.fence, fits);
+            if (frames.length && this.#steps) {
+              const history = this.#steps.project(this.#ids, this.#edits, this.fence, fits);
+              latest.content += history;
+              if (!correction && this.#steps.reviewFileChange(frames, this.#ids, this.#edits)) {
+                // Fixed host text outside the untrusted history. Never displace
+                // actual evidence, spend another request or force completion.
+                const check =
+                  "\nDesktop host check. These lookups returned the same pages again. A file change already passed independent checks at the source and destination. Compare the verified steps with the current request. If the request is complete, answer now. Otherwise do only what remains or report a concrete blocker.";
+                if (fits(history + check)) latest.content += check;
+              }
+            }
           }
         },
         admit: () => {
