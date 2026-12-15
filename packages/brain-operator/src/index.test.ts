@@ -5612,10 +5612,7 @@ describe("Fireworks foreground Brain", () => {
       "long acronym filename",
       "Opened AWS_GCP_SDK_API_V2_2026_12_15_QA_CI_CD_MacOS_ARM64_Log_Test_Run_001.log.",
     ],
-    [
-      "long camelCase filename",
-      "Renamed QuarterlyReport2026Q4FinalReviewedByFinanceTeamV2.pdf.",
-    ],
+    ["long camelCase filename", "Renamed QuarterlyReport2026Q4FinalReviewedByFinanceTeamV2.pdf."],
     ["observed SHA-256 digest", `The checksum is ${"cafe".repeat(16)}.`],
     [
       "fw_ filename and assignment",
@@ -5633,7 +5630,13 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test.each([
-    ["wrapped old image fragment", sample.slice(18, 82).match(/.{1,16}/gu)!.join("\n")],
+    [
+      "wrapped old image fragment",
+      sample
+        .slice(18, 82)
+        .match(/.{1,16}/gu)!
+        .join("\n"),
+    ],
     [
       "base64url old image fragment",
       sample.slice(18, 82).replaceAll("+", "-").replaceAll("/", "_"),
