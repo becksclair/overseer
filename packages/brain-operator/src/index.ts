@@ -1159,6 +1159,8 @@ class BrainOperator implements OperatorContract {
             commandId,
             eligible,
             ...(background && { background }),
+            // Rebuild task boundaries after a restart without persisting the tool binding.
+            ...(runTools?.observation?.binding.desktop && { desktop: true }),
             message,
             ...(idle && { run: this.#runs + 1 }),
           });
@@ -1574,6 +1576,7 @@ class BrainOperator implements OperatorContract {
    * but never in the context join it in the same record, so a later retry sees them.
    */
   #recover(restored: ReturnType<typeof restore>) {
+    for (const message of restored.abandonedDesktop) this.#abandonedDesktop.add(message);
     this.#sources.clear();
     if (restored.hasBackground) this.#sources.add("background");
     for (const message of restored.messages) rememberSource(this.#sources, message, this.#nonce);
@@ -1594,6 +1597,7 @@ class BrainOperator implements OperatorContract {
       const added = restored.undelivered.map(({ message }) => message);
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
       for (const { commandId, message } of restored.undelivered) {
+        if (restored.desktop.has(commandId)) this.#abandonedDesktop.add(message);
         const background = restored.background.has(commandId);
         if (background) this.#sources.add("background");
         rememberSource(this.#sources, message, this.#nonce);
@@ -2016,6 +2020,8 @@ function restore(records: BrainTranscriptRecord[]) {
   /** Admitted prompts by command, with their record number. */
   const admitted = new Map<string, { at: number; message: AgentMessage | undefined }>();
   const eligible = new Set<string>();
+  const desktop = new Set<string>();
+  const abandonedDesktop: AgentMessage[] = [];
   /** Commands whose prompt carried host background. */
   const background = new Set<string>();
   /** Commands whose prompt is in the context. */
@@ -2029,6 +2035,14 @@ function restore(records: BrainTranscriptRecord[]) {
   /** Record number of the latest run while it has no terminal event, and what it took up. */
   let openRun = 0;
   let openRunTook: string[] = [];
+  let runStart = 0;
+  // Recovery reconstructs new objects. Apply the same exclusion as a live
+  // cancellation, including prompts never sent before the process stopped.
+  const abandonDesktop = () => {
+    if (!openRun || !openRunTook.some((id) => desktop.has(id))) return;
+    for (const message of messages.slice(runStart))
+      if (message.role !== "system") abandonedDesktop.push(message);
+  };
   const deliver = (message: AgentMessage, commandId: unknown) => {
     messages.push(message);
     if (personalRead(message)) excluded = true;
@@ -2047,6 +2061,7 @@ function restore(records: BrainTranscriptRecord[]) {
     runs = number;
     run = [];
     openRun = at;
+    runStart = messages.length;
     openRunTook = commandIds;
     for (const id of commandIds) consumed.add(id);
   };
@@ -2063,6 +2078,7 @@ function restore(records: BrainTranscriptRecord[]) {
           message: payload.message as AgentMessage | undefined,
         });
         if (payload.eligible === true) eligible.add(commandId);
+        if (payload.desktop === true) desktop.add(commandId);
         if (payload.background === true) background.add(commandId);
         // An idle thread's admission also starts its run.
         if (typeof payload.run === "number") startRun(index + 1, payload.run, [commandId]);
@@ -2086,16 +2102,21 @@ function restore(records: BrainTranscriptRecord[]) {
           openRun = 0;
         }
         run.push(event);
-        if (TERMINAL_KINDS.has(event.kind)) openRun = 0;
+        if (TERMINAL_KINDS.has(event.kind)) {
+          if (event.kind !== "completed") abandonDesktop();
+          openRun = 0;
+        }
         return;
       }
       case "interrupted":
+        abandonDesktop();
         // An earlier recovery closed this work with the failure it records, and added to the
         // context the prompts that had not reached it.
         for (const item of (payload.messages as Array<{
           commandId: string;
           message: AgentMessage;
         }>) ?? []) {
+          if (desktop.has(item.commandId)) abandonedDesktop.push(item.message);
           deliver(item.message, item.commandId);
         }
         for (const id of (payload.commandIds as string[] | undefined) ?? []) consumed.add(id);
@@ -2105,6 +2126,7 @@ function restore(records: BrainTranscriptRecord[]) {
         return;
     }
   });
+  abandonDesktop();
   // Unfinished: a run with no terminal event, or work admitted that no run ever took up.
   const unstarted = [...admitted].filter(([id]) => !consumed.has(id));
   const open = Math.min(openRun || Infinity, ...unstarted.map(([, { at }]) => at));
@@ -2112,6 +2134,8 @@ function restore(records: BrainTranscriptRecord[]) {
   return {
     messages,
     admitted: [...admitted.keys(), ...aborts],
+    desktop,
+    abandonedDesktop,
     eligible,
     background,
     hasBackground: [...background].some((id) => delivered.has(id)),

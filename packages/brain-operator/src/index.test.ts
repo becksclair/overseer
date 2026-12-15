@@ -4716,6 +4716,109 @@ describe("Fireworks foreground Brain", () => {
     expect(calls).toHaveLength(1);
   });
 
+  test.each(["failed", "cancelled", "mid-run", "admitted", "completed"] as const)(
+    "restoring Mac work after %s preserves the task boundary",
+    async (stage) => {
+      const { operator, manager, tools, fixture, open, transcripts } = await desktopSetup();
+      const old = modelPrompt("archived-task", "Move the document to Archive.");
+      const next = modelPrompt("new-task", "Draw two rectangles.");
+      const wire: string[] = [];
+      const started = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<void>();
+      tools.invoke = async () => {
+        started.resolve();
+        if (stage === "cancelled") await held.promise;
+        if (stage === "failed") throw new Error("Synthetic failure");
+        return desktopObservation({ data: { windows: [] }, isCurrent: () => true });
+      };
+      fixture.inspect((messages) => {
+        wire.push(JSON.stringify(messages));
+        fixture.end(wire.length === 2 ? { toolCall: "desktop_list_windows" } : {});
+        fixture.answer(() => "The checked window was empty.");
+      });
+      await runOnce(operator, "earlier-conversation");
+      const events = await subscribe(operator);
+      await operator.dispatch(old, { tools });
+      await started.promise;
+      if (stage === "cancelled") {
+        await operator.dispatch({ kind: "abort", commandId: "stop" });
+        held.resolve();
+      }
+      const result = await untilTerminal(events);
+      expect(result.at(-1)?.kind).toBe(
+        stage === "cancelled" || stage === "failed" ? stage : "completed",
+      );
+      await manager.close();
+      const records = transcripts.threads.get(operator.target.threadId)!;
+      if (stage === "admitted" || stage === "mid-run") {
+        const last = records.findLastIndex(({ kind, payload }) =>
+          stage === "admitted"
+            ? kind === "admission"
+            : kind === "message" && JSON.parse(payload).message.role === "toolResult",
+        );
+        expect(last).toBeGreaterThan(0);
+        records.length = last + 1;
+      }
+      expect(JSON.stringify(records)).toContain(old.text);
+      for (const commandId of ["first-restore", "second-restore"]) {
+        const again = open();
+        const restored = await again.bind(operator.target);
+        const first = wire.length;
+        const pending = await subscribe(restored);
+        await restored.dispatch({ ...next, commandId }, { tools });
+        await untilTerminal(pending);
+        const actual = wire[first]!;
+        expect(actual).toContain(next.text);
+        expect(actual).toContain("earlier-conversation");
+        expect(actual.includes(old.text)).toBe(stage === "completed");
+        if (stage !== "completed")
+          expect(
+            JSON.parse(actual).filter((m: { role: string }) => m.role === "tool"),
+          ).toHaveLength(0);
+        expect(JSON.stringify(records)).toContain(old.text);
+        await again.close();
+      }
+    },
+  );
+
+  test("a queued Mac command closed by recovery does not erase its ordinary neighbor", async () => {
+    const { operator, manager, tools, fixture, open, transcripts } = await desktopSetup();
+    const old = modelPrompt("pending-file", "File the abandoned draft.");
+    const wire: string[] = [];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      fixture.end({});
+    });
+    const first = await subscribe(operator);
+    await operator.dispatch(modelPrompt("chat", "Earlier ordinary conversation."));
+    await untilTerminal(first);
+    const start = await subscribe(operator);
+    await operator.dispatch(old, { tools });
+    await untilTerminal(start);
+    await manager.close();
+    const records = transcripts.threads.get(operator.target.threadId)!;
+    const queuedAt = records.findLastIndex(({ kind }) => kind === "admission");
+    const ended = records.findLastIndex(({ kind }, i) => i < queuedAt && kind === "event");
+    expect(ended).toBeGreaterThan(0);
+    const admission = records[queuedAt]!;
+    const prior = JSON.parse(admission.payload);
+    expect(prior.run).toBe(2);
+    delete prior.run;
+    records.splice(ended, records.length - ended, { ...admission, payload: JSON.stringify(prior) });
+    for (const commandId of ["resumed", "reopened"]) {
+      const active = open();
+      const thread = await active.bind(operator.target);
+      const events = await subscribe(thread);
+      const index = wire.length;
+      await thread.dispatch(modelPrompt(commandId, "List visible windows."), { tools });
+      await untilTerminal(events);
+      expect(wire[index]).toContain("Earlier ordinary conversation.");
+      expect(wire[index]).toContain("List visible windows.");
+      expect(wire[index]).not.toContain(old.text);
+      await active.close();
+    }
+  });
+
   test("desktop consumes a late result after abort without another send", async () => {
     const { tools, first, operator, run, wire, rejections } = await desktopSetup();
     const started = Promise.withResolvers<void>();
