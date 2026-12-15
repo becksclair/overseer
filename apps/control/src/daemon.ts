@@ -520,7 +520,8 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const runtime = await createOperatorRuntime({
-    captureWindow: localDesktop && brain.foreground ? macWindowObservation(process.env) : undefined,
+    resolveWindowCapture:
+      localDesktop && brain.foreground ? () => macWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,

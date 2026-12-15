@@ -2442,6 +2442,17 @@ describe("Fireworks foreground Brain", () => {
     return { ...harness, child, png, calls, tools, run, wire };
   }
 
+  test.each([
+    "A spreadsheet shows quarterly sales data: Q1 120, Q2 140 and Q3 155.",
+    "A terminal is open in /Users/example/.t3/worktrees/overseer/feature-vision-a124567890abcdef/apps/control.",
+    "Metadata: the editor shows a base64 function and a SHA-256 digest " + "cafe".repeat(16),
+  ])("an ordinary observation description survives the image guard (%s)", async (answer) => {
+    const { child, run, transcripts } = await visionSetup();
+    child.answer = answer;
+    await run();
+    expect(toolResults(transcripts)[0].content[0].text).toContain(answer);
+  });
+
   test("one isolated observation preserves the real call and fence, with only text in foreground, history and replay", async () => {
     const { manager, operator, tools, run, open, wire, fixture, transcripts, calls, png, codex } =
       await visionSetup();
@@ -2637,6 +2648,7 @@ describe("Fireworks foreground Brain", () => {
   for (const kind of [
     "tool",
     "echo",
+    "wrapped fragment",
     "bytes",
     "data URL",
     "oversize",
@@ -2648,6 +2660,11 @@ describe("Fireworks foreground Brain", () => {
       child.answer = "private-response";
       if (kind === "tool") child.toolCall = observe;
       if (kind === "echo") child.answer += sample;
+      if (kind === "wrapped fragment")
+        child.answer += sample
+          .slice(18, 82)
+          .match(/.{1,16}/gu)!
+          .join("\n");
       if (kind === "bytes") child.answer += JSON.stringify(png);
       if (kind === "data URL") child.answer += "data:image/png;base64,abc";
       if (kind === "oversize") child.answer += " sentence.".repeat(150);

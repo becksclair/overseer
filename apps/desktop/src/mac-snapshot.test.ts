@@ -211,21 +211,9 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
       });
       expect(verdict).toMatchObject({ allowed: false, reason: "own_app" });
     }
-
-    const customExcluded = evaluateWindowListEligibility(
-      {
-        pid: 321,
-        id: 654,
-        bundleId: "com.github.Electron.helper",
-        ownerName: "Electron",
-        title: "Dev",
-      },
-      { excludeBundleIds: ["com.github.Electron"] },
-    );
-    expect(customExcluded).toMatchObject({ allowed: false, reason: "own_app" });
   });
 
-  test("fails closed on missing or malformed window identity and sharing-none windows", () => {
+  test("fails closed on missing or malformed window identity", () => {
     const invalidInputs = [
       { pid: 0, id: 10, bundleId: "com.apple.TextEdit", ownerName: "TextEdit", title: "Notes" },
       { pid: 10, id: 0, bundleId: "com.apple.TextEdit", ownerName: "TextEdit", title: "Notes" },
@@ -240,16 +228,6 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
         reason: "missing_identity",
       });
     }
-    expect(
-      evaluateWindowListEligibility({
-        pid: 10,
-        id: 20,
-        bundleId: "com.apple.TextEdit",
-        ownerName: "TextEdit",
-        title: "Secret",
-        sharingNone: true,
-      }),
-    ).toMatchObject({ allowed: false, reason: "sharing_disabled" });
   });
 
   test("blocks sensitive bundles, messaging apps, system chrome, configured CG titles, and browser windows when domain denylist is active (no AX reads)", async () => {
@@ -348,6 +326,7 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
     expect(listCaseStart).toBeGreaterThan(-1);
     expect(captureCaseStart).toBeGreaterThan(listCaseStart);
     const listCaseBody = swiftSource.slice(listCaseStart, captureCaseStart);
+    expect(listCaseBody).toContain("CGWindowSharingType.none");
     for (const forbidden of [
       "AXIsProcessTrusted",
       "matchAxWindow",

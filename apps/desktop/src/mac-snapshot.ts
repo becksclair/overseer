@@ -122,12 +122,10 @@ export interface MacWindowListEligibilityInput {
   bundleId?: string | null;
   ownerName?: string | null;
   title?: string | null;
-  sharingNone?: boolean;
 }
 
 export interface MacWindowListEligibilityOptions {
   excludePid?: number;
-  excludeBundleIds?: readonly string[];
   policy?: MacSnapshotPolicy;
 }
 
@@ -157,13 +155,6 @@ export function evaluateWindowListEligibility(
   input: MacWindowListEligibilityInput,
   options: MacWindowListEligibilityOptions = {},
 ): { allowed: true } | { allowed: false; reason: string; message: string } {
-  if (input.sharingNone) {
-    return {
-      allowed: false,
-      reason: "sharing_disabled",
-      message: "Window opts out of sharing.",
-    };
-  }
   const bundleId = typeof input.bundleId === "string" ? input.bundleId.trim() : "";
   const identityCheck = windowLookupSchema.safeParse({
     pid: input.pid,
@@ -182,12 +173,7 @@ export function evaluateWindowListEligibility(
     return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
   }
   const bundleLower = bundleId.toLowerCase();
-  const excludedOwn = new Set(OWN_APP_BUNDLES);
-  for (const extra of options.excludeBundleIds ?? []) {
-    const normalized = extra.trim().toLowerCase();
-    if (normalized) excludedOwn.add(normalized);
-  }
-  if (matchesBundleOrSubBundle(bundleLower, excludedOwn)) {
+  if (matchesBundleOrSubBundle(bundleLower, OWN_APP_BUNDLES)) {
     return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
   }
   if (SYSTEM_CHROME_OWNERS.has(ownerName) || SYSTEM_CHROME_BUNDLES.has(bundleLower)) {
@@ -550,7 +536,6 @@ function invokeMacSnapshotCapture(
 export function listEligibleMacWindows(options: {
   bundleRoot: string;
   excludePid?: number;
-  excludeBundleIds?: readonly string[];
   policy?: MacSnapshotPolicy;
   timeoutMs?: number;
   platform?: NodeJS.Platform;
@@ -578,8 +563,6 @@ export function listEligibleMacWindows(options: {
   }
   const args = ["list-windows"];
   if (options.excludePid !== undefined) args.push("--exclude-pid", String(options.excludePid));
-  if (options.excludeBundleIds?.length)
-    args.push("--exclude-bundle-id", options.excludeBundleIds.join(","));
   if (options.policy?.deniedBundles?.length)
     args.push("--denied-bundles", options.policy.deniedBundles.join(","));
   if (options.policy?.deniedTitles?.length)
@@ -607,7 +590,6 @@ export function listEligibleMacWindows(options: {
     }
     return parseMacWindowListOutput(stdout, {
       excludePid: options.excludePid,
-      excludeBundleIds: options.excludeBundleIds,
       policy: options.policy,
     });
   });

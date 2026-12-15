@@ -231,8 +231,8 @@ export type ControlServiceOptions = {
   /** This process, as its executors know it; recorded with each routine start it reserves. */
   routineOwner?: RoutineOwner;
   authenticate?: AuthPredicate;
-  /** Present only for the bundled Mac helper with a configured observation client. */
-  captureWindow?: CaptureWindow;
+  /** Look up the installed client at request time. It can be installed after the Mac app starts. */
+  resolveWindowCapture?: () => CaptureWindow | undefined;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind">;
@@ -2972,7 +2972,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   throw new Error("Contacts is not configured for this desktop.");
                 if (
                   windowLookup &&
-                  (!options.captureWindow || !hasDesktopBrainOwner(command.sessionId, true))
+                  (!hasDesktopBrainOwner(command.sessionId, true) ||
+                    !options.resolveWindowCapture?.())
                 )
                   throw new Error(
                     "Window observation requires the local Mac app with sky-cua and Fireworks.",
@@ -3057,11 +3058,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       };
       // The window cannot be combined with any other capability, including memory and coding.
       if (lookup?.kind === "window") {
-        if (trigger !== "user" || !options.captureWindow || !hasDesktopBrainOwner(sessionId, true))
-          return;
+        if (trigger !== "user" || !hasDesktopBrainOwner(sessionId, true)) return;
+        const capture = options.resolveWindowCapture?.();
+        if (!capture) return;
         return lookup.bind(
           expected,
-          options.captureWindow,
+          capture,
           admissionAccepted,
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
         );

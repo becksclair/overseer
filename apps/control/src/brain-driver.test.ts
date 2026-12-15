@@ -1179,6 +1179,7 @@ describe("brain driver", () => {
     "cancel",
     "reconnect",
     "window-changed",
+    "missing-client",
     "no-image",
     "child-failed",
     "no-call",
@@ -1248,11 +1249,14 @@ describe("brain driver", () => {
         judges++;
         return true;
       },
-      async captureWindow(selected) {
-        captures.push(selected);
-        if (scenario === "no-image") throw new Error("Private title");
-        if (scenario === "cancel" || scenario === "reconnect") await release.promise;
-        return { png, verify: async () => scenario !== "window-changed" || wire.length < 3 };
+      resolveWindowCapture() {
+        if (scenario === "missing-client") return;
+        return async (selected) => {
+          captures.push(selected);
+          if (scenario === "no-image") throw new Error("Private title");
+          if (scenario === "cancel" || scenario === "reconnect") await release.promise;
+          return { png, verify: async () => scenario !== "window-changed" || wire.length < 3 };
+        };
       },
     });
     const id = "observation";
@@ -1271,7 +1275,7 @@ describe("brain driver", () => {
     };
     try {
       owner.send(steer);
-      if (scenario === "unpaired" || scenario === "t3") {
+      if (scenario === "unpaired" || scenario === "t3" || scenario === "missing-client") {
         await until(() => owner.errors.length > 0);
         expect(ledger.taskDispatchForCommand("read")).toBeNull();
       } else if (scenario === "cancel" || scenario === "reconnect") {

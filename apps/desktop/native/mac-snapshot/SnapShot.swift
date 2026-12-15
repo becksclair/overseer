@@ -712,9 +712,6 @@ case "list-windows":
     let ownPid = ProcessInfo.processInfo.processIdentifier
     let excludePid = flags["--exclude-pid"].flatMap { Int32($0) }
     var excludedOwnBundles = ownAppBundles
-    for bundle in splitCsv(flags["--exclude-bundle-id"]) {
-        excludedOwnBundles.insert(bundle)
-    }
     if let excludePid,
        let callerBundle = bundleIdForPid(excludePid)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
        !callerBundle.isEmpty {
