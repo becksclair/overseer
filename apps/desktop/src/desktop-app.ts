@@ -1190,7 +1190,9 @@ function retryableDeletion(session: SessionCatalogItem | undefined) {
     : undefined;
 }
 
-function renderSessionCatalog() {
+function renderSessionCatalog(
+  focusId = sessionList.querySelector<HTMLElement>(".session-card:focus")?.dataset.sessionId,
+) {
   sessionList.replaceChildren();
   const selected = selectedCatalogItem();
   for (const item of sessionCatalog) {
@@ -1221,12 +1223,7 @@ function renderSessionCatalog() {
     button.addEventListener("click", () => {
       setSessionSelection(resumeSessionSelection(item.sessionId));
       clearTimeline("Press Start voice to resume this session and replay its history.");
-      renderSessionCatalog();
-      for (const candidate of sessionList.querySelectorAll<HTMLButtonElement>(".session-card"))
-        if (candidate.dataset.sessionId === item.sessionId) {
-          candidate.focus();
-          break;
-        }
+      renderSessionCatalog(item.sessionId);
       if (!item.deletion)
         lifecycleTask = lifecycleTask
           .then(() => replaySelectedSession(item))
@@ -1238,6 +1235,7 @@ function renderSessionCatalog() {
           });
     });
     sessionList.append(button);
+    if (item.sessionId === focusId) button.focus({ preventScroll: true });
   }
   if (sessionCatalog.length === 0) {
     const empty = document.createElement("div");

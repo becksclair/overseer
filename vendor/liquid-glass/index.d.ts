@@ -7,6 +7,6 @@ export function GlassLayer(props: {
   material: "clear" | "tinted";
   tint: number;
   except: string;
-  optics: { rimWidth: number; bevel: number; reflection: number };
+  optics: { rimWidth: number; bevel: number; reflection: number; shadow?: number };
   pull: boolean;
 }): ReactElement;

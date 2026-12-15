@@ -52,6 +52,17 @@ describe("Android T3 Chat theme", () => {
     expect(html).toContain('class="voice-toggle__label"');
   });
 
+  test("sizes the voice stage within the dynamic viewport and both system insets", async () => {
+    const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+    expect(ambientCss).toMatch(/body\s*\{[^}]*height: 100dvh;/);
+    expect(ambientCss).toContain("padding: var(--titlebar-height) 0 env(safe-area-inset-bottom)");
+    expect(ambientCss).toContain(
+      "padding-bottom: calc(var(--drawer-closed-height) + env(safe-area-inset-bottom))",
+    );
+    expect(ambientCss).toMatch(/\.voice-stage\s*\{[^}]*height: 100%;/);
+    expect(ambientCss).not.toContain("calc(100vh - 4.5rem)");
+  });
+
   test("keeps the new-session provider picker in Settings", async () => {
     const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();

@@ -400,7 +400,12 @@ try {
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
     executablePath: join(build, "Electron.app/Contents/MacOS/Electron"),
-    args: [resolve("apps/desktop"), `--user-data-dir=${join(home, "profile")}`],
+    args: [
+      resolve("apps/desktop"),
+      "-AppleShowScrollBars",
+      "Always",
+      `--user-data-dir=${join(home, "profile")}`,
+    ],
     env: {
       HOME: home,
       PATH: "/usr/bin:/bin",
@@ -444,6 +449,36 @@ try {
       assert(await voice.isHidden(), "Voice control is still accessible behind settings");
       await delay(400);
       await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
+      const panel = page.locator(".settings-panel");
+      const scrollbar = page.locator(".panel-scrollbar");
+      const dimensions = await panel.evaluate((node) => ({
+        gutter: node.offsetWidth - node.clientWidth,
+        scrollable: node.scrollHeight > node.clientHeight,
+        scrollbar: getComputedStyle(node).scrollbarWidth,
+      }));
+      assert.deepEqual(dimensions, { gutter: 2, scrollable: true, scrollbar: "none" });
+      await page.locator(".settings-panel .panel-close").focus();
+      await page.keyboard.press("End");
+      await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
+      await page.keyboard.press("Home");
+      await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
+      await panel.hover();
+      await page.mouse.wheel(0, 80);
+      await page.locator(".panel-scrollbar.visible").waitFor();
+      await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop > 0);
+      await delay(200);
+      const thumb = await scrollbar.boundingBox();
+      assert(thumb && thumb.height >= 28);
+      await page.screenshot({ path: `test-results/scroll-${colorScheme}.png` });
+      await page.mouse.move(thumb.x + thumb.width / 2, thumb.y + 8);
+      await page.mouse.down();
+      await page.mouse.move(thumb.x, thumb.y - 180, { steps: 6 });
+      await page.mouse.up();
+      await page.waitForFunction(() => document.querySelector(".settings-panel").scrollTop === 0);
+      await page.mouse.move(200, 190);
+      await page.waitForFunction(
+        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
+      );
       await page.locator(".settings-panel .panel-close").click();
       await delay(300);
     }
@@ -453,6 +488,11 @@ try {
       const close = page.locator(".devices-panel:visible .panel-close");
       await close.waitFor();
       await delay(400);
+      assert.equal(
+        await page.locator(".panel-scrollbar.visible").count(),
+        0,
+        "Previous pane left its thumb behind",
+      );
       const backIcon = await page
         .locator(".devices-panel:visible .devices-panel__heading svg")
         .boundingBox();

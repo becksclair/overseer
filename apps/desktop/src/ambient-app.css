@@ -668,11 +668,39 @@ select {
   z-index: 60;
   width: min(32rem, calc(100vw - 2rem));
   overflow: auto;
+  scrollbar-width: none;
   visibility: hidden;
   pointer-events: none;
   transition:
     transform 240ms var(--t3-ease-drawer),
     visibility 0s linear 240ms;
+}
+/* Keep one scroll surface per pane, including long session histories. */
+.session-library .session-list {
+  min-height: min-content;
+  max-height: none;
+  overflow: visible;
+}
+.panel-scrollbar {
+  position: fixed;
+  z-index: 61;
+  width: 14px;
+  padding-inline: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--glass-ink) 38%, transparent) content-box;
+  opacity: 0;
+  pointer-events: none;
+  touch-action: none;
+  transition: opacity 160ms ease;
+}
+.panel-scrollbar.visible {
+  pointer-events: auto;
+  opacity: 1;
+  transition-duration: 60ms;
+}
+.panel-scrollbar:is(:hover, :active) {
+  padding-inline: 4px;
+  background-color: color-mix(in srgb, var(--glass-ink) 55%, transparent);
 }
 .session-library {
   left: 1rem;
