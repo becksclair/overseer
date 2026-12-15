@@ -346,7 +346,9 @@ the work to the front before asking. For example, with Workshop open, say
 “Move the project brief from Inbox to Ready.” Kate can list folders, look up
 names, check metadata and move or rename a file within that folder tree.
 The native tools use the folder Finder showed at the start of the task.
-Changing windows during the task does not expand their scope.
+A correction to an active task rechecks the same folder and starts with new
+handles. Changing windows during the task does not expand its scope. A new
+independent task starts from the folder then visible in Finder.
 
 The native path requires a local folder below your home directory. It excludes
 hidden entries, aliases, symbolic links, hard-linked files and your home Library. It sends

@@ -1,6 +1,7 @@
 import type { ComputerUseState } from "@overseer/protocol";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
+import type { FinderScope } from "./finder-files.ts";
 
 export type DesktopOwner = Omit<DaemonToolScope, "taskId" | "dispatchId">;
 export type DesktopMode = "read" | "on";
@@ -17,10 +18,12 @@ type Connection = {
   speechEpoch: number;
   hold?: ReturnType<typeof Promise.withResolvers<void>>;
   run?: DesktopRun;
+  replacement?: { turnId: string; scope: FinderScope };
 };
 export type DesktopRun = {
   id: string;
   mode: DesktopMode;
+  readonly fileScope?: FinderScope;
   signal: AbortSignal;
   current: () => boolean;
   ready: () => Promise<boolean>;
@@ -84,6 +87,7 @@ export class DesktopAccess {
 
   #revoke(c: Connection) {
     c.enabled = false;
+    c.replacement = undefined;
     this.options.preview.stop();
     c.run?.cancel();
     c.hold?.resolve();
@@ -123,9 +127,15 @@ export class DesktopAccess {
   }
 
   // The microphone edge must hold a pending action even while the turn judge is outstanding.
-  speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace") {
+  speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace", turnId?: string) {
     const c = this.#connection;
     if (!c || !matches(c.owner, owner)) return;
+    // Only the turn replacing this live run can continue its Finder scope.
+    // Capture the anchor before cancellation invalidates every old handle.
+    c.replacement =
+      phase === "replace" && turnId && c.hold && c.run?.fileScope && c.run.current()
+        ? { turnId, scope: c.run.fileScope }
+        : undefined;
     if (phase === "start") {
       c.hold ??= Promise.withResolvers<void>();
       return;
@@ -142,9 +152,26 @@ export class DesktopAccess {
       this.speech(c.owner, "cancel");
   }
 
-  begin(owner: DesktopOwner, id: string, mode: DesktopMode): DesktopRun | undefined {
+  begin(
+    owner: DesktopOwner,
+    id: string,
+    mode: DesktopMode,
+    dependentTurn?: string,
+  ): DesktopRun | undefined {
     const c = this.#connection;
     if (!c || c.run || c.hold || this.mode(owner) !== mode) return;
+    const previous = c.replacement;
+    c.replacement = undefined;
+    let fileScope: FinderScope | undefined;
+    if (mode === "on") {
+      if (dependentTurn === undefined) fileScope = {};
+      else {
+        fileScope = previous?.turnId === dependentTurn ? previous.scope : {};
+        // A superseded request might not have reached its first Finder lookup.
+        // Leave native tools unavailable when there is no pinned origin.
+        fileScope.reopen ??= null;
+      }
+    }
     const abort = new AbortController();
     const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
     const finish = () => {
@@ -155,6 +182,7 @@ export class DesktopAccess {
     const run: DesktopRun = {
       id,
       mode,
+      fileScope,
       signal: abort.signal,
       current,
       dispatchable: () => current() && !c.hold,

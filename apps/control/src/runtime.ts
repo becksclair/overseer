@@ -3066,7 +3066,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     desktopTelemetry({ kind: "hold", operation: e.phase });
     if (e.phase === "replace" && spokenDesktop)
       desktopTelemetry({ kind: "correction", id: spokenDesktop.run.id, status: "start" });
-    desktopAccess.speech(owner, e.phase);
+    desktopAccess.speech(owner, e.phase, e.turnId);
   }
 
   async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
@@ -3109,7 +3109,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       deliver("I couldn't start a desktop request with the current Mac permissions.");
       return;
     }
-    const run = desktopAccess.begin(owner, id, mode);
+    const run = desktopAccess.begin(
+      owner,
+      id,
+      mode,
+      !readOnly && q.desktopReferences?.length ? turnId : undefined,
+    );
     if (!run) {
       deliver("I couldn't start a new desktop request.");
       return;
@@ -3121,6 +3126,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
       if (!callCurrent() || !(await run.ready())) {
+        run.finish();
+        return;
+      }
+      if (run.fileScope?.unconfirmed) {
+        answer(
+          "I couldn't verify the earlier file change. I stopped before making another change.",
+        );
         run.finish();
         return;
       }

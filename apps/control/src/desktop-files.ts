@@ -124,10 +124,14 @@ function insertWindow(window: string[], name: string, limit: number): boolean {
   return false;
 }
 
+/** Remains set across a correction if the kernel call has no conclusive readback. */
+export type FileOutcome = { unconfirmed?: boolean };
+
 /** One host-selected, physical Finder directory per live Computer Use run. */
 export function createDesktopFiles(
   root: string,
-  expected?: { dev: string; ino: string },
+  expected?: { dev: string; ino: string; birth?: string },
+  outcome: FileOutcome = {},
 ): DesktopFiles | undefined {
   let directory: DesktopRoot | undefined;
   try {
@@ -136,16 +140,19 @@ export function createDesktopFiles(
     if (
       directory &&
       pinned?.type === "folder" &&
-      (!expected || (String(pinned.dev) === expected.dev && String(pinned.ino) === expected.ino))
+      (!expected ||
+        (String(pinned.dev) === expected.dev &&
+          String(pinned.ino) === expected.ino &&
+          (expected.birth === undefined || String(pinned.birth) === expected.birth)))
     )
-      return service(directory, pinned);
+      return service(directory, pinned, outcome);
   } catch {
     // Unsupported host, inaccessible folder or missing native primitive. No path diagnostics.
   }
   directory?.close();
 }
 
-function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
+function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutcome): DesktopFiles {
   const ended = new AbortController();
   const handles = new Map<string, Target>();
   const byIdentity = new Map<string, Target>();
@@ -153,7 +160,6 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
   const cursors = new Map<string, Cursor>();
   const attempts = new Set<string>();
   let lastCheckedFile: Target | undefined;
-  let uncertain = false;
   let written = Promise.resolve();
   let idle = written;
 
@@ -528,7 +534,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     dispatchable: () => boolean,
     live: () => boolean,
   ): Promise<DesktopFilesResult> {
-    if (uncertain) return refused("UncertainChange");
+    if (outcome.unconfirmed) return refused("UncertainChange");
     const attemptKey = `${grant.toolCallId}\0${call.args.source}`;
     if (attempts.has(attemptKey)) return refused("DuplicateAction");
     const source = handles.get(call.args.source);
@@ -554,9 +560,13 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     attempts.add(attemptKey);
     let completed = false;
     try {
+      outcome.unconfirmed = true;
       const error = directory.rename(source.relative, destination);
-      if (error === 17) return refused("DestinationExists"); // EEXIST
-      if (error === 18) return refused("FileUnavailable"); // EXDEV. No copy fallback.
+      if (error === 17 || error === 18) {
+        // EEXIST or EXDEV. The kernel refused the change. Never copy as fallback.
+        outcome.unconfirmed = false;
+        return refused(error === 17 ? "DestinationExists" : "FileUnavailable");
+      }
       if (error !== 0) {
         // A definite nonzero rename failure is non-terminal only when an independent readback
         // rechecking both hierarchies proves the source is unchanged and destination is absent.
@@ -571,11 +581,11 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
           refresh(target) &&
           live()
         ) {
+          outcome.unconfirmed = false;
           return refused("FileUnavailable");
         }
         for (const seen of handles.values()) if (sameObject(seen.identity, before)) drop(seen);
         lastCheckedFile = undefined;
-        uncertain = true;
         return live()
           ? { kind: "action", action: call.name, completed: false, effect: "unknown" }
           : cancelled(true);
@@ -602,6 +612,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
         ) {
           touchChain(target);
           focusFolder(target);
+          outcome.unconfirmed = false;
           return {
             kind: "action",
             action: call.name,
@@ -621,7 +632,6 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       // Once dispatched, an exception cannot establish that nothing changed.
     }
     lastCheckedFile = undefined;
-    uncertain = true;
     return live()
       ? { kind: "action", action: call.name, completed, effect: "unknown" }
       : cancelled(true);

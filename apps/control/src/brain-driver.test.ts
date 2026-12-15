@@ -2373,6 +2373,7 @@ describe("brain driver", () => {
       const ledger = openLedger("brain");
       // Exercise ordinary speech immediately before a real foreground read, correction
       // or cancellation on the same connection. No account or real service is used.
+      const fileScopes: unknown[] = [];
       const isReplacement = scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
@@ -2503,6 +2504,10 @@ describe("brain driver", () => {
           openAiRealtime: gateway,
           desktop: {
             installed: () => true,
+            files: async (run) => {
+              fileScopes.push(run.fileScope);
+              return undefined;
+            },
             preview: {
               start() {
                 active = true;
@@ -2667,6 +2672,9 @@ describe("brain driver", () => {
           await until(() => disposed, 2000);
           release.resolve();
           await until(() => sent.some((e) => e.includes(answer)), 5000);
+          expect(fileScopes).toHaveLength(2);
+          expect(fileScopes[0]).toBeDefined();
+          expect(fileScopes[0] === fileScopes[1]).toBe(scenario === "replace");
           expect(wire).toHaveLength(3);
           for (const step of wire.slice(1)) {
             expect(step).toContain(correction);
