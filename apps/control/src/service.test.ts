@@ -1105,6 +1105,38 @@ describe("control service", () => {
     },
   );
 
+  test("silent iPad threads retain the device label without advertising phone actions", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID();
+    enrollTestDevice(ledger, deviceId, "p".repeat(43), "Tablet");
+    const service = createControlService({
+      ledger,
+      authenticate: () => ({ kind: "device", deviceId }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    try {
+      const client = await SocketInbox.open(`ws://127.0.0.1:${service.port}/v1/control`, {});
+      client.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "tablet-chat",
+          owner: "android",
+          provider: "openai",
+          callDevice: { kind: "ipad", name: "Tablet" },
+        }),
+      );
+      await client.next("session");
+      const context = service.conversationDeviceContext("tablet-chat");
+      expect(context).toContain("iPad (iPadOS)");
+      expect(context).not.toContain("find_nearby_place");
+      expect(context).not.toContain("find_android_intents");
+      client.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test.each(["android", "desktop"] as const)(
     "delivers MCP actions only to the current capable %s owner",
     async (owner) => {

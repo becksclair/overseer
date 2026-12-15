@@ -260,6 +260,7 @@ type NativeBridge = {
   ): Promise<PluginListenerHandle>;
 };
 
+const isIPad = Capacitor.getPlatform() === "ios";
 const Native = registerPlugin<NativeBridge>("SecureCredential");
 const Screen = registerPlugin<{
   status(): Promise<AssistantScreenStatus>;
@@ -653,7 +654,7 @@ async function readWorkStatus() {
 }
 
 async function readGeminiStartupContext(session: OwningClientSession) {
-  if (!androidDeviceId) throw new Error("Android device identity is unavailable");
+  if (!androidDeviceId) throw new Error("Device identity is unavailable");
   const deadline = Date.now() + 7_500;
   while (
     Date.now() < deadline &&
@@ -898,7 +899,8 @@ const chatProjection = createChatProjection();
 const assetUrl = (id: string) => {
   const sessionId = thread.target?.sessionId;
   if (!sessionId) throw new Error("Open a session to view its media");
-  return `https://overseer-assets.invalid/${encodeURIComponent(sessionId)}/${encodeURIComponent(id)}`;
+  const origin = isIPad ? "overseer-asset://chat" : "https://overseer-assets.invalid";
+  return `${origin}/${encodeURIComponent(sessionId)}/${encodeURIComponent(id)}`;
 };
 const chatTimeline = mountChatTimeline(conversation, {
   assistantName: "Kate",
@@ -2364,12 +2366,11 @@ async function requestMicrophone(assistant = false) {
   // The permission sheet can pause the Activity before the call owns a foreground service.
   let permission = await Native.checkPermissions();
   if (permission.microphone !== "granted") {
-    if (assistant)
-      throw new Error("Allow microphone access in Android app settings to start voice.");
+    if (assistant) throw new Error("Allow microphone access in app settings to start voice.");
     permission = await Native.requestPermissions({ permissions: ["microphone"] });
   }
   if (permission.microphone !== "granted")
-    throw new Error("Allow microphone access in Android app settings to start voice.");
+    throw new Error("Allow microphone access in app settings to start voice.");
   if (document.hidden && assistant)
     await waitForDocumentVisible(document, () => suspended, 1_500, foregroundEpoch.signal);
   if (document.hidden) throw new Error("Return to Overseer to start voice.");
@@ -2728,7 +2729,7 @@ async function verifyLocalDeletion(scope: HistoryScope) {
   if (remaining) throw new Error("Deletion finalized but local session removal did not complete");
   sessionLifecycleStatus.textContent =
     scope.kind === "all"
-      ? "All history owned by this phone was deleted and finalized."
+      ? "All history owned by this device was deleted and finalized."
       : "Session history was deleted and finalized.";
 }
 
@@ -2823,7 +2824,7 @@ async function deleteHistory(scope: HistoryScope) {
   }
   if (
     !confirm(
-      `${scope.kind === "all" ? "Delete all history owned by this phone" : "Delete this session"}? This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound operator generation${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
+      `${scope.kind === "all" ? "Delete all history owned by this device" : "Delete this session"}? This permanently deletes ${preview.sessionCount} Overseer session${preview.sessionCount === 1 ? "" : "s"} and ${preview.targetCount} bound operator generation${preview.targetCount === 1 ? "" : "s"}. It cannot be undone.`,
     )
   ) {
     await refreshCatalog();
@@ -3000,7 +3001,7 @@ screenAccess.addEventListener("click", () => {
   void Screen.requestAccess().then(refreshScreen).catch(showError);
 });
 $("#clear-screen").addEventListener("click", () => screenShare.clear());
-if (Capacitor.isNativePlatform())
+if (Capacitor.getPlatform() === "android")
   void Screen.addListener("changed", () => {
     void refreshScreen().catch(showError);
   });
@@ -3028,7 +3029,7 @@ function finishInitialScreen() {
   requestAnimationFrame(() =>
     requestAnimationFrame(() => {
       document.documentElement.removeAttribute("data-launch-pending");
-      void Native.firstScreenReady().catch(showError);
+      if (!isIPad) void Native.firstScreenReady().catch(showError);
     }),
   );
 }
@@ -3121,6 +3122,13 @@ async function displayApp(status: EnrollmentStatus) {
   serviceOrigin = enrolled ? status.origin : undefined;
   syncHealthPolling();
   finishInitialScreen();
+  if (isIPad) {
+    appReady = true;
+    if (!enrolled) return setSessionConnection();
+    renderConnectionBadge();
+    await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
+    return;
+  }
   await coordinateStartupAssistantLaunch({
     enrolled,
     voicePhase: () => voiceCall.phase,
@@ -3148,6 +3156,35 @@ async function displayApp(status: EnrollmentStatus) {
     offerNotifications: () => callAudio.offerNotifications(),
     startAssistantVoice: assistantStarter(true),
     discardCapture: discardScreen,
+  });
+}
+
+if (isIPad) {
+  document.documentElement.dataset.platform = "ipad";
+  $("#enrollment h2").textContent = "Connect this iPad";
+  $("#revoke").textContent = "Revoke this iPad";
+  for (const element of document.querySelectorAll<HTMLElement>(
+    ".call-location-setting, #report-problem",
+  ))
+    element.hidden = true;
+  document.addEventListener("keydown", (event) => {
+    if (
+      !enrolled ||
+      !event.metaKey ||
+      event.isComposing ||
+      event.repeat ||
+      document.querySelector("dialog[open], :popover-open")
+    )
+      return;
+    if (event.key === "," || event.key.toLowerCase() === "l") {
+      event.preventDefault();
+      document.documentElement.dataset.panel = event.key === "," ? "settings" : "sessions";
+    } else if (event.key.toLowerCase() === "j") {
+      event.preventDefault();
+      delete document.documentElement.dataset.panel;
+      chatDrawerController.open();
+      taskInput.focus();
+    }
   });
 }
 
@@ -3344,7 +3381,7 @@ revokeButton.addEventListener("click", () => {
     showLifecycleError(new Error("Wait for the current lifecycle operation before revoking"));
     return;
   }
-  if (!confirm("Revoke this phone? A new one-time QR will be required.")) return;
+  if (!confirm("Revoke this device? A new one-time QR will be required.")) return;
   void (
     voiceCall.phase === "active" || voiceCall.phase === "connecting"
       ? stopVoice()
@@ -3460,8 +3497,8 @@ void Native.addListener("foregroundReady", (event) => {
   const signal = foregroundEpoch.signal;
   suspended = false;
   reminderStrip.refresh();
-  void Native.callLocation({}).then(renderCallLocation).catch(showError);
-  if (enrolled) {
+  if (!isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
+  if (enrolled && !isIPad) {
     void refreshMusicPlaybackAccess().catch(showError);
     void refreshDefaultAssistantAccess().catch(showError);
     void refreshScreen().catch(showError);
