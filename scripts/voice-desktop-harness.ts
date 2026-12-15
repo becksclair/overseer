@@ -13,6 +13,12 @@
  *          [--partner-name Joe] [--partner-voice vesper] [--max-s 720] [--sky-cua-client </abs/path>]
  *          [--live]
  *
+ *        voice-desktop-harness --rehearse --app </abs/Overseer.app> --evidence </abs/new-folder>
+ *          [--max-s 90]
+ *
+ *   --rehearse  prove the recording for free: launch the same app with no daemon, no keys and no
+ *               call, play timed tones through both sides, and check each one in recording.wav.
+ *               It proves nothing about voice, Computer Use or the fixture.
  *   --live      place the call. Without it the run checks the guest, app, fixture and sky-cua, and
  *               stops before anything is sent or billed.
  *   --fixture   the manifest `desktop-fixture.ts setup` wrote.
@@ -21,8 +27,9 @@
  *               minutes, or when the partner never asks for Computer Use.
  *
  * Writes report.json, recording.wav (partner left, Kate right, as sent and received in the app,
- * from report.audioStartMs on), recording.m4a (both mixed), recording-provider.wav (the provider's
- * copy), desktop-trace.jsonl and a filtered daemon.log to the evidence folder.
+ * from report.audioStartMs on, silent where nothing came), recording.m4a (both mixed),
+ * recording-provider.wav (the provider's copy), desktop-trace.jsonl and a filtered daemon.log to
+ * the evidence folder.
  *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -47,12 +54,18 @@ import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
 import {
+  checkTones,
   clientCapture,
   DRAIN_CAPTURE,
   START_CAPTURE,
+  START_REHEARSAL,
   STOP_CAPTURE,
+  STOP_REHEARSAL,
+  type ClientRecording,
   type Drained,
+  type Tone,
 } from "./voice-desktop-harness-capture.ts";
 import {
   assertGuest,
@@ -66,6 +79,7 @@ import {
   parseFixture,
   parseKeys,
   parseOptions,
+  parseRehearsal,
   redact,
   safeLogLine,
   usageNumbers,
@@ -171,21 +185,170 @@ async function pressComputerUse(page: Page, on: boolean): Promise<number> {
   return at;
 }
 
-async function main() {
-  const selected = parseOptions(process.argv.slice(2));
+/** How both a call and its rehearsal start the app. */
+const appCommand = (app: string, home: string, debugPort: number) => [
+  join(app, "Contents/MacOS/Overseer"),
+  `--user-data-dir=${join(home, "electron")}`,
+  `--remote-debugging-port=${debugPort}`,
+  "--synthetic-mic",
+  "--mute-audio",
+  "--use-mock-keychain",
+  // Other windows cover this one while Kate works, and its timers must keep their pace.
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+];
+
+const appEnvironment = (home: string, temporary: string) => {
+  const { username } = userInfo();
+  return {
+    HOME: home,
+    TMPDIR: temporary,
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    USER: username,
+    LOGNAME: username,
+    LANG: "en_US.UTF-8",
+  };
+};
+
+function assertReady() {
   assertGuest(process.env, {
     platform: process.platform,
     model: sysctl("hw.model"),
     virtual: sysctl("kern.hv_vmm_present"),
   });
+  if (Bun.spawnSync(["/usr/bin/pgrep", "-x", "Overseer"]).success)
+    throw new Error("Overseer is already running in this guest");
+}
+
+function reportCapture(report: Record<string, unknown>, heard: ClientRecording) {
+  report.capture = heard.diagnostics;
+  report.audioStartMs = heard.audioStartMs;
+  report.clockUncertaintyMs = heard.clockUncertaintyMs;
+  report.recordingSegments = heard.segments ?? null;
+  if (heard.problem) report.audioClockError = heard.problem;
+  // The times of what was heard still hold, but this take did not hear everything.
+  if (heard.interruption) report.recordingError = `Audio is missing: ${heard.interruption}`;
+}
+
+/** Keeps the stereo recording and a mix of it, and returns when each side was heard. */
+async function saveRecording(
+  report: Record<string, unknown>,
+  stereo: Uint8Array,
+  evidence: string,
+  home: string,
+) {
+  const recording = join(evidence, "recording.wav");
+  await writeFile(recording, stereo, { mode: 0o600 });
+  report.recordingStereo = recording;
+  const analysis = analyzeRecording(stereo);
+  report.recordingAnalysis = analysis;
+  const mono = join(home, "recording-mono.wav");
+  const mixed = join(evidence, "recording.m4a");
+  await writeFile(mono, mixToMono(stereo));
+  output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed]);
+  report.recording = mixed;
+  return analysis;
+}
+
+/** The recording path of a call, in the same app, with nothing that could be billed. */
+async function rehearse() {
+  const { app: bundle, evidence, seconds } = parseRehearsal(process.argv.slice(2));
+  assertReady();
+  await mkdir(evidence, { mode: 0o700 });
+  const home = await mkdtemp("/private/tmp/ovj-");
+  const temporary = join(home, "tmp");
+  await mkdir(temporary, { mode: 0o700 });
+  // A server that is not there. The app then starts no daemon, and its window opens without one.
+  writeConnectionPreference(join(home, ".overseer"), {
+    mode: "remote",
+    url: `ws://127.0.0.1:${await freePort()}/v1/control`,
+    token: "rehearsal",
+  });
+
+  const report: Record<string, unknown> = {
+    startedAt: new Date().toISOString(),
+    mode: "rehearsal",
+    ok: false,
+    audioStartMs: null,
+    clockUncertaintyMs: null,
+  };
+  const debugPort = await freePort();
+  const app = Bun.spawn(appCommand(bundle, home, debugPort), {
+    cwd: home,
+    env: appEnvironment(home, temporary),
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+  const wall = setTimeout(() => app.kill("SIGKILL"), STARTUP_MS + seconds * 1_000);
+  const abandon = () => void app.kill("SIGKILL");
+  process.once("SIGINT", abandon);
+  process.once("SIGTERM", abandon);
+  try {
+    const page = await attach(debugPort);
+    await until("the start button", 30_000, async () =>
+      (await page.evaluate<boolean>(`Boolean(document.querySelector("#start-session"))`))
+        ? true
+        : undefined,
+    );
+    const capture = clientCapture();
+    const drain = async () => capture.add(await page.evaluate<Drained | null>(DRAIN_CAPTURE));
+    await page.evaluate(START_CAPTURE);
+    await page.evaluate(START_REHEARSAL);
+    const connectedAt = Date.now();
+    while (Date.now() < connectedAt + seconds * 1_000) {
+      await drain();
+      await Bun.sleep(250);
+    }
+    const tones = await page.evaluate<Tone[]>(STOP_REHEARSAL);
+    const endedAt = Date.now();
+    await page.evaluate(STOP_CAPTURE);
+    await drain();
+    page.close();
+
+    report.markers = [
+      { at: connectedAt, name: "call.connected" },
+      { at: endedAt, name: "call.ended" },
+    ];
+    const heard = capture.finish(endedAt);
+    reportCapture(report, heard);
+    if (!heard.wav) throw new Error(heard.problem);
+    const analysis = await saveRecording(report, heard.wav, evidence, home);
+    if (heard.audioStartMs === null) throw new Error(heard.problem);
+    const checked = checkTones(tones, heard.audioStartMs, analysis);
+    report.tones = checked.tones;
+    if (heard.interruption) throw new Error(String(report.recordingError));
+    if (!checked.ok) throw new Error("Tones are missing, late or cut in the recording");
+    report.ok = true;
+  } catch (error) {
+    report.error = error instanceof Error ? error.message : "The rehearsal failed";
+  } finally {
+    clearTimeout(wall);
+    app.kill("SIGTERM");
+    await Promise.race([app.exited, Bun.sleep(10_000)]);
+    if (app.exitCode === null) app.kill("SIGKILL");
+    await app.exited;
+  }
+  report.finishedAt = new Date().toISOString();
+  await writeFile(join(evidence, "report.json"), `${JSON.stringify(report, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  await rm(home, { recursive: true, force: true });
+  console.log(
+    `REHEARSAL ${report.ok ? "PASSED" : "FAILED"}${report.error ? `: ${report.error}` : ""}`,
+  );
+  console.log(`Evidence: ${evidence}`);
+  process.exit(report.ok ? 0 : 1);
+}
+
+async function main() {
+  const selected = parseOptions(process.argv.slice(2));
+  assertReady();
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
   const outcomes = outcomeChecks(fixture);
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
-  if (Bun.spawnSync(["/usr/bin/pgrep", "-x", "Overseer"]).success)
-    throw new Error("Overseer is already running in this guest");
   // A new folder, so nothing from another run is mistaken for this one's evidence.
   await mkdir(selected.evidence, { mode: 0o700 });
 
@@ -197,15 +360,7 @@ async function main() {
   const database = join(daemonDirectory, "eval.sqlite");
   const keyFile = join(daemonDirectory, "fireworks.key");
   const logPath = join(selected.evidence, "daemon.log");
-  const { username } = userInfo();
-  const environment = {
-    HOME: home,
-    TMPDIR: temporary,
-    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-    USER: username,
-    LOGNAME: username,
-    LANG: "en_US.UTF-8",
-  };
+  const environment = appEnvironment(home, temporary);
 
   const report: Record<string, unknown> = {
     startedAt: new Date().toISOString(),
@@ -287,41 +442,27 @@ async function main() {
       phase = "launch";
       await writeFile(keyFile, keys.fireworks, { mode: 0o600 });
       const [controlPort, debugPort] = [await freePort(), await freePort()];
-      app = Bun.spawn(
-        [
-          join(selected.app, "Contents/MacOS/Overseer"),
-          `--user-data-dir=${join(home, "electron")}`,
-          `--remote-debugging-port=${debugPort}`,
-          "--synthetic-mic",
-          "--mute-audio",
-          "--use-mock-keychain",
-          // Other windows cover this one while Kate works, and its timers must keep their pace.
-          "--disable-background-timer-throttling",
-          "--disable-backgrounding-occluded-windows",
-          "--disable-renderer-backgrounding",
-        ],
-        {
-          cwd: home,
-          env: {
-            ...environment,
-            OPENAI_API_KEY: keys.openai,
-            OVERSEER_OPERATOR_DRIVER: "brain",
-            OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
-            OVERSEER_FIREWORKS_KEY_FILE: keyFile,
-            OVERSEER_PORT: String(controlPort),
-            OVERSEER_DATABASE: database,
-            OVERSEER_RECORD_CALLS_DIR: recordings,
-            OVERSEER_DESKTOP_EVAL_TRACE: trace,
-            // Nothing on this guest to look up, and each look-up would be billed.
-            OVERSEER_BACKGROUND_CHECKS: "0",
-            OVERSEER_SNAPSHOT_SHORTCUT: "off",
-            OVERSEER_REGION_SHORTCUT: "off",
-          },
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
+      app = Bun.spawn(appCommand(selected.app, home, debugPort), {
+        cwd: home,
+        env: {
+          ...environment,
+          OPENAI_API_KEY: keys.openai,
+          OVERSEER_OPERATOR_DRIVER: "brain",
+          OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
+          OVERSEER_FIREWORKS_KEY_FILE: keyFile,
+          OVERSEER_PORT: String(controlPort),
+          OVERSEER_DATABASE: database,
+          OVERSEER_RECORD_CALLS_DIR: recordings,
+          OVERSEER_DESKTOP_EVAL_TRACE: trace,
+          // Nothing on this guest to look up, and each look-up would be billed.
+          OVERSEER_BACKGROUND_CHECKS: "0",
+          OVERSEER_SNAPSHOT_SHORTCUT: "off",
+          OVERSEER_REGION_SHORTCUT: "off",
         },
-      );
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
       const keepLog = async (stream: ReadableStream<Uint8Array>) => {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
           const safe = safeLogLine(line, keys);
@@ -500,11 +641,8 @@ async function main() {
         if (path) providerCopy = await readFile(path);
       });
     await collect("recording", async () => {
-      const heard = capture.finish();
-      report.capture = heard.diagnostics;
-      report.audioStartMs = heard.audioStartMs;
-      report.clockUncertaintyMs = heard.clockUncertaintyMs;
-      if (heard.problem) report.audioClockError = heard.problem;
+      const heard = capture.finish(markers.find(({ name }) => name === "call.ended")?.at);
+      reportCapture(report, heard);
       // The provider's copy has the voices but not when they were heard, so it has no start time.
       const stereo = heard.wav ?? providerCopy;
       if (heard.wav && providerCopy)
@@ -516,15 +654,7 @@ async function main() {
         return;
       }
       report.recordingSource = heard.wav ? "client" : "provider";
-      const recording = join(selected.evidence, "recording.wav");
-      await writeFile(recording, stereo, { mode: 0o600 });
-      report.recordingStereo = recording;
-      report.recordingAnalysis = analyzeRecording(stereo);
-      const mono = join(home, "recording-mono.wav");
-      const mixed = join(selected.evidence, "recording.m4a");
-      await writeFile(mono, mixToMono(stereo));
-      output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed]);
-      report.recording = mixed;
+      await saveRecording(report, stereo, selected.evidence, home);
     });
     page?.close();
     await stopApp();
@@ -606,7 +736,7 @@ async function main() {
 }
 
 if (import.meta.main)
-  await main().catch((error: unknown) => {
+  await (process.argv.includes("--rehearse") ? rehearse() : main()).catch((error: unknown) => {
     console.error(`Could not run: ${error instanceof Error ? error.message : "unknown error"}`);
     process.exit(1);
   });

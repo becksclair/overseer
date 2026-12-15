@@ -61,6 +61,25 @@ export function parseOptions(argv: string[]) {
   };
 }
 
+/** The options of a rehearsal, which takes no keys and so cannot be given any. */
+export function parseRehearsal(argv: string[]) {
+  const values = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const name = argv[index]!;
+    if (name === "--rehearse") continue;
+    if (!["--app", "--evidence", "--max-s"].includes(name))
+      throw new Error("--rehearse takes only --app, --evidence and --max-s");
+    values.set(name, argv[++index] ?? "");
+  }
+  const [app, evidence] = [values.get("--app") ?? "", values.get("--evidence") ?? ""];
+  if (!isAbsolute(app) || !isAbsolute(evidence))
+    throw new Error("--app and --evidence need absolute paths");
+  const seconds = Number(values.get("--max-s") ?? 90);
+  if (!Number.isFinite(seconds) || seconds < 10 || seconds > MAX_CALL_SECONDS)
+    throw new Error(`--max-s must be between 10 and ${MAX_CALL_SECONDS}`);
+  return { app, evidence, seconds };
+}
+
 /** The operator drives a real desktop with no prompts, so this runs only in a Sky Box guest. */
 export function assertGuest(
   env: Record<string, string | undefined>,

@@ -1,278 +1,493 @@
 /**
- * Records both sides of a call in the app page, as the caller sent it and as it arrived there to be
- * played, on one audio clock whose start is known in epoch milliseconds.
+ * Records both sides of a call in the app page: the caller as sent into it, and the assistant as
+ * the app received her for playback. Each buffer is placed by its own time on the system clock.
  *
- * The provider's own recording is made at its end of the network and says nothing about when it
- * began, so it cannot date what the caller heard. Here both voices enter one AudioContext. A click
- * put into the capture alone, never into the call, marks a known time on that context's clock at
- * each end: the first gives the recording's origin, and the distance to the second proves that
- * nothing was lost in between. Reading that clock and Date.now() together throughout gives the
- * origin in epoch milliseconds and shows how far the two ever disagreed.
+ * Counting samples cannot date this audio. In a guest, a recorder built on an AudioWorklet fell to
+ * half speed and lost what it missed, while the same call reached the provider whole. So the
+ * buffers are read from the call's tracks directly, with no AudioContext, and each carries the time
+ * the browser took it. The recording runs on the system clock from start to end. Where a track
+ * delivered nothing there is silence, and it is reported as an interruption. Audio is never
+ * stretched, repeated or moved to hide one.
+ *
+ * The times are of audio in the app. What a speaker adds after that is not measured.
  */
 
-/** The app's capture worklet, which needs no extra file in the page, writes mono 16 kHz PCM. */
-const WORKLET = { url: "./dist/gemini-audio-worklet.js", name: "overseer-gemini-capture" };
 const RATE = 16_000;
-/** The voices are let in this long after the first click and shut out this long before the last. */
-const GUARD_S = 0.05;
-/** Louder than anything else inside the guard, which is silent. */
-const CLICK_LEVEL = 16_000;
+/** Buffers closer to their expected time than this belong together; their times jitter that much. */
+const JITTER_MS = 60;
+/** Interruptions nearer to each other than this are reported as one broken segment. */
+const SEGMENT_GAP_MS = 250;
+/** The browser hands audio over in buffers this long, and dates them as a whole. */
+const BUFFER_MS = 10;
+/** A side may stop this long before the call is marked as ended: the app hangs up in steps. */
+const HANG_UP_MS = 2_000;
 /** Past this the epoch times would mislead more than they tell. */
 const MAX_UNCERTAINTY_MS = 500;
 
 /** Run before the call starts, so it misses nothing. Each voice joins as soon as it exists. */
-export const START_CAPTURE = `(async () => {
-  const context = new AudioContext();
-  await context.resume();
-  await context.audioWorklet.addModule(${JSON.stringify(WORKLET.url)});
-  const errors = [];
-  const side = () => {
-    const recorder = new AudioWorkletNode(context, ${JSON.stringify(WORKLET.name)}, {
-      channelCount: 1,
-      channelCountMode: "explicit",
-    });
-    const chunks = [];
-    recorder.port.addEventListener("message", (event) => chunks.push(new Uint8Array(event.data)));
-    recorder.port.start();
-    recorder.addEventListener("processorerror", () => errors.push("recorder"));
-    // The worklet skips an input with nothing connected, which would drop time. This never ends.
-    const silence = new ConstantSourceNode(context, { offset: 0 });
-    silence.connect(recorder);
-    silence.start();
-    const gate = new GainNode(context, { gain: 0 });
-    gate.connect(recorder);
-    // It writes no output; a connected node is one the context keeps running.
-    recorder.connect(context.destination);
-    return { recorder, silence, gate, chunks, source: undefined };
+export const START_CAPTURE = `(() => {
+  if (typeof MediaStreamTrackProcessor !== "function")
+    throw new Error("This build cannot read audio tracks");
+  const side = () => ({ pcm: [], buffers: [], attachedAt: null, endedAt: null });
+  const capture = (window.__capture = {
+    sides: { caller: side(), assistant: side() },
+    clock: [],
+    errors: 0,
+    startAt: performance.now(),
+    endAt: null,
+  });
+  const read = async (each, track) => {
+    // Ten seconds of buffers, so a busy page loses none. Any it did lose would show as a gap.
+    const reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 1000 }).readable.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const { timestamp, numberOfFrames, numberOfChannels, sampleRate } = value;
+      const mono = new Float32Array(numberOfFrames);
+      const plane = new Float32Array(numberOfFrames);
+      for (let channel = 0; channel < numberOfChannels; channel += 1) {
+        value.copyTo(plane, { planeIndex: channel, format: "f32-planar" });
+        for (let at = 0; at < numberOfFrames; at += 1) mono[at] += plane[at] / numberOfChannels;
+      }
+      value.close();
+      const step = sampleRate / ${RATE};
+      const samples = new Int16Array(Math.round(numberOfFrames / step));
+      for (let at = 0; at < samples.length; at += 1) {
+        const from = Math.floor(at * step);
+        const to = Math.max(from + 1, Math.min(numberOfFrames, Math.floor((at + 1) * step)));
+        let sum = 0;
+        for (let index = from; index < to; index += 1) sum += mono[index];
+        samples[at] = Math.max(-1, Math.min(1, sum / (to - from))) * 0x7fff;
+      }
+      each.pcm.push(new Uint8Array(samples.buffer));
+      each.buffers.push([timestamp / 1000, samples.length, performance.now()]);
+    }
+    each.endedAt = performance.now();
   };
-  const sides = { caller: side(), assistant: side() };
-  const click = (at) => {
-    const pulse = new AudioBuffer({ length: Math.ceil(context.sampleRate * 0.005), sampleRate: context.sampleRate });
-    pulse.getChannelData(0).fill(0.9);
-    const source = new AudioBufferSourceNode(context, { buffer: pulse });
-    for (const { recorder } of Object.values(sides)) source.connect(recorder);
-    source.start(at);
-  };
-  const startAt = context.currentTime + 0.2;
-  click(startAt);
-  for (const { gate } of Object.values(sides)) gate.gain.setValueAtTime(1, startAt + ${GUARD_S});
-  const anchors = [];
-  const anchor = () =>
-    anchors.push({ wall: Date.now(), context: context.currentTime, latency: context.outputLatency || 0 });
-  setInterval(anchor, 250);
-  setInterval(() => {
+  const joining = setInterval(() => {
     const mic = window.overseerSyntheticMic;
     for (const [name, stream] of [["caller", mic?.stream], ["assistant", mic?.heard]]) {
-      const each = sides[name];
-      if (each.source || !stream) continue;
-      // Kept here: a source nothing refers to can be collected, and then it goes silent.
-      each.source = context.createMediaStreamSource(stream);
-      each.source.connect(each.gate);
+      const each = capture.sides[name];
+      const track = stream?.getAudioTracks()[0];
+      if (each.attachedAt !== null || !track) continue;
+      each.attachedAt = performance.now();
+      read(each, track).catch(() => (capture.errors += 1));
     }
+    if (Object.values(capture.sides).every((each) => each.attachedAt !== null)) clearInterval(joining);
   }, 10);
-  window.__capture = { context, sides, anchors, errors, startAt, endAt: null, click };
+  const tick = () => capture.clock.push([Date.now(), performance.now()]);
+  tick();
+  setInterval(tick, 250);
 })()`;
 
 /** Everything captured since the last drain, as the page script that returns a `Drained`. */
 export const DRAIN_CAPTURE = `(() => {
   const capture = window.__capture;
   if (!capture) return null;
-  const pcm = ({ chunks }) => {
+  const drain = ({ pcm, buffers, attachedAt, endedAt }) => {
     let bytes = "";
-    for (const chunk of chunks.splice(0)) bytes += String.fromCharCode(...chunk);
-    return btoa(bytes);
+    for (const chunk of pcm.splice(0)) bytes += String.fromCharCode(...chunk);
+    return { pcm: btoa(bytes), buffers: buffers.splice(0), attachedAt, endedAt };
   };
   return {
-    caller: pcm(capture.sides.caller),
-    assistant: pcm(capture.sides.assistant),
-    anchors: capture.anchors.splice(0),
+    caller: drain(capture.sides.caller),
+    assistant: drain(capture.sides.assistant),
+    clock: capture.clock.splice(0),
     startAt: capture.startAt,
     endAt: capture.endAt,
-    attached: Object.keys(capture.sides).filter((name) => capture.sides[name].source),
-    errors: capture.errors.length,
-    contextRate: capture.context.sampleRate,
-    contextState: capture.context.state,
+    errors: capture.errors,
   };
 })()`;
 
-/** Puts in the closing click and waits for it to be captured. */
+/** Lets the last buffers arrive and closes the recording. */
 export const STOP_CAPTURE = `(async () => {
-  const { context, sides, click } = window.__capture;
-  const endAt = context.currentTime + 0.2;
-  for (const { gate } of Object.values(sides)) gate.gain.setValueAtTime(0, endAt - ${GUARD_S});
-  click(endAt);
+  const endAt = performance.now();
+  await new Promise((done) => setTimeout(done, 300));
   window.__capture.endAt = endAt;
-  // By the audio clock, which a busy guest can hold back, but not for ever.
-  const giveUp = Date.now() + 5_000;
-  while (context.currentTime < endAt + 0.4 && Date.now() < giveUp)
-    await new Promise((done) => setTimeout(done, 50));
 })()`;
 
-type Anchor = { wall: number; context: number; latency: number };
+/** `[taken, samples, read]`: when the browser took a buffer, its length, and when the page got it. */
+type BufferTimes = [number, number, number];
+type DrainedSide = {
+  /** Base64 of 16-bit mono PCM at 16 kHz, for `buffers` in order. */
+  pcm: string;
+  buffers: BufferTimes[];
+  attachedAt: number | null;
+  endedAt: number | null;
+};
+/** Times are on the page's `performance.now()` clock; `clock` pairs it with `Date.now()`. */
 export type Drained = {
-  caller: string;
-  assistant: string;
-  anchors: Anchor[];
+  caller: DrainedSide;
+  assistant: DrainedSide;
+  clock: Array<[wall: number, page: number]>;
   startAt: number;
   endAt: number | null;
-  attached: string[];
   errors: number;
-  contextRate: number;
-  contextState: string;
+};
+
+/** A stretch one side was recorded in, in milliseconds from the start of the recording. */
+export type Segment = {
+  startMs: number;
+  endMs: number;
+  /** Interruptions too close together to list, and the silence they left. */
+  breaks: number;
+  missingMs: number;
+  /** The furthest any buffer in it lies from the time the browser gave it. */
+  uncertaintyMs: number;
 };
 
 export type ClientRecording = {
-  /** Stereo: the caller left, the assistant right. Absent when the capture is not whole. */
+  /** Stereo: the caller left, the assistant right. */
   wav?: Uint8Array;
   audioStartMs: number | null;
   clockUncertaintyMs: number | null;
   /** Why the audio or its times are missing. */
   problem?: string;
+  /** What is missing from audio whose times are still good. */
+  interruption?: string;
+  segments?: Record<SideName, Segment[]>;
   /** Numbers only, so a miss can be explained without keeping the audio elsewhere. */
   diagnostics: Record<string, unknown>;
 };
 
+const TONE_MS = 1_000;
+/** A tone may be heard this much late or long; delivery through WebRTC takes a part of it. */
+const TONE_LIMIT_MS = 250;
+
+/**
+ * A call with no provider, to prove the recording before paying for one: a tone from each side in
+ * turn, every two seconds. The caller's comes from a graph like the app's synthetic microphone, and
+ * the assistant's arrives over a WebRTC connection within the page and is played as the app plays
+ * her. The window turns white for the caller's tone and blue for the assistant's, for the video.
+ */
+export const START_REHEARSAL = `(async () => {
+  const voice = async () => {
+    const context = new AudioContext();
+    await context.resume();
+    const destination = context.createMediaStreamDestination();
+    // The synthetic microphone's noise floor. With nothing playing, a track delivers nothing.
+    const noise = context.createBuffer(1, context.sampleRate, context.sampleRate);
+    const samples = noise.getChannelData(0);
+    for (let at = 0; at < samples.length; at += 1) samples[at] = (Math.random() * 2 - 1) * 0.001;
+    const room = new AudioBufferSourceNode(context, { buffer: noise, loop: true });
+    room.connect(destination);
+    room.start();
+    const level = new GainNode(context, { gain: 0.3 });
+    level.connect(destination);
+    return { context, level, room, stream: destination.stream };
+  };
+  const voices = { caller: await voice(), assistant: await voice() };
+  const mic = (window.overseerSyntheticMic = { stream: voices.caller.stream, trace: [] });
+  const [near, far] = [new RTCPeerConnection(), new RTCPeerConnection()];
+  near.addEventListener("icecandidate", ({ candidate }) => candidate && far.addIceCandidate(candidate));
+  far.addEventListener("icecandidate", ({ candidate }) => candidate && near.addIceCandidate(candidate));
+  const connected = new Promise((done, fail) => {
+    setTimeout(() => fail(new Error("The rehearsal call did not connect")), 15000);
+    near.addEventListener("connectionstatechange", () => near.connectionState === "connected" && done());
+  });
+  const element = document.createElement("audio");
+  near.addEventListener("track", ({ track }) => {
+    element.srcObject = mic.heard = new MediaStream([track]);
+    const { context } = voices.caller;
+    context.createMediaElementSource(element).connect(context.destination);
+    void element.play();
+  });
+  const [track] = voices.assistant.stream.getAudioTracks();
+  far.addTrack(track, voices.assistant.stream);
+  await far.setLocalDescription(await far.createOffer());
+  await near.setRemoteDescription(far.localDescription);
+  await near.setLocalDescription(await near.createAnswer());
+  await far.setRemoteDescription(near.localDescription);
+  await connected;
+  const flash = document.createElement("div");
+  Object.assign(flash.style, { position: "fixed", inset: "0", zIndex: "2147483647", background: "black" });
+  document.body.append(flash);
+  const tones = [];
+  const timer = setInterval(() => {
+    const side = tones.length % 2 ? "assistant" : "caller";
+    const { context, level } = voices[side];
+    const tone = new OscillatorNode(context, { frequency: side === "caller" ? 440 : 660 });
+    tone.connect(level);
+    tones.push({ side, at: Date.now() });
+    tone.start();
+    tone.stop(context.currentTime + ${TONE_MS / 1_000});
+    flash.style.background = side === "caller" ? "white" : "blue";
+    setTimeout(() => (flash.style.background = "black"), ${TONE_MS});
+  }, 2000);
+  // Kept on the page, so nothing still in use is collected.
+  window.__rehearsal = { voices, near, far, element, tones, timer };
+})()`;
+
+/** Lets the last tone finish and returns every tone's side and start, in epoch milliseconds. */
+export const STOP_REHEARSAL = `(async () => {
+  const { tones, timer } = window.__rehearsal;
+  clearInterval(timer);
+  await new Promise((done) => setTimeout(done, ${TONE_MS + 800}));
+  return tones;
+})()`;
+
+export type Tone = { side: SideName; at: number };
+type Spans = Array<{ startMs: number; endMs: number }>;
+
+/** Finds each tone in the recording and says how late it was heard and for how long. */
+export function checkTones(
+  tones: readonly Tone[],
+  audioStartMs: number,
+  heard: { user: Spans; assistant: Spans },
+) {
+  const found = tones.map(({ side, at }) => {
+    const due = at - audioStartMs;
+    const spans = side === "caller" ? heard.user : heard.assistant;
+    const span = spans.find(({ startMs }) => Math.abs(startMs - due) <= TONE_LIMIT_MS);
+    const lateMs = span ? span.startMs - due : null;
+    const lengthMs = span ? span.endMs - span.startMs : null;
+    const ok = lengthMs !== null && Math.abs(lengthMs - TONE_MS) <= TONE_LIMIT_MS;
+    return { side, at, lateMs, lengthMs, ok };
+  });
+  const extra = heard.user.length + heard.assistant.length - tones.length;
+  return { tones: found, ok: found.length > 0 && extra === 0 && found.every(({ ok }) => ok) };
+}
+
+const SIDES = ["caller", "assistant"] as const;
+type SideName = (typeof SIDES)[number];
+
 const median = (values: readonly number[]) =>
   values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)]!;
+const most = (values: readonly number[]) => values.reduce((top, value) => Math.max(top, value), 0);
+const least = (values: readonly number[]) =>
+  values.reduce((low, value) => Math.min(low, value), Infinity);
 
 /** Collects the drained pieces and turns them into one recording. */
 export function clientCapture() {
-  const pieces = { caller: [] as Buffer[], assistant: [] as Buffer[] };
-  const anchors: Anchor[] = [];
+  const pcm: Record<SideName, Buffer[]> = { caller: [], assistant: [] };
+  const buffers: Record<SideName, BufferTimes[]> = { caller: [], assistant: [] };
+  const clock: Drained["clock"] = [];
   let last: Drained | undefined;
   return {
     add(drained: Drained | null) {
       if (!drained) return;
       last = drained;
-      for (const side of ["caller", "assistant"] as const)
-        pieces[side].push(Buffer.from(drained[side], "base64"));
-      anchors.push(...drained.anchors);
+      for (const name of SIDES) {
+        pcm[name].push(Buffer.from(drained[name].pcm, "base64"));
+        for (const times of drained[name].buffers) buffers[name].push(times);
+      }
+      clock.push(...drained.clock);
     },
-    finish(): ClientRecording {
-      if (!last)
-        return {
-          audioStartMs: null,
-          clockUncertaintyMs: null,
-          problem: "Nothing was captured in the page",
-          diagnostics: {},
-        };
-      const { startAt, endAt, attached, errors, contextRate, contextState } = last;
-      const sides = (["caller", "assistant"] as const).map((name) => {
-        const bytes = Buffer.concat(pieces[name]);
-        // Copied, because a Buffer may start at an odd address.
-        const samples = new Int16Array(new Uint8Array(bytes).buffer, 0, bytes.length >> 1);
-        return Object.assign(between(samples, endAt !== null), { name });
-      });
-      const clock = epochClock(anchors, startAt);
-      const expected = endAt === null ? null : Math.round((endAt - startAt) * RATE);
-      const diagnostics = {
-        contextRate,
-        contextState,
-        workletErrors: errors,
-        startMarker: sides.every(({ start }) => start !== undefined),
-        endMarker: endAt !== null && sides.every(({ end }) => end !== undefined),
-        expectedMs: expected === null ? null : Math.round(expected / 16),
-        sides: Object.fromEntries(
-          sides.map(({ name, samples, start, end, voiced }) => [
-            name,
-            {
-              attached: attached.includes(name),
-              capturedMs: Math.round(samples.length / 16),
-              betweenMarkersMs:
-                start === undefined || end === undefined ? null : Math.round((end - start) / 16),
-              peak: voiced.reduce((top, sample) => Math.max(top, Math.abs(sample)), 0),
-            },
-          ]),
-        ),
-        clock: clock && {
-          readings: anchors.length,
-          largestErrorMs: clock.largestErrorMs,
-          driftMs: clock.driftMs,
-          outputLatencyMs: clock.outputLatencyMs,
-        },
-      };
-      const miss = (problem: string, wav?: Uint8Array): ClientRecording => ({
-        ...(wav && { wav }),
+    /** `callEndedAt`, in epoch milliseconds, is when both sides may stop. */
+    finish(callEndedAt?: number): ClientRecording {
+      const miss = (problem: string, rest: Partial<ClientRecording> = {}): ClientRecording => ({
+        diagnostics: {},
+        ...rest,
         audioStartMs: null,
         clockUncertaintyMs: null,
         problem,
-        diagnostics,
       });
+      if (!last) return miss("Nothing was captured in the page");
+      const { startAt, endAt, errors } = last;
+      const toEpoch = median(clock.map(([wall, page]) => wall - page));
+      const stopAt =
+        endAt ??
+        most(SIDES.flatMap((name) => buffers[name].slice(-1).map(([at, size]) => at + size / 16)));
+      const length = Math.max(0, Math.round((stopAt - startAt) * 16));
+      const callEndMs =
+        callEndedAt === undefined ? undefined : callEndedAt - toEpoch - startAt - HANG_UP_MS;
 
-      for (const { name, start, voiced } of sides) {
-        if (!attached.includes(name)) return miss(`The ${name}'s voice never reached the page`);
-        if (start === undefined) return miss(`The ${name}'s start marker is missing`);
+      const placed = Object.fromEntries(
+        SIDES.map((name) => [
+          name,
+          place(Buffer.concat(pcm[name]), buffers[name], startAt, length, callEndMs),
+        ]),
+      ) as Record<SideName, ReturnType<typeof place>>;
+      const ticks = clock.slice(1).map(([, page], index) => page - clock[index]![1]);
+      const clockErrorMs = Math.ceil(
+        most(clock.map(([wall, page]) => Math.abs(wall - page - toEpoch))),
+      );
+      const diagnostics = {
+        recordedMs: Math.round(length / 16),
+        stopped: endAt !== null,
+        readErrors: errors,
+        clock: {
+          readings: clock.length,
+          largestErrorMs: clockErrorMs,
+          // How late the page's own timer ran: a stalled page or guest, unlike a slow audio clock.
+          longestPageStallMs: Math.round(Math.max(0, most(ticks) - 250)),
+        },
+        sides: Object.fromEntries(
+          SIDES.map((name) => [
+            name,
+            {
+              attachedMs: since(last![name].attachedAt, startAt),
+              endedMs: since(last![name].endedAt, startAt),
+              ...placed[name].diagnostics,
+            },
+          ]),
+        ),
+      };
+
+      for (const name of SIDES) {
+        if (last[name].attachedAt === null)
+          return miss(`The ${name}'s voice never reached the page`, { diagnostics });
         // -40 dBFS, the level below which the analysis hears no speech either.
-        if (!voiced.some((sample) => Math.abs(sample) > 330))
-          return miss(`The ${name}'s side was captured silent`);
+        if (placed[name].diagnostics.peak <= 330)
+          return miss(`The ${name}'s side was captured silent`, { diagnostics });
       }
-      if (expected !== null)
-        for (const { name, start, end } of sides) {
-          if (end === undefined) return miss(`The ${name}'s end marker is missing`);
-          // 10 ms: the clicks land on whole audio blocks, which are under 3 ms.
-          if (Math.abs(end - start! - expected) > RATE / 100)
-            return miss(`The ${name}'s side does not span the time between its markers`);
-        }
-      const wav = stereoWav(sides[0]!.voiced, sides[1]!.voiced);
-      // Cut short, the recording is worth keeping, but nothing proves it kept time.
-      if (expected === null) return miss("The capture stopped before its end marker", wav);
-      if (!clock) return miss("Too few clock readings", wav);
-      const clockUncertaintyMs = clock.largestErrorMs + clock.outputLatencyMs;
+      const kept = {
+        wav: stereoWav(placed.caller.samples, placed.assistant.samples),
+        segments: { caller: placed.caller.segments, assistant: placed.assistant.segments },
+        diagnostics,
+      };
+      const broken = SIDES.flatMap((name) => {
+        const { interruptions, missingMs } = placed[name].diagnostics;
+        return interruptions
+          ? [`the ${name}'s side stopped ${interruptions} times for ${missingMs} ms in all`]
+          : [];
+      });
+      if (errors) broken.push(`${errors} of the two tracks stopped being readable`);
+      if (endAt === null) broken.push("the capture was cut short");
+      const interruption = broken.length ? { interruption: broken.join("; ") } : {};
+      if (clock.length < 4) return miss("Too few clock readings", { ...kept, ...interruption });
+      for (const name of SIDES) {
+        // Read before it was taken, or long after at best: the times are not on this page's clock.
+        const { fastestReadMs } = placed[name].diagnostics;
+        if (fastestReadMs < -BUFFER_MS || fastestReadMs > MAX_UNCERTAINTY_MS)
+          return miss(`The ${name}'s buffers are not dated on the page's clock`, {
+            ...kept,
+            ...interruption,
+          });
+      }
+      const clockUncertaintyMs =
+        clockErrorMs +
+        BUFFER_MS +
+        most(SIDES.map((name) => placed[name].diagnostics.largestErrorMs)) +
+        most(SIDES.map((name) => placed[name].diagnostics.readDriftMs));
       if (clockUncertaintyMs > MAX_UNCERTAINTY_MS)
-        return miss("The audio clock and the system clock disagree too much", wav);
-      return { wav, audioStartMs: clock.audioStartMs, clockUncertaintyMs, diagnostics };
+        return miss("The audio times and the system clock disagree too much", {
+          ...kept,
+          ...interruption,
+        });
+      return {
+        ...kept,
+        ...interruption,
+        audioStartMs: Math.round(toEpoch + startAt),
+        clockUncertaintyMs,
+      };
     },
   };
 }
 
-const loud = (sample: number) => Math.abs(sample) >= CLICK_LEVEL;
+const since = (at: number | null, startAt: number) =>
+  at === null ? null : Math.round(at - startAt);
 
-/** The samples from the start marker on, with both markers and the silence around them cleared. */
-function between(samples: Int16Array, ended: boolean) {
-  const guard = GUARD_S * RATE;
-  // The first click is due 200 ms in. Anything much later is a voice, not the marker.
-  const first = samples.subarray(0, 2 * RATE).findIndex(loud);
-  if (first < 0) return { samples, start: undefined, end: undefined, voiced: new Int16Array() };
-  let end: number | undefined;
-  if (ended) {
-    // The capture runs on for half a second after the last click, in silence.
-    const from = Math.max(first + guard, samples.length - 2 * RATE);
-    const lastLoud = samples.subarray(from).findLastIndex(loud);
-    if (lastLoud >= 0) {
-      end = from + lastLoud;
-      while (end > from && loud(samples[end - 1]!)) end -= 1;
+/**
+ * Lays one side's buffers out on the system clock. A buffer follows the one before it unless its own
+ * time is clearly later; then it starts there and the silence before it is an interruption. One that
+ * comes early still goes after the last, and how far off that puts it counts as uncertainty.
+ */
+function place(
+  bytes: Buffer,
+  buffers: readonly BufferTimes[],
+  startAt: number,
+  length: number,
+  callEndMs = Infinity,
+) {
+  // Copied, because a Buffer may start at an odd address.
+  const source = new Int16Array(new Uint8Array(bytes).buffer, 0, bytes.length >> 1);
+  const samples = new Int16Array(length);
+  const segments: Segment[] = [];
+  const gaps: number[] = [];
+  // Silence counts as missing only up to the hang-up, or the end of the recording.
+  const untilMs = Math.min(callEndMs, length / 16);
+  const missedMs = (fromMs: number, toMs: number) => {
+    const missed = Math.min(toMs, untilMs) - fromMs;
+    return missed > JITTER_MS ? missed : 0;
+  };
+  let read = 0;
+  let next = 0;
+  for (const [taken, size] of buffers) {
+    const due = Math.round((taken - startAt) * 16);
+    const gapMs = (due - next) / 16;
+    let segment = segments.at(-1);
+    const interrupted = segment !== undefined && gapMs > JITTER_MS;
+    // What came after the recording's end is not in it.
+    if ((!segment || interrupted ? due : next) >= length) break;
+    if (interrupted) {
+      const missed = missedMs(next / 16, due / 16);
+      if (missed) gaps.push(missed);
+      if (missed && gapMs < SEGMENT_GAP_MS) {
+        segment!.breaks += 1;
+        segment!.missingMs += missed;
+      }
     }
+    if (!segment || interrupted) next = Math.max(0, due);
+    if (!segment || (interrupted && gapMs >= SEGMENT_GAP_MS)) {
+      segment = { startMs: next / 16, endMs: 0, breaks: 0, missingMs: 0, uncertaintyMs: 0 };
+      segments.push(segment);
+    }
+    const room = Math.max(0, Math.min(size, length - next));
+    samples.set(source.subarray(read, read + room), next);
+    segment.uncertaintyMs = Math.max(segment.uncertaintyMs, Math.abs(next - due) / 16);
+    read += size;
+    next += size;
+    segment.endMs = Math.min(next, length) / 16;
   }
-  const voiced = samples.slice(first, end);
-  voiced.fill(0, 0, guard);
-  return { samples, start: first, end, voiced };
-}
-
-/** Where a moment on the audio clock falls in epoch time, and how well the two clocks agree. */
-function epochClock(anchors: readonly Anchor[], startAt: number) {
-  if (anchors.length < 4) return undefined;
-  const offsets = anchors.map(({ wall, context }) => wall - context * 1_000);
-  const offset = median(offsets);
-  const edge = Math.max(1, Math.floor(offsets.length / 10));
+  const lastMs = next / 16;
+  // Audio that stops for good before the call does is as much an interruption as a gap.
+  const trailing = segments.length ? missedMs(lastMs, Infinity) : 0;
+  if (trailing) gaps.push(trailing);
+  for (const segment of segments)
+    for (const key of ["startMs", "endMs", "missingMs", "uncertaintyMs"] as const)
+      segment[key] = Math.round(segment[key]);
   return {
-    audioStartMs: Math.round(offset + startAt * 1_000),
-    // The worst reading, not a typical one: a clock that steps or drifts has to show here.
-    largestErrorMs: Math.ceil(
-      offsets.reduce((worst, each) => Math.max(worst, Math.abs(each - offset)), 0),
-    ),
-    driftMs: Math.round(median(offsets.slice(-edge)) - median(offsets.slice(0, edge))),
-    // How much later than it is captured a sound may leave the speakers.
-    outputLatencyMs: Math.ceil(
-      anchors.reduce((most, { latency }) => Math.max(most, latency), 0) * 1_000,
-    ),
+    samples,
+    segments,
+    diagnostics: {
+      peak: source.reduce((top, sample) => Math.max(top, Math.abs(sample)), 0),
+      firstMs: segments[0]?.startMs ?? null,
+      lastMs: Math.round(lastMs),
+      interruptions: gaps.length,
+      missingMs: Math.round(gaps.reduce((sum, gap) => sum + gap, 0)),
+      longestGapMs: Math.round(most(gaps)),
+      largestErrorMs: most(segments.map(({ uncertaintyMs }) => uncertaintyMs)),
+      ...readTimes(buffers),
+      // 1 is real time. A steady 0.5 is a slow audio clock; single low values are stalls.
+      paceByTenSeconds: pace(buffers),
+    },
   };
 }
 
+/** How soon after it was taken the page got a buffer at best, and how much that best case moved. */
+function readTimes(buffers: readonly BufferTimes[]) {
+  // A window with few buffers has no best case worth the name.
+  const full = windows(buffers).filter((each) => each.length >= 50);
+  const best = (full.length ? full : [buffers]).map((each) =>
+    least(each.map(([taken, , read]) => read - taken)),
+  );
+  return {
+    fastestReadMs: buffers.length ? Math.round(least(best)) : 0,
+    readDriftMs: buffers.length ? Math.ceil(most(best) - least(best)) : 0,
+  };
+}
+
+/** Audio delivered per second of system time, over each full ten seconds. */
+const pace = (buffers: readonly BufferTimes[]) =>
+  windows(buffers)
+    .slice(0, -1)
+    .map(
+      (each) => Math.round((each.reduce((sum, [, size]) => sum + size, 0) / RATE / 10) * 100) / 100,
+    );
+
+/** Buffers by the ten seconds they were taken in, without the windows that have none. */
+function windows(buffers: readonly BufferTimes[]): BufferTimes[][] {
+  const first = buffers[0]?.[0] ?? 0;
+  const groups: BufferTimes[][] = [];
+  for (const times of buffers) (groups[Math.floor((times[0] - first) / 10_000)] ??= []).push(times);
+  return groups.filter(Boolean);
+}
+
 function stereoWav(left: Int16Array, right: Int16Array): Uint8Array {
-  const frames = Math.min(left.length, right.length);
-  const wav = Buffer.alloc(44 + frames * 4);
+  const wav = Buffer.alloc(44 + left.length * 4);
   wav.write("RIFF", 0);
-  wav.writeUInt32LE(36 + frames * 4, 4);
+  wav.writeUInt32LE(36 + left.length * 4, 4);
   wav.write("WAVEfmt ", 8);
   wav.writeUInt32LE(16, 16);
   wav.writeUInt16LE(1, 20);
@@ -282,8 +497,8 @@ function stereoWav(left: Int16Array, right: Int16Array): Uint8Array {
   wav.writeUInt16LE(4, 32);
   wav.writeUInt16LE(16, 34);
   wav.write("data", 36);
-  wav.writeUInt32LE(frames * 4, 40);
-  for (let frame = 0; frame < frames; frame += 1) {
+  wav.writeUInt32LE(left.length * 4, 40);
+  for (let frame = 0; frame < left.length; frame += 1) {
     wav.writeInt16LE(left[frame]!, 44 + frame * 4);
     wav.writeInt16LE(right[frame]!, 46 + frame * 4);
   }
