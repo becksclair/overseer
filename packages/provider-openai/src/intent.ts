@@ -217,6 +217,39 @@ export function isOfferBackchannel(text: string): boolean {
   return /^(?:oh+|m+|hm+|m+[-\s]?hm+)[.!?,…]*$/iu.test(text.trim());
 }
 
+/** Only complete conversational turns. A matching prefix cannot dismiss a stop or correction. */
+export function desktopConversation(text: string, mode: "read" | "on") {
+  if (/^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+)[.!…]*$/iu.test(text)) return "ack";
+  if (mode !== "on") return;
+
+  let rest = text
+    .toLowerCase()
+    .replaceAll("’", "'")
+    .replace(/[\s,.!…]+/gu, " ")
+    .trim();
+  while (rest) {
+    const filler = /^(?:(?:uh+|um+|ah+|oh+|erm+)(?: |$)|(?:sorry|sure|right) )/u.exec(rest);
+    const cue =
+      filler ??
+      /^(?:yeah|yep|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+|all good|(?:that's|that is|it's) (?:fine|okay|all right)|no (?:rush|worries|problem)|take your time)(?: |$)/u.exec(
+        rest,
+      );
+    if (!cue) break;
+    rest = rest.slice(cue[0].length);
+    if (!rest) return filler ? "incomplete" : "ack";
+  }
+  if (/^(?:just |give me )?(?:one|a) (?:moment|sec(?:ond)?)(?: please)?\??$/u.test(rest))
+    return "pause";
+  if (
+    /^(?:how far along (?:are you|is it|is that)|how(?:'s| is) (?:it|that) going|any (?:progress|updates?)|are you still working(?: on (?:it|that))?)(?: now| yet)?\??$/u.test(
+      rest,
+    )
+  )
+    return "status";
+  if (/^how(?:(?:'s| is)(?: it| that)?| far(?: along(?: is| are)?)?| are)?\??$/u.test(rest))
+    return "incomplete";
+}
+
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
   return async ({

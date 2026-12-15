@@ -21,6 +21,7 @@ import {
 } from "@overseer/protocol";
 import {
   createDecisionsClassifier,
+  desktopConversation,
   type BackgroundJudge,
   type Register,
   type RegisterJudge,
@@ -330,6 +331,7 @@ type Dialogue = DialogueTurn[];
 type VisualTurnState = {
   turnId: string;
   desktopMode?: DesktopMode;
+  progressDelivered?: boolean;
   delegationIds: Set<string>;
   answered: boolean;
   cleared?: boolean;
@@ -1615,6 +1617,54 @@ export class OpenAiLiveGateway {
     }
   }
 
+  /** Resolve a finished conversational turn without letting a native handoff turn it into work. */
+  private routeDesktopConversation(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    delegationId: string | undefined,
+    folded: string[],
+  ): boolean {
+    const speech = turn.desktopSpeech;
+    if (!speech || speech !== call.desktopSpeech || speech.mode !== this.desktopMode(call))
+      return false;
+    const cue = desktopConversation(turn.text, speech.mode);
+    if (!cue) return false;
+    const work = call.desktopWork;
+    if (
+      !work &&
+      (speech.mode !== "on" ||
+        call.starting ||
+        this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
+        this.waiting(call).waitingTask)
+    )
+      return false;
+    call.claimed.add(turn);
+    call.heldBack.set(turn, DESKTOP_RETIRED);
+    this.endDesktopSpeech(call, cue === "incomplete" || cue === "pause" ? "cancel" : "resume");
+    let note: string | undefined;
+    if (cue === "incomplete")
+      note = work
+        ? "I missed the rest of that, so I stopped working on your Mac."
+        : "I missed the rest of that.";
+    if (cue === "status") {
+      // Resuming can deliver a held final answer. That already answers the question.
+      if (!work) note = "There's no active Mac task.";
+      else if (work === call.desktopWork)
+        note = work.progressDelivered
+          ? DESKTOP_STATUS_NOTE
+          : "I have no verified progress on this Mac task yet.";
+    }
+    // A status describes this instant only. Late or disconnected handoffs get a neutral closure.
+    if (!note || !this.append(call, "commentary", delegationId, note)) {
+      if (delegationId) this.tell(call, delegationId, DESKTOP_RETIRED);
+    } else if (cue === "status") {
+      call.expectVisualAssistantTurn = "desktop";
+      if (call.open.assistant) call.open.assistant.visualAnswer = "desktop";
+    }
+    for (const id of folded) this.tell(call, id, DESKTOP_RETIRED);
+    return true;
+  }
+
   /** Decide what a finished user turn means for the operator, and act on it. */
   private async route(
     call: ActiveCall,
@@ -1629,22 +1679,7 @@ export class OpenAiLiveGateway {
         call.closed || (delegationId === undefined && call.claimed.has(request.turn));
       const text = request.turn.text;
       const dialogue = [...request.context, { role: "user" as const, text }];
-      // Only a whole, finished listening sound can release this hold. It never
-      // starts work, confirms a choice or supplies an instruction.
-      if (
-        request.turn.desktopSpeech &&
-        request.turn.desktopSpeech === call.desktopSpeech &&
-        this.desktopMode(call) === request.turn.desktopSpeech.mode &&
-        (call.desktopWork || call.desktopRequest) &&
-        /^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+)[.!…]*$/iu.test(text)
-      ) {
-        call.claimed.add(request.turn);
-        call.heldBack.set(request.turn, DESKTOP_RETIRED);
-        this.endDesktopSpeech(call, "resume");
-        if (delegationId)
-          for (const id of [delegationId, ...folded]) this.tell(call, id, DESKTOP_RETIRED);
-        return;
-      }
+      if (this.routeDesktopConversation(call, request.turn, delegationId, folded)) return;
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
@@ -2338,7 +2373,10 @@ export class OpenAiLiveGateway {
     // both are kept out of operator context; over-excluding one unrelated turn is the safe side.
     call.expectVisualAssistantTurn = state.desktopMode ? "desktop" : "visual";
     if (call.open.assistant) call.open.assistant.visualAnswer = call.expectVisualAssistantTurn;
-    if (partial) return true;
+    if (partial) {
+      state.progressDelivered = true;
+      return true;
+    }
     state.answered = true;
     if (call.desktopWork === state) call.desktopWork = undefined;
     state.androidScreen?.finish();

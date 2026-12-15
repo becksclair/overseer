@@ -855,3 +855,164 @@ test("late words from revoked local speech cannot acquire a fresh grant", async 
   await Bun.sleep(30);
   expect(f.actions.map((q) => q.delegationId)).toEqual(["fresh"]);
 });
+
+test("complete reassurances release only the current Mac hold, even with a stray handoff", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open a blank sheet in Numbers", "sheet");
+  await Bun.sleep(25);
+  f.state.activeTask = "Open a blank sheet in Numbers";
+  f.state.intent = "unsure";
+  for (const [i, words] of [
+    "Mm-hmm, all good. No rush!",
+    "Um, okay. Take your time.",
+    "That's fine, yep.",
+  ].entries()) {
+    f.speak(words, i === 1 ? "ack" : undefined);
+    expect(f.phases.at(-1)?.phase).toBe("start");
+    await Bun.sleep(30);
+    expect(f.phases.at(-1)?.phase).toBe("resume");
+  }
+  expect(f.result(f.actions[0]!, "A blank sheet is open", true)).toBe(true);
+  expect(f.sent.filter((m) => m.delegation_id === "ack")).toMatchObject([{ content: "Mm." }]);
+  expect(f.judged).toHaveLength(1);
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
+});
+
+test("after a final answer, reassurance, a request for a moment and status cannot restart work", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open the budget sheet", "sheet");
+  await Bun.sleep(25);
+  expect(f.result(f.actions[0]!, "Unable to verify the private sheet")).toBe(true);
+  const sent = f.sent.length;
+  f.state.intent = "unsure";
+  for (const words of ["Mm, that's fine", "Ah, sorry, just a second.", "Um, one moment please."]) {
+    f.speak(words);
+    await Bun.sleep(40);
+    expect(f.sent).toHaveLength(sent);
+  }
+  f.state.intent = "desktop";
+  f.speak("Sure, no rush. How far along is that now?", "status");
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)).toMatchObject({ delegation_id: "status" });
+  expect(f.sent.at(-1)?.content).toContain("no active");
+  f.speak("Any updates?");
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)).toMatchObject({ delegation_id: null });
+  expect(f.sent.at(-1)?.content).toContain("no active");
+  f.delegate("late");
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)).toMatchObject({ delegation_id: "late", content: "Mm." });
+  expect(JSON.stringify(f.sent.slice(sent))).not.toContain("private sheet");
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
+});
+
+test("Mac status distinguishes current delivered progress from withheld and previous updates", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open Numbers", "first");
+  await Bun.sleep(25);
+  expect(f.result(f.actions[0]!, "First progress", true)).toBe(true);
+  f.speak("Open Calendar instead", "second");
+  await Bun.sleep(25);
+  f.state.activeTask = "Open Calendar";
+  f.state.intent = "unsure";
+  f.speak("Any progress yet?", "early");
+  expect(f.result(f.actions[1]!, "Withheld", true)).toBe(false);
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)?.content).toContain("no verified progress");
+  expect(f.result(f.actions[1]!, "Calendar opened", true)).toBe(true);
+  f.emit({ type: "session.output_transcript.delta", delta: "Calendar opened." });
+  await Bun.sleep(20);
+  f.speak("Uh, how's it going?", "later");
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)?.content).toContain("latest verified progress");
+  expect(f.sent.at(-1)?.content).not.toContain("First progress");
+  f.emit({ type: "session.output_transcript.delta", delta: "Calendar opened." });
+  await Bun.sleep(20);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
+});
+
+test("a split status question releases a held final once, without an extra status reply", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open Maps", "maps");
+  await Bun.sleep(25);
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("How’s");
+  await Bun.sleep(25);
+  expect(f.result(f.actions[0]!, "Maps is open")).toBe(false);
+  f.speak(" that going?", "check");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+  expect(f.sent).toMatchObject([
+    { delegation_id: "maps" },
+    { delegation_id: "check", content: "Mm." },
+  ]);
+  expect(f.sent[0]?.content).toContain("Maps is open");
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+});
+
+test("Mac status cues leave unrelated foreground work to its ordinary judge", async () => {
+  const f = await fixture();
+  f.state.activeTask = "Check next week's calendar";
+  f.state.intent = "none";
+  f.speak("Any updates?");
+  await Bun.sleep(30);
+  expect(f.judged[0]?.activeTask).toBe(f.state.activeTask);
+  expect(f.sent).toEqual([]);
+  expect(f.actions).toEqual([]);
+});
+
+test("a cut-off question stops the run and never asks to repeat an operation", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open Numbers", "sheet");
+  await Bun.sleep(25);
+  f.state.activeTask = "Open Numbers";
+  f.speak("Uh, how’s", "fragment");
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.result(f.actions[0]!, "obsolete")).toBe(false);
+  expect(f.sent.at(-1)?.content).toContain("stopped");
+  expect(f.sent.at(-1)?.content).not.toContain("full request");
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+});
+
+test("reassurance never swallows a stop, uncertainty or a requested pause", async () => {
+  for (const [tail, intent] of [
+    [" Stop right there.", "cancel"],
+    [" Actually, could you...", "unsure"],
+    [" Uh...", "none"],
+    [" How far along is...", "none"],
+    [" Give me a moment.", "none"],
+  ] as const) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Launch Notes", "notes");
+    await Bun.sleep(25);
+    f.state.activeTask = "Launch Notes";
+    f.state.intent = intent;
+    f.gateway.desktopSpeechStarted(session);
+    f.speak("No rush.");
+    await Bun.sleep(25);
+    expect(f.phases.at(-1)?.phase).toBe("start");
+    f.speak(tail);
+    f.gateway.desktopSpeechEnded(session);
+    await Bun.sleep(30);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(f.result(f.actions[0]!, "obsolete")).toBe(false);
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+  }
+});
