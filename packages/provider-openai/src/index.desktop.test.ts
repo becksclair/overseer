@@ -7,6 +7,7 @@ import {
   type FunctionCall,
   type LiveGatewayOptions,
   type LiveTurn,
+  type OrdinaryDialogue,
   type TurnIntent,
   type VisualQuestion,
 } from "./index.ts";
@@ -23,6 +24,7 @@ async function fixture(
   orphanDelegationMs = 15,
   missedDelegationMs = 12,
   desktopClarificationMs = 120_000,
+  userTurnGapMs = 12,
 ) {
   const sent: { type: string; delegation_id: string | null; content: string }[] = [];
   const socket = {
@@ -40,9 +42,12 @@ async function fixture(
     mode: initial as "read" | "on" | undefined,
     intent: "visual" as TurnIntent | Promise<TurnIntent>,
     activeTask: undefined as string | undefined,
+    epoch: 7,
+    handler: undefined as Promise<void> | undefined,
     classify: undefined as TurnClassifier | undefined,
   };
   const turns: LiveTurn[] = [];
+  const settled: OrdinaryDialogue[] = [];
   const routes: DesktopRouteReason[] = [];
   const phases: Parameters<NonNullable<LiveGatewayOptions["onDesktopSpeech"]>>[0][] = [];
   const reads: VisualQuestion[] = [];
@@ -58,7 +63,7 @@ async function fixture(
       return socket;
     },
     timing: {
-      userTurnGapMs: 12,
+      userTurnGapMs,
       delegatedTurnGapMs: 10,
       assistantTurnGapMs: 10,
       missedDelegationMs,
@@ -74,7 +79,7 @@ async function fixture(
     activeTask: () => state.activeTask,
     canInspectScreen: () => false,
     desktopMode: () => state.mode,
-    snapshotConnectionEpoch: () => 7,
+    snapshotConnectionEpoch: () => state.epoch,
     onDesktopRoute(reason) {
       routes.push(reason);
     },
@@ -86,6 +91,7 @@ async function fixture(
     },
     onDesktopRequest(question) {
       actions.push(question);
+      return state.handler;
     },
     classify: async (request) => {
       judged.push(request);
@@ -97,7 +103,8 @@ async function fixture(
     voiceSessionId: session.voiceSessionId,
     sdp: "v=0\r\n",
     callDevice: { kind },
-    persona: { effectiveLiveInstructions: "Test", voice: "marin" },
+    persona: { effectiveLiveInstructions: "Test", voice: "marin", assistantName: "Kate" },
+    onOrdinaryDialogue: (exchange) => settled.push(exchange),
   });
   const delegate = (id: string) => emit({ type: "session.delegation.created", delegation: { id } });
   const speak = (delta: string, id?: string) => {
@@ -110,6 +117,7 @@ async function fixture(
     gateway,
     disconnect: () => socket.onclose?.(),
     routes,
+    settled,
     state,
     sent,
     turns,
@@ -346,6 +354,10 @@ test("the turn judge distinguishes UI interaction from inspection without a low-
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
     "named app or window",
   );
+  expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain("already visible");
+  expect(choices[0]!.find((c) => c.value === "desktop")?.description).toContain(
+    "act and then inspect",
+  );
   expect(choices[1]!.map((c) => c.value)).toContain("cancel");
   expect(choices[2]!.map((c) => c.value)).not.toContain("desktop");
 });
@@ -356,8 +368,7 @@ test("delegation alone, quoted output, ambiguity, read-only mode and guesses can
   f.emit({ type: "session.output_transcript.delta", delta: "Click the button." });
   f.delegate("orphan");
   await Bun.sleep(30);
-  f.speak("Open Notes");
-  await Bun.sleep(45);
+  expect(f.actions).toEqual([]);
   f.state.intent = "unsure";
   f.speak("I said...", "unclear");
   await Bun.sleep(30);
@@ -556,7 +567,7 @@ test("the desktop judge separates file and canvas requests from ordinary work", 
   expect(await classify(saveDrawing, true)).toBe("unsure");
 });
 
-test("a late Live handoff claims a correction after the active turn verdict, exactly once", async () => {
+test("a correction starts once without waiting for a late Live ID", async () => {
   const f = await fixture("on", "desktop", 150);
   f.state.intent = "desktop";
   f.speak(finderMove, "move");
@@ -565,14 +576,17 @@ test("a late Live handoff claims a correction after the active turn verdict, exa
   const correction = "Actually, I meant Ready, not Archive. Leave everything else alone.";
   f.speak(correction);
   await Bun.sleep(30);
-  expect(f.phases.at(-1)?.phase).toBe("start");
+  expect(f.actions).toHaveLength(2);
+  f.delegate("correct");
   f.delegate("correct");
   await Bun.sleep(30);
   expect(f.actions.map((a) => [a.question, a.delegationId])).toEqual([
     [finderMove, "move"],
-    [correction, "correct"],
+    [correction, undefined],
   ]);
   expect(f.phases.at(-1)?.phase).toBe("replace");
+  expect(f.result(f.actions[1]!, "Verified destination")).toBe(true);
+  expect(f.sent.filter((m) => m.delegation_id === "correct")).toHaveLength(1);
   expect(f.work).toEqual([]);
   expect(f.judged).toHaveLength(2);
 });
@@ -634,16 +648,19 @@ test("status resumes the same task and stop withdraws it even without a native h
   expect(f.work).toEqual([]);
 });
 
-test("revocation while awaiting a correction's handoff disallows a late native action", async () => {
+test("revocation during a correction verdict fences the action and late ID", async () => {
   const f = await fixture("on", "desktop", 150);
   f.state.intent = "desktop";
   f.speak(finderMove, "move");
   await Bun.sleep(30);
   f.state.activeTask = finderMove;
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
   f.speak("No, the Ready folder instead.");
   await Bun.sleep(30);
   f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
   f.delegate("revoked");
+  verdict.resolve("desktop");
   await Bun.sleep(50);
   expect(f.actions.map((a) => a.question)).toEqual([finderMove]);
   expect(f.work).toEqual([]);
@@ -755,7 +772,7 @@ test("a wordless edge times out closed and cannot donate a handoff to later spee
   expect(f.sent.filter((m) => m.delegation_id === "empty")).toHaveLength(1);
   f.speak(finderMove);
   await Bun.sleep(85);
-  expect(f.actions).toEqual([]);
+  expect(f.actions.map((a) => [a.question, a.delegationId])).toEqual([[finderMove, undefined]]);
   expect(f.work).toEqual([]);
 });
 
@@ -799,28 +816,34 @@ test("revoking a speaking turn cannot absorb the first words of the next grant",
   expect(JSON.stringify(f.judged)).not.toContain("stale");
 });
 
-test("a superseded idle turn cannot steal the next finished turn's handoff", async () => {
+test("a superseded no-ID judgment cannot steal the next finished turn's ID", async () => {
   const f = await fixture("on", "desktop", 100, 150);
-  f.state.intent = "desktop";
+  const old = Promise.withResolvers<TurnIntent>();
+  const fresh = Promise.withResolvers<TurnIntent>();
+  f.state.intent = old.promise;
   f.speak("Open Finder");
   await Bun.sleep(30);
+  f.state.intent = fresh.promise;
   f.speak("Open Notes instead");
   await Bun.sleep(30);
   f.delegate("new");
+  old.resolve("desktop");
+  fresh.resolve("desktop");
   await Bun.sleep(30);
   expect(f.actions.map((q) => [q.question, q.delegationId])).toEqual([
     ["Open Notes instead", "new"],
   ]);
-  expect(f.judged).toHaveLength(1);
+  expect(f.judged).toHaveLength(2);
 });
 
-test("an orphan before onset cannot authorize the next Mac action", async () => {
+test("a stray ID before onset neither starts work nor attaches to a later request", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.delegate("orphan");
+  expect(f.actions).toEqual([]);
   f.speak(finderMove);
   await Bun.sleep(55);
-  expect(f.actions).toEqual([]);
+  expect(f.actions.map((a) => [a.question, a.delegationId])).toEqual([[finderMove, undefined]]);
   expect(f.work).toEqual([]);
   expect(f.sent.filter((m) => m.delegation_id === "orphan")).toHaveLength(1);
 });
@@ -902,7 +925,7 @@ test("after a final answer, reassurance, a request for a moment and status canno
   await Bun.sleep(25);
   expect(f.result(f.actions[0]!, "Unable to verify the private sheet")).toBe(true);
   const sent = f.sent.length;
-  f.state.intent = "none";
+  f.state.intent = "desktop_comment";
   for (const words of ["Mm, that's fine", "Ah, sorry, just a second.", "Um, one moment please."]) {
     f.speak(words);
     await Bun.sleep(40);
@@ -1061,7 +1084,7 @@ test("off-mode window questions route once with their native handoff and no comp
   expect(requests).toHaveLength(3);
   for (const { questions } of requests) {
     expect(questions).toHaveLength(1);
-    expect(questions[0]?.instructions).toContain("handoff");
+    expect(questions[0]?.instructions).not.toContain("handoff");
     expect(questions[0]?.choices.map((c) => c.value)).not.toContain("delegate");
   }
   expect(JSON.stringify(requests)).not.toContain("private window contents");
@@ -1132,7 +1155,7 @@ test("an unresolved change holds the same goal through conversation, status and 
   ]);
 });
 
-test("a lost handoff holds effects, a late one cannot restart, and stop wins", async () => {
+test("a new no-ID request replaces the old one, a late ID cannot restart, and stop wins", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.speak("Open a blank presentation", "first");
@@ -1140,11 +1163,11 @@ test("a lost handoff holds effects, a late one cannot restart, and stop wins", a
   f.state.activeTask = "Open a blank presentation";
   f.speak("Instead, open a spreadsheet");
   await Bun.sleep(50);
-  expect(f.phases.at(-1)?.phase).toBe("start");
-  expect(f.routes.at(-1)).toBe("missing_handoff");
+  expect(f.phases.at(-1)?.phase).toBe("replace");
+  expect(f.routes.at(-1)).toBe("action");
   f.delegate("too-late");
   await Bun.sleep(30);
-  expect(f.actions).toHaveLength(1);
+  expect(f.actions).toHaveLength(2);
   f.state.intent = "cancel";
   f.speak("Don't touch anything else.");
   await Bun.sleep(30);
@@ -1202,7 +1225,7 @@ test("only same-run owner words survive multiple corrections and no terminal cha
   expect(JSON.stringify(f.routes)).not.toContain("recipe");
 });
 
-test("resolving a hold unchanged needs its own handoff and never restarts a completed task", async () => {
+test("explicitly resolving a hold without an ID delivers the pending final once", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.speak("Launch Maps", "maps");
@@ -1211,12 +1234,13 @@ test("resolving a hold unchanged needs its own handoff and never restarts a comp
   f.state.intent = "unsure";
   f.speak("What about…");
   await Bun.sleep(30);
-  f.state.intent = "resume";
-  f.speak("Stick with the original Maps request.");
-  await Bun.sleep(45);
-  expect(f.routes.at(-1)).toBe("missing_handoff");
+  f.state.intent = "none";
+  f.speak("Go on.", "not-enough");
+  await Bun.sleep(35);
+  expect(f.phases.at(-1)?.phase).toBe("start");
   expect(f.result(f.actions[0]!, "Maps opened")).toBe(false);
-  f.speak("Continue opening Maps as requested.", "same");
+  f.state.intent = "resume";
+  f.speak("Continue opening Maps as requested.");
   await Bun.sleep(30);
   expect(f.judged.at(-1)?.desktopHeld).toBe(true);
   expect(f.phases.at(-1)?.phase).toBe("resume");
@@ -1310,7 +1334,6 @@ test("the classifier sees the current utterance alone after the reference, even 
     desktopActive: true,
     desktopReference: true,
     allowVisual: true,
-    desktopHandoff: true,
     dialogue: [
       { role: "user", text: prior },
       { role: "user", text: spoken },
@@ -1332,7 +1355,6 @@ test("the semantic route offers unchanged continuation only while held, with ful
     desktopMode: "on" as const,
     desktopActive: true,
     desktopHeld: true,
-    desktopHandoff: true,
     allowVisual: true,
   };
   expect(await classify(held)).toBe("resume");
@@ -1348,4 +1370,267 @@ test("the semantic route offers unchanged continuation only while held, with ful
   expect(await classify({ ...held, dialogue: [{ role: "user", text: "Keine Eile." }] })).toBe(
     "none",
   );
+});
+
+test("owner requests route at finish without either grace timer and deliver bounded private updates", async () => {
+  const f = await fixture("on", "desktop", 3000, 2500);
+  f.state.intent = "desktop";
+  for (const words of [
+    reopenDrawing,
+    "File the handout under Finished in the seminar folder.",
+    "Réouvre le classeur de prévisions dans Numbers.",
+  ]) {
+    f.speak(words);
+    await Bun.sleep(35);
+    const q = f.actions.at(-1)!;
+    expect(q?.question).toBe(words);
+    expect(q.delegationId).toBeUndefined();
+    expect(f.result(q, "Visible update " + "x".repeat(2200), true)).toBe(true);
+    expect(f.result(q, "Verified outcome")).toBe(true);
+    expect(f.sent.at(-2)?.content).toContain("Visible update");
+    expect(f.sent.at(-2)!.content.length).toBeLessThanOrEqual(1600);
+    expect(f.sent.at(-1)?.content).toContain("Verified outcome");
+    expect(f.sent.at(-1)?.delegation_id).toBeNull();
+    expect(f.result(q, "duplicate")).toBe(false);
+  }
+  expect(f.routes).toEqual(["action", "action", "action"]);
+  expect(f.judged).toHaveLength(3);
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
+  expect(f.settled).toEqual([]);
+});
+
+test("IDs cannot change the actual classification question, scope choices or confidence", async () => {
+  const bodies: string[] = [];
+  for (const id of [undefined, "native"]) {
+    const f = await fixture();
+    f.state.classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_input, init) => {
+        bodies.push(String(init?.body));
+        return Response.json({ answers: [{ choice: "desktop", confidence: 0.75 }] });
+      }) as typeof fetch,
+    });
+    f.speak("Please close the stationery palette.", id);
+    await Bun.sleep(50);
+    expect(f.actions).toHaveLength(1);
+    expect(f.judged).toHaveLength(1);
+  }
+  expect(bodies).toHaveLength(2);
+  expect(bodies[0]).toBe(bodies[1]);
+  expect(bodies[0]).not.toContain("handoff");
+});
+
+test("an uncertain predecessor keeps the hold but does not ask over a valid change", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open the tax form in Preview", "first");
+  await Bun.sleep(30);
+  f.state.activeTask = "Open the tax form in Preview";
+  const old = Promise.withResolvers<TurnIntent>();
+  f.state.intent = old.promise;
+  f.speak("Change that to…");
+  await Bun.sleep(30);
+  f.state.intent = "desktop";
+  const change = "Instead open the expense report in Pages.";
+  f.speak(change);
+  await Bun.sleep(30);
+  old.resolve("unsure");
+  await Bun.sleep(50);
+  expect(f.actions.map((a) => a.question)).toEqual([f.state.activeTask, change]);
+  expect(f.sent.some((m) => m.content.includes("What should change"))).toBe(false);
+  expect(f.actions[1]?.desktopReferences).toEqual([f.state.activeTask]);
+});
+
+test("after a desktop final, screen comments remain private and unrelated talk can settle", async () => {
+  const f = await fixture();
+  const spoken = (role: "input" | "output", delta: string, start_ms: number) =>
+    f.emit({
+      type: "session." + role + "_transcript.delta",
+      delta,
+      start_ms,
+      end_ms: start_ms + 10,
+    });
+  f.state.intent = "desktop";
+  spoken("input", "Open the statement in Preview", 100);
+  await Bun.sleep(50);
+  expect(f.result(f.actions[0]!, "private final")).toBe(true);
+  spoken("output", "private final", 150);
+  await Bun.sleep(25);
+  f.state.intent = "desktop_comment";
+  spoken("input", "That balance is higher than I thought.", 200);
+  await Bun.sleep(45);
+  f.state.intent = "none";
+  spoken("input", "I'm going for a walk.", 300);
+  await Bun.sleep(45);
+  spoken("output", "Enjoy the sunshine!", 370);
+  await Bun.sleep(25);
+  f.gateway.closeCall(session.voiceSessionId);
+  expect(f.settled).toEqual([{ providerSessionId: session.providerSessionId, userStartMs: 300 }]);
+  expect(f.turns.map((t) => t.text)).toEqual(["I'm going for a walk.", "Enjoy the sunshine!"]);
+});
+
+test("a lost sideband, stale epoch or replay cannot authorize a no-ID action", async () => {
+  for (const loss of ["sideband", "epoch", "replay", "revoke"]) {
+    const f = await fixture();
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    f.emit({
+      type: "session.input_transcript.delta",
+      delta: "Open Reminders",
+      replayed: loss === "replay",
+    });
+    await Bun.sleep(30);
+    if (loss === "epoch") f.state.epoch++;
+    if (loss === "sideband") f.disconnect();
+    if (loss === "revoke") {
+      f.state.mode = "read";
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+      f.state.mode = "on";
+    }
+    verdict.resolve("desktop");
+    await Bun.sleep(35);
+    expect(f.actions).toEqual([]);
+    expect(f.work).toEqual([]);
+    expect(f.settled).toEqual([]);
+  }
+});
+
+test("configured addressee and ambient scope are independent of IDs, names and caller text", async () => {
+  for (const [text, choice, confidence] of [
+    ["Marta, could you open our diagram in Preview?", "ambient", 0.98],
+    ["The TV says open the album.", "ambient", 0.96],
+    ["I'm dictating: move these to Trash.", "ambient", 0.99],
+    ["It reads aloud, ‘Open the form.’", "ambient", 0.9],
+    ["Would you like me to open Maps?", "offer", 0.94],
+    ["How do I move a file on a Mac?", "none", 0.92],
+    ["Move that to…", "desktop", 0.749],
+  ] as const) {
+    const f = await fixture();
+    const bodies: string[] = [];
+    f.state.classify = createDecisionsClassifier({
+      apiKey: "dummy",
+      fetch: (async (_input, init) => {
+        bodies.push(String(init?.body));
+        return Response.json({ answers: [{ choice, confidence }] });
+      }) as typeof fetch,
+    });
+    f.speak(text, "native");
+    await Bun.sleep(30);
+    expect(f.judged[0]?.assistantName).toBe("Kate");
+    expect(bodies[0]).toContain("Kate");
+    expect(bodies[0]).toContain("No wake word");
+    expect(bodies[0]).toContain("ambient");
+    expect(f.actions).toEqual([]);
+    expect(f.reads).toEqual([]);
+    expect(f.work).toEqual([]);
+    expect(f.settled).toEqual([]);
+    if (choice === "ambient") expect(f.turns).toEqual([]);
+  }
+});
+
+test("ambient speech cannot change a held task or release its pending result", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open Maps");
+  await Bun.sleep(30);
+  f.state.intent = "unsure";
+  f.speak("No, actually…");
+  await Bun.sleep(30);
+  expect(f.result(f.actions[0]!, "pending result")).toBe(false);
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice: "ambient", confidence: 0.99 }] })) as typeof fetch,
+  });
+  f.speak("Jay, continue opening Maps", "other");
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("start");
+  expect(JSON.stringify(f.sent)).not.toContain("pending result");
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+});
+
+test("finishing unrelated work during the verdict cannot prompt a second desktop vote", async () => {
+  for (const first of ["unsure", "desktop"] as const) {
+    const f = await fixture();
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.activeTask = "Check the weather";
+    f.state.intent = verdict.promise;
+    f.speak("Reopen the brochure in Pages");
+    await Bun.sleep(30);
+    f.state.activeTask = undefined;
+    f.state.intent = "desktop";
+    verdict.resolve(first);
+    await Bun.sleep(30);
+    expect(f.judged).toHaveLength(1);
+    expect(f.actions).toHaveLength(first === "desktop" ? 1 : 0);
+  }
+});
+
+test("Computer Use off never starts a no-ID action, even with a confident verdict", async () => {
+  const f = await fixture("read");
+  f.state.intent = "desktop";
+  f.speak(finderMove);
+  await Bun.sleep(50);
+  expect(f.routes).toEqual(["disabled"]);
+  expect(f.actions).toEqual([]);
+  expect(f.work).toEqual([]);
+  expect(f.turns).toEqual([]);
+});
+
+test("an early ID cannot shorten the owner's turn and split a withdrawal from it", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120000, 70);
+  f.state.intent = "desktop";
+  f.speak("Open Maps", "early");
+  await Bun.sleep(35);
+  expect(f.judged).toHaveLength(0);
+  f.state.intent = "cancel";
+  f.speak(" — actually don't.");
+  await Bun.sleep(100);
+  expect(f.judged.map((j) => j.dialogue.at(-1)?.text)).toEqual(["Open Maps — actually don't."]);
+  expect(f.actions).toEqual([]);
+  expect(f.routes).toEqual(["stop"]);
+});
+
+test("no-ID failures report only an unverified outcome while the request is current", async () => {
+  for (const stop of [false, true]) {
+    const f = await fixture();
+    const handler = Promise.withResolvers<void>();
+    f.state.handler = handler.promise;
+    f.state.intent = "desktop";
+    f.speak("Reopen the workbook");
+    await Bun.sleep(30);
+    expect(f.actions).toHaveLength(1);
+    if (stop) {
+      f.state.intent = "cancel";
+      f.speak("Stop");
+      await Bun.sleep(30);
+    }
+    handler.reject(new Error("private diagnostic"));
+    await Bun.sleep(15);
+    expect(f.sent.filter((m) => m.content.includes("couldn't verify"))).toHaveLength(stop ? 0 : 1);
+    expect(JSON.stringify(f.sent)).not.toContain("private diagnostic");
+    expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  }
+});
+
+test("neither active nor completed owner context crosses a connection change", async () => {
+  for (const completed of [true, false]) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open the regional forecast in Numbers");
+    await Bun.sleep(35);
+    const old = f.actions[0]!;
+    if (completed) expect(f.result(old, "verified")).toBe(true);
+    f.state.epoch++;
+    f.state.intent = "unsure";
+    f.speak("Now put that in the other folder");
+    await Bun.sleep(35);
+    expect(f.judged.at(-1)?.desktopReference).toBe(false);
+    expect(f.judged.at(-1)?.desktopActive).toBe(false);
+    expect(JSON.stringify(f.judged.at(-1))).not.toContain("regional forecast");
+    expect(f.result(old, "late")).toBe(false);
+    expect(f.actions).toHaveLength(1);
+  }
 });
