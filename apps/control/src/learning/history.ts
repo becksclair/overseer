@@ -410,6 +410,8 @@ export async function writeLearnedSkill(
   expected: string | "absent",
   /** Runs under the write lock before anything is recorded or published; throwing refuses the write. */
   beforeWrite?: () => void,
+  /** Recheck a scoped review in the ledger snapshot that places the file. */
+  beforePublish?: () => void,
 ) {
   if (!unreviewed(db, sourceRef)) throw ineligible();
   if (expected === sha256(content))
@@ -441,6 +443,7 @@ export async function writeLearnedSkill(
       try {
         db.transaction(() => {
           if (!unreviewed(db, sourceRef)) throw ineligible();
+          beforePublish?.();
           place();
           placed = true;
         })();

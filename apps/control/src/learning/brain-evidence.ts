@@ -131,6 +131,7 @@ export type BrainEvidence = {
   completedAt: string;
   status: "completed";
   request: string;
+  requestedTools: ReadTool[];
   outcome: string;
   actions: Action[];
   recovered: boolean;
@@ -163,29 +164,23 @@ export function installBrainHistory(db: Database) {
   )
     return;
   db.exec(`
-    CREATE TEMP VIEW brainTasks AS
-    SELECT DISTINCT s.source_ref AS sourceRef, s.owner_hash AS ownerId,
-      d.session_id AS sessionId, d.command_id AS dispatchId, d.task_id AS taskId,
+    CREATE TEMP VIEW brainAdmissions AS
+    SELECT d.session_id AS sessionId, d.command_id AS dispatchId, d.task_id AS taskId,
       d.connection_epoch AS connectionEpoch, b.thread_generation AS threadGeneration,
-      b.context_epoch AS contextEpoch, a.sequence AS accepted, e.sequence AS terminal,
-      e.created_at AS completedAt, d.instruction
-    FROM ledger.brain_learning_actions s
-    JOIN ledger.task_dispatches d ON d.command_id = s.dispatch_id AND d.session_id = s.session_id
+      b.context_epoch AS contextEpoch, a.sequence AS accepted, c.history_generation AS historyGeneration,
+      d.instruction, d.state
+    FROM ledger.task_dispatches d
     JOIN ledger.operator_thread_bindings b ON b.voice_session_id = d.session_id
     JOIN ledger.command_receipts c ON c.command_id = d.command_id AND c.session_id = d.session_id
     JOIN ledger.session_events a ON a.session_id = d.session_id AND a.command_id = d.command_id
-    JOIN ledger.session_events e ON e.session_id = d.session_id AND e.command_id = d.command_id
     WHERE b.status = 'active' AND b.driver = 'brain' AND b.agent = 'brain'
       AND b.opencode_session_id = d.session_id || '/' || b.thread_generation
-      AND a.sequence > b.context_start_sequence AND e.sequence > a.sequence
-      AND a.event_type = 'TaskAccepted' AND e.event_type = 'TaskCompleted'
-      AND a.connection_epoch = d.connection_epoch AND e.connection_epoch = d.connection_epoch
-      AND a.history_generation = c.history_generation AND e.history_generation = c.history_generation
-      AND a.envelope_json ->> '$.taskId' = d.task_id AND e.envelope_json ->> '$.taskId' = d.task_id
-      AND a.envelope_json ->> '$.source' = 'operator' AND e.envelope_json ->> '$.source' = 'operator'
+      AND a.sequence > b.context_start_sequence AND a.event_type = 'TaskAccepted'
+      AND a.connection_epoch = d.connection_epoch AND a.history_generation = c.history_generation
+      AND a.envelope_json ->> '$.taskId' = d.task_id
+      AND a.envelope_json ->> '$.source' = 'operator'
       AND a.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-      AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
-      AND d.state = 'completed' AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
+      AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
       AND c.command_type = 'TaskSteer' AND c.state = 'succeeded'
       AND c.envelope_json ->> '$.commandId' = d.command_id
       AND c.envelope_json ->> '$.sessionId' = d.session_id
@@ -202,12 +197,26 @@ export function installBrainHistory(db: Database) {
           AND (x.envelope_json ->> '$.ingestionPolicy' IS NOT 'eligible'
             OR x.history_generation <> c.history_generation
             OR x.event_type IN ('TaskFailed', 'TaskCancelled')
-            OR (x.event_type = 'TaskAccepted' AND x.sequence <> a.sequence)
-            OR (x.event_type = 'TaskCompleted' AND x.sequence <> e.sequence)))
+            OR (x.event_type = 'TaskAccepted' AND x.sequence <> a.sequence)))
       AND NOT EXISTS (SELECT 1 FROM ledger.delegation_steers x
         WHERE x.session_id = d.session_id AND x.task_id = d.task_id
           AND x.state IN ('dispatching','completed','indeterminate'))
       AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions x WHERE x.session_id = d.session_id);
+
+    CREATE TEMP VIEW brainTasks AS
+    SELECT DISTINCT s.source_ref AS sourceRef, s.owner_hash AS ownerId, a.*,
+      e.sequence AS terminal, e.created_at AS completedAt
+    FROM ledger.brain_learning_actions s
+    JOIN brainAdmissions a ON a.dispatchId = s.dispatch_id AND a.sessionId = s.session_id
+    JOIN ledger.session_events e ON e.session_id = a.sessionId AND e.command_id = a.dispatchId
+    WHERE a.state = 'completed' AND e.event_type = 'TaskCompleted' AND e.sequence > a.accepted
+      AND e.connection_epoch = a.connectionEpoch AND e.history_generation = a.historyGeneration
+      AND e.envelope_json ->> '$.taskId' = a.taskId
+      AND e.envelope_json ->> '$.source' = 'operator'
+      AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+      AND NOT EXISTS (SELECT 1 FROM ledger.session_events x
+        WHERE x.session_id = a.sessionId AND x.command_id = a.dispatchId
+          AND x.event_type = 'TaskCompleted' AND x.sequence <> e.sequence);
   `);
 }
 
@@ -339,6 +348,7 @@ function episode(db: Database, task: Task): BrainEvidence | null {
     completedAt: task.completedAt,
     status: "completed",
     request: `Check ${request.tools.map((tool) => reads[tool]).join(" and ")}`,
+    requestedTools: request.tools,
     outcome: `Confirmed read of ${reads[verified.tool]}`,
     actions,
     recovered: !!correction,
@@ -351,6 +361,15 @@ export function eligibleBrainSource(db: Database, ref: string) {
   if (!available(db)) return false;
   const task = db.query<Task, [string]>("SELECT * FROM brainTasks WHERE sourceRef = ?").get(ref);
   return !!task && !!episode(db, task);
+}
+
+/** Match the whole direct request. A quote, a question or a second instruction never qualifies. */
+export function isLearnThatRequest(text: string): boolean {
+  return (
+    typeof text === "string" &&
+    text.length <= 80 &&
+    /^(?:kate[ \t]*[,!:]?[ \t]+)?(?:please[ \t]+)?learn[ \t]+that[.!]?$/i.test(text.trim())
+  );
 }
 
 export function findBrainEvidence(
@@ -371,7 +390,18 @@ export function findBrainEvidence(
       ORDER BY sequence DESC LIMIT 2
     `)
       .all(sessionId);
-    if (beforeDispatchId !== undefined && accepted[0]?.command_id !== beforeDispatchId) return null;
+    if (beforeDispatchId !== undefined) {
+      // Only a direct learning request may select its immediate predecessor.
+      if (accepted[0]?.command_id !== beforeDispatchId) return null;
+      const command = db
+        .query<{ instruction: string }, [string, string, number]>(`
+        SELECT instruction FROM brainAdmissions
+        WHERE dispatchId = ? AND sessionId = ? AND threadGeneration = ?
+          AND state IN ('pending','dispatching','active','completed')
+      `)
+        .get(beforeDispatchId, sessionId, threadGeneration);
+      if (!command || !isLearnThatRequest(command.instruction)) return null;
+    }
     latest = accepted[beforeDispatchId === undefined ? 0 : 1]?.command_id;
     if (!latest || (dispatchId !== undefined && dispatchId !== latest)) return null;
   }

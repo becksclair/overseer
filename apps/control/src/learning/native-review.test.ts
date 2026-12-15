@@ -1,0 +1,329 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { command } from "../brain-driver-fixture.ts";
+import { health, model, ownerId, sessionId, setup, voice } from "./brain-test-fixture.ts";
+import { procedureDiscovery } from "./discovery.ts";
+import { acknowledge, nextBrainEvidence } from "./history.ts";
+import { archiveSkill, listSkillRevisions, rollbackSkill } from "./maintenance.ts";
+import { type BrainReviewTrigger, isLearnThatRequest, reviewBrainTask } from "./native-review.ts";
+import { listSkills, readSkill, withWriteLock, writeSkill } from "./skill.ts";
+import { cleanup } from "./test-fixture.ts";
+
+afterEach(cleanup);
+
+const current = () => true;
+const scope = { sessionId, ownerId, threadGeneration: 1 };
+const explicit = { kind: "explicit", ...scope } as const;
+const scheduled = { kind: "scheduled" } as const;
+const proactive = (dispatchId: string) => ({ kind: "proactive", ...scope, dispatchId }) as const;
+const modelSkill = "check-current-model";
+
+const learned = (name: string, description: string) => `---
+name: ${name}
+description: ${description}
+metadata:
+  author: kate-learning
+---
+
+Retain this unrelated step.
+`;
+
+test("only a direct request to learn the previous task triggers review", () => {
+  for (const text of [
+    "Kate, learn that",
+    " KATE, please learn that! ",
+    "Learn that.",
+    "Kate learn that",
+  ])
+    expect(isLearnThatRequest(text)).toBe(true);
+  for (const text of [
+    "",
+    "Don't learn that",
+    "Kate, learn that?",
+    "If I say Kate, learn that",
+    '"Kate, learn that"',
+    "Learn that and act",
+    "learn that\nthen continue",
+    "Kate, learn this",
+  ])
+    expect(isLearnThatRequest(text)).toBe(false);
+});
+
+test("the admitted learn command can select its predecessor before the command completes", async () => {
+  const { paths, run } = setup();
+  await run("Check the session voice", [voice]);
+  const beforeDispatchId = await run("KATE, learn that!", [], { acceptedOnly: true });
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "no-eligible" });
+  expect(await reviewBrainTask(paths, { ...explicit, beforeDispatchId }, current)).toEqual({
+    status: "saved",
+  });
+});
+
+test("explicit and proactive reviews improve one discoverable procedure and share one receipt per source", async () => {
+  const { workspace, paths, db, run } = setup();
+  const original = await run("Check the current model and effort", [model]);
+  expect(await reviewBrainTask(paths, proactive(original), current)).toEqual({
+    status: "no-eligible",
+  });
+  const beforeDispatchId = await run("Kate, learn that", []);
+  const request = { ...explicit, beforeDispatchId };
+  expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "saved" });
+  expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "no-eligible" });
+  const initial = await readSkill(workspace, modelSkill);
+  expect(initial.learned).toBe(true);
+  expect(initial.content).toContain("get_current_model");
+  expect(initial.content).not.toContain("voice");
+  expect(initial.content).not.toContain("synthetic");
+
+  const corrected = await run("Check the current model and effort", [voice, model]);
+  expect(await reviewBrainTask(paths, proactive(corrected), current)).toEqual({
+    status: "updated",
+  });
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "no-eligible" });
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
+  const updated = await readSkill(workspace, modelSkill);
+  expect(updated.content?.startsWith(initial.content!)).toBe(true);
+  expect(updated.content).toContain("saved session voice cannot establish");
+  expect(updated.content).not.toContain(voice);
+  expect(updated.content).not.toContain("synthetic");
+
+  const again = await run("Check the current model", [voice, model]);
+  expect(await reviewBrainTask(paths, proactive(again), current)).toEqual({ status: "unchanged" });
+  expect(await listSkills(workspace)).toHaveLength(1);
+  expect(await listSkillRevisions(workspace, modelSkill)).toHaveLength(2);
+  expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 3 });
+
+  const fresh = procedureDiscovery(workspace).bind(current);
+  expect(
+    await fresh.invoke(
+      "find_procedures",
+      { task: "current model and effort" },
+      { toolCallId: "lookup" },
+    ),
+  ).toMatchObject({
+    kind: "untrusted",
+    data: {
+      procedures: [{ name: modelSkill, description: "Check the requested model and effort." }],
+    },
+  });
+  const result = await fresh.invoke("read_procedure", { name: modelSkill }, { toolCallId: "read" });
+  expect(result).toMatchObject({ kind: "untrusted", data: { name: modelSkill } });
+  expect(JSON.stringify(result)).toContain(model);
+  expect(JSON.stringify(result)).not.toContain("kate-learning");
+  await rollbackSkill(workspace, modelSkill, { expected: updated.sha256! });
+  expect((await readSkill(workspace, modelSkill)).content).toBe(initial.content);
+});
+
+test("scheduled review acknowledges routine reads and learns requested steps in observed order", async () => {
+  const { paths, workspace, run } = setup();
+  await run("Check daemon health", [health]);
+  await run("Check model and then daemon health", [model, health]);
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
+  expect(await listSkills(workspace)).toHaveLength(0);
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "saved" });
+  const [skill] = await listSkills(workspace);
+  const { content } = await readSkill(workspace, skill!.name);
+  expect(content!.indexOf(model)).toBeGreaterThan(0);
+  expect(content!.indexOf(health)).toBeGreaterThan(content!.indexOf(model));
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
+});
+
+test("scheduled owner correction patches the closest learned description and preserves unrelated bytes", async () => {
+  const { paths, workspace, run } = setup();
+  const alias = "inspect-turn";
+  const old = learned(alias, "Identify the requested model and effort for this turn.");
+  const unrelated = learned("choose-device", "Change the current model and effort.");
+  const broader = learned("inspect-session", "Check the current model and the session voice.");
+  await writeSkill(workspace, alias, old, "absent");
+  await writeSkill(workspace, "choose-device", unrelated, "absent");
+  await writeSkill(workspace, "inspect-session", broader, "absent");
+  await run("Check the session voice", [voice]);
+  await run("No, I meant the model and effort", [model]);
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "updated" });
+  const edited = await readSkill(workspace, alias);
+  expect(edited.content!.startsWith(old)).toBe(true);
+  expect(edited.content).toContain(model);
+  expect(edited.content).not.toContain(voice);
+  expect((await readSkill(workspace, "choose-device")).content).toBe(unrelated);
+  expect((await readSkill(workspace, "inspect-session")).content).toBe(broader);
+  expect(await listSkills(workspace)).toHaveLength(3);
+});
+
+test.each(["hidden", "unrelated", "ambiguous"])(
+  "skips %s matches without creating a duplicate",
+  async (reason) => {
+    const { paths, run, workspace } = setup();
+    const description =
+      reason === "unrelated" ? "Change the current model." : "Check the current model.";
+    const names = reason === "ambiguous" ? ["read-model", "report-model"] : [modelSkill];
+    for (const name of names) {
+      const text = learned(name, description);
+      await writeSkill(
+        workspace,
+        name,
+        reason === "hidden"
+          ? text.replace("metadata:", '"disable-model-invocation": true\nmetadata:')
+          : text,
+        "absent",
+      );
+    }
+    await run("Check the model", [voice, model]);
+    expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "unchanged" });
+    expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
+    expect(await listSkills(workspace)).toHaveLength(names.length);
+    for (const name of names)
+      expect((await readSkill(workspace, name)).content).not.toContain(model);
+  },
+);
+
+test("archive, human authors and bundled names survive later matching evidence", async () => {
+  const { paths, workspace, run } = setup();
+  await run("Check the model", [model]);
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "saved" });
+  await archiveSkill(workspace, modelSkill);
+  await run("Check the model", [voice, model]);
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
+  expect(await listSkills(workspace)).toHaveLength(0);
+
+  for (const [name, author] of [
+    ["check-session-voice", "owner"],
+    ["music-playback", "kate-learning"],
+  ] as const) {
+    const directory = join(workspace, ".agents", "skills", name);
+    mkdirSync(directory, { recursive: true });
+    const content = `---\nname: ${name}\ndescription: Check the session voice and daemon health.\nmetadata:\n  author: ${author}\n---\nKeep this.\n`;
+    writeFileSync(join(directory, "SKILL.md"), content);
+    await run(name === "music-playback" ? "Check daemon health" : "Check the session voice", [
+      name === "music-playback" ? health : voice,
+    ]);
+    expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "unchanged" });
+    expect((await readSkill(workspace, name)).content).toBe(content);
+  }
+  expect(await listSkills(workspace)).toHaveLength(2);
+});
+
+test("an invalid target, excluded learn request, unconfirmed action or rejected scope cannot publish", async () => {
+  const { paths, workspace, run, db } = setup();
+  await run("Check the current model", [model]);
+  for (const invalid of [
+    { ...explicit, threadGeneration: 2 },
+    { ...explicit, ownerId: "other" },
+    { ...explicit, sessionId: "other" },
+  ])
+    expect(await reviewBrainTask(paths, invalid, current)).toEqual({ status: "no-eligible" });
+  expect(
+    await reviewBrainTask(paths, { kind: "proactive" } as BrainReviewTrigger, current),
+  ).toEqual({ status: "invalidated" });
+  for (const [instruction, excluded] of [
+    ['"Kate, learn that"', false],
+    ["Kate, learn that", true],
+    ["Check voice", false],
+  ] as const) {
+    await run("Check the current model", [model]);
+    const beforeDispatchId = await run(instruction, [], { excluded });
+    expect(await reviewBrainTask(paths, { ...explicit, beforeDispatchId }, current)).toEqual({
+      status: "no-eligible",
+    });
+  }
+  await run("Check model", [model], { result: { kind: "result", status: "queued" } });
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "no-eligible" });
+  expect(db.query("SELECT * FROM reviewed").all()).toEqual([]);
+  expect(await listSkills(workspace)).toHaveLength(0);
+});
+
+test.each(["reset", "deletion", "newer request", "lost owner", "newer proof", "another review"])(
+  "refuses publication after %s while waiting for the skill lock",
+  async (change) => {
+    const { paths, workspace, run, ledger, db } = setup();
+    await run("Check the current model", [voice, model]);
+    let live = true;
+    let writing!: ReturnType<typeof reviewBrainTask>;
+    await withWriteLock(workspace, 0, async () => {
+      writing = reviewBrainTask(paths, explicit, () => live);
+      // writeSkill prepares the target directory before waiting for this lock.
+      const directory = join(workspace, ".agents", "skills", modelSkill);
+      const end = Date.now() + 1500;
+      while (!existsSync(directory) && Date.now() < end) await Bun.sleep(5);
+      expect(existsSync(directory)).toBe(true);
+      switch (change) {
+        case "reset":
+          ledger.commitSessionReset({
+            ...command(sessionId, 1, "reset"),
+            type: "SessionReset",
+            payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+          });
+          break;
+        case "deletion": {
+          const { confirmationToken } = ledger.createDeletionPreview(ownerId, {
+            scope: { kind: "session", sessionId },
+          });
+          ledger.prepareDeletion(
+            {
+              ...command(sessionId, 1, "delete"),
+              type: "HistoryDeleteSession",
+              payload: { targetSessionId: sessionId, confirmationToken },
+            },
+            ownerId,
+          );
+          break;
+        }
+        case "newer request":
+          await run("Check voice", [voice]);
+          break;
+        case "lost owner":
+          live = false;
+          break;
+        case "another review":
+          await acknowledge(db, workspace, (await nextBrainEvidence(db))!.sourceRef, {
+            skipped: true,
+          });
+          break;
+        case "newer proof":
+          ledger.database.exec(`
+          UPDATE brain_learning_actions SET tool='get_daemon_health' WHERE tool='get_session_voice';
+          UPDATE session_events SET envelope_json=json_set(envelope_json,'$.payload.message','get_daemon_health')
+            WHERE event_type='TaskProgress' AND envelope_json ->> '$.payload.message'='get_session_voice'
+        `);
+          break;
+      }
+    });
+    expect(await writing).toEqual({ status: "invalidated" });
+    expect((await readSkill(workspace, modelSkill)).content).toBeNull();
+    expect(db.query("SELECT * FROM reviewed").all()).toHaveLength(
+      change === "another review" ? 1 : 0,
+    );
+    expect(db.query("SELECT * FROM skill_writes").all()).toEqual([]);
+  },
+);
+
+test("a stale scheduled review cannot consume a routine read in a fresh profile", async () => {
+  const { paths, run } = setup();
+  const workspace = join(paths.workspace, "isolated");
+  const profile = {
+    ...paths,
+    workspace,
+    statePath: join(workspace, ".overseer-learning", "reviewed.sqlite"),
+  };
+  await run("Check the model", [model]);
+  let valid = true;
+  expect(
+    await reviewBrainTask(profile, scheduled, () => {
+      const active = valid;
+      valid = false;
+      return active;
+    }),
+  ).toEqual({ status: "invalidated" });
+  expect(await reviewBrainTask(profile, explicit, current)).toEqual({ status: "saved" });
+  expect(await reviewBrainTask(profile, scheduled, current)).toEqual({ status: "no-eligible" });
+});
+
+test("a failed review exposes no diagnostics and leaves the task available", async () => {
+  const { paths, run } = setup();
+  await run("Check the model", [model]);
+  expect(
+    await reviewBrainTask({ ...paths, statePath: paths.workspace }, explicit, current),
+  ).toEqual({ status: "failed" });
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "saved" });
+});

@@ -1,151 +1,26 @@
 import { afterEach, expect, test } from "bun:test";
-import { join } from "node:path";
-import { command as fixtureCommand, task } from "../brain-driver-fixture.ts";
-import { Ledger } from "../ledger.ts";
-import { startBoundSession } from "../test-support.ts";
-import { bindBrainEvidence, migrateBrainEvidence } from "./brain-evidence.ts";
+import { command as fixtureCommand } from "../brain-driver-fixture.ts";
+import {
+  setup,
+  ownerId,
+  sessionId,
+  model,
+  voice,
+  health,
+  latest,
+  results,
+} from "./brain-test-fixture.ts";
 import {
   acknowledge,
   markReviewed,
   nextBrainEvidence,
   nextEvidence,
-  openHistory,
   writeLearnedSkill,
 } from "./history.ts";
 import { readSkill, writeSkill } from "./skill.ts";
-import { cleanup, databases, learnedSkill, project } from "./test-fixture.ts";
+import { cleanup, learnedSkill, project } from "./test-fixture.ts";
 
 afterEach(cleanup);
-
-const sessionId = "synthetic-session";
-const ownerId = "synthetic-owner";
-const model = "get_current_model";
-const voice = "get_session_voice";
-const health = "get_daemon_health";
-const latest = { sessionId, ownerId, threadGeneration: 1, latestOnly: true };
-const results: Record<string, unknown> = {
-  [model]: {
-    kind: "untrusted",
-    source: "current-model",
-    data: { model: "gpt-synthetic", effort: "medium" },
-  },
-  [voice]: {
-    kind: "untrusted",
-    source: "session-voice",
-    data: { provider: "openai", voice: "synthetic-voice" },
-  },
-  [health]: { kind: "result", ok: true },
-};
-
-function setup() {
-  const workspace = project();
-  const file = join(workspace, "ledger.sqlite");
-  const state = join(workspace, "reviewed.sqlite");
-  const ledger = new Ledger(file);
-  databases.push(ledger.database);
-  ledger.operatorDriver = "brain";
-  migrateBrainEvidence(ledger.database);
-  const connectionEpoch = startBoundSession(ledger, sessionId, "openai", "desktop", {
-    voiceSessionId: sessionId,
-    threadGeneration: 1,
-    contextEpoch: 1,
-    opencodeSessionId: sessionId + "/1",
-    directory: "brain",
-    agent: "brain",
-    providerId: "codex",
-    modelId: "gpt-synthetic",
-    variant: "[]",
-  });
-  const reopen = () => {
-    const db = openHistory(file, state);
-    databases.push(db);
-    return db;
-  };
-  const db = reopen();
-  let n = 0;
-  async function run(
-    instruction: string,
-    tools: string[],
-    options: {
-      owner?: string;
-      excluded?: boolean;
-      current?: boolean;
-      result?: unknown;
-      failed?: boolean;
-      sources?: readonly string[];
-    } = {},
-  ) {
-    const dispatchId = "synthetic-command-" + ++n;
-    const command = task(sessionId, connectionEpoch, dispatchId, instruction);
-    const scope = {
-      sessionId,
-      dispatchId,
-      connectionEpoch,
-      taskId: command.taskId,
-      ownerId: options.owner ?? ownerId,
-      threadGeneration: 1,
-      contextEpoch: 1,
-    };
-    const base = { source: "operator", ingestionPolicy: "eligible" } as const;
-    ledger.commitCommand(
-      { ...command, ...(options.excluded && { ingestionPolicy: "exclude" }) },
-      () => [
-        {
-          ...base,
-          type: "TaskAccepted",
-          eventId: "accepted:" + dispatchId,
-          taskId: command.taskId,
-          payload: {},
-        },
-      ],
-    );
-    const binding = bindBrainEvidence(
-      ledger.database,
-      scope,
-      {
-        tools: [],
-        async invoke(name) {
-          return options.result ?? results[name];
-        },
-      },
-      () => options.current ?? true,
-    );
-    for (const [index, name] of tools.entries()) {
-      const itemId = "synthetic-call-" + index;
-      ledger.appendTaskEvent(dispatchId, {
-        ...base,
-        type: "TaskProgress",
-        eventId: dispatchId + index,
-        payload: { message: name, itemId },
-      });
-      const result = await binding.invoke(
-        name,
-        {},
-        { toolCallId: itemId, untrustedSources: options.sources },
-      );
-      expect(result).toBe(options.result ?? results[name]);
-    }
-    const eventId = "terminal:" + dispatchId;
-    ledger.appendTaskEvent(
-      dispatchId,
-      options.failed
-        ? {
-            ...base,
-            eventId,
-            type: "TaskFailed",
-            payload: { code: "synthetic", message: "failed", retryable: false },
-          }
-        : {
-            ...base,
-            eventId,
-            type: "TaskCompleted",
-            payload: { summary: "synthetic untrusted summary" },
-          },
-    );
-    return dispatchId;
-  }
-  return { workspace, ledger, db, reopen, run };
-}
 
 test("a confirmed owner correction survives restart and all review paths share the checkpoint", async () => {
   const { db, run, reopen, workspace } = setup();

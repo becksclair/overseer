@@ -37,6 +37,7 @@ export type SkillMetadata = {
   description: string;
   author: string | null;
   learned: boolean;
+  hidden?: true;
 };
 
 export type SkillSummary = {
@@ -111,6 +112,7 @@ export function parseSkillFrontmatter(content: string): SkillMetadata | null {
     description: typeof parsed.description === "string" ? parsed.description.trim() : "",
     author,
     learned: author === LEARNED_AUTHOR,
+    ...(parsed["disable-model-invocation"] === true && { hidden: true }),
   };
 }
 
@@ -350,7 +352,10 @@ export async function readSkill(
 }
 
 /** Every project skill's name, description and ownership, to find the closest match. */
-export async function listSkills(workspace: string): Promise<SkillSummary[]> {
+export async function listSkills(
+  workspace: string,
+  { localOnly = false } = {},
+): Promise<SkillSummary[]> {
   const skills = await inspectProjectSubdirectory(workspace, [".agents", "skills"]);
   if (skills.kind !== "ok") return [];
   const found: SkillSummary[] = [];
@@ -361,6 +366,7 @@ export async function listSkills(workspace: string): Promise<SkillSummary[]> {
     if (!dirStats) continue;
     const isSymlink = dirStats.isSymbolicLink();
     if (isSymlink) {
+      if (localOnly) continue;
       if (!(await stat(directory).catch(() => null))?.isDirectory()) continue;
     } else if (!dirStats.isDirectory()) {
       continue;
@@ -369,6 +375,7 @@ export async function listSkills(workspace: string): Promise<SkillSummary[]> {
     const target = join(directory, "SKILL.md");
     const fileStats = await lstat(target).catch(() => null);
     if (!fileStats?.isFile() || fileStats.size > MAX_SKILL_BYTES) continue;
+    if (localOnly && fileStats.nlink > 1) continue;
     const content = await readFile(target, "utf8").catch(() => null);
     if (content === null) continue;
     const fields = parseSkillFrontmatter(content);
