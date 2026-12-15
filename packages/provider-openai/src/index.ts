@@ -1979,6 +1979,10 @@ export class OpenAiLiveGateway {
       });
     } catch (error) {
       this.opts.onError?.(error);
+    } finally {
+      // This also waits for asynchronous recovery. Retire turns that bypassed it
+      // (for example a listening sound after a finished desktop request).
+      call.ordinary?.routed(request.turn.startMs, false);
     }
   }
 
@@ -2531,6 +2535,8 @@ export class OpenAiLiveGateway {
       if (user?.desktopSpeech && !user.androidScreen && !user.armedCapture) {
         // Drop unfinished words with the revoked grant, before a fresh onset.
         clearTimeout(user.timer);
+        call.ordinary?.discard();
+        call.ordinary?.privateContext();
         call.open.user = undefined;
         for (const id of [user.delegationId, ...(user.folded ?? [])])
           if (id) this.tell(call, id, DESKTOP_RETIRED);

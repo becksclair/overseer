@@ -1458,15 +1458,89 @@ test("an uncertain predecessor keeps the hold but does not ask over a valid chan
   expect(f.actions[1]?.desktopReferences).toEqual([f.state.activeTask]);
 });
 
-test("after a desktop final, screen comments remain private and unrelated talk can settle", async () => {
-  const f = await fixture();
-  const spoken = (role: "input" | "output", delta: string, start_ms: number) =>
+function timedSpeech(f: Awaited<ReturnType<typeof fixture>>) {
+  return (role: "input" | "output", delta: string, start_ms: number) =>
     f.emit({
       type: "session." + role + "_transcript.delta",
       delta,
       start_ms,
       end_ms: start_ms + 10,
     });
+}
+
+test.each(["listening sound", "revoked speech"] as const)(
+  "a dropped desktop turn cannot strand later dialogue (%s)",
+  async (reason) => {
+    const f = await fixture();
+    const spoken = timedSpeech(f);
+    if (reason === "listening sound") {
+      f.state.intent = "desktop";
+      spoken("input", "Open the synthetic window", 100);
+      await Bun.sleep(35);
+      expect(f.result(f.actions[0]!, "Window opened")).toBe(true);
+      spoken("output", "Window opened", 150);
+      await Bun.sleep(25);
+      spoken("input", "Okay.", 200);
+    } else {
+      spoken("input", "Unfinished request", 200);
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId });
+    }
+    await Bun.sleep(35);
+    spoken("output", "Anything else?", 250);
+    await Bun.sleep(25);
+    f.state.intent = "none";
+    for (const start of [300, 400, 500]) {
+      spoken("input", "Unrelated question", start);
+      spoken("output", "Ordinary reply", start + 20);
+      await Bun.sleep(40);
+    }
+    expect(f.settled.map((e) => e.userStartMs)).toEqual([300, 400]);
+    f.gateway.closeCall(session.voiceSessionId);
+    expect(f.settled).toEqual(
+      [300, 400, 500].map((userStartMs) => ({
+        providerSessionId: session.providerSessionId,
+        userStartMs,
+      })),
+    );
+    expect(f.turns.some((t) => t.startMs === 200)).toBeFalse();
+    expect(f.work).toEqual([]);
+  },
+);
+
+test.each(["idle", "onset", "judging", "answered"] as const)(
+  "only an unbound desktop ID leaves the next caller eligible (%s)",
+  async (when) => {
+    const f = await fixture();
+    const spoken = timedSpeech(f);
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    if (when === "onset") f.emit({ type: "session.input_audio.speech_started" });
+    if (when === "idle" || when === "onset") f.delegate("native");
+    spoken("input", "Ordinary question", 100);
+    if (when === "onset") f.emit({ type: "session.input_audio.speech_stopped" });
+    await Bun.sleep(35);
+    if (when === "judging") f.delegate("native");
+    verdict.resolve("none");
+    await Bun.sleep(20);
+    spoken("output", "Ordinary reply", 120);
+    await Bun.sleep(25);
+    if (when === "answered") f.delegate("native");
+    f.state.intent = "none";
+    spoken("input", "Fresh question", 200);
+    spoken("output", "Fresh reply", 220);
+    await Bun.sleep(40);
+    f.gateway.closeCall(session.voiceSessionId);
+    const starts = when === "idle" ? [100, 200] : [200];
+    expect(f.settled).toEqual(
+      starts.map((userStartMs) => ({ providerSessionId: session.providerSessionId, userStartMs })),
+    );
+    expect(f.work).toEqual([]);
+  },
+);
+
+test("after a desktop final, screen comments remain private and unrelated talk can settle", async () => {
+  const f = await fixture();
+  const spoken = timedSpeech(f);
   f.state.intent = "desktop";
   spoken("input", "Open the statement in Preview", 100);
   await Bun.sleep(50);

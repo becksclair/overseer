@@ -166,7 +166,10 @@ export class OrdinaryDialogueTracker {
   }
 
   routed(startMs: number | undefined, ordinary: boolean) {
-    const index = this.pending.findIndex((entry) => entry.userStartMs === startMs);
+    // Recovery may have already approved this turn before its outer route settles.
+    const index = this.pending.findIndex(
+      (entry) => entry.userStartMs === startMs && !entry.ordinary,
+    );
     if (index < 0) return;
     if (ordinary) this.pending[index]!.ordinary = true;
     else this.pending.splice(index, 1);
