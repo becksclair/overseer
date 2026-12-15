@@ -13,6 +13,8 @@ import { basename, dirname, isAbsolute } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 
 const kinds = [
+  "route",
+  "hold",
   "request",
   "decision",
   "capture",
@@ -38,6 +40,21 @@ const statuses = [
   "final",
   "blocked",
 ] as const;
+const routes = new Set([
+  "read",
+  "action",
+  "conversation",
+  "status",
+  "stop",
+  "uncertain",
+  "missing_handoff",
+  "disabled",
+  "stale",
+  "no_transcript",
+  "ordinary",
+  "expired",
+]);
+const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
   `observe capture screenshot list_windows focus_window read click double_click right_click drag
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
@@ -91,7 +108,8 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
     return;
   const safe: DesktopEvent = { kind: event.kind, status: event.status };
   const operation = event.operation ?? "";
-  if (operations.has(operation) || (event.kind === "failure" && rejections.has(operation)))
+  const allowed = event.kind === "route" ? routes : event.kind === "hold" ? holds : operations;
+  if (allowed.has(operation) || (event.kind === "failure" && rejections.has(operation)))
     safe.operation = operation;
   for (const key of ["id", "stepId"] as const) {
     const id = event[key];

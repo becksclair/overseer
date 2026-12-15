@@ -200,6 +200,44 @@ type Review = {
 // Only these fixed diagnostics can be printed. JSON, file and process errors can contain private text.
 class ReviewError extends Error {}
 
+// A long healthy capture can include short, fully accounted-for playback pauses.
+// Only judge uninterrupted speech. A missing pause list or missing samples still fails.
+function continuousSpeech(
+  report: Record<string, unknown>,
+  start: number,
+  end: number,
+  uncertainty: number,
+) {
+  const segments = rows(record(report.recordingSegments).assistant);
+  if (segments.length !== 1) return false;
+  const { startMs, endMs, breaks, pausedMs, missingMs } = record(segments[0]);
+  if (!metric(startMs) || !metric(endMs) || startMs > start || end > endMs || missingMs !== 0)
+    return false;
+  const pauses = rows(record(report.recordingPauses).assistant);
+  if (pauses.length !== breaks) return false;
+  if (!pauses.length) return pausedMs === undefined || pausedMs === 0;
+  let previous = startMs;
+  let total = 0;
+  for (const pause of pauses) {
+    const { startMs: at, ms, samples } = record(pause);
+    if (
+      !metric(at) ||
+      !metric(ms) ||
+      !ms ||
+      ms >= 250 ||
+      samples !== "present" ||
+      at < previous ||
+      at + ms > endMs ||
+      (at <= end + uncertainty && at + ms >= start - uncertainty)
+    )
+      return false;
+    previous = at + ms;
+    total += ms;
+  }
+  // The recorder rounds individual lengths and the sum separately.
+  return metric(pausedMs) && Math.abs(pausedMs - total) <= (pauses.length + 1) / 2;
+}
+
 // Accept an explicit listening judgment only. Never assign a result from transcript
 // text, speech proximity or a progress handoff. Reject the entire file on ambiguity.
 function reviewedClaims(
@@ -256,10 +294,13 @@ function reviewedClaims(
       );
     };
     const speech = record(rows(analysis.assistant)[segment]);
-    const captured = rows(record(report.recordingSegments).assistant).some(
-      (span) => contains(span) && record(span).breaks === 0 && record(span).missingMs === 0,
-    );
-    if (!captured || !contains(speech) || !metric(speech.startMs)) throw invalid;
+    if (
+      !contains(speech) ||
+      !metric(speech.startMs) ||
+      !metric(speech.endMs) ||
+      !continuousSpeech(report, speech.startMs, speech.endMs, uncertainty)
+    )
+      throw invalid;
 
     // Both timestamps use the guest clock. Include the recording's uncertainty
     // at both edges, not the host offset error used only for the video.
@@ -418,7 +459,8 @@ export function buildDesktopTimeline(input: Input) {
   for (const event of events) {
     if (event.kind === "failure" || ["failed", "blocked", "mismatch"].includes(event.status ?? ""))
       failures.add(event.kind + "-" + (event.status ?? "reported"));
-    if (event.kind === "usage") continue;
+    // Speech and routing precede admission. They belong on the timeline even when no run starts.
+    if (event.kind === "usage" || event.kind === "route" || event.kind === "hold") continue;
     if (!event.id) {
       missing.add("correlation-id");
       continue;

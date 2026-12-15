@@ -57,6 +57,31 @@ const trace = [
   line(1680, "usage", "ok", { inputTokens: 10, outputTokens: 5, operation: privateText }),
 ].join("\n");
 
+test("speech holds and routing decisions have their own timeline without fabricating a work item", () => {
+  const edges = [
+    line(1130, "hold", undefined, { id: undefined, operation: "start" }),
+    line(1140, "route", undefined, { id: undefined, operation: "uncertain" }),
+    line(1220, "route", undefined, { id: undefined, operation: "action" }),
+    line(1230, "hold", undefined, { id: undefined, operation: "replace" }),
+  ];
+  const result = buildDesktopTimeline({
+    report,
+    trace: [...edges, trace].join("\n"),
+    videoStartMs: 900,
+    videoDurationMs: 2000,
+  });
+  expect(result.missing).toEqual([]);
+  expect(result.work).toHaveLength(1);
+  const routes = result.timeline.filter((e) => e.kind === "route" || e.kind === "hold");
+  expect(routes.map((e) => [e.source === "control" && e.operation, e.videoMs])).toEqual([
+    ["start", 230],
+    ["uncertain", 240],
+    ["action", 320],
+    ["replace", 330],
+  ]);
+  expect(JSON.stringify(routes)).not.toContain(privateText);
+});
+
 test("correlates partner events, speech, control and guest time without turns or content", () => {
   const result = buildDesktopTimeline({
     report,
@@ -313,6 +338,39 @@ const control = [
   line(1600, "delivery", "final", { id }),
 ].join("\n");
 const trial = { report: live, trace: control, videoStartMs: 900, videoDurationMs: 2000 };
+
+test("an unrelated confirmed pause does not hide a later audible claim", () => {
+  const assistant = { ...live.recordingSegments.assistant[0], breaks: 2, pausedMs: 21 };
+  const pauses = [
+    { startMs: 170, ms: 10, samples: "present" },
+    { startMs: 320, ms: 11, samples: "present" },
+  ];
+  const score = (values: unknown[], span = assistant) =>
+    buildDesktopTimeline({
+      ...trial,
+      annotations: [annotation],
+      report: {
+        ...live,
+        recordingSegments: { assistant: [span] },
+        recordingPauses: { assistant: values },
+      },
+    });
+  expect(score(pauses).missing).toEqual([]);
+  for (const change of [
+    { samples: "lost" },
+    { samples: "unproven" },
+    { startMs: 725 },
+    { startMs: 527 },
+    { startMs: 170 },
+    { ms: 250 },
+    { ms: 75 },
+    { ms: 0 },
+  ])
+    expect(() => score([pauses[0], { ...pauses[1], ...change }])).toThrow();
+  expect(() => score(pauses.slice(1))).toThrow();
+  expect(() => score(pauses, { ...assistant, missingMs: 1 })).toThrow();
+  expect(() => score(pauses, { ...assistant, pausedMs: 0 })).toThrow();
+});
 
 test("only explicit listening review supplies the spoken result and its exact timing", () => {
   const ordinary = buildDesktopTimeline(trial);

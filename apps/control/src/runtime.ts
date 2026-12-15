@@ -3043,6 +3043,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }) {
     const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
     if (!owner || !desktopAccess) return;
+    desktopTelemetry({ kind: "hold", operation: e.phase });
     if (e.phase === "replace" && spokenDesktop)
       desktopTelemetry({ kind: "correction", id: spokenDesktop.run.id, status: "start" });
     desktopAccess.speech(owner, e.phase);

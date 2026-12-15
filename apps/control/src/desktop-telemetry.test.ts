@@ -95,6 +95,36 @@ test("rejects links, ordinary profiles and full files without interrupting the c
   });
 });
 
+test("routing evidence keeps only fixed decisions and hold transitions on the private timeline", () => {
+  for (const operation of [
+    "uncertain",
+    "conversation",
+    "missing_handoff",
+    "no_transcript",
+    "status",
+    "disabled",
+    "stale",
+    "ordinary",
+    "read",
+    "action",
+    "stop",
+  ])
+    expect(projectDesktopEvent({ kind: "route", operation }, true)).toEqual({
+      kind: "route",
+      operation,
+    });
+  for (const operation of ["start", "resume", "replace", "cancel"])
+    expect(projectDesktopEvent({ kind: "hold", operation }, true)).toEqual({
+      kind: "hold",
+      operation,
+    });
+  for (const operation of ["press_key", "private context", "ordinary text", "__proto__"])
+    expect(projectDesktopEvent({ kind: "route", operation }, true)).not.toHaveProperty("operation");
+  expect(projectDesktopEvent({ kind: "action", operation: "uncertain" })).not.toHaveProperty(
+    "operation",
+  );
+});
+
 test("names a rejection stage only on a failure, also on replay", () => {
   for (const operation of ["raw_arguments", "host_invoke", "authority"]) {
     expect(projectDesktopEvent({ kind: "failure", status: "failed", operation })).toEqual({
