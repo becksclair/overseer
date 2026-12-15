@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CodingThreadChanged,
+  codingWorkerHost,
   T3McpError,
   type CodingWorkerBinding,
   type CodingWorkerHost,
@@ -28,6 +29,7 @@ const operatorBinding = (threadGeneration: number) =>
     variant: "low",
   }) as const;
 const workerBinding: CodingWorkerBinding = {
+  canSend: true,
   projectId: "project-synthetic",
   instanceId: "claude",
   model: "claude-model",
@@ -115,8 +117,8 @@ function fixture() {
     }),
   } as CodingWorkerHost;
   const lanes: ReturnType<typeof createCodingWorkerLane>[] = [];
-  const lane = async (ledgerFor = ledger) => {
-    const created = createCodingWorkerLane({ ledger: ledgerFor, host });
+  const lane = async (ledgerFor = ledger, overrides: Partial<CodingWorkerHost> = {}) => {
+    const created = createCodingWorkerLane({ ledger: ledgerFor, host: { ...host, ...overrides } });
     lanes.push(created);
     await created.start();
     return created;
@@ -183,6 +185,37 @@ test("the lane needs the full owner opt-in and T3's worker binding", async () =>
   ]);
   expect(tools[0]!.description).toContain("full-access");
   expect(tools[1]!.description).toContain("untrusted");
+});
+
+test("when the model goes offline the owner can still inspect and stop an existing job", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const original = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await original.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  local.state.binding = { ...workerBinding, canSend: false };
+  await lane.start();
+  const management = lane.bind(local.scope(), () => true)!;
+  expect(management.tools.map((t) => t.name)).toEqual(["coding_status", "coding_cancel"]);
+  expect(lane.bind(local.scope(2), () => true)).toBeUndefined();
+  expect(await original.invoke("delegate_coding", { task: "Later" }, call("new"))).toMatchObject({
+    kind: "denied",
+  });
+  expect(
+    await original.invoke("coding_steer", { jobId, message: "Later" }, call("steer")),
+  ).toMatchObject({ kind: "denied" });
+  expect(await management.invoke("coding_status", { jobId }, call("status"))).toMatchObject({
+    data: { running: true },
+  });
+  expect(await management.invoke("coding_cancel", { jobId }, call("stop"))).toEqual({
+    kind: "result",
+    status: "stopped",
+  });
+  expect(local.names()).toEqual(["launch", "send", "read", "interrupt", "read"]);
+  expect(local.outstanding()).toBe(false);
 });
 
 test("a job runs under its own ids and only its session generation can reach it", async () => {
@@ -522,6 +555,35 @@ test("status checks the request owner before reading and before returning a work
   }
 });
 
+test("cancelling a deleted thread releases the history and stops retrying", async () => {
+  using local = fixture();
+  const checked: string[] = [];
+  const { interrupt } = codingWorkerHost(
+    {
+      async call(name) {
+        checked.push(name);
+        throw new T3McpError("Thread not found", "definite", "thread_not_found");
+      },
+    },
+    workerBinding,
+    workerBinding.namespace,
+  );
+  const lane = await local.lane(local.ledger, { interrupt });
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+    kind: "result",
+    status: "manual",
+  });
+  await lane.start();
+  expect(checked).toEqual(["t3_thread_read"]);
+  expect(local.outstanding()).toBe(false);
+});
+
 test("a thread changed in T3 passes to the owner without further sends or stops", async () => {
   for (const action of ["read", "preflight", "interrupt"] as const) {
     using local = fixture();
@@ -767,7 +829,9 @@ test("a reset stops the previous generation's jobs, retrying until T3 confirms",
   )) as Started;
   local.reset();
   local.fail.interrupt = "ambiguous";
-  await lane.start();
+  await lane.afterReset("different-session");
+  expect(local.names()).toEqual(["launch", "send"]);
+  await lane.afterReset("voice-1");
   expect(local.calls.at(-1)).toEqual([
     "interrupt",
     "worker-thread",
@@ -1137,6 +1201,7 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
     },
     activeToolDispatch: (sessionId) => scopes.get(sessionId),
     codingWorkers: {
+      async afterReset() {},
       bind: () => ({
         tools: [
           { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },

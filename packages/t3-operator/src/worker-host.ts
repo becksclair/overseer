@@ -4,14 +4,14 @@ import { t3ModelSelectionSchema } from "./model-selection.ts";
 /** The project and provider the owner opted in to, from daemon configuration. */
 export type CodingWorkerTarget = { projectId: string; instanceId: string; model: string };
 
-/** Everything a job's later sends and stops depend on. Any change makes replay unsafe. */
-export type CodingWorkerBinding = CodingWorkerTarget & { namespace: string };
+/** Provider availability can change without changing the owner of an existing thread. */
+export type CodingWorkerBinding = CodingWorkerTarget & { namespace: string; canSend: boolean };
 
 /** Running until T3 reports a settled thread with no active run. */
 export type CodingWorkerState = { status: string; running: boolean; latest?: string };
 
 export interface CodingWorkerHost {
-  /** The caller's connection identity and target, while T3 offers the configured model and mode. */
+  /** The current connection and target, provided T3 still permits the requested mode. */
   binding(): Promise<CodingWorkerBinding | undefined>;
   /**
    * Launches without sending anything, and resolves only to a thread whose receipt and shell
@@ -35,7 +35,7 @@ export function isAmbiguousWorkerFailure(error: unknown): boolean {
   return error instanceof T3McpError && error.kind === "ambiguous";
 }
 
-/** Leave a thread whose settings changed to its owner in T3. */
+/** A deleted or changed thread can no longer be managed as this job. */
 export class CodingThreadChanged extends T3McpError {
   constructor() {
     super("t3_thread_read: the thread differs from the coding target", "definite");
@@ -80,7 +80,8 @@ export function codingWorkerHost(
 ): CodingWorkerHost {
   const modelSelection = { instanceId: target.instanceId, model: target.model };
 
-  async function availableProvider(search?: string) {
+  /** False permits management only. An invalid T3 mode permits no operation. */
+  async function canSend(search?: string): Promise<boolean | undefined> {
     const capabilities = await client.call<{
       runtimeMode: string;
       interactionMode: string;
@@ -93,7 +94,7 @@ export function codingWorkerHost(
     )
       return;
     // Stock computes canRunChildTask from adapter availability, installation, health and auth.
-    return capabilities.providers.find(
+    const entry = capabilities.providers.find(
       (candidate) =>
         candidate?.providerInstanceId === target.instanceId &&
         candidate.canRunChildTask === true &&
@@ -101,17 +102,31 @@ export function codingWorkerHost(
           (Array.isArray(candidate.runtimeModes) &&
             candidate.runtimeModes.includes(MODES.runtimeMode))),
     );
+    if (Array.isArray(entry?.models) && entry.models.some((model) => model?.id === target.model))
+      return true;
+    // Stock caps search at 200 characters. Check the complete id even on a truncated catalog.
+    if (search === undefined && (entry?.omittedModels ?? 0) > 0)
+      return canSend(target.model.slice(0, 200).trimEnd());
+    return false;
   }
 
   // Stock launches omit the modes. Check the actual thread, including before later mutations.
   async function readThread(threadId: string, activity = false) {
-    const { thread, items } = await client.call<{
-      thread?: Record<string, unknown>;
-      items?: { type?: string; text?: string | null }[];
-    }>(
-      "t3_thread_read",
-      activity ? { threadId, view: "activity", limit: 20 } : { threadId, limit: 1 },
-    );
+    const { thread, items } = await client
+      .call<{
+        thread?: Record<string, unknown>;
+        items?: { type?: string; text?: string | null }[];
+      }>(
+        "t3_thread_read",
+        activity ? { threadId, view: "activity", limit: 20 } : { threadId, limit: 1 },
+      )
+      .catch((error: unknown) => {
+        if (!(error instanceof T3McpError)) throw error;
+        if (error.code === "thread_not_found") throw new CodingThreadChanged();
+        if (error.kind === "definite" && error.unavailableReason) throw error;
+        // A failed read cannot send a fresh instruction or settle an earlier attempt.
+        throw new T3McpError(error.message, "definite", "unreachable");
+      });
     if (
       thread?.threadId !== threadId ||
       thread.projectId !== target.projectId ||
@@ -126,28 +141,11 @@ export function codingWorkerHost(
     return { thread, items };
   }
 
-  async function beforeMutation(threadId: string) {
-    try {
-      await readThread(threadId);
-    } catch (error) {
-      // A lost preflight read cannot have delivered a fresh instruction. Don't queue it for replay.
-      if (error instanceof T3McpError && error.kind === "ambiguous")
-        throw new T3McpError(error.message, "definite", "unreachable");
-      throw error;
-    }
-  }
-
   return {
     async binding() {
       if (!namespace.trim()) return;
-      const matches = (entry?: Provider) =>
-        Array.isArray(entry?.models) && entry.models.some((model) => model?.id === target.model);
-      let entry = await availableProvider();
-      if (!matches(entry) && (entry?.omittedModels ?? 0) > 0) {
-        // T3 caps search text at 200 characters. Always compare the complete model id.
-        entry = await availableProvider(target.model.slice(0, 200).trimEnd());
-      }
-      if (matches(entry)) return { ...target, namespace };
+      const available = await canSend();
+      if (available !== undefined) return { ...target, namespace, canSend: available };
     },
     async launch(clientRequestId, title) {
       const receipt = await client.call("t3_thread_launch", {
@@ -181,7 +179,7 @@ export function codingWorkerHost(
       return threadId;
     },
     async send(threadId, message, clientRequestId, commit) {
-      await beforeMutation(threadId);
+      await readThread(threadId);
       commit?.();
       const ack = await client.call("t3_thread_send", {
         threadId,
@@ -216,7 +214,7 @@ export function codingWorkerHost(
       };
     },
     async interrupt(threadId, clientRequestId) {
-      await beforeMutation(threadId);
+      await readThread(threadId);
       const ack = await client.call("t3_thread_interrupt", {
         threadId,
         clientRequestId,

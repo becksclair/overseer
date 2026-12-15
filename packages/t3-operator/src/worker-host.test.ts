@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { T3McpError } from "./mcp-client.ts";
-import { codingWorkerHost } from "./worker-host.ts";
+import { CodingThreadChanged, codingWorkerHost } from "./worker-host.ts";
 
 const target = { projectId: "project-synthetic", instanceId: "claude", model: "claude-model" };
 const namespace = "stock-full-access:connection-a";
@@ -59,7 +59,7 @@ function fakeT3(replies: unknown[], connection = namespace) {
 
 test("binding uses the caller's connection identity and the advertised instance, model and modes", async () => {
   const { host, calls } = fakeT3([capabilities]);
-  expect(await host.binding()).toEqual({ ...target, namespace });
+  expect(await host.binding()).toEqual({ ...target, namespace, canSend: true });
   expect(calls).toEqual([{ tool: "orchestrator_capabilities", args: {} }]);
   expect(await fakeT3([], "").host.binding()).toBeUndefined();
 
@@ -67,31 +67,44 @@ test("binding uses the caller's connection identity and the advertised instance,
     {},
     { ...capabilities, runtimeMode: "approval-required" },
     { ...capabilities, interactionMode: "plan" },
+  ]) {
+    expect(await fakeT3([reply]).host.binding()).toBeUndefined();
+  }
+});
+
+test("a provider outage or hidden model keeps the binding for status and cancellation", async () => {
+  for (const reply of [
     { ...modes, providers: [{ ...provider, providerInstanceId: "codex" }] },
     { ...modes, providers: [{ ...provider, canRunChildTask: false }] },
     { ...modes, providers: [{ ...provider, runtimeModes: ["auto"] }] },
     { ...modes, providers: [{ ...provider, models: [{ id: "other", label: target.model }] }] },
   ]) {
-    expect(await fakeT3([reply]).host.binding()).toBeUndefined();
+    expect(await fakeT3([reply]).host.binding()).toEqual({ ...target, namespace, canSend: false });
   }
 });
 
 test("a truncated catalog triggers one search, still requiring an exact match on the same instance", async () => {
   const truncated = { ...modes, providers: [{ ...provider, models: [], omittedModels: 1 }] };
   const { host, calls } = fakeT3([truncated, capabilities]);
-  expect(await host.binding()).toEqual({ ...target, namespace });
+  expect(await host.binding()).toEqual({ ...target, namespace, canSend: true });
   expect(calls).toEqual([
     { tool: "orchestrator_capabilities", args: {} },
     { tool: "orchestrator_capabilities", args: { search: target.model } },
   ]);
   for (const result of [
     truncated,
-    { ...capabilities, runtimeMode: "auto" },
     { ...modes, providers: [{ ...provider, providerInstanceId: "other" }] },
     { ...modes, providers: [{ ...provider, models: [{ id: target.model + "-other" }] }] },
   ]) {
-    expect(await fakeT3([truncated, result]).host.binding()).toBeUndefined();
+    expect(await fakeT3([truncated, result]).host.binding()).toEqual({
+      ...target,
+      namespace,
+      canSend: false,
+    });
   }
+  expect(
+    await fakeT3([truncated, { ...capabilities, runtimeMode: "auto" }]).host.binding(),
+  ).toBeUndefined();
 });
 
 test("launch requests an idle full-access thread and verifies the modes on the read", async () => {
@@ -182,6 +195,17 @@ test("a mismatched read never yields a job, exposes a reply, sends or stops", as
   }
 });
 
+test("a deleted thread is no longer a valid job for reads, sends or cancellation", async () => {
+  const missing = new T3McpError("Thread not found", "definite", "thread_not_found");
+  const { host, calls } = fakeT3([missing, missing, missing]);
+  await expect(host.read(threadId)).rejects.toBeInstanceOf(CodingThreadChanged);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toBeInstanceOf(
+    CodingThreadChanged,
+  );
+  await expect(host.interrupt(threadId, "stop-id")).rejects.toBeInstanceOf(CodingThreadChanged);
+  expect(calls.map(({ tool }) => tool)).toEqual(Array(3).fill("t3_thread_read"));
+});
+
 test("a caller can withdraw an instruction after the thread read and before the send", async () => {
   const { host, calls } = fakeT3([{ thread }, ack]);
   await expect(
@@ -253,6 +277,16 @@ test("a lost preflight read is definitely unsent, a lost send reply is ambiguous
   await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
     kind: "ambiguous",
   });
+});
+
+test("a refused preflight read cannot settle an earlier unconfirmed send", async () => {
+  const failed = new T3McpError("Read failed", "definite", "orchestration_error");
+  const { host, calls } = fakeT3([failed]);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+    kind: "definite",
+    code: "unreachable",
+  });
+  expect(calls).toEqual([check]);
 });
 
 test("only complete stock send acknowledgements count as sent", async () => {

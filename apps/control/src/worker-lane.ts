@@ -56,6 +56,9 @@ const tools = (Object.keys(schemas) as (keyof typeof schemas)[]).map((name) => (
   inputSchema: schemas[name],
   validateRawArguments: true as const,
 }));
+const managementTools = tools.filter(
+  ({ name }) => name === "coding_status" || name === "coding_cancel",
+);
 
 const SWEEP_MS = 30_000;
 
@@ -189,6 +192,7 @@ export function createCodingWorkerLane(options: {
       if (job.state !== "launching") unreachable(job);
       return fresh ? "stale" : "unknown";
     }
+    if (!current.canSend) return fresh ? "stale" : "unconfirmed";
     const authorized = () => !disposed && isCurrent(job) && (!fresh || fresh.authorized());
     if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
@@ -260,31 +264,37 @@ export function createCodingWorkerLane(options: {
     await deliver(job);
   }
 
-  async function sweep(): Promise<void> {
+  async function sweep(resetSession?: string): Promise<void> {
     if (disposed) return;
     try {
-      await binding();
+      if (resetSession === undefined) await binding();
       const open = database
         .query<JobRow, []>(
           "SELECT * FROM coding_worker_jobs WHERE state IN ('launching', 'open', 'cancelling')",
         )
         .all();
-      for (const job of open)
+      for (const job of open) {
+        if (resetSession !== undefined && (job.session_id !== resetSession || isCurrent(job)))
+          continue;
         await reconcile(job).catch((error: unknown) => {
           if (error instanceof LaneClosed) throw error;
           onError?.(error);
         });
+      }
     } catch (error) {
       if (!(error instanceof LaneClosed)) throw error;
     }
   }
 
-  const timer = setInterval(() => void serial(sweep), SWEEP_MS);
+  const start = () => serial(() => sweep());
+  const timer = setInterval(() => void start(), SWEEP_MS);
   timer.unref?.();
 
   return {
     /** Runs once at startup, before any tool is offered. */
-    start: () => serial(sweep),
+    start,
+    /** Queue cancellation as soon as Reset commits. The periodic sweep retries it. */
+    afterReset: (sessionId: string) => serial(() => sweep(sessionId)),
     /** Stops new host calls; a call already in flight leaves the ledger as it was. */
     [Symbol.dispose]() {
       disposed = true;
@@ -294,6 +304,16 @@ export function createCodingWorkerLane(options: {
     /** The caller offers this only to the desktop owner on a typed task. */
     bind(expected: DaemonToolScope, isCurrentRun: () => boolean): OperatorToolBinding | undefined {
       if (!offered) return;
+      if (
+        !offered.canSend &&
+        !database
+          .query(
+            "SELECT 1 FROM coding_worker_jobs WHERE session_id = ? AND thread_generation = ? AND thread_id IS NOT NULL LIMIT 1",
+          )
+          .get(expected.sessionId, expected.threadGeneration)
+      )
+        return;
+      const available = offered.canSend ? tools : managementTools;
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -302,7 +322,7 @@ export function createCodingWorkerLane(options: {
           : undefined;
       };
       return {
-        tools,
+        tools: available,
         invoke: (name, args, call) =>
           serial(() =>
             run(name, args, call).catch((error: unknown) => {
@@ -317,13 +337,14 @@ export function createCodingWorkerLane(options: {
         { toolCallId, signal }: { toolCallId: string; signal?: AbortSignal },
       ) {
         const active = () => !disposed && !signal?.aborted && isCurrentRun();
-        if (!active()) return denied("Tool binding is no longer active");
+        if (!active() || !available.some((tool) => tool.name === name))
+          return denied("Tool binding is no longer active");
         switch (name) {
           case "delegate_coding": {
             const input = schemas.delegate_coding.safeParse(args);
             if (!input.success) return denied("Invalid coding request");
             const current = await binding();
-            if (!current || !active()) return denied("Coding workers are unavailable");
+            if (!current?.canSend || !active()) return denied("Coding workers are unavailable");
             const jobId = randomUUID();
             const launchId = `overseer-worker:${jobId}`;
             database

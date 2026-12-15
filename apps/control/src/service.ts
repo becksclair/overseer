@@ -243,7 +243,7 @@ export type ControlServiceOptions = {
   googleContactsRead?: GoogleContactsReadBinding;
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
-  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">;
+  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2909,6 +2909,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = ledger.commitSessionReset(command);
             if (!result.duplicate) {
               try {
+                void options.codingWorkers?.afterReset(command.sessionId);
                 options.afterReset?.(command.sessionId);
               } catch (error) {
                 try {
