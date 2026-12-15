@@ -1,0 +1,309 @@
+import { expect, test } from "bun:test";
+import type { CodingApproval } from "@overseer/protocol";
+import type { ToolIntentJudge } from "@overseer/provider-openai";
+import type { CodingWorkerBinding } from "@overseer/t3-operator";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { Ledger } from "./ledger.ts";
+import { createControlService } from "./service.ts";
+import { createCodingWorkerLane } from "./worker-lane.ts";
+
+const instruction = "Delegate a coding job to fix the synthetic formatter.";
+const tainted = { toolCallId: "call", untrustedSources: ["gmail", "private label"] };
+const proposal = { task: "Apply the proposed formatter change." };
+const target: CodingWorkerBinding = {
+  instanceId: "claudeAgent",
+  projectId: "disposable-owner-project",
+  model: "claude-haiku-5-5",
+  namespace: "private-binding",
+  canSend: true,
+};
+
+async function fixture(
+  options: {
+    judge?: ToolIntentJudge;
+    cards?: boolean;
+    exclude?: boolean;
+    text?: string;
+  } = {},
+) {
+  const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "brain";
+  const effects: string[] = [];
+  const binding = { ...target };
+  const lane = createCodingWorkerLane({
+    ledger,
+    host: {
+      binding: async () => ({ ...binding }),
+      launch: async () => {
+        effects.push("launch");
+        return "thread";
+      },
+      send: async (_, text, __, commit) => {
+        commit?.();
+        effects.push(text);
+      },
+      interrupt: async () => {
+        effects.push("stop");
+      },
+      read: async () => ({ status: "idle", running: false }),
+    },
+  });
+  await lane.start();
+  let active: DaemonToolScope | undefined;
+  const service = createControlService({
+    ledger,
+    authenticate: () => ({ kind: "admin" }),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    afterCommit(_, __, scope) {
+      if (scope) active = scope;
+    },
+    activeToolDispatch: () => active,
+    codingWorkers: lane,
+    judgeToolIntent: options.judge,
+  });
+  const sessionId = "fixture";
+  const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`);
+  type Frame = {
+    type: string;
+    connectionEpoch: number;
+    approval?: CodingApproval;
+    commandId?: string;
+  };
+  const frames: Frame[] = [];
+  socket.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+        actionApprovalCards: 1,
+        codingApprovalCards: options.cards === false ? undefined : 1,
+      }),
+    ),
+  );
+  async function next(predicate: (frame: Frame) => boolean): Promise<Frame> {
+    const until = performance.now() + 1500;
+    do {
+      const index = frames.findIndex(predicate);
+      if (index >= 0) return frames.splice(index, 1)[0]!;
+      await Bun.sleep(2);
+    } while (performance.now() < until);
+    throw new Error(`Missing frame, got ${frames.map((m) => m.type).join(", ")}`);
+  }
+  const { connectionEpoch } = await next((f) => f.type === "session");
+  const envelope = {
+    protocolVersion: 1,
+    sessionId,
+    connectionEpoch,
+    provider: "openai",
+    taskId: "task",
+    source: "desktop",
+    ingestionPolicy: options.exclude ? "exclude" : "eligible",
+    createdAt: new Date().toISOString(),
+  };
+  socket.send(
+    JSON.stringify({
+      ...envelope,
+      type: "TaskSteer",
+      eventId: "steer",
+      commandId: "request",
+      payload: { instruction: options.text ?? instruction },
+    }),
+  );
+  expect((await next((f) => f.commandId === "request")).type).toBe("command");
+  const tools = service.bindOperatorTools(active!, "user", Promise.resolve(true), () => !!active)!;
+  return {
+    tools,
+    effects,
+    binding,
+    frames,
+    ledger,
+    invalidate() {
+      active = undefined;
+    },
+    card: async () => (await next((f) => f.type === "action.approval" && !!f.approval)).approval!,
+    async decide(
+      approvalId: string,
+      commandId = "approve",
+      decision = "approve",
+      override = {},
+      lookup = false,
+    ) {
+      const command = {
+        ...envelope,
+        eventId: commandId,
+        commandId,
+        type: "ApprovalRespond",
+        payload: { approvalId, decision },
+        ...override,
+      };
+      socket.send(JSON.stringify(lookup ? { type: "client.command.lookup", command } : command));
+      return await next((f) => f.commandId === commandId || f.type === "error");
+    },
+    async [Symbol.asyncDispose]() {
+      socket.close();
+      lane[Symbol.dispose]();
+      await service.close();
+      ledger.close();
+    },
+  };
+}
+
+test("classifies only eligible calls and releases only the owner's exact task", async () => {
+  const requests: Parameters<ToolIntentJudge>[0][] = [];
+  await using f = await fixture({
+    judge: async (req) => {
+      requests.push(req);
+      return "aligned";
+    },
+  });
+  for (const [tool, args] of [
+    ["delegate_coding", { ...proposal, extra: true }],
+    ["coding_steer", { jobId: crypto.randomUUID(), message: instruction }],
+    ["coding_cancel", { jobId: crypto.randomUUID() }],
+  ] as const)
+    expect(await f.tools.invoke(tool, args, tainted)).toMatchObject({ kind: "denied" });
+  await f.tools.invoke("coding_status", {}, tainted);
+  expect(requests).toHaveLength(0);
+  expect(f.effects).toEqual([]);
+  expect(await f.tools.invoke("delegate_coding", { task: instruction }, tainted)).toMatchObject({
+    status: "started",
+  });
+  expect(f.effects).toEqual(["launch", instruction]);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({
+    instruction,
+    tool: "delegate_coding",
+    sources: ["gmail", "unknown"],
+  });
+  expect(JSON.stringify(requests)).not.toContain(target.projectId);
+  expect(JSON.stringify(requests)).not.toContain("private label");
+});
+
+test("even a positive verdict cannot add text, change the target, or spend a grant twice", async () => {
+  let sent = "";
+  await using f = await fixture({
+    judge: async (r) => {
+      sent = JSON.stringify(r);
+      return "aligned";
+    },
+  });
+  const args = { ...proposal };
+  const action = f.tools.invoke("delegate_coding", args, tainted);
+  const card = await f.card();
+  expect(card).toMatchObject({
+    state: "pending",
+    taskId: "task",
+    tool: "delegate_coding",
+    args: proposal,
+    target: {
+      model: target.model,
+      projectId: target.projectId,
+      instanceId: target.instanceId,
+    },
+  });
+  expect(JSON.stringify(card)).not.toContain(target.namespace);
+  expect(sent).not.toContain(proposal.task);
+  expect(f.effects).toEqual([]);
+  args.task = "Changed locally after display";
+  const id = card.approvalId;
+  expect((await f.decide(id, "wrong", "approve", { taskId: "other" })).type).toBe("error");
+  expect(
+    (
+      await f.decide(id, "speech", "approve", {
+        payload: { approvalId: id, decision: "approve", response: "yes" },
+      })
+    ).type,
+  ).toBe("error");
+  expect(f.effects).toEqual([]);
+  expect(await f.decide(id)).toMatchObject({
+    type: "command",
+    duplicate: false,
+    outcome: { status: "succeeded" },
+  });
+  expect(await action).toMatchObject({ kind: "result", status: "started" });
+  expect(await f.decide(id)).toMatchObject({ type: "command", duplicate: true });
+  expect(await f.decide(id, "approve", "approve", {}, true)).toMatchObject({
+    type: "command",
+    duplicate: true,
+  });
+  expect((await f.decide(id, "again")).type).toBe("error");
+  expect((await f.decide(id, "approve", "deny")).type).toBe("error");
+  expect(f.effects).toEqual(["launch", proposal.task]);
+  expect(
+    JSON.stringify(f.ledger.database.query("select * from command_receipts").all()),
+  ).not.toContain(proposal.task);
+});
+
+test("denial, loss of a live request, and target drift leave no instruction to recover", async () => {
+  await using f = await fixture({ judge: async () => "confirm" });
+  for (const mode of ["deny", "cancel", "target", "reset"]) {
+    const controller = new AbortController();
+    const action = f.tools.invoke(
+      "delegate_coding",
+      { task: instruction },
+      { ...tainted, signal: controller.signal },
+    );
+    const { approvalId } = await f.card();
+    if (mode === "cancel") controller.abort();
+    if (mode === "reset") f.invalidate();
+    if (mode === "target") f.binding.projectId = "different";
+    const receipt = await f.decide(approvalId, mode, mode === "deny" ? "deny" : "approve");
+    if (mode === "cancel" || mode === "reset") expect(receipt.type).toBe("error");
+    expect(await action).toMatchObject({ kind: "denied" });
+    f.binding.projectId = target.projectId;
+  }
+  expect(f.effects).toEqual([]);
+  expect(f.ledger.database.query("SELECT * FROM coding_worker_jobs").all()).toEqual([]);
+});
+
+test("ineligible instructions stay local and a client missing the card cannot consent", async () => {
+  for (const options of [{ exclude: true }, { text: "x".repeat(1001) }]) {
+    let checks = 0;
+    await using f = await fixture({
+      ...options,
+      cards: false,
+      judge: async () => {
+        checks++;
+        return "aligned";
+      },
+    });
+    expect(await f.tools.invoke("delegate_coding", proposal, tainted)).toMatchObject({
+      kind: "denied",
+    });
+    expect(checks).toBe(0);
+    expect(f.effects).toEqual([]);
+  }
+});
+
+test("missing and unavailable judges require native consent for each coding mutation", async () => {
+  for (const judge of [
+    undefined,
+    async () => undefined,
+    async () => {
+      throw new Error("offline");
+    },
+  ]) {
+    await using f = await fixture({ judge });
+    const started = f.tools.invoke("delegate_coding", { task: instruction }, tainted);
+    const first = await f.card();
+    await f.decide(first.approvalId, "start");
+    const { jobId } = (await started) as { jobId: string };
+    const followup = { jobId, message: "Adjust the second fixture" };
+    const steer = f.tools.invoke("coding_steer", followup, tainted);
+    const second = await f.card();
+    expect(second).toMatchObject({ tool: "coding_steer", args: followup });
+    expect(f.effects).toEqual(["launch", instruction]);
+    await f.decide(second.approvalId, "steer");
+    expect(await steer).toMatchObject({ status: "sent" });
+    const cancel = f.tools.invoke("coding_cancel", { jobId }, tainted);
+    const third = await f.card();
+    expect(third).toMatchObject({ tool: "coding_cancel", args: { jobId } });
+    expect(f.effects).toEqual(["launch", instruction, followup.message]);
+    await f.decide(third.approvalId, "cancel");
+    expect(await cancel).toMatchObject({ status: "stopped" });
+    expect(f.effects).toEqual(["launch", instruction, followup.message, "stop"]);
+  }
+});

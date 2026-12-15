@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 
-export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action-approval.ts";
+export {
+  actionApprovalControlMessageSchema,
+  codingInstructionSchema,
+  isDaemonApprovalId,
+} from "./action-approval.ts";
 export type {
   ActionApproval,
   ActionApprovalControlMessage,

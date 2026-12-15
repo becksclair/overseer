@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DaemonDrafts,
+  draftRevisionHash,
   type DraftDelivery,
   type DraftEditCommand,
   type DraftRespondCommand,
@@ -107,6 +108,29 @@ function proposed(drafts: DaemonDrafts, body = message.body) {
 
 const decision = (drafts: DaemonDrafts, draft: DraftRevision) =>
   drafts.awaitDecision(draft.draftId, { isCurrent: () => true });
+
+test("an older ambiguous address is neither displayed, editable nor sent even with its original hash", async () => {
+  const { transport, calls } = fixtureTransport();
+  const { ledger, drafts } = open(transport);
+  try {
+    const revision = proposed(drafts);
+    const address = "one@example.invalid,two@example.invalid";
+    const old = { ...message, recipient: { ...message.recipient, address } };
+    const revisionHash = draftRevisionHash(transport.channel, old);
+    ledger.database
+      .query("UPDATE daemon_drafts SET revision_hash = ?, recipient_address = ? WHERE draft_id = ?")
+      .run(revisionHash, address, revision.draftId);
+    const legacy = { ...revision, revisionHash };
+    expect(drafts.currentCard(scope, scope)).toBeNull();
+    expect(() => drafts.edit(edit(legacy, "edited", "New body"), current)).toThrow();
+    expect(await drafts.respond(send(legacy, "sent"), current)).toMatchObject({
+      outcome: { status: "failed" },
+    });
+    expect(calls).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
 
 test("the owner's Send delivers the displayed revision exactly once", async () => {
   const { transport, calls } = fixtureTransport();

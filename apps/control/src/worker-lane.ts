@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { operatorUnavailableReason, type OperatorToolBinding } from "@overseer/operator-contract";
+import { codingInstructionSchema } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -9,6 +10,7 @@ import {
   type CodingWorkerTarget,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import type { CodingConsent } from "./coding-approvals.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
@@ -32,7 +34,7 @@ type JobRow = {
 /** What a send attempt established. */
 type Delivery = "sent" | "unconfirmed" | "refused" | "unknown" | "stale";
 
-const text = z.string().trim().min(1).max(8_000);
+const text = codingInstructionSchema.trim();
 const jobIdSchema = z.uuid();
 const schemas = {
   delegate_coding: z.strictObject({ task: text }),
@@ -40,6 +42,11 @@ const schemas = {
   coding_steer: z.strictObject({ jobId: jobIdSchema, message: text }),
   coding_cancel: z.strictObject({ jobId: jobIdSchema }),
 };
+const mutation = z.discriminatedUnion("tool", [
+  z.object({ tool: z.literal("delegate_coding"), args: schemas.delegate_coding }),
+  z.object({ tool: z.literal("coding_steer"), args: schemas.coding_steer }),
+  z.object({ tool: z.literal("coding_cancel"), args: schemas.coding_cancel }),
+]);
 const descriptions = {
   delegate_coding:
     "Start a full-access T3 Code job in the owner's configured project. It can run commands and change files beyond the project. Delegate only the owner's requested work and respect existing permissions for external actions. Returns a job id for this conversation.",
@@ -71,12 +78,22 @@ const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 const jobNamespace = ({ namespace, reasoningEffort }: CodingWorkerBinding) =>
   reasoningEffort === undefined ? namespace : JSON.stringify([namespace, reasoningEffort]);
 
+const jobTarget = (current: CodingWorkerBinding) => ({
+  namespace: jobNamespace(current),
+  project_id: current.projectId,
+  instance_id: current.instanceId,
+  model: current.model,
+});
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
-  job.stock_full_access === 1 &&
-  job.namespace === jobNamespace(current) &&
-  job.project_id === current.projectId &&
-  job.instance_id === current.instanceId &&
-  job.model === current.model;
+  job.stock_full_access === 1 && sameTarget(job, current);
+function sameTarget(expected: ReturnType<typeof jobTarget>, current: CodingWorkerBinding) {
+  return (
+    expected.namespace === jobNamespace(current) &&
+    expected.project_id === current.projectId &&
+    expected.instance_id === current.instanceId &&
+    expected.model === current.model
+  );
+}
 
 /** The owner opts in to one project and one provider instance and model, all or nothing. */
 export function codingWorkerTarget(
@@ -313,7 +330,11 @@ export function createCodingWorkerLane(options: {
     },
 
     /** The caller offers this only to the desktop owner on a typed task. */
-    bind(expected: DaemonToolScope, isCurrentRun: () => boolean): OperatorToolBinding | undefined {
+    bind(
+      expected: DaemonToolScope,
+      isCurrentRun: () => boolean,
+      consent?: CodingConsent,
+    ): OperatorToolBinding | undefined {
       if (!offered) return;
       if (
         !offered.canSend &&
@@ -325,6 +346,7 @@ export function createCodingWorkerLane(options: {
       )
         return;
       const available = offered.canSend ? tools : managementTools;
+      const target = jobTarget(offered);
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -334,13 +356,41 @@ export function createCodingWorkerLane(options: {
       };
       return {
         tools: available,
-        invoke: (name, args, call) =>
-          serial(() =>
-            run(name, args, call).catch((error: unknown) => {
-              if (error instanceof LaneClosed) return denied("Coding workers have shut down");
-              throw error;
-            }),
-          ),
+        async invoke(name, args, call) {
+          const sources = call.untrustedSources;
+          try {
+            if (sources?.length && name !== "coding_status") {
+              const action = mutation.safeParse({ tool: name, args });
+              if (!consent || !action.success || !available.some((tool) => tool.name === name))
+                return denied("Coding request is unavailable");
+              // Validate the owner, job and actual destination before involving Decisions or
+              // showing any card. Leave the serial queue free for Reset while awaiting consent.
+              const current = await serial(async () => {
+                if (disposed || call.signal?.aborted || !isCurrentRun()) return;
+                const job = "jobId" in action.data.args ? owned(action.data.args.jobId) : undefined;
+                if (name !== "delegate_coding" && (!job?.thread_id || job.state !== "open")) return;
+                const live = await binding();
+                if (
+                  !live ||
+                  live === "rejected" ||
+                  !sameTarget(target, live) ||
+                  (!live.canSend && name !== "coding_cancel") ||
+                  (job && !boundTo(job, live))
+                )
+                  return;
+                return live;
+              });
+              if (!current || !(await consent(action.data, current, sources, call.signal)))
+                return denied("Coding action was not authorized");
+              // Use the parsed snapshot that was shown, never a caller's mutable argument object.
+              args = action.data.args;
+            }
+            return await serial(() => run(name, args, call));
+          } catch (error) {
+            if (error instanceof LaneClosed) return denied("Coding workers have shut down");
+            throw error;
+          }
+        },
       };
       async function run(
         name: string,
@@ -355,7 +405,13 @@ export function createCodingWorkerLane(options: {
             const input = schemas.delegate_coding.safeParse(args);
             if (!input.success) return denied("Invalid coding request");
             const current = await binding();
-            if (!current || current === "rejected" || !current.canSend || !active())
+            if (
+              !current ||
+              current === "rejected" ||
+              !current.canSend ||
+              !sameTarget(target, current) ||
+              !active()
+            )
               return denied("Coding workers are unavailable");
             const jobId = randomUUID();
             const launchId = `overseer-worker:${jobId}`;

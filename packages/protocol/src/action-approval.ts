@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { approvalText, approvalLine } from "./approval-text.ts";
 
 export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
@@ -37,13 +38,13 @@ const codingApprovalId = z
     message: "Coding approval ID must end with a UUID",
   });
 
-const codingText = z.string().min(1).max(8_000);
+export const codingInstructionSchema = approvalText.max(8_000);
 
 const codingTarget = z.strictObject({
-  projectId: z.string().min(1),
-  instanceId: z.string().min(1),
-  model: z.string().min(1),
-  reasoningEffort: z.string().min(1).optional(),
+  projectId: approvalLine,
+  instanceId: approvalLine,
+  model: approvalLine,
+  reasoningEffort: approvalLine.optional(),
 });
 
 const codingApprovalBase = {
@@ -59,12 +60,12 @@ const codingApproval = z.discriminatedUnion("tool", [
   z.strictObject({
     ...codingApprovalBase,
     tool: z.literal("delegate_coding"),
-    args: z.strictObject({ task: codingText }),
+    args: z.strictObject({ task: codingInstructionSchema }),
   }),
   z.strictObject({
     ...codingApprovalBase,
     tool: z.literal("coding_steer"),
-    args: z.strictObject({ jobId: uuid, message: codingText }),
+    args: z.strictObject({ jobId: uuid, message: codingInstructionSchema }),
   }),
   z.strictObject({
     ...codingApprovalBase,

@@ -1,21 +1,10 @@
+import { approvalText as text, approvalLine as singleLine } from "./approval-text.ts";
 import { z } from "zod";
 
 const draftId = z.string().startsWith("daemon:draft:");
 const revision = z.number().int().positive();
 const revisionHash = z.string().regex(/^[0-9a-f]{64}$/u);
 
-// As on reminder cards, keep joiners for language and emoji, but reject hidden
-// formatting, blank fillers and unrenderable text. Bodies also allow tabs and newlines.
-const hiddenText =
-  /(?![\t\r\n\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034F\u115F\u1160\u3164\uFFA0]/u;
-const text = z
-  .string()
-  .min(1)
-  .refine((value) => /[^\s\p{Default_Ignorable_Code_Point}]/u.test(value), "Enter visible text.")
-  .refine((value) => !hiddenText.test(value), "Remove hidden control or formatting characters.");
-const singleLine = text
-  .refine((value) => !/[\t\r\n\p{Zl}\p{Zp}]/u.test(value), "Use one line without tabs.")
-  .refine((value) => value === value.trim(), "Remove leading or trailing spaces.");
 const editableFields = {
   subject: singleLine.max(500).optional(),
   body: text.max(20_000),

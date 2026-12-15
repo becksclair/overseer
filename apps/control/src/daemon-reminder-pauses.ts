@@ -26,6 +26,7 @@ export const pauseReminderTool = {
     "changes until the owner presses Pause on a card showing that exact reminder and schedule; " +
     "the result reports what happened.",
   inputSchema: z.strictObject({ reminderId: z.uuid() }),
+  validateRawArguments: true,
 } as const;
 
 /** Offered only to a desktop Brain owner whose client shows reminder move cards. */

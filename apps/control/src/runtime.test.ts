@@ -9146,7 +9146,7 @@ test("the first operator tool call waits for its own foreground admission", asyn
   const original = await Inbox.open(url, { "x-client-id": "first-tool-owner" });
   const replacement = await Inbox.open(url, { "x-client-id": "next-tool-owner" });
   const sessionId = "foreground-tools";
-  const session = { sessionId, provider: "openai", owner: "desktop" };
+  const session = { sessionId, provider: "openai", owner: "desktop", actionApprovalCards: 1 };
   const toolCall = { toolCallId: "provider-call" };
   try {
     const rule = runtime.watchRules.addRule({ name: "Fixture watch", action: "badge" });

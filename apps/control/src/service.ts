@@ -66,6 +66,8 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { WatchRulesBroker } from "./watch-rules.ts";
+import type { ToolIntentJudge } from "@overseer/provider-openai";
+import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
@@ -145,6 +147,7 @@ type SocketData = {
   intentActions?: boolean;
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
+  codingApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -244,6 +247,7 @@ export type ControlServiceOptions = {
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
+  judgeToolIntent?: ToolIntentJudge;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -676,6 +680,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     if (ownsLedger) ledger.close();
     throw error;
   }
+  const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderCreates = new DaemonReminderCreates(ledger);
@@ -838,7 +843,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           type: "action.approval",
           sessionId,
           connectionEpoch: epoch,
-          approval: owner ? daemonTools.currentCard(owner, scope) : null,
+          approval:
+            (socket.data.codingApprovalCards && scope
+              ? codingApprovals.currentCard(scope)
+              : undefined) ?? (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -892,6 +900,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     trigger: DaemonToolTrigger,
     expectedScope?: DaemonToolScope,
   ) {
+    const ownerShowsActions = () =>
+      targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards === true;
     const binding = daemonTools.bind(
       trigger,
       () => {
@@ -901,8 +911,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
       expectedScope,
     );
     return {
-      tools: binding.tools,
+      tools: ownerShowsActions()
+        ? binding.tools
+        : binding.tools.filter(({ name }) => name !== "remove_watch_rule"),
       invoke(name: string, args: unknown) {
+        if (name === "remove_watch_rule" && !ownerShowsActions())
+          return { kind: "denied", reason: "The owner cannot review this action" } as const;
         const result = binding.invoke(name, args);
         if (name === "remove_watch_rule") {
           const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
@@ -2537,6 +2551,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.provider === "openai" && !!voiceCallId,
             );
             data.actionApprovalCards = value.actionApprovalCards === 1;
+            data.codingApprovalCards =
+              data.actionApprovalCards &&
+              init.owner === "desktop" &&
+              data.principal.kind === "admin" &&
+              value.codingApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -2753,6 +2772,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (command.sessionId !== data.sessionId) throw new Error("Session mismatch");
           if (command.source !== data.owner)
             throw new Error("Command source does not match client");
+          if (
+            command.type === "ApprovalRespond" &&
+            isDaemonApprovalId(command.payload.approvalId) &&
+            command.payload.response !== undefined
+          )
+            throw new Error("Use the native action card");
           if (command.type === "DraftRespond" || command.type === "DraftEdit") {
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
@@ -2864,8 +2889,30 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (
             command.type === "ApprovalRespond" &&
+            command.payload.approvalId.startsWith(codingApprovalPrefix)
+          ) {
+            if (
+              !data.epoch ||
+              !data.codingApprovalCards ||
+              !hasDesktopBrainOwner(command.sessionId) ||
+              !daemonToolOwner(command.sessionId, socket)
+            )
+              throw new Error("Coding approval is outside the current owner");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            const result = codingApprovals.respond(
+              command,
+              daemonToolScope(command.sessionId, socket),
+              lookup,
+            );
+            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            return;
+          }
+          if (
+            command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
           ) {
+            if (!data.actionApprovalCards && !lookup)
+              throw new Error("No action card is available");
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
             const owner = daemonToolOwner(command.sessionId, socket);
@@ -3088,6 +3135,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 "Propose a message for the owner to review. Nothing is sent until the owner " +
                 "presses Send on the exact draft shown; the result reports what happened.",
               inputSchema: draftMessageSchema,
+              validateRawArguments: true as const,
             }
           : undefined;
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
@@ -3124,7 +3172,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
-            options.codingWorkers?.bind(expected, desktopBrainCurrent),
+            options.codingWorkers?.bind(
+              expected,
+              desktopBrainCurrent,
+              codingApprovals.bind(
+                expected,
+                desktopBrainCurrent,
+                () =>
+                  targetFor(ledger.actionSession(sessionId), false)?.socket?.data
+                    .codingApprovalCards === true &&
+                  daemonTools.currentCard(expected, expected)?.state !== "pending",
+                refreshCards,
+              ),
+            ),
           ]
         : [];
       const offered = options.portableRead?.bind({ isCurrent });
@@ -3148,10 +3208,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       )
         ? undefined
         : offered;
-      const refreshCards = () => {
+      function refreshCards() {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
-      };
+      }
       return {
         tools: [
           ...binding.tools,
@@ -3311,6 +3371,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
               : result;
           }
+          if (name === "remove_watch_rule" && codingApprovals.currentCard(expected)) return denied;
           const result = binding.invoke(name, args);
           if (result.kind !== "approval-required") return result;
           // The call stays open until the owner decides, so the model reports the actual outcome.
@@ -3490,6 +3551,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      codingApprovals.close();
       reminders.stop();
       await routines.stop();
       options.t3Watcher?.stop();

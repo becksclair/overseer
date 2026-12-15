@@ -7,6 +7,7 @@ import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
 import {
   createAnswerPicker,
   createTandemPicker,
+  createToolIntentJudge,
   createBackgroundJudge,
   createNarrationJudge,
   createRegisterJudge,
@@ -314,7 +315,9 @@ async function startDaemon(
     console.error("Hindsight configuration", message),
   );
   const codingTarget = codingWorkerTarget(process.env, () =>
-    console.error("Coding workers need OVERSEER_CODING_PROJECT_ID, _INSTANCE_ID and _MODEL"),
+    console.error(
+      "Coding workers need OVERSEER_CODING_PROJECT_ID, _INSTANCE_ID and _MODEL. Omit OVERSEER_CODING_REASONING_EFFORT or set it to high.",
+    ),
   );
   const codingWorkers =
     codingTarget &&
@@ -408,6 +411,14 @@ async function startDaemon(
     apiKey: openAiApiKey,
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
   };
+  const judgeToolIntent =
+    codingWorkers && process.env.OVERSEER_TOOL_INTENT_DECISIONS === "1"
+      ? createToolIntentJudge(decisions)
+      : undefined;
+  if (judgeToolIntent)
+    console.log(
+      "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
+    );
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
     async onFunctionCall(call) {
@@ -535,6 +546,7 @@ async function startDaemon(
     googleDriveRead,
     gmailLabelRead,
     codingWorkers,
+    judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
       ledger.database,
