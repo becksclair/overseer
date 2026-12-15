@@ -506,6 +506,7 @@ async function inputGrant(live: Live): Promise<Live | undefined> {
   const epoch = input.speechEpoch();
   return {
     signal: live.signal,
+    input,
     isCurrent: () => live.isCurrent() && input.dispatchable() && input.speechEpoch() === epoch,
   };
 }

@@ -69,6 +69,12 @@ const voiceTypes = new Set([
   "session.paused",
   "session.resumed",
   "overseer.farewell.ended",
+  "overseer.desktop-speech.start.heard",
+  "overseer.desktop-speech.start.sent",
+  "overseer.desktop-speech.start.refused",
+  "overseer.desktop-speech.end.heard",
+  "overseer.desktop-speech.end.sent",
+  "overseer.desktop-speech.end.refused",
   "error",
 ]);
 
@@ -460,7 +466,13 @@ export function buildDesktopTimeline(input: Input) {
     if (event.kind === "failure" || ["failed", "blocked", "mismatch"].includes(event.status ?? ""))
       failures.add(event.kind + "-" + (event.status ?? "reported"));
     // Speech and routing precede admission. They belong on the timeline even when no run starts.
-    if (event.kind === "usage" || event.kind === "route" || event.kind === "hold") continue;
+    if (
+      event.kind === "usage" ||
+      event.kind === "route" ||
+      event.kind === "hold" ||
+      event.kind === "edge"
+    )
+      continue;
     if (!event.id) {
       missing.add("correlation-id");
       continue;

@@ -281,7 +281,19 @@ export function bindDesktop(
       const result = await native.invoke(name, args, {
         signal,
         isCurrent: current,
-        input: { ready, dispatchable: run.dispatchable, speechEpoch: run.speechEpoch },
+        input: {
+          ready,
+          dispatchable: run.dispatchable,
+          speechEpoch: run.speechEpoch,
+          onInputCheck: (allowed) =>
+            desktopTelemetry({
+              kind: "input_check",
+              id,
+              stepId,
+              operation,
+              status: allowed ? "ok" : "cancelled",
+            }),
+        },
       });
       // Reserve the read while the native capture is pending. A refusal with
       // no frame (e.g. ambiguous app) may be resolved using the returned IDs.

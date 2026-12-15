@@ -17,8 +17,22 @@ import {
 export type Live = {
   signal: AbortSignal;
   isCurrent: () => boolean;
-  input?: { ready: () => Promise<boolean>; dispatchable: () => boolean; speechEpoch: () => number };
+  input?: {
+    ready: () => Promise<boolean>;
+    dispatchable: () => boolean;
+    speechEpoch: () => number;
+    onInputCheck?: (allowed: boolean) => void;
+  };
 };
+// This is permission to write on the connected socket, not proof the Mac acted.
+// Schedule diagnostics after the synchronous write so logging cannot delay an input.
+function checkInput(stop: AbortSignal, live: Live) {
+  const allowed = !stop.aborted && live.isCurrent();
+  const checked = live.input?.onInputCheck;
+  if (checked) queueMicrotask(() => checked(allowed));
+  return allowed;
+}
+
 export type SkyWindow = {
   pid: number;
   windowId: number;
@@ -308,9 +322,9 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     target: SkyWindow,
     shot: Pick<SkyShot, "appshotId" | "snapshotId">,
     operation: MacOperation,
-    { signal, isCurrent }: Live,
+    live: Live,
   ): Promise<SkyOutcome> {
-    const stop = AbortSignal.any([signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
+    const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
     const sentContext = context(shot.appshotId);
     let sent = false;
     let response: unknown;
@@ -326,7 +340,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
           post_action_sleep_ms: SETTLE_MS,
         },
         stop,
-        () => (sent = !stop.aborted && isCurrent()),
+        () => (sent = checkInput(stop, live)),
       );
     } catch {
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
@@ -350,14 +364,14 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
    * Requests the 0.12.11 service finishes even when its caller leaves. The caller still stops
    * waiting at once; the answer is read later, only to remove the copy it may name.
    */
-  async function detached(request: object, { signal, isCurrent }: Live): Promise<SkyOutcome> {
-    const stop = AbortSignal.any([signal, AbortSignal.timeout(DETACHED_TIMEOUT_MS)]);
+  async function detached(request: object, live: Live): Promise<SkyOutcome> {
+    const stop = AbortSignal.any([live.signal, AbortSignal.timeout(DETACHED_TIMEOUT_MS)]);
     let sent = false;
     const answer = exchange(
       socketPath,
       request,
       AbortSignal.timeout(LATE_ANSWER_MS),
-      () => (sent = !stop.aborted && isCurrent()),
+      () => (sent = checkInput(stop, live)),
       MAX_TREE_BYTES,
     );
     const cleaned = answer.then(async (response) => {

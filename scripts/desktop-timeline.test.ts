@@ -59,6 +59,7 @@ const trace = [
 
 test("speech holds and routing decisions have their own timeline without fabricating a work item", () => {
   const edges = [
+    line(1125, "edge", "ok", { id: undefined, operation: "start" }),
     line(1130, "hold", undefined, { id: undefined, operation: "start" }),
     line(1140, "route", undefined, { id: undefined, operation: "uncertain" }),
     line(1220, "route", undefined, { id: undefined, operation: "action" }),
@@ -72,6 +73,11 @@ test("speech holds and routing decisions have their own timeline without fabrica
   });
   expect(result.missing).toEqual([]);
   expect(result.work).toHaveLength(1);
+  expect(result.timeline.find((e) => e.kind === "edge")).toMatchObject({
+    operation: "start",
+    status: "ok",
+    videoMs: 225,
+  });
   const routes = result.timeline.filter((e) => e.kind === "route" || e.kind === "hold");
   expect(routes.map((e) => [e.source === "control" && e.operation, e.videoMs])).toEqual([
     ["start", 230],

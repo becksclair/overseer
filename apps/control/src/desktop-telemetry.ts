@@ -16,6 +16,8 @@ import type { DesktopRouteReason } from "@overseer/provider-openai";
 const kinds = [
   "route",
   "hold",
+  "edge",
+  "input_check",
   "request",
   "decision",
   "capture",
@@ -57,6 +59,7 @@ const routes = new Set<string>(
     expired: true,
   } satisfies Record<DesktopRouteReason, true>),
 );
+const edges = new Set(["start", "end"]);
 const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
   `observe capture screenshot list_windows focus_window read click double_click right_click drag
@@ -111,7 +114,14 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
     return;
   const safe: DesktopEvent = { kind: event.kind, status: event.status };
   const operation = event.operation ?? "";
-  const allowed = event.kind === "route" ? routes : event.kind === "hold" ? holds : operations;
+  const allowed =
+    event.kind === "route"
+      ? routes
+      : event.kind === "hold"
+        ? holds
+        : event.kind === "edge"
+          ? edges
+          : operations;
   if (allowed.has(operation) || (event.kind === "failure" && rejections.has(operation)))
     safe.operation = operation;
   for (const key of ["id", "stepId"] as const) {

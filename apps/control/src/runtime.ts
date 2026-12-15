@@ -3327,8 +3327,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         )
           return;
         const ids = { voiceSessionId: owner.sessionId, providerSessionId: c.providerSessionId };
-        if (phase === "start") options.openAiRealtime?.desktopSpeechStarted?.(ids);
-        else options.openAiRealtime?.desktopSpeechEnded?.(ids);
+        const accepted =
+          phase === "start"
+            ? options.openAiRealtime?.desktopSpeechStarted?.(ids)
+            : options.openAiRealtime?.desktopSpeechEnded?.(ids);
+        desktopTelemetry({ kind: "edge", operation: phase, status: accepted ? "ok" : "cancelled" });
       },
       snapshots,
       watchRules,

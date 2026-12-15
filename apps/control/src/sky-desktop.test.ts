@@ -722,6 +722,32 @@ describe("uncertain outcomes and cancellation", () => {
     },
   );
 
+  test.each([true, false])(
+    "the final native write check is dated independently from starting a tool (allowed %p)",
+    async (allowed) => {
+      const { id } = await observe();
+      const checks: boolean[] = [];
+      await desktop.invoke(
+        "desktop_press_key",
+        { observation: id, key: "return" },
+        {
+          signal: new AbortController().signal,
+          isCurrent: () => true,
+          input: {
+            ready: async () => true,
+            speechEpoch: () => 0,
+            dispatchable: () => allowed,
+            onInputCheck(ok) {
+              checks.push(ok);
+            },
+          },
+        },
+      );
+      expect(checks).toEqual([allowed]);
+      expect(service.actions()).toHaveLength(allowed ? 1 : 0);
+    },
+  );
+
   test.each(["resume", "stop", "changed", "failed refresh"])(
     "speech pauses a multi-stroke input at the next stroke (%s)",
     async (choice) => {
