@@ -700,9 +700,11 @@ function binding(sessionId: string, opencodeSessionId = "operator-session") {
 async function androidVoiceFixture(
   gateway = new FakeOpenAiRealtime(),
   operator = new FakeOperator(),
+  ledgerPath?: string,
 ) {
   const manager = managerFor(operator);
   const runtime = await createOperatorRuntime({
+    ledgerPath,
     operators: manager,
     openAiRealtime: gateway,
     authenticate: (request) => ({
@@ -715,7 +717,11 @@ async function androidVoiceFixture(
 
 function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorRuntime>>) {
   let socket: Inbox | undefined;
-  const control = async (type: "start" | "resume", voiceCallId?: string) => {
+  const control = async (
+    type: "start" | "resume",
+    voiceCallId?: string,
+    callDevice?: { kind: "phone" | "watch"; name?: string },
+  ) => {
     socket?.socket.close();
     socket = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     socket.socket.send(
@@ -725,6 +731,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
         owner: "android",
         provider: "openai",
         voiceCallId,
+        callDevice,
       }),
     );
     return Number((await socket.type("session")).connectionEpoch);
@@ -1963,7 +1970,9 @@ describe("operator runtime", () => {
             sessionId: "voice-1",
             provider: "openai",
             owner: "desktop",
-            ...(isMac ? { desktopMapActions: 1 } : {}),
+            ...(isMac
+              ? { desktopMapActions: 1, callDevice: { kind: "desktop", name: "Studio Mac" } }
+              : {}),
           }),
         );
         const session = await inbox.type("session");
@@ -1981,6 +1990,11 @@ describe("operator runtime", () => {
         });
         expect(openAiRealtime.created).toHaveLength(1);
         expect(openAiRealtime.created[0]).toMatchObject({ dcid: 4 });
+        if (isMac) expect(openAiRealtime.created[0]).toHaveProperty("callDevice.kind", "desktop");
+        if (isMac)
+          expect(openAiRealtime.created[0]!.persona.effectiveLiveInstructions).toContain(
+            '"Studio Mac"',
+          );
         expect(openAiRealtime.created[0]!.persona).toEqual({
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
@@ -2218,6 +2232,108 @@ describe("operator runtime", () => {
       const nextEpoch = await control("resume", crypto.randomUUID());
       expect((await call("DELETE", nextEpoch, previousCall)).ok).toBeFalse();
       expect(gateway.closedCalls).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a watch label without a logical Android call cannot enable wrist behavior", async () => {
+    const { control, call, gateway, close } = await androidVoiceFixture();
+    try {
+      const epoch = await control("start", undefined, { kind: "watch", name: "Unexpected watch" });
+      expect((await call("POST", epoch)).ok).toBeTrue();
+      expect(gateway.created[0]).not.toHaveProperty("callDevice");
+      expect(gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "Unexpected watch",
+      );
+    } finally {
+      await close();
+    }
+  });
+
+  test("watch audio stays on its logical call across a phone resume and expires on hangup", async () => {
+    const { control, call, operator, gateway, runtime, close } = await androidVoiceFixture();
+    const watch = { kind: "watch", name: "Galaxy Watch" } as const;
+    const phone = { kind: "phone", name: "Galaxy Phone" } as const;
+    try {
+      const wristId = crypto.randomUUID();
+      const start = await control("start", wristId, watch);
+      const resumed = await control("resume", wristId, phone);
+      expect(resumed).toBeGreaterThan(start);
+      expect((await call("POST", resumed, wristId)).ok).toBeTrue();
+      expect(gateway.created[0]).toHaveProperty("callDevice", watch);
+      const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
+      expect(instructions).toContain("Wear OS watch");
+      expect(instructions).toContain('"Galaxy Watch"');
+      expect(instructions).toContain("answer directly with the kind and reported name");
+      expect(instructions).toContain("put it in the shared chat");
+      await control("resume", wristId);
+      runtime.recordVoiceTurn({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "assistant",
+        text: "You're on your Galaxy Watch.",
+        startMs: 1000,
+      });
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "wrist-result",
+        name: "delegate_to_operator",
+        instruction: "Compare the shoes and show me the pictures.",
+      });
+      expect(operator.actions[0]).toMatchObject({
+        kind: "prompt",
+        deviceContext: expect.stringContaining('"Galaxy Watch"'),
+      });
+      expect((await call("DELETE", resumed + 1, wristId)).ok).toBeTrue();
+      const phoneId = crypto.randomUUID();
+      const next = await control("resume", phoneId, phone);
+      expect((await call("POST", next, phoneId)).ok).toBeTrue();
+      expect(gateway.created[1]).toHaveProperty("isMediaReconnect", false);
+      expect(gateway.created[1]).toHaveProperty("callDevice", phone);
+      expect(gateway.created[1]!.contextSnapshot.dialogue).toContainEqual(
+        expect.objectContaining({ text: "You're on your Galaxy Watch." }),
+      );
+      const ordinary = gateway.created[1]!.persona.effectiveLiveInstructions;
+      expect(ordinary).toContain("Android phone");
+      expect(ordinary).toContain('"Galaxy Phone"');
+      expect(ordinary).not.toContain("speaking through their watch");
+      expect(JSON.stringify(gateway.created[1]!.contextSnapshot)).not.toContain("callDevice");
+      expect((await call("DELETE", next, phoneId, { reason: "media-recovery" })).ok).toBeTrue();
+      expect((await call("POST", next, phoneId)).ok).toBeTrue();
+      expect(gateway.created[2]).toHaveProperty("isMediaReconnect", true);
+      expect(gateway.created[2]!.persona.effectiveLiveInstructions).toContain('"Galaxy Phone"');
+    } finally {
+      await close();
+    }
+  });
+
+  test("explicit Android media recovery after daemon restart keeps the conversation live", async () => {
+    const path = runtimeDatabasePath();
+    const id = crypto.randomUUID();
+    const first = await androidVoiceFixture(undefined, undefined, path);
+    try {
+      const epoch = await first.control("start", id);
+      expect((await first.call("POST", epoch, id)).ok).toBeTrue();
+      first.runtime.recordVoiceTurn({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        role: "user",
+        text: "Still with me?",
+        startMs: 1000,
+      });
+    } finally {
+      await first.close();
+    }
+
+    const { control, call, gateway, close } = await androidVoiceFixture(undefined, undefined, path);
+    try {
+      const epoch = await control("resume", id);
+      expect((await call("DELETE", epoch, id, { reason: "media-recovery" })).ok).toBeTrue();
+      expect((await call("POST", epoch, id)).ok).toBeTrue();
+      expect(gateway.created[0]!.contextSnapshot.dialogue[0]?.text).toBe("Still with me?");
+      expect(gateway.created[0]).toHaveProperty("isMediaReconnect", true);
     } finally {
       await close();
     }

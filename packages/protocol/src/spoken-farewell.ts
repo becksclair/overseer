@@ -1,6 +1,6 @@
 // Match direct signoffs, including greetings exchanged after a short thank-you.
 const signoff =
-  /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:talk to|see|catch) (?:you|ya) later|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u;
+  /^(?:good\s?bye|bye(?: bye)?(?: for now)?|(?:i ll )?(?:(?:speak to|talk to|see|catch) (?:you|ya) (?:soon|later)|see (?:ya|you))|that (?:s|is) (?:it|all) for now|that will be all for now|i (?:have|need) to go|i ve got to go|gotta go)\b/u;
 const courtesy =
   /^(?:okay|ok|all right|alright|well|yeah|yes|uh|um|oh|kate|babe|please|(?:thanks|thank you)(?: again| so much| a lot| for (?:the|your) help)?|take care|have a (?:good|great|nice) (?:day|night))\b/u;
 const decline = /^(?:nope|nah|no|i m good)\b/u;
@@ -36,7 +36,7 @@ function closingKind(text: string, afterWrapUp = false): ClosingKind | undefined
 function closingPhrases(text: string, afterWrapUp: boolean): ClosingKind | undefined {
   let rest = text
     .toLowerCase()
-    .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*\]/gu, " ")
+    .replace(/\[(?:chuckles?|laughs?|laughter|sighs?)\s*(?:\]|$)/gu, " ")
     .replace(/\b[a-z][-–]\s+/gu, " ")
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim()
@@ -69,6 +69,7 @@ export class SpokenFarewell {
   #closed = false;
   #closing?: ClosingKind;
   #answeredWrapUp = false;
+  #returningGoodbye = false;
   #timer?: ReturnType<typeof setTimeout>;
 
   constructor(
@@ -158,6 +159,7 @@ export class SpokenFarewell {
   }
 
   #hasGoodbyeReply() {
+    if (!this.#reply.trim()) return this.#returningGoodbye && this.#closing === "signoff";
     return goodbyeInReply.test(this.#reply) && !this.#reply.includes("?");
   }
 
@@ -175,7 +177,11 @@ export class SpokenFarewell {
   #startTurn(awaitingRelease = false) {
     const wrapUp = /\banything else\b[^?.!]{0,75}\?\s*$/iu.test(this.#reply);
     const reply = this.#unconfirmedReply;
+    // A caller may answer our goodbye with one more "Bye" before playback drains.
+    // Only another complete signoff may use the previous turn's reply.
+    const returningGoodbye = this.pending && this.#hasGoodbyeReply();
     this.reset();
+    this.#returningGoodbye = returningGoodbye;
     if (awaitingRelease) {
       this.#turnPhase = "awaiting-release";
       this.#unconfirmedReply = reply;
@@ -205,6 +211,7 @@ export class SpokenFarewell {
     this.#lastAudible = 0;
     this.#closing = undefined;
     this.#answeredWrapUp = false;
+    this.#returningGoodbye = false;
   }
 
   close() {

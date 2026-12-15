@@ -7,18 +7,22 @@ import android.os.PowerManager;
 import android.util.Log;
 import com.google.android.gms.tasks.Task;
 import com.google.android.gms.tasks.Tasks;
+import com.google.android.gms.wearable.Node;
 import com.google.android.gms.wearable.Wearable;
 import com.google.android.gms.wearable.WearableListenerService;
 import com.heliasar.overseer.wear.WearProtocol;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -189,6 +193,7 @@ public final class WearPhoneService extends WearableListenerService {
     private static JSONObject offer(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
                                     String session, String call, String sdp) throws Exception {
         if (!SecureCredentialPlugin.isValidOpenAiSdp(sdp)) throw new WristError("Invalid watch audio offer.");
+        Task<List<Node>> nodes = Wearable.getNodeClient(c).getConnectedNodes();
         JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
         if (!available(item) || !session.equals(item.getString("sessionId")))
             throw new WristError("This thread is unavailable for OpenAI voice.");
@@ -207,7 +212,7 @@ public final class WearPhoneService extends WearableListenerService {
             negotiatingSession = session;
             if (!SecureCredentialPlugin.pauseForWatch(session))
                 throw new WristError("Finish the call or connection on your phone first.");
-            control = new Bootstrap(c, device, opening, item.getInt("lastSequence"));
+            control = new Bootstrap(c, device, opening, item.getInt("lastSequence"), watchName(nodes, node));
             int epoch = control.establish();
             live = new WearCallBinding(node, session, call, epoch);
             save(c, live);
@@ -232,6 +237,16 @@ public final class WearPhoneService extends WearableListenerService {
             negotiatingSession = null;
             SecureCredentialPlugin.resumeAfterWatch();
         }
+    }
+
+    private static String watchName(Task<List<Node>> nodes, String nodeId) throws InterruptedException {
+        try {
+            for (Node peer : Tasks.await(nodes, 250, TimeUnit.MILLISECONDS))
+                if (nodeId.equals(peer.getId())) return peer.getDisplayName();
+        } catch (CancellationException | ExecutionException | TimeoutException ignored) {
+            // Discovery runs alongside session lookup. A missing label must not hold up the call.
+        }
+        return null;
     }
 
     private static JSONObject end(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
@@ -362,18 +377,20 @@ public final class WearPhoneService extends WearableListenerService {
         private final SecureCredentialPlugin.DeviceConfig device;
         private final String session;
         private final String call;
+        private final String watchName;
         private final int cursor;
         private final CountDownLatch gate = new CountDownLatch(1);
         private WebSocket socket;
         private int epoch;
         private boolean ready;
 
-        Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, int cursor) {
+        Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, int cursor, String watchName) {
             context = c;
             device = d;
             session = fence.session();
             call = fence.call();
             this.cursor = cursor;
+            this.watchName = watchName;
         }
 
         int establish() throws Exception {
@@ -389,6 +406,7 @@ public final class WearPhoneService extends WearableListenerService {
         @Override public void onOpen(WebSocket ws, Response response) {
             try {
                 ws.send(new JSONObject().put("type", "resume").put("provider", "openai").put("owner", "android")
+                    .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName))
                     .put("voiceCallId", call).put("sessionId", session).put("afterSequence", cursor).toString());
             } catch (JSONException e) {
                 gate.countDown();

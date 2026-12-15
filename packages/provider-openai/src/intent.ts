@@ -68,7 +68,7 @@ const ACTIVE_CHOICES = [
   {
     value: "none",
     description:
-      "Small talk, a backchannel, or a question the assistant can answer without the computer",
+      "Small talk, a backchannel, or a question the assistant can answer without the computer, including a question solely about the kind or name of the device this call comes from",
   },
 ];
 const NEW_WORK =
@@ -91,7 +91,7 @@ const IDLE_CHOICES = [
   {
     value: "none",
     description:
-      "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
+      "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
   },
 ];
 

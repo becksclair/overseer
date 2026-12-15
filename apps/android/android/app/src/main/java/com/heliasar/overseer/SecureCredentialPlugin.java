@@ -18,6 +18,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.speech.tts.TextToSpeech;
@@ -1361,27 +1362,22 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    private String phoneName() {
+        String name = null;
+        try {
+            name = Settings.Global.getString(getContext().getContentResolver(), Settings.Global.DEVICE_NAME);
+        } catch (SecurityException ignored) {
+            // A device policy can restrict access to the user-configured name.
+        }
+        return name == null || name.trim().isEmpty() ? Build.MODEL : name;
+    }
+
     private void openSocket(String mode, PluginCall call) {
         ControlResume target = resume;
         target.beginAttempt();
         final long generation = beginControlConnection(call);
         try {
-            JSONObject bootstrap = new JSONObject();
-            bootstrap.put("type", mode);
-            bootstrap.put("sessionId", target.sessionId);
-            bootstrap.put("provider", target.provider);
-            bootstrap.put("owner", "android");
-            bootstrap.put("actionApprovalCards", 1);
-            bootstrap.put("draftCards", 1);
-            bootstrap.put("phoneActions", 1);
-            bootstrap.put("intentActions", 1);
-            bootstrap.put("callLocality", 1);
-            bootstrap.put("afterSequence", target.sequence);
-            // A text-only resume may advance the same daemon epoch while the watch owns the audio.
-            WearCallBinding wrist = WearPhoneService.binding(getContext());
-            if (target.voiceCallId != null) bootstrap.put("voiceCallId", target.voiceCallId);
-            else if (wrist != null && wrist.session().equals(target.sessionId)) bootstrap.put("voiceCallId", wrist.call());
-            else if ("gemini".equals(target.provider)) bootstrap.put("voiceCallId", JSONObject.NULL);
+            JSONObject bootstrap = target.bootstrap(mode, phoneName(), WearPhoneService.binding(getContext()));
             WebSocket opened = Clients.CONTROL.newWebSocket(controlRequest, new WebSocketListener() {
                 private boolean refused;
 

@@ -12,6 +12,9 @@ test.each([
   "Bye.",
   "Okay, thanks Kate. That’s it for now.",
   "Talk to you later!",
+  "I’ll let you know. Thanks, Kate. I’ll speak to you soon.",
+  "See ya.",
+  "See you.",
   "Thanks, goodbye.",
   "No, that’s it for now.",
   "Nope, bye.",
@@ -55,7 +58,10 @@ test.each([
   "Bye for now is the song title.",
   "That's it for now on the release. What’s next?",
   "Write this down. Thanks. Bye.",
+  "Tell Jo that I’ll speak to you soon. Thanks, Kate. See ya.",
   "Thanks!",
+  "See you at the cafe.",
+  "See you. Wait, one more thing.",
   "No, don’t say bye yet.",
   "That’s it for now?",
   "Hang up the picture.",
@@ -69,6 +75,15 @@ test.each([
   call.hear("assistant", "You can say goodbye.");
   jest.advanceTimersByTime(6000);
   expect(call.pending).toBe(false);
+});
+
+test("a trailing incomplete Live sound cue does not swallow a reciprocal goodbye", () => {
+  let ended = 0;
+  const call = new SpokenFarewell(() => ended++);
+  call.hear("user", "Thanks. Kate. See you. [chuckle");
+  call.hear("assistant", "Bye, Bex.");
+  jest.advanceTimersByTime(2000);
+  expect(ended).toBe(1);
 });
 
 test("new speech, interruption or teardown disarms a pending goodbye", () => {
@@ -118,6 +133,37 @@ test.each(["released turn", "audio timestamps"])(
     call.hear("assistant", "Goodbye!");
     jest.advanceTimersByTime(2000);
     expect(ended).toBe(1);
+  },
+);
+
+test.each([
+  [" See ya.", "", 1],
+  [" See ya. Wait, which pair was cheaper?", "", 0],
+  [" See ya.", "Wait, which pair did you want?", 0],
+] as const)(
+  "late closing words after a reciprocal goodbye: %s / %s",
+  (lastTurn, reply, expected) => {
+    let ended = 0;
+    let playing = true;
+    const call = new SpokenFarewell(
+      () => ended++,
+      () => playing,
+    );
+    call.hear("user", "I'll let you know.");
+    call.hear("user", " Thanks, Kate.");
+    call.hear("user", " I'll speak to you soon.", 1500);
+    jest.advanceTimersByTime(1300);
+    call.hear("assistant", "Don't keep me waiting. Bye-bye.", 3300);
+    jest.advanceTimersByTime(600);
+    call.hear("user", " Bye.", 2800);
+    jest.advanceTimersByTime(1800);
+    for (const part of lastTurn.split(/(?= )/u)) call.hear("user", part, 5000);
+    if (reply) call.hear("assistant", reply);
+    jest.advanceTimersByTime(2500);
+    expect(ended).toBe(0);
+    playing = false;
+    jest.advanceTimersByTime(1000);
+    expect(ended).toBe(expected);
   },
 );
 
