@@ -115,18 +115,29 @@ test("explicit and proactive reviews improve one discoverable procedure and shar
   expect((await readSkill(workspace, modelSkill)).content).toBe(initial.content);
 });
 
-test("scheduled review acknowledges routine reads and learns requested steps in observed order", async () => {
+test("scheduled review passes over routine reads and learns requested steps in observed order", async () => {
   const { paths, workspace, run } = setup();
   await run("Check daemon health", [health]);
   await run("Check model and then daemon health", [model, health]);
-  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
-  expect(await listSkills(workspace)).toHaveLength(0);
   expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "saved" });
   const [skill] = await listSkills(workspace);
   const { content } = await readSkill(workspace, skill!.name);
   expect(content!.indexOf(model)).toBeGreaterThan(0);
   expect(content!.indexOf(health)).toBeGreaterThan(content!.indexOf(model));
   expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
+});
+
+test("a routine read the scheduled review passed over can still be learned on request", async () => {
+  const { paths, workspace, db, run } = setup();
+  await run("Check daemon health", [health]);
+  await run("Check the session voice", [voice]);
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
+  expect(db.query("SELECT * FROM reviewed").all()).toEqual([]);
+  const beforeDispatchId = await run("Kate, learn that", []);
+  const request = { ...explicit, beforeDispatchId };
+  expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "saved" });
+  expect((await listSkills(workspace)).map(({ name }) => name)).toEqual(["check-session-voice"]);
+  expect(db.query("SELECT * FROM reviewed").all()).toHaveLength(1);
 });
 
 test("scheduled owner correction patches the closest learned description and preserves unrelated bytes", async () => {
@@ -140,7 +151,6 @@ test("scheduled owner correction patches the closest learned description and pre
   await writeSkill(workspace, "inspect-session", broader, "absent");
   await run("Check the session voice", [voice]);
   await run("No, I meant the model and effort", [model]);
-  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
   expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "updated" });
   const edited = await readSkill(workspace, alias);
   expect(edited.content!.startsWith(old)).toBe(true);
@@ -298,7 +308,7 @@ test.each(["reset", "deletion", "newer request", "lost owner", "newer proof", "a
   },
 );
 
-test("a stale scheduled review cannot consume a routine read in a fresh profile", async () => {
+test("a stale scheduled review cannot consume a recovered read in a fresh profile", async () => {
   const { paths, run } = setup();
   const workspace = join(paths.workspace, "isolated");
   const profile = {
@@ -306,7 +316,7 @@ test("a stale scheduled review cannot consume a routine read in a fresh profile"
     workspace,
     statePath: join(workspace, ".overseer-learning", "reviewed.sqlite"),
   };
-  await run("Check the model", [model]);
+  await run("Check the model", [voice, model]);
   let valid = true;
   expect(
     await reviewBrainTask(profile, scheduled, () => {

@@ -138,6 +138,11 @@ export type BrainFilter = {
   threadGeneration?: number;
   dispatchId?: string;
   recoveryOnly?: boolean;
+  /**
+   * Pass over single reads that needed no recovery. A scheduled review learns nothing from one,
+   * and it stays unreviewed so the owner can still say "learn that".
+   */
+  skipRoutineReads?: boolean;
   latestOnly?: boolean;
   /** When "learn that" was itself accepted, resolve the task immediately before it. */
   beforeDispatchId?: string;
@@ -492,7 +497,12 @@ export function findBrainEvidence(
     )
       continue;
     const packet = episode(db, task);
-    if (packet && (!filter.recoveryOnly || packet.recovered)) return packet;
+    if (!packet) continue;
+    if (
+      packet.recovered ||
+      (!filter.recoveryOnly && !(filter.skipRoutineReads && packet.requestedTools.length === 1))
+    )
+      return packet;
   }
   return null;
 }

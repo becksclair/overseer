@@ -65,7 +65,7 @@ const NATIVE_REVIEW_MS = 15_000;
 async function pending(paths: NativeReviewPaths) {
   using db = await openReviewHistory(paths);
   const legacy = !!(await nextEvidence(db, "local-t3"));
-  const native = db.transaction(() => !!findBrainEvidence(db, {}))();
+  const native = db.transaction(() => !!findBrainEvidence(db, { skipRoutineReads: true }))();
   return { legacy, native };
 }
 

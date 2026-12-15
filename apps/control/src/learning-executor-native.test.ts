@@ -207,13 +207,13 @@ test("a bounded native batch resumes from the checkpoint and never opens a model
   await h.run("Check the model", [voice, model]);
   const first = h.claim(1);
   expect(await first.start()).toEqual({ status: "completed" });
-  expect(first.summary()).toMatchObject({ reason: "record-limit", unchanged: 1, saved: 0 });
-  expect(await listSkills(h.workspace)).toHaveLength(0);
+  expect(first.summary()).toMatchObject({ reason: "record-limit", unchanged: 0, saved: 1 });
+  expect(await listSkills(h.workspace)).toHaveLength(1);
   const rest = h.claim();
   expect(await rest.start()).toEqual({ status: "completed" });
   expect(rest.summary()).toEqual({
     reason: "exhausted",
-    saved: 1,
+    saved: 0,
     updated: 0,
     unchanged: 1,
     legacyDeferred: false,
@@ -248,11 +248,13 @@ test("ineligible history, a learning request and failed reads never trigger a mo
 test("legacy work defers for a native skip, then runs with the claimed tandem and T3-only tools", async () => {
   const h = fixture();
   const ref = h.legacy();
-  await h.run("Check the current model", [model]);
+  await h.run("Check the current model", [voice, model]);
+  await h.run("Check the model", [voice, model]);
   const first = h.claim();
   expect(await first.start()).toEqual({ status: "completed" });
   expect(first.summary()).toMatchObject({
     reason: "legacy-deferred",
+    saved: 1,
     unchanged: 1,
     legacyDeferred: true,
   });
@@ -275,6 +277,21 @@ test("legacy work defers for a native skip, then runs with the claimed tandem an
   expect(h.calls.dispatched).toBe(1);
 });
 
+test("a routine Brain read alone starts no review and does not hold up legacy work", async () => {
+  const h = fixture();
+  const task = await h.run("Check the model", [model]);
+  const idle = h.claim();
+  expect(await idle.start()).toEqual({ status: "completed" });
+  expect(idle.summary().reason).toBe("no-eligible");
+  expect(h.calls).toEqual(noModel);
+
+  h.legacy();
+  expect(await h.claim().start()).toEqual({ status: "completed" });
+  expect(h.calls).toEqual({ catalog: 1, opened: 1, dispatched: 1 });
+  expect(await nextBrainEvidence(h.db, { dispatchId: task })).not.toBeNull();
+  expect(h.db.query("SELECT * FROM reviewed").all()).toEqual([]);
+});
+
 test.each(["acknowledged", "native arrived"])(
   "rechecks before a legacy dispatch when work changed (%s)",
   async (change) => {
@@ -282,7 +299,7 @@ test.each(["acknowledged", "native arrived"])(
     const ref = h.legacy();
     h.hooks.open = async () => {
       if (change === "acknowledged") h.db.query("INSERT INTO reviewed VALUES (?)").run(ref);
-      else await h.run("Check model", [model]);
+      else await h.run("Check model", [voice, model]);
     };
     const run = h.claim();
     expect(await run.start()).toEqual({ status: "completed" });

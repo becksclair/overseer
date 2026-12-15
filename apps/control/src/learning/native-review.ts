@@ -37,7 +37,7 @@ export { isLearnThatRequest } from "./brain-evidence.ts";
 function select(db: Database, trigger: BrainReviewTrigger) {
   switch (trigger.kind) {
     case "scheduled":
-      return findBrainEvidence(db, {}, true);
+      return findBrainEvidence(db, { skipRoutineReads: true }, true);
     case "explicit":
       return findBrainEvidence(db, { ...trigger, latestOnly: true });
     case "proactive":
