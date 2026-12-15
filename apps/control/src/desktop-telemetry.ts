@@ -76,6 +76,11 @@ const rejections = new Set<string>(
   Object.keys({
     transport: true,
     invalid_tool: true,
+    missing_tool: true,
+    unknown_tool: true,
+    missing_id: true,
+    malformed_id: true,
+    duplicate_id: true,
     missing_observation: true,
     invalid_output: true,
     raw_arguments: true,

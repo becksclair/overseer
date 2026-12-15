@@ -216,6 +216,11 @@ export type OperatorToolBinding = {
       stage:
         | "transport"
         | "invalid_tool"
+        | "missing_tool"
+        | "unknown_tool"
+        | "missing_id"
+        | "malformed_id"
+        | "duplicate_id"
         | "missing_observation"
         | "invalid_output"
         | "raw_arguments"
@@ -243,6 +248,8 @@ export type OperatorToolBinding = {
       signal?: AbortSignal;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
+      /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
+      readonly desktopBatch?: { readonly index: number; readonly size: number };
       /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },
