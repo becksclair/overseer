@@ -264,7 +264,13 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       kind: "action",
       completed: true,
       effect: "verified",
-      proof: { kind: "file_moved", folder, name: "alpha.txt", sourceAbsent: true },
+      proof: {
+        kind: "file_moved",
+        folder,
+        folderName: "Ready",
+        name: "alpha.txt",
+        sourceAbsent: true,
+      },
     });
     expect(await f.invoke(metadata, { entry: source })).toMatchObject({ code: "StaleEntry" });
     const nested = await f.invoke(list, { folder });

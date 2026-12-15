@@ -62,6 +62,7 @@ export type DesktopFilesResult =
       proof: {
         kind: "file_moved" | "file_renamed";
         folder: string;
+        folderName?: string;
         name: string;
         sourceAbsent: true;
       };
@@ -607,6 +608,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
             proof: {
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
+              ...(call.name === "desktop_move_file" && { folderName: target.entry.name }),
               name: after.name,
               sourceAbsent: true,
             },

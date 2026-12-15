@@ -326,6 +326,7 @@ type FileStep = {
   effect?: "verified" | "refused" | "unknown";
   proofKind?: "file_moved" | "file_renamed";
   fileName?: string;
+  folderName?: string;
   entryType?: "file" | "folder";
   entryCount?: number;
   truncated?: boolean;
@@ -432,7 +433,15 @@ function fileResult(
       (typeof args.new_name !== "string" || proof.name.normalize() !== args.new_name.normalize()))
   )
     return unknown;
-  return { step: { input, effect: "verified", proofKind, fileName: fileName(proof.name) } };
+  // Keep the folder label alongside its proof. The handle is private and a
+  // later listing may no longer include the destination.
+  const folderName =
+    move && typeof proof.folderName === "string"
+      ? displayName(proof.folderName, ids, edits)
+      : undefined;
+  return {
+    step: { input, effect: "verified", proofKind, fileName: fileName(proof.name), folderName },
+  };
 }
 
 function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<string>) {
@@ -607,6 +616,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
 type VerifiedInput = {
   input: string;
   fileName?: string;
+  folderName?: string;
   key?: string;
   proofKind: string;
   windowTitle?: string;
@@ -640,6 +650,7 @@ class StepHistory {
       const proof = {
         input: step.input,
         fileName: "fileName" in step ? step.fileName : undefined,
+        folderName: "folderName" in step ? step.folderName : undefined,
         key: "key" in step ? step.key : undefined,
         proofKind: step.proofKind,
         windowTitle,
@@ -680,9 +691,14 @@ class StepHistory {
       if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
       return labels.get(s)!;
     };
-    const scrub = <T extends Readback & { control?: string; fileName?: string }>(step: T) => {
+    const scrub = <
+      T extends Readback & { control?: string; fileName?: string; folderName?: string },
+    >(
+      step: T,
+    ) => {
       const clean = { ...step };
       if (!allowed(clean.fileName)) delete clean.fileName;
+      if (!allowed(clean.folderName)) delete clean.folderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
       if (step.selected && !step.selected.every(allowed)) {
@@ -947,8 +963,13 @@ export class ObservationRun {
         for (const key of actionKeys(pending.original)) this.#attempted.add(key);
         // Exclude edits from every sibling's projected labels, regardless of result order.
         const { text, value, new_name } = pending.original.arguments;
-        for (const edit of [text, value, new_name])
-          if (typeof edit === "string") this.#edits.add(editDigest(edit));
+        for (const edit of [text, value, new_name]) {
+          if (typeof edit !== "string") continue;
+          this.#edits.add(editDigest(edit));
+          // Finder can hide the extension of a name the owner just supplied.
+          if (fileSuffix.test(edit))
+            this.#edits.add(editDigest(edit.slice(0, edit.lastIndexOf("."))));
+        }
       }
       result = await this.binding.invoke(name, args, call);
     } catch {

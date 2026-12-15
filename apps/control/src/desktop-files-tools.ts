@@ -62,9 +62,9 @@ const descriptions: Record<Tool, string> = {
   desktop_entry_metadata:
     "Check one listed file or folder by its exact handle. Returns metadata only.",
   desktop_move_file:
-    "Move one listed regular file to a listed folder, optionally renaming it. Never replaces an entry. Check the returned proof. Never repeat an uncertain move.",
+    "Move one listed regular file to a listed folder, optionally renaming it. Never overwrites. A verified file_moved result already checks the same file at the named destination and its absence at the source. Report the result when that completes the request. Never repeat an uncertain move.",
   desktop_rename_file:
-    "Rename one listed regular file in place, without replacing an entry. Check the returned proof. Never repeat an uncertain rename.",
+    "Rename one listed regular file in place without replacing an entry. A verified file_renamed result confirms the same file under the new name and the absence of the old one. Never repeat an uncertain rename.",
 };
 
 export const desktopFileTools = (Object.keys(schemas) as Tool[]).map((name) => ({
