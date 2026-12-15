@@ -30,6 +30,8 @@ async function setup(
   args: object,
   bound?: OperatorToolBinding,
   repeatMalformed = false,
+  script: [string, object][] = [[toolCall, args]],
+  answer = "The list is ready.",
 ) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
@@ -41,9 +43,9 @@ async function setup(
   const fixture = startCompletionsFixture();
   cleanups.push(() => fixture.stop());
   fixture.inspect(() => {
-    const first = fixture.requests.length === 1 || repeatMalformed;
-    fixture.end(first ? { toolCall, toolArguments: JSON.stringify(args) } : {});
-    fixture.answer(() => (first ? "" : "The list is ready."));
+    const step = script[repeatMalformed ? 0 : fixture.requests.length - 1];
+    fixture.end(step ? { toolCall: step[0], toolArguments: JSON.stringify(step[1]) } : {});
+    fixture.answer(() => (step ? "" : answer));
   });
   const manager = new BrainOperatorManager({
     systemPrompt: "Desktop fixture",
@@ -244,6 +246,16 @@ const owner = {
   ownerId: "owner",
   threadGeneration: 1,
   contextEpoch: 1,
+};
+
+const draft = {
+  pid: 1,
+  window_id: 7,
+  app: "Notes",
+  bundle_id: "test.app",
+  title: "Draft",
+  focused: true,
+  hidden: false,
 };
 
 function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
@@ -483,9 +495,9 @@ test("a later launch without a view retires the input handle but keeps the earli
   }
 });
 
-test("a sibling window list preserves the verified launch in its own proposal only", async () => {
+test("a window list preserves the verified launch until the app has no window", async () => {
   const p = proposalFixture(async (name) => {
-    if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+    if (name === "desktop_list_windows") return { kind: "windows", windows, omitted: 0 };
     return {
       kind: "action",
       action: "desktop_launch_app",
@@ -494,11 +506,15 @@ test("a sibling window list preserves the verified launch in its own proposal on
       proof: { kind: "app_window", observed: "Notes" },
     };
   });
+  let windows = [draft];
   const list: [string, object] = ["desktop_list_windows", {}];
   await Promise.all(p.batch([["desktop_launch_app", { bundle_id: "test.app" }], list]));
   expect(p.binding.desktop!.canReport!()).toBe(true);
   expect(await p.binding.desktop!.beforeSend()).toBe(true);
   expect(p.state.progress).toEqual(["The app has a window open."]);
+  await Promise.all(p.batch([list]));
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+  windows = [];
   await Promise.all(p.batch([list]));
   expect(p.binding.desktop!.canReport!()).toBe(false);
 });
@@ -1240,4 +1256,254 @@ test("a new selection in each window and an identical looking view in another wi
     expect((await inspectStep(frame))?.data).not.toHaveProperty("repetition");
   }
   expect(p.state.stopped).toEqual([]);
+});
+
+const other = { ...draft, pid: 2, window_id: 9, app: "Mail", bundle_id: "test.mail" };
+const behind = { ...draft, focused: false };
+const pixels = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+type Scene = [name: string, args: object, result: object];
+const frame = (window = draft) => ({ window });
+const look = (window = draft): Scene => [
+  "desktop_observe",
+  { app: window.app },
+  { kind: "observation", observation: frame(window) },
+];
+const listing = (windows: object[], app?: string, omitted = 0): Scene => [
+  "desktop_list_windows",
+  { app },
+  { kind: "windows", windows, omitted },
+];
+/** "last" stands for the handle of the newest view, as the model would copy it. */
+const press = (key: string, result: object): Scene => [
+  "desktop_press_key",
+  { observation: "last", key },
+  { kind: "action", action: "desktop_press_key", completed: true, ...result },
+];
+const closing = press("cmd+w", { effect: "changed", windows: [], proof: proof("window_closed") });
+const copying = press("cmd+c", { effect: "unchanged", observation: frame() });
+const unsure = press("cmd+w", { completed: false, effect: "unknown" });
+const activating: Scene = [
+  "desktop_activate_window",
+  { pid: 1, window_id: 7 },
+  {
+    kind: "action",
+    action: "desktop_activate_window",
+    completed: true,
+    effect: "verified",
+    proof: proof("window_focused"),
+    observation: frame(),
+  },
+];
+const refuse = (name: string, args: object, code: string, more = {}): Scene => [
+  name,
+  args,
+  { kind: "refused", code, reason: "private-reason", ...more },
+];
+const disabled = refuse("desktop_launch_app", { bundle_id: "test.app" }, "MacosAppLaunchDisabled");
+const noPermission = refuse(
+  "desktop_press_key",
+  { observation: "last", key: "cmd+w" },
+  "PermissionRequired",
+);
+
+/** The real binding over scripted native results. Each view gets a new handle, as the service does. */
+function evidence(readOnly = false) {
+  let next: object = {};
+  let views = 0;
+  const p = proposalFixture(async (name) => {
+    const result = structuredClone(next) as { observation?: object };
+    if (result.observation) {
+      p.state.latest = "view-" + ++views;
+      Object.assign(result.observation, {
+        id: p.state.latest,
+        width: 10,
+        height: 10,
+        elements: [],
+        omitted: 0,
+        accessibility: "complete",
+        png: new Uint8Array(pixels),
+      });
+    } else if (name !== "desktop_list_windows" && (next as Action).kind === "action")
+      p.state.latest = undefined;
+    return result as SkyDesktopResult;
+  }, readOnly);
+  async function play(scenes: Scene[]) {
+    const reports: boolean[] = [];
+    for (const [name, args, result] of scenes) {
+      next = result;
+      const handle = "observation" in args && { observation: "view-" + views };
+      await Promise.all(p.batch([[name, { ...args, ...handle }]]));
+      reports.push(p.binding.desktop!.canReport!());
+    }
+    return reports;
+  }
+  return { ...p, play, queue: (result: object) => (next = result) };
+}
+
+test.each<[string, Scene[], boolean[]]>([
+  ["a fresh view can show that the goal is already met", [look()], [true]],
+  ["a list can answer before any input", [listing([draft])], [true]],
+  [
+    "a pointless input unlocks nothing a view did not",
+    [look(), copying, look()],
+    [true, true, true],
+  ],
+  [
+    "a closed window survives lists that do not show it",
+    [look(), closing, listing([]), listing([other]), listing([], "Notes")],
+    [true, true, true, true, true],
+  ],
+  [
+    "a closed window that is listed again",
+    [look(), closing, listing([draft]), listing([]), look()],
+    [true, true, false, false, true],
+  ],
+  [
+    "looking for the window that just closed",
+    [
+      look(),
+      closing,
+      refuse("desktop_observe", { app: "Notes" }, "WindowNotFound", { windows: [other] }),
+    ],
+    [true, true, true],
+  ],
+  [
+    "not finding some other window",
+    [
+      look(),
+      closing,
+      refuse("desktop_observe", { app: "Music" }, "WindowNotFound", { windows: [other] }),
+    ],
+    [true, true, false],
+  ],
+  ["an active window that stays in front", [activating, listing([draft, other])], [true, true]],
+  [
+    "an active window that lost focus",
+    [activating, listing([behind]), look(behind)],
+    [true, false, true],
+  ],
+  ["an active window that disappeared", [activating, listing([other])], [true, false]],
+  [
+    "a list that could not have shown the window",
+    [activating, listing([], "Mail"), listing([other], undefined, 3)],
+    [true, true, true],
+  ],
+  [
+    "a filter that names the missing window's app",
+    [activating, listing([], "notes")],
+    [true, false],
+  ],
+  [
+    "an uncertain input needs a later look at its own window",
+    [look(), unsure, listing([draft]), look(other), look()],
+    [true, false, false, false, true],
+  ],
+  [
+    "an uncertain close is settled once the window is gone",
+    [look(), unsure, listing([other])],
+    [true, false, true],
+  ],
+  [
+    "a list after input is no evidence of its effect",
+    [look(), press("cmd+s", { effect: "unknown" }), listing([draft]), look()],
+    [true, false, false, true],
+  ],
+])("evidence: %s", async (_name, scenes, expected) => {
+  const { play, state } = evidence();
+  expect(await play(scenes)).toEqual(expected);
+  expect(state.progress.join()).not.toContain("private");
+});
+
+test.each<[string, Scene[], boolean, string[]]>([
+  [
+    "a list after a disabled launch",
+    [disabled, listing([other])],
+    false,
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  [
+    "an unrelated view after a disabled launch",
+    [disabled, look(other)],
+    false,
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  ["finding the app already open", [disabled, listing([draft])], true, []],
+  [
+    "a view after a denied input",
+    [look(), noPermission, look()],
+    false,
+    ["The Mac desktop service doesn't have the permission it needs."],
+  ],
+  ["another input that worked", [look(), noPermission, activating], true, []],
+])("a host refusal and %s", async (_name, scenes, reports, stopped) => {
+  const { play, state, binding } = evidence();
+  for (const scene of scenes.slice(0, -1)) await play([scene]);
+  state.stopped.length = 0;
+  await play(scenes.slice(-1));
+  expect(state.stopped).toEqual(stopped);
+  expect(binding.desktop!.canReport!()).toBe(reports);
+});
+
+test("evidence expires with its image, its owner or Stop", async () => {
+  for (const lose of ["image", "off", "stop"]) {
+    const { play, state, access, binding } = evidence();
+    expect(await play([look(), listing([draft])])).toEqual([true, true]);
+    await play([copying]);
+    expect(binding.desktop!.canReport!()).toBe(true);
+    if (lose === "image") state.latest = "external";
+    else if (lose === "off") access.set(owner, false);
+    else access.speech(owner, "cancel");
+    expect(binding.desktop!.canReport!()).toBe(false);
+  }
+});
+
+test.each<[string, Scene[], string, string[]]>([
+  ["already done", [look()], "The note is already open.", []],
+  [
+    "closed but not saved",
+    [look(), closing, listing([])],
+    "The window is closed. I can't tell whether the note was saved.",
+    [],
+  ],
+  [
+    "copied but not moved",
+    [look(), copying],
+    "I pressed copy and saw no change. Nothing has been moved.",
+    [],
+  ],
+  ["active after a check", [activating, listing([draft])], "Notes is in front.", []],
+  [
+    "refused",
+    [disabled, listing([other])],
+    "",
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  ["contradicted", [look(), closing, listing([draft])], "", []],
+  ["uncertain", [look(), unsure], "", []],
+])("the Brain's final answer: %s", async (_name, scenes, answer, stopped) => {
+  const { binding, state, queue } = evidence();
+  let step = 0;
+  let views = 0;
+  const script = scenes.map(([name, args, result]): [string, object] => {
+    const handle = "observation" in args && { observation: "view-" + views };
+    if ("observation" in result) views++;
+    return [name, { ...args, ...handle }];
+  });
+  const invoke = binding.invoke;
+  binding.invoke = (...call) => {
+    queue(scenes[step++]![2]);
+    return invoke(...call);
+  };
+  const { events, fixture } = await setup("", {}, binding, false, script, answer || "All done.");
+  expect(step).toBe(scenes.length);
+  expect(fixture.requests).toHaveLength(scenes.length + 1);
+  expect(state.stopped).toEqual(stopped);
+  expect(events.at(-1)?.kind).toBe(answer ? "completed" : "failed");
+  if (answer) expect(JSON.stringify(events)).toContain(answer);
+  else expect(JSON.stringify(events)).not.toContain("All done.");
+  expect(JSON.stringify(events)).not.toContain("private-");
 });

@@ -2356,7 +2356,7 @@ describe("brain driver", () => {
     "fresh-status",
     "cycle",
     "no-window",
-    "unseen",
+    "look",
     "unconfirmed",
     "refused",
   ] as const)(
@@ -2446,7 +2446,7 @@ describe("brain driver", () => {
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
       const deliveries = spyOn(gateway, "deliverVisualAnswer");
-      const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
+      const cannotConfirm = ["unconfirmed", "refused", "no-window"].includes(scenario);
       const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
       const release = Promise.withResolvers<void>();
       let active = false,

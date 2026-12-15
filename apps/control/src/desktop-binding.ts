@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
-import type { SkyDesktop, SkyDesktopResult, SkyDesktopObservation } from "./sky-desktop.ts";
+import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
+import type {
+  SkyDesktop,
+  SkyDesktopObservation,
+  SkyDesktopResult,
+  SkyDesktopWindow,
+} from "./sky-desktop.ts";
 
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
@@ -146,6 +152,174 @@ function requestDigest(name: string, args: unknown) {
     .digest("hex");
 }
 
+type WindowId = Pick<SkyDesktopWindow, "pid" | "window_id"> & Partial<SkyDesktopWindow>;
+/** What an input did to a window, with the identity a later check needs to refute it. */
+type WindowFact =
+  | { kind: "closed"; window: WindowId | undefined }
+  | { kind: "focused"; window: WindowId }
+  | { kind: "open"; window: { bundle_id: string } };
+/** `omitted` counts windows left out. A filtered list can also leave out the one in question. */
+type Listing = { windows: readonly SkyDesktopWindow[]; omitted: number; app?: string | null };
+
+function sameWindow(a: WindowId | undefined, b: WindowId | undefined) {
+  return !!a && !!b && a.pid === b.pid && a.window_id === b.window_id;
+}
+
+/** Undefined when the listing neither shows nor refutes the fact. */
+function shows({ kind, window }: WindowFact, { windows, omitted, app }: Listing) {
+  const found = windows.find((item) => {
+    if (kind === "open") return item.bundle_id?.toLowerCase() === window.bundle_id.toLowerCase();
+    // Any window might be the one that closed when its identity is unknown.
+    return !window || sameWindow(item, window);
+  });
+  if (found) return kind === "open" || (kind === "focused" && found.focused);
+
+  const filter = app?.toLowerCase();
+  const names = window ? [window.bundle_id, "app" in window ? window.app : undefined] : [];
+  const covered =
+    !filter ||
+    names.some((name) => {
+      const full = name?.toLowerCase();
+      return full === filter || (!windows.length && full?.includes(filter));
+    });
+  return omitted || !covered ? undefined : kind === "closed";
+}
+
+/** A refused step, or an input whose effect nobody saw. It holds back an answer until settled. */
+type Unsettled = {
+  /** Fixed host text for a refusal, which is the answer while the refusal stands. */
+  notice?: string;
+  /** A later check that shows this settles the step and becomes its evidence. */
+  fact?: WindowFact;
+  /** The window whose fresh image settles the step. */
+  view?: "any" | WindowId;
+  /** Any window list settles the step. */
+  list?: boolean;
+};
+
+/**
+ * Whether current evidence exists to answer from, never whether the goal was reached. The model
+ * judges that from the same evidence, and may find the goal already met, partly met or blocked.
+ */
+function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
+  type Seen = Pick<SkyDesktopObservation, "id" | "window">;
+  /** The last image. It is evidence only while the service still holds its snapshot. */
+  let seen: Seen | undefined;
+  /** Where the next input is aimed, even after a list refutes the image. */
+  let aimed: Seen | undefined;
+  let fact: WindowFact | undefined;
+  let listed = false;
+  let acted = false;
+  let unsettled: Unsettled[] = [];
+
+  function check(listing: Listing, settles: (step: Unsettled) => boolean | undefined) {
+    unsettled = unsettled.filter((step) => {
+      const shown = step.fact && shows(step.fact, listing);
+      if (shown) fact = step.fact;
+      return !shown && !settles(step);
+    });
+    // The image that came with a refuted fact is just as old.
+    if (fact && shows(fact, listing) === false) fact = seen = undefined;
+    if (seen && shows({ kind: "closed", window: seen.window }, listing)) seen = undefined;
+  }
+
+  function look({ id, window }: Seen) {
+    check(
+      { windows: window ? [window] : [], omitted: 1 },
+      (step) => reading || step.view === "any" || sameWindow(step.view, window),
+    );
+    seen = aimed = { id, window };
+  }
+
+  return {
+    supports: () => !unsettled.length && (!!fact || listed || (!!seen && isLatest(seen.id))),
+    refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
+    /** Nothing later in this request can support an answer. */
+    end() {
+      unsettled = [{}];
+    },
+    /** Returns whether an input had an effect that its own readback shows. */
+    record(name: string, args: unknown, result: SkyDesktopResult): boolean {
+      const call = parseSkyDesktopCall(name, args);
+      if (result.kind === "cancelled") return false;
+      if (result.kind === "windows") {
+        const app = call?.name === LIST ? call.args.app : undefined;
+        check({ ...result, app }, ({ list }) => reading || list);
+        // After an input, a list can refute or confirm a window fact. Alone it shows no effect.
+        listed = !acted;
+        return false;
+      }
+      if (result.kind === "observation") {
+        look(result.observation);
+        return false;
+      }
+
+      const { observation } = result;
+      const target =
+        call && "observation" in call.args && call.args.observation === aimed?.id
+          ? aimed?.window
+          : undefined;
+      let wanted: WindowFact | undefined;
+      if (call?.name === "desktop_launch_app") wanted = { kind: "open", window: call.args };
+      if (call?.name === "desktop_activate_window") {
+        const window = sameWindow(call.args, observation?.window) ? observation?.window : undefined;
+        wanted = { kind: "focused", window: window ?? call.args };
+      }
+
+      if (result.kind === "refused") {
+        // Nothing was sent, so earlier evidence stands once this step is settled.
+        if (observation) look(observation);
+        const { code, windows } = result;
+        // Failing to find the window that was just closed is no obstacle.
+        if (
+          code === "WindowNotFound" &&
+          call?.name === OBSERVE &&
+          windows &&
+          fact?.kind === "closed" &&
+          (call.args.pid === undefined || sameWindow(call.args as WindowId, fact.window)) &&
+          shows(fact, { windows, omitted: 0, app: call.args.app })
+        )
+          return false;
+        const denied = code === "PermissionRequired";
+        const step: Unsettled = { notice: refusalNotice(code), fact: wanted };
+        if (name === LIST || name === OBSERVE) {
+          step.view = "any";
+          step.list = !denied;
+        } else if (name !== "desktop_launch_app" && !denied) {
+          // Looking at the screen cannot grant a missing permission.
+          step.view = code === "WindowNotFound" ? "any" : (target ?? "any");
+          step.list = code === "WindowNotFound";
+        }
+        unsettled.push(step);
+        return false;
+      }
+
+      const { completed, effect, proof } = result;
+      const closed = proof?.kind === "window_closed";
+      const effective =
+        completed &&
+        (closed || (effect === "verified" && !!proof) || (effect === "changed" && !!observation));
+      acted = true;
+      listed = false;
+      fact = seen = undefined;
+      if (effective) {
+        unsettled = [];
+        if (closed) fact = { kind: "closed", window: target };
+        else if (effect === "verified") fact = wanted;
+      }
+      if (observation) look(observation);
+      // Input that may still be arriving needs a later look at the window it was sent to.
+      if (!completed)
+        unsettled.push({
+          fact: wanted ?? (target && { kind: "closed", window: target }),
+          view: wanted?.kind === "focused" ? wanted.window : target,
+        });
+      else if (!effective && !observation) unsettled.push({ fact: wanted, view: "any" });
+      return effective;
+    },
+  };
+}
+
 type HostStep = Parameters<OperatorToolBinding["invoke"]>[2];
 
 /** Pi starts siblings together in proposal order. The Mac has one focus and one input stream.
@@ -157,7 +331,6 @@ function desktopProposal(size: number) {
   const group = {
     latest: undefined as string | undefined,
     refusal: undefined as string | undefined,
-    supported: false,
     spent: new Set<string>(),
     blocked: false,
     remaining: size,
@@ -207,13 +380,11 @@ export function bindDesktop(
     ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE)
     : native.tools;
   const repetition = watchRepetition();
+  const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
   const reported = new Set<string>();
   let observed = false;
   let proposal: Proposal | undefined;
   let count = 0;
-  let applied = false;
-  let supported = false;
-  let refusal: string | undefined;
   let retry: string | undefined;
   let status: string | undefined;
   let progress: { text: string; silent: boolean; isCurrent: () => boolean } | undefined;
@@ -241,6 +412,7 @@ export function bindDesktop(
 
   function response(
     result: SkyDesktopResult,
+    args: unknown,
     request: string,
     signal: AbortSignal,
     stepId: string,
@@ -280,21 +452,10 @@ export function bindDesktop(
           (result.kind === "action" && (!result.completed || result.effect === "unknown")))
       )
         group.blocked = true;
-      const notice = result.kind === "refused" ? refusalNotice(result.code) : undefined;
-      if (group) group.refusal ??= notice;
-      refusal = group?.refusal ?? notice;
-      if (result.kind === "action") applied = result.completed;
-      supported =
-        result.kind === "action"
-          ? result.completed &&
-            ((result.effect === "verified" && !!result.proof) ||
-              (result.effect === "changed" && !!view))
-          : result.kind === "observation"
-            ? reading || applied
-            : result.kind === "windows" && (reading || !!group?.supported);
-      if (group) group.supported = supported;
+      if (group && result.kind === "refused") group.refusal ??= refusalNotice(result.code);
+      const effective = evidence.record(`desktop_${operation}`, args, result);
       retry =
-        result.kind === "refused" || (result.kind === "action" && !supported)
+        result.kind === "refused" || (result.kind === "action" && !effective)
           ? operation
           : undefined;
       if (result.kind === "action") {
@@ -385,11 +546,13 @@ export function bindDesktop(
       isCurrent: current,
       canReport: () => {
         if (proposal?.remaining) return false;
-        if (!supported || proposal?.blocked) {
+        const supported = evidence.supports() && !proposal?.blocked;
+        if (!supported) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
+          const refusal = proposal?.refusal ?? evidence.refusal();
           if (refusal && current()) options.stopped?.(refusal);
         }
-        return supported && !proposal?.blocked && current();
+        return supported && current();
       },
       beforeSend,
       onRejected(stage) {
@@ -447,7 +610,6 @@ export function bindDesktop(
       const skipped = (code: string, reason: string) => {
         group.blocked = true;
         group.refusal ??= refusalNotice(code);
-        refusal = group.refusal;
         desktopTelemetry({ kind: "capture", id, stepId, operation, status: "blocked" });
         return desktopObservation({
           data: { kind: "refused", code, reason },
@@ -469,7 +631,7 @@ export function bindDesktop(
     }
     const request = requestDigest(name, args);
     if (repetition.blocks(request)) {
-      supported = false;
+      evidence.end();
       progress = undefined;
       desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
       options.stopped?.(
@@ -509,6 +671,7 @@ export function bindDesktop(
     const filtered = name === OBSERVE && !!(args as { find?: string } | null)?.find;
     return response(
       result,
+      args,
       request,
       signal,
       stepId,
@@ -562,5 +725,6 @@ export const desktopInstructions = [
   desktopScope,
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
   "Check each requested outcome against what you observe. A sent input or a screen change alone proves no outcome.",
+  "If the goal is already met, say so without another input. If only part is done, say what is done and what you couldn't confirm. A closed window does not show a save, and a copy does not show a move.",
   desktopAnswer,
 ].join(" ");
