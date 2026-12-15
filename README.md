@@ -341,6 +341,32 @@ While on, Overseer checks which window has focus. This local check reads window 
 
 When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
 
+**Move a file from Finder.** With Computer Use on, bring the folder that contains
+the work to the front before asking. For example, with Workshop open, say
+“Move the project brief from Inbox to Ready.” Kate can list folders, look up
+names, check metadata and move or rename a file within that folder tree.
+The native tools use the folder Finder showed at the start of the task.
+Changing windows during the task does not expand their scope.
+
+The native path requires a local folder below your home directory. It excludes
+hidden entries, aliases, symbolic links, hard-linked files and your home Library. It sends
+names and metadata to the operator, without reading file contents. A move
+refuses to replace an existing entry and checks the file identity at the
+destination and its absence at the source. If the readback is uncertain,
+Kate stops the run and won't repeat the move. If another app replaces the
+source between the identity check and the native rename, the change can
+still take effect. macOS cannot combine those two steps atomically.
+
+The folder boundary applies only to the native file tools. The screen and
+input controls still work under the Computer Use switch when a folder cannot
+be established. A question with the switch off cannot use the file tools.
+
+Independent lookups can run together. Inputs that share focus or depend on a
+new view run in order. The operator validates each proposed group before
+sending anything. A malformed proposal can be corrected before dispatch.
+A window closing does not prove a save, and a copy does not prove a move.
+The operator can report what it saw and what remains unresolved.
+
 For an end-to-end check with synthetic data, see [Verify Mac Computer Use with Joe and Kate](docs/desktop-evaluation.md).
 
 **Share one Mac window from the keyboard.** In the installed Mac app, use a local Fireworks Brain session on high. Send `/look` by itself, pick a visible window, then choose **Share one image**. Check any open dialogs first. Only the confirmed window is eligible. Escape cancels. Refresh clears the selection. If several windows have the same label, leave just one visible and refresh. If a readable title changes during confirmation or while Kate is looking, choose again. Even an automatic title change can look like switching tabs.
@@ -1375,6 +1401,15 @@ content. A completed receipt means Hindsight finished storing the memory. Recall
 untrusted text with any associated source context.
 
 #### Capture boundaries
+
+Collective accepts 32 KiB of UTF-8 per statement. Overseer splits a longer turn
+at character boundaries and checks all returned document IDs against the same
+receipt. Recall can return several pages. When `page.more` is true, use
+`memory_recall` with the original query and the returned `continuation`
+while that task is active. Each page requires current access. Separate queries
+have separate continuations. A partial response can still have no next page
+when the service omitted results or returned only part of a source. Dates,
+authors and recalled text are untrusted context.
 
 For stock fixtures only, `OVERSEER_HINDSIGHT_CAPTURE=1` enables automatic capture.
 On either route the first enable, re-enable or destination change starts at the current

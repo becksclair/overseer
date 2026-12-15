@@ -30,6 +30,23 @@ A missing or unverified audio interval fails the recording. A verified pause
 of at least 250 ms, or more than 200 ms paused in any 10 seconds, also fails.
 Keep the original timing files even when a run fails.
 
+Use protected native capture for verification. Run builds and large test suites
+through Sky Box's heavy-work guard so a recording and the project's builds
+cannot compete. If preflight defers, keep the same guest and recheck the scene
+when the competing job finishes. Record the actual backend, quality verdict,
+maximum stall and original timestamps. A passing quiet rehearsal alone cannot
+verify speech and desktop work together.
+
+The guest harness requests a 1,024-frame Chromium audio buffer for both the
+rehearsal and the live call. Check the actual buffer size independently if
+diagnosing a stall. The requested size can differ from the active device.
+Compare the original playback counters to delivered sample counts on both
+sides of a pause. A reading on a buffer edge is ambiguous. If too few clear
+readings surround a gap, leave it unproven. Keep losses and late discards
+separate. Old recordings store only their sum. Compare shared pauses with
+guest audio overloads and host pressure. A packet counter changing near a
+pause cannot by itself identify the cause.
+
 ## Run the scene
 
 Start guest-only video before the app. Measure guest epoch time against the
@@ -105,3 +122,17 @@ repository. Production trace collection is off by default. The opt-in control
 trace contains timing, operation categories, hashed identifiers, usage and
 verified outcomes. It excludes raw prompts, tool arguments, image bytes, window
 content and private model reasoning.
+
+For a model comparison, freeze the same app, tool schemas, fixture and workflow
+for both arms. Use [the comparison reader](../scripts/desktop-model-comparison.md).
+Keep a Finder-only pair separate from a run that gives the model native file
+tools. Count actual model sends separately from ledger attempts that ended
+before transport. Preserve any discrepancy and check the served model, tier
+and effort independently.
+
+Only the isolated comparison build can write the private `provider-tools.jsonl`
+sidecar. It includes sanitized native call IDs, names and argument strings,
+the parallel setting, parsed call identities and rejection stages. Correlate
+the attempt, task and step with the trace. Treat partial, redacted and
+ambiguous rows as incomplete. Never replay a row. A generic rejection from
+a build without these receipts cannot establish why a proposal failed.
