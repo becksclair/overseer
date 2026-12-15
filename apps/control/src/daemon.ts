@@ -16,8 +16,8 @@ import {
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
 import { Ledger } from "./ledger.ts";
-import { LEARNING_EXECUTOR, learningExecutor } from "./learning-executor.ts";
-import { learningRoutineTools } from "./learning/routine-tools.ts";
+import { LEARNING_EXECUTOR } from "./learning-executor.ts";
+import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
@@ -345,6 +345,14 @@ async function startDaemon(
     });
   if (codingWorkers) void codingWorkers.start();
   else releaseCodingWorkers(ledger);
+  const shutdown = new AbortController();
+  const daemonLearning = configureDaemonLearning({
+    env: process.env,
+    productionOwner: memoryProfile === "production",
+    runtimeLedgerPath: ledgerPath,
+    signal: shutdown.signal,
+    onError: (message) => console.error("Learning configuration", message),
+  });
   // Brain is the default. New generations are pinned to the selected driver; the brain runs only
   // when the daemon also has its credential.
   ledger.operatorDriver = operatorDriver;
@@ -354,6 +362,7 @@ async function startDaemon(
     ledger.routineTranscripts.transcripts,
     (sessionId) => ledger.personaSnapshot(sessionId),
     brainRule,
+    daemonLearning.offersProcedures,
   );
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
@@ -381,19 +390,12 @@ async function startDaemon(
     console.log(
       "Foreground effort selection sends eligible typed Brain instructions to the metered OpenAI Decisions API",
     );
-  // Scheduled learning reviews run on the brain, but only for a routine created with the learning
-  // executor; none is created here.
+  // Scheduled learning reviews run on the brain, but only when learning is enabled and a routine
+  // was created with the learning executor; none is created here.
   const routineOwner = currentOwner();
-  const learning = learningExecutor({
+  const routineExecutors = daemonLearningExecutors(daemonLearning, {
     brain: brain.manager,
     model: { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
-    tools: learningRoutineTools({
-      ledgerPath,
-      statePath:
-        process.env.OVERSEER_LEARNING_STATE ??
-        join(operatorWorkspace, ".overseer-learning", "reviewed.sqlite"),
-      workspace: operatorWorkspace,
-    }),
     database: ledger.database,
     transcripts: ledger.routineTranscripts,
     owner: routineOwner,
@@ -574,7 +576,13 @@ async function startDaemon(
     hostname,
     port,
     phoneMcpKey: phoneAccess.key,
-    routineExecutors: { [LEARNING_EXECUTOR]: learning },
+    routineExecutors,
+    ...(daemonLearning.procedureDiscovery && {
+      procedureDiscovery: daemonLearning.procedureDiscovery,
+    }),
+    ...(daemonLearning.nativeLearning && {
+      nativeLearning: daemonLearning.nativeLearning,
+    }),
     ...(subagents?.learning && {
       routineTandems: new Map([[LEARNING_EXECUTOR, subagents.learning]]),
     }),
@@ -669,6 +677,7 @@ async function startDaemon(
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {
     closing = true;
+    shutdown.abort();
     obsidian?.[Symbol.dispose]();
     codingWorkers?.[Symbol.dispose]();
     try {
