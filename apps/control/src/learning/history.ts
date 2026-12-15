@@ -4,6 +4,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
+import {
+  type BrainFilter,
+  eligibleBrainSource,
+  findBrainEvidence,
+  installBrainHistory,
+} from "./brain-evidence.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
 type Task = {
@@ -61,6 +67,7 @@ export function openHistory(ledgerPath: string, statePath: string) {
       CREATE TEMP VIEW recentTasks AS SELECT * FROM tasks
         WHERE completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days');
     `);
+    installBrainHistory(db);
     return db;
   } catch (error) {
     db.close();
@@ -253,13 +260,25 @@ function evidence(task: Task, actions: Action[]) {
   };
 }
 
-/** Reads actions from T3 activity, or from the ledger alone with `"local"`. */
+export async function nextBrainEvidence(db: Database, filter: BrainFilter = {}) {
+  await recoverSkillWrites(db);
+  return db.transaction(() => findBrainEvidence(db, filter))();
+}
+
+type Evidence = ReturnType<typeof evidence> & {
+  previous?: ReturnType<typeof evidence>;
+  previousPending?: true;
+};
+
+/** T3 activity stays T3-only. The local queue merges both sources in completion order. */
 export async function nextEvidence(
   db: Database,
   read: Read | "local",
   threadId: string | null = null,
-) {
+): Promise<Evidence | null> {
   await recoverSkillWrites(db);
+  const brain =
+    read === "local" ? db.transaction(() => findBrainEvidence(db, {}, true, threadId))() : null;
   // Only bootstrap/review the last week. Reopened threads have independent terminal refs.
   const candidates = db
     .query<Task, [string | null, string | null]>(`
@@ -274,6 +293,7 @@ export async function nextEvidence(
     FROM recentTasks WHERE sourceRef = ? AND sourceRef NOT IN (SELECT source_ref FROM reviewed)
   `);
   for (const task of candidates) {
+    if (brain && brain.completedAt <= task.completedAt) return brain;
     if (unavailableThreads.has(task.threadId)) continue;
     const previous = db
       .query<Task, [string, number]>(
@@ -297,10 +317,7 @@ export async function nextEvidence(
     // Bindings, deletion, and steer delivery can change while T3 pages are being read.
     const eligible = recheck.get(previous?.sourceRef ?? null, task.sourceRef);
     if (!eligible) continue;
-    const packet: ReturnType<typeof evidence> & {
-      previous?: ReturnType<typeof evidence>;
-      previousPending?: true;
-    } = evidence(task, actions.get(task.sourceRef)!);
+    const packet: Evidence = evidence(task, actions.get(task.sourceRef)!);
     if (previous && eligible.hasPrevious) {
       const earlier = actions.get(previous.sourceRef);
       // The earlier attempt exists, but locally only T3 can describe its steps.
@@ -309,17 +326,27 @@ export async function nextEvidence(
     }
     return packet;
   }
-  return null;
+  return brain;
 }
 
+function completed(db: Database, sourceRef: string) {
+  return sourceRef.startsWith("brain:")
+    ? eligibleBrainSource(db, sourceRef)
+    : !!db
+        .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
+        .get(sourceRef);
+}
+
+const reviewed = (db: Database, sourceRef: string) =>
+  !!db.query("SELECT 1 FROM reviewed WHERE source_ref = ?").get(sourceRef);
+
 export function markReviewed(db: Database, sourceRef: string) {
-  const result = db
-    .query(`
-    INSERT OR IGNORE INTO reviewed SELECT sourceRef FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'
-  `)
-    .run(sourceRef);
-  if (!result.changes && !db.query("SELECT 1 FROM reviewed WHERE source_ref = ?").get(sourceRef))
-    throw new Error("The completed operator task is no longer eligible");
+  db.transaction(() => {
+    if (reviewed(db, sourceRef)) return;
+    if (!completed(db, sourceRef))
+      throw new Error("The completed operator task is no longer eligible");
+    db.query("INSERT OR IGNORE INTO reviewed VALUES (?)").run(sourceRef);
+  })();
 }
 
 export type Disposition = { wrote: { skill: string; sha256: string } } | { skipped: true };
@@ -366,10 +393,7 @@ const ineligible = () =>
 
 /** Still a completed eligible task, not yet reviewed, and not being deleted. */
 const unreviewed = (db: Database, sourceRef: string) =>
-  db
-    .query(`SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'
-      AND sourceRef NOT IN (SELECT source_ref FROM reviewed)`)
-    .get(sourceRef) !== null;
+  !reviewed(db, sourceRef) && completed(db, sourceRef);
 
 /**
  * Save a learned skill for a record and acknowledge it. The intent is recorded first, so a run
@@ -439,7 +463,7 @@ export async function writeLearnedSkill(
     // The published skill stays. While its record remains, or if that cannot be told, recovery
     // settles the intent; once the record is gone, this write is never acknowledged.
     try {
-      if (!db.query("SELECT 1 FROM tasks WHERE sourceRef = ?").get(sourceRef))
+      if (!completed(db, sourceRef))
         db.query(`DELETE FROM skill_writes WHERE ${exactIntent}`).run(...intent);
     } catch {}
     throw new SkillPublishedUnacknowledged(written, { cause: error });
@@ -499,10 +523,7 @@ export async function recoverSkillWrites(db: Database) {
     await withWriteLock(write.workspace, 0, async () => {
       // A writer that held the lock may have withdrawn or settled this intent since it was listed.
       if (!db.query(`SELECT 1 FROM skill_writes WHERE ${exactIntent}`).get(...intent)) return;
-      const eligible = db
-        .query("SELECT 1 FROM tasks WHERE sourceRef = ? AND eventType = 'TaskCompleted'")
-        .get(write.sourceRef);
-      if (!eligible) {
+      if (!completed(db, write.sourceRef)) {
         settle();
         return;
       }

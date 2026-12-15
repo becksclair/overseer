@@ -1,0 +1,404 @@
+import type { Database } from "bun:sqlite";
+import {
+  currentModelToolName,
+  requestedModelSchema,
+  type OperatorToolBinding,
+} from "@overseer/operator-contract";
+import { PERSONA_VOICE_PATTERNS } from "@overseer/personas";
+import { providerSchema } from "@overseer/protocol";
+import { z } from "zod";
+import { brainThreadId } from "../brain-transcript-store.ts";
+import { daemonToolScopeKey, type DaemonToolScope } from "../daemon-tool-approvals.ts";
+import { sha256 } from "./skill.ts";
+
+const reads = {
+  get_daemon_health: "daemon health",
+  [currentModelToolName]: "requested model and effort",
+  get_session_voice: "saved session voice",
+} as const;
+type ReadTool = keyof typeof reads;
+
+const confirmedReads = {
+  get_daemon_health: z.strictObject({
+    kind: z.literal("result"),
+    ok: z.literal(true),
+    operator: z
+      .strictObject({ status: z.enum(["connecting", "available", "unavailable", "failed"]) })
+      .optional(),
+  }),
+  [currentModelToolName]: z.strictObject({
+    kind: z.literal("untrusted"),
+    source: z.literal("current-model"),
+    data: requestedModelSchema,
+  }),
+  get_session_voice: z.strictObject({
+    kind: z.literal("untrusted"),
+    source: z.literal("session-voice"),
+    data: z
+      .strictObject({ provider: providerSchema, voice: z.string() })
+      .refine((value) => PERSONA_VOICE_PATTERNS[value.provider].test(value.voice)),
+  }),
+} satisfies Record<ReadTool, z.ZodType>;
+const maxActions = 16;
+
+// A completed model turn, an accepted job or a tool call alone proves no outcome.
+// Admit only these host reads with their own positive result. Never store their values.
+function confirmed(tool: string, result: unknown) {
+  return (
+    Object.hasOwn(confirmedReads, tool) &&
+    confirmedReads[tool as ReadTool].safeParse(result).success
+  );
+}
+
+export function migrateBrainEvidence(db: Database) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS brain_learning_actions (
+      session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      dispatch_id TEXT NOT NULL REFERENCES task_dispatches(command_id) ON DELETE CASCADE,
+      owner_hash TEXT NOT NULL, source_ref TEXT NOT NULL,
+      action_id TEXT NOT NULL, tool TEXT NOT NULL,
+      PRIMARY KEY (dispatch_id, action_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS brain_learning_source ON brain_learning_actions(source_ref);
+  `);
+}
+
+const reference = (scope: DaemonToolScope) => `brain:${sha256(daemonToolScopeKey(scope))}`;
+const actionId = (ref: string, id: string) => sha256(JSON.stringify([ref, id]));
+
+/** Wrap only the local owner's foreground registry. Stamping cannot change a tool's result. */
+export function bindBrainEvidence(
+  db: Database,
+  scope: DaemonToolScope,
+  binding: OperatorToolBinding,
+  isCurrent: () => boolean,
+): OperatorToolBinding {
+  const ownerId = sha256(scope.ownerId);
+  const ref = reference({ ...scope, ownerId });
+  return {
+    ...binding,
+    async invoke(name, args, call) {
+      const result = await binding.invoke(name, args, call);
+      try {
+        if (
+          scope.ownerId &&
+          call.toolCallId &&
+          !call.signal?.aborted &&
+          !call.untrustedSources?.length &&
+          confirmed(name, result) &&
+          isCurrent()
+        ) {
+          db.query(`INSERT OR IGNORE INTO brain_learning_actions
+            SELECT session_id, command_id, ?, ?, ?, ? FROM command_receipts
+            WHERE session_id = ? AND command_id = ? AND command_type = 'TaskSteer'
+              AND envelope_json ->> '$.ingestionPolicy' = 'eligible'
+              AND envelope_json ->> '$.source' = 'desktop'
+              AND envelope_json ->> '$.taskId' = ?
+              AND envelope_json ->> '$.connectionEpoch' = ?`).run(
+            ownerId,
+            ref,
+            actionId(ref, call.toolCallId),
+            name,
+            scope.sessionId,
+            scope.dispatchId,
+            scope.taskId,
+            scope.connectionEpoch,
+          );
+        }
+      } catch {
+        // Missing proof makes the whole task ineligible, even if its other reads succeeded.
+      }
+      return result;
+    },
+  };
+}
+
+export type BrainFilter = {
+  sessionId?: string;
+  ownerId?: string;
+  threadGeneration?: number;
+  dispatchId?: string;
+  recoveryOnly?: boolean;
+  latestOnly?: boolean;
+  /** When "learn that" was itself accepted, resolve the task immediately before it. */
+  beforeDispatchId?: string;
+};
+
+type Action = { actionId: string; tool: ReadTool; kind: "dynamic_tool"; status: "completed" };
+export type BrainEvidence = {
+  sourceRef: string;
+  threadId: string;
+  completedAt: string;
+  status: "completed";
+  request: string;
+  outcome: string;
+  actions: Action[];
+  recovered: boolean;
+  correction?: {
+    basis: "owner correction" | "requested read after unrelated read";
+    earlier: Action;
+    verified: Action;
+  };
+};
+
+type Task = DaemonToolScope & {
+  sourceRef: string;
+  completedAt: string;
+  accepted: number;
+  terminal: number;
+  instruction: string;
+};
+
+const threadRef = (task: Task) => sha256(brainThreadId(task.sessionId, task.threadGeneration));
+
+// This view remains live through acknowledgement and publication. A pre-migration
+// ledger has no server proofs. Its existing T3 reader and checkpoint still work.
+export function installBrainHistory(db: Database) {
+  if (
+    !db
+      .query(
+        "SELECT 1 FROM ledger.sqlite_schema WHERE type='table' AND name='brain_learning_actions'",
+      )
+      .get()
+  )
+    return;
+  db.exec(`
+    CREATE TEMP VIEW brainTasks AS
+    SELECT DISTINCT s.source_ref AS sourceRef, s.owner_hash AS ownerId,
+      d.session_id AS sessionId, d.command_id AS dispatchId, d.task_id AS taskId,
+      d.connection_epoch AS connectionEpoch, b.thread_generation AS threadGeneration,
+      b.context_epoch AS contextEpoch, a.sequence AS accepted, e.sequence AS terminal,
+      e.created_at AS completedAt, d.instruction
+    FROM ledger.brain_learning_actions s
+    JOIN ledger.task_dispatches d ON d.command_id = s.dispatch_id AND d.session_id = s.session_id
+    JOIN ledger.operator_thread_bindings b ON b.voice_session_id = d.session_id
+    JOIN ledger.command_receipts c ON c.command_id = d.command_id AND c.session_id = d.session_id
+    JOIN ledger.session_events a ON a.session_id = d.session_id AND a.command_id = d.command_id
+    JOIN ledger.session_events e ON e.session_id = d.session_id AND e.command_id = d.command_id
+    WHERE b.status = 'active' AND b.driver = 'brain' AND b.agent = 'brain'
+      AND b.opencode_session_id = d.session_id || '/' || b.thread_generation
+      AND a.sequence > b.context_start_sequence AND e.sequence > a.sequence
+      AND a.event_type = 'TaskAccepted' AND e.event_type = 'TaskCompleted'
+      AND a.connection_epoch = d.connection_epoch AND e.connection_epoch = d.connection_epoch
+      AND a.history_generation = c.history_generation AND e.history_generation = c.history_generation
+      AND a.envelope_json ->> '$.taskId' = d.task_id AND e.envelope_json ->> '$.taskId' = d.task_id
+      AND a.envelope_json ->> '$.source' = 'operator' AND e.envelope_json ->> '$.source' = 'operator'
+      AND a.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+      AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+      AND d.state = 'completed' AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
+      AND c.command_type = 'TaskSteer' AND c.state = 'succeeded'
+      AND c.envelope_json ->> '$.commandId' = d.command_id
+      AND c.envelope_json ->> '$.sessionId' = d.session_id
+      AND c.envelope_json ->> '$.source' = 'desktop'
+      AND c.envelope_json ->> '$.ingestionPolicy' = 'eligible'
+      AND c.envelope_json ->> '$.taskId' = d.task_id
+      AND c.envelope_json ->> '$.connectionEpoch' = d.connection_epoch
+      AND c.envelope_json ->> '$.payload.instruction' = d.instruction
+      AND length(d.instruction) BETWEEN 1 AND 256
+      AND c.envelope_json ->> '$.payload.includeTranscriptTail' IS NOT 1
+      AND c.envelope_json ->> '$.payload.attachmentIds' IS NULL
+      AND NOT EXISTS (SELECT 1 FROM ledger.session_events x
+        WHERE x.session_id = d.session_id AND x.command_id = d.command_id
+          AND (x.envelope_json ->> '$.ingestionPolicy' IS NOT 'eligible'
+            OR x.history_generation <> c.history_generation
+            OR x.event_type IN ('TaskFailed', 'TaskCancelled')
+            OR (x.event_type = 'TaskAccepted' AND x.sequence <> a.sequence)
+            OR (x.event_type = 'TaskCompleted' AND x.sequence <> e.sequence)))
+      AND NOT EXISTS (SELECT 1 FROM ledger.delegation_steers x
+        WHERE x.session_id = d.session_id AND x.task_id = d.task_id
+          AND x.state IN ('dispatching','completed','indeterminate'))
+      AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions x WHERE x.session_id = d.session_id);
+  `);
+}
+
+const available = (db: Database) =>
+  !!db.query("SELECT 1 FROM sqlite_temp_schema WHERE name='brainTasks'").get();
+
+// Only direct diagnostic requests have a representation here. Reject quotations,
+// links and other material instead of trying to redact or summarize free text.
+const requestWords = new Set(
+  "a and are brain can check could current currently daemon effort for get health in is look me model my now of on only our please provider read report requested right saved session show tell the then this up using voice we what which you your".split(
+    " ",
+  ),
+);
+
+function intent(instruction: string) {
+  const text = instruction
+    .trim()
+    .toLowerCase()
+    .replace(/^kate\b[\s,.:!-]*/, "")
+    .replace(/\bwhat['’]s\b/g, "what is")
+    .replace(/[\s,.:?!—-]+/g, " ")
+    .trim();
+  const request = text.replace(/^(?:no|correction) /, "").replace(/^i (?:meant|asked for) /, "");
+  const words = new Set(request.split(" "));
+  if ([...words].some((word) => !requestWords.has(word))) return;
+  const tools: ReadTool[] = [];
+  if (words.has("health") && words.has("daemon")) tools.push("get_daemon_health");
+  if (words.has("model") || words.has("effort")) tools.push(currentModelToolName);
+  if (words.has("voice")) tools.push("get_session_voice");
+  if (!tools.length) return;
+  return { tools, correction: text !== request };
+}
+
+function actionsFor(db: Database, task: Task): Action[] | undefined {
+  if (reference(task) !== task.sourceRef) return;
+  const stamps = db
+    .query<{ action_id: string; tool: ReadTool; source_ref: string }, [string]>(`
+    SELECT action_id, tool, source_ref FROM ledger.brain_learning_actions WHERE dispatch_id = ? LIMIT ${maxActions + 1}
+  `)
+    .all(task.dispatchId);
+  if (!stamps.length || stamps.length > maxActions) return;
+  const steps = db
+    .query<
+      { itemId: string | null; tool: string | null },
+      [string, string, number, number, number, string]
+    >(`
+    SELECT CASE WHEN event_type = 'TaskProgress' AND sequence > ?3 AND sequence < ?4
+      AND connection_epoch = ?5 AND envelope_json ->> '$.source' = 'operator'
+      AND envelope_json ->> '$.ingestionPolicy' = 'eligible'
+      AND envelope_json ->> '$.taskId' = ?6 THEN envelope_json ->> '$.payload.itemId' END AS itemId,
+      CASE WHEN envelope_json ->> '$.ingestionPolicy' = 'eligible'
+        THEN envelope_json ->> '$.payload.message' END AS tool
+    FROM ledger.session_events WHERE session_id = ?1 AND command_id = ?2
+      AND event_type IN ('TaskProgress','TaskDisplay','TaskQuestion','TaskApprovalRequired','TaskArtifact')
+    ORDER BY sequence LIMIT ${maxActions + 1}
+  `)
+    .all(
+      task.sessionId,
+      task.dispatchId,
+      task.accepted,
+      task.terminal,
+      task.connectionEpoch,
+      task.taskId,
+    );
+  if (steps.length !== stamps.length) return;
+  const remaining = new Map(stamps.map((stamp) => [stamp.action_id, stamp]));
+  const actions: Action[] = [];
+  for (const step of steps) {
+    if (!step.itemId || typeof step.itemId !== "string") return;
+    const id = actionId(task.sourceRef, step.itemId);
+    const stamp = remaining.get(id);
+    if (
+      !stamp ||
+      stamp.source_ref !== task.sourceRef ||
+      stamp.tool !== step.tool ||
+      !Object.hasOwn(reads, stamp.tool)
+    )
+      return;
+    remaining.delete(id);
+    actions.push({ actionId: id, tool: stamp.tool, kind: "dynamic_tool", status: "completed" });
+  }
+  return actions;
+}
+
+function episode(db: Database, task: Task): BrainEvidence | null {
+  const request = intent(task.instruction);
+  if (!request) return null;
+  const actions = actionsFor(db, task);
+  if (!actions || !request.tools.every((tool) => actions.some((action) => action.tool === tool)))
+    return null;
+
+  const verified = actions.at(-1)!;
+  if (!request.tools.includes(verified.tool)) return null;
+  let correction: BrainEvidence["correction"];
+  if (request.correction) {
+    // Look up the immediately preceding admission before testing eligibility.
+    // Filtering first could misattribute a correction to an older task.
+    const previous = db
+      .query<Task, [string, number]>(`
+      SELECT * FROM brainTasks WHERE sessionId = ?1 AND accepted = (
+        SELECT MAX(sequence) FROM ledger.session_events WHERE session_id = ?1
+          AND event_type = 'TaskAccepted' AND sequence < ?2)
+        AND completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+    `)
+      .get(task.sessionId, task.accepted);
+    if (
+      !previous ||
+      previous.ownerId !== task.ownerId ||
+      previous.connectionEpoch !== task.connectionEpoch ||
+      previous.terminal >= task.accepted ||
+      intent(previous.instruction)?.correction !== false
+    )
+      return null;
+    const prior = actionsFor(db, previous);
+    if (prior?.length !== 1 || actions.length !== 1 || prior[0]!.tool === verified.tool)
+      return null;
+    const earlier = prior[0]!;
+    correction = { basis: "owner correction", earlier, verified };
+  } else if (
+    request.tools.length === 1 &&
+    actions.length === 2 &&
+    actions[0]!.tool !== verified.tool
+  ) {
+    correction = { basis: "requested read after unrelated read", earlier: actions[0]!, verified };
+  }
+  return {
+    sourceRef: task.sourceRef,
+    threadId: threadRef(task),
+    completedAt: task.completedAt,
+    status: "completed",
+    request: `Check ${request.tools.map((tool) => reads[tool]).join(" and ")}`,
+    outcome: `Confirmed read of ${reads[verified.tool]}`,
+    actions,
+    recovered: !!correction,
+    ...(correction && { correction }),
+  };
+}
+
+/** Re-evaluate the exact proof inside the publisher's ledger snapshot. */
+export function eligibleBrainSource(db: Database, ref: string) {
+  if (!available(db)) return false;
+  const task = db.query<Task, [string]>("SELECT * FROM brainTasks WHERE sourceRef = ?").get(ref);
+  return !!task && !!episode(db, task);
+}
+
+export function findBrainEvidence(
+  db: Database,
+  filter: BrainFilter,
+  oldest = false,
+  threadId?: string | null,
+) {
+  if (!available(db)) return null;
+  const { sessionId, threadGeneration, ownerId, dispatchId, latestOnly, beforeDispatchId } = filter;
+  if (beforeDispatchId !== undefined && !latestOnly) return null;
+  let latest: string | undefined;
+  if (latestOnly) {
+    if (!sessionId || !threadGeneration || !ownerId) return null;
+    const accepted = db
+      .query<{ command_id: string }, [string]>(`
+      SELECT command_id FROM ledger.session_events WHERE session_id = ? AND event_type = 'TaskAccepted'
+      ORDER BY sequence DESC LIMIT 2
+    `)
+      .all(sessionId);
+    if (beforeDispatchId !== undefined && accepted[0]?.command_id !== beforeDispatchId) return null;
+    latest = accepted[beforeDispatchId === undefined ? 0 : 1]?.command_id;
+    if (!latest || (dispatchId !== undefined && dispatchId !== latest)) return null;
+  }
+  const direction = oldest ? "ASC" : "DESC";
+  const candidates = db
+    .query<Task, [string | null, number | null, string | null, string | null]>(`
+    SELECT * FROM brainTasks WHERE completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+      AND sourceRef NOT IN (SELECT source_ref FROM reviewed)
+      AND (?1 IS NULL OR sessionId = ?1) AND (?2 IS NULL OR threadGeneration = ?2)
+      AND (?3 IS NULL OR ownerId = ?3) AND (?4 IS NULL OR dispatchId = ?4)
+    ORDER BY completedAt ${direction}, accepted ${direction}, sourceRef
+  `)
+    .iterate(
+      sessionId ?? null,
+      threadGeneration ?? null,
+      ownerId === undefined ? null : sha256(ownerId),
+      latest ?? dispatchId ?? null,
+    );
+  for (const task of candidates) {
+    if (
+      threadId != null &&
+      threadId !== threadRef(task) &&
+      threadId !== brainThreadId(task.sessionId, task.threadGeneration)
+    )
+      continue;
+    const packet = episode(db, task);
+    if (packet && (!filter.recoveryOnly || packet.recovered)) return packet;
+  }
+  return null;
+}
