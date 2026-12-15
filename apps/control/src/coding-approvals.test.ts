@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { CodingApproval } from "@overseer/protocol";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import type { CodingWorkerBinding } from "@overseer/t3-operator";
@@ -117,6 +117,7 @@ async function fixture(
   return {
     tools,
     effects,
+    close: () => service.close(),
     binding,
     frames,
     ledger,
@@ -180,6 +181,37 @@ test("classifies only eligible calls and releases only the owner's exact task", 
   });
   expect(JSON.stringify(requests)).not.toContain(target.projectId);
   expect(JSON.stringify(requests)).not.toContain("private label");
+
+  const second = f.tools.invoke(
+    "delegate_coding",
+    { task: instruction },
+    { ...tainted, toolCallId: "repeat" },
+  );
+  const result = await f.card();
+  expect(result).toMatchObject({ tool: "delegate_coding" });
+  await f.decide(result.approvalId, "repeat", "deny");
+  expect(await second).toMatchObject({ kind: "denied" });
+  expect(f.effects).toEqual(["launch", instruction]);
+  expect(requests).toHaveLength(1);
+});
+
+test("a stale stop decision cannot change the outstanding job or queue a later interrupt", async () => {
+  await using f = await fixture();
+  const { jobId } = (await f.tools.invoke(
+    "delegate_coding",
+    { task: instruction },
+    { toolCallId: "start" },
+  )) as { jobId: string };
+  const stop = f.tools.invoke("coding_cancel", { jobId }, tainted);
+  const card = await f.card();
+  expect(card.tool).toBe("coding_cancel");
+  f.binding.reasoningEffort = "high";
+  await f.decide(card.approvalId);
+  expect(await stop).toMatchObject({ kind: "denied" });
+  expect(f.effects).toEqual(["launch", instruction]);
+  expect(f.ledger.database.query("select state from coding_worker_jobs").get()).toEqual({
+    state: "open",
+  });
 });
 
 test("even a positive verdict cannot add text, change the target, or spend a grant twice", async () => {
@@ -275,6 +307,24 @@ test("ineligible instructions stay local and a client missing the card cannot co
     });
     expect(checks).toBe(0);
     expect(f.effects).toEqual([]);
+  }
+});
+
+test("expiry and shutdown withdraw a pending card without leaving a job to replay", async () => {
+  for (const reason of ["expired", "closed"]) {
+    await using f = await fixture();
+    const pending = f.tools.invoke("delegate_coding", proposal, tainted);
+    const card = await f.card();
+    if (reason === "closed") await f.close();
+    else {
+      using clock = spyOn(Date, "now");
+      clock.mockReturnValue(card.expiresAt);
+      expect((await f.decide(card.approvalId)).type).toBe("error");
+      expect(await pending).toMatchObject({ kind: "denied" });
+    }
+    expect(await pending).toMatchObject({ kind: "denied" });
+    expect(f.effects).toEqual([]);
+    expect(f.ledger.database.query("select * from coding_worker_jobs").all()).toEqual([]);
   }
 });
 

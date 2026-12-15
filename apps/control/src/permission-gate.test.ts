@@ -859,7 +859,8 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   await action;
   expect(gate.hostCalls).toEqual([]);
 
-  const exact = await brain.call(operator, tools, "delegate_coding", { task: instruction });
+  const renewed = gate.tools(await owner.begin("renewed", instruction));
+  const exact = await brain.call(operator, renewed, "delegate_coding", { task: instruction });
   expect(exact.outcome).toBe("completed");
   expect(requests).toHaveLength(2);
   expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);

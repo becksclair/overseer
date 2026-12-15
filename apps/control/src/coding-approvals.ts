@@ -121,6 +121,9 @@ export class CodingApprovals {
     canShow: () => boolean,
     refresh: () => void,
   ): CodingConsent {
+    // A single owner request can justify at most one automatic action. Reserve the
+    // attempt before awaiting the judge so parallel proposals cannot share it.
+    let mayClassify = true;
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
@@ -133,7 +136,10 @@ export class CodingApprovals {
         : this.#shutdown.signal;
       const valid = () => !signal.aborted && current();
       if (!valid() || this.#pending.has(session)) return false;
-      if (await this.#aligned(scope, action, sources, signal)) return valid();
+      if (mayClassify) {
+        mayClassify = false;
+        if (await this.#aligned(scope, action, sources, signal)) return valid();
+      }
       if (!valid() || !canShow() || this.#pending.has(session)) return false;
 
       const card: CodingApproval = {

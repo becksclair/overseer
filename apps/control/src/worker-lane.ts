@@ -251,9 +251,12 @@ export function createCodingWorkerLane(options: {
     return outcome;
   }
 
-  async function stop(job: JobRow): Promise<"stopped" | "stopping" | "manual"> {
+  async function stop(
+    job: JobRow,
+    verified?: CodingWorkerBinding,
+  ): Promise<"stopped" | "stopping" | "manual"> {
     discardPending(job, "cancelling");
-    const current = await binding();
+    const current = verified ?? (await binding());
     if (!current) return "stopping";
     if (current === "rejected" || !boundTo(job, current)) {
       unreachable(job);
@@ -395,11 +398,26 @@ export function createCodingWorkerLane(options: {
       async function run(
         name: string,
         args: unknown,
-        { toolCallId, signal }: { toolCallId: string; signal?: AbortSignal },
+        { toolCallId, signal, untrustedSources }: Parameters<OperatorToolBinding["invoke"]>[2],
       ) {
         const active = () => !disposed && !signal?.aborted && isCurrentRun();
         if (!active() || !available.some((tool) => tool.name === name))
           return denied("Tool binding is no longer active");
+        // Consent can take minutes. Refuse a stale destination before a steer or
+        // stop can change the stored job, including any pending instruction.
+        let verified: CodingWorkerBinding | undefined;
+        if (untrustedSources?.length && (name === "coding_steer" || name === "coding_cancel")) {
+          const current = await binding();
+          if (
+            !current ||
+            current === "rejected" ||
+            !sameTarget(target, current) ||
+            (name === "coding_steer" && !current.canSend) ||
+            !active()
+          )
+            return denied("Coding action is no longer available");
+          verified = current;
+        }
         switch (name) {
           case "delegate_coding": {
             const input = schemas.delegate_coding.safeParse(args);
@@ -531,7 +549,7 @@ export function createCodingWorkerLane(options: {
             if (!job || job.state === "launching") return denied("No such coding job");
             if (job.state === "stopped" || job.state === "manual")
               return { kind: "result", status: job.state };
-            return { kind: "result", status: await stop(job) };
+            return { kind: "result", status: await stop(job, verified) };
           }
         }
         return denied("Unknown tool");
