@@ -42,6 +42,8 @@ const MAINTENANCE_COMMANDS = new Set([
 
 /** Baked into owner-deployed bundles by `operator-learning-install.ts`; absent when run from source. */
 export type InstalledLearningPaths = Readonly<{
+  profile: string;
+  isolated: boolean;
   workspace: string;
   ledgerPath: string;
   statePath: string;
@@ -251,11 +253,45 @@ export function resolveCliScope(
     allowInstalled?: boolean;
   } = {},
 ): ResolvedCliScope {
-  const baked = allowInstalled ? installedLearningPaths() : undefined;
+  const baked = installedLearningPaths();
+  if (baked?.isolated) {
+    if (scope.productionOwner) {
+      throw new LearningProfileError(
+        "Isolated learning bundle cannot access production",
+        "production_denied",
+      );
+    }
+    if (scope.profile === undefined && scope.profileRoot === undefined) {
+      let ledgerPath = baked.ledgerPath;
+      if (runtimeLedgerPath !== undefined) {
+        const checked = resolveLearningLibrary({
+          env: {},
+          productionOwner: false,
+          profile: baked.profile,
+          runtimeLedgerPath,
+          homeDirectory,
+        });
+        if (!checked.enabled) {
+          throw new LearningProfileError(checked.disabledReason, "isolation_violation");
+        }
+        ledgerPath = checked.ledgerPath;
+      }
+      return {
+        profile: baked.profile,
+        isolated: true,
+        installed: true,
+        allowT3: false,
+        workspace: baked.workspace,
+        ledgerPath,
+        statePath: baked.statePath,
+      };
+    }
+  }
+
   const hasExplicitProfile =
     scope.profile !== undefined || scope.profileRoot !== undefined || scope.productionOwner;
 
-  if (baked && !hasExplicitProfile) {
+  if (allowInstalled && baked && !baked.isolated && !hasExplicitProfile) {
     return {
       profile: PRODUCTION_LEARNING_PROFILE,
       isolated: false,

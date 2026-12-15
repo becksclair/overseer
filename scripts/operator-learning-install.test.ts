@@ -223,7 +223,9 @@ async function history(...args: string[]) {
 
 test("installed scheduled reader reviews and checkpoints a completed task outside the checkout", async () => {
   const database = seedCompletedTask();
-  const instructions = await installOperatorLearning(workspace, database);
+  const instructions = await installOperatorLearning(workspace, database, {
+    productionOwner: true,
+  });
   expect(await Bun.file(instructions).text()).toContain("history.js next");
   const packet = JSON.parse(await history("next"));
   expect(packet).toEqual({
@@ -260,7 +262,7 @@ test("installed tools learn from local evidence and acknowledge only a verified 
       },
     },
   ]);
-  await installOperatorLearning(workspace, database);
+  await installOperatorLearning(workspace, database, { productionOwner: true });
   await server.stop(true);
   const packet = JSON.parse((await run("history.js", "next", "--local")).stdout);
   expect(packet).toMatchObject({
@@ -492,4 +494,122 @@ test("source install CLI isolates by default and preserves user-owned skill edit
   expect(await Bun.file(join(prodWorkspace, ".agents/skills/kate-learn/SKILL.md")).text()).toBe(
     "Owner edited skill\n",
   );
+});
+
+test("freshly installed dev bundles ignore inherited production paths and T3 credentials", async () => {
+  const home = join(directory, "home");
+  const prodWorkspace = join(home, ".overseer", "operator");
+  const prodDb = join(home, "projects", "overseer", ".overseer", "overseer.sqlite");
+  const prodState = join(prodWorkspace, ".overseer-learning", "reviewed.sqlite");
+  const profileRoot = join(directory, "profiles");
+  const devRoot = join(profileRoot, "dev-bundle");
+  const devWorkspace = join(devRoot, "workspace");
+  const devDb = join(devRoot, "ledger.sqlite");
+  const devState = join(devWorkspace, ".overseer-learning", "reviewed.sqlite");
+
+  await mkdir(join(home, "projects", "overseer", ".overseer"), { recursive: true });
+  await mkdir(join(prodWorkspace, ".agents", "skills", "prod-only"), { recursive: true });
+  await writeFile(
+    join(prodWorkspace, ".agents/skills/prod-only/SKILL.md"),
+    "---\nname: prod-only\ndescription: Production skill.\nmetadata:\n  author: kate-learning\n---\n\n1. Prod.\n",
+  );
+  const prodSeed = seedCompletedTask();
+  await Bun.write(prodDb, await Bun.file(prodSeed).bytes());
+  await rm(prodSeed, { force: true });
+
+  await mkdir(devRoot, { recursive: true });
+  const devSeed = seedCompletedTask([
+    {
+      eventId: "t3:tool:settled:progress",
+      payload: {
+        message: "Play music",
+        itemId: "tool",
+        item: { type: "dynamic_tool", local: true, status: "completed", tool: "music.play" },
+      },
+    },
+  ]);
+  await Bun.write(devDb, await Bun.file(devSeed).bytes());
+
+  const inheritedProdEnv = {
+    HOME: home,
+    OVERSEER_T3_WORKSPACE: prodWorkspace,
+    OVERSEER_DATABASE: prodDb,
+    OVERSEER_LEARNING_STATE: prodState,
+    OVERSEER_T3_CREDENTIAL: credentialPath,
+  };
+
+  // Install a DEV bundle from source (no --production-owner) while inheriting production env.
+  const installed = await runSource(
+    "operator-learning-install.ts",
+    ["--profile", "dev-bundle", "--profile-root", profileRoot],
+    inheritedProdEnv,
+  );
+  expect(installed.exitCode).toBe(0);
+
+  const runDevBundle = async (bundle: string, args: string[]) => {
+    const child = Bun.spawn(
+      [process.execPath, join(devWorkspace, ".overseer-learning", bundle), ...args],
+      {
+        cwd: devWorkspace,
+        env: { PATH: process.env.PATH ?? "", ...inheritedProdEnv },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    return { stdout, stderr, exitCode };
+  };
+
+  // Dev history.js reads ONLY its own dev ledger, writes ONLY dev checkpoint, and makes zero T3 calls.
+  const next = await runDevBundle("history.js", ["next"]);
+  expect(next.exitCode).toBe(0);
+  expect(JSON.parse(next.stdout)).toMatchObject({
+    sourceRef,
+    status: "completed",
+    actions: [{ kind: "dynamic_tool", status: "completed", tool: "music.play" }],
+  });
+  expect(calls).toEqual([]);
+  expect(existsSync(prodState)).toBe(false);
+  expect(existsSync(devState)).toBe(true);
+
+  // Dev skill.js read/write and maintenance stay strictly in devWorkspace and ignore prodWorkspace.
+  const readProd = await runDevBundle("skill.js", ["read", "prod-only"]);
+  expect(readProd.exitCode).toBe(0);
+  expect(JSON.parse(readProd.stdout)).toMatchObject({ sha256: null, content: null });
+
+  const draft = join(directory, "dev-draft.md");
+  await writeFile(
+    draft,
+    "---\nname: dev-only\ndescription: Isolated dev skill.\nmetadata:\n  author: kate-learning\n---\n\n1. Dev.\n",
+  );
+  const wroteDev = await runDevBundle("skill.js", [
+    "write",
+    "dev-only",
+    draft,
+    "--expect",
+    "absent",
+  ]);
+  expect(wroteDev.exitCode).toBe(0);
+  expect(existsSync(join(devWorkspace, ".agents/skills/dev-only/SKILL.md"))).toBe(true);
+  expect(existsSync(join(prodWorkspace, ".agents/skills/dev-only"))).toBe(false);
+
+  const listedDev = await runDevBundle("skill.js", ["list"]);
+  expect(listedDev.exitCode).toBe(0);
+  expect(JSON.parse(listedDev.stdout)).toMatchObject({
+    profile: "dev-bundle",
+    isolated: true,
+    skills: [
+      { name: "dev-only", learned: true },
+      { name: "kate-learn", learned: false },
+    ],
+  });
+
+  // Dev bundles refuse escalation to production or explicit production database.
+  expect((await runDevBundle("history.js", ["next", "--production-owner"])).exitCode).toBe(1);
+  expect((await runDevBundle("history.js", ["next", "--database", prodDb])).exitCode).toBe(1);
+  expect((await runDevBundle("skill.js", ["list", "--production-owner"])).exitCode).toBe(1);
 });

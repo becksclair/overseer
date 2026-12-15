@@ -1,7 +1,11 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { LearningProfileError } from "../apps/control/src/learning/library.ts";
+import {
+  DEFAULT_ISOLATED_PROFILE,
+  LearningProfileError,
+  PRODUCTION_LEARNING_PROFILE,
+} from "../apps/control/src/learning/library.ts";
 import { ensureLearningSkill } from "../packages/t3-operator/src/index.ts";
 import {
   assertNoWorkspaceSymlinkAlias,
@@ -19,26 +23,44 @@ async function replaceFile(path: string, content: Uint8Array | string) {
   }
 }
 
-/** Install the scheduled job's reader independently of the source checkout. */
-export async function installOperatorLearning(workspace: string, database: string) {
+/**
+ * Install the scheduled job's reader independently of the source checkout. Production bundle
+ * authority requires explicit `{ productionOwner: true }`; otherwise the bundle stays isolated to
+ * its own baked paths with no ambient overrides or T3 access.
+ */
+export async function installOperatorLearning(
+  workspace: string,
+  database: string,
+  options: { productionOwner?: boolean; profile?: string } = {},
+) {
   const resolvedWorkspace = resolve(workspace);
   const resolvedDatabase = resolve(database);
   const directory = join(resolvedWorkspace, ".overseer-learning");
+  const isolated = options.productionOwner !== true;
+  const profile =
+    options.profile ?? (isolated ? DEFAULT_ISOLATED_PROFILE : PRODUCTION_LEARNING_PROFILE);
   const baked = {
+    profile,
+    isolated,
     workspace: resolvedWorkspace,
     ledgerPath: resolvedDatabase,
     statePath: join(directory, "reviewed.sqlite"),
   };
+  const bannerLines = [
+    `globalThis[Symbol.for("overseer.installedLearning")] = Object.freeze(${JSON.stringify(baked)});`,
+    ...(isolated
+      ? []
+      : [
+          `process.env.OVERSEER_DATABASE ??= ${JSON.stringify(baked.ledgerPath)};`,
+          `process.env.OVERSEER_LEARNING_STATE ??= ${JSON.stringify(baked.statePath)};`,
+          `process.env.OVERSEER_T3_WORKSPACE ??= ${JSON.stringify(baked.workspace)};`,
+        ]),
+  ];
   const bundle = async (entrypoint: string) => {
     const build = await Bun.build({
       entrypoints: [join(import.meta.dir, entrypoint)],
       target: "bun",
-      banner: [
-        `globalThis[Symbol.for("overseer.installedLearning")] = Object.freeze(${JSON.stringify(baked)});`,
-        `process.env.OVERSEER_DATABASE ??= ${JSON.stringify(baked.ledgerPath)};`,
-        `process.env.OVERSEER_LEARNING_STATE ??= ${JSON.stringify(baked.statePath)};`,
-        `process.env.OVERSEER_T3_WORKSPACE ??= ${JSON.stringify(baked.workspace)};`,
-      ].join("\n"),
+      banner: bannerLines.join("\n"),
     });
     if (!build.success) throw new AggregateError(build.logs, `Could not bundle ${entrypoint}`);
     return build.outputs[0]!.text();
@@ -62,7 +84,7 @@ export async function installOperatorLearning(workspace: string, database: strin
 export async function resolveInstallTarget(
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ workspace: string; database: string; isolated: boolean }> {
+): Promise<{ workspace: string; database: string; isolated: boolean; profile: string }> {
   const { values } = parseArgs({
     args,
     options: {
@@ -99,13 +121,17 @@ export async function resolveInstallTarget(
     workspace: resolved.workspace,
     database: resolved.ledgerPath,
     isolated: resolved.isolated,
+    profile: resolved.profile,
   };
 }
 
 if (import.meta.main)
   await resolveInstallTarget(process.argv.slice(2))
-    .then(async ({ workspace, database }) => {
-      const instructions = await installOperatorLearning(workspace, database);
+    .then(async ({ workspace, database, isolated, profile }) => {
+      const instructions = await installOperatorLearning(workspace, database, {
+        productionOwner: !isolated,
+        profile,
+      });
       console.log(
         `Installed. T3 scheduled task prompt: Read ${instructions} and carry out this review.`,
       );
