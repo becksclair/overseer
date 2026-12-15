@@ -249,6 +249,15 @@ function expectAction(result: SkyDesktopResult) {
   return result;
 }
 
+const box = (y: number, x = 10, width = 100, height = 10) => ({
+  bounds: { x, y, width, height, space: "stream_pixels" },
+});
+
+async function attempt(name: string, args: object) {
+  const { id } = await observe();
+  return expectAction(await invoke(name, { observation: id, ...args }));
+}
+
 const click = (observation: string) => invoke("desktop_click", { observation, x: 1, y: 1 });
 
 async function until(condition: () => boolean) {
@@ -594,6 +603,124 @@ describe("input", () => {
       { action: "toggle_element", element_index: 2, arguments: {} },
       { action: "perform_action", element_index: 0, arguments: { action_name: "increment" } },
     ]);
+  });
+
+  describe("selection evidence", () => {
+    const plainFlags = ["ax", "enabled"];
+    /** Two rows with the same label, a button in the first and a sidebar selection. */
+    const rows = () => [
+      element(0, "list_item", "sample.txt", { ...box(10), semantic_actions: ["select"] }),
+      element(1, "text", "sample.txt", box(11, 12, 60, 8)),
+      element(2, "button", "Remove", { ...box(10, 90, 20), semantic_actions: ["click"] }),
+      element(3, "list_item", "sample.txt", { ...box(30), semantic_actions: ["select"] }),
+      element(4, "list_item", "Sidebar", {
+        ...box(60),
+        state_flags: [...plainFlags, "selected"],
+      }),
+    ];
+    const select = (...indexes: number[]): undefined => {
+      service.screen = screens[1];
+      for (const index of indexes)
+        service.elements[index]!.state_flags = [...plainFlags, "selected"];
+    };
+    beforeEach(() => void (service.elements = rows()));
+
+    const proven = { effect: "verified", proof: { kind: "state", observed: "selected" } };
+
+    test.each<[string, string, object]>([
+      ["the select operation", "desktop_element", { element: 0, operation: "select" }],
+      ["the activate operation", "desktop_element", { element: 0, operation: "activate" }],
+      ["a click on the row", "desktop_click", { element: 0 }],
+      ["a click on its label", "desktop_click", { element: 1 }],
+      ["a click at a point", "desktop_click", { x: 80, y: 15 }],
+    ])("%s is verified by the same readback", async (_name, tool, args) => {
+      service.act = () => select(0);
+      const result = await attempt(tool, args);
+      expect(result).toMatchObject(proven);
+      expect(JSON.stringify(result.proof)).not.toContain("sample");
+    });
+
+    test("a selection that replaces another, or also marks the cell, is verified", async () => {
+      service.act = () => {
+        service.elements[4]!.state_flags = plainFlags;
+        select(0, 1);
+      };
+      expect(await attempt("desktop_click", { element: 0 })).toMatchObject(proven);
+    });
+
+    test("the row is still recognized when selecting it adds other elements", async () => {
+      service.act = () => {
+        select(0);
+        service.elements.unshift(element(0, "button", "Share", box(90)));
+        for (const [index, item] of service.elements.entries()) item.element_index = index;
+      };
+      expect(await attempt("desktop_click", { element: 0 })).toMatchObject(proven);
+    });
+
+    test.each<[string, object, () => undefined]>([
+      ["only the pixels changed", { element: 0 }, () => select()],
+      ["another row with the same label was selected", { element: 0 }, () => select(3)],
+      ["more than the target was selected", { element: 0 }, () => select(0, 3)],
+      ["the target was already selected", { element: 4 }, () => select()],
+      ["a button in the row was the target", { element: 2 }, () => select(0)],
+      ["the click asked to open it", { element: 0, clicks: 2 }, () => select(0)],
+      ["the click asked for its menu", { element: 0, button: "right" }, () => select(0)],
+      [
+        "the row moved",
+        { element: 0 },
+        () => {
+          select(0);
+          service.elements[0]!.bounds = box(20).bounds;
+        },
+      ],
+      [
+        "another item took the row's place",
+        { element: 0 },
+        () => {
+          select(0);
+          service.elements[1]!.name = "other.txt";
+        },
+      ],
+      [
+        "the selected element was not there before",
+        { x: 80, y: 80 },
+        () => {
+          select();
+          service.elements.push(
+            element(5, "list_item", "New", { ...box(75), state_flags: ["ax", "selected"] }),
+          );
+        },
+      ],
+    ])("a click proves nothing when %s", async (_name, args, change) => {
+      service.act = change;
+      const result = await attempt("desktop_click", args);
+      expect(result.effect).toBe("changed");
+      expect(result.proof).toBeUndefined();
+    });
+
+    test("a click that changes nothing is not a selection", async () => {
+      const result = await attempt("desktop_click", { element: 0 });
+      expect(result.effect).toBe("unchanged");
+      expect(result.proof).toBeUndefined();
+    });
+
+    test("a key has no target, so a selection after it is only a change", async () => {
+      service.act = () => select(0);
+      const result = await attempt("desktop_press_key", { key: "Down" });
+      expect(result.effect).toBe("changed");
+      expect(result.proof).toBeUndefined();
+    });
+
+    test("a spent observation cannot claim the selection it caused", async () => {
+      service.act = () => select(0);
+      const { id } = await observe();
+      expectAction(await invoke("desktop_click", { observation: id, element: 0 }));
+      expect(await invoke("desktop_click", { observation: id, element: 0 })).toMatchObject({
+        kind: "refused",
+        code: "StaleObservation",
+      });
+      expect(service.actions()).toHaveLength(1);
+    });
   });
 
   test("reports a window the action closed", async () => {

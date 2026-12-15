@@ -765,6 +765,9 @@ function prove(
     });
     return field && { kind: "text", observed: clip(valueOf(field) ?? "") };
   }
+  const point = selectingPoint(call, before);
+  if (point)
+    return selectedAt(point, before, after) ? { kind: "state", observed: "selected" } : undefined;
   if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
 
   const previous = before.elements[call.args.element]!;
@@ -787,6 +790,78 @@ function prove(
   const expected = expectedStates[call.args.operation];
   if (expected && element.state_flags.includes(expected))
     return { kind: "state", observed: expected };
+}
+
+/** Where an input that can select an item was aimed. Other clicks ask for something else. */
+function selectingPoint(call: SkyDesktopCall, shot: Observed["shot"]) {
+  let element: number | undefined;
+  if (call.name === "desktop_click") {
+    const { x, y, button = "left", clicks = 1 } = call.args;
+    if (button !== "left" || clicks !== 1) return;
+    if (x !== undefined && y !== undefined) return { x, y };
+    element = call.args.element;
+  } else if (call.name === "desktop_element" && call.args.operation === "activate")
+    element = call.args.element;
+  const target = element === undefined ? undefined : shot.elements[element];
+  return target && visibleCenter(target, shot);
+}
+
+/**
+ * Whether the item at this point, and nothing elsewhere, went from unselected to selected. Items
+ * are matched by place and content, because ids shift and several can share a label.
+ */
+function selectedAt(
+  point: { x: number; y: number },
+  before: Observed["shot"],
+  after: Observed["shot"],
+) {
+  const held = new Set(before.elements.filter(isSelected).map(identity));
+  const gained = after.elements.filter((item) => isSelected(item) && !held.has(identity(item)));
+  const chosen = new Set(gained.map(identity));
+  const remaining = new Set(after.elements.map(identity));
+  // A control inside the item has its own effect, which the selection does not show.
+  const diverts = (element: SkyElement) =>
+    covers(element, point) &&
+    !chosen.has(identity(element)) &&
+    element.semantic_actions.some((action) => action === "click" || action === "toggle");
+
+  return (
+    gained.length > 0 &&
+    gained.every((item) => {
+      const contents = before.elements.filter((element) => within(element, item));
+      return (
+        covers(item, point) &&
+        contents.filter((element) => identity(element) === identity(item)).length === 1 &&
+        contents.every((element) => remaining.has(identity(element)) && !diverts(element))
+      );
+    })
+  );
+}
+
+function isSelected({ state_flags }: SkyElement) {
+  return state_flags.includes("selected");
+}
+
+function identity(element: SkyElement) {
+  const { role, name, description, bounds } = element;
+  return JSON.stringify([role, name, description, valueOf(element), bounds]);
+}
+
+function covers({ bounds }: SkyElement, { x, y }: { x: number; y: number }) {
+  return (
+    bounds?.space === "stream_pixels" &&
+    x >= bounds.x &&
+    y >= bounds.y &&
+    x < bounds.x + bounds.width &&
+    y < bounds.y + bounds.height
+  );
+}
+
+function within({ bounds }: SkyElement, outer: SkyElement) {
+  return (
+    bounds?.space === "stream_pixels" &&
+    covers(outer, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 })
+  );
 }
 
 /** Element ids belong to one observation, so a later one must also look like the same control. */
