@@ -400,6 +400,7 @@ export type OperatorRuntimeOptions = Omit<
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     deliverVisualAnswer?(input: {
       partial?: boolean;
+      silent?: boolean;
       voiceSessionId: string;
       providerSessionId: string;
       turnId: string;
@@ -3060,19 +3061,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
-    const deliver = (summary: string, partial = false) => {
+    const deliver = (summary: string, partial = false, silent = false) => {
       const sent = options.openAiRealtime?.deliverVisualAnswer?.({
         voiceSessionId: sessionId,
         providerSessionId,
         turnId,
         summary,
         partial,
+        ...(silent && { silent }),
       });
-      desktopTelemetry({
-        kind: "delivery",
-        id,
-        status: sent ? (partial ? "progress" : "final") : "blocked",
-      });
+      if (!silent)
+        desktopTelemetry({
+          kind: "delivery",
+          id,
+          status: sent ? (partial ? "progress" : "final") : "blocked",
+        });
+      return sent === true;
     };
     if (
       !mode ||
@@ -3094,9 +3098,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }
     desktopTelemetry({ kind: "request", id, status: "start" });
     const callCurrent = () => run.current() && desktopOwner(sessionId, providerSessionId) === owner;
-    const answer = (summary: string, partial = false) => {
-      if (callCurrent()) deliver(summary, partial);
-    };
+    const answer = (summary: string, partial = false, silent = false) =>
+      callCurrent() && deliver(summary, partial, silent);
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
       if (!callCurrent() || !(await run.ready())) {
@@ -3144,7 +3147,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 references: q.desktopReferences,
                 admitted,
                 current,
-                progress: (text) => answer(text, true),
+                progress: (text, silent) => answer(text, true, silent),
                 stopped(message) {
                   if (spokenDesktop?.run === run) spokenDesktop.failure = message;
                 },

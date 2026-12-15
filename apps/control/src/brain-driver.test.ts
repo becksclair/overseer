@@ -2353,6 +2353,7 @@ describe("brain driver", () => {
     "revoke",
     "stop",
     "replace",
+    "fresh-status",
     "cycle",
     "no-window",
     "unseen",
@@ -2432,9 +2433,11 @@ describe("brain driver", () => {
         classify: async ({ dialogue }) =>
           dialogue.at(-1)?.text === "My favourite fruit is a peach."
             ? "none"
-            : scenario === "read" || scenario === "no-window"
-              ? "visual"
-              : "desktop",
+            : scenario === "replace" && dialogue.at(-1)?.text === "No, use Ready instead."
+              ? "desktop_followup"
+              : scenario === "read" || scenario === "no-window"
+                ? "visual"
+                : "desktop",
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
@@ -2442,6 +2445,7 @@ describe("brain driver", () => {
         onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
+      const deliveries = spyOn(gateway, "deliverVisualAnswer");
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
       const release = Promise.withResolvers<void>();
@@ -2458,11 +2462,13 @@ describe("brain driver", () => {
         if (
           scenario === "cycle" ||
           wire.length === 1 ||
-          (scenario === "replace" && wire.length === 2)
+          (scenario === "replace" && wire.length === 2) ||
+          (scenario === "fresh-status" && wire.length <= 3)
         ) {
           fixture.end(
             scenario === "cycle" ||
               scenario === "act" ||
+              (scenario === "fresh-status" && wire.length !== 2) ||
               scenario === "refused" ||
               scenario === "unconfirmed" ||
               (scenario === "replace" && wire.length === 2)
@@ -2537,12 +2543,18 @@ describe("brain driver", () => {
                   observation: {
                     id: "fixture-417",
                     png:
-                      (scenario === "replace" || scenario === "cycle") && calls.length > 1
+                      (scenario === "replace" ||
+                        scenario === "cycle" ||
+                        scenario === "fresh-status") &&
+                      calls.length > 1
                         ? Buffer.from(encoded, "base64")
                         : png,
                     width: 1,
                     height: 1,
-                    elements: [],
+                    elements:
+                      scenario === "fresh-status" && calls.length !== 2
+                        ? [{ id: calls.length, role: "dialog" }]
+                        : [],
                     omitted: 0,
                     accessibility: "complete",
                     window: {
@@ -2644,6 +2656,17 @@ describe("brain driver", () => {
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
+        } else if (scenario === "fresh-status") {
+          await until(() => disposed, 3500);
+          const progress = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .filter((d) => d.partial);
+          expect(progress.map((d) => [d.summary, !!d.silent])).toEqual([
+            ["A dialog is open.", false],
+            ["", true],
+            ["A dialog is open.", false],
+          ]);
+          expect(sent.filter((m) => m.includes("A dialog is open."))).toHaveLength(2);
         } else if (scenario === "cycle") {
           await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
           expect(wire).toHaveLength(4);
@@ -2703,15 +2726,17 @@ describe("brain driver", () => {
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
         }
         expect(calls).toEqual(
-          scenario === "cycle"
-            ? Array(3).fill("desktop_activate_window")
-            : scenario === "replace"
-              ? ["desktop_observe", "desktop_activate_window"]
-              : [
-                  scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                    ? "desktop_activate_window"
-                    : "desktop_observe",
-                ],
+          scenario === "fresh-status"
+            ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
+            : scenario === "cycle"
+              ? Array(3).fill("desktop_activate_window")
+              : scenario === "replace"
+                ? ["desktop_observe", "desktop_activate_window"]
+                : [
+                    scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                      ? "desktop_activate_window"
+                      : "desktop_observe",
+                  ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);
