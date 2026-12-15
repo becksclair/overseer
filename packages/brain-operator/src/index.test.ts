@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { freshTestDirectory } from "./testing/test-directory.ts";
 import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
+import { terraResponses } from "./testing/desktop-terra.ts";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import {
   computerObservation,
   consumeComputerObservation,
@@ -15,7 +17,7 @@ import {
   type OperatorEvent,
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
@@ -29,6 +31,7 @@ import {
 } from "./index.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { ObservationRun } from "./computer-use.ts";
+import { fireworksRoute } from "./fireworks.ts";
 import {
   fakeCodexToken,
   fixtureCredentials,
@@ -3367,7 +3370,9 @@ describe("Fireworks foreground Brain", () => {
     const history: unknown[][] = [];
     const summaries: unknown[] = [];
     const descriptions: string[][] = [];
+    const wireTools: unknown[] = [];
     fixture.inspect((messages, definitions) => {
+      wireTools.push(definitions);
       descriptions.push(definitions.map(({ function: fn }) => fn.description));
       wire.push(JSON.stringify(messages));
       const latest = messages.findLast((message) => message.role === "tool")?.content;
@@ -3385,7 +3390,7 @@ describe("Fireworks foreground Brain", () => {
       );
       fixture.answer(() => (next ? "private-narration" : "The sequence ended."));
     });
-    return { ...harness, history, summaries, descriptions };
+    return { ...harness, history, summaries, descriptions, wireTools };
   }
 
   async function actionSequence(steps: Attempt[]) {
@@ -3396,7 +3401,7 @@ describe("Fireworks foreground Brain", () => {
     return { ...harness, events };
   }
 
-  test("desktop summarizes historical selections, verified inputs and repeated attempts past the rolling window", async () => {
+  test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
     const selected = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
     const steps: Attempt[] = [
@@ -3423,8 +3428,7 @@ describe("Fireworks foreground Brain", () => {
     steps.push(["observe", {}, observedView("Latest")]);
     const { wire, history, summaries, events, transcripts, manager, open, operator, tools } =
       await actionSequence(steps);
-    expect(summaries.slice(0, 18).every((s) => s === undefined)).toBe(true);
-    expect(history.at(-1)).toHaveLength(16);
+    expect(history.at(-1)).toHaveLength(steps.length - 1);
     const summary = summaries.at(-1);
     expect(summary).toMatchObject({
       firstWindowTitle: "Projects",
@@ -3498,6 +3502,8 @@ describe("Fireworks foreground Brain", () => {
       ]);
     steps.push(["observe", {}, observedView("Current")]);
     const { summaries } = await actionSequence(steps);
+    expect((summaries.at(-1) as { verifiedInputs: unknown[] }).verifiedInputs).toHaveLength(7);
+    expect(Buffer.byteLength(JSON.stringify(summaries.at(-1)))).toBeGreaterThan(1536);
     expect(summaries.at(-1)).toMatchObject({
       attemptsByInput: expect.arrayContaining([
         expect.objectContaining({ input: "click", x: 5, y: 10, count: 20, effect: "changed" }),
@@ -3507,8 +3513,156 @@ describe("Fireworks foreground Brain", () => {
         expect.objectContaining({ proofKind: "value", windowTitle: title + "6" }),
       ]),
     });
-    for (const summary of summaries.filter(Boolean))
-      expect(Buffer.byteLength(JSON.stringify(summary))).toBeLessThanOrEqual(1536);
+  });
+
+  test("desktop retains every distinct attempt, verified input, selection and title return with room", async () => {
+    const steps: Attempt[] = [];
+    for (let i = 0; i < 20; i++) {
+      const view = observedView("View " + i, "Selection " + i);
+      steps.push(
+        ["click", { x: i, y: 1 }, { ...view, effect: "unchanged" }],
+        [
+          "set_value",
+          { value: "private-edit" },
+          { ...view, effect: "verified", proof: { kind: "value" } },
+        ],
+      );
+    }
+    for (let i = 0; i < 20; i++) steps.push(["observe", {}, observedView("View " + i)]);
+    steps.push(["observe", {}, observedView("Now")]);
+    const { history, summaries, wire } = await actionSequence(steps);
+    const summary = summaries.at(-1) as Record<string, unknown[]>;
+    for (const field of ["attemptsByInput", "verifiedInputs", "titleRevisits"])
+      expect(summary[field]).toHaveLength(20);
+    expect(history.at(-1)).toHaveLength(60);
+    for (let i = 0; i < 20; i++)
+      expect(history.at(-1)![i * 2]).toMatchObject({ x: i, selected: ["Selection " + i] });
+    expect(wire.at(-1)).not.toContain("private-edit");
+  });
+
+  test("desktop compacts only a pressured request and reserves High output in both encodings", async () => {
+    const steps: Attempt[] = Array.from({ length: 60 }, (_, i) => [
+      "press_key",
+      { key: i % 2 ? "Cmd+C" : "Cmd+Up" },
+      { ...observedView("Earlier", "Selection.pdf"), effect: "unchanged" },
+    ]);
+    const padding = "q".repeat(392000);
+    steps.push(
+      [
+        "type_text",
+        { text: "private-current".repeat(70) },
+        { ...observedView("Current"), padding },
+      ],
+      ["observe", {}, observedView("Fresh")],
+    );
+    const { history, summaries, wire, fixture, wireTools, events, transcripts } =
+      await actionSequence(steps);
+    const recent = history.at(-2)!;
+    expect(recent.length).toBeGreaterThan(0);
+    expect(recent.length).toBeLessThan(60);
+    expect(recent).toEqual(history.at(-1)!.slice(60 - recent.length, 60));
+    expect(summaries.at(-2)).toMatchObject({ firstSelection: { selected: ["Selection.pdf"] } });
+    expect(history.at(-1)).toHaveLength(61);
+    expect(wire.at(-1)).not.toMatch(/padding|private-current/u);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /padding|Selection\.pdf|priorSteps/u,
+    );
+    const request = fixture.requests.at(-2)!;
+    expect(request).toMatchObject({ maxTokens: 8192, reasoningEffort: "high" });
+    const messages = JSON.parse(wire.at(-2)!);
+    expect(messages.at(-3).tool_calls[0].function.arguments).toBe(JSON.stringify(steps.at(-2)![1]));
+    expect(messages.at(-2).content).toContain(padding);
+    const tools = wireTools.at(-2);
+    const responses = terraResponses.encode({
+      model: "gpt-6.1-terra",
+      service_tier: "priority",
+      store: false,
+      stream: true,
+      reasoning_effort: request.reasoningEffort,
+      max_completion_tokens: request.maxTokens,
+      messages,
+      tools,
+    });
+    expect(responses).toMatchObject({ max_output_tokens: 8192, reasoning: { effort: "high" } });
+    const { model } = fireworksRoute(undefined, []);
+    for (const payload of [{ messages, tools }, responses]) {
+      const text = JSON.stringify(payload, (key, value) =>
+        key === "image_url" ? undefined : value,
+      );
+      expect(text).toContain("priorSteps");
+      const available = (extra: string) =>
+        clampMaxTokensToContext(
+          model,
+          normalizeContext({
+            messages: [
+              {
+                role: "user",
+                timestamp: 0,
+                content: [
+                  { type: "text", text: text + extra },
+                  { type: "image", data: sample, mimeType: "image/png" },
+                ],
+              },
+            ],
+          }),
+          model.maxTokens,
+        );
+      expect(available("")).toBe(8192);
+      expect(available(JSON.stringify(history.at(-1)))).toBeLessThan(8192);
+    }
+  });
+
+  test.each([1, 2])(
+    "desktop accounts for each of %i mandatory images before sending the whole batch",
+    async (count) => {
+      const { fixture, tools, run, rejections, transcripts, first, second } = await desktopSetup();
+      fixture.inspect(() => {
+        if (fixture.requests.length === 1)
+          return desktopProposal(
+            ["private-a", "desktop_observe", '{"app":"Red"}'],
+            ["private-b", "desktop_observe", '{"app":"Blue"}'],
+          );
+        fixture.answer(() => "Finished.");
+      });
+      tools.invoke = async (_, __, call) => {
+        const initial = call.desktopBatch!.index === 0;
+        return desktopObservation({
+          isCurrent: () => true,
+          data: initial ? { padding: "q".repeat(394000) } : { status: "read" },
+          png: initial ? first : count === 2 ? second : undefined,
+        });
+      };
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe(count === 1 ? "completed" : "failed");
+      expect(fixture.requests.map((request) => request.maxTokens)).toEqual(
+        count === 1 ? [8192, 8192] : [8192],
+      );
+      expect(rejections).toEqual(count === 1 ? [] : [["transport"]]);
+      expect(first.some(Boolean)).toBe(false);
+      if (count === 2) expect(second.some(Boolean)).toBe(false);
+      expect(JSON.stringify([events, transcripts.commits])).not.toContain("padding");
+    },
+  );
+
+  test("desktop preserves High output when previous usage included a large released view", async () => {
+    const prototype = Object.getPrototypeOf(createModels()) as ReturnType<typeof createModels>;
+    const stream = prototype.streamSimple;
+    const spy = spyOn(prototype, "streamSimple").mockImplementation(function (
+      this: typeof prototype,
+      model,
+      context,
+      options,
+    ) {
+      const previous = context.messages.at(-2);
+      if (previous?.role === "assistant") previous.usage.totalTokens = model.contextWindow - 1;
+      return stream.call(this, model, context, options);
+    });
+    cleanup.push(() => spy.mockRestore());
+    const { fixture } = await actionSequence([
+      ["click", { x: 1, y: 1 }, observedView("Earlier")],
+      ["observe", {}, observedView("Next")],
+    ]);
+    expect(fixture.requests.map((request) => request.maxTokens)).toEqual([8192, 8192, 8192]);
   });
 
   test("desktop keeps long history private across edits, unsupported tools and unverified evidence", async () => {
@@ -3566,6 +3720,7 @@ describe("Fireworks foreground Brain", () => {
       /Edited|Unrelated|private-|Ignore|secret|future_tool|state/iu,
     );
     expect(JSON.stringify(history)).not.toMatch(/future_tool|Unrelated/u);
+    expect(JSON.stringify(history.at(-1))).not.toMatch(/Edited|private-|Ignore|secret/iu);
   });
 
   test.each(["resume", "abort", "revoke"])(
@@ -3606,13 +3761,13 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test("desktop bounds the live wire over forty steps without changing the owner prefix", async () => {
+  test("desktop preserves forty steps without changing the owner prefix", async () => {
     const steps: Attempt[] = Array.from({ length: 40 }, (_, i) => [
       "press_key",
       { key: i % 2 ? "Cmd+C" : "Cmd+Up", observation: "private-handle" },
       observedView(i % 2 ? "Projects" : "Archive", i % 2 ? "Budget.pdf" : "Projects"),
     ]);
-    const { wire, descriptions, transcripts } = await actionSequence(steps);
+    const { wire, descriptions, transcripts, history } = await actionSequence(steps);
     const last = JSON.parse(wire.at(-1)!);
     expect(descriptions.every((row) => row.length === 1 && row[0] === "press_key")).toBe(true);
     for (const body of wire.slice(1))
@@ -3621,7 +3776,7 @@ describe("Fireworks foreground Brain", () => {
     expect(wire.at(-1)).not.toMatch(
       /History excludes|strategySignal|view#|workingContext|priorActionAttempts/u,
     );
-    expect(Buffer.byteLength(wire.at(-1)!)).toBeLessThan(8000);
+    expect(history.at(-1)).toHaveLength(39);
     expect(toolResults(transcripts)).toHaveLength(40);
   });
 
@@ -3878,19 +4033,17 @@ describe("Fireworks foreground Brain", () => {
       });
   });
 
-  test("desktop bounds priorSteps by UTF-8 bytes and drops the oldest whole rows", async () => {
+  test("desktop preserves whole UTF-8 rows beyond the former byte cap", async () => {
     const title = "文字".repeat(30);
     const steps: Attempt[] = Array.from({ length: 18 }, (_, i) => [
       "click",
       { x: i, y: 80 },
       observedView(title, title),
     ]);
-    const { history, summaries } = await actionSequence(steps);
+    const { history } = await actionSequence(steps);
     const priorSteps = history.at(-1)!;
-    for (const summary of summaries.filter(Boolean))
-      expect(Buffer.byteLength(JSON.stringify(summary))).toBeLessThanOrEqual(1536);
-    expect(Buffer.byteLength(JSON.stringify({ priorSteps }))).toBeLessThanOrEqual(4096);
-    expect(priorSteps.length).toBeLessThan(16);
+    expect(Buffer.byteLength(JSON.stringify({ priorSteps }))).toBeGreaterThan(4096);
+    expect(priorSteps).toHaveLength(17);
     expect(priorSteps.at(-1)).toMatchObject({ x: 16, windowTitle: title, selected: [title] });
   });
 
@@ -3961,32 +4114,52 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
-  test("desktop keeps distinct document shortcuts after quiet readbacks and rolling eviction", async () => {
-    const view = observedView("Draft");
-    const keys = ["cmd+s", "cmd+o", "cmd+w", "cmd+f", "cmd+shift+s", "cmd+c"];
-    const steps: Attempt[] = ["Cmd+S", "Cmd+O", "Cmd+W", "Cmd+F", "Cmd+Shift+S", "Cmd+C"].map(
-      (key) => ["press_key", { key }, { ...view, effect: "unchanged" }],
-    );
-    for (let i = 0; i < 17; i++) steps.push(["observe", {}, view]);
-    const { history, summaries, events, transcripts } = await actionSequence(steps);
-    const attempts = keys.map((key) => ({
-      input: "press_key",
-      key,
-      effect: "unchanged",
-      windowTitle: "Draft",
-      times: 1,
-      captured: true,
-    }));
-    expect(summaries.at(-1)).toEqual({
-      firstWindowTitle: "Draft",
-      attemptsByInput: attempts.toReversed().map((row) => Object.assign({ count: 1 }, row)),
-    });
-    expect(history[7]).toEqual(attempts);
-    expect(history.at(-1)).toHaveLength(16);
-    expect(JSON.stringify(history.at(-1))).not.toContain("press_key");
-    expect(Buffer.byteLength(JSON.stringify(summaries.at(-1)))).toBeLessThanOrEqual(1536);
-    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/cmd\+|Draft|priorSteps/iu);
-  });
+  test.each([
+    { group: "document", chords: ["Cmd+S", "Cmd+O", "Cmd+W", "Cmd+F", "Cmd+Shift+S", "Cmd+C"] },
+    {
+      group: "editing",
+      chords: [
+        "Cmd+A",
+        "Cmd+C",
+        "Cmd+V",
+        "Cmd+X",
+        "Cmd+Z",
+        "Cmd+Shift+Z",
+        "Cmd+Up",
+        "Cmd+Down",
+        "Cmd+Left",
+      ],
+    },
+  ])(
+    "desktop keeps all $group shortcuts after quiet readbacks and seventeen more captures",
+    async ({ chords }) => {
+      const view = observedView("Draft");
+      const keys = chords.map((key) => key.toLowerCase());
+      const steps: Attempt[] = chords.map((key) => [
+        "press_key",
+        { key },
+        { ...view, effect: "unchanged" },
+      ]);
+      for (let i = 0; i < 17; i++) steps.push(["observe", {}, view]);
+      const { history, summaries, events, transcripts } = await actionSequence(steps);
+      const attempts = keys.map((key) => ({
+        input: "press_key",
+        key,
+        effect: "unchanged",
+        windowTitle: "Draft",
+        times: 1,
+        captured: true,
+      }));
+      expect(summaries.at(-1)).toEqual({
+        firstWindowTitle: "Draft",
+        attemptsByInput: attempts.toReversed().map((row) => Object.assign({ count: 1 }, row)),
+      });
+      expect(history[keys.length + 1]).toEqual(attempts);
+      expect(history.at(-1)).toHaveLength(keys.length + 16);
+      expect(history.at(-1)!.slice(0, keys.length)).toEqual(attempts);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/cmd\+|Draft|priorSteps/iu);
+    },
+  );
 
   test("desktop groups shortcut aliases without counting unrelated redacted inputs as repeats", async () => {
     const view = observedView("Panel");
@@ -4028,7 +4201,7 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
-  test("desktop bounds recall and admits only whole, canonical shortcut spellings", async () => {
+  test("desktop recalls only whole, canonical shortcut spellings", async () => {
     const cases: [string, string?][] = [
       ["Alt+Command+V", "cmd+option+v"],
       ["Opt+Meta+V", "cmd+option+v"],
@@ -4079,7 +4252,7 @@ describe("Fireworks foreground Brain", () => {
         times: 2,
         ...(key && { key }),
       });
-      expect(history[i + 2]).toEqual(expected.slice(-16));
+      expect(history[i + 2]).toEqual(expected);
     }
     expect(wire.at(-1)).not.toContain("private-key");
     expect(JSON.stringify(transcripts.commits)).not.toMatch(/private-|priorSteps|cmd\+/iu);

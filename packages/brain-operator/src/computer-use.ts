@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import {
   createAssistantMessageEventStream,
   getCurrentTools,
+  normalizeContext,
   validateToolArguments,
   type AssistantMessage,
   type SimpleStreamOptions,
   type TranscriptContext,
   type ToolCall,
 } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import {
   consumeComputerObservation,
   skyCuaObserveTool,
@@ -20,9 +22,6 @@ export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_VISUAL_ANSWER = 8_000;
-const MAX_STEPS = 16;
-const MAX_STEP_BYTES = 4096;
-const MAX_HISTORY_BYTES = 1536;
 const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
@@ -434,11 +433,10 @@ type VerifiedInput = {
 };
 
 // Only projections which already went to this dispatch's provider are eligible.
-// The summary overlaps the rolling tail. Counts describe matching observations
+// The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
 class StepHistory {
-  readonly recent: PriorStep[] = [];
-  #truncated = false;
+  readonly #steps: PriorStep[] = [];
   #firstWindowTitle?: string;
   #firstSelection?: Pick<PriorStep, "windowTitle" | "selected">;
   #previousTitle?: string;
@@ -453,13 +451,7 @@ class StepHistory {
     // Independent siblings have proposal order, not a navigation order.
     if (single && windowTitle && windowTitle !== this.#previousTitle) {
       this.#previousTitle = windowTitle;
-      remember(
-        this.#titles,
-        windowTitle,
-        (this.#titles.get(windowTitle) ?? 0) + 1,
-        this.#firstWindowTitle,
-        this.#firstSelection?.windowTitle,
-      );
+      remember(this.#titles, windowTitle, (this.#titles.get(windowTitle) ?? 0) + 1);
     }
     if (effect === "verified" && "proofKind" in step && step.proofKind) {
       const proof = {
@@ -487,27 +479,37 @@ class StepHistory {
         remember(this.#attempts, key, { ...step, count: occurrences });
       }
     }
-    this.recent.push(step);
-    while (
-      this.recent.length > MAX_STEPS ||
-      Buffer.byteLength(JSON.stringify({ priorSteps: this.recent })) > MAX_STEP_BYTES
-    ) {
-      this.recent.shift();
-      this.#truncated = true;
-    }
+    this.#steps.push(step);
   }
 
-  summary(ids: Set<string>, edits: Set<string>) {
-    if (!this.#truncated) return;
+  project(
+    ids: Set<string>,
+    edits: Set<string>,
+    fence: (value: unknown) => string,
+    fits: (suffix: string) => boolean,
+  ) {
+    if (!this.#steps.length) return "";
     // A once-visible label can subsequently collide with a typed edit or token.
-    const allowed = (s?: string) => s === undefined || !!displayName(s, ids, edits);
+    const labels = new Map<string, boolean>();
+    const allowed = (s?: string) => {
+      if (s === undefined) return true;
+      if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
+      return labels.get(s)!;
+    };
     const safe = ({ windowTitle, control, selected }: Partial<PriorStep>) =>
       allowed(windowTitle) && allowed(control) && (!selected || selected.every(allowed));
-    const verifiedInputs = [...this.#proofs.values()].toReversed().filter(safe).slice(0, 3);
+    const steps = this.#steps.map((step) => {
+      if (safe(step)) return step;
+      const attempt = { ...step };
+      if (!allowed(step.windowTitle)) delete attempt.windowTitle;
+      if (!allowed(step.control)) delete attempt.control;
+      if (step.selected && !step.selected.every(allowed)) delete attempt.selected;
+      return attempt;
+    });
+    const verifiedInputs = [...this.#proofs.values()].toReversed().filter(safe);
     const titleRevisits = [...this.#titles]
       .toReversed()
       .filter(([title, n]) => n > 1 && allowed(title))
-      .slice(0, 3)
       .map(([windowTitle, visits]) => ({ windowTitle, count: visits - 1 }));
     const attempts = [...this.#attempts.values()]
       .toReversed()
@@ -517,38 +519,91 @@ class StepHistory {
           safe(step),
       );
     // Keep the most repeated approach beside the latest attempts.
-    const frequent = attempts.toSorted((a, b) => (b.count ?? 0) - (a.count ?? 0))[0];
+    const frequent = attempts.reduce(
+      (best, step) => ((step.count ?? 0) > (best?.count ?? 0) ? step : best),
+      attempts[0],
+    );
     const attemptsByInput = frequent
-      ? [frequent, ...attempts.filter((step) => step !== frequent).slice(0, 7)]
+      ? [frequent, ...attempts.filter((step) => step !== frequent)]
       : [];
-    const history = {
+    const history = (depth: number) => ({
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
       firstSelection:
         this.#firstSelection && safe(this.#firstSelection) ? this.#firstSelection : undefined,
-      verifiedInputs: verifiedInputs.length ? verifiedInputs : undefined,
-      titleRevisits: titleRevisits.length ? titleRevisits : undefined,
-      attemptsByInput: attemptsByInput.length ? attemptsByInput : undefined,
+      verifiedInputs: verifiedInputs.length ? verifiedInputs.slice(0, depth) : undefined,
+      titleRevisits: titleRevisits.length ? titleRevisits.slice(0, depth) : undefined,
+      attemptsByInput: attemptsByInput.length ? attemptsByInput.slice(0, depth) : undefined,
+    });
+    const render = (depth: number, summarize = true) => {
+      const summary = summarize && history(depth);
+      return (
+        "\n" +
+        fence({
+          priorSteps: steps.slice(-depth),
+          historyThroughPriorSteps:
+            summary && Object.values(summary).some(Boolean) ? summary : undefined,
+        })
+      );
     };
-    while (Buffer.byteLength(JSON.stringify(history)) > MAX_HISTORY_BYTES) {
-      const rows = [attemptsByInput, titleRevisits, verifiedInputs].toSorted(
-        (a, b) => b.length - a.length,
-      )[0]!;
-      if (!rows.length) break;
-      rows.pop();
+    // Drop redundant aggregates before shortening the chronology. Under pressure
+    // pack whole rows and representative evidence, never evict from the dispatch.
+    const full = render(steps.length);
+    if (fits(full)) return full;
+    const ordered = render(steps.length, false);
+    if (fits(ordered)) return ordered;
+    const summarize = fits(render(1));
+    let best = "";
+    let low = 1,
+      high = steps.length - 1;
+    while (low <= high) {
+      const depth = Math.floor((low + high) / 2);
+      const candidate = render(depth, summarize);
+      if (fits(candidate)) {
+        best = candidate;
+        low = depth + 1;
+      } else high = depth - 1;
     }
-    return Object.values(history).some(Boolean) ? history : undefined;
+    return best;
   }
 }
 
-function remember<T>(
-  map: Map<string, T>,
-  key: string,
-  value: T,
-  ...pinned: (string | undefined)[]
-) {
+function remember<T>(map: Map<string, T>, key: string, value: T) {
   map.delete(key);
   map.set(key, value);
-  if (map.size > MAX_STEPS) map.delete([...map.keys()].find((k) => !pinned.includes(k))!);
+}
+
+// Size the validated provider copy, after removal of earlier tool pairs. Count
+// each current image with Pi's image estimator instead of tokenizing its base64.
+function desktopBudget(
+  body: Record<string, unknown>,
+  images: Frame[],
+  route: ReturnType<typeof fireworksRoute>,
+) {
+  const {
+    model,
+    streamOptions: { maxTokens },
+  } = route;
+  const messages = body.messages;
+  if (!Array.isArray(messages)) throw unavailable();
+  const group = images.length ? messages.at(-1) : undefined;
+  const imageParts = new Set(images.map((_, i) => group.content[i * 2 + 1]));
+  const text = JSON.stringify(body, (_key, value) =>
+    imageParts.has(value) ? { type: "image_url", image_url: { url: "" } } : value,
+  );
+  const mandatory = [
+    { type: "text" as const, text },
+    ...images.map(() => ({ type: "image" as const, data: "", mimeType: "image/png" })),
+  ];
+  const fits = (suffix: string) => {
+    const content = [
+      ...mandatory,
+      { type: "text" as const, text: JSON.stringify(suffix).slice(1, -1) },
+    ];
+    const projected = normalizeContext({ messages: [{ role: "user", timestamp: 0, content }] });
+    return clampMaxTokensToContext(model, projected, maxTokens) === maxTokens;
+  };
+  if (!fits("")) throw unavailable();
+  return { fits, latest: messages.at(group ? -2 : -1) };
 }
 
 /** One dispatch. The agent sees only sanitized calls and fixed receipts. Only the
@@ -702,14 +757,7 @@ export class ObservationRun {
       // Snapshot once so later host mutations cannot add evidence the provider never saw.
       const snapshot: unknown = desktop ? JSON.parse(JSON.stringify(data)) : undefined;
       if (desktop) this.#rememberIds(snapshot);
-      let text = desktop ? this.fence(snapshot) : label;
-      if (slot === this.#batch.at(-1) && this.#steps?.recent.length)
-        text +=
-          "\n" +
-          this.fence({
-            priorSteps: this.#steps.recent,
-            historyThroughPriorSteps: this.#steps.summary(this.#ids, this.#edits),
-          });
+      const text = desktop ? this.fence(snapshot) : label;
       const receipt = desktop ? this.fence(desktopReceipt(snapshot, !!image)) : label;
       slot.frame = { ...pending, label, text, image, receipt, data: snapshot };
       ready.resolve(receipt);
@@ -813,6 +861,11 @@ export class ObservationRun {
               correction +
               "). None of the rejected proposal ran. Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.";
           }
+          if (desktop) {
+            const { fits, latest } = desktopBudget(body, images, this.route);
+            if (frames.length && this.#steps)
+              latest.content += this.#steps.project(this.#ids, this.#edits, this.fence, fits);
+          }
         },
         admit: () => {
           if (sent || signal.aborted || !this.current()) return false;
@@ -820,7 +873,8 @@ export class ObservationRun {
           return true;
         },
       };
-      const response = models.streamSimple(model, frames.length ? continuation(ctx, frames) : ctx, {
+      const context = frames.length ? continuation(ctx, frames) : ctx;
+      const response = models.streamSimple(model, context, {
         ...options,
         signal,
         fetch: this.route.fetchFor(transport),
@@ -859,6 +913,18 @@ export class ObservationRun {
         },
         onPayload: (payload) => {
           if (!this.current() || completionsAmbientSettings().length) throw unavailable();
+          // Pi estimates from the last usage, which includes now-released images
+          // and history. Undo only that clamp. The validated wire must fit above.
+          if (desktop && payload && typeof payload === "object") {
+            const field = model.compat?.maxTokensField ?? "max_completion_tokens";
+            const body = payload as Record<string, unknown>;
+            const { maxTokens } = this.route.streamOptions;
+            if (
+              body[field] !== maxTokens &&
+              body[field] === clampMaxTokensToContext(model, context, maxTokens)
+            )
+              body[field] = maxTokens;
+          }
           const references = this.#steps && desktop?.references;
           if (!images.length && !references?.length) return;
           if (
