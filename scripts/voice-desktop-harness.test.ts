@@ -212,14 +212,33 @@ const loudSpans = (wav: Uint8Array | undefined) => {
   return { user, assistant };
 };
 
+/** When the browser took the buffer due at `at`, or undefined if it never reached the recording. */
+type Taken = (at: number) => number | undefined;
+/** Nothing is dropped, but from each of these moments on everything comes later. */
+const heldUp =
+  (...pauses: Array<[at: number, ms: number]>): Taken =>
+  (at) =>
+    pauses.reduce((when, [from, ms]) => (at >= from ? when + ms : when), at);
+/** Time goes on, but what was due in this stretch never comes. */
+const dropped =
+  (from: number, to: number): Taken =>
+  (at) =>
+    at >= from && at < to ? undefined : at;
+
+const sides = (result: ReturnType<typeof finish>) =>
+  result.diagnostics.sides as Record<"caller" | "assistant", Record<string, unknown>>;
+
 describe("the recording made in the page", () => {
   const wall = 1_800_000_000_000;
   type Side = Drained["caller"];
+  /** One second of the synthetic microphone's noise, which it plays in a loop. */
+  const noise = Int16Array.from({ length: 16_000 }, () => Math.round((Math.random() * 2 - 1) * 33));
   /**
-   * One side's 10 ms buffers, loud from `from` to `to` in the audio's own time. `taken` says when
-   * the browser took each one, as milliseconds from the start of the capture, or drops it.
+   * One side's 10 ms buffers, loud from `from` to `to` in the audio's own time, over the looped
+   * noise. `taken` says when the browser took each one, as milliseconds from the start of the
+   * capture, or drops it.
    */
-  const side = (from: number, to: number, taken = (at: number): number | undefined => at): Side => {
+  const side = (from: number, to: number, taken: Taken = (at) => at): Side => {
     const buffers: Side["buffers"] = [];
     const pcm: Int16Array[] = [];
     for (let at = 0; at < 6_000; at += 10) {
@@ -227,21 +246,38 @@ describe("the recording made in the page", () => {
       if (when === undefined) continue;
       buffers.push([500 + when, 160, 503 + when]);
       const level = at >= from && at < to ? 8_000 : 0;
-      pcm.push(Int16Array.from({ length: 160 }, (_, index) => (index % 2 ? level : -level)));
+      pcm.push(
+        Int16Array.from(
+          { length: 160 },
+          (_, index) => (index % 2 ? level : -level) + noise[(at * 16 + index) % 16_000]!,
+        ),
+      );
     }
     const bytes = Buffer.concat(pcm.map((each) => Buffer.from(each.buffer)));
     return { pcm: bytes.toString("base64"), buffers, attachedAt: 500, endedAt: null };
+  };
+  /**
+   * WebRTC's count of what it played, read every 93 ms: the buffers `taken` dates, and those that
+   * were played but never `delivered`.
+   */
+  const playoutOf = (taken: Taken = (at) => at, badPackets = (_at: number) => 0) => {
+    const ends = Array.from({ length: 600 }, (_, index) => taken(index * 10));
+    return Array.from({ length: 64 }, (_, index): Drained["playout"][number] => {
+      const at = index * 93;
+      const played = ends.filter((end) => end !== undefined && end <= at).length * 10;
+      return [wall + at, played, 0, 0, 0, badPackets(at)];
+    });
   };
   const drained = (change: Partial<Drained> = {}): Drained => ({
     caller: side(1_000, 2_000),
     assistant: side(2_500, 4_000),
     clock: Array.from({ length: 26 }, (_, index) => [wall + index * 250, 500 + index * 250]),
+    playout: playoutOf(),
     startAt: 500,
     endAt: 6_500,
     errors: 0,
     ...change,
   });
-
   test("dates both voices on the system clock, however the drains fall", () => {
     const whole = drained();
     const half = whole.caller.buffers.length / 2;
@@ -256,7 +292,7 @@ describe("the recording made in the page", () => {
       [
         null,
         { ...whole, caller: cut(0, half), endAt: null },
-        { ...whole, caller: cut(half), assistant: nothing, clock: [] },
+        { ...whole, caller: cut(half), assistant: nothing, clock: [], playout: [] },
       ],
       wall + 6_000,
     );
@@ -271,18 +307,89 @@ describe("the recording made in the page", () => {
       responseDelaysMs: [500],
     });
     expect(result.segments!.caller).toEqual([
-      { startMs: 0, endMs: 6_000, breaks: 0, missingMs: 0, uncertaintyMs: 0 },
+      { startMs: 0, endMs: 6_000, breaks: 0, pausedMs: 0, missingMs: 0, uncertaintyMs: 0 },
+    ]);
+    expect(result.pauses).toEqual({ caller: [], assistant: [] });
+  });
+
+  test("each short pause is placed where it was and shown to have lost nothing", () => {
+    // Rehearsals 1 and 2: pauses of 10 to 30 ms, which must not add up to one late gap.
+    const taken = heldUp([1_100, 20], [1_500, 20], [2_300, 30], [4_200, 10]);
+    const result = finish(
+      [
+        drained({
+          caller: side(1_000, 2_000, taken),
+          assistant: side(2_500, 4_000, taken),
+          playout: playoutOf(taken),
+        }),
+      ],
+      wall + 8_000,
+    );
+    expect(result.interruption).toBeUndefined();
+    expect(result.clockUncertaintyMs).toBe(10);
+    const expected = [
+      { startMs: 1_100, ms: 20, samples: "present" },
+      { startMs: 1_520, ms: 20, samples: "present" },
+      { startMs: 2_340, ms: 30, samples: "present" },
+      { startMs: 4_270, ms: 10, samples: "present" },
+    ] as const;
+    expect(result.pauses).toEqual({ caller: [...expected], assistant: [...expected] });
+    // The speech around a pause is at its own time, and the pause is in it.
+    expect(loudSpans(result.wav)).toEqual({
+      user: [{ startMs: 1_000, endMs: 2_040 }],
+      assistant: [{ startMs: 2_560, endMs: 4_080 }],
+    });
+    expect(sides(result).caller).toMatchObject({ pauses: 4, pausedMs: 80, missingMs: 0 });
+  });
+
+  test("one lost buffer is a loss on either side, however short", () => {
+    // Gone between the browser and the recording: its time passes, but its samples never come.
+    const without = dropped(3_000, 3_010);
+    const caller = finish([drained({ caller: side(1_000, 2_000, without) })]);
+    expect(caller.pauses!.caller).toEqual([{ startMs: 3_000, ms: 10, samples: "lost" }]);
+    expect(caller.interruption).toContain("the caller's side lost audio at 1 pauses");
+    const assistant = finish([drained({ assistant: side(2_500, 4_000, without) })]);
+    expect(assistant.pauses!.assistant).toEqual([{ startMs: 3_000, ms: 10, samples: "lost" }]);
+    expect(assistant.interruption).toContain("missing up to 10 ms");
+    // Lost under speech, where the noise cannot be read: the quiet on either side still tells.
+    const underSpeech = side(1_000, 2_000, dropped(1_500, 1_510));
+    expect(finish([drained({ caller: underSpeech })]).pauses!.caller).toEqual([
+      { startMs: 1_500, ms: 10, samples: "lost" },
     ]);
   });
 
+  test("a pause in the first second has nothing before it to be judged by", () => {
+    const early = finish([drained({ caller: side(1_000, 2_000, heldUp([500, 20])) })]);
+    expect(early.pauses!.caller).toEqual([{ startMs: 500, ms: 20, samples: "unproven" }]);
+    expect(early.interruption).toContain("the caller's side is missing up to 20 ms");
+  });
+
+  test("a pause with nothing to judge it by counts as missing audio", () => {
+    const taken = heldUp([3_000, 20]);
+    const assistant = side(2_500, 4_000, taken);
+    const unproven = [{ startMs: 3_000, ms: 20, samples: "unproven" }] as never;
+    const judged = (playout: Drained["playout"]) => finish([drained({ assistant, playout })]);
+    expect(judged([]).pauses!.assistant).toEqual(unproven);
+    expect(judged([]).interruption).toContain("no proof that nothing was lost");
+    // Packets that never came were never played, so the count alone cannot clear it.
+    const lossy = playoutOf(taken, (at) => (at >= 3_000 ? 2 : 0));
+    expect(judged(lossy).pauses!.assistant).toEqual(unproven);
+
+    // No quiet moment after the pause, and then noise that does not repeat.
+    const speaking = side(1_000, 6_000, taken);
+    expect(finish([drained({ caller: speaking })]).pauses!.caller).toEqual(unproven);
+    const other = side(1_000, 2_000, taken);
+    const samples = new Int16Array(new Uint8Array(Buffer.from(other.pcm, "base64")).buffer);
+    for (let at = 48_000; at < samples.length; at += 1) samples[at] = (at * 7_919) % 31;
+    other.pcm = Buffer.from(samples.buffer).toString("base64");
+    expect(finish([drained({ caller: other })]).pauses!.caller).toEqual(unproven);
+  });
+
   test("a stopped voice leaves its gap and everything after it stays in time", () => {
-    const result = finish([
-      drained({
-        assistant: side(2_500, 4_000, (at) => (at < 1_000 || at >= 2_000 ? at : undefined)),
-      }),
-    ]);
+    const assistant = side(2_500, 4_000, dropped(1_000, 2_000));
+    const result = finish([drained({ assistant })]);
     expect(result.audioStartMs).toBe(wall);
-    expect(result.interruption).toBe("the assistant's side stopped 1 times for 1000 ms in all");
+    expect(result.interruption).toContain("the assistant's side is missing up to 1000 ms");
     expect(loudSpans(result.wav).assistant).toEqual([{ startMs: 2_500, endMs: 4_000 }]);
     expect(result.segments!.assistant).toMatchObject([
       { startMs: 0, endMs: 1_000 },
@@ -290,31 +397,42 @@ describe("the recording made in the page", () => {
     ]);
   });
 
-  test("audio from a half-speed clock is placed when it came, broken, and never stretched", () => {
-    // Joe 2: the audio clock ran at half speed while the system clock kept time.
-    const slow = side(1_000, 2_000, (at) => (at < 3_000 ? at * 2 : undefined));
-    const result = finish([drained({ caller: slow })]);
-    expect(result.audioStartMs).toBe(wall);
-    expect(result.clockUncertaintyMs).toBeLessThanOrEqual(10 + 60);
-    expect(result.interruption).toContain("the caller's side stopped");
-    const [span] = loudSpans(result.wav).user;
-    expect(Math.abs(span!.startMs - 2_000)).toBeLessThanOrEqual(80);
-    expect(Math.abs(span!.endMs - 4_000)).toBeLessThanOrEqual(80);
-    const [segment, ...rest] = result.segments!.caller;
-    expect(rest).toEqual([]);
-    expect(segment!.breaks).toBeGreaterThan(40);
-    // Half of the time is missing, give or take the last break.
-    expect(Math.abs(segment!.missingMs - 3_000)).toBeLessThanOrEqual(80);
-    expect(result.diagnostics).toMatchObject({
-      sides: { caller: { readDriftMs: 0, fastestReadMs: 3 } },
-    });
+  test("a long pause is a failure even when every sample is there", () => {
+    const taken = heldUp([3_000, 400]);
+    const result = finish([drained({ caller: side(1_000, 2_000, taken) })]);
+    expect(result.pauses!.caller).toEqual([{ startMs: 3_000, ms: 400, samples: "present" }]);
+    expect(result.interruption).toBe(
+      "the caller's side ran slow, with pauses of 400 ms in all and up to 400 ms",
+    );
   });
 
-  test("jitter and bursts are not interruptions, but count as uncertainty", () => {
-    // Taken five at a time, as one device callback hands them over.
-    const burst = side(1_000, 2_000, (at) => Math.floor(at / 50) * 50);
+  test("a slow clock is a failure even when every pause is short and every sample is there", () => {
+    // Ten milliseconds in every two hundred: each alone would pass.
+    const caller = side(1_000, 2_000, (at) => at + Math.floor(Math.max(0, at - 1_000) / 200) * 10);
+    const result = finish([drained({ caller })], wall + 8_000);
+    expect(sides(result).caller).toMatchObject({ lost: 0, unproven: 0, longestGapMs: 10 });
+    expect(result.interruption).toStartWith("the caller's side ran slow");
+    expect(result.interruption).not.toContain("missing");
+  });
+
+  test("audio from a half-speed clock is placed when it came, broken, and never stretched", () => {
+    const caller = side(1_000, 2_000, (at) => (at < 3_000 ? at * 2 : undefined));
+    const result = finish([drained({ caller })]);
+    expect(result.audioStartMs).toBe(wall);
+    expect(result.clockUncertaintyMs).toBeLessThanOrEqual(10 + 60);
+    expect(result.interruption).toContain("the caller's side ran slow");
+    expect(loudSpans(result.wav).user).toEqual([{ startMs: 2_000, endMs: 4_000 }]);
+    expect(sides(result).caller).toMatchObject({ readDriftMs: 0 });
+    // Held up before every buffer, up to the last few, which have too little after them to tell.
+    expect(result.pauses!.caller.slice(0, 270).every(({ ms }) => ms === 10)).toBe(true);
+  });
+
+  test("late and bunched buffers are not pauses, but count as uncertainty", () => {
+    // Dated five at a time, as one device callback hands them over.
+    const burst = side(1_000, 2_000, (at) => Math.ceil(at / 50) * 50);
     const result = finish([drained({ caller: burst })]);
     expect(result.interruption).toBeUndefined();
+    expect(result.pauses!.caller).toEqual([]);
     expect(result.clockUncertaintyMs).toBe(50);
     expect(loudSpans(result.wav).user).toEqual([{ startMs: 1_000, endMs: 2_000 }]);
   });
@@ -322,7 +440,7 @@ describe("the recording made in the page", () => {
   test("a voice that stops for good during the call is missing audio", () => {
     const early = side(1_000, 2_000, (at) => (at < 3_000 ? at : undefined));
     const during = finish([drained({ caller: early })], wall + 6_000);
-    expect(during.interruption).toBe("the caller's side stopped 1 times for 1000 ms in all");
+    expect(during.interruption).toBe("the caller's side stopped 1000 ms before the call did");
     // Once the call is over, the app closes its tracks and silence is expected.
     expect(finish([drained({ caller: early })], wall + 3_000).interruption).toBeUndefined();
     expect(finish([drained({ endAt: null })]).interruption).toBe("the capture was cut short");
@@ -331,13 +449,23 @@ describe("the recording made in the page", () => {
 
   test("a gap that outlasts the recording counts up to its end", () => {
     for (const gap of [3_000, 3_500]) {
-      const caller = side(1_000, 2_000, (at) => (at < 3_000 ? at : at + gap));
+      const caller = side(1_000, 2_000, heldUp([3_000, gap]));
       // The hang-up allowance ends two seconds before this call does.
       const result = finish([drained({ caller })], wall + 6_000);
-      expect(result.interruption).toBe("the caller's side stopped 1 times for 1000 ms in all");
+      expect(result.interruption).toContain("the caller's side is missing up to 1000 ms");
+      expect(result.interruption).not.toContain("before the call did");
       expect(result.segments!.caller).toMatchObject([{ startMs: 0, endMs: 3_000 }]);
       expect(analyzeRecording(result.wav!).durationMs).toBe(6_000);
     }
+  });
+
+  test("says when the page itself stalled", () => {
+    const stalled = drained();
+    stalled.clock.splice(10, 3);
+    expect(finish([stalled]).diagnostics).toMatchObject({
+      clock: { longestPageStallMs: 750, pageStalls: [{ atMs: 2_250, ms: 750 }] },
+      playout: { playedMs: 5_860, concealedMs: 0, badPackets: 0 },
+    });
   });
 
   test("gives no time when the clocks disagree", () => {

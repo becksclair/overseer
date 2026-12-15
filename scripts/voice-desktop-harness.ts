@@ -226,9 +226,11 @@ function reportCapture(report: Record<string, unknown>, heard: ClientRecording) 
   report.audioStartMs = heard.audioStartMs;
   report.clockUncertaintyMs = heard.clockUncertaintyMs;
   report.recordingSegments = heard.segments ?? null;
+  report.recordingPauses = heard.pauses ?? null;
   if (heard.problem) report.audioClockError = heard.problem;
   // The times of what was heard still hold, but this take did not hear everything.
-  if (heard.interruption) report.recordingError = `Audio is missing: ${heard.interruption}`;
+  if (heard.interruption)
+    report.recordingError = `The recording is not whole: ${heard.interruption}`;
 }
 
 /** Keeps the stereo recording and a mix of it, and returns when each side was heard. */
