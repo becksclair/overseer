@@ -1181,7 +1181,7 @@ describe("brain driver", () => {
     "window-changed",
     "missing-client",
     "no-image",
-    "child-failed",
+    "image-echo",
     "no-call",
     "intermediate-text",
   ] as const)("window observation through the control socket and Pi (%s)", async (scenario) => {
@@ -1228,11 +1228,7 @@ describe("brain driver", () => {
       } else {
         fixture.end({});
         fixture.answer(() =>
-          messages.at(-1)?.role === "user"
-            ? scenario === "child-failed"
-              ? "data:image/png;base64,abc"
-              : "Synthetic code 425."
-            : "Code 425.",
+          scenario === "image-echo" ? "data:image/png;base64,abc" : "Code 425.",
         );
       }
     });
@@ -1255,7 +1251,7 @@ describe("brain driver", () => {
           captures.push(selected);
           if (scenario === "no-image") throw new Error("Private title");
           if (scenario === "cancel" || scenario === "reconnect") await release.promise;
-          return { png, verify: async () => scenario !== "window-changed" || wire.length < 3 };
+          return { png, verify: async () => scenario !== "window-changed" || wire.length < 2 };
         };
       },
     });
@@ -1304,12 +1300,17 @@ describe("brain driver", () => {
           expect(outcome?.type).toBe("TaskCompleted");
           expect(captures).toEqual([target]);
           expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.tools])).toEqual(
-            [1, 0, 1].map((n) => [FIREWORKS_BRAIN_MODEL, "high", n]),
+            [1, 1].map((n) => [FIREWORKS_BRAIN_MODEL, "high", n]),
           );
+          expect(wire).toHaveLength(2);
+          expect(wire[0]).not.toContain(encoded);
+          const first = JSON.parse(wire[0]!);
+          const continuation = JSON.parse(wire[1]!);
+          expect(continuation.slice(0, first.length)).toEqual(first);
+          expect(wire[1]).toContain("Private foreground fixture");
+          expect(wire[1]).toContain("sky-cua");
           expect(wire[1]).toContain(encoded);
-          expect(wire[1]).not.toContain("Private foreground fixture");
-          expect(wire[2]).toContain("sky-cua");
-          expect(JSON.stringify([wire[0], wire[2]])).not.toContain(encoded);
+          expect(wire[1]!.split(encoded)).toHaveLength(2);
           expect(png.every((byte) => byte === 0)).toBe(true);
           expect(captured(ledger, id)).toEqual([]);
           expect(ledger.commitCommand(steer).duplicate).toBe(true);
@@ -1328,9 +1329,10 @@ describe("brain driver", () => {
         scenario === "window-changed" ||
         scenario === "no-call" ||
         scenario === "no-image" ||
-        scenario === "child-failed"
+        scenario === "image-echo"
       ) {
-        if (scenario === "window-changed") expect(wire).toHaveLength(3);
+        if (scenario === "window-changed" || scenario === "image-echo")
+          expect(wire).toHaveLength(2);
         if (scenario === "no-call") expect(captures).toEqual([]);
         if (scenario === "no-image") expect(wire.join("")).not.toContain("Private title");
         expect(ledger.replay(id, 0).events.some((e) => e.type === "AssistantTurnFinal")).toBe(
