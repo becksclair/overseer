@@ -34,7 +34,7 @@ export type CompletionsRequest = {
 export type CompletionsEnding = {
   usage?: false;
   finishReason?: "stop" | "length" | "tool_calls";
-  toolCall?: string;
+  toolCall?: string | string[];
   toolArguments?: string;
 };
 
@@ -100,14 +100,12 @@ export function startCompletionsFixture() {
       const answer = answerWith?.(lastUserText) ?? `Echo: ${lastUserText}`;
       const { usage, finishReason, toolCall } = ending;
       const call = toolCall && {
-        tool_calls: [
-          {
-            index: 0,
-            id: "call_fixture",
-            type: "function",
-            function: { name: toolCall, arguments: ending.toolArguments ?? "{}" },
-          },
-        ],
+        tool_calls: [toolCall].flat().map((name, index) => ({
+          index,
+          id: index ? `call_fixture_${index}` : "call_fixture",
+          type: "function",
+          function: { name, arguments: ending.toolArguments ?? "{}" },
+        })),
       };
       const chunks = [
         ...(answer.match(/.{1,6}/gs) ?? []).map((content) => chunk({ content }, null)),

@@ -1653,6 +1653,89 @@ const nonceIn = (instructions: string[]) =>
   /untrusted_data_([0-9a-f]{32})/.exec(instructions.join("\n"))?.[1];
 
 describe("brain tools", () => {
+  test("provenance is independent of model arguments and strict raw validation", async () => {
+    const { operator } = await setup();
+    const seen: unknown[] = [];
+    const schema = operatorModelSelectionSchema.pick({});
+    const tools: OperatorToolBinding = {
+      tools: [false, true].map((strict) => ({
+        name: strict ? "strict" : "other",
+        description: "Test lookup",
+        inputSchema: strict ? schema.strict() : schema.loose(),
+        validateRawArguments: strict ? true : undefined,
+      })),
+      async invoke(name, _args, call) {
+        seen.push([name, call.untrustedSources]);
+        return { kind: "denied", reason: "Unavailable" };
+      },
+    };
+    const events = await subscribe(operator);
+    for (const name of ["strict", "other"]) {
+      await operator.dispatch(
+        {
+          ...modelPrompt(name, `call:${name} {"untrustedSources":["synthetic"]}`),
+          background: "synthetic note",
+        },
+        { tools },
+      );
+      await untilTerminal(events);
+    }
+    expect(seen).toEqual([["other", ["background"]]]);
+  });
+
+  test("background reaches a live steer and restored history, transcript tails stay local to the run", async () => {
+    const transcripts = memoryTranscripts();
+    const { operator, manager } = await setup({ transcripts: transcripts.store });
+    const sources: Array<readonly string[] | undefined> = [];
+    const tools = modelTools(async (_name, _args, call) => {
+      sources.push(call.untrustedSources);
+      if (sources.length === 1) {
+        await operator.dispatch({
+          ...modelPrompt("steer", "call:other {}"),
+          delivery: "steer",
+          background: "synthetic note",
+        });
+      }
+      return { kind: "denied", reason: "Unavailable" };
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(
+      {
+        ...modelPrompt("start"),
+        transcriptTail: {
+          schemaVersion: 1,
+          tag: "task_steer_transcript_tail",
+          untrusted: true,
+          possiblyStale: true,
+          ingestionPolicy: "exclude",
+          order: "chronological",
+          items: [{ role: "user", text: "tail-only" }],
+          metrics: {
+            maxItems: 6,
+            maxItemUtf8Bytes: 2000,
+            maxUtf8Bytes: 6000,
+            includedItems: 1,
+            includedUtf8Bytes: 9,
+            truncatedItems: 0,
+          },
+        },
+      },
+      { tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(sources).toEqual([["transcript"], ["background", "transcript"]]);
+    await manager.close();
+
+    const after = await setup({ transcripts: transcripts.store });
+    const resumed = await after.manager.bind(operator.target);
+    const next = await subscribe(resumed);
+    await resumed.dispatch(modelPrompt("next"), { tools });
+    await untilTerminal(next);
+    expect(sources).toHaveLength(3);
+    expect(sources.at(-1)).toEqual(["background"]);
+    expect(JSON.stringify(transcripts.commits)).not.toMatch(/tail-only|untrustedSources/u);
+  });
+
   test.each([
     ["google-calendar", { title: "Private event" }, "Private event"],
     ["google-drive", { modifiedTime: "2026-12-01T12:00:00Z" }, "2026-12-01T12:00:00Z"],
@@ -2377,6 +2460,126 @@ describe("Fireworks foreground Brain", () => {
     return { keyFile, manager, fixture, codex, operator, open, transcripts };
   }
 
+  test("only host results contribute bounded source labels across calls, queue and restart", async () => {
+    const { fixture, manager, operator, open, transcripts } = await setupFireworks();
+    const receipts = [
+      { kind: "approval", approvalId: "daemon:reminder-create:a1", outcome: "created" },
+      { kind: "draft", draftId: "daemon:draft:d1", revision: 1, outcome: "sent" },
+      { kind: "unavailable", reason: "Offline" },
+      {
+        kind: "untrusted",
+        source: "coding-worker",
+        data: { jobs: [{ jobId: "j1", job: "open" }] },
+      },
+      {
+        kind: "untrusted",
+        source: "coding-worker",
+        data: { job: "open", running: true, status: "running" },
+      },
+      { kind: "result", status: "started", jobId: "j1" },
+      { kind: "result", ok: true, operator: { status: "available" } },
+      {
+        kind: "untrusted",
+        source: "current-model",
+        data: { model: selection.model, effort: "high" },
+      },
+      { kind: "untrusted", source: "session-voice", data: { provider: "openai", voice: "alloy" } },
+    ];
+    const results = [
+      ...receipts,
+      { kind: "untrusted", source: "portable-mcp", data: { source: "synthetic" } },
+      { kind: "untrusted", source: "hindsight", data: "synthetic" },
+      { kind: "untrusted", source: "portable-mcp", data: "repeated" },
+      { kind: "result", rules: [{ name: "editable" }] },
+      { kind: "untrusted", source: "t3-coding", data: "worker reply" },
+      { kind: "untrusted", source: "x".repeat(1000), data: "long label" },
+    ];
+    const sources: Array<readonly string[] | undefined> = [];
+    const wire: unknown[] = [];
+    const calls: unknown[] = [];
+    const tools = modelTools(async (_name, _args, call) => {
+      sources.push(call.untrustedSources);
+      calls.push(call);
+      return results.shift() ?? { kind: "denied", reason: "Done" };
+    });
+    fixture.inspect((messages) => {
+      wire.push(messages);
+      fixture.end(messages.at(-1)?.role === "user" || results.length ? { toolCall: "other" } : {});
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("first", "Read"), { tools });
+    await operator.dispatch(modelPrompt("queued", "Continue"), { tools });
+    for (let i = 0; i < 2; i++)
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(sources.slice(0, receipts.length + 1)).toEqual(
+      Array(receipts.length + 1).fill(undefined),
+    );
+    const all = ["portable-mcp", "hindsight", "daemon", "t3-coding", "unknown"];
+    expect(sources.slice(receipts.length + 1)).toEqual([
+      all.slice(0, 1),
+      all.slice(0, 2),
+      all.slice(0, 2),
+      all.slice(0, 3),
+      all.slice(0, 4),
+      all,
+    ]);
+    expect(Object.isFrozen(sources.at(-1))).toBe(true);
+    await manager.close();
+    const restored = open();
+    for (const thread of [
+      await restored.bind(operator.target),
+      await restored.create("session", 2, selection),
+    ]) {
+      const next = await subscribe(thread);
+      await thread.dispatch(modelPrompt("next", "Next"), { tools });
+      await untilTerminal(next);
+    }
+    expect(sources.slice(-2)).toEqual([all, undefined]);
+    expect(JSON.stringify([wire, calls, transcripts.commits])).not.toContain("untrustedSources");
+  });
+
+  test("parallel siblings see batch before any result, the next call sees only the real read", async () => {
+    const { fixture, operator } = await setupFireworks();
+    const requests = [["get_current_model", "other"], "get_current_model"];
+    fixture.inspect(() => fixture.end({ toolCall: requests.shift() }));
+    const sources: Array<readonly string[] | undefined> = [];
+    const tools = modelTools(async (name, _args, call) => {
+      sources.push(call.untrustedSources);
+      return name === "other"
+        ? {
+            kind: "untrusted",
+            source: "coding-worker",
+            data: { job: "open", status: "running", running: true, latest: "worker reply" },
+          }
+        : { kind: "denied", reason: "Unavailable" };
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("parallel", "Batch"), { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(sources).toEqual([["batch"], ["batch"], ["coding-worker"]]);
+  });
+
+  test("many distinct reads leave room for batch and unknown labels", async () => {
+    const { fixture, operator } = await setupFireworks();
+    const requests = [Array<string>(36).fill("other"), ["other", "other"]];
+    fixture.inspect(() => fixture.end({ toolCall: requests.shift() }));
+    const sources: Array<readonly string[] | undefined> = [];
+    const tools = modelTools(async (_name, _args, call) => {
+      sources.push(call.untrustedSources);
+      return { kind: "untrusted", source: `read-${sources.length}`, data: "fixture" };
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch(modelPrompt("bounded", "Read"), { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(sources).toHaveLength(38);
+    for (const snapshot of sources.slice(-2)) {
+      expect(snapshot).toContain("batch");
+      expect(snapshot).toContain("unknown");
+      expect(snapshot).toContain("read-1");
+      expect(snapshot!.length).toBeLessThanOrEqual(32);
+    }
+  });
+
   const observe = "sky_cua_observe";
   const sample =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -2507,6 +2710,25 @@ describe("Fireworks foreground Brain", () => {
       /iVBOR|image_url|data:image|computerUse/u,
     );
     expect(codex.requests).toHaveLength(0);
+  });
+
+  test("the restored observation contributes only its source label to the next binding", async () => {
+    const { run, fixture, manager, operator, open } = await visionSetup();
+    await run();
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    fixture.inspect((messages) =>
+      fixture.end(messages.at(-1)?.role === "user" ? { toolCall: "other" } : {}),
+    );
+    const sources: unknown[] = [];
+    const tools = modelTools(async (_name, _args, call) => {
+      sources.push(call.untrustedSources);
+      return { kind: "denied", reason: "Unavailable" };
+    });
+    const events = await subscribe(resumed);
+    await resumed.dispatch(modelPrompt("next", "Next"), { tools });
+    await untilTerminal(events);
+    expect(sources).toEqual([["sky-cua"]]);
   });
 
   test("a repeated foreground observation call in the same dispatch cannot capture again", async () => {

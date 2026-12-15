@@ -852,6 +852,10 @@ class BrainOperator implements OperatorContract {
   readonly #eligible = new Set<string>();
   /** Commands whose prompt carried host background, which memory keeps out with later answers. */
   readonly #background = new Set<string>();
+  /** Only material still in Pi's context survives a run. A transcript tail is never sent to Pi. */
+  readonly #sources = new Set<string>();
+  #transcript = false;
+  #batched = false;
   /**
    * Once a private prompt or connector result enters context, every later answer in this
    * generation could repeat it. Eligible user prompts are still captured independently.
@@ -1122,6 +1126,7 @@ class BrainOperator implements OperatorContract {
             runTools = agentTools(
               tools,
               this.#nonce,
+              () => this.#untrustedSources(),
               !ROUTINE_THREAD.test(this.target.threadId),
               this.#deps.computerRoute,
             );
@@ -1148,13 +1153,20 @@ class BrainOperator implements OperatorContract {
         this.#commands.set(message, commandId);
         if (eligible) this.#eligible.add(commandId);
         if (background) this.#background.add(commandId);
-        if (idle) this.#begin({ messages: [message], tools: runTools, effort });
+        const batch = {
+          messages: [message],
+          tools: runTools,
+          effort,
+          transcript: !!action.transcriptTail,
+        };
+        if (idle) this.#begin(batch);
         else if (action.delivery === "steer" && this.#piRun) {
           // From here on the run's answers may draw on this prompt.
+          if (batch.transcript) this.#transcript = true;
           if (this.#shapesAnswers(message)) this.#excluded = true;
           this.#agent.steer(message);
           this.#steered.push(message);
-        } else this.#queued.push({ messages: [message], tools: runTools, effort });
+        } else this.#queued.push(batch);
         return { kind: "accepted", commandId };
       }
       case "abort": {
@@ -1204,7 +1216,9 @@ class BrainOperator implements OperatorContract {
    * effort on the run's assistant messages as history for replay; no pending effort or change to
    * the generation's default is ever recorded, so a restarted thread runs at the default.
    */
-  #begin({ messages, tools, effort }: Batch) {
+  #begin({ messages, tools, effort, transcript }: Batch) {
+    this.#transcript = !!transcript;
+    this.#batched = false;
     this.#agent.state.tools = tools?.definitions ?? [];
     this.#observation = tools?.verifyObservation
       ? { verify: tools.verifyObservation, described: false }
@@ -1352,11 +1366,16 @@ class BrainOperator implements OperatorContract {
         }
         if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
+        if (message.role === "user" && commandId && this.#background.has(commandId))
+          this.#sources.add("background");
+        rememberSource(this.#sources, message, this.#nonce);
         if (observation && message.role === "toolResult" && !observation.described)
           throw new Error("Window observation is unavailable");
         // Pi awaits this listener before any tool starts. Throw outside the storage catch so
         // the recorded response survives and Pi ends the run without executing a partial batch.
         if (!final) return;
+        // Pi starts parallel siblings before emitting any of their results.
+        this.#batched = message.content.filter((part) => part.type === "toolCall").length > 1;
         this.#deps.budget?.response(message);
         // A child needs a complete answer. Even a normal stop can carry a tool call,
         // which would make Pi send the excerpt again with an unknown-tool result.
@@ -1430,6 +1449,13 @@ class BrainOperator implements OperatorContract {
   #shapesAnswers(message: AgentMessage): boolean {
     const id = this.#commands.get(message);
     return id === undefined || !this.#eligible.has(id) || this.#background.has(id);
+  }
+
+  #untrustedSources() {
+    const sources = new Set(this.#sources);
+    if (this.#transcript) sources.add("transcript");
+    if (this.#batched) sources.add("batch");
+    return sources.size ? Object.freeze([...sources]) : undefined;
   }
 
   /** Commits one record when the thread has a durable transcript. */
@@ -1526,6 +1552,9 @@ class BrainOperator implements OperatorContract {
    * but never in the context join it in the same record, so a later retry sees them.
    */
   #recover(restored: ReturnType<typeof restore>) {
+    this.#sources.clear();
+    if (restored.hasBackground) this.#sources.add("background");
+    for (const message of restored.messages) rememberSource(this.#sources, message, this.#nonce);
     if (!restored.open) return;
     const failed: OperatorEvent = {
       kind: "failed",
@@ -1542,15 +1571,12 @@ class BrainOperator implements OperatorContract {
       });
       const added = restored.undelivered.map(({ message }) => message);
       this.#agent.state.messages = [...this.#agent.state.messages, ...added];
-      if (
-        restored.undelivered.some(
-          ({ commandId, message }) =>
-            !restored.eligible.has(commandId) ||
-            restored.background.has(commandId) ||
-            personalRead(message),
-        )
-      ) {
-        this.#excluded = true;
+      for (const { commandId, message } of restored.undelivered) {
+        const background = restored.background.has(commandId);
+        if (background) this.#sources.add("background");
+        rememberSource(this.#sources, message, this.#nonce);
+        if (!restored.eligible.has(commandId) || background || personalRead(message))
+          this.#excluded = true;
       }
     } catch {
       // Not durable: reported anyway so nobody waits, and recorded under this ID once it can be.
@@ -1569,6 +1595,7 @@ class BrainOperator implements OperatorContract {
 type Batch = {
   messages: AgentMessage[];
   tools?: ReturnType<typeof agentTools>;
+  transcript?: boolean;
   /** The host's effort for this run; without one it runs at the generation's default. */
   effort?: OperatorDispatchContext["effort"];
 };
@@ -1626,6 +1653,113 @@ export function legacyBackground(text: string): boolean {
   return LEGACY_BACKGROUND.test(text);
 }
 
+const FENCE_OPEN = /^<untrusted_data_([0-9a-f]{32}) source="([a-z0-9_-]+)">/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function onlyFields(value: object, ...keys: string[]) {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+function receiptCode(value: unknown) {
+  return typeof value === "string" && /^[a-zA-Z0-9_:-]{1,64}$/.test(value);
+}
+
+/** A job lookup or progress poll can be metadata alone. Any worker reply stays untrusted. */
+function workerStatus(data: unknown) {
+  if (!isRecord(data)) return false;
+  if (Array.isArray(data.jobs))
+    return (
+      onlyFields(data, "jobs") &&
+      data.jobs.every(
+        (row: unknown) =>
+          isRecord(row) &&
+          onlyFields(row, "job", "jobId") &&
+          receiptCode(row.jobId) &&
+          (row.job === "open" || row.job === "stopping"),
+      )
+    );
+  return (
+    onlyFields(data, "job", "status", "running", "lastInstruction", "earlierInstruction") &&
+    receiptCode(data.job) &&
+    (data.running === undefined || typeof data.running === "boolean") &&
+    (data.status === undefined ||
+      (typeof data.status === "string" &&
+        /^(idle|preparing|queued|starting|running|waiting|completed|interrupted|failed|cancelled|rolled_back|unknown)$/.test(
+          data.status,
+        ))) &&
+    (data.lastInstruction === undefined || data.lastInstruction === "unconfirmed") &&
+    (data.earlierInstruction === undefined || data.earlierInstruction === "unknown")
+  );
+}
+
+/** Plain daemon reads may include editable names. Only fixed receipts and status are exempt. */
+function localReceipt(data: unknown) {
+  if (!isRecord(data)) return false;
+  switch (data.kind) {
+    case "approval":
+      return (
+        onlyFields(data, "kind", "approvalId", "outcome") &&
+        receiptCode(data.approvalId) &&
+        receiptCode(data.outcome)
+      );
+    case "draft":
+      return (
+        onlyFields(data, "kind", "draftId", "revision", "outcome") &&
+        receiptCode(data.draftId) &&
+        Number.isSafeInteger(data.revision) &&
+        receiptCode(data.outcome)
+      );
+    case "unavailable":
+      return onlyFields(data, "kind", "reason") && typeof data.reason === "string";
+    case "result":
+      if (onlyFields(data, "kind", "jobId", "status"))
+        return receiptCode(data.status) && (data.jobId === undefined || receiptCode(data.jobId));
+      return (
+        onlyFields(data, "kind", "ok", "operator") &&
+        data.ok === true &&
+        (data.operator === undefined ||
+          (isRecord(data.operator) &&
+            onlyFields(data.operator, "status") &&
+            receiptCode(data.operator.status)))
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Live messages have already passed FROM_ADAPTER. On replay use the same outer envelope on
+ * actual tool results only. Never search assistant text, arguments, or nested data for labels.
+ */
+function rememberSource(sources: Set<string>, message: AgentMessage, nonce?: string) {
+  if (message.role === "user" && legacyBackground(userText(message))) sources.add("background");
+  if (message.role !== "toolResult" || message.isError) return;
+  const first = message.content[0];
+  const text = first?.type === "text" ? first.text : "";
+  const match = FENCE_OPEN.exec(text);
+  const close = `</untrusted_data_${nonce}>`;
+  if (!match || match[1] !== nonce || !text.endsWith(close)) {
+    sources.add("unknown");
+    return;
+  }
+  const source = match[2]!;
+  if (source === "current-model" || source === "session-voice") return;
+  if (sources.has(source)) return;
+  if (source === DAEMON_SOURCE || source === "coding-worker") {
+    try {
+      const data: unknown = JSON.parse(text.slice(match[0].length, -close.length));
+      if (source === DAEMON_SOURCE ? localReceipt(data) : workerStatus(data)) return;
+    } catch {
+      // An unreadable payload is not a trusted receipt.
+    }
+  }
+  // At most 32 labels, reserving room for unknown, background, transcript and batch.
+  sources.add(source.length <= 64 && sources.size < 28 ? source : "unknown");
+}
+
 function personalRead(message: AgentMessage) {
   if (message.role === "user") return legacyBackground(userText(message));
   if (message.role !== "toolResult") return false;
@@ -1633,7 +1767,7 @@ function personalRead(message: AgentMessage) {
   // Earlier versions stored the source only in the opening tag this adapter wrote.
   const first = message.content[0];
   if (first?.type !== "text") return false;
-  const source = /^<untrusted_data_[0-9a-f]{32} source="([a-z0-9_-]+)">/.exec(first.text)?.[1];
+  const source = FENCE_OPEN.exec(first.text)?.[2];
   return source !== undefined && PERSONAL_SOURCES.has(source);
 }
 
@@ -1663,6 +1797,7 @@ export function firstPrivateRead(
 function agentTools(
   binding: OperatorToolBinding,
   nonce: string,
+  untrustedSources: () => readonly string[] | undefined,
   foreground: boolean,
   computerRoute?: OperatorDeps["computerRoute"],
 ) {
@@ -1714,6 +1849,8 @@ function agentTools(
             ...(signal && { signal }),
             ...(name === currentModelToolName && observed && { requestedModel: observed }),
           };
+          const sources = untrustedSources();
+          if (sources) Object.defineProperty(call, "untrustedSources", { value: sources });
           if (observe) {
             if (attempted || !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(toolCallId))
               return toolText(TOOL_FAILED, true);
@@ -1976,6 +2113,7 @@ function restore(records: BrainTranscriptRecord[]) {
     admitted: [...admitted.keys(), ...aborts],
     eligible,
     background,
+    hasBackground: [...background].some((id) => delivered.has(id)),
     excluded,
     runs,
     run,
