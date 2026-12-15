@@ -701,6 +701,12 @@ export function bindDesktop(
     desktop: {
       ...(!reading && options.references?.length && { references: options.references }),
       isCurrent: current,
+      observationOnly: () =>
+        !reading &&
+        !proposal?.remaining &&
+        current() &&
+        reportScope("observed") === "observed" &&
+        !reportScope("effect"),
       canReport: (claim) => {
         if (proposal?.remaining) return false;
         const scope = reportScope(claim);

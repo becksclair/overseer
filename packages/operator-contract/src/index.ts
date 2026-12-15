@@ -210,6 +210,8 @@ export type OperatorToolBinding = {
     references?: readonly string[];
     /** A view can describe the current state without proving an input changed it. */
     canReport?: (claim?: "observed" | "effect") => boolean;
+    /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
+    observationOnly?: () => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (

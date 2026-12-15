@@ -1073,7 +1073,7 @@ export class ObservationRun {
   async stream(
     ctx: TranscriptContext,
     options?: SimpleStreamOptions,
-    correction?: Rejection,
+    correction?: Rejection | "report",
   ): Promise<ReturnType<typeof createAssistantMessageEventStream>> {
     this.#stage = "authority";
     const signal = this.#grants.length
@@ -1118,7 +1118,11 @@ export class ObservationRun {
         },
         validate: (body: Record<string, unknown>) => {
           prefix = validateRequest(body, this.#names, this.#prefix, frames, !!this.#steps);
-          if (correction && Array.isArray(body.tools)) {
+          if (correction === "report" && Array.isArray(body.tools)) {
+            body.tool_choice = "none";
+            body.tools[0].function.description +=
+              " Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
+          } else if (correction && Array.isArray(body.tools)) {
             body.tools[0].function.description +=
               " Adapter proposalCorrection (" +
               correction +
@@ -1258,6 +1262,9 @@ export class ObservationRun {
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
       if (desktop && !correction) this.#creditProgress(frames);
+      // A report repair cannot authorize another tool, even if a provider disregards tool_choice.
+      if (correction === "report" && (answer.stopReason !== "stop" || calls.length))
+        throw this.#failure("invalid_output");
       if (desktop && answer.stopReason === "toolUse") {
         const reason = conflict ?? this.#preflight(calls, ctx);
         if (reason) {
@@ -1277,7 +1284,11 @@ export class ObservationRun {
         )
           throw this.#failure("call_binding");
       }
-      const content = this.#content(answer, calls, frames);
+      const content = this.#content(answer, calls, frames, correction === undefined);
+      if (content === "report") {
+        attemptRecord?.({ rejection: "missing_observation" });
+        return this.stream(ctx, options, "report");
+      }
       this.#prefix = prefix;
       const clean = createAssistantMessageEventStream();
       clean.end({
@@ -1329,7 +1340,8 @@ export class ObservationRun {
     answer: AssistantMessage,
     calls: ToolCall[],
     frames: Frame[],
-  ): AssistantMessage["content"] {
+    mayClarify: boolean,
+  ): AssistantMessage["content"] | "report" {
     const desktop = this.#desktop;
     if (answer.stopReason === "toolUse" && (desktop || !frames.length)) {
       if (
@@ -1362,8 +1374,6 @@ export class ObservationRun {
       // Only a scoped description can use a view without claiming a change.
       // Remove the marker here, before either Live or history sees the reply.
       const observed = /^[*_]*\[observed\]/iu.test(text);
-      if (desktop.canReport && !desktop.canReport(observed ? "observed" : "effect"))
-        throw this.#failure("missing_observation");
       text = text.replaceAll(/[*_]*\[observed\][*_]*:?\s*/giu, "").trim();
       if (!text) throw unavailable();
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
@@ -1377,6 +1387,11 @@ export class ObservationRun {
         throw unavailable();
       for (const id of this.#ids)
         if (text.includes(id) || compact.includes(id)) throw unavailable();
+      // Reuse only still-current evidence, never the first draft. One request for a
+      // well-formed description ends in text or failure, with no action path.
+      if (!observed && mayClarify && desktop.observationOnly?.()) return "report";
+      if (desktop.canReport && !desktop.canReport(observed ? "observed" : "effect"))
+        throw this.#failure("missing_observation");
     }
     return [{ type: "text", text }];
   }

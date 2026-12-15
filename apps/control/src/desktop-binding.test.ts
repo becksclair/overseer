@@ -31,7 +31,7 @@ async function setup(
   bound?: OperatorToolBinding,
   repeatMalformed = false,
   script: [string, object][] = [[toolCall, args]],
-  answer = "The list is ready.",
+  answer: string | ((round: number) => string | [string, object]) = "The list is ready.",
 ) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
@@ -42,10 +42,16 @@ async function setup(
 
   const fixture = startCompletionsFixture();
   cleanups.push(() => fixture.stop());
-  fixture.inspect(() => {
-    const step = script[repeatMalformed ? 0 : fixture.requests.length - 1];
-    fixture.end(step ? { toolCall: step[0], toolArguments: JSON.stringify(step[1]) } : {});
-    fixture.answer(() => (step ? "" : answer));
+  const wire: string[] = [];
+  fixture.inspect((messages, tools) => {
+    wire.push(JSON.stringify({ messages, tools }));
+    const next =
+      script[repeatMalformed ? 0 : fixture.requests.length - 1] ??
+      (typeof answer === "function" ? answer(fixture.requests.length - script.length) : answer);
+    fixture.end(
+      typeof next === "string" ? {} : { toolCall: next[0], toolArguments: JSON.stringify(next[1]) },
+    );
+    fixture.answer(() => (typeof next === "string" ? next : ""));
   });
   const manager = new BrainOperatorManager({
     systemPrompt: "Desktop fixture",
@@ -113,7 +119,7 @@ async function setup(
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-  return { calls, events, rows, text, fixture, notices: failures };
+  return { calls, events, rows, text, fixture, notices: failures, wire };
 }
 
 test.each([
@@ -1666,6 +1672,52 @@ test.each([
   expect(JSON.stringify(events)).not.toMatch(/\[observed\]/iu);
 });
 
+test.each(["corrected", "repeated", "action", "revoked"] as const)(
+  "a missing observation marker permits only a scoped text response: %s",
+  async (outcome) => {
+    const { binding, queue } = evidence();
+    queue(look()[2]);
+    let invoked = 0;
+    const invoke = binding.invoke;
+    binding.invoke = (...args) => {
+      invoked++;
+      return invoke(...args);
+    };
+    let checked = 0;
+    const desktop = binding.desktop!;
+    const before = desktop.beforeSend;
+    desktop.beforeSend = async () => (++checked === 3 && outcome === "revoked" ? false : before());
+    const first = "Unsupported claim about a private change.";
+    const last = "The document is visible. No save is confirmed.";
+    const { events, fixture, wire } = await setup(
+      "",
+      {},
+      binding,
+      false,
+      [["desktop_observe", { app: "Notes" }]],
+      (round) => {
+        if (round === 1 || outcome === "repeated") return first;
+        if (outcome === "action")
+          return ["desktop_press_key", { key: "cmd+s", observation: "view-1" }];
+        return "[observed] " + last;
+      },
+    );
+    expect(invoked).toBe(1);
+    expect(checked).toBe(3);
+    expect(fixture.requests).toHaveLength(outcome === "revoked" ? 2 : 3);
+    expect(wire.at(-1)).not.toContain(first);
+    expect(JSON.stringify(events)).not.toContain(first);
+    if (outcome !== "revoked") {
+      expect(wire.at(-1)).toContain("Answer from the current evidence only");
+      expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+    }
+    if (outcome === "corrected") {
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify(events)).toContain(last);
+    } else expect(events.at(-1)?.kind).toBe("failed");
+  },
+);
+
 test.each<[string, Scene[], string, string[]]>([
   ["already done", [look()], "The note is already open.", []],
   ["deny unconfirmed after fresh unrelated read", [look(), unsure, look(other)], "", []],
@@ -1729,7 +1781,8 @@ test.each<[string, Scene[], string, string[]]>([
   );
   expect(JSON.stringify(events)).not.toContain("[observed]");
   expect(step).toBe(scenes.length);
-  expect(fixture.requests).toHaveLength(scenes.length + 1);
+  const repair = _name.startsWith("unsubstantiated");
+  expect(fixture.requests).toHaveLength(scenes.length + (repair ? 2 : 1));
   expect(state.stopped).toEqual(stopped);
   expect(events.at(-1)?.kind).toBe(answer ? "completed" : "failed");
   if (answer) expect(JSON.stringify(events)).toContain(answer);
