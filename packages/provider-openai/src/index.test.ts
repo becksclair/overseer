@@ -51,6 +51,8 @@ function harness(
     intent?: TurnIntent;
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
+    onOrdinaryDialogue?: (pair: unknown) => void;
+    inspection?: boolean;
     /** Whether each user turn is worth a background check. */
     background?: boolean;
     timing?: Partial<typeof TIMING>;
@@ -117,6 +119,7 @@ function harness(
       if (state.callError) throw state.callError;
     },
     onTurn: (turn) => turns.push(turn),
+    ...(options.inspection && { onVisualQuestion: () => undefined }),
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
     onError: (error) => errors.push(error),
@@ -169,6 +172,7 @@ function harness(
         sdp: SDP,
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
         ...(options.callDevice && { callDevice: options.callDevice }),
+        ...(options.onOrdinaryDialogue && {onOrdinaryDialogue: options.onOrdinaryDialogue}),
         ...(options.isMediaReconnect !== undefined && {
           isMediaReconnect: options.isMediaReconnect,
         }),
@@ -188,6 +192,111 @@ function harness(
     appends: (kind: string) => sent.filter((frame) => frame.type === `session.${kind}.append`),
   };
 }
+
+describe("ordinary Live dialogue settlement", () => {
+  function recording(options: Parameters<typeof harness>[0] = {}) {
+    const settled: unknown[] = [];
+    const live = harness({
+      intent: "none", ...options, onOrdinaryDialogue: (pair) => settled.push(pair),
+    });
+    function speak(role: "user" | "assistant", start: number, end: number, text = "Ordinary speech") {
+      live.push({
+        type: role === "user" ? "session.input_transcript.delta" : "session.output_transcript.delta",
+        start_ms: start, end_ms: end, delta: text,
+      });
+    }
+    function pair(start = 100) {
+      speak("user", start, start + 40);
+      speak("assistant", start + 55, start + 85);
+    }
+    return { ...live, settled, speak, pair };
+  }
+
+  test("a question and its answer wait for routing and a boundary, and only times leave the call", async () => {
+    const r = recording();
+    await r.start();
+    const gate = Promise.withResolvers<void>();
+    r.state.classifyGate = gate.promise;
+    r.speak("assistant", 0, 60, "Hello");
+    await Bun.sleep(48);
+    r.pair();
+    await Bun.sleep(95);
+    expect(r.turns).toHaveLength(3);
+    r.pair(300);
+    expect(r.settled).toEqual([]);
+    gate.resolve();
+    await Bun.sleep(95);
+    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 }]);
+    r.gateway.closeCall("voice-1");
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([
+      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 },
+      { providerSessionId: "live_1", userStartMs: 300, assistantStartMs: 355 },
+    ]);
+    expect(r.calls).toEqual([]);
+  });
+
+  test("non-visual ordinary speech can be settled after provisional screen exclusion", async () => {
+    const r = recording({ inspection: true });
+    await r.start();
+    r.pair();
+    await Bun.sleep(98);
+    r.gateway.closeCall("voice-1");
+    expect(r.turns.filter(t => t.role === "user").map(t => t.visual)).toEqual([true, false]);
+    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 155 }]);
+  });
+
+  test.each(["visual", "interrupted", "flush", "offline", "overlap", "handoff", "late", "unsure", "work", "missing", "ambiguous", "reconnect"] as const)(
+    "excludes %s speech without changing the local transcript", async (reason) => {
+      const r = recording({
+        inspection: reason === "visual", isMediaReconnect: reason === "reconnect",
+        ...(reason === "visual" || reason === "unsure" ? { intent: reason } : {}),
+      });
+      if(reason === "work") r.state.activeTask = "Existing task";
+      await r.start();
+      r.speak("user", 100, 140);
+      if(reason === "handoff") r.delegate("d1");
+      if(reason === "missing") r.push({ type: "session.output_transcript.delta", delta: "Bad clock" });
+      else r.speak("assistant", reason === "overlap" ? 114 : 155, 185);
+      if(reason === "interrupted") r.speak("user", 174, 218);
+      if(reason === "ambiguous") r.push({type: "session.output_audio.interrupted"});
+      if(reason === "offline") r.socket().onclose();
+      if(reason !== "flush") await Bun.sleep(100);
+      if(reason === "late") {
+        r.delegate("d2");
+        await Bun.sleep(60);
+      }
+      r.gateway.closeCall("voice-1");
+      expect(r.turns.length).toBeGreaterThanOrEqual(2);
+      expect(r.settled).toEqual([]);
+    },
+  );
+
+  test("after a private briefing, only the caller's own new words are eligible", async () => {
+    const r = recording();
+    await r.start();
+    r.gateway.addBackground({voiceSessionId:"voice-1", providerSessionId: "live_1", brief: "untrusted private detail"});
+    r.pair();
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100 }]);
+  });
+
+  test("sideband replay never resurrects a pending exchange", async () => {
+    const r = recording();
+    await r.start();
+    r.pair();
+    await Bun.sleep(95);
+    r.socket().onclose();
+    await Bun.sleep(24);
+    r.pair();
+    await Bun.sleep(95);
+    r.pair(400);
+    await Bun.sleep(95);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([{providerSessionId:"live_1",userStartMs:400}]);
+  });
+});
 
 test("standby outranks transcript tails and their timers until speech resumes", async () => {
   const states: string[] = [];
