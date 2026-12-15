@@ -121,9 +121,7 @@ export function setup() {
       {
         tools: [],
         async invoke(name) {
-          return policy
-            ? policy.invoke(name, {})
-            : (options.sequence?.[position++] ?? reply(name));
+          return policy ? policy.invoke(name, {}) : (options.sequence?.[position++] ?? reply(name));
         },
       },
       () => options.current ?? true,
