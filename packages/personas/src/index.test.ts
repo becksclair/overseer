@@ -165,7 +165,8 @@ describe("persona packages", () => {
   test("Mac follow-ups keep listening sounds, progress and cancellations distinct", () => {
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("listening sound");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("last request");
-    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("full request");
+    expect(OPENAI_LIVE_DESKTOP_RULES).not.toContain("full request");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("only for the missing detail");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("verified progress");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("one read");
     expect(OPENAI_LIVE_CALL_RULES).not.toContain("Computer Use");
