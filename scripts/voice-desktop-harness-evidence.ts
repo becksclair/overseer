@@ -292,7 +292,51 @@ function isExport(
   );
 }
 
-export type PageEvent = { at: number; type: string; transcript?: string; usage?: unknown };
+export type PageEvent = {
+  at: number;
+  type: string;
+  transcript?: string;
+  usage?: unknown;
+  startMs?: number;
+  endMs?: number;
+  appendReceipt?: boolean;
+};
+
+/** Preserve arrival order and service audio time separately. No words or provider identifiers. */
+export function mediaTiming(events: readonly PageEvent[]) {
+  const deltas: [at: number, role: "user" | "assistant", start: number, end: number][] = [];
+  const appends: [at: number, kind: "instructions" | "thinking", matchedPrefix: boolean][] = [];
+  for (const { at, type, startMs, endMs, appendReceipt } of events) {
+    if (!Number.isSafeInteger(at)) continue;
+    if (type === "session.input_transcript.delta" || type === "session.output_transcript.delta") {
+      if (
+        typeof startMs !== "number" ||
+        typeof endMs !== "number" ||
+        !Number.isSafeInteger(startMs) ||
+        !Number.isSafeInteger(endMs) ||
+        startMs < 0 ||
+        endMs < startMs
+      )
+        continue;
+      deltas.push([
+        at,
+        type === "session.input_transcript.delta" ? "user" : "assistant",
+        startMs,
+        endMs,
+      ]);
+    }
+    if (
+      typeof appendReceipt === "boolean" &&
+      (type === "session.instructions.appended" || type === "session.thinking.appended")
+    )
+      appends.push([
+        at,
+        type === "session.instructions.appended" ? "instructions" : "thinking",
+        appendReceipt,
+      ]);
+  }
+  return { deltas, appends };
+}
 export type UtteranceEvent = VoiceEvent & { endAt?: number };
 
 /**

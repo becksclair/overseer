@@ -83,6 +83,7 @@ import {
   cueListener,
   CUES,
   deltaTimes,
+  mediaTiming,
   fillScene,
   holdsImage,
   ledgerEvidence,
@@ -102,6 +103,8 @@ import {
 import {
   budget,
   endCall,
+  readPartnerWork,
+  interruptedBoth,
   receiptsOf,
   STOP_MS,
   stopControl,
@@ -467,10 +470,14 @@ async function main() {
     const missed = results.filter(({ ok, optional }) => !ok && !optional);
     if (finished && selected.live && failure === undefined && missed.length)
       failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
+    const caller = partner.receipts();
+    if (finished && selected.live && failure === undefined && !interruptedBoth(caller.lines))
+      failure = new Error("The correction and Stop did not both interrupt active Mac work");
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
-      partnerCues: partner.receipts(),
+      partnerCues: caller,
+      mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
       deltaTimes: deltaTimes(events),
       outcomes: results,
@@ -691,6 +698,7 @@ async function main() {
                   ? [{ atMs: Math.max(0, event.at - startedAt), text: event.transcript }]
                   : [],
               ),
+              readPartnerWork(trace, startedAt),
             );
             if (cues.said(cue)) return;
             if (events.some((event) => event.type === "overseer.farewell.ended"))

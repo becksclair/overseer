@@ -10,7 +10,14 @@ export interface SyntheticMicrophone {
   /** Play a base64 WAV clip into the call. Resolves when the clip has finished. */
   speak(wavBase64: string): Promise<void>;
   /** Voice-provider events seen during the run (type, time, and any transcript), newest last. */
-  trace: Array<{ at: number; type: string; transcript?: string }>;
+  trace: Array<{
+    at: number;
+    type: string;
+    transcript?: string;
+    startMs?: number;
+    endMs?: number;
+    appendReceipt?: boolean;
+  }>;
   record(event: Record<string, unknown>): void;
   /** Listen to the other side of the call, so a driver can tell when she stops speaking. */
   hear(stream: MediaStream): void;
@@ -66,6 +73,21 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
       trace.push({
         at: Date.now(),
         type: event.type,
+        // A caller's last word can arrive after the reply starts. Keep both media clocks for QA.
+        ...((event.type === "session.input_transcript.delta" ||
+          event.type === "session.output_transcript.delta") &&
+        typeof event.start_ms === "number" &&
+        typeof event.end_ms === "number"
+          ? { startMs: event.start_ms, endMs: event.end_ms }
+          : {}),
+        ...(event.type === "session.instructions.appended" ||
+        event.type === "session.thinking.appended"
+          ? {
+              appendReceipt:
+                typeof event.client_event_id === "string" &&
+                event.client_event_id.startsWith("overseer_"),
+            }
+          : {}),
         // Transcript events carry their words in `delta`.
         ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
       });

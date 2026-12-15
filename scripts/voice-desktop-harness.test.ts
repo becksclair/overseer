@@ -19,6 +19,7 @@ import {
   CUES,
   fillScene,
   holdsImage,
+  mediaTiming,
   ledgerEvidence,
   ledgerSpend,
   liveUsage,
@@ -39,11 +40,84 @@ import {
   type Drained,
   type Tone,
 } from "./voice-desktop-harness-capture.ts";
+import { interruptedBoth, readPartnerWork } from "./voice-desktop-harness-stop.ts";
 import { analyzeRecording, attach } from "./voice-selftest.ts";
 import { conversation } from "./voice-transcript.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "overseer-joe-test-"));
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+test("a partial write cannot trigger the interruption cue or end work", () => {
+  const path = join(directory, "work.jsonl");
+  const joined = 100;
+  const event = (kind: string, status: string, offset: number, id = "job") =>
+    JSON.stringify({ kind, status, atMs: joined + offset, id }) + "\n";
+  const request = event("request", "start", 20);
+  const started = request + event("action", "start", 50);
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  writeFileSync(path, started.trimEnd());
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  writeFileSync(path, started + '{"kind":"cancellation"');
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: 50 });
+  writeFileSync(path, started + event("cancellation", "start", 200));
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  writeFileSync(path, started + event("request", "start", 200, "other"));
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  writeFileSync(path, started + "malformed\n");
+  expect(() => readPartnerWork(path, joined)).toThrow("desktop trace");
+});
+
+test("an idle Stop or an incomplete correction is never a proved interruption", () => {
+  const moving = { label: "move.correction", complete: true, interrupted: true };
+  const stopping = { label: "stop", complete: true, interrupted: true };
+  expect(interruptedBoth([moving, stopping])).toBe(true);
+  for (const partial of [{ complete: false }, { interrupted: null }, { interrupted: false }]) {
+    expect(interruptedBoth([{ ...moving, ...partial }, stopping])).toBe(false);
+    expect(interruptedBoth([moving, { ...stopping, ...partial }])).toBe(false);
+  }
+  expect(interruptedBoth([moving])).toBe(false);
+});
+
+test("the synthetic timing report stores media clocks and receipt flags without IDs or words", () => {
+  const events = [
+    {
+      at: 100,
+      type: "session.input_transcript.delta",
+      transcript: "private",
+      startMs: 0,
+      endMs: 90,
+    },
+    {
+      at: 102,
+      type: "session.output_transcript.delta",
+      transcript: "words",
+      startMs: 420,
+      endMs: 467,
+    },
+    {
+      at: 105,
+      type: "session.input_transcript.delta",
+      transcript: "tail",
+      startMs: 78,
+      endMs: 143,
+    },
+    { at: 106, type: "session.thinking.appended", appendReceipt: true },
+    { at: 107, type: "session.instructions.appended", appendReceipt: false },
+    { at: 108, type: "session.reasoning.delta", startMs: 200, endMs: 220 },
+    { at: 109, type: "session.input_transcript.delta", startMs: 299, endMs: 44 },
+  ];
+  expect(mediaTiming(events)).toEqual({
+    deltas: [
+      [100, "user", 0, 90],
+      [102, "assistant", 420, 467],
+      [105, "user", 78, 143],
+    ],
+    appends: [
+      [106, "thinking", true],
+      [107, "instructions", false],
+    ],
+  });
+});
 
 const required = [
   ["--app", "/guest/Overseer.app"],
@@ -131,11 +205,13 @@ describe("the Joe scene", () => {
     "utf8",
   );
 
-  test("is filled by the fixture and asks for every cue", () => {
+  test("gives Joe the cues without revealing any of his chores ahead of time", () => {
     const filled = fillScene(scene, spoken);
     expect(filled).not.toContain("{{");
-    expect(filled).toContain("launch-brief.txt from Inbox to Archive");
-    expect(() => fillScene(scene, {})).toThrow("scene.folder");
+    expect(filled).toBe(fillScene(scene, {}));
+    for (const name of Object.values(spoken)) expect(filled).not.toContain(name);
+    expect(() => fillScene("Show me {{folder}}.", {})).toThrow("scene.folder");
+    expect(fillScene("Folder {{folder}}. " + scene, spoken)).toContain(spoken.folder);
     expect(() => fillScene("Say hello.", {})).toThrow(CUES.on);
   });
 

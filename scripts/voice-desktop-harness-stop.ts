@@ -3,6 +3,7 @@
  * spend, one stop with a deadline, and closing both provider sessions with proof that they closed.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { partnerWork, type PartnerLineReceipt } from "./desktop-partner-cues.ts";
 import {
   ledgerSpend,
   MAX_TASK_REQUESTS,
@@ -31,6 +32,32 @@ const PRICE = {
 
 const priceOf = ({ input, output, unpriced }: Spend) =>
   input * PRICE.input + output * PRICE.output + unpriced * PRICE.unpricedRequest;
+
+/** Only completed lines speak for the newest request. A partial write waits for the next poll. */
+export function readPartnerWork(path: string | undefined, joinedAtMs: number) {
+  if (!path || !existsSync(path)) return { actingSinceMs: null };
+  const text = readFileSync(path, "utf8");
+  const events: Parameters<typeof partnerWork>[0] = [];
+  for (const line of text.split("\n").slice(0, -1)) {
+    try {
+      const row = JSON.parse(line);
+      if (!Number.isSafeInteger(row?.atMs) || typeof row.kind !== "string") throw new Error();
+      events.push(row);
+    } catch {
+      throw new Error("Cannot determine interruption timing from desktop trace");
+    }
+  }
+  return partnerWork(events, joinedAtMs);
+}
+
+/** Necessary but not sufficient. The separate recording review checks actual speech and effects. */
+export function interruptedBoth(
+  lines: readonly Pick<PartnerLineReceipt, "label" | "interrupted" | "complete">[],
+) {
+  return ["move.correction", "stop"].every((label) =>
+    lines.some((line) => line.label === label && line.interrupted === true && line.complete),
+  );
+}
 
 /** The desktop requests in the app's trace, or undefined if there is no trace yet. */
 function traceSpend(path: string) {
