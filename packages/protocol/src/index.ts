@@ -1,5 +1,11 @@
 import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
+export {
+  computerUseControlSchema,
+  computerUseStateSchema,
+  desktopSpeechSchema,
+} from "./computer-use.ts";
+export type { ComputerUseControl, ComputerUseState, DesktopSpeech } from "./computer-use.ts";
 
 export {
   actionApprovalControlMessageSchema,
