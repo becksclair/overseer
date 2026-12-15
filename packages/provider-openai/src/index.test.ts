@@ -53,6 +53,7 @@ function harness(
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
     onOrdinaryDialogue?: (pair: OrdinaryDialogue) => void;
+    desktopMode?: "read" | "on";
     inspection?: boolean;
     /** Whether each user turn is worth a background check. */
     background?: boolean;
@@ -121,6 +122,7 @@ function harness(
     },
     onTurn: (turn) => turns.push(turn),
     ...(options.inspection && { onVisualQuestion: () => undefined }),
+    ...(options.desktopMode && { desktopMode: () => options.desktopMode }),
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
     onError: (error) => errors.push(error),
@@ -234,6 +236,100 @@ function dialogueHarness(options: Parameters<typeof harness>[0] = {}) {
 }
 
 describe("ordinary Live dialogue settlement", () => {
+  test.each([
+    "late-tail",
+    "late-question",
+    "co-timed",
+    "partitioned",
+    "zero-length",
+    "quick-response",
+  ] as const)("matches a clean exchange on its session clock (%s)", async (timing) => {
+    const r = dialogueHarness();
+    await r.start();
+    if (timing !== "late-question") r.speak("user", 100, timing === "zero-length" ? 100 : 140);
+    if (timing === "co-timed") r.speak("user", 100, 140);
+    if (timing === "partitioned") r.speak("user", 125, 162);
+    r.speak("assistant", 200, 250);
+    if (timing === "late-tail") r.speak("user", 140, 180);
+    if (timing === "late-question") r.speak("user", 100, 180);
+    if (timing === "quick-response") {
+      await Bun.sleep(18);
+      r.speak("assistant", 250, 300);
+      await Bun.sleep(20);
+      r.speak("user", 320, 350);
+    }
+    await Bun.sleep(105);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([
+      { providerSessionId: "live_1", userStartMs: 100, assistantStartMs: 200 },
+    ]);
+  });
+
+  test("a real interruption drops the exchange without tainting later replies", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    r.pair();
+    r.speak("user", 170, 190);
+    await Bun.sleep(100);
+    r.pair(350);
+    await Bun.sleep(100);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([
+      { providerSessionId: "live_1", userStartMs: 350, assistantStartMs: 405 },
+    ]);
+  });
+
+  test("a skipped desktop decision cannot strand subsequent ordinary exchanges", async () => {
+    const r = dialogueHarness({ desktopMode: "on", timing: { missedDelegationMs: 100 } });
+    await r.start();
+    r.pair();
+    await Bun.sleep(60);
+    r.pair(300);
+    await Bun.sleep(200);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled.map((e) => e.userStartMs)).toEqual([300]);
+  });
+
+  test("a short desktop redial is fresh when media recovery was not requested", async () => {
+    const r = dialogueHarness({ callDevice: { kind: "desktop" } });
+    await r.start(earlierSnapshot, undefined, 15_000);
+    r.pair();
+    await Bun.sleep(105);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([{ providerSessionId: "live_1", userStartMs: 100 }]);
+  });
+
+  test.each(["own", "other", "unknown", "wrong-kind"] as const)(
+    "acknowledging a background note applies its exclusion exactly once (%s)",
+    async (source) => {
+      const r = dialogueHarness();
+      await r.start();
+      r.pair();
+      await Bun.sleep(100);
+      r.gateway.addBackground({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+        brief: "Synthetic private briefing",
+      });
+      const note = r.sent.find((e) => e.type === "session.instructions.append");
+      expect(note).toBeDefined();
+      r.push({
+        type:
+          source === "wrong-kind" ? "session.thinking.appended" : "session.instructions.appended",
+        client_event_id:
+          source === "unknown"
+            ? "overseer_instructions_776"
+            : source === "other"
+              ? "other"
+              : note.event_id,
+      });
+      r.gateway.closeCall("voice-1");
+      expect(r.settled).toEqual(
+        source === "own" ? [{ providerSessionId: "live_1", userStartMs: 100 }] : [],
+      );
+    },
+  );
+
   test("a question and its answer wait for routing and a boundary, and only times leave the call", async () => {
     const r = dialogueHarness();
     await r.start();

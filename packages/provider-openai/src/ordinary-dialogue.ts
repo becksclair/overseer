@@ -5,10 +5,12 @@ export type OrdinaryDialogue = {
   assistantStartMs?: number;
 };
 
+type Answer = { start: number; end: number; final?: boolean };
+
 type Exchange = {
   userStartMs: number;
-  assistantStartMs?: number;
-  answered?: boolean;
+  userEndMs: number;
+  answer?: Answer;
   ordinary?: boolean;
   boundary?: boolean;
 };
@@ -20,7 +22,9 @@ type Exchange = {
  */
 export class OrdinaryDialogueTracker {
   private readonly pending: Exchange[] = [];
-  private through = 0;
+  private readonly latest: Partial<Record<"user" | "assistant", number>> = {};
+  private answer?: Answer;
+  private readonly appends = new Map<string, string>();
   private reattaching = false;
   private callerOnly = false;
 
@@ -35,6 +39,7 @@ export class OrdinaryDialogueTracker {
 
   discard() {
     this.pending.length = 0;
+    this.answer = undefined;
   }
 
   lostSideband() {
@@ -45,7 +50,19 @@ export class OrdinaryDialogueTracker {
     this.reattaching = true;
   }
 
-  observe(type: string) {
+  sent(kind: string, id: string) {
+    if (kind !== "instructions" && kind !== "thinking") return;
+    this.appends.set(id, `session.${kind}.appended`);
+    if (this.appends.size > 32) this.appends.delete(this.appends.keys().next().value!);
+  }
+
+  observe(type: string, clientId?: unknown) {
+    // The local append already applied the privacy policy. Only a matching
+    // acknowledgement of that exact send can skip it, and only once.
+    if (typeof clientId === "string" && this.appends.get(clientId) === type && type) {
+      this.appends.delete(clientId);
+      return;
+    }
     // Includes client-side appends (interrupt, late outcome) seen only as acknowledgements.
     if (
       type === "error" ||
@@ -70,16 +87,8 @@ export class OrdinaryDialogueTracker {
       this.reattaching = false;
       blocked = true;
     }
-    const previous = this.through;
-    if (typeof end === "number" && Number.isFinite(end)) this.through = Math.max(previous, end);
     if (
       blocked ||
-      typeof start !== "number" ||
-      !Number.isFinite(start) ||
-      start < previous ||
-      typeof end !== "number" ||
-      !Number.isFinite(end) ||
-      end <= start ||
       event.temporary ||
       event.interrupted ||
       event.suggestion ||
@@ -92,27 +101,68 @@ export class OrdinaryDialogueTracker {
       return this.discard();
     }
 
+    // Both streams use one media clock but arrive independently. Even fragments
+    // of one utterance can share a timestamp. Never order them by socket arrival.
+    const previous = this.latest[role];
+    if (
+      typeof start !== "number" ||
+      !Number.isFinite(start) ||
+      start < 0 ||
+      typeof end !== "number" ||
+      !Number.isFinite(end) ||
+      end < start ||
+      (previous !== undefined && (start < previous || (opening && start === previous)))
+    )
+      return this.discard();
+    this.latest[role] = start;
+
     const last = this.pending.at(-1);
-    if (role === "user") {
-      if (!opening) {
-        if (last?.assistantStartMs !== undefined) this.discard();
-        return;
+    if (role === "assistant") {
+      if (opening) {
+        const answer: Answer = { start, end };
+        this.answer = answer;
+        if (last) {
+          if (last.answer || start < last.userEndMs) return this.discard();
+          last.answer = answer;
+        }
+      } else if (this.answer) {
+        this.answer.end = Math.max(this.answer.end, end);
+        // A later assistant fragment can reveal that she was interrupted.
+        if (last && this.answer !== last.answer && this.answer.end > last.userStartMs)
+          return this.discard();
       }
-      if (last?.answered) {
-        last.boundary = true;
-        this.release();
-      } else if (last) this.pending.pop();
-      if (this.pending.length >= 12) this.pending.shift();
-      this.pending.push({ userStartMs: start });
-    } else if (opening && last) {
-      if (last.assistantStartMs !== undefined) return this.discard();
-      last.assistantStartMs = start;
+      return;
     }
+
+    if (!opening) {
+      if (last) {
+        if (last.answer && (start >= last.answer.start || end > last.answer.start))
+          return this.discard();
+        last.userEndMs = Math.max(last.userEndMs, end);
+      }
+      return;
+    }
+    if (last?.answer) {
+      if (start < last.answer.end) return this.discard();
+      last.boundary = true;
+      this.release();
+    } else if (last) this.pending.pop();
+    const entry: Exchange = { userStartMs: start, userEndMs: end };
+    if (this.answer && this.answer !== last?.answer) {
+      // A short question may reach us entirely after Live has begun answering.
+      // A greeting or an earlier reply cannot be that answer.
+      if (end <= this.answer.start) entry.answer = this.answer;
+      else if (start < this.answer.end) return this.discard();
+    }
+    if (this.pending.length >= 12) this.pending.shift();
+    this.pending.push(entry);
   }
 
   answered(startMs: number) {
-    const last = this.pending.at(-1);
-    if (last?.assistantStartMs === startMs) last.answered = true;
+    if (this.answer?.start === startMs) {
+      this.answer.final = true;
+      this.release();
+    }
   }
 
   routed(startMs: number | undefined, ordinary: boolean) {
@@ -125,18 +175,18 @@ export class OrdinaryDialogueTracker {
 
   close() {
     const last = this.pending.at(-1);
-    if (last?.answered) last.boundary = true;
+    if (last?.answer?.final) last.boundary = true;
     this.release();
     this.discard();
   }
 
   private release() {
-    while (this.pending[0]?.boundary && this.pending[0].ordinary) {
-      const { userStartMs, assistantStartMs } = this.pending.shift()!;
+    while (this.pending[0]?.boundary && this.pending[0].ordinary && this.pending[0].answer?.final) {
+      const { userStartMs, answer } = this.pending.shift()!;
       this.publish({
         providerSessionId: this.providerSessionId,
         userStartMs,
-        ...(!this.callerOnly && { assistantStartMs }),
+        ...(!this.callerOnly && answer && { assistantStartMs: answer.start }),
       });
     }
   }

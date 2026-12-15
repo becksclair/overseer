@@ -869,7 +869,7 @@ export class OpenAiLiveGateway {
         idleNudges: [],
       };
       const publish = input.onOrdinaryDialogue;
-      if (publish && this.opts.onTurn && !input.isMediaReconnect && !reconnected) {
+      if (publish && this.opts.onTurn && !input.isMediaReconnect) {
         call.ordinary = new OrdinaryDialogueTracker(providerSessionId, (exchange) => {
           try {
             publish(exchange);
@@ -1113,7 +1113,7 @@ export class OpenAiLiveGateway {
       call.seen.add(event.event_id);
       if (call.seen.size > 4_000) call.seen.delete(call.seen.values().next().value!);
     }
-    call.ordinary?.observe(event.error ? "error" : event.type);
+    call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
     if (event.type === "session.input_audio.speech_started")
       this.desktopEdge(call, "provider", true);
     else if (event.type === "session.input_audio.speech_stopped")
@@ -1300,6 +1300,7 @@ export class OpenAiLiveGateway {
         if (speech.ordinaryOnly) waiting.recover();
         else {
           call.unclaimed.splice(call.unclaimed.indexOf(waiting), 1);
+          call.ordinary?.routed(waiting.request.turn.startMs, false);
           waiting.settle();
         }
       }
@@ -1375,7 +1376,6 @@ export class OpenAiLiveGateway {
       event,
       !turn,
       (!turn && (!event.delta.trim() || this.captureBlocked(call))) ||
-        (role === "user" && !!call.open.assistant) ||
         !!call.androidScreenOffer ||
         !!turn?.androidScreen ||
         !!turn?.armedCapture ||
@@ -2934,14 +2934,16 @@ export class OpenAiLiveGateway {
       nativeId && (call.work?.callId === nativeId || call.work?.folded.includes(nativeId));
     if (kind === "conclude") kind = nativeId && !pending ? "commentary" : "thinking";
     try {
+      const id = `overseer_${kind}_${++call.appends}`;
       call.socket.send(
         JSON.stringify({
           type: `session.${kind}.append`,
-          event_id: `overseer_${kind}_${++call.appends}`,
+          event_id: id,
           delegation_id: kind === "commentary" && pending ? null : nativeId,
           content: clip(content, MAX_APPEND_CHARS, "(The full result is in the chat.)"),
         }),
       );
+      call.ordinary?.sent(kind, id);
       if (kind === "commentary") call.lastTranscriptAt = Date.now();
       return true;
     } catch (error) {
