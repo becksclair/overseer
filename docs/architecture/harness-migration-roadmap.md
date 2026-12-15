@@ -38,13 +38,13 @@ The 7.6.0 baseline includes opt-in Fireworks Brain, stock T3 coding and one-wind
 
 On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
 
-| Per challenge unless marked total | 7.6.0 | Foreground image |
-| --- | ---: | ---: |
-| Provider requests | 3 | 2 |
-| Median first provider token | 361 ms | 346 ms |
-| Median first final-answer text from dispatch | 1,361 ms | 870 ms |
-| Median dispatch to completion | 1,362 ms | 879 ms |
-| Reported cache reads, total tokens | 1,660 of 17,486 | 772 of 14,740 |
+| Per challenge unless marked total            |           7.6.0 | Foreground image |
+| -------------------------------------------- | --------------: | ---------------: |
+| Provider requests                            |               3 |                2 |
+| Median first provider token                  |          361 ms |           346 ms |
+| Median first final-answer text from dispatch |        1,361 ms |           870 ms |
+| Median dispatch to completion                |        1,362 ms |           879 ms |
+| Reported cache reads, total tokens           | 1,660 of 17,486 |    772 of 14,740 |
 
 The continuation preserved its prompt prefix. The provider reported fewer cached tokens on these small prompts. These timings exclude native capture and audio playback. They do not measure performance on real windows.
 
