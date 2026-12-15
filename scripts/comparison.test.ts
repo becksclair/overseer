@@ -161,6 +161,18 @@ test("a correct final zero cannot hide a prior answer or a wait cue", () => {
     heardMs: 960,
   });
   expect(scoreAudio(blocks, 320, 0, () => "one").outcome).toBe("mismatch");
+  expect(
+    scoreAudio(blocks, 320, 0, () => {
+      throw new Error("offline ASR unavailable");
+    }),
+  ).toMatchObject({ outcome: "unverified" });
+  let attempts = 0;
+  expect(
+    scoreAudio(blocks, 320, 0, () => {
+      if (++attempts > 1) throw new Error("whole answer timeout");
+      return "zero";
+    }),
+  ).toEqual({ outcome: "unverified", finalCountMs: 960, earlierAudio: false, wholeExact: false });
   expect(scoreAudio(blocks, 1600, 0, () => "0").outcome).toBe("unverified");
 });
 

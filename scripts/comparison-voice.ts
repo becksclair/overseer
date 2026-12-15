@@ -94,16 +94,24 @@ export function scoreAudio(
   )
     return { outcome: "unverified" };
   const offset = Math.max(0, start - 320 * 20);
-  const heard = recognize(pcm.subarray(offset));
+  // An unavailable offline recognizer must not discard a completed live trial.
+  const transcribe = (samples: Buffer) => {
+    try {
+      return recognize(samples);
+    } catch {
+      return "";
+    }
+  };
+  const heard = transcribe(pcm.subarray(offset));
   if (!heard.trim()) return { outcome: "unverified", earlierAudio };
   if (!numberOnly(heard, n)) return { outcome: "mismatch", earlierAudio };
-  // A 150–290 ms gap can join a vocal cue and a number into one segment.
+  // 14–28 quiet 10 ms frames can join a vocal cue and a number into one segment.
   // Even if ASR drops the cue, its onset cannot be assigned to the number.
   if (internalPause) return { outcome: "unverified", earlierAudio, internalPause };
   const onset = data[Math.floor(start / 1024)]!.at + (start % 1024) / 32;
   // A correct last word does not establish that it was the only answer.
   // Preserve its timing even when the complete answer cannot be verified.
-  const whole = offset ? recognize(pcm) : heard;
+  const whole = offset ? transcribe(pcm) : heard;
   const wholeExact = numberOnly(whole, n);
   const timing = { finalCountMs: Math.round(onset), earlierAudio, wholeExact };
   if (whole.trim() && !wholeExact) return { outcome: "mismatch", ...timing };

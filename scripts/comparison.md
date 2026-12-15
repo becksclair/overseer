@@ -56,9 +56,11 @@ Voice times start at the end of the same synthetic clip in each arm. The callbac
 duration starts at delegation. An audio match requires a matched callback and recognition
 of the expected count alone in both the final segment and the whole post-callback window.
 Earlier sustained audio blocks a clean match even if recognition misses it. A separated
-count can still have a diagnostic `finalCountMs`. A pause of 150–290 ms within the final
-segment makes its onset ambiguous, so the scorer withholds timing. Only clean matches
-receive `heardMs`.
+count can still have a diagnostic `finalCountMs`. The scorer withholds timing when
+14–28 quiet 10 ms frames separate sounds within the final segment. Longer pauses
+split it. A shorter pause can hide an acknowledgement if the recognizer also drops
+it, so even a clean `heardMs` may time that cue. Check the actual audio before
+quoting an onset. A failed recognition pass leaves the answer unverified.
 
 The onset uses 10 ms energy windows in 32 ms decoded blocks. This estimates arrival in
 the browser, excluding speaker and room delay. Check transcript and operator scores
