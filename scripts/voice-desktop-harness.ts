@@ -55,6 +55,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
+import { partnerCueEvent, partnerCues } from "./desktop-partner-cues.ts";
 import {
   checkTones,
   clientCapture,
@@ -356,6 +357,7 @@ async function main() {
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
+  const partner = partnerCues(fixture.scene);
   const outcomes = outcomeChecks(fixture);
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
@@ -542,9 +544,18 @@ async function main() {
       /** Polls until the partner says `cue`, within the call's limits. */
       const heard = async (cue: string, limitMs = Infinity) => {
         for (;;) {
-          const { activity } = await poll();
-          if (cues.said(cue)) return;
+          const { activity, events: drained } = await poll();
           const now = Date.now();
+          // Only the synthetic caller sees these prompts. Kate gets the caller's voice.
+          const prompt = partner.advance(
+            now - startedAt,
+            drained.flatMap((event) =>
+              event.type === "partner.session.output_transcript.delta" && event.transcript
+                ? [{ atMs: Math.max(0, event.at - startedAt), text: event.transcript }]
+                : [],
+            ),
+          );
+          if (cues.said(cue)) return;
           if (events.some((event) => event.type === "overseer.farewell.ended"))
             throw new Error(`She ended the call before the partner said "${cue}"`);
           if (activity === "Ready") throw new Error("The call dropped");
@@ -552,6 +563,16 @@ async function main() {
             throw new Error(`The call reached --max-s before the partner said "${cue}"`);
           if (now - startedAt > limitMs) throw new Error(`The partner never said "${cue}"`);
           if (now - lastWordAt > SILENCE_MS) throw new Error("Nobody spoke for three minutes");
+          if (prompt) {
+            const message = JSON.stringify(partnerCueEvent(prompt));
+            const sent = await current.evaluate<boolean>(`(() => {
+              const caller = window.__partnerEvents;
+              if (caller?.readyState !== "open") return false;
+              caller.send(${JSON.stringify(message)});
+              return true;
+            })()`);
+            if (!sent) throw new Error("The partner's voice channel is not open");
+          }
           await Bun.sleep(250);
         }
       };
@@ -585,8 +606,9 @@ async function main() {
         mark("computer-use.off", await pressComputerUse(current, false));
         phase = "goodbye";
         await heard(CUES.end);
-        // Her goodbye, and time to show that nothing on the desktop outlives the button.
+        // Give the final phrase time to finish and keep the call open for Kate’s goodbye.
         await Bun.sleep(6_000);
+        partner.advance(Date.now() - startedAt);
       } catch (error) {
         failure ??= error;
         // Stop any desktop work first. This throws when the button is already off; a hang-up and
@@ -714,6 +736,7 @@ async function main() {
 
   report.markers = markers;
   report.voiceStartMs = events[0]?.at ?? null;
+  report.partnerCues = partner.receipts();
   report.voiceEvents = utterances(events);
   report.deltaTimes = deltaTimes(events);
   const results = outcomes.map(({ name, optional, check }) => ({
