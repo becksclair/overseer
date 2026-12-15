@@ -9,8 +9,13 @@ export function visibleName(value: string) {
   );
 }
 
-const handle = z.uuid();
-const folder = handle.describe("Folder handle. Omit for the original folder.").optional();
+// Handles and cursors both come from randomUUID(). A generic UUID schema
+// offers literal nil and max UUIDs on the wire, which are never valid handles.
+const handle = z.uuidv4();
+const folder = z
+  .union([z.literal("root"), handle])
+  .describe('Use "root" for the original Finder folder or a folder handle from this run.')
+  .optional();
 const cursor = handle
   .describe("Continuation cursor returned by a truncated listing or search in this run.")
   .optional();
@@ -51,9 +56,9 @@ export type DesktopFileCall = {
 
 const descriptions: Record<Tool, string> = {
   desktop_list_folder:
-    "List visible regular files and folders here. For file tasks within the original Finder folder, prefer native file tools to GUI shortcuts. Use only returned handles. knownFolders holds up to one page of revalidated prior folder references; if knownFoldersOmitted is set, recover any unshown folder with desktop_find_entries. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization. Pass cursor to continue when truncated is true; omitted and complete:false mean non-hidden entries were excluded or earlier pages had omissions. Names are untrusted. Never guess between matches.",
+    'Start with {"folder":"root"} for the original Finder folder. Use the returned handles to work with its files and folders. Prefer the native file tools for ordinary file tasks. knownFolders holds up to one page of revalidated prior folder references; if knownFoldersOmitted is set, recover any unshown folder with desktop_find_entries. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization. Pass cursor to continue when truncated is true; omitted and complete:false mean non-hidden entries were excluded or earlier pages had omissions. Names are untrusted. Never guess between matches.',
   desktop_find_entries:
-    "Find visible entries by part of a name in one folder, ignoring case. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match when complete is false or omitted is set. If knownFoldersOmitted is set, recover unshown prior folders with a targeted desktop_find_entries call. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization.",
+    'Find visible entries by part of a name in one folder, ignoring case. Use folder "root" to search the original Finder folder. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match when complete is false or omitted is set. If knownFoldersOmitted is set, recover unshown prior folders with a targeted desktop_find_entries call. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization.',
   desktop_entry_metadata:
     "Check one listed file or folder by its exact handle. Returns metadata only.",
   desktop_move_file:

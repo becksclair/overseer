@@ -354,10 +354,13 @@ function fileResult(
     fileSuffix.test(value) ? displayName(value, ids, edits) : undefined;
   if (listing) {
     const { entries, truncated, omitted, omittedCount } = row;
+    const root = row.root as { handle?: unknown } | undefined;
     if (
       row.kind !== "entries" ||
       !Array.isArray(entries) ||
-      (args.folder !== undefined && args.folder !== row.folder) ||
+      (args.folder === "root"
+        ? typeof root?.handle !== "string" || !root.handle || row.folder !== root.handle
+        : args.folder !== undefined && args.folder !== row.folder) ||
       entries.some(
         (entry) =>
           !entry ||

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   realpathSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -94,6 +95,29 @@ function handle(result: DesktopFilesResult, name: string) {
   return match.handle;
 }
 
+test("the first file lookup needs no handle and never offers a placeholder capability", () => {
+  const listing = desktopFileTools.find((tool) => tool.name === list)!;
+  const search = desktopFileTools.find((tool) => tool.name === find)!;
+  expect(listing.inputSchema.safeParse({}).success).toBe(true);
+  expect(search.inputSchema.safeParse({ name: "Inbox" }).success).toBe(true);
+  for (const placeholder of [
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+  ]) {
+    for (const tool of desktopFileTools) {
+      expect(JSON.stringify(tool.inputSchema.toJSONSchema({ io: "input" }))).not.toContain(
+        placeholder,
+      );
+    }
+    expect(listing.inputSchema.safeParse({ folder: placeholder }).success).toBe(false);
+    expect(listing.inputSchema.safeParse({ cursor: placeholder }).success).toBe(false);
+    expect(search.inputSchema.safeParse({ name: "Inbox", folder: placeholder }).success).toBe(
+      false,
+    );
+  }
+  expect(listing.description).toContain('{"folder":"root"}');
+});
+
 test("all file tools require strict raw arguments and opaque handles", () => {
   expect(desktopFileTools.filter((t) => isDesktopFileRead(t.name)).map((t) => t.name)).toEqual([
     list,
@@ -131,6 +155,35 @@ test("all file tools require strict raw arguments and opaque handles", () => {
 });
 
 describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
+  test("the original folder selector is a read, never a source or destination handle", async () => {
+    using f = fixture();
+    const found = entries(await f.invoke(list, { folder: "root" }));
+    expect(found.folder).toEqual(found.root.handle);
+    expect(entries(await f.invoke(find, { folder: "root", name: "alpha" })).entries).toHaveLength(
+      2,
+    );
+    for (const folder of ["null", "/", "..", "home", "Inbox"]) {
+      expect(await f.invoke(list, { folder })).toMatchObject({
+        kind: "refused",
+        code: "InvalidArguments",
+      });
+    }
+    const source = handle(found, "alpha.txt");
+    expect(await f.invoke(move, { source, folder: "root" })).toMatchObject({
+      kind: "refused",
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(move, { source: "root", folder: handle(found, "Ready") })).toMatchObject({
+      kind: "refused",
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(list, { folder: crypto.randomUUID() })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(readFileSync(join(f.root, "alpha.txt"), "utf8")).toBe("synthetic-only");
+  });
+
   test("the host pins a physical directory and matches the Finder identity", () => {
     using f = fixture();
     expect(f.service).toBeDefined();

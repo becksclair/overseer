@@ -5561,6 +5561,20 @@ describe("Fireworks foreground Brain", () => {
     return harness;
   }
 
+  test("desktop file history credits an explicit root lookup only for the run's own root", async () => {
+    const initial: Proposal = ["private-initial", fileList[1], '{"folder":"root"}'];
+    for (const folder of [entries.folder, "different-folder"]) {
+      const { wire, run } = await fileSetup(
+        [initial, fileStat],
+        [{ ...entries, folder }, metadata],
+      );
+      await run();
+      const last = JSON.parse(wire.at(-1)!).at(-1).content as string;
+      expect(last.includes('"entryCount":2')).toBe(folder === entries.folder);
+      expect(last).not.toContain("private-directory");
+    }
+  });
+
   test("desktop file history retains verified changes and discovery across listings without old capabilities", async () => {
     const { wire, run, calls, transcripts, operator } = await fileSetup(
       [fileList, fileMove, fileList, fileFind, fileStat, fileRename, fileList],

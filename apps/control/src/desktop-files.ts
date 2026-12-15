@@ -663,11 +663,13 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       const cursorToken = call.args.cursor;
       const savedCursor = cursorToken ? cursors.get(cursorToken) : undefined;
       if (cursorToken && !savedCursor) return refused("StaleEntry");
-      const folder = call.args.folder
-        ? handles.get(call.args.folder)
-        : savedCursor
-          ? savedCursor.folder
-          : root;
+      const requested = call.args.folder;
+      const folder =
+        requested === "root"
+          ? root
+          : requested
+            ? handles.get(requested)
+            : (savedCursor?.folder ?? root);
       if (!folder) return refused("StaleEntry");
       if (cursorToken && savedCursor) {
         if (savedCursor.folder !== folder || savedCursor.query !== query)
