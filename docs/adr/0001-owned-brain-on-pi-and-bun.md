@@ -28,7 +28,7 @@ Spike 0 proved `@earendil-works/pi-agent-core@1.6.0` and `@earendil-works/pi-ai@
    - Pin exact Pi versions (no `^` / `~`). Because Pi ships frequently (three releases in nine days during Spike 0) and pulls ~87 transitive packages (including unused vendor SDKs), every Pi bump is an explicit, gated change that reruns the compiled-binary packaging check.
 4. **Use a typed subagent architecture + adapted base bot prompt:**
    - Compose the brain's system prompt from an Overseer-adapted base operational prompt (modeled on `grok-bot.md`'s delegation, safety, and tool discipline) layered with Kate's persona and Hindsight memory context.
-   - Support **typed subagents** (`executor`, `computerUse`, `quietPrep`, `coding`/T3) so heavy multi-step work, OS/browser automation, and background prep run isolated from the main interactive transcript—keeping text sessions as responsive as voice calls.
+   - Keep `executor`, `quietPrep` and stock T3 `coding` separate from the main interactive transcript. As of 2026-12-15 the same foreground DeepSeek High operator handles desktop images and targeting. Each image is transient input to the matching Pi continuation. No vision subagent or model switch is involved.
    - Map each subagent type to its default `(model, effort)` tandem and tool policy in a single user-editable config file (ADR 0002).
 5. **Carry Spike 0 and pre-Stage-3 operational conditions as hard invariants:**
    - **Bundled OAuth registration:** Call `registerBunOAuthFlows()` from `@earendil-works/pi-ai/bun-oauth` once at `overseerd` startup so `bun build --compile` embeds OAuth flows statically (preventing runtime `Cannot find module '/$bunfs/root/openai-codex.js'` failures).

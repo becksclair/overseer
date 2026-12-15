@@ -27,9 +27,28 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 
 ### Stage 3 is available for opt-in trials
 
-The 7.2.0 baseline includes opt-in Fireworks Brain. Stage 3 now includes a single read-only `/look` from the local Mac desktop. The owner chooses and confirms one window. Only `sky_cua_observe` is available for that task. A separate, tool-free `computerUse` completion reads the pixels on the pinned high-effort route. The general executor remains open. T3 remains the default driver and handles coding.
+The 7.6.0 baseline includes opt-in Fireworks Brain, stock T3 coding and one-window `/look`. The current desktop work brings pixel understanding, target selection and verification into the same foreground DeepSeek High conversation. T3 remains the default driver and handles coding. The owner can change a future generation separately.
 
-On December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a random six-digit image through Brain and the live Fireworks router. A separate disposable Mac test verified denial without Screen Recording, then captured one synthetic window with Screen Recording alone. The installed Sky CUA service produced WebP. The adapter removed the temporary file, converted the image to PNG and verified the same PNG reached Pi’s outgoing request at a local fixture. No guest screenshot went to a live provider.
+#### Native desktop delivery order
+
+1. **Foreground images.** Extend the original Pi tool result with a single short-lived, explicitly untrusted image for the immediately following request. Preserve prior dialogue, original tool ID and stable prompt prefix. Measure wire calls, cache reads when available, first-token and answer latency against 7.6.0. No second vision completion or automatic retry. Keep pixels and usable links out of durable state, logs, receipts, memory, compaction and replay.
+2. **Desktop authority.** One local Mac composer toggle starts a session-scoped grant. On enables ambient awareness and native Sky CUA actions without a picker or further prompts for each window or action. Off revokes pending work and clears ambient state. A direct spoken look can still request one read. Respect macOS availability. Passive updates must never replace a snapshot that an action depends on. Keep coding, message approvals and phone flows separate.
+3. **One live conversation.** GPT-Live carries the owner’s words, progress, corrections and checked outcomes. The foreground operator interprets images and chooses actions. Hold further dispatch locally on speech onset. Check the target again after interruption and verify the effect or cancellation before reporting it.
+4. **Real guest proof.** Joe uses the Vesper voice in a disposable Mac. Record both voices and the guest video. Compare the move, untouched files, drawing, exported file and reopened artifact to independent expectations. Include status, correction, stop and unrelated speech. Align tool events with the recorded audio. Keep the synthetic evaluation recording separate from production data.
+
+On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
+
+| Per challenge unless marked total            |           7.6.0 | Foreground image |
+| -------------------------------------------- | --------------: | ---------------: |
+| Provider requests                            |               3 |                2 |
+| Median first provider token                  |          361 ms |           346 ms |
+| Median first final-answer text from dispatch |        1,361 ms |           870 ms |
+| Median dispatch to completion                |        1,362 ms |           879 ms |
+| Reported cache reads, total tokens           | 1,660 of 17,486 |    772 of 14,740 |
+
+The continuation preserved its prompt prefix. The provider reported fewer cached tokens on these small prompts. These timings exclude native capture and audio playback. They do not measure performance on real windows.
+
+Earlier on December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a random six-digit image through Brain and the live Fireworks router. A separate disposable Mac test verified denial without Screen Recording, then captured one synthetic window with Screen Recording alone. The installed Sky CUA service produced WebP. The adapter removed the temporary file, converted the image to PNG and verified the same PNG reached Pi’s outgoing request at a local fixture. No guest screenshot went to a live provider.
 
 - Brain tools include weather, daemon health, routine and reminder reads, the reminder cards above, watch-rule listing and approved removal, and `memory_recall`. Automatic memory capture is a separate opt-in.
 - On typed tasks from the desktop owner, `get_current_model` reports the requested model and effort (`a9d0f7a2`). `get_session_voice` reports the conversation's saved provider and voice, even outside a call (`d66195ea`).
@@ -39,14 +58,14 @@ On December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a
 - The daemon validates the configured routes before creating or migrating the ledger (`51e3422e`). Typed-task effort selection is durable and opt-in (`a5ee8762`).
 - Adaptive `quietPrep` selects within one configured provider and sends the excerpt to the metered Decisions API (`2565f234`). Only a static route can fail over, and only for a missing or expired credential before sending. An incomplete or tool-bearing child answer ends the check without a second send (`5cfa1cf3`).
 
-| Evidence                                                                                                                                                 | What it establishes                                                                                                   | What remains open                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [First opt-in trial](#first-opt-in-trial)                                                                                                                | One live SSE session with a read, approved effect, memory recall and voice callback                                   | Repeated measurements across tasks                                                                            |
-| [Live operator comparison](../spikes/brain-and-t3-2026-12-13.md)                                                                                         | Recorded speech, text arrival, effort selection, memory after restart and historical restricted-host coding           | Native T3 first-token timing and repeated accuracy and latency measurements                                   |
-| [Text timing](../../scripts/trial-text-timing.ts) and [voice timing](../../scripts/trial-voice-timing.ts)                                                | Client time to a matching final text answer and daemon time to mark a callback sent                                   | These intervals alone cannot establish first-token latency, audible playout or spoken accuracy.               |
-| [Archived helper check](../../scripts/smoke-brain-recall.ts)                                                                                             | Offline admission, grant re-read, Hindsight recall and cancellation using local fixtures                              | OAuth refresh and an Ollama Cloud routine turn in the shipped helper                                          |
-| [Compiled routine fixture](../../apps/control/src/ollama-routine-compiled.test.ts) and [quiet-prep comparison](../../scripts/trial-ollama-quiet-prep.ts) | A separate test executable exercises run recovery. The comparison measures completion of a fixed quote at low effort. | The daemon has no registered Ollama routine. Live usage reporting and the model comparison remain unverified. |
-| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12)                                                        | Live WebSocket tool turns, reuse, continuation, cancellation and teardown passed                                      | Production routing and comparative latency                                                                    |
+| Evidence                                                                                                                                                 | What it establishes                                                                                                   | What remains open                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| [First opt-in trial](#first-opt-in-trial)                                                                                                                | One live SSE session with a read, approved effect, memory recall and voice callback                                   | Repeated measurements across tasks                                                              |
+| [Live operator comparison](../spikes/brain-and-t3-2026-12-13.md)                                                                                         | Recorded speech, text arrival, effort selection, memory after restart and historical restricted-host coding           | Native T3 first-token timing and repeated accuracy and latency measurements                     |
+| [Text timing](../../scripts/trial-text-timing.ts) and [voice timing](../../scripts/trial-voice-timing.ts)                                                | Client time to a matching final text answer and daemon time to mark a callback sent                                   | These intervals alone cannot establish first-token latency, audible playout or spoken accuracy. |
+| [Archived helper check](../../scripts/smoke-brain-recall.ts)                                                                                             | Offline admission, grant re-read, Hindsight recall and cancellation using local fixtures                              | OAuth refresh and a clean-profile Hindsight connection in the shipped helper                    |
+| [Compiled routine fixture](../../apps/control/src/ollama-routine-compiled.test.ts) and [quiet-prep comparison](../../scripts/trial-ollama-quiet-prep.ts) | A separate test executable exercises run recovery. The comparison measures completion of a fixed quote at low effort. | Optional integration. A live Ollama routine is outside the Stage 3 exit checks.                 |
+| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12)                                                        | Live WebSocket tool turns, reuse, continuation, cancellation and teardown passed                                      | Production routing and comparative latency                                                      |
 
 The [desktop Brain coding tools](../../README.md#delegate-coding-to-stock-t3) use the operator's existing stock T3 connection. Only typed requests from the owning admin desktop can delegate trusted work to the configured project, instance and model. The December 13 experiment used a separate restricted host and does not establish behavior on stock T3.
 
@@ -58,9 +77,7 @@ Brain does not offer `codex_lookup`, since no enforced read-only connector bound
 
 ### Stage 4 is underway
 
-**On hold until the macOS migration and Stage 3 both finish.** Keep one GPT-Live conversation and microphone owner. First prove that one fresh Mac observation is heard on the original call. Bind the call owner, session and epoch separately from the Mac grant, process, window, observation revision and expiry. Drop stale results and queued speech on revocation, target switch or owner change. A phone or watch cannot grant Mac access. Then test one explicitly approved reversible effect with independent readback.
-
-For later cancellable plans, pause dispatch locally on interruption and resolve intent from speech, including unrelated speech. Verify the actual state before claiming a stop or completion. Keep transcript guesses and optional latest-only local previews outside the authority path. Measure interruption, recognition, verified guest effects, actual playback and false claims separately. These follow-ons are outside the current release.
+**Scope updated December 15.** The owner moved native Mac control, interruption and live voice verification into Stage 3. Bind the call owner, session and epoch separately from the Mac grant, process, window, observation revision and expiry. A watch or phone cannot grant Mac access. A transcript guess or a passive preview cannot authorize an action. Cross-device control and wider personal automation remain separate.
 
 `overseerd plugins import` copies packages into `~/.overseer/plugins`. The OpenCode operator adapter is retired. Legacy snapshot compatibility remains.
 
@@ -206,10 +223,10 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 ### Parallel Track A — Brain Runtime & Routing (`@overseer/brain-operator`)
 
 1. Wrap pinned `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` inside `@overseer/brain-operator` implementing `@overseer/operator-contract`.
-2. **Base prompt & typed subagents:** Adapt `grok-bot.md` alongside Kate's persona; implement typed subagents (`executor`, `computerUse`, `quietPrep`, `coding`/T3) backed by one Zod-validated config file mapping subagent types and `(provider, model, effort)` tandems.
+2. **Base prompt & typed subagents:** Adapt `grok-bot.md` alongside Kate's persona; implement typed subagents (`executor`, `quietPrep`, `coding`/T3) backed by one Zod-validated config file mapping subagent types and `(provider, model, effort)` tandems.
 3. **Provider-agnostic routing & failover:**
    - Wire `Decisions`-based adaptive tandem selection (once per task/subagent dispatch).
-   - Support OpenAI (`openai-codex`, SSE or verified WebSocket), direct Ollama Cloud HTTPS endpoint (`glm-5.3` / `deepseek-v4.1-flash`), and Claude (API credits / `claude -p`).
+   - Support OpenAI (`openai-codex`, SSE or verified WebSocket) and Claude (API credits / `claude -p`). Direct Ollama Cloud remains optional.
    - Enforce fail-closed auth by default (`Models.getAuth()` pre-flight, `registerBunOAuthFlows()` at startup, owner-only `0600` credential store) with optional configurable `fallbackTandem` under ADR 0002. With no fallback configured, report the failure. With a configured fallback, resume only before an effect or from a reconciled receipt. An uncertain effect pauses the run.
 4. **Durable transcript & A/B switch:**
    - Dedicated `brain_transcripts` SQLite module (same DB file, outside `ledger.ts`) persisting `agent.state.messages` + `thinkingSignature` + `responseId`.
@@ -233,7 +250,7 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 - **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
 - **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
 - **Permissions and injection gate passed on 2026-12-15** for the current tool set. Keep the synthetic suite and extend its coverage as new capabilities become available.
-- **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh check, Ollama Cloud routine turn, and Hindsight MCP connection from a clean temp directory.
+- **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh and Hindsight MCP connection checks from a clean temporary directory. No live routine provider is required.
 
 ### First opt-in trial
 
@@ -258,7 +275,7 @@ The callback arrived 8.48 seconds after the test question ended. The voice trans
 
 ### Deliverables
 
-1. **OS & personal automation tools:** Wire `sky-cua`, browser MCP, and macOS services/Shortcuts behind explicit `os-control` risk tiers, Draft/Approval cards, and trigger scoping.
+1. **OS & personal automation tools:** Build on Stage 3 native Sky CUA with browser MCP and macOS services/Shortcuts behind explicit `os-control` risk tiers, Draft/Approval cards, and trigger scoping.
 2. **Verified Google App & personal connector migration:** Submit a proper Google App for Google MCP servers (eliminating preview reauth churn) and migrate personal connectors (Calendar, Gmail, Contacts, Drive, Fastmail, Obsidian, WhatsApp) into `overseerd`-owned MCP servers or portable plugins.
 3. **Plugin import helpers:** Add import flows for plugins from other harnesses into `~/.overseer/plugins`.
 4. **Retire legacy OpenCode compatibility** once no active references remain.

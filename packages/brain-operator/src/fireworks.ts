@@ -85,7 +85,10 @@ export function fireworksRoute(
       api: openAICompletionsApi(),
     }),
   );
-  const fetchFor = (admit?: () => boolean) =>
+  const fetchFor = (observation?: {
+    validate: (body: Record<string, unknown>) => void;
+    admit: () => boolean;
+  }) =>
     pinnedCompletionsFetch(
       baseUrl,
       async (signal) =>
@@ -101,20 +104,19 @@ export function fireworksRoute(
             !Array.isArray(body.messages) ||
             !body.messages.length ||
             body.max_tokens !== MAX_OUTPUT ||
-            // Only a child with a live admission check can send a native image. In particular,
-            // a restored foreground transcript cannot introduce one.
-            (admit
-              ? "tools" in body || "tool_choice" in body
-              : body.messages.some(
-                  (message) =>
-                    Array.isArray(message.content) &&
-                    message.content.some((part: { type?: string }) => part.type === "image_url"),
-                ))
+            // Only the verified final group of a live observation may contain an image.
+            body.messages.some(
+              (message, index, messages) =>
+                (!observation || index !== messages.length - 1) &&
+                Array.isArray(message.content) &&
+                message.content.some((part: { type?: string }) => part.type === "image_url"),
+            )
           )
             throw new Error("Unexpected Fireworks Brain request");
+          observation?.validate(body);
         },
       },
-      admit,
+      observation?.admit,
     );
   return {
     models,
