@@ -133,8 +133,8 @@ export class HindsightMcpClient {
       response = await fetch(this.endpoint, {
         method,
         redirect: "error",
-        // HTTP is allowed only on loopback. Keep its credentials on that connection.
-        proxy: this.endpoint.protocol === "http:" ? false : undefined,
+        // Keep loopback fixture credentials on this connection.
+        proxy: false,
         headers: {
           accept: "application/json, text/event-stream",
           ...(message ? { "content-type": "application/json" } : {}),

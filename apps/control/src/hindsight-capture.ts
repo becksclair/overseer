@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import {
   type HindsightMemory,
@@ -60,7 +62,7 @@ export class HindsightIntegration {
   #closing: Promise<void> | undefined;
 
   constructor(
-    private readonly memory: HindsightMemory,
+    private readonly memory: HindsightMemory | CollectiveMemory,
     private readonly receipts: HindsightReceipts,
   ) {}
 
@@ -92,12 +94,14 @@ export class HindsightIntegration {
               String(sequence),
               this.memory.destination,
               content,
+              this.memory.documentId,
             )
           : undefined;
 
         if (request && content && capture) {
           const retained = await this.retain(request, content, current, {
             role: capture.role,
+            sequence,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
           if (!retained) {
@@ -115,8 +119,9 @@ export class HindsightIntegration {
 
   bind({ scope, trigger, isCurrent, claimRetain }: Binding) {
     const source = { ...scope };
+    const explicitRetain = trigger === "user" && !(this.memory instanceof CollectiveMemory);
     return {
-      tools: trigger === "user" ? [recallTool, retainTool] : [recallTool],
+      tools: explicitRetain ? [recallTool, retainTool] : [recallTool],
       invoke: async (
         name: string,
         args: unknown,
@@ -129,14 +134,14 @@ export class HindsightIntegration {
           const input = memoryRecallInput.safeParse(args).data;
           if (!input) return denied("Invalid memory recall arguments");
           try {
-            const value = await this.memory.recall(input, current);
+            const value = await this.memory.recall(input, current, signal);
             return current() ? { kind: "recall", value } : stale();
           } catch {
             return current() ? { kind: "unavailable", reason: "Hindsight recall failed" } : stale();
           }
         }
 
-        if (name !== retainTool.name || trigger !== "user")
+        if (name !== retainTool.name || !explicitRetain)
           return denied("Memory tool is unavailable for this trigger");
         const input = memoryRetainInput.safeParse(args).data;
         if (!input || typeof trustedCallId !== "string" || !trustedCallId)
@@ -193,7 +198,7 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: { role: CaptureText["role"]; reserve: () => boolean },
+    capture?: { role: CaptureText["role"]; sequence: number; reserve: () => boolean },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
     const pending = this.memory
@@ -202,6 +207,11 @@ export class HindsightIntegration {
         { content },
         {
           captureRole: capture?.role,
+          session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
+          occurredAt:
+            capture && this.memory instanceof CollectiveMemory
+              ? this.receipts.captureTime(request.scope, capture.sequence)
+              : undefined,
           canDispatch() {
             if (!canDispatch()) return false;
             if (capture) reserved = capture.reserve();
@@ -211,10 +221,17 @@ export class HindsightIntegration {
       )
       .then<RetainOutcome, RetainOutcome>(
         () => "completed",
-        (error: unknown) =>
-          error instanceof HindsightMemoryError && error.code === "unavailable"
-            ? "unavailable"
-            : "retain-unconfirmed",
+        (error: unknown) => {
+          if (error instanceof HindsightMemoryError) {
+            if (error.code === "unavailable") return "unavailable";
+            if (!reserved && error.code === "configuration") {
+              // An invalid identity is not a transient outage. Re-enable at a new boundary.
+              this.receipts.disableCapture(request.destination);
+              throw error;
+            }
+          }
+          return "retain-unconfirmed";
+        },
       )
       .then((status): RetainResult | undefined => {
         if (!reserved) return;
