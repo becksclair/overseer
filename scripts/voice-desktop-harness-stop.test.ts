@@ -14,6 +14,8 @@ import {
   unconfirmed,
   untilStopped,
   WATCH_SESSIONS,
+  wavMs,
+  withRecording,
 } from "./voice-desktop-harness-stop.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "overseer-joe-stop-"));
@@ -212,38 +214,52 @@ describe("stopping", () => {
 /** A page with the two sessions' channels, whose provider answers as `answers` says. */
 function callPage(answers: { kate: boolean; partner: boolean }) {
   const sent: string[] = [];
+  const shut: string[] = [];
+  const closed: Record<string, () => void> = {};
   const window: Record<string, unknown> = {};
   class Connection {
+    close() {
+      shut.push(window["__partner"] === this ? "partner" : "kate");
+    }
     createDataChannel(label: string) {
       const listeners: Array<(message: { data: string }) => void> = [];
       const who = window["__partner"] === this ? "partner" : "kate";
-      return {
+      const event = { type: "session.closed", session: { id: "sess_1" }, usage: { seconds: 9 } };
+      closed[who] = () => listeners.forEach((each) => each({ data: JSON.stringify(event) }));
+      const channel = {
+        close() {
+          channel.readyState = "closing";
+          shut.push(`${who} channel`);
+        },
         label,
         readyState: "open",
         addEventListener: (_: string, listen: (typeof listeners)[number]) =>
           void listeners.push(listen),
         send(data: string) {
           sent.push(`${who} ${data}`);
-          const event = {
-            type: "session.closed",
-            session: { id: "sess_1" },
-            usage: { seconds: 9 },
-          };
-          if (answers[who])
-            setTimeout(() => listeners.forEach((each) => each({ data: JSON.stringify(event) })), 5);
+          if (answers[who]) setTimeout(closed[who]!, 5);
         },
       };
+      return channel;
     }
   }
   const run = (expression: string) =>
     new Function("window", "RTCPeerConnection", `return ${expression}`)(window, Connection);
   run(WATCH_SESSIONS);
-  new Connection().createDataChannel("oai-events");
+  const kate = new Connection();
+  const channel = kate.createDataChannel("oai-events");
   const partner = new Connection();
   Object.assign(window, { __partner: partner });
   partner.createDataChannel("oai-events");
   return {
     sent,
+    shut,
+    closed,
+    /** As the app hangs up: its channel, then its connection. */
+    appHangsUp() {
+      channel.close();
+      kate.close();
+    },
     page: {
       evaluate: async <T>(expression: string) => run(expression) as T,
       click: async () => undefined,
@@ -281,6 +297,65 @@ describe("ending the call", () => {
     expect(JSON.stringify(receipts)).not.toContain("sess_1");
     await page.evaluate(CLOSE_SESSIONS);
     expect(sent).toHaveLength(2);
+  });
+
+  test("the app's own hang-up is noted and goes through at once, with nothing sent", async () => {
+    const { page, sent, shut, appHangsUp } = callPage(both);
+    appHangsUp();
+    expect(shut).toEqual(["kate channel", "kate"]);
+    const receipts = await endCall(
+      stopControl(() => undefined),
+      page,
+      both,
+      steps([]),
+    );
+    expect(receipts.kate).toMatchObject({ state: "unconfirmed", sentAt: null, closedAt: null });
+    expect(receipts.kate.appClosedAt).toBeNumber();
+    expect(receipts.partner.appClosedAt).toBeNull();
+    expect(sent).toEqual(['partner {"type":"session.close"}']);
+  });
+
+  test("a close the provider announces first is a receipt, though nobody here asked", async () => {
+    const { page, sent, closed, appHangsUp } = callPage(both);
+    closed.kate!();
+    appHangsUp();
+    const receipts = await endCall(
+      stopControl(() => undefined),
+      page,
+      both,
+      steps([]),
+    );
+    expect(receipts.kate).toMatchObject({ state: "confirmed", sentAt: null });
+    expect(sent).toEqual(['partner {"type":"session.close"}']);
+  });
+
+  test("a finished recording is its own state, never a confirmed close", () => {
+    const [startedAt, endedAt] = [1_000_000, 1_522_410];
+    const open = receiptsOf(both).kate;
+    const read = (recordingMs: number, receipt = open) =>
+      withRecording(receipt, { startedAt, endedAt, recordingMs });
+    expect(read(522_600)).toMatchObject({ state: "recording-complete", recordingMs: 522_600 });
+    // Cut short, or still going after the call.
+    expect(read(500_000)).toMatchObject({ state: "unconfirmed", recordingMs: 500_000 });
+    expect(read(530_000).state).toBe("unconfirmed");
+    const confirmed = { ...open, closedAt: 1, state: "confirmed" as const };
+    expect(read(522_600, confirmed).state).toBe("confirmed");
+    const sessions = { ...receiptsOf(both), kate: read(522_600) };
+    expect(unconfirmed(sessions)).toEqual(["kate", "partner"]);
+  });
+
+  test("the length of a recording comes from its header", () => {
+    const wav = Buffer.alloc(44 + 96_000);
+    wav.write("RIFF", 0);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt32LE(96_000, 28);
+    wav.write("data", 36);
+    wav.writeUInt32LE(96_000, 40);
+    expect(wavMs(wav)).toBe(1_000);
+    wav.writeUInt32LE(0xffffffff, 40);
+    expect(wavMs(wav)).toBe(1_000);
+    expect(wavMs(Buffer.from("not a recording"))).toBeUndefined();
   });
 
   test("an unanswered close stays unconfirmed, and everything after it still happens", async () => {

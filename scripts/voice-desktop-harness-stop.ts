@@ -214,8 +214,9 @@ type Session = (typeof SESSIONS)[number];
 
 /**
  * Before the call: keeps hold of each session's own channel, and notes when the provider says on it
- * that the session closed. The app closes Kate's channel as it hangs up, before anyone could hear
- * that, so the driver has to ask first.
+ * that the session closed. After a spoken goodbye the app hangs up by itself: it closes Kate's
+ * channel before the daemon asks for the close, so no answer can arrive. This only notes when, and
+ * never holds the app up.
  */
 export const WATCH_SESSIONS = `(() => {
   const sessions = (window.__sessions = {});
@@ -223,8 +224,13 @@ export const WATCH_SESSIONS = `(() => {
   RTCPeerConnection.prototype.createDataChannel = function (...options) {
     const channel = createDataChannel.apply(this, options);
     if (options[0] !== "oai-events") return channel;
-    const session = { channel, sentAt: null, closedAt: null, usage: null };
+    const session = { channel, sentAt: null, appClosedAt: null, closedAt: null, usage: null };
     sessions[this === window.__partner ? "partner" : "kate"] = session;
+    const { close } = channel;
+    channel.close = () => {
+      session.appClosedAt ??= Date.now();
+      return close.call(channel);
+    };
     channel.addEventListener("message", ({ data }) => {
       try {
         const event = JSON.parse(data);
@@ -248,20 +254,28 @@ export const CLOSE_SESSIONS = `(() => {
   }
 })()`;
 
-type Closing = { sentAt: number | null; closedAt: number | null; usage: unknown };
+type Closing = Pick<Receipt, "sentAt" | "appClosedAt" | "closedAt"> & { usage: unknown };
 /** What is known of each session's close. Nothing in it identifies the session. */
 export const READ_SESSIONS = `Object.fromEntries(
-  Object.entries(window.__sessions ?? {}).map(([name, { sentAt, closedAt, usage }]) => [
+  Object.entries(window.__sessions ?? {}).map(([name, { sentAt, appClosedAt, closedAt, usage }]) => [
     name,
-    { sentAt, closedAt, usage },
+    { sentAt, appClosedAt, closedAt, usage },
   ]),
 )`;
 
 export type Receipt = {
+  /** When this driver asked for the close. */
   sentAt: number | null;
+  /** When the app closed the channel as it hung up. The daemon then asks, on its own connection. */
+  appClosedAt: number | null;
   closedAt: number | null;
-  /** `confirmed` only by the provider's own \`session.closed\` on that session's channel. */
-  state: "confirmed" | "unconfirmed" | "not-started";
+  /**
+   * `confirmed` only by the provider's own `session.closed` on that session's channel.
+   * `recording-complete` is less: the daemon was given a recording as long as the call.
+   */
+  state: "confirmed" | "recording-complete" | "unconfirmed" | "not-started";
+  /** The length of the provider's recording, if there is one. */
+  recordingMs: number | null;
   usage: Record<string, number> | null;
 };
 
@@ -271,14 +285,41 @@ export const receiptsOf = (
 ) =>
   Object.fromEntries(
     SESSIONS.map((name): [Session, Receipt] => {
-      const { sentAt = null, closedAt = null, usage } = seen[name] ?? {};
+      const { sentAt = null, appClosedAt = null, closedAt = null, usage } = seen[name] ?? {};
       const state = closedAt !== null ? "confirmed" : started[name] ? "unconfirmed" : "not-started";
-      return [name, { sentAt, closedAt, state, usage: usage ? usageNumbers(usage) : null }];
+      const counted = usage ? usageNumbers(usage) : null;
+      const times = { sentAt, appClosedAt, closedAt };
+      return [name, { ...times, state, recordingMs: null, usage: counted }];
     }),
   ) as Record<Session, Receipt>;
 
+/** Sessions with no proof that they closed, whatever else speaks for it. */
 export const unconfirmed = (receipts: Record<Session, Receipt>) =>
-  SESSIONS.filter((name) => receipts[name].state === "unconfirmed");
+  SESSIONS.filter((name) => !["confirmed", "not-started"].includes(receipts[name].state));
+
+/** How far the provider's recording may be from the call's length and still be all of it. */
+const RECORDING_SLACK_MS = 3_000;
+
+/** Adds what the provider's recording says. The daemon asks for it only after it has hung up. */
+export function withRecording(
+  receipt: Receipt,
+  call: { startedAt: number; endedAt: number; recordingMs: number },
+): Receipt {
+  const { startedAt, endedAt, recordingMs } = call;
+  const whole = Math.abs(recordingMs - (endedAt - startedAt)) <= RECORDING_SLACK_MS;
+  const state = receipt.state === "unconfirmed" && whole ? "recording-complete" : receipt.state;
+  return { ...receipt, recordingMs, state };
+}
+
+/** The length of a WAV file. A header written before the audio may not know it, so the size rules. */
+export function wavMs(wav: Buffer): number | undefined {
+  const data = wav.indexOf("data", 12, "latin1");
+  const header = wav.subarray(0, 4).toString("latin1") === "RIFF" && wav.length >= 44;
+  const bytesPerSecond = header ? wav.readUInt32LE(28) : 0;
+  if (!bytesPerSecond || data < 0 || data + 8 > wav.length) return undefined;
+  const bytes = Math.min(wav.readUInt32LE(data + 4), wav.length - data - 8);
+  return Math.round((bytes / bytesPerSecond) * 1_000);
+}
 
 /**
  * Ends the call: desktop work first, then both sessions, then the app's own hang-up, and the last

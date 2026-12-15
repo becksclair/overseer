@@ -108,6 +108,8 @@ import {
   unconfirmed,
   untilStopped,
   WATCH_SESSIONS,
+  wavMs,
+  withRecording,
 } from "./voice-desktop-harness-stop.ts";
 import {
   analyzeRecording,
@@ -878,6 +880,11 @@ async function main() {
         }).catch(() => null);
         if (!path) return;
         const copy = await readFile(path);
+        const recordingMs = wavMs(copy);
+        const startedAt = events.find(({ type }) => type === "session.started")?.at;
+        const endedAt = markers.find(({ name }) => name === "call.ended")?.at;
+        if (recordingMs !== undefined && startedAt !== undefined && endedAt !== undefined)
+          closed.kate = withRecording(closed.kate, { startedAt, endedAt, recordingMs });
         if (stereo) {
           await writeFile(join(selected.evidence, "recording-provider.wav"), copy, { mode: 0o600 });
           return;
@@ -942,7 +949,9 @@ async function main() {
     `${report.ok ? "PASSED" : "FAILED"} (${phase})${report.error ? `: ${report.error}` : ""}`,
   );
   for (const name of unconfirmed(closed))
-    console.log(`The provider did not confirm that the ${name} session closed`);
+    console.log(
+      `The provider did not confirm that the ${name} session closed${closed[name].state === "recording-complete" ? ", but its recording is as long as the call" : ""}`,
+    );
   console.log(`Evidence: ${selected.evidence}`);
   process.exit(exitCode());
 }
