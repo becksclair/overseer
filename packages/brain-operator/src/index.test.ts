@@ -3269,9 +3269,17 @@ describe("Fireworks foreground Brain", () => {
       expect(messages[2].tool_calls[0].id).toBe(messages[3].tool_call_id);
     }
     expect(first.some(Boolean) || second.some(Boolean)).toBe(false);
-    expect(toolResults(transcripts).map((r) => r.content[0].text)).toEqual(
-      Array(3).fill(expect.stringMatching(/source="sky-cua">"Desktop result omitted."/u)),
-    );
+    const receipts = toolResults(transcripts).map((r) => r.content[0].text);
+    expect(receipts).toHaveLength(3);
+    for (const receipt of receipts) {
+      expect(receipt).toContain('source="sky-cua"');
+      expect(receipt).toContain("History excludes the raw result for privacy.");
+      expect(receipt).toContain("Action outcomes require separate evidence.");
+    }
+    expect(receipts[0]).not.toContain("screenshot");
+    expect(receipts[1]).toContain("A screenshot was captured for this step.");
+    expect(receipts[2]).toBe(receipts[1]);
+    expect(JSON.parse(wire[3]!)[5].content).toBe(receipts[1]);
     expect(captures(transcripts).map((c) => c.role)).toEqual(["user"]);
     await manager.close();
     const resumed = await open().bind(operator.target);
@@ -3287,6 +3295,152 @@ describe("Fireworks foreground Brain", () => {
     expect(wire[4]).toContain("sky-cua");
     expect(codex.requests).toHaveLength(0);
   });
+
+  test.each(["directly", "after an ordinary follow-up"])(
+    "a desktop action gets fresh tools on the same thread when it follows a scoped read %s",
+    async (sequence) => {
+      const {
+        operator,
+        fixture,
+        tools,
+        calls,
+        wire,
+        transcripts,
+        manager,
+        open,
+        first,
+        encoded,
+        codex,
+      } = await desktopSetup();
+
+      const read = modelPrompt("read", "How many folders are visible?");
+      const history = "Did you see those folders?";
+      const action = modelPrompt("act", "Now type Done in the selected field.");
+      const readAnswer = "Five folders are visible.";
+      const actionAnswer = "The field now reads Done.";
+      const image = Buffer.from(await new Bun.Image(first).resize(3, 3).png().bytes());
+      const readPixels = image.toString("base64");
+      const readOnly = "Observe one window once and answer.";
+      const acting = "Check a fresh target before acting. Check the outcome.";
+      const descriptions = (instruction: string) =>
+        tools.tools.map((tool) =>
+          tool.name === "desktop_observe" ? { ...tool, description: instruction } : tool,
+        );
+
+      let reading = true;
+      const readTools: OperatorToolBinding = {
+        desktop: { isCurrent: () => reading, beforeSend: async () => reading },
+        tools: descriptions(readOnly).slice(0, 2),
+        async invoke() {
+          return desktopObservation({
+            png: image,
+            data: {
+              kind: "observation",
+              observation: { id: "private-old", title: "private-title" },
+            },
+            isCurrent: () => reading,
+          });
+        },
+      };
+      const actionTools = { ...tools, tools: descriptions(acting) };
+
+      const offered: string[][] = [];
+      fixture.inspect((messages, definitions) => {
+        const body = JSON.stringify(messages);
+        const latest = JSON.stringify(messages.at(-1));
+        wire.push(body);
+        offered.push(definitions.map(({ function: fn }) => fn.description));
+        fixture.end({});
+        fixture.answer(() => "Missing evidence");
+        if (latest.includes(read.text))
+          return fixture.end({
+            toolCall: "desktop_observe",
+            toolArguments: '{"app":"private-app"}',
+          });
+        if (latest.includes(readPixels)) return fixture.answer(() => readAnswer);
+        if (
+          latest.includes(history) &&
+          body.includes(readAnswer) &&
+          body.includes("A screenshot was captured")
+        )
+          return fixture.answer(() => "That answer used the earlier screenshot.");
+        if (latest.includes(action.text)) return fixture.end({ toolCall: "desktop_list_windows" });
+        if (latest.includes("private-window"))
+          return fixture.end({
+            toolCall: "desktop_observe",
+            toolArguments: '{"app":"private-window"}',
+          });
+        if (latest.includes(sample) && body.includes("private-token"))
+          return fixture.end({
+            toolCall: "desktop_type_text",
+            toolArguments: '{"observation":"private-token","text":"Done"}',
+          });
+        if (latest.includes(encoded) && body.includes("private-value"))
+          fixture.answer(() => actionAnswer);
+      });
+
+      const events = await subscribe(operator);
+      await operator.dispatch(read, { tools: readTools });
+      expect(texts(await untilTerminal(events))).toEqual([readAnswer]);
+      reading = false;
+      expect(image.some(Boolean)).toBe(false);
+      if (sequence !== "directly") {
+        expect(await runPrompt(operator, "history", history)).toBe(
+          "That answer used the earlier screenshot.",
+        );
+        expect(offered[2]).toEqual([]);
+      }
+
+      const start = wire.length;
+      const next = await subscribe(operator);
+      await operator.dispatch(action, { tools: actionTools });
+      const outcome = await untilTerminal(next);
+      expect(texts(outcome)).toEqual([actionAnswer]);
+      expect(calls).toHaveLength(3);
+      expect(calls[0]).toMatchObject({ untrustedSources: ["sky-cua"] });
+      expect(calls[2]).toMatchObject({ args: { observation: "private-token", text: "Done" } });
+      expect(wire).toHaveLength(start + 4);
+
+      for (const definitions of offered.slice(0, 2))
+        expect(definitions).toEqual(["desktop_list_windows", readOnly]);
+      for (const [i, body] of wire.entries()) {
+        expect(fixture.requests[i]).toMatchObject({
+          model: selection.model,
+          reasoningEffort: "high",
+          systemText: fixture.requests[0]!.systemText,
+        });
+        if (i !== 1) {
+          expect(body).not.toMatch(/private-old|private-title|private-app/u);
+          expect(body).not.toContain(readPixels);
+        }
+        if (i < start) continue;
+        expect(offered[i]).toEqual(["desktop_list_windows", acting, "desktop_type_text"]);
+        expect(body).toContain(action.text);
+        expect(body).toContain(read.text);
+        expect(body).toContain(readAnswer);
+        expect(body).toContain("A screenshot was captured");
+      }
+      expect(wire.flatMap((body, i) => (body.includes("image_url") ? [i] : []))).toEqual([
+        1,
+        start + 2,
+        start + 3,
+      ]);
+
+      await manager.close();
+      const resumed = await open().bind(operator.target);
+      await resumed.dispatch(read, { tools: readTools });
+      await resumed.dispatch(action, { tools: actionTools });
+      expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(outcome);
+      expect(wire).toHaveLength(start + 4);
+      await runOnce(resumed, "ordinary");
+      expect(wire.at(-1)).toContain(actionAnswer);
+      expect(offered.at(-1)).toEqual([]);
+      expect(JSON.stringify([wire.at(-1), transcripts.commits])).not.toMatch(
+        /private-|image_url|iVBOR/u,
+      );
+      expect(codex.requests).toHaveLength(0);
+    },
+  );
 
   test.each(["abort", "revoke", "deny", "resume"])("desktop held send handles %s", async (kind) => {
     const { operator, desktop, run, state, calls, fixture, first, transcripts } =
@@ -3355,6 +3509,45 @@ describe("Fireworks foreground Brain", () => {
     expect(wire).toHaveLength(1);
   });
 
+  test.each(["with", "without"])(
+    "desktop history preserves a reported refusal %s a screenshot",
+    async (mode) => {
+      const captured = mode === "with";
+      const { tools, first, fixture, run, transcripts, operator } = await desktopSetup();
+      tools.invoke = async () =>
+        desktopObservation({
+          png: captured ? first : undefined,
+          data: {
+            kind: "refused",
+            code: "private-reason",
+            reason: "https://example.test/private-link",
+          },
+          isCurrent: () => true,
+        });
+      const requests: string[] = [];
+      fixture.inspect((messages) => {
+        requests.push(JSON.stringify(messages));
+        fixture.end(
+          requests.length === 1
+            ? { toolCall: "desktop_observe", toolArguments: '{"app":"private-app"}' }
+            : {},
+        );
+        fixture.answer(() => "The request was refused.");
+      });
+      expect(texts(await run())).toEqual(["The request was refused."]);
+      await runOnce(operator, "continue");
+      const receipt = toolResults(transcripts)[0].content[0].text;
+      expect(receipt).toContain('source="sky-cua"');
+      expect(receipt).toContain("The desktop tool reported a refusal.");
+      expect(receipt.includes("A screenshot was captured")).toBe(captured);
+      expect(requests[1]).toContain("private-reason");
+      expect(requests[2]).toContain("reported a refusal");
+      expect(JSON.stringify([requests[2], transcripts.commits])).not.toMatch(
+        /private-|image_url|iVBOR|https:/u,
+      );
+    },
+  );
+
   test("desktop treats a refusal as transient data and checks ownership at final delivery", async () => {
     const { tools, desktop, fixture, state, run, transcripts } = await desktopSetup();
     tools.invoke = async () =>
@@ -3400,7 +3593,10 @@ describe("Fireworks foreground Brain", () => {
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
       expect(wire).toHaveLength(1);
-      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/private-|iVBOR/u);
+      expect(toolResults(transcripts)[0]?.isError).toBe(true);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+        /private-|iVBOR|A screenshot was captured/u,
+      );
       if (kind !== "forged") expect(first.some(Boolean)).toBe(false);
     },
   );

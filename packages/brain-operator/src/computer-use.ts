@@ -22,11 +22,24 @@ const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
 type Call = { localId: string; original: ToolCall };
-type Frame = Call & { text: string; label: string; image?: string };
+type Frame = Call & { text: string; label: string; receipt: string; image?: string };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
 
 const unavailable = () => new Error("Computer observation unavailable");
+
+// Committed before the next inference. Capture is known after decoding, delivery and
+// action success are not. Even a refused action can return a fresh screenshot.
+function desktopReceipt(data: unknown, captured: boolean) {
+  const refused = data && typeof data === "object" && "kind" in data && data.kind === "refused";
+  const result = refused
+    ? "The desktop tool reported a refusal."
+    : "The desktop tool returned a result.";
+  const evidence = captured
+    ? "A screenshot was captured for this step. Only the immediate reply can use its pixels."
+    : "Only the immediate reply can use the private details.";
+  return `${result} ${evidence} History excludes the raw result for privacy. Action outcomes require separate evidence.`;
+}
 
 /** One dispatch. The agent sees only sanitized calls and fixed receipts. Each private
  * call/result pair exists in the provider copy for exactly the next inference. */
@@ -35,7 +48,6 @@ export class ObservationRun {
   #pending?: Call;
   #next?: Frame;
   #prefix?: string;
-  readonly #receipt: string;
   readonly #names: string[];
   readonly #desktop: OperatorToolBinding["desktop"];
   readonly #ids = new Set<string>();
@@ -47,7 +59,6 @@ export class ObservationRun {
   ) {
     this.#names = binding.tools.map((tool) => tool.name);
     this.#desktop = binding.desktop;
-    this.#receipt = fence("Desktop result omitted.");
   }
 
   current() {
@@ -126,9 +137,10 @@ export class ObservationRun {
       });
       const desktop = this.#desktop;
       const text = desktop ? this.fence(data) : label;
+      const receipt = desktop ? this.fence(desktopReceipt(data, !!image)) : label;
       if (desktop) this.#rememberIds(data);
-      this.#next = { ...pending, label, text, image };
-      ready.resolve(desktop ? this.#receipt : label);
+      this.#next = { ...pending, label, text, image, receipt };
+      ready.resolve(receipt);
       await released.promise;
     };
     const claimed = this.#desktop
@@ -171,7 +183,7 @@ export class ObservationRun {
         fetch: this.route.fetchFor({
           image: !!frame?.image,
           validate: (body) => {
-            this.#prefix = validateRequest(body, this.#names, this.#prefix, frame, this.#receipt);
+            this.#prefix = validateRequest(body, this.#names, this.#prefix, frame);
           },
           admit: () => {
             if (sent || signal.aborted || !this.current()) return false;
@@ -311,7 +323,6 @@ function validateRequest(
   names: string[],
   prefix: string | undefined,
   frame: Frame | undefined,
-  receipt: string,
 ) {
   const { messages, tools } = body;
   if (
@@ -361,7 +372,7 @@ function validateRequest(
   const safe = { ...fn, id: frame.localId, function: { ...fn.function, arguments: "{}" } };
   history.push(
     { ...call, tool_calls: [safe] },
-    { ...tool, tool_call_id: frame.localId, content: receipt },
+    { ...tool, tool_call_id: frame.localId, content: frame.receipt },
   );
   return digest(history);
 }

@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { freshTestDirectory } from "./test-directory.ts";
 
 type Message = { role?: string; content?: unknown };
+type Tool = { function: { name: string; description: string } };
+type Inspect = (messages: Message[], tools: Tool[]) => Response | void;
 
 export type CompletionsRequest = {
   model: string | undefined;
@@ -48,7 +50,7 @@ export function startCompletionsFixture() {
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
   let ending: CompletionsEnding = {};
-  let inspect: ((messages: Message[]) => Response | void) | undefined;
+  let inspect: Inspect | undefined;
   const started: Array<() => void> = [];
   let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 
@@ -67,7 +69,7 @@ export function startCompletionsFixture() {
         model?: string;
         reasoning_effort?: string;
         messages?: Message[];
-        tools?: unknown[];
+        tools?: Tool[];
         max_tokens?: number;
       };
       const messages = body.messages ?? [];
@@ -90,7 +92,7 @@ export function startCompletionsFixture() {
         maxTokens: body.max_tokens,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
-      const response = inspect?.(messages);
+      const response = inspect?.(messages, body.tools ?? []);
       if (response) return response;
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
@@ -161,7 +163,7 @@ export function startCompletionsFixture() {
     get cancelled() {
       return cancelled;
     },
-    inspect(handler: (messages: Message[]) => Response | void) {
+    inspect(handler: Inspect) {
       inspect = handler;
     },
     redirect(url: string) {
