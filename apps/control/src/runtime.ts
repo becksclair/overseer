@@ -1,4 +1,5 @@
 import { SQLiteError } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import {
   OPENAI_LIVE_CALL_RULES,
   OPENAI_LIVE_DESKTOP_RULES,
@@ -200,9 +201,12 @@ function narrationAsResult(task: ActiveTask) {
   task.narration = undefined;
 }
 
-/** Background checks allowed per call, and how long one may take. */
-const MAX_QUIET_PREPS = 5;
+/** How long one background check may take before it is aborted. */
 const QUIET_PREP_TIMEOUT_MS = 120_000;
+
+/** Stable fingerprint for deduplicating identical or stale context-prep inputs. */
+const quietContextKey = (conversation: string): string =>
+  createHash("sha256").update(conversation.replace(/\s+/gu, " ").trim()).digest("hex");
 
 type CallLocality = {
   locality: string;
@@ -1899,6 +1903,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (recovering) {
       const lane = quietLanes.get(sessionId);
       if (lane) {
+        delete lane.pendingContext;
         if (lane.work && !lane.abort) delete lane.work;
         lane.abort?.abort();
       }
@@ -4622,22 +4627,125 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
    * and what it finds reaches the voice model only as silent background.
    */
   type QuietWorkKind = "weather" | "unread" | "context";
-  const quietLanes = new Map<
-    string,
-    {
-      operator?: Promise<OperatorContract>;
-      work?: { kind: QuietWorkKind; done: Promise<void>; waiting?: () => boolean };
-      abort?: AbortController;
-      count: number;
-      briefs: string[];
-      /** Startup WhatsApp unread result for this logical call, reused across media recovery. */
-      unread?: { checked: boolean; brief?: string };
-      /** The cancel the last abort leaves queued if the run had already ended; not a later run's. */
-      staleCancel?: string;
+  type PendingQuietContext = {
+    call: FunctionCall;
+    connectionEpoch: number;
+    conversation: string;
+    contextKey: string;
+    callId?: string;
+    current: () => boolean;
+  };
+  type QuietLane = {
+    operator?: Promise<OperatorContract>;
+    work?: {
+      kind: QuietWorkKind;
+      done: Promise<void>;
+      waiting?: () => boolean;
+      contextKey?: string;
+      callId?: string;
+      waitingContextKey?: string;
+      waitingCallId?: string;
+    };
+    abort?: AbortController;
+    briefs: string[];
+    /** Normalized conversation fingerprints already completed on this call. */
+    completedContextKeys: Set<string>;
+    /** Provider call IDs already completed on this call, catching redeliveries. */
+    completedCallIds: Set<string>;
+    /** Latest distinct caller context request waiting while another context check runs. */
+    pendingContext?: PendingQuietContext;
+    /** Startup WhatsApp unread result for this logical call, reused across media recovery. */
+    unread?: { checked: boolean; brief?: string };
+    /** The cancel the last abort leaves queued if the run had already ended; not a later run's. */
+    staleCancel?: string;
+  };
+  const quietLanes = new Map<string, QuietLane>();
+
+  const quietLaneFor = (sessionId: string): QuietLane => {
+    let lane = quietLanes.get(sessionId);
+    if (!lane) {
+      lane = { briefs: [], completedContextKeys: new Set(), completedCallIds: new Set() };
+      quietLanes.set(sessionId, lane);
     }
-  >();
+    return lane;
+  };
 
   type CallIdentity = Pick<FunctionCall, "voiceSessionId" | "providerSessionId">;
+  type QuietLookupContext = {
+    lane: QuietLane;
+    current: () => boolean;
+    contextKey: string;
+    callId?: string;
+  };
+
+  const quietCallCurrent = (call: CallIdentity, lane: QuietLane): (() => boolean) => {
+    const connection = openAiConnections.get(call.voiceSessionId);
+    // The owner event, not just its value: handing the call away and back is a new owner.
+    const ownerEvent = latestSessionOwnerEventId(ledger.database, call.voiceSessionId);
+    // Shutdown ends every lane: no new look-up starts and none still running delivers.
+    return () =>
+      !closing &&
+      connection?.state === "ready" &&
+      connection.providerSessionId === call.providerSessionId &&
+      openAiConnections.get(call.voiceSessionId) === connection &&
+      quietLanes.get(call.voiceSessionId) === lane &&
+      latestSessionOwner(ledger.database, call.voiceSessionId) === connection.owner &&
+      latestSessionOwnerEventId(ledger.database, call.voiceSessionId) === ownerEvent;
+  };
+
+  const isCompletedQuietContext = (lane: QuietLane, contextKey: string, callId?: string): boolean =>
+    lane.completedContextKeys.has(contextKey) ||
+    (callId !== undefined && lane.completedCallIds.has(callId));
+
+  const matchesInFlightQuietContext = (
+    lane: QuietLane,
+    contextKey: string,
+    callId?: string,
+  ): boolean => {
+    const work = lane.work;
+    if (work) {
+      if (
+        !lane.abort?.signal.aborted &&
+        (work.contextKey === contextKey || (callId !== undefined && work.callId === callId))
+      )
+        return true;
+      if (
+        work.waiting?.() &&
+        (work.waitingContextKey === contextKey ||
+          (callId !== undefined && work.waitingCallId === callId))
+      )
+        return true;
+    }
+    const pending = lane.pendingContext;
+    if (
+      pending &&
+      (pending.contextKey === contextKey || (callId !== undefined && pending.callId === callId))
+    )
+      return true;
+    return false;
+  };
+
+  const takePendingQuietContext = (lane: QuietLane): PendingQuietContext | undefined => {
+    const pending = lane.pendingContext;
+    delete lane.pendingContext;
+    return pending;
+  };
+
+  const deliverContextBrief = (
+    call: CallIdentity,
+    lane: QuietLane,
+    current: () => boolean,
+    brief: string,
+  ) => {
+    if (!current()) return;
+    lane.briefs.push(brief);
+    options.openAiRealtime?.addBackground?.({
+      voiceSessionId: call.voiceSessionId,
+      providerSessionId: call.providerSessionId,
+      brief,
+    });
+  };
+
   const runQuietLookup = async (
     call: CallIdentity,
     connectionEpoch: number,
@@ -4648,6 +4756,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       signal: AbortSignal,
       current: () => boolean,
     ) => Promise<{ completed: boolean; brief?: string; unsent?: true }>,
+    context?: QuietLookupContext,
   ): Promise<{ completed: boolean; brief?: string }> => {
     // T3 look-ups wait for T3 Code: while it is down they neither connect nor report errors. A
     // child depends only on the brain, whose pre-turn check refuses it without a credential.
@@ -4657,31 +4766,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       (!child && (options.operators.availability?.().status ?? "available") !== "available")
     )
       return { completed: false };
-    const lane = quietLanes.get(call.voiceSessionId) ?? { count: 0, briefs: [] };
-    quietLanes.set(call.voiceSessionId, lane);
-    if (kind === "context" && lane.count >= MAX_QUIET_PREPS) return { completed: false };
-    const connection = openAiConnections.get(call.voiceSessionId);
-    // The owner event, not just its value: handing the call away and back is a new owner.
-    const ownerEvent = latestSessionOwnerEventId(ledger.database, call.voiceSessionId);
-    // Shutdown ends every lane: no new look-up starts and none still running delivers.
-    const current = () =>
-      !closing &&
-      connection?.state === "ready" &&
-      connection.providerSessionId === call.providerSessionId &&
-      openAiConnections.get(call.voiceSessionId) === connection &&
-      quietLanes.get(call.voiceSessionId) === lane &&
-      latestSessionOwner(ledger.database, call.voiceSessionId) === connection.owner &&
-      latestSessionOwnerEventId(ledger.database, call.voiceSessionId) === ownerEvent;
+    const lane = context?.lane ?? quietLaneFor(call.voiceSessionId);
+    const current = context?.current ?? quietCallCurrent(call, lane);
     if (!current()) return { completed: false };
     if (lane.work) {
       const running = lane.work;
       const reserved = () => Boolean(running.waiting?.());
       if (kind === "context") {
         // Caller-triggered checks preempt startup enrichment (or an aborted recovery check),
-        // but coalesce with another active caller check.
+        // while overlapping caller checks coalesce onto `lane.pendingContext` in `prepareContext`.
         if ((running.kind === "context" && !lane.abort?.signal.aborted) || reserved())
           return { completed: false };
         running.waiting = current;
+        running.waitingContextKey = context?.contextKey;
+        running.waitingCallId = context?.callId;
         lane.abort?.abort();
         await running.done;
         if (!current()) {
@@ -4691,19 +4789,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (lane.work === running) delete lane.work;
       } else if (
         ((running.kind !== "context" && running.kind !== kind) || lane.abort?.signal.aborted) &&
-        !reserved()
+        !reserved() &&
+        !lane.pendingContext
       ) {
         // Startup checks (WhatsApp unread and weather rewrite) take turns without preempting
         // each other, and step aside if a caller check claims the lane while they wait.
         await running.done;
-        if (reserved() || lane.work || !current()) return { completed: false };
+        if (reserved() || lane.work || lane.pendingContext || !current())
+          return { completed: false };
       } else {
         return { completed: false };
       }
     }
     const idle = Promise.withResolvers<void>();
-    lane.work = { kind, done: idle.promise };
-    if (kind === "context") lane.count += 1;
+    lane.work = {
+      kind,
+      done: idle.promise,
+      ...(context && { contextKey: context.contextKey, callId: context.callId }),
+    };
     const abort = new AbortController();
     lane.abort = abort;
     const timer = setTimeout(() => abort.abort(), QUIET_PREP_TIMEOUT_MS);
@@ -4713,11 +4816,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     try {
       if (child) {
         const result = await child(abort.signal, current);
-        // A request held before its claim, such as one delivered again, reached no provider, so
-        // it does not use up one of the call's checks.
-        if (result.unsent && kind === "context") lane.count -= 1;
         // A late or repeated completion after the call, its owner or this lane changed adds nothing.
         if (abort.signal.aborted || !current()) return { completed: false };
+        if (result.completed && !result.unsent && context) {
+          lane.completedContextKeys.add(context.contextKey);
+          if (context.callId) lane.completedCallIds.add(context.callId);
+        }
         return result;
       }
       if (!lane.operator) {
@@ -4761,6 +4865,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       // A run that failed, was cancelled or timed out may have said only what it would do.
       if (!completed || abort.signal.aborted || !current()) return { completed: false };
+      if (context) {
+        lane.completedContextKeys.add(context.contextKey);
+        if (context.callId) lane.completedCallIds.add(context.callId);
+      }
       const trimmed = brief?.trim();
       if (!trimmed || /^nothing relevant\.?$/iu.test(trimmed)) return { completed: true };
       return { completed: true, brief: trimmed };
@@ -4787,44 +4895,94 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
 
   const prepareContext = async (call: FunctionCall, connectionEpoch: number) => {
-    const conversation = call.instruction?.trim();
-    if (!conversation) return;
-    const quietPrep = options.quietPrep;
-    const result = await runQuietLookup(
+    const initialConversation = call.instruction?.trim();
+    if (!initialConversation) return;
+    if (
+      !options.openAiRealtime?.addBackground ||
+      options.backgroundChecksEnabled === false ||
+      (!options.quietPrep &&
+        (options.operators.availability?.().status ?? "available") !== "available")
+    )
+      return;
+    const lane = quietLaneFor(call.voiceSessionId);
+    const initialCurrent = quietCallCurrent(call, lane);
+    if (!initialCurrent()) return;
+    let next: PendingQuietContext | undefined = {
       call,
       connectionEpoch,
-      quietPrepPrompt(conversation),
-      "context",
-      quietPrep &&
-        ((signal, current) => {
-          const { fallback, ...route } = quietPrep;
-          return runQuietPrepChild({
-            ...route,
-            ...(fallback && {
-              fallback: {
-                ...fallback,
-                invocation: {
-                  sessionId: call.voiceSessionId,
-                  providerSessionId: call.providerSessionId,
-                  providerCallId: call.providerCallId,
-                  connectionEpoch,
+      conversation: initialConversation,
+      contextKey: quietContextKey(initialConversation),
+      callId: call.providerCallId.trim() || undefined,
+      current: initialCurrent,
+    };
+    while (next) {
+      const request = next;
+      next = undefined;
+      if (!request.current()) return;
+      if (isCompletedQuietContext(lane, request.contextKey, request.callId)) {
+        if (!lane.work && quietLanes.get(request.call.voiceSessionId) === lane) {
+          next = takePendingQuietContext(lane);
+        }
+        continue;
+      }
+      if (lane.work) {
+        const running = lane.work;
+        const activeContext = running.kind === "context" && !lane.abort?.signal.aborted;
+        const waitingContext = Boolean(running.waiting?.());
+        if (activeContext || waitingContext) {
+          // Coalesce overlapping demand onto one latest-pending slot: identical repeats are
+          // dropped, while a newer distinct request supersedes an unstarted stale one.
+          if (!matchesInFlightQuietContext(lane, request.contextKey, request.callId)) {
+            lane.pendingContext = request;
+          }
+          return;
+        }
+      } else if (lane.pendingContext) {
+        // A newer request reached an idle lane before an older pending one started.
+        delete lane.pendingContext;
+      }
+      const quietPrep = options.quietPrep;
+      const result = await runQuietLookup(
+        request.call,
+        request.connectionEpoch,
+        quietPrepPrompt(request.conversation),
+        "context",
+        quietPrep &&
+          ((signal, current) => {
+            const { fallback, ...route } = quietPrep;
+            return runQuietPrepChild({
+              ...route,
+              ...(fallback && {
+                fallback: {
+                  ...fallback,
+                  invocation: {
+                    sessionId: request.call.voiceSessionId,
+                    providerSessionId: request.call.providerSessionId,
+                    providerCallId: request.call.providerCallId,
+                    connectionEpoch: request.connectionEpoch,
+                  },
                 },
-              },
-            }),
-            conversation,
-            earlierBriefs: quietLanes.get(call.voiceSessionId)?.briefs ?? [],
-            signal,
-            current,
-          });
-        }),
-    );
-    if (!result.brief) return;
-    quietLanes.get(call.voiceSessionId)?.briefs.push(result.brief);
-    options.openAiRealtime?.addBackground?.({
-      voiceSessionId: call.voiceSessionId,
-      providerSessionId: call.providerSessionId,
-      brief: result.brief,
-    });
+              }),
+              conversation: request.conversation,
+              earlierBriefs: lane.briefs,
+              signal,
+              current,
+            });
+          }),
+        {
+          lane,
+          current: request.current,
+          contextKey: request.contextKey,
+          callId: request.callId,
+        },
+      );
+      if (result.completed && result.brief) {
+        deliverContextBrief(request.call, lane, request.current, result.brief);
+      }
+      if (!lane.work && quietLanes.get(request.call.voiceSessionId) === lane) {
+        next = takePendingQuietContext(lane);
+      }
+    }
   };
 
   async function enrichLocalityAndWeather(
@@ -4975,6 +5133,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const closeQuietLane = (sessionId: string) => {
     const lane = quietLanes.get(sessionId);
     quietLanes.delete(sessionId);
+    if (lane) delete lane.pendingContext;
     lane?.abort?.abort();
     lane?.operator
       ?.then((operator) => options.operators.settleWhenIdle(operator.target))

@@ -1087,19 +1087,19 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("weather leaves all five ordinary checks available and yields immediately to a check arriving during its rewrite", async () => {
+  test("weather yields immediately to a caller check, coalesces overlapping demand, and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => observation("ExampleWeather measured 15 °C."),
     });
     const { runtime, gateway, manager, operator } = fixture;
-    const prepare = (id: string) =>
+    const prepare = (id: string, instruction = id) =>
       runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         providerCallId: id,
         name: "prepare_context",
-        instruction: id,
+        instruction,
       });
     try {
       const call = await fixture.begin();
@@ -1120,13 +1120,17 @@ describe("local context at call startup", () => {
         text: expect.stringContaining("ExampleWeather"),
       });
       await prepare("ordinary-1");
-      await prepare("overlapping-ordinary");
+      // Identical repeat while waiting is deduplicated; newer distinct requests coalesce to the latest.
+      await prepare("ordinary-1-dup", "ordinary-1");
+      await prepare("stale-overlapping");
+      await prepare("ordinary-2");
       // The weather worker never replies. The ordinary check must interrupt it.
       await until(() => worker.actions.some((action) => action.kind === "abort"));
       expect(gateway.backgrounds[0]!.brief).toContain("ExampleWeather measured 15 °C.");
       const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
-      for (let i = 1; i <= 5; i++) {
-        if (i > 1) await prepare(`ordinary-${i}`);
+      // ordinary-1 runs first, then coalesced ordinary-2 drains automatically; 3..6 follow past five.
+      for (let i = 1; i <= 6; i++) {
+        if (i >= 3) await prepare(`ordinary-${i}`);
         await until(() => prompts().length === i + 2);
         const action = prompts()[i + 1];
         expect(action?.kind === "prompt" && action.text).toContain(`ordinary-${i}`);
@@ -1134,11 +1138,11 @@ describe("local context at call startup", () => {
         operatorFinish(worker, `done-${i}`);
         await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
       }
-      await prepare("ordinary-sixth");
-      // The handler launches the lookup in the background. Let admitted work reach dispatch.
+      // Stale completed input with a new call ID is skipped instead of re-running.
+      await prepare("ordinary-1-stale", "ordinary-1");
       await Bun.sleep(0);
-      expect(prompts()).toHaveLength(7);
-      expect(gateway.backgrounds).toHaveLength(6);
+      expect(prompts()).toHaveLength(8);
+      expect(gateway.backgrounds).toHaveLength(7);
     } finally {
       await fixture.close();
     }
@@ -1446,7 +1450,7 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("startup WhatsApp unread leaves all five ordinary checks available and yields immediately to a caller check", async () => {
+  test("startup WhatsApp unread yields immediately to a caller check and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => undefined,
@@ -1476,7 +1480,7 @@ describe("local context at call startup", () => {
       await prepare("ordinary-1");
       await until(() => worker.actions.some((action) => action.kind === "abort"));
       const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
-      for (let i = 1; i <= 5; i++) {
+      for (let i = 1; i <= 6; i++) {
         if (i > 1) await prepare(`ordinary-${i}`);
         await until(() => prompts().length === i + 1);
         const action = prompts()[i];
@@ -1485,10 +1489,8 @@ describe("local context at call startup", () => {
         operatorFinish(worker, `done-${i}`);
         await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
       }
-      await prepare("ordinary-sixth");
-      await Bun.sleep(0);
-      expect(prompts()).toHaveLength(6);
-      expect(gateway.backgrounds).toHaveLength(5);
+      expect(prompts()).toHaveLength(7);
+      expect(gateway.backgrounds).toHaveLength(6);
     } finally {
       await fixture.close();
     }
@@ -7457,12 +7459,15 @@ describe("sending work back to the operator", () => {
       operators: manager,
     });
     try {
-      const prepare = (providerCallId: string) =>
+      const prepare = (
+        providerCallId: string,
+        instruction = "Her: Inma's birthday is coming up soon.",
+      ) =>
         runtime.handleOpenAiFunctionCall({
           ...voiceCall,
           providerCallId,
           name: "prepare_context",
-          instruction: "Her: Inma's birthday is coming up soon.",
+          instruction,
         });
       await prepare("prep-1");
       await until(() => manager.operators.size === 2);
@@ -7472,7 +7477,7 @@ describe("sending work back to the operator", () => {
       expect(asked.text).toContain("Inma's birthday is coming up soon.");
       expect(asked.text).toContain("Read only.");
       expect(manager.created.at(-1)?.voiceSessionId).toBe("voice-1:background");
-      // One at a time: a second hunch while the first runs is dropped.
+      // One at a time: an identical hunch while the first runs is deduplicated.
       await prepare("prep-2");
       background.emit({
         kind: "assistant-text",
@@ -7497,7 +7502,7 @@ describe("sending work back to the operator", () => {
       // The main work and the record are untouched.
       expect(types().filter((type) => type === "TaskAccepted")).toHaveLength(1);
       // Nothing found is not passed on.
-      await prepare("prep-3");
+      await prepare("prep-3", "Her: I walked the dog this morning.");
       await until(() => background.actions.length === 2);
       background.emit({
         kind: "assistant-text",
@@ -7516,6 +7521,199 @@ describe("sending work back to the operator", () => {
       expect(openAiRealtime.backgrounds).toHaveLength(1);
     } finally {
       await close();
+    }
+  });
+
+  test("background context prep handles more than five changing requests, full untruncated text, and skips identical or stale repeats", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      const longInstruction = `Her: START_MARKER ${"detail ".repeat(800)}END_MARKER`;
+      const requests = [
+        "Her: Check my dentist appointment.",
+        "Her: Did Alex send the hotel address?",
+        "Her: When does the train leave Madrid?",
+        "Her: Remind me what Marta asked for.",
+        "Her: Check my flight confirmation number.",
+        "Her: What time is Friday dinner?",
+        longInstruction,
+      ];
+      let background: FakeOperator | undefined;
+      const prompts = () =>
+        (background?.actions ?? []).filter((action) => action.kind === "prompt");
+      for (const [index, instruction] of requests.entries()) {
+        await prepare(`prep-${index + 1}`, instruction);
+        if (!background) {
+          await until(() => manager.operators.size === 2);
+          background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+        }
+        await until(() => prompts().length === index + 1);
+        const prompt = prompts()[index];
+        expect(prompt?.kind).toBe("prompt");
+        if (prompt?.kind === "prompt") {
+          expect(prompt.text).toContain(instruction);
+        }
+        operatorReply(background, `brief-${index + 1}`, `Facts for request ${index + 1}`);
+        operatorFinish(background, `done-${index + 1}`);
+        await until(() => openAiRealtime.backgrounds.length === index + 1);
+      }
+      const lastPrompt = prompts().at(-1);
+      expect(lastPrompt?.kind === "prompt" && lastPrompt.text).toContain("START_MARKER");
+      expect(lastPrompt?.kind === "prompt" && lastPrompt.text).toContain("END_MARKER");
+
+      // Identical repeat, whitespace-only variation, stale earlier input, and redelivered call ID are skipped.
+      await prepare("prep-repeat-exact", longInstruction);
+      await prepare("prep-repeat-ws", `  ${longInstruction.replace(" ", "   ")}\n`);
+      await prepare("prep-repeat-stale", requests[0]!);
+      await prepare("prep-2", "Her: Brand new text on an already-completed call ID.");
+      await Bun.sleep(30);
+      expect(prompts()).toHaveLength(7);
+      expect(openAiRealtime.backgrounds).toHaveLength(7);
+    } finally {
+      await close();
+    }
+  });
+
+  test("overlapping background context bursts coalesce to one active and latest pending check, and failed checks remain retryable", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      await prepare("prep-alpha", "Her: Topic alpha.");
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const prompts = () => background.actions.filter((action) => action.kind === "prompt");
+      await until(() => prompts().length === 1);
+
+      // Burst while alpha runs: identical repeat is ignored; intermediate topics coalesce to latest delta.
+      await prepare("prep-alpha-dup", "Her:   Topic alpha.\n");
+      await prepare("prep-beta", "Her: Topic beta.");
+      await prepare("prep-gamma", "Her: Topic gamma.");
+      await prepare("prep-delta", "Her: Topic delta.");
+      await Bun.sleep(20);
+      expect(prompts()).toHaveLength(1);
+
+      // Fail alpha: delta drains automatically (beta/gamma skipped), and alpha stays retryable.
+      background.emit({
+        kind: "failed",
+        eventId: "alpha-failed",
+        threadId: background.target.threadId,
+        message: "transient error",
+      });
+      await until(() => prompts().length === 2);
+      const second = prompts()[1];
+      expect(second?.kind === "prompt" && second.text).toContain("Topic delta.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic beta.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic gamma.");
+      operatorReply(background, "delta-brief", "Delta facts");
+      operatorFinish(background, "delta-done");
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.brief).toBe("Delta facts");
+
+      // Retrying the previously failed input succeeds on demand.
+      await prepare("prep-alpha-retry", "Her: Topic alpha.");
+      await until(() => prompts().length === 3);
+      const third = prompts()[2];
+      expect(third?.kind === "prompt" && third.text).toContain("Topic alpha.");
+      operatorReply(background, "alpha-brief", "Alpha facts");
+      operatorFinish(background, "alpha-done");
+      await until(() => openAiRealtime.backgrounds.length === 2);
+      expect(openAiRealtime.backgrounds[1]!.brief).toBe("Alpha facts");
+    } finally {
+      await close();
+    }
+  });
+
+  test("stopping a call or changing owner cancels active and pending background prep with no old-owner delivery", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      const first = await fixture.begin();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await prepare("prep-before-stop", "Her: Topic before stop.");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (lane) => lane !== operator && lane.actions.length === 1,
+        ),
+      );
+      const firstWorker = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const firstPrompts = () => firstWorker.actions.filter((action) => action.kind === "prompt");
+      // Queue a newer check while the first runs, then stop the call.
+      await prepare("prep-pending-before-stop", "Her: Topic queued before stop.");
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      await until(() => firstWorker.actions.some((action) => action.kind === "abort"));
+      // Late completion after Stop adds nothing, and the queued check never starts.
+      operatorReply(firstWorker, "late-stop-brief", "Late facts after stop");
+      operatorFinish(firstWorker, "late-stop-done");
+      await Bun.sleep(30);
+      expect(firstPrompts()).toHaveLength(1);
+      expect(gateway.backgrounds).toEqual([]);
+
+      // A new call starts fresh and can run the stopped topic cleanly; owner change fences both active and pending checks.
+      const second = await fixture.begin("resume");
+      expect((await second.signal("POST")).ok).toBeTrue();
+      await prepare("prep-after-resume", "Her: Topic before stop.");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (lane) => lane !== operator && lane !== firstWorker && lane.actions.length === 1,
+        ),
+      );
+      const secondWorker = [...manager.operators.values()].find(
+        (lane) => lane !== operator && lane !== firstWorker,
+      )!;
+      const secondPrompts = () => secondWorker.actions.filter((action) => action.kind === "prompt");
+      await prepare("prep-pending-owner", "Her: Queued under old owner.");
+
+      runtime.appendEvent("voice-1", 2, {
+        eventId: "owner-handoff-background",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      runtime.appendEvent("voice-1", 2, {
+        eventId: "owner-handback-background",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "android" },
+      });
+      operatorReply(secondWorker, "old-owner-brief", "Facts for superseded owner");
+      operatorFinish(secondWorker, "old-owner-done");
+      await Bun.sleep(30);
+      expect(secondPrompts()).toHaveLength(1);
+      expect(gateway.backgrounds).toEqual([]);
+    } finally {
+      await fixture.close();
     }
   });
 
@@ -13772,8 +13970,8 @@ describe("the opt-in quietPrep child", () => {
       // T3 was neither waited on nor asked for a thread.
       expect(call.manager.created).toEqual([]);
 
-      // A second check that finds only the same quote adds nothing, on a fresh child.
-      await call.prepare();
+      // A second check on changing conversation that finds only the same quote adds nothing, on a fresh child.
+      await call.prepare(`${CONVERSATION}\nHer: I still need to wrap it.`);
       await until(() => call.fixture.requests.length === 2);
       await Bun.sleep(50);
       expect(call.fixture.requests[1]!.userTexts).toHaveLength(1);
@@ -14200,7 +14398,7 @@ describe("a quietPrep child with a static fallback", () => {
     }
   });
 
-  test("requests held before their claim do not use up the call's five checks; a sixth distinct one is refused", async () => {
+  test("redelivered or policy-held requests do not block subsequent distinct checks past five", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
     call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
     const claimed = () =>
@@ -14209,7 +14407,7 @@ describe("a quietPrep child with a static fallback", () => {
           "SELECT provider_call_id AS id, outcome FROM quiet_prep_failovers ORDER BY provider_call_id",
         )
         .all();
-    // Each child must finish first: a request while one is running joins it instead of counting.
+    // Each child finishes before the next distinct emission so every claim is verified in order.
     const ask = async (id: string) => {
       await call.prepare(`${CONVERSATION}\nHer: request ${id}.`, id);
       await until(() => claimed().some((c) => c.id === id && c.outcome === "completed"));
@@ -14228,21 +14426,29 @@ describe("a quietPrep child with a static fallback", () => {
           await call.prepare(CONVERSATION, "overseer_e1");
           await Bun.sleep(30);
         }
+        // A distinct request held before its claim by policy must not be marked completed.
+        await call.prepare(`${CONVERSATION}\nHer: request overseer_e6.`, "overseer_e6");
+        await Bun.sleep(50);
       } finally {
         if (ambient === undefined) delete process.env.ANTHROPIC_API_KEY;
         else process.env.ANTHROPIC_API_KEY = ambient;
       }
-      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"]) await ask(id);
-      // Nothing is running now, so the sixth can only be refused by the cap.
-      await call.prepare(`${CONVERSATION}\nHer: request six.`, "overseer_e6");
-      await Bun.sleep(150);
+      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5", "overseer_e6"])
+        await ask(id);
       expect(claimed()).toEqual(
-        ["overseer_e1", "overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"].map((id) => ({
+        [
+          "overseer_e1",
+          "overseer_e2",
+          "overseer_e3",
+          "overseer_e4",
+          "overseer_e5",
+          "overseer_e6",
+        ].map((id) => ({
           id,
           outcome: "completed",
         })),
       );
-      expect(call.messages.requests).toHaveLength(5);
+      expect(call.messages.requests).toHaveLength(6);
       expect(call.fixture.requests).toEqual([]);
     } finally {
       await call.close();
@@ -14358,22 +14564,25 @@ describe("adaptive quietPrep selection on a call", () => {
     }
   });
 
-  test("a call's checks ask the picker at most five times", async () => {
+  test("distinct changing checks continue past five while identical and stale inputs skip the picker", async () => {
     const call = await quietPrepCall({ pick: async () => undefined });
     const probe = spyOn(call.brain, "probe");
     try {
-      // Overlapping checks share a child. Wait for each distinct quote to reach the call.
+      // Wait for each distinct quote to reach the call, continuing past five.
       for (let i = 1; i <= 7; i++) {
         const quote = `The meeting starts at ${i} pm.`;
         call.fixture.answer(() => `"${quote}"`);
         await call.prepare(`Her: ${quote}`);
-        if (i <= 5) await until(() => call.openAiRealtime.backgrounds.length === i);
+        await until(() => call.openAiRealtime.backgrounds.length === i);
       }
-      // An admitted check starts its credential probe before yielding to the picker.
-      expect(probe).toHaveBeenCalledTimes(5);
-      expect(call.picks).toHaveLength(5);
-      expect(call.children).toEqual(Array(5).fill(QUIET_MODEL.model));
-      expect(call.fixture.requests).toHaveLength(5);
+      // Identical repeat (with whitespace variation) and stale earlier input skip probe and picker.
+      await call.prepare("Her:   The meeting starts at 7 pm.\n");
+      await call.prepare("Her: The meeting starts at 1 pm.");
+      await Bun.sleep(100);
+      expect(probe).toHaveBeenCalledTimes(7);
+      expect(call.picks).toHaveLength(7);
+      expect(call.children).toEqual(Array(7).fill(QUIET_MODEL.model));
+      expect(call.fixture.requests).toHaveLength(7);
     } finally {
       probe.mockRestore();
       await call.close();
