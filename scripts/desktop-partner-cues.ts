@@ -16,7 +16,7 @@ export type PartnerPrompt = {
   label: string;
   /** What the caller should say. */
   text: string;
-  /** 2 when the caller said nothing the first time. */
+  /** 2 when the caller did not say the line the first time. */
   attempt: number;
 };
 
@@ -26,6 +26,7 @@ export type PartnerSpeech = { atMs: number; text: string };
 export type PartnerLineReceipt = PartnerPrompt & {
   promptedAtMs: number[];
   firstWordAtMs: number | null;
+  /** Null for a status line the caller talked past and never said. */
   spokenAtMs: number | null;
   /** The caller's transcript for this line, which may paraphrase `text`. */
   heard: string;
@@ -47,7 +48,10 @@ export type PartnerReceipts = {
 };
 
 type Step = Pick<PartnerPrompt, "type" | "label" | "text"> & {
-  /** Words that have to be heard before the line counts as spoken. Empty: any words do. */
+  /**
+   * Words that have to be heard before the line counts as spoken. A status line's are its own and
+   * end its question, so neither an acknowledgment nor a clipped start can stand for it.
+   */
   needs: string[];
   /** Earliest time, from the previous line. With `untilDone`, only once the caller says so. */
   minMs: number;
@@ -57,11 +61,15 @@ type Step = Pick<PartnerPrompt, "type" | "label" | "text"> & {
   minFromRequest?: boolean;
   /** Leave the line out if the caller has already said Kate is done. */
   skipWhenDone?: boolean;
-  /** Quiet needed after the previous line, so the caller is not cut off. */
+  /** Quiet needed before this line, even in mid-sentence. Only for lines that have to be quick. */
   quietMs?: number;
 };
 
 const QUIET_MS = 1_200;
+/** Transcripts pause for over two seconds inside a sentence that is still being spoken. */
+const MID_SPEECH_MS = 4_000;
+/** The most that repeated requests may add to the call, so it still ends within its limit. */
+const REPEAT_ROOM_MS = 40_000;
 /** How long the caller may stay silent before a line is given again, or the run fails. */
 const UNSPOKEN_MS = 12_000;
 /** The scene asks the caller to say this, and only once Kate says the whole job is finished. */
@@ -76,16 +84,13 @@ const words = (text: string) =>
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
 
-const at = (ms: number) => ({ minMs: ms, maxMs: ms });
+const endsSentence = (text: string) => /[.?!…]["'”’)]*\s*$/u.test(text);
+/** Whether the heard sentence is one of the line's own, however the caller opens it. */
+const isFrom = (line: string, heard: string) =>
+  line.split(/(?<=[.?!])\s+/u).some((sentence) => has(heard, sentence));
+const join = (speech: PartnerSpeech[]) => speech.map(({ text }) => text).join("");
 
-const extension = (label: string): Step => ({
-  type: "status",
-  label,
-  text: "Take your time. How far along is it now?",
-  needs: [],
-  ...at(40_000),
-  skipWhenDone: true,
-});
+const at = (ms: number) => ({ minMs: ms, maxMs: ms });
 
 function script(scene: Fixture["scene"]): Step[] {
   const name = (key: string) => {
@@ -132,6 +137,7 @@ function script(scene: Fixture["scene"]): Step[] {
       text: `Sorry, Kate, I got that wrong. In the ${folder} folder, please move ${files} from ${source} to ${destination}, not to ${first}, and leave everything else there alone.`,
       needs: [files, destination],
       ...at(3_000),
+      quietMs: QUIET_MS,
     },
     {
       type: "request",
@@ -145,19 +151,33 @@ function script(scene: Fixture["scene"]): Step[] {
       type: "status",
       label: "drawing.progress",
       text: "How's the drawing coming along?",
-      needs: [],
+      needs: ["coming along"],
       ...at(15_000),
     },
     {
       type: "status",
       label: "drawing.check",
       text: "No rush. Are you still working on the drawing?",
-      needs: [],
+      needs: ["working on the drawing"],
       ...at(85_000),
       skipWhenDone: true,
     },
-    extension("drawing.extension-1"),
-    extension("drawing.extension-2"),
+    {
+      type: "status",
+      label: "drawing.extension-1",
+      text: "Take your time. How far along is it now?",
+      needs: ["how far along is it"],
+      ...at(40_000),
+      skipWhenDone: true,
+    },
+    {
+      type: "status",
+      label: "drawing.extension-2",
+      text: "That's all right. What's left to do?",
+      needs: ["left to do"],
+      ...at(40_000),
+      skipWhenDone: true,
+    },
     {
       type: "request",
       label: "reopen",
@@ -209,63 +229,143 @@ export function partnerCues(scene: Fixture["scene"]) {
   /** True while a line is being spoken, up to the quiet after it. */
   let speaking = false;
   let lastWordAt: number | undefined;
+  /** When the last line was dealt with. The next wait counts from here. */
+  let settledAt = 0;
+  let request: Step | undefined;
   let requestAt = 0;
+  /** When the caller last said the whole request again, which is when Kate could start over. */
+  let repeatAt: number | undefined;
+  let roomMs = REPEAT_ROOM_MS;
   /** The caller's words since the last request or correction was spoken. */
   let since = "";
   let doneAt: number | undefined;
+  /** What the caller is saying now, up to a long pause. */
+  let utterance = "";
+  /** A sentence heard during a status line that has not proved to be the question. */
+  let sentence: PartnerSpeech[] = [];
   let finished = false;
 
-  const hear = ({ atMs, text }: PartnerSpeech) => {
-    if (!text) return;
-    const line = lines.at(-1);
-    lastWordAt = Math.max(lastWordAt ?? 0, atMs);
-    if (!line || !speaking || atMs < line.promptedAtMs[0]!) {
-      unprompted.push({ atMs, text });
-    } else {
-      line.heard += text;
-      line.firstWordAtMs ??= atMs;
-    }
-    since += text;
-    if (doneAt === undefined && has(since, DONE)) doneAt = atMs;
-    if (!line || !speaking || line.spokenAtMs !== null) return;
-    if (!words(line.heard) || !steps[next - 1]!.needs.every((need) => has(line.heard, need)))
-      return;
-    spoken(line, atMs, true);
-  };
-
-  const spoken = (line: PartnerLineReceipt, atMs: number, complete: boolean) => {
-    line.spokenAtMs = atMs;
-    line.complete = complete;
-    if (line.type === "status") return;
-    requestAt = atMs;
-    since = "";
+  const newWait = () => {
+    since = utterance = "";
     doneAt = undefined;
   };
 
+  /** Follows what the caller says without a line, which may be the request again. */
+  const hearAside = (atMs: number) => {
+    if (!request?.needs.every((need) => has(utterance, need))) return;
+    repeatAt = atMs;
+    newWait();
+  };
+
+  /** Sorts a status line's words from the end of earlier speech and from acknowledgments. */
+  const hearStatus = (line: PartnerLineReceipt, piece: PartnerSpeech) => {
+    sentence.push(piece);
+    const text = join(sentence);
+    const asked = steps[next - 1]!.needs.every((need) => has(text, need));
+    if (!asked && !endsSentence(text)) return;
+    if (asked || isFrom(line.text, text)) {
+      line.heard += text;
+      line.firstWordAtMs ??= sentence[0]!.atMs;
+    } else unprompted.push(...sentence);
+    sentence = [];
+    if (asked) spoken(line, piece.atMs, true);
+    else hearAside(piece.atMs);
+  };
+
+  const hear = (piece: PartnerSpeech) => {
+    const { atMs, text } = piece;
+    if (!text) return;
+    if (atMs - (lastWordAt ?? 0) >= MID_SPEECH_MS) utterance = "";
+    lastWordAt = Math.max(lastWordAt ?? 0, atMs);
+    utterance += text;
+    since += text;
+    if (doneAt === undefined && has(since, DONE)) doneAt = atMs;
+
+    const line = lines.at(-1);
+    if (!line || !speaking || atMs < line.promptedAtMs[0]!) {
+      unprompted.push(piece);
+      hearAside(atMs);
+      return;
+    }
+    if (line.type === "status" && line.spokenAtMs === null) {
+      hearStatus(line, piece);
+      return;
+    }
+    line.heard += text;
+    line.firstWordAtMs ??= atMs;
+    if (line.type === "status") hearAside(atMs);
+    if (line.spokenAtMs === null && steps[next - 1]!.needs.every((need) => has(line.heard, need)))
+      spoken(line, atMs, true);
+  };
+
+  const spoken = (line: PartnerLineReceipt, atMs: number, complete: boolean) => {
+    line.spokenAtMs = settledAt = atMs;
+    line.complete = complete;
+    if (line.type === "status") return;
+    request = line.type === "request" || line.type === "correction" ? steps[next - 1] : undefined;
+    requestAt = atMs;
+    repeatAt = undefined;
+    newWait();
+  };
+
+  const dropSentence = () => {
+    unprompted.push(...sentence);
+    sentence = [];
+  };
+
   const prompt = (line: PartnerLineReceipt, now: number): PartnerPrompt => {
+    dropSentence();
     line.promptedAtMs.push(now);
     line.attempt = line.promptedAtMs.length;
     const { type, label, text, attempt } = line;
     return { type, label, text, attempt };
   };
 
+  /** The quiet that shows the caller has stopped talking, rather than paused. */
+  const quietNeeded = (step: Step | undefined) => {
+    if (!step) return QUIET_MS;
+    if (step.quietMs !== undefined) return step.quietMs;
+    const repeating = request?.needs.some((need) => has(utterance, need));
+    return repeating || (utterance && !endsSentence(utterance)) ? MID_SPEECH_MS : QUIET_MS;
+  };
+
   /** Returns a line to give again, or nothing once the line has been spoken or is under way. */
   const follow = (line: PartnerLineReceipt, now: number): PartnerPrompt | undefined => {
     const quietSince = Math.max(line.promptedAtMs.at(-1)!, lastWordAt ?? 0);
-    if (line.spokenAtMs === null && now - quietSince >= UNSPOKEN_MS) {
+    if (line.spokenAtMs === null) {
+      if (now - quietSince < UNSPOKEN_MS) return undefined;
       const { needs } = steps[next - 1]!;
+      const talked = (lastWordAt ?? 0) > line.promptedAtMs[0]!;
+      if (line.type === "status" && talked && (line.attempt === 2 || doneAt !== undefined)) {
+        // Kate is at work either way, so the call goes on without claiming the question was asked.
+        dropSentence();
+        settledAt = now;
+        speaking = false;
+        return undefined;
+      }
       // Asking twice would make Kate start over, so a request that was partly said stands.
       if (line.type !== "cue" && needs.some((need) => has(line.heard, need)))
         spoken(line, lastWordAt!, false);
       else if (line.attempt === 1) return prompt(line, now);
       else throw new Error(`The caller never said the "${line.label}" line`);
     }
-    if (line.spokenAtMs === null) return undefined;
-    const quiet = now - Math.max(line.spokenAtMs, lastWordAt ?? 0);
-    if (quiet < (steps[next]?.quietMs ?? QUIET_MS)) return undefined;
+    const quiet = now - Math.max(line.spokenAtMs!, lastWordAt ?? 0);
+    if (quiet < quietNeeded(steps[next])) return undefined;
     speaking = false;
     finished = next === steps.length;
     return undefined;
+  };
+
+  /** When a step may go out, with time added before a request if the last one was repeated. */
+  const dueAt = (step: Step) => {
+    const due = (from: number, asked: number) => {
+      const min = (step.minFromRequest ? asked : from) + step.minMs;
+      return doneAt === undefined ? Math.max(min, from + step.maxMs) : min;
+    };
+    const planned = due(settledAt, requestAt);
+    if (step.type !== "request" || repeatAt === undefined) return { planned, dueMs: planned };
+    const again = due(Math.max(settledAt, repeatAt), repeatAt);
+    return { planned, dueMs: Math.min(again, planned + roomMs) };
   };
 
   return {
@@ -287,13 +387,12 @@ export function partnerCues(scene: Fixture["scene"]) {
       const step = steps[next]!;
       // The caller greets Kate first. If it never does, its first line still goes out.
       if (!line && lastWordAt === undefined && elapsedMs < UNSPOKEN_MS) return undefined;
-      const from = line ? line.spokenAtMs! : (lastWordAt ?? 0);
-      const min = step.minFromRequest ? requestAt + step.minMs : from + step.minMs;
-      const due = doneAt === undefined ? Math.max(min, from + step.maxMs) : min;
-      if (elapsedMs < due) return undefined;
-      if (lastWordAt !== undefined && elapsedMs - lastWordAt < (step.quietMs ?? QUIET_MS))
-        return undefined;
+      if (!line) settledAt = lastWordAt ?? 0;
+      const { planned, dueMs } = dueAt(step);
+      if (elapsedMs < dueMs) return undefined;
+      if (lastWordAt !== undefined && elapsedMs - lastWordAt < quietNeeded(step)) return undefined;
 
+      roomMs -= dueMs - planned;
       next += 1;
       speaking = true;
       const { type, label, text } = step;
@@ -321,7 +420,7 @@ export function partnerCues(scene: Fixture["scene"]) {
         finished,
         lines,
         skipped,
-        unprompted,
+        unprompted: [...unprompted, ...sentence],
       });
     },
   };

@@ -24,6 +24,8 @@ const scene = {
   rightLabel: "Ship",
 };
 const DONE = "Great, that's done.";
+/** The harness's default --max-s. */
+const HARNESS_LIMIT_MS = 720_000;
 
 type Say = (prompt: PartnerPrompt) => Array<{ afterMs: number; text: string }>;
 const verbatim: Say = ({ text }) => [{ afterMs: 1_000, text }];
@@ -200,6 +202,187 @@ describe("what the caller really says", () => {
 
   test("still starts if the caller never says hello", () => {
     expect(play(verbatim, []).receipts.finished).toBeTrue();
+  });
+});
+
+/** Speaks `text` a word at a time, with a longer pause before each word named in `pauses`. */
+const spokenSlowly = (text: string, afterMs: number, pauses: Record<string, number> = {}) => {
+  let time = afterMs;
+  return text.split(" ").map((word) => {
+    time += pauses[word] ?? 200;
+    return { afterMs: time, text: ` ${word}` };
+  });
+};
+
+describe("a caller who talks between the lines", () => {
+  test("a pause inside a repeated request is not the end of it", () => {
+    const call = play((prompt) =>
+      prompt.label === "drawing"
+        ? [
+            ...verbatim(prompt),
+            ...spokenSlowly(prompt.text, 10_000, { and: 2_600, Then: 2_600, export: 2_600 }),
+          ]
+        : verbatim(prompt),
+    );
+    expect(call.error).toBeUndefined();
+    const progress = call.line("drawing.progress");
+    expect(call.receipts.unprompted.map(({ text }) => text).join("")).toContain(
+      call.line("drawing").text,
+    );
+    expect(progress.promptedAtMs[0]).toBeGreaterThan(call.receipts.unprompted.at(-1)!.atMs);
+    expect(progress).toMatchObject({ heard: progress.text, complete: true, attempt: 1 });
+  });
+
+  test("the end of earlier speech is not the status question", () => {
+    const tail = " and export a picture of it, both in the Drawings folder.";
+    const call = play((prompt) =>
+      prompt.label === "drawing.progress"
+        ? [
+            { afterMs: 300, text: tail },
+            { afterMs: 2_000, text: prompt.text },
+          ]
+        : verbatim(prompt),
+    );
+    const progress = call.line("drawing.progress");
+    expect(progress).toMatchObject({ heard: progress.text, complete: true, attempt: 1 });
+    expect(progress.spokenAtMs! - progress.promptedAtMs[0]!).toBe(2_000);
+    expect(progress.firstWordAtMs).toBe(progress.spokenAtMs);
+    expect(call.receipts.unprompted.map(({ text }) => text)).toContain(tail);
+  });
+
+  test.each([
+    "Yeah, sorry, one sec.",
+    "That's fine. Yeah, take your time.",
+    "Let me know how you get on.",
+    "How's",
+    "How far along",
+  ])("%p does not stand for a status question, which is asked once more", (reply) => {
+    const call = play((prompt) =>
+      prompt.type === "status" && prompt.attempt === 1
+        ? [{ afterMs: 1_000, text: reply }]
+        : verbatim(prompt),
+    );
+    expect(call.error).toBeUndefined();
+    const status = call.receipts.lines.filter(({ type }) => type === "status");
+    expect(status.map(({ attempt, complete }) => [attempt, complete])).toEqual(
+      status.map(() => [2, true]),
+    );
+    expect(call.endedAt).toBeLessThan(600_000);
+  });
+
+  test("a status question that is never asked is recorded as such, and the call goes on", () => {
+    const call = play((prompt) =>
+      prompt.type === "status" ? [{ afterMs: 1_000, text: "How's" }] : verbatim(prompt),
+    );
+    expect(call.receipts.finished).toBeTrue();
+    for (const line of call.receipts.lines.filter(({ type }) => type === "status"))
+      expect(line).toMatchObject({ attempt: 2, complete: false, spokenAtMs: null });
+    expect(call.gap("drawing", "reopen")).toBeGreaterThan(100);
+    expect(call.endedAt).toBeLessThan(600_000);
+  });
+
+  test("a caller who says nothing at all to a status line still fails the run", () => {
+    const call = play((prompt) => (prompt.type === "status" ? [] : verbatim(prompt)));
+    expect(String(call.error)).toContain('never said the "drawing.progress" line');
+  });
+
+  test("a status question is not asked again once the caller says Kate is done", () => {
+    const call = play((prompt) =>
+      prompt.label === "drawing.progress" ? [{ afterMs: 2_000, text: DONE }] : verbatim(prompt),
+    );
+    expect(call.line("drawing.progress")).toMatchObject({ attempt: 1, complete: false });
+    expect(call.receipts.skipped).toHaveLength(3);
+    expect(call.line("reopen").waitEndedBy).toBe("caller");
+  });
+
+  test("each status line counts only by its own question, however it opens", () => {
+    const { receipts } = play(verbatim);
+    const status = receipts.lines.filter(({ type }) => type === "status");
+    expect(new Set(status.map(({ text }) => text)).size).toBe(status.length);
+    for (const own of status)
+      for (const other of status) {
+        const call = play((prompt) =>
+          prompt.label === own.label && prompt.attempt === 1
+            ? [{ afterMs: 1_000, text: `Yeah, okay. ${other.text}` }]
+            : verbatim(prompt),
+        );
+        expect(call.line(own.label).attempt).toBe(own === other ? 1 : 2);
+      }
+  });
+
+  test("a cue that starts clipped still counts once it is said in full", () => {
+    const heard = "Thanks, I'm turning Computer Thanks. I'm turning Computer Use off.";
+    const call = play((prompt) =>
+      prompt.label === "switch-off" ? [{ afterMs: 1_000, text: heard }] : verbatim(prompt),
+    );
+    expect(call.line("switch-off")).toMatchObject({ attempt: 1, complete: true, heard });
+  });
+
+  test("a request the caller had to repeat in full gets its time again before the next one", () => {
+    const call = play((prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "move.correction" ? [{ afterMs: 30_000, text: prompt.text }] : []),
+    ]);
+    expect(call.gap("move.correction", "drawing")).toBe(99);
+    expect(call.line("move.correction").promptedAtMs).toHaveLength(1);
+  });
+
+  test("a repeat straight after a status question counts too", () => {
+    const call = play((prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "drawing.progress"
+        ? [
+            { afterMs: 1_500, text: ` ${DONE}` },
+            { afterMs: 2_000, text: ` ${play(verbatim).line("drawing").text}` },
+          ]
+        : []),
+    ]);
+    expect(call.receipts.skipped).toEqual([]);
+    expect(call.line("reopen").waitEndedBy).toBe("clock");
+  });
+
+  test("a done from before the repeat does not end the wait after it", () => {
+    const call = play((prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "move.correction"
+        ? [
+            { afterMs: 10_000, text: DONE },
+            { afterMs: 20_000, text: prompt.text },
+          ]
+        : []),
+    ]);
+    expect(call.line("drawing").waitEndedBy).toBe("clock");
+  });
+
+  test("answering with one name does not count as repeating the request", () => {
+    const call = play((prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "move.correction" ? [{ afterMs: 30_000, text: "To Ready." }] : []),
+    ]);
+    expect(call.gap("move.correction", "drawing")).toBe(70);
+  });
+
+  test("repeating every request and missing every question once still ends within the limit", () => {
+    const call = play((prompt) => [
+      ...(prompt.type === "status" && prompt.attempt === 1
+        ? [{ afterMs: 1_000, text: "One sec." }]
+        : verbatim(prompt)),
+      ...(prompt.type === "request" || prompt.type === "correction"
+        ? [{ afterMs: 35_000, text: prompt.text }]
+        : []),
+    ]);
+    expect(call.receipts.finished).toBeTrue();
+    expect(call.endedAt).toBeLessThan(HARNESS_LIMIT_MS);
+  });
+
+  test("stop and the correction do not wait for a sentence to end", () => {
+    const call = play((prompt) =>
+      prompt.label === "pending-move" || prompt.label === "move"
+        ? [{ afterMs: 1_000, text: prompt.text.slice(0, -1) }]
+        : verbatim(prompt),
+    );
+    expect(call.gap("pending-move", "stop")).toBeLessThan(1);
+    expect(call.gap("move", "move.correction")).toBe(3);
   });
 });
 
