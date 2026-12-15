@@ -102,8 +102,9 @@ export type SkyDesktopResult =
 export type SkyDesktop = {
   readonly tools: typeof skyDesktopTools;
   /**
-   * Runs one tool at a time, in call order. It never throws, and its results hold no service
-   * message, path or native id. `isCurrent` is asked again as each request is about to be written.
+   * Independent window lookups overlap. Captures share the service's single newest snapshot
+   * and inputs also share focus. Those operations commit in call order. The service rechecks
+   * `isCurrent` at each write. Results never include a service message, path or native id.
    */
   invoke(
     name: string,
@@ -193,7 +194,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   const session = randomUUID().slice(0, 8);
   const ended = new AbortController();
   let sequence = 0;
-  let queue: Promise<unknown> = Promise.resolve();
+  let written = Promise.resolve();
+  let captured = written;
+  let idle = written;
+  let listing = 0;
   /** The one observation an action may use. Every action takes it before any input. */
   let latest: Observed | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -202,8 +206,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   let known = new Set<number>();
 
   async function list(live: Live) {
+    const ticket = ++listing;
     const windows = await native.listWindows(live);
-    known = new Set(windows.map(({ windowId }) => windowId));
+    // A slow older reply must not replace the baseline used for the next input.
+    if (ticket === listing) known = new Set(windows.map(({ windowId }) => windowId));
     return windows;
   }
 
@@ -230,8 +236,14 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     throw new Error("cancelled");
   }
 
-  async function observe(args: SkyDesktopArguments<"desktop_observe">, live: Live) {
+  async function observe(
+    args: SkyDesktopArguments<"desktop_observe">,
+    live: Live,
+    previous: Promise<void>,
+  ) {
     const windows = await list(live);
+    await previous;
+    if (!isLive(live)) return cancelled(false);
     const found = choose(windows, args, selected);
     if ("code" in found)
       return refused(found.code, { windows: found.windows.slice(0, MAX_WINDOWS).map(describe) });
@@ -446,7 +458,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     };
   }
 
-  async function run(call: SkyDesktopCall, live: Live): Promise<SkyDesktopResult> {
+  async function run(
+    call: SkyDesktopCall,
+    live: Live,
+    previous: Promise<void>,
+  ): Promise<SkyDesktopResult> {
     if (!isLive(live)) return cancelled(false);
     try {
       switch (call.name) {
@@ -459,7 +475,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           };
         }
         case "desktop_observe":
-          return await observe(call.args, live);
+          return await observe(call.args, live, previous);
         case "desktop_activate_window":
         case "desktop_launch_app":
           return await bring(call, live);
@@ -483,8 +499,19 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         isCurrent,
         input,
       };
-      const result = queue.then(() => run(call, live));
-      queue = result;
+      const discovery = call.name === "desktop_list_windows" || call.name === "desktop_observe";
+      const previous = captured;
+      const result = (discovery ? written : idle).then(() => run(call, live, previous));
+      // Barriers hold no pixels. Even a failed lookup must wait for an earlier capture before
+      // the next capture can publish. An input and its readback exclude all other operations.
+      const done = result.then(() => {});
+      if (discovery) {
+        idle = Promise.all([idle, done]).then(() => {});
+        if (call.name === "desktop_observe")
+          captured = Promise.all([previous, done]).then(() => {});
+      } else {
+        written = captured = idle = done;
+      }
       return result;
     },
     isLatest: (id) => latest?.id === id,

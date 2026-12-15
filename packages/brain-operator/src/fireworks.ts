@@ -18,6 +18,7 @@ const fields = new Set([
   "max_tokens",
   "reasoning_effort",
 ]);
+const desktopFields = new Set([...fields, "parallel_tool_calls"]);
 
 /**
  * DeepSeek can put reasoning in ordinary content after a tool call, with only a closing tag.
@@ -87,6 +88,7 @@ export function fireworksRoute(
   );
   const fetchFor = (observation?: {
     image: boolean;
+    desktop?: boolean;
     validate: (body: Record<string, unknown>) => void;
     admit: () => boolean;
   }) =>
@@ -96,7 +98,7 @@ export function fireworksRoute(
         (await models.getAuth(FIREWORKS_PROVIDER, signal && { signal }))?.auth.apiKey,
       {
         label: "Fireworks",
-        fields,
+        fields: observation?.desktop ? desktopFields : fields,
         validate(body) {
           if (
             body.model !== FIREWORKS_BRAIN_MODEL ||
@@ -115,6 +117,7 @@ export function fireworksRoute(
           )
             throw new Error("Unexpected Fireworks Brain request");
           observation?.validate(body);
+          if (observation?.desktop) body.parallel_tool_calls = true;
         },
       },
       observation?.admit,

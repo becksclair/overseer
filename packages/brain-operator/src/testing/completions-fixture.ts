@@ -17,6 +17,7 @@ export type CompletionsRequest = {
   model: string | undefined;
   /** The wire value Pi mapped the chosen effort to. */
   reasoningEffort: string | undefined;
+  parallelToolCalls?: boolean;
   authorization: string | null;
   accept: string | null;
   contentType: string | null;
@@ -77,6 +78,9 @@ export function startCompletionsFixture() {
       requests.push({
         model: body.model,
         reasoningEffort: body.reasoning_effort,
+        ...(typeof body.parallel_tool_calls === "boolean" && {
+          parallelToolCalls: body.parallel_tool_calls,
+        }),
         authorization: req.headers.get("authorization"),
         accept: req.headers.get("accept"),
         contentType: req.headers.get("content-type"),

@@ -481,6 +481,7 @@ export class ObservationRun {
         signal,
         fetch: this.route.fetchFor({
           image: !!frame?.image,
+          desktop: !!desktop,
           validate: (body) => {
             this.#prefix = validateRequest(body, this.#names, this.#prefix, frame, !!this.#steps);
           },

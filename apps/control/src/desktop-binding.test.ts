@@ -109,7 +109,8 @@ test.each([
   [{ app: "null" }, "null"],
   [{ app: "all" }, "all"],
 ])("the Brain lists windows for %j", async (args, app) => {
-  const { calls, events, rows, text } = await setup("desktop_list_windows", args);
+  const { calls, events, rows, text, fixture } = await setup("desktop_list_windows", args);
+  expect(fixture.requests.map((request) => request.parallelToolCalls)).toEqual([true, true]);
   expect(calls).toEqual([{ name: "desktop_list_windows", args: { app } }]);
   expect(events.at(-1)?.kind).toBe("completed");
   expect(rows.filter(({ kind }) => kind === "failure")).toEqual([]);

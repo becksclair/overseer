@@ -259,6 +259,93 @@ async function until(condition: () => boolean) {
   throw new Error("Timed out");
 }
 
+describe("parallel Mac reads", () => {
+  test("window discovery overlaps, captures share the newest service snapshot, input waits", async () => {
+    const native = skyNative(service.socketPath, async () => undefined);
+    const paused = Promise.withResolvers<void>();
+    let pending = 0,
+      peak = 0,
+      captures = 0,
+      frames = 0,
+      inputs = 0;
+    const windows = native.listWindows;
+    const capture = native.capture;
+    desktop.dispose();
+    desktop = skyDesktop({
+      ...native,
+      async listWindows(live) {
+        pending++;
+        peak = Math.max(peak, pending);
+        try {
+          await paused.promise;
+          return await windows(live);
+        } finally {
+          pending--;
+        }
+      },
+      async capture(window, live) {
+        expect(captures++).toBe(0);
+        frames++;
+        try {
+          return await capture(window, live);
+        } finally {
+          captures--;
+        }
+      },
+    });
+    service.act = () => {
+      inputs++;
+    };
+    const reads = [
+      observe({ app: "Notes" }),
+      invoke("desktop_list_windows", {}),
+      invoke("desktop_list_windows", { app: "Notes" }),
+      observe({ app: "Notes" }),
+    ];
+    const action = invoke("desktop_launch_app", { bundle_id: "com.example.Notes" });
+    await Bun.sleep(15);
+    const first = [peak, frames, inputs];
+    paused.resolve();
+    const [before, list, scoped, after] = await Promise.all(reads);
+    await action;
+    expect(first).toEqual([4, 0, 0]);
+    expect(list).toMatchObject({ kind: "windows" });
+    expect(scoped).toMatchObject({ kind: "windows" });
+    expect(before).toHaveProperty("id");
+    expect(after).toHaveProperty("id");
+    expect(frames).toBeGreaterThanOrEqual(2);
+  });
+
+  test("a focus change is a barrier for the next read, even if an earlier read is slow", async () => {
+    const order: string[] = [];
+    const pending = Promise.withResolvers<void>();
+    const native = skyNative(service.socketPath, async () => undefined);
+    desktop.dispose();
+    desktop = skyDesktop({
+      ...native,
+      async listWindows(live) {
+        order.push("list");
+        if (order.length === 1) await pending.promise;
+        return native.listWindows(live);
+      },
+      async launch() {
+        order.push("launch");
+        return { kind: "refused", code: "MacosAppLaunchDisabled" } as const;
+      },
+    });
+    const batch = [
+      invoke("desktop_list_windows", {}),
+      invoke("desktop_launch_app", { bundle_id: "com.example.Notes" }),
+      invoke("desktop_list_windows", {}),
+    ];
+    await Bun.sleep(10);
+    expect(order).toEqual(["list"]);
+    pending.resolve();
+    await Promise.all(batch);
+    expect(order).toEqual(["list", "launch", "list"]);
+  });
+});
+
 describe("tools", () => {
   test("every tool has a closed object schema and reaches the driver", async () => {
     for (const { name, inputSchema } of desktop.tools) {
