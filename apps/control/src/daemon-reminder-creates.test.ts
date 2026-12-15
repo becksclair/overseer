@@ -172,6 +172,33 @@ test("deny, expiry and a lost owner create nothing", async () => {
   expect(routines()).toEqual([]);
 });
 
+test("a cancelled call withdraws its reminder, but an earlier answer keeps its receipt", async () => {
+  const { ledger, creates, routines, proposed } = open();
+  try {
+    const controller = new AbortController();
+    const wait = { signal: controller.signal, isCurrent: () => true };
+    const withdrawn = proposed().approvalId;
+    const waiting = creates.awaitDecision(withdrawn, wait);
+    controller.abort();
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    expect(creates.currentCard(scope, scope)).toBeNull();
+    expect(() => creates.respond(respond(withdrawn, "late"), current)).toThrow(/stale/);
+    expect(routines()).toEqual([]);
+
+    const answered = proposed().approvalId;
+    const confirm = respond(answered, "in-time");
+    creates.respond(confirm, current);
+    await creates.awaitDecision(answered, wait);
+    expect(creates.respond(confirm, current)).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    expect(routines()).toHaveLength(1);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("a card never outlives its reminder's time, and a time that passes creates nothing", () => {
   const { ledger, creates, clock, routines, proposed } = open();
   try {

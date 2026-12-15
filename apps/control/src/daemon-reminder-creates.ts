@@ -353,14 +353,17 @@ export class DaemonReminderCreates {
     }
   }
 
-  /** Waits for the owner's durable answer; a run that ends or loses its owner stops waiting. */
+  /** Waits for the owner's durable answer; a run that ends or loses its owner withdraws the card. */
   async awaitDecision(
     approvalId: string,
     { signal, isCurrent }: { signal?: AbortSignal; isCurrent: () => boolean },
   ): Promise<ReminderCreateDecision> {
     const inactive = { kind: "denied", reason: "Tool binding is no longer active" } as const;
     for (;;) {
-      if (signal?.aborted || !isCurrent()) return inactive;
+      if (signal?.aborted || !isCurrent()) {
+        this.withdraw(approvalId);
+        return inactive;
+      }
       const row = this.proposal(approvalId);
       if (!row || row.status === "superseded")
         return { kind: "denied", reason: "Reminder create is stale or unavailable" };
@@ -397,6 +400,15 @@ export class DaemonReminderCreates {
     )
       throw new Error("Reminder create is stale or unavailable");
     return this.receiptFor(command, row);
+  }
+
+  /** Closes an unanswered card for good. A claimed or settled answer keeps its result and receipt. */
+  private withdraw(approvalId: string): void {
+    this.database
+      .query(
+        "UPDATE daemon_reminder_creates SET status = 'superseded' WHERE approval_id = ? AND status = 'pending'",
+      )
+      .run(approvalId);
   }
 
   private receiptFor(command: DaemonApprovalCommand, row: CreateRow): CreateReceipt {

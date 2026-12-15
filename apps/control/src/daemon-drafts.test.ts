@@ -362,6 +362,26 @@ test("a draft whose model call ended is withdrawn, but a claimed send still sett
   }
 });
 
+test("an aborted call withdraws its draft while the task stays current", async () => {
+  const { transport, calls } = fixtureTransport();
+  const { ledger, drafts } = open(transport);
+  try {
+    const draft = proposed(drafts);
+    const controller = new AbortController();
+    const waiting = drafts.awaitDecision(draft.draftId, {
+      signal: controller.signal,
+      isCurrent: () => true,
+    });
+    controller.abort();
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    expect(drafts.currentCard(scope, scope)).toBeNull();
+    await expect(drafts.respond(send(draft, "send-aborted"), current)).rejects.toThrow(/stale/);
+    expect(calls).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("a send that never settles stops the model's wait, and its later result still lands", async () => {
   const held = Promise.withResolvers<void>();
   const { transport, calls } = fixtureTransport(async () => {

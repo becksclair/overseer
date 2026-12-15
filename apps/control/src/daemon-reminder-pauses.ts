@@ -406,7 +406,7 @@ class DaemonReminderChanges {
     }
   }
 
-  /** Waits for the owner's durable answer; a run that ends or loses its owner stops waiting. */
+  /** Waits for the owner's durable answer; a run that ends or loses its owner withdraws the card. */
   async awaitDecision(
     approvalId: string,
     action: ChangeAction,
@@ -414,7 +414,10 @@ class DaemonReminderChanges {
   ): Promise<ChangeDecision> {
     const inactive = { kind: "denied", reason: "Tool binding is no longer active" } as const;
     for (;;) {
-      if (signal?.aborted || !isCurrent()) return inactive;
+      if (signal?.aborted || !isCurrent()) {
+        this.withdraw(approvalId, action);
+        return inactive;
+      }
       const row = this.change(approvalId, action);
       if (!row || row.status === "superseded")
         return { kind: "denied", reason: `${LABEL[action]} is stale or unavailable` };
@@ -473,6 +476,16 @@ class DaemonReminderChanges {
     )
       return null;
     return reminder;
+  }
+
+  /** Closes an unanswered card for good. A claimed or settled answer keeps its result and receipt. */
+  private withdraw(approvalId: string, action: ChangeAction): void {
+    this.database
+      .query(
+        `UPDATE daemon_reminder_pauses SET status = 'superseded'
+          WHERE approval_id = ? AND action = ? AND status = 'pending'`,
+      )
+      .run(approvalId, action);
   }
 
   private receiptFor(command: DaemonApprovalCommand, row: ChangeRow): ChangeReceipt {

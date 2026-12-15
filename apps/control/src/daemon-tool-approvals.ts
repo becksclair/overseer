@@ -206,8 +206,8 @@ export class DaemonToolApprovals {
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
         return null;
-      const rule = this.watchRules.findRule(row.rule_id);
-      if (!rule || watchRuleHash(rule) !== row.rule_hash) return null;
+      const rule = this.boundRule(row);
+      if (!rule) return null;
       return {
         ...challenge(row, rule.name),
         state: "pending",
@@ -311,8 +311,8 @@ export class DaemonToolApprovals {
 
   /**
    * Wait for the owner's durable answer to a proposal. A decision recorded before the wait starts
-   * is reported at once; a run that ends or loses its owner stops waiting, and the scope checks in
-   * respond() keep anyone from answering for it afterwards.
+   * is reported at once. A run that ends or loses its owner, or a rule that no longer matches its
+   * card, withdraws an unanswered approval so nobody can answer it afterwards.
    */
   async awaitDecision(
     approvalId: string,
@@ -321,12 +321,17 @@ export class DaemonToolApprovals {
     const inactive = { kind: "denied", reason: "Tool binding is no longer active" } as const;
     for (;;) {
       // A run that ended or lost its owner gets no result; the owner's receipt stays on lookup.
-      if (signal?.aborted || !isCurrent()) return inactive;
+      if (signal?.aborted || !isCurrent()) {
+        this.withdraw(approvalId);
+        return inactive;
+      }
       const row = this.approval(approvalId);
       if (!row || row.status === "superseded")
         return { kind: "denied", reason: "Tool approval is stale or unavailable" };
       if (row.status !== "pending" && row.status !== "claimed")
         return { kind: "approval", approvalId, outcome: row.status };
+      if (row.status === "pending" && !this.boundRule(row) && this.withdraw(approvalId))
+        return { kind: "denied", reason: "The watch rule changed before the owner answered" };
       const remaining = row.expires_at - this.now();
       // respond() settles its claim synchronously, so a claim still held at expiry was left
       // unsettled by a failed reconciliation. It is reported, never retried.
@@ -360,6 +365,23 @@ export class DaemonToolApprovals {
     )
       throw new Error("Tool approval is stale or unavailable");
     return this.receiptFor(command, row);
+  }
+
+  /** The rule this approval was shown for, if it still exists unchanged. */
+  private boundRule(row: ApprovalRow): WatchRule | undefined {
+    const rule = this.watchRules.findRule(row.rule_id);
+    return rule && watchRuleHash(rule) === row.rule_hash ? rule : undefined;
+  }
+
+  /** Closes an unanswered card for good. A claimed or settled answer keeps its result and receipt. */
+  private withdraw(approvalId: string): boolean {
+    return (
+      this.database
+        .query(
+          "UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ? AND status = 'pending'",
+        )
+        .run(approvalId).changes === 1
+    );
   }
 
   private receiptFor(command: DaemonApprovalCommand, row: ApprovalRow): ApprovalReceipt {

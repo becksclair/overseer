@@ -412,6 +412,95 @@ test("a proposed removal waits for the owner's durable decision and reports it",
   }
 });
 
+test("a cancelled call withdraws its approval while the task stays current", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
+    const currentScope = () => originalScope;
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const rule = broker.addRule({ name: "Sample rule", action: "badge" });
+    const policy = new DaemonToolPolicy(ledger);
+    const user = policy.bind("user", currentScope);
+    const propose = () =>
+      approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id })).approvalId;
+
+    const cancelled = propose();
+    const controller = new AbortController();
+    const wait = { signal: controller.signal, isCurrent: () => true };
+    const waiting = policy.awaitDecision(cancelled, wait);
+    controller.abort();
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    expect(policy.currentCard(originalScope, originalScope)).toBeNull();
+    expect(() => policy.respond(response(cancelled, "too-late"), currentScope)).toThrow(/stale/);
+    expect(broker.listRules()).toEqual([rule]);
+
+    // A call cancelled before it starts waiting is withdrawn too, and a new call gets a new card.
+    const unawaited = propose();
+    expect(unawaited).not.toBe(cancelled);
+    await policy.awaitDecision(unawaited, wait);
+    expect(() => policy.respond(response(unawaited, "unawaited"), currentScope)).toThrow(/stale/);
+
+    // An answer that came first keeps its result and receipt.
+    const answered = propose();
+    const confirm = response(answered, "in-time");
+    policy.respond(confirm, currentScope);
+    expect(await policy.awaitDecision(answered, wait)).toMatchObject({ kind: "denied" });
+    expect(policy.respond(confirm, currentScope)).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    expect(policy.currentCard(originalScope, originalScope)).toMatchObject({ outcome: "removed" });
+  } finally {
+    ledger.close();
+  }
+});
+
+test("a rule that changes or disappears ends the wait without touching a claimed answer", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const currentScope = () => originalScope;
+    const store = new WatchRuleStore(ledger.database);
+    const broker = new WatchRulesBroker({ store });
+    const now = Date.now();
+    const policy = new DaemonToolPolicy(ledger, { now: () => now });
+    const user = policy.bind("user", currentScope);
+    const live = { isCurrent: () => true };
+    for (const replaced of [true, false]) {
+      const rule = broker.addRule({ name: "Sample rule", action: "badge" });
+      const { approvalId } = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
+      const waiting = policy.awaitDecision(approvalId, live);
+      store.removeRule(rule.id);
+      if (replaced) store.addRule({ ...rule, action: "nudge" });
+      // The clock is fixed, so only the rule can end this wait.
+      expect(await waiting).toEqual({
+        kind: "denied",
+        reason: "The watch rule changed before the owner answered",
+      });
+
+      store.removeRule(rule.id);
+      store.addRule(rule);
+      expect(() =>
+        policy.respond(response(approvalId, `restored-${replaced}`), currentScope),
+      ).toThrow(/stale/);
+      expect(broker.findRule(rule.id)).toEqual(rule);
+    }
+
+    const answeredRule = broker.addRule({ name: "Answered rule", action: "badge" });
+    const answered = approvalFrom(
+      user.invoke("remove_watch_rule", { ruleId: answeredRule.id }),
+    ).approvalId;
+    const confirm = response(answered, "answered");
+    policy.respond(confirm, currentScope);
+    expect(await policy.awaitDecision(answered, live)).toMatchObject({ outcome: "removed" });
+    expect(policy.lookup(confirm, originalScope)).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+  } finally {
+    ledger.close();
+  }
+});
+
 test("an approval is limited to the exact active owner, task, generation, connection and expiry", () => {
   const ledger = new Ledger(":memory:");
   try {
