@@ -176,7 +176,6 @@ function clockRehearsal(report: Record<string, unknown>, failures: Set<string>) 
     };
   });
   if (
-    report.ok !== true ||
     !tones.some((t) => t.side === "assistant") ||
     !tones.some((t) => t.side === "caller") ||
     tones.some((t) => !t.ok || !t.side || t.atMs === null || t.lateMs === null || !t.lengthMs)
@@ -415,7 +414,6 @@ export function buildDesktopTimeline(input: Input) {
       failures.add("review-outside-video");
   }
   const analysis = record(report.recordingAnalysis);
-  const responseDelaysMs = rows(analysis.responseDelaysMs).filter(metric);
   const groups = new Map<string, Control[]>();
   for (const event of events) {
     if (event.kind === "failure" || ["failed", "blocked", "mismatch"].includes(event.status ?? ""))
@@ -453,7 +451,11 @@ export function buildDesktopTimeline(input: Input) {
     failures.add("voice-error");
   for (const key of ["error", "recordingError", "audioClockError", "ledgerError", "imageDataFound"])
     if (report[key]) failures.add(key);
-  if (report.ok === false || rows(report.collectionErrors).length) failures.add("harness-failed");
+  if (
+    (rehearsal ? report.ok !== true : report.ok === false) ||
+    rows(report.collectionErrors).length
+  )
+    failures.add("harness-failed");
   if (report.recordingSource === "provider") failures.add("undated-provider-copy");
   if (rows(report.pageErrors).length || rows(record(report.lastSnapshot).errors).length)
     failures.add("page-errors");
@@ -496,7 +498,7 @@ export function buildDesktopTimeline(input: Input) {
     missing: [...missing],
     failures: [...failures],
     performance: {
-      responseDelaysMs,
+      responseDelaysMs: rehearsal ? [] : rows(analysis.responseDelaysMs).filter(metric),
       retries: events.filter((e) => e.kind === "retry").length,
       corrections: events.filter((e) => e.kind === "correction").length,
       usage: usage(events, input.daemonLog ?? ""),

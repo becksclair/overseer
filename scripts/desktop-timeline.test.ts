@@ -511,6 +511,20 @@ test("rehearsal reports only clock diagnostics, never a successful desktop QA ve
   expect(clean.rehearsal?.tones[1]?.lateMs).toBe(-10);
   expect(clean.missing).toEqual([]);
   expect(JSON.stringify(clean)).not.toContain(privateText);
+  const slow = buildDesktopTimeline({
+    ...trial,
+    report: {
+      ...rehearsal,
+      ok: false,
+      recordingError: "the caller's side ran slow",
+      recordingAnalysis: { ...rehearsal.recordingAnalysis, responseDelaysMs: [970, 1040] },
+    },
+    trace: "",
+  });
+  expect(slow.failures).toContain("recordingError");
+  expect(slow.failures).toContain("harness-failed");
+  expect(slow.failures).not.toContain("rehearsal-tones");
+  expect(slow.performance.responseDelaysMs).toEqual([]);
   const failed = buildDesktopTimeline({
     ...trial,
     trace: "",
