@@ -13,6 +13,7 @@
     "release:publish": "mkdir -p dist && lockf -k -t 0 dist/.publish.lock bun run scripts/publish-release.ts",
     "check": "bun run format:check && bun run lint && bun run typecheck && bun run test",
     "test": "bun test scripts spikes apps packages vendor",
+    "test:permissions": "bun test apps/control/src/permission-gate.test.ts apps/control/src/coding-approvals.test.ts apps/control/src/daemon-drafts.test.ts apps/control/src/daemon-tool-policy.test.ts packages/provider-openai/src/intent.test.ts packages/protocol/src/action-approval.test.ts packages/ui/src/action-approval-card.test.tsx",
     "verify:task-dispatch": "bun run scripts/verify-task-dispatch.ts",
     "smoke:offline-startup": "bun run scripts/smoke-offline-startup.ts",
     "format": "oxfmt -c .oxfmtrc.json .",

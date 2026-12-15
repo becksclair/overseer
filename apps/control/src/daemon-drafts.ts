@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { CommandEnvelope, DraftCard, DraftMessage } from "@overseer/protocol";
+import {
+  draftCardControlMessageSchema,
+  draftMessageSchema,
+  type CommandEnvelope,
+  type DraftCard,
+  type DraftMessage,
+} from "@overseer/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import {
   daemonToolScopeKey,
@@ -138,6 +144,20 @@ function revisionOf(row: DraftRow): DraftRevision {
   };
 }
 
+// Older revisions can have a matching hash while containing fields a current card cannot show.
+function reviewedCard(row: DraftRow, taskId: string) {
+  const message = messageOf(row);
+  if (draftRevisionHash(row.channel, message) !== row.revision_hash) return null;
+  const card = draftCardControlMessageSchema.shape.draft.safeParse({
+    state: "pending",
+    ...revisionOf(row),
+    taskId,
+    channel: row.channel,
+    ...message,
+  });
+  return card.success ? card.data : null;
+}
+
 export class DaemonDrafts {
   private readonly database: Database;
   /** Claims whose transport call is still running in this process, with when each began. */
@@ -159,6 +179,7 @@ export class DaemonDrafts {
   propose(scope: DaemonToolScope, message: DraftMessage): DraftRevision | "uncertain" {
     const transport = this.transport;
     if (!transport) throw new Error("No draft transport is configured");
+    message = draftMessageSchema.parse(message);
     return this.database
       .transaction((): DraftRevision | "uncertain" => {
         const key = daemonToolScopeKey(scope);
@@ -197,16 +218,7 @@ export class DaemonDrafts {
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
         return null;
-      return {
-        state: "pending",
-        draftId: row.draft_id,
-        revision: row.revision,
-        revisionHash: row.revision_hash,
-        taskId: scope.taskId,
-        channel: row.channel,
-        ...messageOf(row),
-        expiresAt: row.expires_at,
-      };
+      return this.transport?.channel === row.channel ? reviewedCard(row, scope.taskId) : null;
     }
     if (!row.receipt_state) return null;
     const generation = this.ledger.operatorGeneration(owner.sessionId);
@@ -243,18 +255,23 @@ export class DaemonDrafts {
         const base = this.revision(draftId, baseRevision);
         if (!base || base.scope_key !== key) throw new Error("Draft is stale or unavailable");
         if (base.response_command_id === command.commandId) return this.receiptFor(command, base);
-        if (base.status !== "pending" || base.revision_hash !== revisionHash)
+        if (
+          base.status !== "pending" ||
+          base.revision_hash !== revisionHash ||
+          base.channel !== this.transport?.channel ||
+          !reviewedCard(base, scope.taskId)
+        )
           throw new Error("Draft revision is stale");
         const now = this.now();
         if (base.expires_at <= now) throw new Error("Draft expired");
         if (this.ledger.commandResult(command))
           throw new Error("Draft command ID was already used");
 
-        const message: DraftMessage = {
+        const message = draftMessageSchema.parse({
           recipient: { name: base.recipient_name, address: base.recipient_address },
           ...(subject === undefined ? {} : { subject }),
           body,
-        };
+        });
         const hash = draftRevisionHash(base.channel, message);
         if (hash === base.revision_hash) throw new Error("Edit does not change the draft");
         this.supersede(base, command.commandId);
@@ -328,13 +345,16 @@ export class DaemonDrafts {
     }
     if (key !== admitted.scope_key) return settle("failed");
     if (action === "cancel") return settle("cancelled");
+    if (admitted.expires_at <= this.now()) return settle("failed");
     if (!this.transport || this.transport.channel !== admitted.channel) return settle("failed");
+    if (!command.taskId || !reviewedCard(admitted, command.taskId)) return settle("failed");
+    const message = messageOf(admitted);
 
     const claimKey = `${draftId}:${revision}`;
     this.sending.set(claimKey, this.now());
     try {
       const result = await this.transport.send(
-        { channel: admitted.channel, draftId, revision, ...messageOf(admitted) },
+        { channel: admitted.channel, draftId, revision, ...message },
         claimKey,
       );
       return result.status === "sent" ? settle("sent", result.messageRef) : settle("failed");

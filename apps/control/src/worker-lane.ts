@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { operatorUnavailableReason, type OperatorToolBinding } from "@overseer/operator-contract";
+import { codingInstructionSchema } from "@overseer/protocol";
 import {
   CodingTargetRejected,
   CodingThreadChanged,
@@ -9,6 +10,7 @@ import {
   type CodingWorkerTarget,
 } from "@overseer/t3-operator";
 import { z } from "zod";
+import type { CodingConsent } from "./coding-approvals.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
 import { handOffCodingJobs } from "./worker-jobs.ts";
@@ -32,7 +34,7 @@ type JobRow = {
 /** What a send attempt established. */
 type Delivery = "sent" | "unconfirmed" | "refused" | "unknown" | "stale";
 
-const text = z.string().trim().min(1).max(8_000);
+const text = codingInstructionSchema.trim();
 const jobIdSchema = z.uuid();
 const schemas = {
   delegate_coding: z.strictObject({ task: text }),
@@ -40,6 +42,11 @@ const schemas = {
   coding_steer: z.strictObject({ jobId: jobIdSchema, message: text }),
   coding_cancel: z.strictObject({ jobId: jobIdSchema }),
 };
+const mutation = z.discriminatedUnion("tool", [
+  z.object({ tool: z.literal("delegate_coding"), args: schemas.delegate_coding }),
+  z.object({ tool: z.literal("coding_steer"), args: schemas.coding_steer }),
+  z.object({ tool: z.literal("coding_cancel"), args: schemas.coding_cancel }),
+]);
 const descriptions = {
   delegate_coding:
     "Start a full-access T3 Code job in the owner's configured project. It can run commands and change files beyond the project. Delegate only the owner's requested work and respect existing permissions for external actions. Returns a job id for this conversation.",
@@ -67,12 +74,26 @@ class LaneClosed extends Error {}
 class StaleInstruction extends Error {}
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 
+// Preserve existing job identities when the owner leaves effort at the provider default.
+const jobNamespace = ({ namespace, reasoningEffort }: CodingWorkerBinding) =>
+  reasoningEffort === undefined ? namespace : JSON.stringify([namespace, reasoningEffort]);
+
+const jobTarget = (current: CodingWorkerBinding) => ({
+  namespace: jobNamespace(current),
+  project_id: current.projectId,
+  instance_id: current.instanceId,
+  model: current.model,
+});
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
-  job.stock_full_access === 1 &&
-  job.namespace === current.namespace &&
-  job.project_id === current.projectId &&
-  job.instance_id === current.instanceId &&
-  job.model === current.model;
+  job.stock_full_access === 1 && sameTarget(job, current);
+function sameTarget(expected: ReturnType<typeof jobTarget>, current: CodingWorkerBinding) {
+  return (
+    expected.namespace === jobNamespace(current) &&
+    expected.project_id === current.projectId &&
+    expected.instance_id === current.instanceId &&
+    expected.model === current.model
+  );
+}
 
 /** The owner opts in to one project and one provider instance and model, all or nothing. */
 export function codingWorkerTarget(
@@ -82,13 +103,26 @@ export function codingWorkerTarget(
   const projectId = environment.OVERSEER_CODING_PROJECT_ID?.trim();
   const instanceId = environment.OVERSEER_CODING_INSTANCE_ID?.trim();
   const model = environment.OVERSEER_CODING_MODEL?.trim();
-  if (projectId && instanceId && model) return { projectId, instanceId, model };
-  if (projectId || instanceId || model) onIncomplete();
+  const reasoningEffort = environment.OVERSEER_CODING_REASONING_EFFORT?.trim();
+  if (projectId && instanceId && model) {
+    if (reasoningEffort === undefined) return { projectId, instanceId, model };
+    if (reasoningEffort === "high") return { projectId, instanceId, model, reasoningEffort };
+  }
+  if (projectId || instanceId || model || reasoningEffort !== undefined) onIncomplete();
 }
 
 /** Without the opt-in, hand outstanding threads to the owner without contacting T3. */
 export function releaseCodingWorkers(ledger: Ledger): void {
   handOffCodingJobs(ledger.database);
+}
+
+function serialQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = tail.then(work);
+    tail = next.catch(() => {});
+    return next;
+  };
 }
 
 /** Each full-access job keeps its original binding. Reset stops the previous generation's jobs. */
@@ -107,13 +141,8 @@ export function createCodingWorkerLane(options: {
     call.finally(() => {
       if (disposed) throw new LaneClosed();
     });
-  let tail: Promise<unknown> = Promise.resolve();
   /** Host calls run one at a time, so a sweep never races a tool call on the same job. */
-  const serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = tail.then(work, work);
-    tail = next.catch(() => {});
-    return next;
-  };
+  const serial = serialQueue();
 
   const row = (jobId: string) =>
     database
@@ -226,9 +255,12 @@ export function createCodingWorkerLane(options: {
     return outcome;
   }
 
-  async function stop(job: JobRow): Promise<"stopped" | "stopping" | "manual"> {
+  async function stop(
+    job: JobRow,
+    verified?: CodingWorkerBinding,
+  ): Promise<"stopped" | "stopping" | "manual"> {
     discardPending(job, "cancelling");
-    const current = await binding();
+    const current = verified ?? (await binding());
     if (!current) return "stopping";
     if (current === "rejected" || !boundTo(job, current)) {
       unreachable(job);
@@ -305,7 +337,11 @@ export function createCodingWorkerLane(options: {
     },
 
     /** The caller offers this only to the desktop owner on a typed task. */
-    bind(expected: DaemonToolScope, isCurrentRun: () => boolean): OperatorToolBinding | undefined {
+    bind(
+      expected: DaemonToolScope,
+      isCurrentRun: () => boolean,
+      consent?: CodingConsent,
+    ): OperatorToolBinding | undefined {
       if (!offered) return;
       if (
         !offered.canSend &&
@@ -317,6 +353,11 @@ export function createCodingWorkerLane(options: {
       )
         return;
       const available = offered.canSend ? tools : managementTools;
+      const target = jobTarget(offered);
+      // Only decisions on this request wait for each other. Status, Reset and other
+      // sessions can still use the host while the owner is reading a card.
+      const review = serialQueue();
+      let firstAction = true;
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -326,28 +367,98 @@ export function createCodingWorkerLane(options: {
       };
       return {
         tools: available,
-        invoke: (name, args, call) =>
-          serial(() =>
-            run(name, args, call).catch((error: unknown) => {
-              if (error instanceof LaneClosed) return denied("Coding workers have shut down");
-              throw error;
-            }),
-          ),
+        async invoke(name, args, call) {
+          const sources = call.untrustedSources;
+          try {
+            if (name === "coding_status") return await serial(() => run(name, args, call));
+            if (!sources?.length) {
+              firstAction = false;
+              return await serial(() => run(name, args, call));
+            }
+            const action = mutation.safeParse({ tool: name, args });
+            if (!consent || !action.success || !available.some((tool) => tool.name === name))
+              return denied("Coding request is unavailable");
+            return await review(async () => {
+              // Validate the owner, job and actual destination before involving Decisions or
+              // showing any card. Leave the serial queue free for Reset while awaiting consent.
+              const current = await serial(async () => {
+                if (disposed || call.signal?.aborted || !isCurrentRun()) return;
+                const job = "jobId" in action.data.args ? owned(action.data.args.jobId) : undefined;
+                if (
+                  name === "coding_cancel" &&
+                  job &&
+                  job.state !== "open" &&
+                  job.state !== "launching"
+                )
+                  return job.state === "cancelling" ? "stopping" : job.state;
+                if (name !== "delegate_coding" && (!job?.thread_id || job.state !== "open")) return;
+                const live = await binding();
+                if (
+                  !live ||
+                  live === "rejected" ||
+                  !sameTarget(target, live) ||
+                  (!live.canSend && name !== "coding_cancel") ||
+                  (job && !boundTo(job, live))
+                )
+                  return;
+                return live;
+              });
+              if (!current) return denied("Coding action was not authorized");
+              if (typeof current === "string") return { kind: "result", status: current };
+              const mayClassify = firstAction;
+              firstAction = false;
+              if (
+                !(await consent(action.data, current, {
+                  sources,
+                  mayClassify,
+                  signal: call.signal,
+                }))
+              )
+                return denied("Coding action was not authorized");
+              // Use the parsed snapshot that was shown, never a caller's mutable argument object.
+              return await serial(() => run(name, action.data.args, call));
+            });
+          } catch (error) {
+            if (error instanceof LaneClosed) return denied("Coding workers have shut down");
+            throw error;
+          }
+        },
       };
       async function run(
         name: string,
         args: unknown,
-        { toolCallId, signal }: { toolCallId: string; signal?: AbortSignal },
+        { toolCallId, signal, untrustedSources }: Parameters<OperatorToolBinding["invoke"]>[2],
       ) {
         const active = () => !disposed && !signal?.aborted && isCurrentRun();
         if (!active() || !available.some((tool) => tool.name === name))
           return denied("Tool binding is no longer active");
+        // Consent can take minutes. Refuse a stale destination before a steer or
+        // stop can change the stored job, including any pending instruction.
+        let verified: CodingWorkerBinding | undefined;
+        if (untrustedSources?.length && (name === "coding_steer" || name === "coding_cancel")) {
+          const current = await binding();
+          if (
+            !current ||
+            current === "rejected" ||
+            !sameTarget(target, current) ||
+            (name === "coding_steer" && !current.canSend) ||
+            !active()
+          )
+            return denied("Coding action is no longer available");
+          verified = current;
+        }
         switch (name) {
           case "delegate_coding": {
             const input = schemas.delegate_coding.safeParse(args);
             if (!input.success) return denied("Invalid coding request");
             const current = await binding();
-            if (!current || current === "rejected" || !current.canSend || !active())
+            if (
+              !current ||
+              current === "rejected" ||
+              !current.canSend ||
+              !sameTarget(target, current) ||
+              !active()
+            )
               return denied("Coding workers are unavailable");
             const jobId = randomUUID();
             const launchId = `overseer-worker:${jobId}`;
@@ -362,7 +473,7 @@ export function createCodingWorkerLane(options: {
                 jobId,
                 expected.sessionId,
                 expected.threadGeneration,
-                current.namespace,
+                jobNamespace(current),
                 current.projectId,
                 current.instanceId,
                 current.model,
@@ -467,7 +578,7 @@ export function createCodingWorkerLane(options: {
             if (!job || job.state === "launching") return denied("No such coding job");
             if (job.state === "stopped" || job.state === "manual")
               return { kind: "result", status: job.state };
-            return { kind: "result", status: await stop(job) };
+            return { kind: "result", status: await stop(job, verified) };
           }
         }
         return denied("Unknown tool");

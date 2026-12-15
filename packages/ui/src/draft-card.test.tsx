@@ -1,0 +1,57 @@
+import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { DraftCard, parseDraftEdit } from "./draft-card.tsx";
+
+const pending = {
+  state: "pending" as const,
+  draftId: "daemon:draft:fixture",
+  taskId: "task",
+  revision: 1,
+  revisionHash: "a".repeat(64),
+  expiresAt: Date.now() + 60_000,
+  recipient: { name: "ليلى  王", address: "+1  555 010 1234" },
+  channel: "Team  chat",
+  body: "First  line\n\n  <second> & last",
+};
+const actions = { edit: async () => {}, respond: async () => {} };
+
+test("only clearing the subject removes it and invalid edits never become shorter messages", () => {
+  const body = "  First\r\n\tLast  ";
+  expect(parseDraftEdit("", body).data).toEqual({ body });
+  expect(parseDraftEdit("Gate  B", body).data).toEqual({ subject: "Gate  B", body });
+  for (const subject of ["  ", "Gate\nB", "a".repeat(501)]) {
+    expect(parseDraftEdit(subject, body).success).toBe(false);
+  }
+  expect(parseDraftEdit("", "a".repeat(20_001)).success).toBe(false);
+});
+
+test("the name, address and channel have separate, verbatim fields even without a subject", () => {
+  const html = renderToStaticMarkup(<DraftCard draft={pending} actions={actions} />);
+  expect(html).toContain(
+    '<dt>To</dt><dd class="action-approval-card__verbatim" dir="auto">ليلى  王</dd>',
+  );
+  expect(html).toContain(
+    '<dt>Address</dt><dd class="action-approval-card__verbatim" dir="auto"><code>+1  555 010 1234</code></dd>',
+  );
+  expect(html).toContain(
+    '<dt>Channel</dt><dd class="action-approval-card__verbatim" dir="auto">Team  chat</dd>',
+  );
+  expect(html).not.toContain("Subject");
+  expect(html).toContain("First  line\n\n  &lt;second&gt; &amp; last");
+});
+
+test("the revised subject and whole multiline body appear as text alongside fresh actions", () => {
+  const draft = {
+    ...pending,
+    revision: 2,
+    revisionHash: "b".repeat(64),
+    subject: "Gate  B",
+    body: "  👩‍⚕️\n\t" + "語".repeat(1000) + "\n",
+  };
+  const html = renderToStaticMarkup(<DraftCard draft={draft} actions={actions} />);
+  expect(html).toContain(
+    '<dt>Subject</dt><dd class="action-approval-card__verbatim" dir="auto">Gate  B</dd>',
+  );
+  expect(html).toContain(`<p class="draft-card__body" dir="auto">${draft.body}</p>`);
+  for (const action of ["Send", "Edit", "Cancel"]) expect(html).toContain(`>${action}</button>`);
+});

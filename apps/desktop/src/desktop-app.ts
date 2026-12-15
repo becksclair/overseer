@@ -220,6 +220,11 @@ const DAEMON_LOOKUP_COPY = [
     "Reminder move",
     "Could not verify whether the reminder was moved. Check your reminders before asking again.",
   ],
+  [
+    "daemon:coding:",
+    "Coding approval",
+    "Could not verify the coding approval decision. Check your coding jobs before trying again.",
+  ],
 ] as const;
 const reminderMoveCard = mountReminderMoveCard(element("#reminder-move-root"), respondToApproval);
 const draftCard = mountDraftCard(element("#draft-card-root"), {

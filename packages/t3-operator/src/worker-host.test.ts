@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
 import { T3McpError } from "./mcp-client.ts";
-import { CodingThreadChanged, codingWorkerHost } from "./worker-host.ts";
+import { CodingThreadChanged, codingWorkerHost, type CodingWorkerTarget } from "./worker-host.ts";
 
-const target = { projectId: "project-synthetic", instanceId: "claude", model: "claude-model" };
+const target = {
+  projectId: "project-synthetic",
+  instanceId: "claudeAgent",
+  model: "claude-haiku-5-5",
+};
 const namespace = "stock-full-access:connection-a";
 const modelSelection = { instanceId: target.instanceId, model: target.model };
 const modes = { runtimeMode: "full-access", interactionMode: "default" };
@@ -43,7 +47,7 @@ const stop = { threadId, runId: "run-1", status: "interrupt_requested" };
 const check = { tool: "t3_thread_read", args: { threadId, limit: 1 } };
 
 /** Script stock MCP replies in call order, including lost responses. */
-function fakeT3(replies: unknown[], connection = namespace) {
+function fakeT3(replies: unknown[], connection = namespace, worker: CodingWorkerTarget = target) {
   const calls: { tool: string; args: Record<string, unknown> }[] = [];
   const client = {
     async call<T>(tool: string, args: Record<string, unknown>): Promise<T> {
@@ -54,8 +58,140 @@ function fakeT3(replies: unknown[], connection = namespace) {
       return reply as T;
     },
   };
-  return { host: codingWorkerHost(client, target, connection), calls };
+  return { host: codingWorkerHost(client, worker, connection), calls };
 }
+
+const astra = {
+  projectId: target.projectId,
+  instanceId: "codex",
+  model: "gpt-6.3-astra",
+  reasoningEffort: "high",
+} as const;
+const high = { id: "reasoningEffort", value: "high" };
+const standard = { id: "serviceTier", value: "default" };
+const effortOption = { id: high.id, values: ["medium", "high"], default: "medium" };
+const tierOption = { id: standard.id, values: ["default", "priority"], default: "priority" };
+const catalog = (options: unknown) => ({
+  ...modes,
+  providers: [
+    {
+      ...provider,
+      providerInstanceId: astra.instanceId,
+      models: [
+        { id: astra.model, options },
+        { id: "other", options: [effortOption] },
+      ],
+    },
+  ],
+});
+const astraSelection = {
+  instanceId: astra.instanceId,
+  model: astra.model,
+  options: [high, standard],
+};
+const astraThread = {
+  thread: { ...thread, providerInstanceId: astra.instanceId, model: astra.model },
+};
+const configuration = { threadId, ...modes, modelSelection: astraSelection };
+const configureRead = { tool: "t3_thread_configure", args: { threadId } };
+const fakeAstra = (replies: unknown[]) => fakeT3(replies, namespace, astra);
+
+test("Astra requires exact reasoning support on the selected model before launch", async () => {
+  for (const options of [
+    undefined,
+    [],
+    [{ id: "effort", values: ["high"] }],
+    [{ id: high.id, values: ["xhigh", "HIGH"], default: "high" }],
+    [{ id: high.id, values: "high" }],
+    [effortOption, { id: high.id, values: ["medium"] }],
+  ]) {
+    const { host, calls } = fakeAstra([catalog(options)]);
+    expect(await host.binding()).toMatchObject({ canSend: false });
+    await expect(host.launch("id", "job")).rejects.toMatchObject({ kind: "definite" });
+    await expect(host.send(threadId, "Task", "id")).rejects.toMatchObject({ kind: "definite" });
+    expect(calls.map(({ tool }) => tool)).toEqual(["orchestrator_capabilities"]);
+  }
+});
+
+test("Astra launches at high with the default tier when advertised and checks the effective selection", async () => {
+  for (const tier of [true, false]) {
+    const expected = { ...astraSelection, options: tier ? [high, standard] : [high] };
+    const config = { ...configuration, modelSelection: expected };
+    const { host, calls } = fakeAstra([
+      catalog(tier ? [effortOption, tierOption] : [effortOption]),
+      { ...receipt, modelSelection: expected },
+      astraThread,
+      config,
+      astraThread,
+      config,
+      ack,
+    ]);
+    expect(await host.binding()).toMatchObject({ ...astra, canSend: true });
+    expect(await host.launch("id", "Job")).toBe(threadId);
+    await host.send(threadId, "Run lint", "send");
+    expect(calls[1]?.tool).toBe("t3_thread_launch");
+    expect(calls[1]?.args.modelSelection).toEqual(expected);
+    expect(calls.slice(2, 6)).toEqual([check, configureRead, check, configureRead]);
+    expect(calls[6]?.tool).toBe("t3_thread_send");
+  }
+});
+
+test("missing or changed worker options invalidate both the receipt and later thread checks", async () => {
+  for (const options of [
+    null,
+    [standard],
+    [high],
+    [high, { ...standard, value: "priority" }],
+    [{ ...high, value: "medium" }, standard],
+    [high, { ...high, value: "medium" }, standard],
+  ]) {
+    const changed = { ...astraSelection, options };
+    const read = [astraThread, { ...configuration, modelSelection: changed }];
+    const { host, calls } = fakeAstra([
+      catalog([effortOption, tierOption]),
+      { ...receipt, modelSelection: changed },
+      { ...receipt, modelSelection: astraSelection },
+      ...read,
+      ...read,
+      ...read,
+      ...read,
+    ]);
+    await host.binding();
+    await expect(host.launch("1", "Job")).rejects.toMatchObject({ kind: "definite" });
+    expect(calls).toHaveLength(2);
+    await expect(host.launch("2", "Job")).rejects.toBeInstanceOf(CodingThreadChanged);
+    await expect(host.read(threadId)).rejects.toBeInstanceOf(CodingThreadChanged);
+    await expect(host.send(threadId, "Run lint", "send")).rejects.toBeInstanceOf(
+      CodingThreadChanged,
+    );
+    await expect(host.interrupt(threadId, "cancel")).rejects.toBeInstanceOf(CodingThreadChanged);
+    expect(
+      calls.slice(3).every(({ tool }) => tool === check.tool || tool === configureRead.tool),
+    ).toBe(true);
+  }
+});
+
+test("offline jobs still check effort and a lost preflight remains retryable", async () => {
+  const { host, calls } = fakeAstra([
+    catalog([]),
+    astraThread,
+    configuration,
+    astraThread,
+    { ...configuration, threadId: "other" },
+    catalog([effortOption]),
+    astraThread,
+    new T3McpError("Timeout", "ambiguous"),
+  ]);
+  expect(await host.binding()).toMatchObject({ canSend: false });
+  expect((await host.read(threadId)).status).toBe("idle");
+  await expect(host.interrupt(threadId, "cancel")).rejects.toBeInstanceOf(CodingThreadChanged);
+  expect(await host.binding()).toMatchObject({ canSend: true });
+  await expect(host.send(threadId, "Task", "id")).rejects.toMatchObject({
+    kind: "definite",
+    code: "unreachable",
+  });
+  expect(calls.at(-1)).toEqual(configureRead);
+});
 
 test("binding uses the caller's connection identity and the advertised instance, model and modes", async () => {
   const { host, calls } = fakeT3([capabilities]);
@@ -107,14 +243,17 @@ test("a truncated catalog triggers one search, still requiring an exact match on
   ).toBeUndefined();
 });
 
-test("launch requests an idle full-access thread and verifies the modes on the read", async () => {
+test("Haiku launches idle with full access and no added options or configuration reads", async () => {
   for (const options of [undefined, null, [], [{ id: "fastMode", value: false }]]) {
     const { host, calls } = fakeT3([
+      capabilities,
       { ...receipt, modelSelection: { ...modelSelection, options } },
       { thread },
     ]);
+    expect(await host.binding()).toMatchObject({ canSend: true });
     expect(await host.launch("overseer-worker:job", "Overseer coding job")).toBe(threadId);
     expect(calls).toEqual([
+      { tool: "orchestrator_capabilities", args: {} },
       {
         tool: "t3_thread_launch",
         args: {

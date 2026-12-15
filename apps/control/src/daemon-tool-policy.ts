@@ -78,6 +78,7 @@ const removeWatchRule = {
   risk: "local-state",
   requiresApproval: true,
   inputSchema: z.strictObject({ ruleId: z.uuid() }),
+  validateRawArguments: true,
 } as const;
 
 export const daemonPolicyToolNames: readonly string[] = [

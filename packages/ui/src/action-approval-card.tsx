@@ -1,10 +1,11 @@
-import type { ActionApproval } from "@overseer/protocol";
-import { useEffect, useRef, useState } from "react";
+import type { ActionApproval, CodingApproval } from "@overseer/protocol";
+import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
 
 type PendingApproval = Extract<ActionApproval, { state: "pending" }>;
-type Decision = "approve" | "deny";
+type ApprovalDecision = "approve" | "deny";
+type ApprovalDecisionState = { busy: boolean; expired: boolean; error: string };
 
 const outcomeText: Record<Extract<ActionApproval, { state: "resolved" }>["outcome"], string> = {
   removed: "Watch rule removed.",
@@ -14,18 +15,89 @@ const outcomeText: Record<Extract<ActionApproval, { state: "resolved" }>["outcom
   indeterminate: "Removal outcome unknown. Check the watch rules before trying again.",
 };
 
-function ActionApprovalCard({
+const codingCopy: Record<CodingApproval["tool"], { heading: string; scope: string }> = {
+  delegate_coding: {
+    heading: "Start coding job",
+    scope:
+      "T3 runs this job with full access. The shell and configured connectors can read and change files outside this project.",
+  },
+  coding_steer: {
+    heading: "Send coding follow-up",
+    scope:
+      "Sends this message once to the full-access T3 job. Its shell and configured connectors can change files outside this project.",
+  },
+  coding_cancel: {
+    heading: "Cancel coding job",
+    scope:
+      "Asks T3 to stop this full-access job. The shell and configured connectors may keep working until T3 confirms the stop.",
+  },
+};
+
+function codingPayload(approval: CodingApproval): { label: string; text: string } | undefined {
+  switch (approval.tool) {
+    case "delegate_coding":
+      return { label: "Instruction", text: approval.args.task };
+    case "coding_steer":
+      return { label: "Message", text: approval.args.message };
+    case "coding_cancel":
+      return undefined;
+  }
+}
+
+function isLongPayload(text: string): boolean {
+  return text.length > 320 || text.split("\n").length > 6;
+}
+
+function ApprovalActions({
+  state,
+  onDecide,
+}: {
+  state: ApprovalDecisionState;
+  onDecide: (decision: ApprovalDecision) => void;
+}) {
+  return (
+    <>
+      {state.error && <p role="alert">{state.error}</p>}
+      {state.expired && !state.busy ? (
+        <p role="status">Approval expired.</p>
+      ) : (
+        <div className="action-approval-card__actions">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={state.busy}
+            onClick={() => onDecide("deny")}
+          >
+            Deny
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={state.busy}
+            onClick={() => onDecide("approve")}
+          >
+            Allow once
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function ActionApprovalCard({
   approval,
   respond,
 }: {
   approval: ActionApproval;
-  respond: (approval: PendingApproval, decision: Decision) => Promise<void>;
+  respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
 }) {
-  const [expired, setExpired] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const payloadId = useId();
+  const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
+  const [expired, setExpired] = useState(() => expiresAt !== undefined && expiresAt <= Date.now());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const submitting = useRef(false);
-  const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
 
   useEffect(() => {
     if (expiresAt === undefined) return;
@@ -33,7 +105,7 @@ function ActionApprovalCard({
     return () => clearTimeout(timer);
   }, [expiresAt]);
 
-  async function decide(decision: Decision) {
+  async function decide(decision: ApprovalDecision) {
     if (approval.state !== "pending" || submitting.current || Date.now() >= approval.expiresAt)
       return;
     submitting.current = true;
@@ -41,70 +113,128 @@ function ActionApprovalCard({
     setError("");
     try {
       await respond(approval, decision);
-      // The daemon's next projection supplies the durable outcome.
+      // A receipt keeps the buttons locked until the daemon resolves or clears the card.
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "The decision could not be confirmed.");
       submitting.current = false;
       setBusy(false);
+      setError(failure instanceof Error ? failure.message : "The decision could not be confirmed.");
     }
   }
 
-  return (
-    <section className="action-approval-card" aria-label="Remove watch rule" aria-live="polite">
-      <h2>Remove watch rule</h2>
-      <dl>
-        {approval.state === "pending" && (
+  const actions = <ApprovalActions state={{ busy, expired, error }} onDecide={decide} />;
+
+  if (approval.tool === "remove_watch_rule") {
+    return (
+      <section className="action-approval-card" aria-label="Remove watch rule" aria-live="polite">
+        <h2>Remove watch rule</h2>
+        <dl>
+          {approval.state === "pending" && (
+            <>
+              <dt>Rule</dt>
+              <dd>{approval.ruleName}</dd>
+            </>
+          )}
+          <dt>Rule ID</dt>
+          <dd>
+            <code>{approval.args.ruleId}</code>
+          </dd>
+          <dt>Tool</dt>
+          <dd>
+            <code>{approval.tool}</code>
+          </dd>
+        </dl>
+        {approval.state === "resolved" ? (
+          <p role="status">{outcomeText[approval.outcome]}</p>
+        ) : (
           <>
-            <dt>Rule</dt>
-            <dd>{approval.ruleName}</dd>
+            <p>{approval.reason}</p>
+            {actions}
           </>
         )}
-        <dt>Rule ID</dt>
-        <dd>
-          <code>{approval.args.ruleId}</code>
-        </dd>
+      </section>
+    );
+  }
+
+  const copy = codingCopy[approval.tool];
+  const payload = codingPayload(approval);
+  const longPayload = payload ? isLongPayload(payload.text) : false;
+
+  return (
+    <section
+      className="action-approval-card action-approval-card--coding"
+      aria-label={copy.heading}
+      aria-live="polite"
+    >
+      <h2>{copy.heading}</h2>
+      <dl>
         <dt>Tool</dt>
         <dd>
           <code>{approval.tool}</code>
         </dd>
+        <dt>Project</dt>
+        <dd>
+          <code>{approval.target.projectId}</code>
+        </dd>
+        <dt>Model</dt>
+        <dd>
+          <code>{approval.target.model}</code>{" "}
+          <span className="action-approval-card__meta">({approval.target.instanceId})</span>
+        </dd>
+        {approval.target.reasoningEffort && (
+          <>
+            <dt>Effort</dt>
+            <dd>
+              <code>{approval.target.reasoningEffort}</code>
+            </dd>
+          </>
+        )}
+        {"jobId" in approval.args && (
+          <>
+            <dt>Job ID</dt>
+            <dd>
+              <code>{approval.args.jobId}</code>
+            </dd>
+          </>
+        )}
+        <dt>Reason</dt>
+        <dd className="action-approval-card__verbatim">{approval.reason}</dd>
       </dl>
-      {approval.state === "resolved" ? (
-        <p role="status">{outcomeText[approval.outcome]}</p>
-      ) : (
-        <>
-          <p>{approval.reason}</p>
-          {error && <p role="alert">{error}</p>}
-          {expired ? (
-            <p role="status">Approval expired.</p>
-          ) : (
-            <div className="action-approval-card__actions">
+      {payload && (
+        <div className="action-approval-card__payload-group">
+          <div className="action-approval-card__payload-header">
+            <span className="action-approval-card__payload-label">{payload.label}</span>
+            {longPayload && (
               <Button
                 type="button"
-                variant="outline"
-                disabled={busy}
-                onClick={() => void decide("deny")}
+                variant="ghost"
+                size="sm"
+                aria-expanded={expanded}
+                aria-controls={payloadId}
+                onClick={() => setExpanded((current) => !current)}
               >
-                Deny
+                {expanded ? "Collapse" : "Expand"}
               </Button>
-              <Button
-                type="button"
-                variant="destructive"
-                disabled={busy}
-                onClick={() => void decide("approve")}
-              >
-                Allow once
-              </Button>
-            </div>
-          )}
-        </>
+            )}
+          </div>
+          <pre
+            id={payloadId}
+            className={`action-approval-card__payload${expanded ? " action-approval-card__payload--expanded" : ""}`}
+            aria-label={payload.label}
+            tabIndex={0}
+          >
+            {payload.text}
+          </pre>
+        </div>
       )}
+      <p className="action-approval-card__scope">{copy.scope}</p>
+      {actions}
     </section>
   );
 }
 
 export function mountActionApprovalCard(
   host: HTMLElement,
-  respond: (approval: PendingApproval, decision: Decision) => Promise<void>,
+  respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>,
 ) {
   const root = createRoot(host);
   let approval: ActionApproval | null = null;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { DaemonApprovalCommand, DaemonToolScope } from "./daemon-tool-approvals.ts";
-import { DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
+import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -292,6 +292,53 @@ test("deny, expiry and a lost owner leave the reminder as it was", async () => {
   }
 });
 
+test("a cancelled call withdraws its pause or move, but an earlier answer keeps its receipt", async () => {
+  const { ledger, pauses, clock, daily, row } = open();
+  try {
+    const moves = new DaemonReminderMoves(ledger, () => clock.now);
+    const recurring = daily();
+    const once = ledger.reminders.create(
+      { title: "One-off", dueAt: new Date(DUE).toISOString(), timezone: "Europe/Madrid" },
+      clock.now,
+    ).reminder.id;
+    const cancelled = AbortSignal.abort();
+    for (const { changes, id, propose } of [
+      { changes: pauses, id: recurring, propose: () => pauses.propose(scope, recurring) },
+      { changes: moves, id: once, propose: () => moves.propose(scope, once, DUE + MINUTE) },
+    ]) {
+      const offered = () => {
+        const proposal = propose();
+        if (typeof proposal === "string") throw new Error(`Expected a proposal, got ${proposal}`);
+        return proposal.approvalId;
+      };
+      const before = row(id);
+      const withdrawn = offered();
+      const controller = new AbortController();
+      const waiting = changes.awaitDecision(withdrawn, {
+        signal: controller.signal,
+        isCurrent: () => true,
+      });
+      controller.abort();
+      expect(await waiting).toMatchObject({ kind: "denied" });
+      expect(changes.currentCard(scope, scope)).toBeNull();
+      expect(() => changes.respond(respond(withdrawn, `late-${id}`), current)).toThrow(/stale/);
+      expect(row(id)).toEqual(before);
+
+      const answered = offered();
+      const confirm = respond(answered, `in-time-${id}`);
+      changes.respond(confirm, current);
+      await changes.awaitDecision(answered, { signal: cancelled, isCurrent: () => true });
+      expect(changes.respond(confirm, current)).toMatchObject({
+        duplicate: true,
+        outcome: { status: "succeeded" },
+      });
+      expect(row(id).revision).toBe(before.revision + 1);
+    }
+  } finally {
+    ledger.close();
+  }
+});
+
 test("schema 46 adds the pause table to an existing ledger and keeps its reminders", () => {
   const directory = mkdtempSync(join(tmpdir(), "overseer-reminder-pause-"));
   const path = join(directory, "ledger.sqlite");
@@ -303,7 +350,7 @@ test("schema 46 adds the pause table to an existing ledger and keeps its reminde
   const upgraded = open(path);
   try {
     expect(upgraded.ledger.database.query("PRAGMA user_version").get()).toEqual({
-      user_version: 53,
+      user_version: 54,
     });
     expect(upgraded.row(id).next_due_at).toBe(DUE);
     const pause = upgraded.proposed(id);

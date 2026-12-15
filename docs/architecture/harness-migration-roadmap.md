@@ -52,7 +52,9 @@ The [desktop Brain coding tools](../../README.md#delegate-coding-to-stock-t3) us
 
 **Stock T3 check, 2026-12-15.** A compiled helper with a loopback Brain delegated a disposable file edit to Claude Haiku 5.5 on stock T3. The live thread reported `full-access`. After the helper restarted, the same job returned the file's random stamp as untrusted text with one run on record. A follow-up ran in the same thread. Cancellation ended it, and the ledger had no pending send. This checks the coding handoff. Comparing live foreground models remains open.
 
-Brain does not offer `codex_lookup`, since no enforced read-only connector boundary exists yet. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts, executable hooks and the full injection test suite. Only scoped policy tests cover that last gate.
+**Permissions and injection check, 2026-12-15.** The [19 sandbox cases](../../apps/control/src/permission-gate.test.ts) exercise Brain fencing, daemon policy, immutable approvals and bounded Decisions checks using synthetic content and local sinks. The [coding tests](../../apps/control/src/coding-approvals.test.ts) cover one-use decisions, parallel actions, changing targets and unavailable judges. Run `bun run test:permissions` locally. The Mac guest exercised approved start, denied follow-up, approved cancellation and an edited draft in both themes. The live Decisions sample returned a low-confidence match on the exact request and requested confirmation on an unrelated one. Both required a card. The daemon now handles that mismatch locally. Silent approval was tested with a fixture.
+
+Brain does not offer `codex_lookup`, since no enforced read-only connector boundary exists yet. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts and executable hooks. Production draft delivery has no transport yet. Voice approval remains blocked on the [correlated readback and consent evidence](../adr/0003-tool-plane-mcp-and-portable-plugins.md).
 
 ### Stage 4 is underway
 
@@ -230,7 +232,7 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 
 - **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
 - **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
-- **Security & injection gate:** Automated ~15-attack sandboxed prompt-injection test suite passes (fencing + structural gate + taint Decisions gate).
+- **Permissions and injection gate passed on 2026-12-15** for the current tool set. Keep the synthetic suite and extend its coverage as new capabilities become available.
 - **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh check, Ollama Cloud routine turn, and Hindsight MCP connection from a clean temp directory.
 
 ### First opt-in trial

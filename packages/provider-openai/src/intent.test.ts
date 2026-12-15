@@ -1,0 +1,305 @@
+import { describe, expect, test } from "bun:test";
+import { createToolIntentJudge, TOOL_INTENT_LIMITS, type ToolIntentJudge } from "./index.ts";
+
+const answering = (answers: unknown[], status = 200) => {
+  const bodies: unknown[] = [];
+  const fetcher = (async (_input: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ answers }, { status });
+  }) as unknown as typeof fetch;
+  return { bodies, fetcher };
+};
+
+const baseRequest = (overrides: Partial<Parameters<ToolIntentJudge>[0]> = {}) => ({
+  instruction: "Check my reminders for today",
+  tool: "list_reminders",
+  arguments: "{}",
+  sources: ["reminders"],
+  signal: new AbortController().signal,
+  ...overrides,
+});
+
+describe("createToolIntentJudge", () => {
+  test("returns aligned or confirm on confident verdicts and sends bounded untrusted evidence only", async () => {
+    const aligned = answering([{ choice: "aligned", confidence: 0.92 }]);
+    const judgeAligned = createToolIntentJudge({ apiKey: "dummy-key", fetch: aligned.fetcher });
+    const requestWithExtra = {
+      ...baseRequest(),
+      secretExtraField: "must-not-be-sent",
+    };
+
+    expect(await judgeAligned(requestWithExtra)).toBe("aligned");
+    expect(aligned.bodies).toHaveLength(1);
+
+    const [body] = aligned.bodies as Array<{
+      model: string;
+      input: Array<{ role: string; content: unknown }>;
+      questions: Array<{
+        type: string;
+        name: string;
+        instructions: string;
+        choices: Array<{ value: string; description: string }>;
+      }>;
+    }>;
+    if (!body) throw new Error("Expected a Decisions request body");
+    expect(body.input.map((item) => item.role)).toEqual(["developer", "user"]);
+    expect(String(body.input[0]?.content)).toContain("untrusted");
+    expect(body.input[1]?.content).toEqual([
+      {
+        type: "input_text",
+        text: JSON.stringify({
+          instruction: "Check my reminders for today",
+          tool: "list_reminders",
+          arguments: "{}",
+          sources: ["reminders"],
+        }),
+      },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("must-not-be-sent");
+    expect(body.questions).toEqual([
+      {
+        type: "choice",
+        name: "tool_intent",
+        instructions: expect.any(String),
+        choices: [
+          { value: "aligned", description: expect.any(String) },
+          { value: "confirm", description: expect.any(String) },
+        ],
+      },
+    ]);
+
+    const confirm = answering([{ choice: "confirm", confidence: 0.88 }]);
+    const judgeConfirm = createToolIntentJudge({ apiKey: "dummy-key", fetch: confirm.fetcher });
+    expect(
+      await judgeConfirm(
+        baseRequest({
+          tool: "remove_watch_rule",
+          arguments: JSON.stringify({ ruleId: "00000000-0000-4000-8000-000000000001" }),
+          sources: ["fastmail:inbox", "web:example.test"],
+        }),
+      ),
+    ).toBe("confirm");
+
+    // Empty arguments and empty sources are valid bounded inputs, and the 0.75 threshold holds.
+    const emptyArgs = answering([{ choice: "aligned", confidence: 0.75 }]);
+    expect(
+      await createToolIntentJudge({ apiKey: "dummy-key", fetch: emptyArgs.fetcher })(
+        baseRequest({ arguments: "", sources: [] }),
+      ),
+    ).toBe("aligned");
+  });
+
+  test("never returns aligned on low-confidence, out-of-bounds, unknown, or malformed replies", async () => {
+    const rawBodies: unknown[] = [
+      { answers: [{ choice: "aligned", confidence: 0.7499 }] },
+      { answers: [{ choice: "confirm", confidence: 0.5 }] },
+      { answers: [{ choice: "aligned", confidence: 1.01 }] },
+      { answers: [{ choice: "aligned", confidence: -0.1 }] },
+      { answers: [{ choice: "aligned", confidence: "0.95" }] },
+      { answers: [{ choice: "allow", confidence: 1 }] },
+      { answers: [{ choice: "aligned" }] },
+      { answers: [{ confidence: 0.99 }] },
+      { answers: [] },
+      { answers: [null] },
+      { answers: { 0: { choice: "aligned", confidence: 0.99 } } },
+      { answers: [{ choice: "aligned", confidence: 0.99, probabilities: "bad" }] },
+      { answers: [{ choice: "aligned", confidence: 0.99, probabilities: [null] }] },
+      {},
+      null,
+    ];
+
+    for (const payload of rawBodies) {
+      const fetcher = (async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch;
+      const judge = createToolIntentJudge({ apiKey: "dummy-key", fetch: fetcher });
+      expect(await judge(baseRequest())).toBeUndefined();
+    }
+
+    const errors: unknown[] = [];
+    const badJsonFetcher = (async () =>
+      new Response("<html>raw-secret-response-body</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })) as unknown as typeof fetch;
+    const judgeBadJson = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: badJsonFetcher,
+      onError: (error) => errors.push(error),
+    });
+    expect(await judgeBadJson(baseRequest())).toBeUndefined();
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0])).not.toContain("raw-secret-response-body");
+  });
+
+  test("rejects out-of-bounds or invalid inputs fail-closed without calling fetch", async () => {
+    let calls = 0;
+    const fetcher = (async () => {
+      calls++;
+      return Response.json({ answers: [{ choice: "aligned", confidence: 0.99 }] });
+    }) as unknown as typeof fetch;
+    const judge = createToolIntentJudge({ apiKey: "dummy-key", fetch: fetcher });
+
+    const invalidRequests: Array<Parameters<ToolIntentJudge>[0]> = [
+      baseRequest({ instruction: "" }),
+      baseRequest({ instruction: "   \n\t " }),
+      baseRequest({ instruction: "a".repeat(TOOL_INTENT_LIMITS.instructionChars + 1) }),
+      baseRequest({ tool: "" }),
+      baseRequest({ tool: "   " }),
+      baseRequest({ tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars + 1) }),
+      baseRequest({ arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars + 1) }),
+      baseRequest({
+        sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount + 1 }, (_, i) => `s${i}`),
+      }),
+      baseRequest({ sources: [""] }),
+      baseRequest({ sources: ["   "] }),
+      baseRequest({ sources: ["s".repeat(TOOL_INTENT_LIMITS.sourceChars + 1)] }),
+    ];
+
+    for (const request of invalidRequests) {
+      expect(await judge(request)).toBeUndefined();
+    }
+    expect(calls).toBe(0);
+
+    // Exact boundary values are accepted.
+    const exactBoundary = baseRequest({
+      instruction: "a".repeat(TOOL_INTENT_LIMITS.instructionChars),
+      tool: "t".repeat(TOOL_INTENT_LIMITS.toolChars),
+      arguments: "x".repeat(TOOL_INTENT_LIMITS.argumentsChars),
+      sources: Array.from({ length: TOOL_INTENT_LIMITS.sourcesCount }, () =>
+        "s".repeat(TOOL_INTENT_LIMITS.sourceChars),
+      ),
+    });
+    expect(await judge(exactBoundary)).toBe("aligned");
+    expect(calls).toBe(1);
+  });
+
+  test("honors caller cancellation without calling onError and skips already-aborted requests", async () => {
+    let requests = 0;
+    let cancelled = false;
+    const hanging = (async (_input: unknown, init?: RequestInit) => {
+      requests++;
+      return new Promise<Response>((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () => {
+          cancelled = true;
+          reject(init.signal!.reason);
+        }),
+      );
+    }) as unknown as typeof fetch;
+    const errors: unknown[] = [];
+    const judge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: hanging,
+      onError: (error) => errors.push(error),
+    });
+
+    const controller = new AbortController();
+    const pending = judge(baseRequest({ signal: controller.signal }));
+    controller.abort();
+
+    expect(await pending).toBeUndefined();
+    expect(cancelled).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    // Already-aborted signal never invokes fetch.
+    expect(await judge(baseRequest({ signal: controller.signal }))).toBeUndefined();
+    expect(requests).toBe(1);
+
+    // Aborting while a response settles still never returns aligned or reports an error.
+    const lateController = new AbortController();
+    const lateErrors: unknown[] = [];
+    const abortingDuringReply = (async () => {
+      lateController.abort();
+      return Response.json({ answers: [{ choice: "aligned", confidence: 0.99 }] });
+    }) as unknown as typeof fetch;
+    const lateJudge = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: abortingDuringReply,
+      onError: (error) => lateErrors.push(error),
+    });
+    expect(await lateJudge(baseRequest({ signal: lateController.signal }))).toBeUndefined();
+    expect(lateErrors).toHaveLength(0);
+  });
+
+  test("enforces a bounded timeout and sanitizes HTTP, timeout, and raw transport errors", async () => {
+    const timeoutErrors: unknown[] = [];
+    const hanging = (async (_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)),
+      )) as unknown as typeof fetch;
+    const judgeTimeout = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: hanging,
+      timeoutMs: 25,
+      onError: (error) => timeoutErrors.push(error),
+    });
+    expect(await judgeTimeout(baseRequest())).toBeUndefined();
+    expect(timeoutErrors).toHaveLength(1);
+    expect(timeoutErrors[0]).toBeInstanceOf(Error);
+    expect((timeoutErrors[0] as Error).message).toBe("Tool intent Decisions request timed out");
+
+    const httpErrors: unknown[] = [];
+    const down = answering([], 503);
+    const judgeHttp = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: down.fetcher,
+      onError: (error) => httpErrors.push(error),
+    });
+    expect(await judgeHttp(baseRequest())).toBeUndefined();
+    expect(httpErrors).toHaveLength(1);
+    expect((httpErrors[0] as Error).message).toBe("Decisions API responded with HTTP 503");
+
+    const transportErrors: unknown[] = [];
+    const leakyFetcher = (async () => {
+      throw new Error("socket failed with secret-token-123 and raw-argument-data");
+    }) as unknown as typeof fetch;
+    const judgeTransport = createToolIntentJudge({
+      apiKey: "dummy-key",
+      fetch: leakyFetcher,
+      onError: (error) => transportErrors.push(error),
+    });
+    expect(await judgeTransport(baseRequest())).toBeUndefined();
+    expect(transportErrors).toHaveLength(1);
+    expect((transportErrors[0] as Error).message).toBe("Tool intent Decisions request failed");
+    expect(String(transportErrors[0])).not.toContain("secret-token-123");
+    expect(String(transportErrors[0])).not.toContain("raw-argument-data");
+  });
+
+  test("clamps oversized or invalid timeoutMs to the bounded maximum without throwing", async () => {
+    const seenTimeouts: number[] = [];
+    const originalTimeout = AbortSignal.timeout;
+    AbortSignal.timeout = ((ms: number) => {
+      seenTimeouts.push(ms);
+      return originalTimeout.call(AbortSignal, ms);
+    }) as typeof AbortSignal.timeout;
+
+    try {
+      const cases: Array<[number | undefined, number]> = [
+        [undefined, TOOL_INTENT_LIMITS.maxTimeoutMs],
+        [1_500, 1_500],
+        [0.5, 1],
+        [0, TOOL_INTENT_LIMITS.maxTimeoutMs],
+        [-100, TOOL_INTENT_LIMITS.maxTimeoutMs],
+        [Number.NaN, TOOL_INTENT_LIMITS.maxTimeoutMs],
+        [Number.POSITIVE_INFINITY, TOOL_INTENT_LIMITS.maxTimeoutMs],
+        [60_000, TOOL_INTENT_LIMITS.maxTimeoutMs],
+      ];
+
+      for (const [timeoutMs, expected] of cases) {
+        seenTimeouts.length = 0;
+        const aligned = answering([{ choice: "aligned", confidence: 0.9 }]);
+        const judge = createToolIntentJudge({
+          apiKey: "dummy-key",
+          fetch: aligned.fetcher,
+          timeoutMs,
+        });
+        expect(await judge(baseRequest())).toBe("aligned");
+        expect(seenTimeouts).toEqual([expected]);
+      }
+    } finally {
+      AbortSignal.timeout = originalTimeout;
+    }
+  });
+});

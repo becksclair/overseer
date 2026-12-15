@@ -1162,6 +1162,11 @@ export class Ledger {
         migrateStockCodingJobs(this.database);
         this.database.exec("PRAGMA user_version = 53");
       });
+    if (version < 54)
+      this.transaction(() => {
+        migrateDaemonToolApprovals(this.database);
+        this.database.exec("PRAGMA user_version = 54");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

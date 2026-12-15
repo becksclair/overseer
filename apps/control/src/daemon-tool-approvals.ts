@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import type { ActionApproval, CommandEnvelope } from "@overseer/protocol";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
-import type { WatchRulesBroker } from "./watch-rules.ts";
+import type { WatchRule, WatchRulesBroker } from "./watch-rules.ts";
 
 const APPROVAL_LIFETIME_MS = 2 * 60 * 1_000;
 
@@ -52,6 +52,8 @@ type ApprovalRow = {
   owner_id: string;
   scope_key: string;
   rule_id: string;
+  /** Null only for approvals created before schema 54, which can no longer be approved. */
+  rule_hash: string | null;
   expires_at: number;
   status: ApprovalStatus;
   response_command_id: string | null;
@@ -71,6 +73,7 @@ export function daemonToolScopeKey(scope: DaemonToolScope): string {
   ]);
 }
 
+/** Creates the approval table, or adds the rule revision to one from before schema 54. */
 export function migrateDaemonToolApprovals(database: Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS daemon_tool_approvals (
@@ -84,17 +87,27 @@ export function migrateDaemonToolApprovals(database: Database): void {
       expires_at INTEGER NOT NULL,
       status TEXT NOT NULL
         CHECK (status IN ('pending', 'superseded', 'claimed', 'removed', 'absent', 'denied', 'failed', 'indeterminate')),
-      response_command_id TEXT UNIQUE
+      response_command_id TEXT UNIQUE,
+      rule_hash TEXT
     ) STRICT;
     CREATE INDEX IF NOT EXISTS daemon_tool_approvals_dispatch
       ON daemon_tool_approvals (dispatch_id, seq);
     CREATE INDEX IF NOT EXISTS daemon_tool_approvals_session
       ON daemon_tool_approvals (session_id);
   `);
+  const hasRuleHash = database
+    .query("SELECT 1 FROM pragma_table_info('daemon_tool_approvals') WHERE name = 'rule_hash'")
+    .get();
+  if (!hasRuleHash) database.exec("ALTER TABLE daemon_tool_approvals ADD COLUMN rule_hash TEXT");
 }
 
 export function purgeDaemonToolApprovals(database: Database, sessionId: string): void {
   database.query("DELETE FROM daemon_tool_approvals WHERE session_id = ?").run(sessionId);
+}
+
+/** Identifies one exact rule: an approval can't carry over to a rule edited or replaced in place. */
+function watchRuleHash(rule: WatchRule): string {
+  return createHash("sha256").update(JSON.stringify(rule)).digest("hex");
 }
 
 function indeterminate(duplicate: boolean): ApprovalReceipt {
@@ -134,22 +147,29 @@ export class DaemonToolApprovals {
         if (last?.status === "claimed" || last?.status === "indeterminate") return "uncertain";
         const now = this.now();
         const rule = this.watchRules.findRule(ruleId);
+        const ruleHash = rule && watchRuleHash(rule);
         if (last?.status === "pending") {
-          if (rule && last.scope_key === key && last.rule_id === ruleId && last.expires_at > now)
+          if (
+            rule &&
+            last.scope_key === key &&
+            last.rule_id === ruleId &&
+            last.rule_hash === ruleHash &&
+            last.expires_at > now
+          )
             return challenge(last, rule.name);
           this.database
             .query("UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ?")
             .run(last.approval_id);
         }
-        if (!rule) return "missing";
+        if (!rule || !ruleHash) return "missing";
 
         const approvalId = `daemon:watch:${randomUUID()}`;
         const expiresAt = now + APPROVAL_LIFETIME_MS;
         this.database
           .query(`
             INSERT INTO daemon_tool_approvals
-              (approval_id, dispatch_id, session_id, owner_id, scope_key, rule_id, expires_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+              (approval_id, dispatch_id, session_id, owner_id, scope_key, rule_id, rule_hash, expires_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
           `)
           .run(
             approvalId,
@@ -158,6 +178,7 @@ export class DaemonToolApprovals {
             scope.ownerId,
             key,
             ruleId,
+            ruleHash,
             expiresAt,
           );
         return {
@@ -185,7 +206,7 @@ export class DaemonToolApprovals {
     if (row.status === "pending") {
       if (!scope || row.scope_key !== daemonToolScopeKey(scope) || row.expires_at <= this.now())
         return null;
-      const rule = this.watchRules.findRule(row.rule_id);
+      const rule = this.boundRule(row);
       if (!rule) return null;
       return {
         ...challenge(row, rule.name),
@@ -268,7 +289,10 @@ export class DaemonToolApprovals {
       const finish = (status: ReceiptStatus) => this.finish(command, status);
       if (authenticatedScope() !== admitted.scope_key) return finish("failed");
       if (command.payload.decision === "deny") return finish("denied");
-      ruleWasPresent = this.watchRules.findRule(admitted.rule_id) !== undefined;
+      if (admitted.expires_at <= this.now()) return finish("failed");
+      const rule = this.watchRules.findRule(admitted.rule_id);
+      ruleWasPresent = rule !== undefined;
+      if (rule && watchRuleHash(rule) !== admitted.rule_hash) return finish("failed");
       try {
         return this.database.transaction(() =>
           finish(this.watchRules.removeRule(admitted.rule_id) ? "removed" : "absent"),
@@ -287,8 +311,8 @@ export class DaemonToolApprovals {
 
   /**
    * Wait for the owner's durable answer to a proposal. A decision recorded before the wait starts
-   * is reported at once; a run that ends or loses its owner stops waiting, and the scope checks in
-   * respond() keep anyone from answering for it afterwards.
+   * is reported at once. A run that ends or loses its owner, or a rule that no longer matches its
+   * card, withdraws an unanswered approval so nobody can answer it afterwards.
    */
   async awaitDecision(
     approvalId: string,
@@ -297,12 +321,17 @@ export class DaemonToolApprovals {
     const inactive = { kind: "denied", reason: "Tool binding is no longer active" } as const;
     for (;;) {
       // A run that ended or lost its owner gets no result; the owner's receipt stays on lookup.
-      if (signal?.aborted || !isCurrent()) return inactive;
+      if (signal?.aborted || !isCurrent()) {
+        this.withdraw(approvalId);
+        return inactive;
+      }
       const row = this.approval(approvalId);
       if (!row || row.status === "superseded")
         return { kind: "denied", reason: "Tool approval is stale or unavailable" };
       if (row.status !== "pending" && row.status !== "claimed")
         return { kind: "approval", approvalId, outcome: row.status };
+      if (row.status === "pending" && !this.boundRule(row) && this.withdraw(approvalId))
+        return { kind: "denied", reason: "The watch rule changed before the owner answered" };
       const remaining = row.expires_at - this.now();
       // respond() settles its claim synchronously, so a claim still held at expiry was left
       // unsettled by a failed reconciliation. It is reported, never retried.
@@ -336,6 +365,23 @@ export class DaemonToolApprovals {
     )
       throw new Error("Tool approval is stale or unavailable");
     return this.receiptFor(command, row);
+  }
+
+  /** The rule this approval was shown for, if it still exists unchanged. */
+  private boundRule(row: ApprovalRow): WatchRule | undefined {
+    const rule = this.watchRules.findRule(row.rule_id);
+    return rule && watchRuleHash(rule) === row.rule_hash ? rule : undefined;
+  }
+
+  /** Closes an unanswered card for good. A claimed or settled answer keeps its result and receipt. */
+  private withdraw(approvalId: string): boolean {
+    return (
+      this.database
+        .query(
+          "UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ? AND status = 'pending'",
+        )
+        .run(approvalId).changes === 1
+    );
   }
 
   private receiptFor(command: DaemonApprovalCommand, row: ApprovalRow): ApprovalReceipt {

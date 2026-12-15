@@ -217,6 +217,8 @@ export type OperatorToolBinding = {
     call: {
       toolCallId: string;
       signal?: AbortSignal;
+      /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
+      readonly untrustedSources?: readonly string[];
       /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },

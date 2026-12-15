@@ -15,16 +15,21 @@ const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
 const look = process.argv.includes("--look");
+const permissions = process.argv.includes("--permissions");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
 const home = await mkdtemp(join(tmpdir(), "overseer-guest-qa-"));
 const token = randomUUID();
-const fixture = spawn(join(build, "control-fixture"), [join(home, "sessions.sqlite"), marker], {
-  cwd: home,
-  env: { HOME: home, PATH: "/usr/bin:/bin", OVERSEER_CONTROL_TOKEN: token },
-  stdio: ["ignore", "pipe", "inherit"],
-});
+const fixture = spawn(
+  join(build, "control-fixture"),
+  [join(home, "sessions.sqlite"), marker, ...(permissions ? ["--permissions"] : [])],
+  {
+    cwd: home,
+    env: { HOME: home, PATH: "/usr/bin:/bin", OVERSEER_CONTROL_TOKEN: token },
+    stdio: ["ignore", "pipe", "inherit"],
+  },
+);
 const exited = once(fixture, "exit");
 let app;
 async function closeApp() {
@@ -77,6 +82,86 @@ async function selectQaSession(page, click = false) {
   const library = page.locator(".session-library");
   await library.getByRole("button", { name: "Close", exact: true }).click();
   await library.waitFor({ state: "hidden" });
+}
+
+const press = (region, name) => region.getByRole("button", { name, exact: true }).click();
+
+// Real renderer, control socket and permission gate. Only the worker and delivery sink are local doubles.
+async function proveApprovals(page, lines) {
+  const result = once(lines, "line");
+  const review = (name) => page.getByRole("region", { name, exact: true });
+  async function shot(region, label) {
+    for (const theme of ["light", "dark"]) {
+      await useTheme(page, theme);
+      assert(await region.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+      if (label.startsWith("coding-")) {
+        assert(
+          await region.evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            return (
+              rect.top >= 0 &&
+              rect.bottom <= innerHeight &&
+              node.scrollHeight <= node.clientHeight + 1
+            );
+          }),
+          `${label} must keep the heading, target and both decisions in view`,
+        );
+      }
+      await page.screenshot({ path: `test-results/${label}-${theme}.png` });
+    }
+  }
+  const input = page.locator("#task-input");
+  await input.fill("Review the synthetic changes.");
+  await input.press("Enter");
+  const start = review("Start coding job");
+  await start.waitFor();
+  assert.match(await start.innerText(), /synthetic-editor/);
+  assert.match(await start.innerText(), /claude-haiku-5-5/);
+  assert.match(await start.innerText(), /full access/);
+  const instruction = "Fix the date formatter.\nKeep the existing timezone.";
+  assert.equal(await start.locator("pre").textContent(), instruction);
+  await shot(start, "coding-start");
+  await press(start, "Allow once");
+  const followup = review("Send coding follow-up");
+  await press(followup, "Expand");
+  const message = followup.locator("pre");
+  await message.focus();
+  await message.press("End");
+  await message.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
+  assert((await message.innerText()).endsWith("End of follow-up."));
+  await shot(followup, "coding-followup");
+  await press(followup, "Deny");
+  const cancel = review("Cancel coding job");
+  await cancel.waitFor();
+  assert.match(await cancel.innerText(), /Job ID/);
+  await shot(cancel, "coding-cancel");
+  await press(cancel, "Allow once");
+  const draft = review("Review message");
+  await draft.waitFor();
+  assert.match(await draft.innerText(), /editor@example.invalid/);
+  assert.equal(
+    await draft.locator(".draft-card__body").textContent(),
+    "First line.\n  Indented line.",
+  );
+  await shot(draft, "draft");
+  await press(draft, "Edit");
+  const body = "New body.\n  Second line.";
+  await draft.getByLabel("Message", { exact: true }).fill(body);
+  await shot(draft, "draft-edit");
+  await press(draft, "Save edits");
+  await draft.getByText("New body.", { exact: false }).waitFor();
+  assert.equal(await draft.locator(".draft-card__body").textContent(), body);
+  await press(draft, "Send");
+  const [line] = await Promise.race([
+    result,
+    delay(5000, undefined, { ref: false }).then(() => {
+      throw new Error("Missing local delivery receipt");
+    }),
+  ]);
+  assert.deepEqual(JSON.parse(line).effects, [instruction, "stopped", body]);
+  await writeFile("test-results/permissions.json", line);
 }
 
 // Exercise the real packaged preload and renderer with synthetic metadata. This fixture has no
@@ -388,7 +473,12 @@ try {
   await browse.click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
-  if (look) {
+  if (permissions) {
+    await mkdir("test-results", { recursive: true });
+    await selectQaSession(page);
+    await proveApprovals(page, lines);
+    await closeApp();
+  } else if (look) {
     await mkdir("test-results", { recursive: true });
     await proveWindowSelection();
     await closeApp();

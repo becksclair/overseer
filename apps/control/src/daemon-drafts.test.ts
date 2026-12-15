@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DaemonDrafts,
+  draftRevisionHash,
   type DraftDelivery,
   type DraftEditCommand,
   type DraftRespondCommand,
@@ -107,6 +108,29 @@ function proposed(drafts: DaemonDrafts, body = message.body) {
 
 const decision = (drafts: DaemonDrafts, draft: DraftRevision) =>
   drafts.awaitDecision(draft.draftId, { isCurrent: () => true });
+
+test("an older ambiguous address is neither displayed, editable nor sent even with its original hash", async () => {
+  const { transport, calls } = fixtureTransport();
+  const { ledger, drafts } = open(transport);
+  try {
+    const revision = proposed(drafts);
+    const address = "one@example.invalid,two@example.invalid";
+    const old = { ...message, recipient: { ...message.recipient, address } };
+    const revisionHash = draftRevisionHash(transport.channel, old);
+    ledger.database
+      .query("UPDATE daemon_drafts SET revision_hash = ?, recipient_address = ? WHERE draft_id = ?")
+      .run(revisionHash, address, revision.draftId);
+    const legacy = { ...revision, revisionHash };
+    expect(drafts.currentCard(scope, scope)).toBeNull();
+    expect(() => drafts.edit(edit(legacy, "edited", "New body"), current)).toThrow();
+    expect(await drafts.respond(send(legacy, "sent"), current)).toMatchObject({
+      outcome: { status: "failed" },
+    });
+    expect(calls).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
 
 test("the owner's Send delivers the displayed revision exactly once", async () => {
   const { transport, calls } = fixtureTransport();
@@ -215,6 +239,73 @@ test("an edit makes a new revision and the old one can no longer be sent", async
   }
 });
 
+test("a claimed send is refused if its content, channel, expiry or owner changed", async () => {
+  const { transport, calls } = fixtureTransport();
+  let now = 1_000;
+  const { ledger, drafts } = open(transport, () => now);
+  try {
+    const rerouted = new DaemonDrafts(ledger, { ...transport, channel: "other" }, () => now);
+    const editedCard = (name: string) => {
+      const draft = proposed(drafts, `Proposed ${name}.`);
+      drafts.edit(edit(draft, `edit-${name}`, `Edited ${name}.`), current);
+      const card = drafts.currentCard(scope, scope);
+      if (card?.state !== "pending") throw new Error("Expected the edited draft");
+      return card;
+    };
+    const refuses = async (
+      card: DraftRevision,
+      commandId: string,
+      { via = drafts, scopeNow = current as () => DaemonToolScope | undefined } = {},
+    ) => {
+      const confirm = send(card, commandId);
+      expect(await via.respond(confirm, scopeNow)).toMatchObject({
+        duplicate: false,
+        outcome: { status: "failed" },
+      });
+      expect(await drafts.respond(confirm, current)).toMatchObject({
+        duplicate: true,
+        outcome: { status: "failed" },
+      });
+      await expect(drafts.respond(send(card, `${commandId}-retry`), current)).rejects.toThrow(
+        /stale/,
+      );
+    };
+
+    for (const [column, value] of [
+      ["channel", "other"],
+      ["recipient_name", "Other Contact"],
+      ["recipient_address", "other@example.invalid"],
+      ["subject", null],
+      ["body", "Never displayed."],
+    ] as const) {
+      const card = editedCard(column);
+      ledger.database
+        .query(`UPDATE daemon_drafts SET ${column} = ? WHERE draft_id = ? AND revision = 2`)
+        .run(value, card.draftId);
+      await refuses(card, `send-${column}`, { via: column === "channel" ? rerouted : drafts });
+    }
+    await refuses(editedCard("rerouted"), "send-rerouted", { via: rerouted });
+
+    const onSecondCheck = (change: () => DaemonToolScope | undefined) => {
+      let checks = 0;
+      return () => (++checks === 2 ? change() : scope);
+    };
+    await refuses(editedCard("handoff"), "send-handoff", {
+      scopeNow: onSecondCheck(() => ({ ...scope, ownerId: "other-owner" })),
+    });
+    const expiring = editedCard("expiring");
+    await refuses(expiring, "send-expiring", {
+      scopeNow: onSecondCheck(() => {
+        now = expiring.expiresAt;
+        return scope;
+      }),
+    });
+    expect(calls).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("cancel, expiry, replacement and another owner never reach the transport", async () => {
   const { transport, calls } = fixtureTransport();
   let now = 1_000;
@@ -291,6 +382,26 @@ test("a draft whose model call ended is withdrawn, but a claimed send still sett
     expect(calls).toHaveLength(1);
   } finally {
     held.resolve();
+    ledger.close();
+  }
+});
+
+test("an aborted call withdraws its draft while the task stays current", async () => {
+  const { transport, calls } = fixtureTransport();
+  const { ledger, drafts } = open(transport);
+  try {
+    const draft = proposed(drafts);
+    const controller = new AbortController();
+    const waiting = drafts.awaitDecision(draft.draftId, {
+      signal: controller.signal,
+      isCurrent: () => true,
+    });
+    controller.abort();
+    expect(await waiting).toMatchObject({ kind: "denied" });
+    expect(drafts.currentCard(scope, scope)).toBeNull();
+    await expect(drafts.respond(send(draft, "send-aborted"), current)).rejects.toThrow(/stale/);
+    expect(calls).toEqual([]);
+  } finally {
     ledger.close();
   }
 });
@@ -474,7 +585,7 @@ test("upgrading a populated schema 43 ledger adds the draft store and keeps its 
     ledger.database.exec("DROP TABLE daemon_drafts; PRAGMA user_version = 43");
     ledger.close();
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
     expect(ledger.database.query("PRAGMA integrity_check").get()).toEqual({
       integrity_check: "ok",
     });

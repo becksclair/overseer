@@ -1,0 +1,203 @@
+import type { CodingApproval } from "@overseer/protocol";
+import { TOOL_INTENT_LIMITS, type ToolIntentJudge } from "@overseer/provider-openai";
+import type { CodingWorkerTarget } from "@overseer/t3-operator";
+import {
+  daemonToolScopeKey,
+  type DaemonApprovalCommand,
+  type DaemonToolScope,
+} from "./daemon-tool-approvals.ts";
+import type { Ledger } from "./ledger.ts";
+
+export const codingApprovalPrefix = "daemon:coding:";
+
+export type CodingAction = {
+  [K in CodingApproval["tool"]]: Pick<Extract<CodingApproval, { tool: K }>, "tool" | "args">;
+}[CodingApproval["tool"]];
+
+export type CodingConsent = (
+  action: CodingAction,
+  target: CodingWorkerTarget,
+  context: { sources: readonly string[]; mayClassify: boolean; signal?: AbortSignal },
+) => Promise<boolean>;
+
+// Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
+const knownSources = new Set([
+  "background",
+  "batch",
+  "coding-worker",
+  "daemon",
+  "fastmail",
+  "gmail",
+  "google-calendar",
+  "google-contacts",
+  "google-drive",
+  "hindsight",
+  "obsidian",
+  "portable-mcp",
+  "sky-cua",
+  "transcript",
+  "weather",
+]);
+
+type Pending = {
+  scopeKey: string;
+  card: CodingApproval;
+  current(): boolean;
+  finish(approved: boolean): void;
+};
+
+/**
+ * The one-use permission exists only while the matching invocation is waiting. The receipt
+ * acknowledges the decision. Only the worker lane can commit or recover an actual send.
+ */
+export class CodingApprovals {
+  readonly #pending = new Map<string, Pending>();
+  readonly #shutdown = new AbortController();
+
+  constructor(
+    private readonly ledger: Ledger,
+    private readonly judge?: ToolIntentJudge,
+  ) {}
+
+  close() {
+    this.#shutdown.abort();
+  }
+
+  currentCard(scope: DaemonToolScope) {
+    const pending = this.#pending.get(scope.sessionId);
+    if (pending && pending.scopeKey === daemonToolScopeKey(scope) && pending.current())
+      return pending.card;
+  }
+
+  async #aligned(
+    scope: DaemonToolScope,
+    action: CodingAction,
+    sources: readonly string[],
+    signal: AbortSignal,
+  ) {
+    if (!this.judge || signal.aborted) return false;
+    const dispatch = this.ledger.taskDispatchForCommand(scope.dispatchId);
+    if (
+      !dispatch ||
+      dispatch.ingestionPolicy !== "eligible" ||
+      dispatch.requiredLookup ||
+      dispatch.transcriptTail ||
+      dispatch.sessionId !== scope.sessionId ||
+      dispatch.taskId !== scope.taskId ||
+      dispatch.connectionEpoch !== scope.connectionEpoch ||
+      dispatch.instruction.length > TOOL_INTENT_LIMITS.instructionChars ||
+      this.ledger.taskAttachmentRecords(scope.dispatchId).length
+    )
+      return false;
+    const instruction = dispatch.instruction.trim();
+    if (!instruction) return false;
+    const { tool, args } = action;
+    const exactText =
+      tool === "coding_cancel" ||
+      (tool === "delegate_coding" ? args.task : args.message) === instruction;
+    const exactJob = tool === "delegate_coding" || instruction.includes(args.jobId);
+    if (!exactText || !exactJob) return false;
+    const labels = new Set(
+      sources.map((source) => (knownSources.has(source) ? source : "unknown")),
+    );
+    const verdict = await this.judge({
+      instruction,
+      tool,
+      signal,
+      sources: [...labels],
+      arguments: JSON.stringify({
+        access: "full-access",
+        destination: "owner-configured coding project",
+        ...(tool !== "coding_cancel" && { textEqualsOwnerInstruction: exactText }),
+        ...(tool !== "delegate_coding" && { ownerNamedExactJob: exactJob }),
+      }),
+    }).catch(() => undefined);
+    return !signal.aborted && verdict === "aligned";
+  }
+
+  bind(
+    scope: DaemonToolScope,
+    current: () => boolean,
+    canShow: () => boolean,
+    refresh: () => void,
+  ): CodingConsent {
+    return async (
+      action,
+      { projectId, instanceId, model, reasoningEffort },
+      { sources, mayClassify, signal: callSignal },
+    ) => {
+      const session = scope.sessionId;
+      const signal = callSignal
+        ? AbortSignal.any([callSignal, this.#shutdown.signal])
+        : this.#shutdown.signal;
+      const valid = () => !signal.aborted && current();
+      if (!valid() || this.#pending.has(session)) return false;
+      if (mayClassify && (await this.#aligned(scope, action, sources, signal))) return valid();
+      if (!valid() || !canShow() || this.#pending.has(session)) return false;
+
+      const card: CodingApproval = {
+        ...action,
+        state: "pending",
+        taskId: scope.taskId,
+        approvalId: codingApprovalPrefix + crypto.randomUUID(),
+        expiresAt: Date.now() + 120_000,
+        target: { projectId, instanceId, model, reasoningEffort },
+        reason:
+          sources.length === 1 && sources[0] === "batch"
+            ? "Kate proposed several actions together. Review this one separately."
+            : "Kate saw outside content. Confirm this exact action before it goes to T3.",
+      };
+      return new Promise<boolean>((resolve) => {
+        const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();
+        const cancel = () => finish(false);
+        const timer = setInterval(() => {
+          if (!currentCard()) cancel();
+        }, 100);
+        const finish = (approved: boolean) => {
+          clearInterval(timer);
+          signal.removeEventListener("abort", cancel);
+          this.#pending.delete(session);
+          resolve(approved);
+          if (!this.#shutdown.signal.aborted) refresh();
+        };
+        this.#pending.set(session, {
+          scopeKey: daemonToolScopeKey(scope),
+          card,
+          current: currentCard,
+          finish,
+        });
+        signal.addEventListener("abort", cancel, { once: true });
+        refresh();
+      });
+    };
+  }
+
+  respond(command: DaemonApprovalCommand, scope: DaemonToolScope | undefined, lookup: boolean) {
+    const { approvalId, decision, response } = command.payload;
+    if (response !== undefined || command.source !== "desktop")
+      throw new Error("Use the desktop coding card");
+    const receipt = this.ledger.commandResult(command);
+    if (receipt) return receipt;
+    const pending = this.#pending.get(command.sessionId);
+    if (
+      lookup ||
+      !pending ||
+      !scope ||
+      pending.scopeKey !== daemonToolScopeKey(scope) ||
+      command.connectionEpoch !== scope.connectionEpoch ||
+      command.taskId !== scope.taskId ||
+      approvalId !== pending.card.approvalId ||
+      !pending.current()
+    )
+      throw new Error("Coding approval is stale or unavailable");
+    const outcome = { status: "succeeded" as const, eventRefs: [] };
+    this.ledger.database
+      .transaction(() => {
+        this.ledger.reserveDaemonApprovalReceipt(command);
+        this.ledger.completeDaemonApprovalReceipt(command, outcome);
+      })
+      .immediate();
+    pending.finish(decision === "approve");
+    return { duplicate: false, outcome };
+  }
+}

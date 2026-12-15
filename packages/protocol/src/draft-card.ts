@@ -1,21 +1,24 @@
+import { approvalText as text, approvalLine as singleLine } from "./approval-text.ts";
 import { z } from "zod";
 
 const draftId = z.string().startsWith("daemon:draft:");
 const revision = z.number().int().positive();
 const revisionHash = z.string().regex(/^[0-9a-f]{64}$/u);
-const subject = z.string().min(1).max(500);
-const body = z.string().min(1).max(20_000);
+
+const editableFields = {
+  subject: singleLine.max(500).optional(),
+  body: text.max(20_000),
+};
 
 export const draftRecipientSchema = z.strictObject({
-  name: z.string().min(1).max(200),
-  address: z.string().min(1).max(320),
+  name: singleLine.max(200),
+  address: singleLine.max(320).refine((value) => !/[,;]/u.test(value), "Use one address."),
 });
 
 /** The parts of an outgoing message the owner sees and the transport receives, unchanged. */
 export const draftMessageSchema = z.strictObject({
   recipient: draftRecipientSchema,
-  subject: subject.optional(),
-  body,
+  ...editableFields,
 });
 
 const draftCard = z.discriminatedUnion("state", [
@@ -25,7 +28,7 @@ const draftCard = z.discriminatedUnion("state", [
     revision,
     revisionHash,
     taskId: z.string().min(1),
-    channel: z.string().min(1),
+    channel: singleLine,
     ...draftMessageSchema.shape,
     expiresAt: z.number().int().positive(),
   }),
@@ -57,8 +60,7 @@ export const draftEditPayloadSchema = z.strictObject({
   draftId,
   baseRevision: revision,
   revisionHash,
-  subject: subject.optional(),
-  body,
+  ...editableFields,
 });
 
 export type DraftMessage = z.infer<typeof draftMessageSchema>;
