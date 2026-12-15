@@ -2353,6 +2353,7 @@ describe("brain driver", () => {
     "revoke",
     "stop",
     "replace",
+    "independent",
     "fresh-status",
     "cycle",
     "no-window",
@@ -2372,7 +2373,8 @@ describe("brain driver", () => {
       const ledger = openLedger("brain");
       // Exercise ordinary speech immediately before a real foreground read, correction
       // or cancellation on the same connection. No account or real service is used.
-      const capture = ["read", "stop", "replace"].includes(scenario);
+      const isReplacement = scenario === "replace" || scenario === "independent";
+      const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
       const errors: unknown[] = [];
       const error = (e?: unknown) => errors.push(e);
@@ -2434,7 +2436,7 @@ describe("brain driver", () => {
         classify: async ({ dialogue }) =>
           dialogue.at(-1)?.text === "My favourite fruit is a peach."
             ? "none"
-            : scenario === "replace" && dialogue.at(-1)?.text === "No, use Ready instead."
+            : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
               ? "desktop_followup"
               : scenario === "read" || scenario === "no-window"
                 ? "visual"
@@ -2463,7 +2465,7 @@ describe("brain driver", () => {
         if (
           scenario === "cycle" ||
           wire.length === 1 ||
-          (scenario === "replace" && wire.length === 2) ||
+          (isReplacement && wire.length === 2) ||
           (scenario === "fresh-status" && wire.length <= 3)
         ) {
           fixture.end(
@@ -2472,7 +2474,7 @@ describe("brain driver", () => {
               (scenario === "fresh-status" && wire.length !== 2) ||
               scenario === "refused" ||
               scenario === "unconfirmed" ||
-              (scenario === "replace" && wire.length === 2)
+              (isReplacement && wire.length === 2)
               ? {
                   toolCall: "desktop_activate_window",
                   toolArguments: JSON.stringify({ pid: 653, window_id: 876 }),
@@ -2513,7 +2515,7 @@ describe("brain driver", () => {
                 if (
                   scenario === "revoke" ||
                   scenario === "stop" ||
-                  (scenario === "replace" && calls.length === 1)
+                  (isReplacement && calls.length === 1)
                 )
                   await release.promise;
                 if (scenario === "no-window")
@@ -2544,9 +2546,7 @@ describe("brain driver", () => {
                   observation: {
                     id: "fixture-417",
                     png:
-                      (scenario === "replace" ||
-                        scenario === "cycle" ||
-                        scenario === "fresh-status") &&
+                      (isReplacement || scenario === "cycle" || scenario === "fresh-status") &&
                       calls.length > 1
                         ? Buffer.from(encoded, "base64")
                         : png,
@@ -2618,7 +2618,7 @@ describe("brain driver", () => {
           expect(bank.records).toHaveLength(0);
         }
         const question =
-          scenario === "replace" || scenario === "unseen"
+          isReplacement || scenario === "unseen"
             ? "Move the synthetic file in Finder to Archive."
             : "Read the label in the Synthetic window.";
         push!({
@@ -2632,8 +2632,11 @@ describe("brain driver", () => {
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
         await until(() => calls.length > 0, 3500);
-        if (scenario === "replace") {
-          const correction = "No, use Ready instead.";
+        if (isReplacement) {
+          const correction =
+            scenario === "replace"
+              ? "No, use Ready instead."
+              : "Create a diagram with an arrow in the drawing window.";
           owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           push!({
             type: "session.input_transcript.delta",
@@ -2650,10 +2653,17 @@ describe("brain driver", () => {
           release.resolve();
           await until(() => sent.some((e) => e.includes(answer)), 5000);
           expect(wire).toHaveLength(3);
-          expect(wire[1]).toContain(question);
-          expect(wire[1]).toContain(correction);
-          expect(wire[1]).toContain("priorCallerRequests");
-          expect(wire[2]).toContain("priorCallerRequests");
+          for (const step of wire.slice(1)) {
+            expect(step).toContain(correction);
+            expect(step).toContain("Only the current request below authorizes work");
+            if (scenario === "replace") {
+              expect(step).toContain("priorCallerRequests");
+              expect(step.split(question)).toHaveLength(2);
+            } else {
+              expect(step).not.toContain("priorCallerRequests");
+              expect(step).not.toContain(question);
+            }
+          }
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
@@ -2723,6 +2733,10 @@ describe("brain driver", () => {
           expect(wire[1]).toContain(question);
           expect(wire[1]).toContain("sky-cua");
           expect(sent.join("")).not.toContain("[observed]");
+          const final = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .find((d) => !d.partial && d.summary === answer);
+          expect(final?.hostLabel).toBe(scenario === "act" ? "verified" : "observed");
           expect(png.every((b) => b === 0)).toBe(true);
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
@@ -2732,7 +2746,7 @@ describe("brain driver", () => {
             ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
             : scenario === "cycle"
               ? Array(3).fill("desktop_activate_window")
-              : scenario === "replace"
+              : isReplacement
                 ? ["desktop_observe", "desktop_activate_window"]
                 : [
                     scenario === "act" || scenario === "refused" || scenario === "unconfirmed"

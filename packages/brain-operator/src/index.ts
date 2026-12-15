@@ -843,6 +843,10 @@ class BrainOperator implements OperatorContract {
   /** The current run's own effort, if its first prompt brought one. */
   #runEffort: OperatorDispatchContext["effort"];
   #observation?: ObservationRun;
+  // A stopped Pi turn is still journaled. It is not an outstanding instruction for
+  // a successor. Only the gateway can supply relevant earlier caller words again.
+  readonly #abandonedDesktop = new WeakSet<object>();
+  #desktopStart?: number;
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
@@ -908,7 +912,14 @@ class BrainOperator implements OperatorContract {
           ...deps.streamOptions,
           ...deps.budget?.request(m.maxTokens, options?.maxTokens),
         } as typeof options;
-        if (this.#observation) return this.#observation.stream(ctx, streamOptions);
+        if (this.#observation) {
+          if (this.#desktopStart !== undefined)
+            ctx = {
+              ...ctx,
+              messages: ctx.messages.filter((message) => !this.#abandonedDesktop.has(message)),
+            };
+          return this.#observation.stream(ctx, streamOptions);
+        }
         return deps.models.streamSimple(m, ctx, streamOptions);
       },
     });
@@ -1225,6 +1236,9 @@ class BrainOperator implements OperatorContract {
     this.#batched = false;
     this.#agent.state.tools = tools?.definitions ?? [];
     this.#observation = tools?.observation;
+    this.#desktopStart = this.#observation?.binding.desktop
+      ? this.#agent.state.messages.length
+      : undefined;
     this.#agent.onPayload = tools?.onPayload;
     this.#runEffort = effort;
     this.#agent.state.thinkingLevel = effort ?? this.#defaultEffort;
@@ -1249,6 +1263,11 @@ class BrainOperator implements OperatorContract {
     this.#piRun = false;
     // A dispatch's tools and effort end with its run.
     this.#agent.state.tools = [];
+    if (this.#desktopStart !== undefined && this.#terminal?.kind !== "completed")
+      for (const message of this.#agent.state.messages.slice(this.#desktopStart))
+        // Pi's system records carry the active tool set and the thread nonce.
+        if (message.role !== "system") this.#abandonedDesktop.add(message);
+    this.#desktopStart = undefined;
     this.#observation?.release();
     this.#observation = undefined;
     this.#agent.onPayload = undefined;

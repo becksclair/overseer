@@ -925,8 +925,8 @@ export class ObservationRun {
             )
               body[field] = maxTokens;
           }
-          const references = this.#steps && desktop?.references;
-          if (!images.length && !references?.length) return;
+          const references = desktop?.references;
+          if (!images.length && !this.#steps) return;
           if (
             !payload ||
             typeof payload !== "object" ||
@@ -934,9 +934,10 @@ export class ObservationRun {
             !Array.isArray(payload.messages)
           )
             throw unavailable();
-          if (references?.length) {
-            // A cancellation can precede recording the superseded request. Add reference
-            // data only to the provider copy, never to the prompt Pi journals or replays.
+          if (this.#steps) {
+            // The thread may contain a stopped request whose tool result looks unfinished.
+            // Mark this request independently of whether it needs any earlier referents.
+            // Only the wire copy carries this boundary and the scoped references.
             const messages = payload.messages;
             const index = messages.findLastIndex(
               (message) =>
@@ -947,8 +948,11 @@ export class ObservationRun {
             if (index < 0) throw unavailable();
             const owner = messages[index];
             const text =
-              "Earlier caller words may resolve references. Only the current request authorizes work.\n" +
-              this.fence({ priorCallerRequests: references });
+              "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
+              (references?.length
+                ? "\nUse these earlier caller words only to resolve references.\n" +
+                  this.fence({ priorCallerRequests: references })
+                : "");
             messages[index] = { ...owner, content: [{ type: "text", text }, ...owner.content] };
           }
           if (!images.length) return;
@@ -1091,10 +1095,11 @@ export class ObservationRun {
     if (desktop) {
       // Only a scoped description can use a view without claiming a change.
       // Remove the marker here, before either Live or history sees the reply.
-      const observed = /^\[observed\]\s+/iu.exec(text);
+      const observed = /^[*_]*\[observed\]/iu.test(text);
       if (desktop.canReport && !desktop.canReport(observed ? "observed" : "effect"))
         throw this.#failure("missing_observation");
-      if (observed) text = text.slice(observed[0].length);
+      text = text.replaceAll(/[*_]*\[observed\][*_]*:?\s*/giu, "").trim();
+      if (!text) throw unavailable();
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
       if (
         /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(

@@ -17,6 +17,7 @@ import type {
   NarrationJudge,
   OrdinaryDialogue,
   ReplyJudge,
+  DesktopHostLabel,
   VisualQuestion,
   WaitingTask,
 } from "@overseer/provider-openai";
@@ -399,6 +400,7 @@ export type OperatorRuntimeOptions = Omit<
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     deliverVisualAnswer?(input: {
+      hostLabel?: DesktopHostLabel;
       partial?: boolean;
       silent?: boolean;
       voiceSessionId: string;
@@ -1456,11 +1458,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
-        const { run, deliver } = spokenDesktop;
+        const { run, deliver, hostLabel } = spokenDesktop;
         spokenDesktop = undefined;
         try {
           if (committed.type === "TaskCompleted" && committed.payload.summary)
-            deliver(committed.payload.summary);
+            deliver(committed.payload.summary, hostLabel);
           else if (committed.type !== "TaskCancelled")
             deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
@@ -2963,7 +2965,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   type SpokenDesktop = {
     failure?: string;
     run: DesktopRun;
-    deliver: (summary: string, partial?: boolean) => void;
+    hostLabel?: DesktopHostLabel;
+    deliver: (summary: string, hostLabel?: DesktopHostLabel) => void;
   };
   let spokenDesktop: SpokenDesktop | undefined;
   let waitForDesktopStop: Promise<void> | undefined;
@@ -3061,13 +3064,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
-    const deliver = (summary: string, partial = false, silent = false) => {
+    const deliver = (
+      summary: string,
+      partial = false,
+      silent = false,
+      hostLabel?: DesktopHostLabel,
+    ) => {
       const sent = options.openAiRealtime?.deliverVisualAnswer?.({
         voiceSessionId: sessionId,
         providerSessionId,
         turnId,
         summary,
         partial,
+        ...(!partial && { hostLabel: hostLabel ?? "uncertain" }),
         ...(silent && { silent }),
       });
       if (!silent)
@@ -3131,7 +3140,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       });
       const pending = ledger.taskDispatchForCommand(id);
       if (!pending) throw new Error("Missing desktop dispatch");
-      spokenDesktop = { run, deliver: answer };
+      spokenDesktop = {
+        run,
+        deliver: (text, hostLabel) => callCurrent() && deliver(text, false, false, hostLabel),
+      };
       await dispatchPending(pending, {
         foregroundTools: {
           scope: { ...owner, dispatchId: id, taskId: desktopTaskId },
@@ -3148,6 +3160,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
+                reportScope(scope) {
+                  if (spokenDesktop?.run === run) spokenDesktop.hostLabel = scope;
+                },
                 stopped(message) {
                   if (spokenDesktop?.run === run) spokenDesktop.failure = message;
                 },

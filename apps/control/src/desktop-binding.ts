@@ -13,6 +13,8 @@ import type {
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
 const DIALOG = "A dialog is open.";
+const dialogKey = (window?: WindowId) =>
+  window ? `dialog:${window.pid}:${window.window_id}` : DIALOG;
 
 /** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
 const milestones = new Map([
@@ -187,6 +189,8 @@ function shows({ kind, window }: WindowFact, { windows, omitted, app }: Listing)
 
 /** A refused step, or an input whose effect nobody saw. It holds back an answer until settled. */
 type Unsettled = {
+  /** A refused attempt sent no input. Only possible delivery can invalidate a state report. */
+  sent?: true;
   /** Fixed host text for a refusal, which is the answer while the refusal stands. */
   notice?: string;
   /** A later check that shows this settles the step and becomes its evidence. */
@@ -211,12 +215,17 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
   let listed = false;
   let acted = false;
   let showedEffect = false;
+  let proofSeen = false;
   let unsettled: Unsettled[] = [];
 
   function check(listing: Listing, settles: (step: Unsettled) => boolean | undefined) {
     unsettled = unsettled.filter((step) => {
       const shown = step.fact && shows(step.fact, listing);
-      if (shown) fact = step.fact;
+      if (shown) {
+        fact = step.fact;
+        // A later matching observation can supply the missing evidence for launch or focus.
+        if (step.sent && fact && fact.kind !== "closed") showedEffect = proofSeen = true;
+      }
       return !shown && !settles(step);
     });
     // The image that came with a refuted fact is just as old.
@@ -235,12 +244,18 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
   return {
     supports: (claim?: "observed" | "effect") =>
       (reading || claim !== "effect" || showedEffect) &&
-      !unsettled.length &&
+      !unsettled.some((step) => step.sent || claim !== "observed") &&
       (!!fact || listed || (!!seen && isLatest(seen.id))),
+    scope: (claim?: "observed" | "effect") => {
+      if (unsettled.length) return "partial" as const;
+      if (reading || claim === "observed" || !proofSeen) return "observed" as const;
+      return "verified" as const;
+    },
+    closedWindow: () => (fact?.kind === "closed" ? fact.window : undefined),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
     end() {
-      unsettled = [{}];
+      unsettled = [{ sent: true }];
     },
     /** Returns whether an input had an effect that its own readback shows. */
     record(name: string, args: unknown, result: SkyDesktopResult): boolean {
@@ -307,6 +322,7 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
       // A later inspection cannot turn an unconfirmed input into a confirmed
       // effect. A closed window supports only the fact that it is gone.
       showedEffect = effective && !closed;
+      proofSeen = showedEffect && !!proof && effect === "verified";
       listed = false;
       fact = seen = undefined;
       if (effective) {
@@ -318,10 +334,12 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
       // Input that may still be arriving needs a later look at the window it was sent to.
       if (!completed)
         unsettled.push({
+          sent: true,
           fact: wanted ?? (target && { kind: "closed", window: target }),
           view: wanted?.kind === "focused" ? wanted.window : target,
         });
-      else if (!effective && !observation) unsettled.push({ fact: wanted, view: "any" });
+      else if (!effective && !observation)
+        unsettled.push({ sent: true, fact: wanted, view: "any" });
       return effective;
     },
   };
@@ -379,6 +397,7 @@ export function bindDesktop(
     references?: readonly string[];
     /** Silent updates change status only. False leaves an announcement eligible on fresh proof. */
     progress: (text: string, silent?: boolean) => boolean | void;
+    reportScope?: (scope: "observed" | "verified" | "partial") => void;
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
@@ -394,7 +413,9 @@ export function bindDesktop(
   let count = 0;
   let retry: string | undefined;
   let status: string | undefined;
-  let progress: { text: string; silent: boolean; isCurrent: () => boolean } | undefined;
+  let progress:
+    | { text: string; key: string; silent: boolean; isCurrent: () => boolean }
+    | undefined;
   const current = () => run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
   /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
@@ -409,7 +430,7 @@ export function bindDesktop(
       options.progress(next.text, next.silent) !== false
     ) {
       status = next.text;
-      if (!next.silent) reported.add(next.text);
+      if (!next.silent) reported.add(next.key);
     }
     return true;
   };
@@ -498,14 +519,14 @@ export function bindDesktop(
         !signal.aborted && isCurrent() && (!group || !view || native.isLatest(view.id));
       if (!reading && (view || result.kind === "action") && currentProgress()) {
         const dialog = !!view?.elements.some(({ role }) => role === "dialog");
-        // A partial element list cannot establish that the same dialog went away.
-        if (
-          (view && !dialog && !filtered && !view.omitted && view.accessibility !== "unavailable") ||
-          (result.kind === "action" && result.proof?.kind === "window_closed")
-        )
-          reported.delete(DIALOG);
+        // A different window or a partial read cannot show that this dialog went away.
+        if (view && !dialog && !filtered && !view.omitted && view.accessibility === "complete")
+          reported.delete(dialogKey(view.window));
+        if (result.kind === "action" && result.proof?.kind === "window_closed")
+          reported.delete(dialogKey(evidence.closedWindow()));
+        const key = (fact: string) => (fact === DIALOG ? dialogKey(view?.window) : fact);
         const facts = milestonesIn(result, exact, dialog);
-        const text = facts.find((fact) => !reported.has(fact)) ?? facts[0];
+        const text = facts.find((fact) => !reported.has(key(fact))) ?? facts[0];
         // A status question can itself hold the next send. Withdraw obsolete evidence
         // now, but keep new claims behind the normal send checks.
         if (status && status !== text && options.progress("", true) !== false) status = undefined;
@@ -513,7 +534,8 @@ export function bindDesktop(
           text && text !== status
             ? {
                 text,
-                silent: result.kind !== "action" || reported.has(text),
+                key: key(text),
+                silent: result.kind !== "action" || reported.has(key(text)),
                 isCurrent: currentProgress,
               }
             : undefined;
@@ -524,6 +546,7 @@ export function bindDesktop(
       const data = {
         ...result,
         ...(!reading &&
+          evidence.supports("observed") &&
           !evidence.supports("effect") && {
             reportScope:
               "Observation only. If answering now, start your answer with [observed] and describe only the state you see or what remains unconfirmed. Never claim an unverified change.",
@@ -558,13 +581,17 @@ export function bindDesktop(
       isCurrent: current,
       canReport: (claim) => {
         if (proposal?.remaining) return false;
-        const supported = evidence.supports(claim) && !proposal?.blocked;
+        // A refusal blocks sibling effects. It cannot undo facts seen before it.
+        const supported =
+          evidence.supports(claim) && (!proposal?.blocked || (!reading && claim === "observed"));
         if (!supported) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
           const refusal = proposal?.refusal ?? evidence.refusal();
           if (refusal && current()) options.stopped?.(refusal);
         }
-        return supported && current();
+        if (!supported || !current()) return false;
+        options.reportScope?.(evidence.scope(claim));
+        return true;
       },
       beforeSend,
       onRejected(stage) {

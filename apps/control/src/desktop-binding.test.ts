@@ -1265,6 +1265,40 @@ const pixels = Buffer.from(
   "base64",
 );
 
+test("viewing another window cannot rearm a spoken dialog in the first", async () => {
+  const spoken: string[] = [];
+  const windows = [draft, other, draft, other, draft, draft, draft];
+  let step = 0;
+  const p = proposalFixture(async () => {
+    const window = windows[step]!;
+    const elements = window === draft && step !== 5 ? [{ id: 1, role: "dialog" }] : [];
+    p.state.latest = "view-" + ++step;
+    return {
+      kind: "action",
+      action: "desktop_click",
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: p.state.latest,
+        elements,
+        omitted: 0,
+        accessibility: "complete",
+        window,
+        png: new Uint8Array([step]),
+      },
+    } as SkyDesktopResult;
+  });
+  p.state.deliver = (message, silent) => {
+    if (!silent) spoken.push(message);
+    return true;
+  };
+  for (const [x] of windows.entries()) {
+    await Promise.all(p.batch([["desktop_click", { x, y: 1 }]]));
+    await p.binding.desktop!.beforeSend();
+    expect(spoken.filter((line) => line === "A dialog is open.")).toHaveLength(x < 6 ? 1 : 2);
+  }
+});
+
 type Scene = [name: string, args: object, result: object];
 const frame = (window = draft) => ({ window });
 const look = (window = draft): Scene => [
@@ -1461,8 +1495,94 @@ test("evidence expires with its image, its owner or Stop", async () => {
   }
 });
 
+test("a missing closed window in a parallel lookup still supports a scoped answer", async () => {
+  let phase = 0;
+  const p = proposalFixture(async (name) => {
+    if (phase === 0) {
+      p.state.latest = "view-1";
+      return {
+        kind: "observation",
+        observation: {
+          id: "view-1",
+          window: draft,
+          width: 10,
+          height: 10,
+          elements: [],
+          omitted: 0,
+          accessibility: "complete",
+          png: new Uint8Array(pixels),
+        },
+      } as SkyDesktopResult;
+    }
+    if (phase === 1) {
+      p.state.latest = undefined;
+      return closing[2] as SkyDesktopResult;
+    }
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [other], omitted: 0 };
+    return {
+      kind: "refused",
+      code: "WindowNotFound",
+      reason: "No open window matches.",
+      windows: [other],
+    };
+  });
+  await Promise.all(p.batch([["desktop_observe", { app: "Notes" }]]));
+  phase++;
+  await Promise.all(p.batch([["desktop_press_key", { observation: "view-1", key: "cmd+w" }]]));
+  phase++;
+  await Promise.all(
+    p.batch([
+      ["desktop_observe", { app: "Notes" }],
+      ["desktop_list_windows", {}],
+    ]),
+  );
+  expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+  expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+});
+
+test("an uncertain dispatch still blocks both scopes after a parallel refusal", async () => {
+  const { play, binding } = evidence();
+  await play([look(), unsure, disabled, look(other)]);
+  expect(binding.desktop!.canReport!("observed")).toBe(false);
+  expect(binding.desktop!.canReport!("effect")).toBe(false);
+});
+
+test.each([
+  "[observed]State",
+  "[observed]: State",
+  "**[observed]** State",
+  "_[OBSERVED]_ State [observed]still",
+])("the protocol marker in %s stays out of the final result", async (report) => {
+  const { binding, queue } = evidence();
+  queue(look()[2]);
+  const { events } = await setup(
+    "",
+    {},
+    binding,
+    false,
+    [["desktop_observe", { app: "Notes" }]],
+    report,
+  );
+  expect(events.at(-1)?.kind).toBe("completed");
+  expect(JSON.stringify(events)).toContain("State");
+  expect(JSON.stringify(events)).not.toMatch(/\[observed\]/iu);
+});
+
 test.each<[string, Scene[], string, string[]]>([
   ["already done", [look()], "The note is already open.", []],
+  ["deny unconfirmed after fresh unrelated read", [look(), unsure, look(other)], "", []],
+  [
+    "mixed permission",
+    [look(), noPermission, look()],
+    "I can see the note. I can't interact with it.",
+    [],
+  ],
+  [
+    "verified then refused",
+    [activating, disabled, look()],
+    "Notes is open. I couldn't launch the other app.",
+    [],
+  ],
   [
     "closed but not saved",
     [look(), closing, listing([])],

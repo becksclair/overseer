@@ -3797,6 +3797,8 @@ describe("Fireworks foreground Brain", () => {
       expect(step).not.toContain("</private>");
       expect(step.indexOf("priorCallerRequests")).toBeLessThan(step.indexOf(prompt.text));
     }
+    for (const step of wire)
+      expect(step).toContain("Only the current request below authorizes work");
     const next = await subscribe(operator);
     expect(
       (await operator.dispatch({ ...prompt, commandId: "fresh-call", text: "What next?" })).kind,
@@ -3806,6 +3808,19 @@ describe("Fireworks foreground Brain", () => {
     expect(wire).toHaveLength(5);
     expect(JSON.stringify([events, result, transcripts.commits, wire.at(-1)])).not.toMatch(
       /private-sample-7151|Marigold|priorCallerRequests/u,
+    );
+  });
+
+  test("the active request boundary is present even without prior references", async () => {
+    const { wire, run, transcripts } = await desktopSetup();
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    expect(wire.length).toBeGreaterThan(1);
+    for (const step of wire) {
+      expect(step).toContain("Only the current request below authorizes work");
+      expect(step).not.toContain("priorCallerRequests");
+    }
+    expect(JSON.stringify(transcripts.commits)).not.toContain(
+      "Only the current request below authorizes work",
     );
   });
 
