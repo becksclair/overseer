@@ -202,7 +202,7 @@ function shotSchema(requestId: string, sessionId: string, target: SkyWindow) {
         coverage: z.object({ semantics_complete: z.boolean() }),
         image: z.object({
           ...image,
-          filename: z.string().startsWith(`${requestId}-`),
+          filename: z.string(),
           sha256: z.string().regex(/^[0-9a-f]{64}$/),
         }),
       }),

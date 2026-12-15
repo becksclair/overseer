@@ -460,6 +460,19 @@ describe("selection", () => {
     });
   });
 
+  test("a private image needs the complete request and copy identity", async () => {
+    let foreign = "";
+    service.copy = (prefix) => {
+      foreign = `${prefix}-sample.webp`;
+      writeFileSync(join(copies, foreign), service.screen, { mode: 0o600 });
+      return foreign;
+    };
+    const result = await invoke("desktop_observe", {});
+    expect(result.kind).toBe("refused");
+    expect(readdirSync(copies)).toEqual([foreign]);
+    expect(service.actions()).toEqual([]);
+  });
+
   test("returns a transient image and bounded labels, without secure text", async () => {
     const observation = await observe();
     expect(Buffer.from(observation.png.subarray(1, 4)).toString()).toBe("PNG");

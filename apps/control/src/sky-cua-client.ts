@@ -87,7 +87,7 @@ function captureSchema(requestId: string, { pid, windowId, bundleId }: SkyCuaWin
         }),
         image: z.object({
           ...image,
-          filename: z.string().refine((name) => ownedCopy.exec(name)?.[1] === requestId),
+          filename: z.string(),
           sha256: z.string().regex(/^[0-9a-f]{64}$/),
           source: z.literal("host_private_artifact"),
           persistence: z.literal("temporary"),
@@ -245,6 +245,8 @@ async function capture<T>(
     stop.throwIfAborted();
     const answer = spec.parse(requestId, response);
     const { image, copy } = answer;
+    // Both window reads and Mac observations must name a finished copy of this request.
+    if (ownedCopy.exec(copy.filename)?.[1] !== requestId) throw new SkyCuaCaptureError();
     if (image.mime_type !== copy.mime_type || image.size_bytes !== copy.size_bytes)
       throw new SkyCuaCaptureError();
 
