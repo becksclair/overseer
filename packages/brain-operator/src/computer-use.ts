@@ -12,7 +12,7 @@ import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
 export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
-const MAX_DESCRIPTION = 1200;
+const MAX_VISUAL_ANSWER = 8_000;
 const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
@@ -257,7 +257,7 @@ function observationText(answer: AssistantMessage, data: string) {
     .match(/[a-z0-9+/]{32}/giu);
   if (
     !text ||
-    text.length > MAX_DESCRIPTION ||
+    text.length > MAX_VISUAL_ANSWER ||
     /data:image\/|;base64,|iVBORw0KGgo|89504e470d0a1a0a|137,80,78,71,13,10,26,10/iu.test(compact) ||
     blocks?.some((part) => data.includes(part))
   )

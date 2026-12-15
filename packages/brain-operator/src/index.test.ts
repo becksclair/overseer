@@ -2663,6 +2663,14 @@ describe("Fireworks foreground Brain", () => {
     expect(texts(await run())).toEqual([answer]);
   });
 
+  test("a dense window answer fits in the foreground reply", async () => {
+    const { reply, run } = await visionSetup();
+    reply.answer = Array.from({ length: 80 }, (_, i) => `Invoice ${i} has three entries.`).join(
+      "\n",
+    );
+    expect(texts(await run())).toEqual([reply.answer]);
+  });
+
   test("one observation continues the foreground question with pixels once, never on replay", async () => {
     const { manager, operator, tools, run, open, wire, fixture, transcripts, calls, png, codex } =
       await visionSetup();
@@ -2699,6 +2707,7 @@ describe("Fireworks foreground Brain", () => {
     expect(result.details).toBe("exclude-from-memory");
     expect(result.content).toHaveLength(1);
     expect(result.content[0].text).toBe(label);
+    expect(result.content[0].text).toContain("Pixels are available only to the immediate reply.");
     expect(result.content[0].text.length).toBeLessThan(400);
     await manager.close();
     const resumed = await open().bind(operator.target);
@@ -3034,7 +3043,7 @@ describe("Fireworks foreground Brain", () => {
           .join("\n");
       if (kind === "bytes") reply.answer += JSON.stringify(png);
       if (kind === "data URL") reply.answer += "data:image/png;base64,abc";
-      if (kind === "oversize") reply.answer += " sentence.".repeat(150);
+      if (kind === "oversize") reply.answer += " sentence.".repeat(800);
       if (kind === "error") {
         reply.answer += sample;
         reply.fail = 429;
