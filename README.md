@@ -1067,6 +1067,14 @@ T3 connection and sign-in. A partial configuration is ignored and logged.
 - `OVERSEER_CODING_INSTANCE_ID` selects the T3 provider instance.
 - `OVERSEER_CODING_MODEL` selects a model on that instance.
 
+For production coding with GPT 6.3 Astra, set the instance to `codex`, the model to
+`gpt-6.3-astra` and `OVERSEER_CODING_REASONING_EFFORT=high`. The worker checks the
+capability listing, launch receipt and effective thread settings. It uses standard speed and
+refuses a mismatch. For a test with Haiku, select `claudeAgent` and `claude-haiku-5-5`
+and leave the effort variable unset. Finish existing jobs before switching. A change of
+effort changes the job binding just like a change of model. Neither setting changes the
+foreground Brain or the default operator.
+
 No fork, second host or separate credential is needed. If migrating from the restricted worker,
 remove the old host and credential overrides and verify the three IDs on the operator's T3 server.
 Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
@@ -1075,6 +1083,25 @@ Only a typed Brain request from the owning admin desktop can use `delegate_codin
 `coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
 lookups and `/look` unchanged. Brain treats job replies as untrusted data and excludes them from
 Hindsight capture.
+
+After a tool returns outside content, including a worker's reply, Kate may ask before
+starting, steering or stopping a job. The desktop card shows the project, model, job ID
+when applicable and full instruction. **Allow once** applies only to that action. The card
+expires after two minutes. Cancelling the request, reconnecting or restarting invalidates it.
+Job status stays read-only.
+
+Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
+first eligible coding action in that context. This is off by default. It uses the configured
+OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
+characters), tool name, fixed source labels and argument checks such as whether the text
+matches. It omits generated instructions, project and job fields, raw results, files and
+images. Avoid putting private identifiers in the instruction itself. Excluded requests and
+requests with attachments, transcript context or required lookups skip the check.
+
+Only a confident match (at least 0.75) can proceed silently. The text must also match the
+owner's instruction and the owner must have named any existing job by ID. Otherwise the
+desktop must confirm or the action is refused. No classifier result can grant a tool, change
+its destination or skip a mandatory reminder, watch or draft card.
 
 If the request ends while a new job is being sent, Overseer requests a stop. If a restart
 lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
