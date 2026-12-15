@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3McpError, type CodingWorkerBinding, type CodingWorkerHost } from "@overseer/t3-operator";
+import {
+  CodingThreadChanged,
+  T3McpError,
+  type CodingWorkerBinding,
+  type CodingWorkerHost,
+} from "@overseer/t3-operator";
 import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -68,7 +73,7 @@ function fixture() {
   const fail: Partial<Record<keyof CodingWorkerHost, "ambiguous" | "definite" | "unreachable">> =
     {};
   /** Runs once inside the named host call, after it is recorded: a racing event. */
-  const during: Partial<Record<keyof CodingWorkerHost, () => void>> = {};
+  const during: Partial<Record<keyof CodingWorkerHost | "preflight", () => void>> = {};
   const state = {
     binding: workerBinding as CodingWorkerBinding | undefined,
     running: true,
@@ -95,7 +100,11 @@ function fixture() {
       return state.binding;
     },
     launch: record("launch", () => "worker-thread"),
-    send: record("send", () => undefined),
+    async send(threadId: string, message: string, requestId: string, commit?: () => void) {
+      during.preflight?.();
+      commit?.();
+      await record("send", () => undefined)(threadId, message, requestId);
+    },
     read: record("read", () => ({
       status: state.running ? "running" : "interrupted",
       running: state.running,
@@ -289,7 +298,7 @@ test("only the stock job replays its unconfirmed send after a restart with the s
   expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
   expect(local.outstanding()).toBe(true);
 
-  // An older writer can still insert a restricted job after the marker was added.
+  // An unmarked job never inherits a matching stock job's authority.
   lane[Symbol.dispose]();
   local.ledger.database.run(
     `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
@@ -322,7 +331,9 @@ test("only the stock job replays its unconfirmed send after a restart with the s
 test("schema 52 restricted jobs stay local even when the stock binding matches exactly", async () => {
   using local = fixture();
   const { database } = local.ledger;
-  expect(database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
+  database.exec(
+    "ALTER TABLE coding_worker_jobs DROP COLUMN stock_full_access; PRAGMA user_version = 52",
+  );
   expect(database.query("PRAGMA table_info(coding_worker_jobs)").all()).not.toContainEqual(
     expect.objectContaining({ name: "stock_full_access" }),
   );
@@ -364,6 +375,8 @@ test("schema 52 restricted jobs stay local even when the stock binding matches e
   for (const offline of [true, false]) {
     const reopened = new Ledger(local.path);
     try {
+      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+      expect(local.outstanding(reopened)).toBe(false);
       local.state.binding = offline ? undefined : workerBinding;
       using lane = await local.lane(reopened);
       expect(local.outstanding(reopened)).toBe(false);
@@ -497,11 +510,8 @@ test("status checks the request owner before reading and before returning a work
       { task: "Fix it" },
       call("task"),
     )) as Started;
-    // The second binding check is the last await before the read.
-    local.during.binding = () => {
-      local.during[stage] = () => {
-        owner = false;
-      };
+    local.during[stage] = () => {
+      owner = false;
     };
     expect(await tools.invoke("coding_status", { jobId }, call("status"))).toMatchObject({
       kind: "denied",
@@ -509,6 +519,40 @@ test("status checks the request owner before reading and before returning a work
     expect(local.names()).toEqual(
       stage === "binding" ? ["launch", "send"] : ["launch", "send", "read"],
     );
+  }
+});
+
+test("a thread changed in T3 passes to the owner without further sends or stops", async () => {
+  for (const action of ["read", "preflight", "interrupt"] as const) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    local.during[action] = () => {
+      throw new CodingThreadChanged();
+    };
+    if (action === "preflight")
+      expect(
+        await tools.invoke("coding_steer", { jobId, message: "Later" }, call("steer")),
+      ).toMatchObject({ kind: "denied" });
+    if (action === "interrupt")
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+        kind: "result",
+        status: "manual",
+      });
+    expect(await tools.invoke("coding_status", { jobId }, call("status"))).toEqual({
+      kind: "untrusted",
+      source: "coding-worker",
+      data: { job: "manual" },
+    });
+    const before = local.calls.length;
+    await lane.start();
+    expect(local.calls).toHaveLength(before);
+    expect(local.outstanding()).toBe(false);
   }
 });
 
@@ -655,11 +699,9 @@ test("a sign-in after a confirmed stop leaves the job stopped and unread", async
     status: "stopped",
   });
   const reads = local.names().filter((name) => name === "read").length;
-  // T3's binding changes after status has checked it, before the read.
+  // T3's binding changes before the read.
   local.during.binding = () => {
-    local.during.binding = () => {
-      local.state.binding = { ...workerBinding, namespace: "namespace-b" };
-    };
+    local.state.binding = { ...workerBinding, namespace: "namespace-b" };
   };
   expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toEqual({
     kind: "untrusted",
@@ -776,6 +818,27 @@ test("a reset racing a launch or a steer sends nothing to the old generation's w
       await tools.invoke("coding_steer", { jobId, message: "Then lint" }, call("call-2")),
     ).toMatchObject({ kind: "denied" });
     expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
+  }
+});
+
+test("Reset or owner loss during the stock thread check leaves no instruction to replay", async () => {
+  for (const reset of [true, false]) {
+    using local = fixture();
+    let active = true;
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => active)!;
+    local.during.preflight = () => {
+      if (reset) local.reset();
+      else active = false;
+    };
+    const result = await tools.invoke("delegate_coding", { task: "Fix it" }, call("task"));
+    expect(result).toMatchObject({ kind: "denied" });
+    await lane.start();
+    expect(local.names()).toEqual(["launch"]);
+    expect(local.outstanding()).toBe(false);
+    expect(
+      local.ledger.database.query("SELECT send_text FROM coding_worker_jobs").values(),
+    ).toEqual([[null]]);
   }
 });
 
@@ -1035,11 +1098,9 @@ test("status settles a stopping job and reads only under the binding it ends wit
       { task: "Fix it" },
       call("call-1"),
     )) as Started;
-    // T3 goes away between status's own binding check and the replay's.
-    local.during.binding = () => {
-      local.during.binding = () => {
-        local.state.binding = undefined;
-      };
+    // T3 goes away after the replay and before the status read.
+    local.during.send = () => {
+      local.state.binding = undefined;
     };
     expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
       kind: "untrusted",
@@ -1156,6 +1217,20 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
     await connect("fixture-admin", "desktop");
     expect(laneTools("fixture-admin", "read-only")).toEqual([]);
     expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+    for (const admitted of [false, true]) {
+      const admission = Promise.withResolvers<boolean>();
+      let active = true;
+      const tools = service.bindOperatorTools(
+        scopes.get("fixture-admin")!,
+        "user",
+        admission.promise,
+        () => active,
+      )!;
+      const result = tools.invoke("delegate_coding", {}, call("start"));
+      if (admitted) active = false;
+      admission.resolve(admitted);
+      expect(await result).toMatchObject({ kind: "denied" });
+    }
   } finally {
     for (const socket of sockets) socket.close();
     await service.close();
@@ -1171,7 +1246,7 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
   local.ledger.close();
   const upgraded = new Ledger(local.path);
   try {
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
     expect(upgraded.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
       sessionId: "voice-1",
       hasOutstandingWork: false,

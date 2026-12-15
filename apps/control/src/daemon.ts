@@ -320,10 +320,7 @@ async function startDaemon(
     codingTarget &&
     createCodingWorkerLane({
       ledger,
-      host: t3Operators.codingWorkerHost(codingTarget, {
-        origin: process.env.OVERSEER_CODING_T3_ORIGIN,
-        credentialPath: process.env.OVERSEER_CODING_T3_CREDENTIAL,
-      }),
+      host: t3Operators.codingWorkerHost(codingTarget),
       onError: (error) => console.error("Coding worker lane", errorMessage(error)),
     });
   if (codingWorkers) void codingWorkers.start();

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFile, mkdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import {
   type OperatorAction,
   type OperatorAttachment,
@@ -1138,11 +1138,29 @@ export class T3OperatorManager implements OperatorManagerContract {
     return (await this.#client.call<ThreadRead>("t3_thread_read", { threadId, limit: 1 })).thread;
   }
 
-  /** Workers in the owner-configured project, launched only under the enforced coding policy. */
-  codingWorkerHost(target: CodingWorkerTarget): CodingWorkerHost {
+  /** Resolve both workspaces under the same sign-in that will receive the job. */
+  async codingWorkerHost(target: CodingWorkerTarget): Promise<CodingWorkerHost> {
     if (target.projectId === this.projectId)
       throw new Error("Coding workers cannot run in the operator project");
-    return codingWorkerHost(this.#client, target);
+    const client = await this.#client.bindSignIn();
+    const workspace = async (projectId: string) => {
+      const project = await client.call<{ id: string; workspaceRoot: string }>("t3_project_read", {
+        projectId,
+      });
+      if (project.id !== projectId || !isAbsolute(project.workspaceRoot))
+        throw new Error("T3 returned an unexpected project");
+      return join(await realpath(project.workspaceRoot), sep);
+    };
+    const [operator, coding] = await Promise.all([
+      workspace(this.projectId),
+      workspace(target.projectId),
+    ]);
+    if (operator.startsWith(coding) || coding.startsWith(operator))
+      throw new Error("Coding workers cannot share the operator workspace");
+    const identity = createHash("sha256")
+      .update(JSON.stringify([client.identity, coding]))
+      .digest("hex");
+    return codingWorkerHost(client, target, `stock:full-access:${identity}`);
   }
 
   /** Strict read-only inspection facade for T3 thread co-presence (cannot approve or mutate). */

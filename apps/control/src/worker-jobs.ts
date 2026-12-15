@@ -32,37 +32,28 @@ export function migrateCodingWorkerJobs(database: Database): void {
   `);
 }
 
-/**
- * Schema 52 predates stock full-access threads. Mark provenance before the lane can reach T3,
- * even offline. Only a new launch sets the marker. An older writer still defaults to restricted,
- * and its opaque namespace could match a stock binding exactly.
- */
-export function prepareCodingWorkerJobs(
-  database: Database,
-  options: { releaseAll: boolean },
-): void {
-  database
-    .transaction(() => {
-      const marked = database
-        .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
-        .all()
-        .some(({ name }) => name === "stock_full_access");
-      if (!marked)
-        database.exec(`
-          ALTER TABLE coding_worker_jobs ADD COLUMN stock_full_access INTEGER NOT NULL
-            DEFAULT 0 CHECK (stock_full_access IN (0, 1));
-        `);
+/** Full access is granted only to new jobs. Retire restricted work even with T3 offline. */
+export function migrateStockCodingJobs(database: Database): void {
+  const marked = database
+    .query<{ name: string }, []>("PRAGMA table_info(coding_worker_jobs)")
+    .all()
+    .some(({ name }) => name === "stock_full_access");
+  if (marked) return;
+  database.exec(`
+    ALTER TABLE coding_worker_jobs ADD COLUMN stock_full_access INTEGER NOT NULL
+      DEFAULT 0 CHECK (stock_full_access IN (0, 1));
+  `);
+  handOffCodingJobs(database);
+}
 
-      // Without the opt-in the owner must resolve even stock threads in T3.
-      database.run(
-        `UPDATE coding_worker_jobs
-         SET state = CASE WHEN thread_id IS NULL THEN 'stopped' ELSE 'manual' END,
-           delivery_unknown = CASE WHEN send_id IS NULL THEN delivery_unknown ELSE 1 END,
-           send_id = NULL,
-           send_text = NULL
-         WHERE state IN ('launching', 'open', 'cancelling') AND (stock_full_access = 0 OR ?)`,
-        [Number(options.releaseAll)],
-      );
-    })
-    .immediate();
+/** Leave started threads with their owner, without keeping any instructions to replay. */
+export function handOffCodingJobs(database: Database): void {
+  database.run(`
+    UPDATE coding_worker_jobs
+    SET state = CASE WHEN thread_id IS NULL THEN 'stopped' ELSE 'manual' END,
+      delivery_unknown = CASE WHEN send_id IS NULL THEN delivery_unknown ELSE 1 END,
+      send_id = NULL,
+      send_text = NULL
+    WHERE state IN ('launching', 'open', 'cancelling')
+  `);
 }

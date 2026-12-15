@@ -182,6 +182,17 @@ test("a mismatched read never yields a job, exposes a reply, sends or stops", as
   }
 });
 
+test("a caller can withdraw an instruction after the thread read and before the send", async () => {
+  const { host, calls } = fakeT3([{ thread }, ack]);
+  await expect(
+    host.send(threadId, "Run lint", "send-id", () => {
+      expect(calls).toEqual([check]);
+      throw new Error("Reset");
+    }),
+  ).rejects.toThrow("Reset");
+  expect(calls).toEqual([check]);
+});
+
 test("send and stop recheck the current thread and keep their own request ids", async () => {
   const running = {
     thread: {

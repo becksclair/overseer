@@ -3107,7 +3107,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerShowsReminderCreates() &&
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
       const moveTool = desktopBrain && ownerShowsReminderMoves() ? moveReminderTool : undefined;
-      const desktopBrainReads = desktopBrain
+      // Some bindings can act, including a full-access T3 coding job. Keep them behind
+      // the typed owner gate and recheck admission before any invocation.
+      const desktopBrainTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
@@ -3158,7 +3160,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
-          ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
+          ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -3292,12 +3294,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               };
             return result.kind === "retain" ? denied : result;
           }
-          const desktopBrainRead = desktopBrainReads.find((read) =>
-            read?.tools.some((tool) => tool.name === name),
+          const desktopTool = desktopBrainTools.find((group) =>
+            group?.tools.some((tool) => tool.name === name),
           );
-          if (desktopBrainRead) {
+          if (desktopTool) {
             if (!desktopBrainCurrent()) return denied;
-            const result = await desktopBrainRead.invoke(name, args, call);
+            const result = await desktopTool.invoke(name, args, call);
             return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {

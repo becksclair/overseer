@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { operatorUnavailableReason, type OperatorToolBinding } from "@overseer/operator-contract";
 import {
+  CodingThreadChanged,
   isAmbiguousWorkerFailure,
   type CodingWorkerBinding,
   type CodingWorkerHost,
@@ -9,7 +10,7 @@ import {
 import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { Ledger } from "./ledger.ts";
-import { prepareCodingWorkerJobs } from "./worker-jobs.ts";
+import { handOffCodingJobs } from "./worker-jobs.ts";
 
 type JobRow = {
   job_id: string;
@@ -59,6 +60,7 @@ const tools = (Object.keys(schemas) as (keyof typeof schemas)[]).map((name) => (
 const SWEEP_MS = 30_000;
 
 class LaneClosed extends Error {}
+class StaleInstruction extends Error {}
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
@@ -82,7 +84,7 @@ export function codingWorkerTarget(
 
 /** Without the opt-in, hand outstanding threads to the owner without contacting T3. */
 export function releaseCodingWorkers(ledger: Ledger): void {
-  prepareCodingWorkerJobs(ledger.database, { releaseAll: true });
+  handOffCodingJobs(ledger.database);
 }
 
 /** Each full-access job keeps its original binding. Reset stops the previous generation's jobs. */
@@ -93,7 +95,6 @@ export function createCodingWorkerLane(options: {
 }) {
   const { ledger, host, onError } = options;
   const database = ledger.database;
-  prepareCodingWorkerJobs(database, { releaseAll: false });
 
   let offered: CodingWorkerBinding | undefined;
   let disposed = false;
@@ -143,7 +144,13 @@ export function createCodingWorkerLane(options: {
   async function readBound(job: JobRow, authorized?: () => boolean) {
     const current = await binding();
     if (!current || (authorized && !authorized())) return undefined;
-    if (boundTo(job, current)) return settle(host.read(job.thread_id!));
+    if (boundTo(job, current)) {
+      try {
+        return await settle(host.read(job.thread_id!));
+      } catch (error) {
+        if (!(error instanceof CodingThreadChanged)) throw error;
+      }
+    }
     // A stopped job is settled; only one still outstanding is handed to T3.
     if (job.state === "open" || job.state === "cancelling") unreachable(job);
     return undefined;
@@ -182,14 +189,24 @@ export function createCodingWorkerLane(options: {
       if (job.state !== "launching") unreachable(job);
       return fresh ? "stale" : "unknown";
     }
-    if (!isCurrent(job) || (fresh && !fresh.authorized())) return "stale";
-    if (fresh) update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
-    const sending = fresh ? { send_id: fresh.id, send_text: fresh.text } : job;
+    const authorized = () => !disposed && isCurrent(job) && (!fresh || fresh.authorized());
+    if (!authorized()) return "stale";
     let outcome: Delivery = "sent";
     try {
-      await settle(host.send(job.thread_id!, sending.send_text!, sending.send_id!));
+      await settle(
+        host.send(job.thread_id!, fresh?.text ?? job.send_text!, fresh?.id ?? job.send_id!, () => {
+          if (!authorized()) throw new StaleInstruction();
+          if (fresh)
+            update(job.job_id, { state: "open", send_id: fresh.id, send_text: fresh.text });
+        }),
+      );
     } catch (error) {
       if (error instanceof LaneClosed) throw error;
+      if (error instanceof StaleInstruction) return "stale";
+      if (error instanceof CodingThreadChanged) {
+        if (job.state !== "launching") unreachable(job);
+        return fresh ? "stale" : "unknown";
+      }
       if (isAmbiguousWorkerFailure(error)) return "unconfirmed";
       onError?.(error);
       // Unreachable or signed out: nothing was delivered. An earlier attempt stays pending for
@@ -219,6 +236,10 @@ export function createCodingWorkerLane(options: {
       if (worker.running) return "stopping";
     } catch (error) {
       if (error instanceof LaneClosed) throw error;
+      if (error instanceof CodingThreadChanged) {
+        unreachable(job);
+        return "manual";
+      }
       onError?.(error);
       return "stopping";
     }
@@ -357,20 +378,13 @@ export function createCodingWorkerLane(options: {
             const input = schemas.coding_status.safeParse(args);
             let job = input.success && owned(input.data.jobId);
             if (!job || !job.thread_id) return denied("No such coding job");
-            // Only a job under T3's current binding is read; a changed one is left for T3.
-            const current =
-              job.stock_full_access && job.state !== "manual" ? await binding() : undefined;
-            if (!active()) return denied("Tool binding is no longer active");
-            const bound = !!current && boundTo(job, current);
-            if (current && !bound && (job.state === "open" || job.state === "cancelling"))
-              unreachable(job);
-            // Reconciling may find T3 changed or gone; read only under the binding it ends with.
-            if (bound && job.state === "open") await deliver(job);
-            if (bound && job.state === "cancelling") await stop(job);
+            // Each operation checks its own binding. A normal status read needs just one check.
+            if (job.stock_full_access && job.state === "open" && job.send_id) await deliver(job);
+            if (job.stock_full_access && job.state === "cancelling") await stop(job);
             if (!active()) return denied("Tool binding is no longer active");
             job = row(job.job_id)!;
             const worker =
-              bound && job.state !== "manual"
+              job.stock_full_access && job.state !== "manual"
                 ? await readBound(job, active).catch((error: unknown) => {
                     if (error instanceof LaneClosed) throw error;
                   })

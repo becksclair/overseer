@@ -196,7 +196,6 @@ test.each([
   "OVERSEER_OLLAMA_CREDENTIALS",
   "OVERSEER_ANTHROPIC_CREDENTIALS",
   "OVERSEER_T3_CREDENTIAL",
-  "OVERSEER_CODING_T3_CREDENTIAL",
   "OVERSEER_PORTABLE_READ_CONFIG",
 ])("startup refuses a config that is also %s", async (other) => {
   const { configure, path } = await fixture();

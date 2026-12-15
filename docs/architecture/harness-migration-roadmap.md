@@ -50,6 +50,8 @@ On December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a
 
 The [desktop Brain coding tools](../../README.md#delegate-coding-to-stock-t3) use the operator's existing stock T3 connection. Only typed requests from the owning admin desktop can delegate trusted work to the configured project, instance and model. The December 13 experiment used a separate restricted host and does not establish behavior on stock T3.
 
+**Stock T3 check, 2026-12-15.** A compiled helper with a loopback Brain delegated a disposable file edit to Claude Haiku 5.5 on stock T3. The live thread reported `full-access`. After the helper restarted, the same job returned the file's random stamp as untrusted text with one run on record. A follow-up ran in the same thread. Cancellation ended it, and the ledger had no pending send. This checks the coding handoff. Comparing live foreground models remains open.
+
 Brain does not offer `codex_lookup`, since no enforced read-only connector boundary exists yet. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts, executable hooks and the full injection test suite. Only scoped policy tests cover that last gate.
 
 ### Stage 4 is underway

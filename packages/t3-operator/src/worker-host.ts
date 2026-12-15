@@ -18,8 +18,13 @@ export interface CodingWorkerHost {
    * match. A mismatched thread is left alone: it may not be ours.
    */
   launch(clientRequestId: string, title: string): Promise<string>;
-  /** T3 deduplicates by clientRequestId, so resending the same id is a safe reconcile. */
-  send(threadId: string, message: string, clientRequestId: string): Promise<void>;
+  /** Commit the send after checking the thread. T3 deduplicates the same clientRequestId. */
+  send(
+    threadId: string,
+    message: string,
+    clientRequestId: string,
+    commit?: () => void,
+  ): Promise<void>;
   read(threadId: string): Promise<CodingWorkerState>;
   /** Asks T3 to stop the thread. Only a later read showing it settled proves it stopped. */
   interrupt(threadId: string, clientRequestId: string): Promise<void>;
@@ -28,6 +33,13 @@ export interface CodingWorkerHost {
 /** The request may have taken effect; reconcile with the same client request id. */
 export function isAmbiguousWorkerFailure(error: unknown): boolean {
   return error instanceof T3McpError && error.kind === "ambiguous";
+}
+
+/** Leave a thread whose settings changed to its owner in T3. */
+export class CodingThreadChanged extends T3McpError {
+  constructor() {
+    super("t3_thread_read: the thread differs from the coding target", "definite");
+  }
 }
 
 const MODES = { runtimeMode: "full-access", interactionMode: "default" } as const;
@@ -110,7 +122,7 @@ export function codingWorkerHost(
       thread.archived !== false ||
       thread.readOnly === true
     )
-      throw new T3McpError("t3_thread_read: the thread differs from the coding target", "definite");
+      throw new CodingThreadChanged();
     return { thread, items };
   }
 
@@ -168,8 +180,9 @@ export function codingWorkerHost(
         throw new T3McpError("t3_thread_launch: the thread is not empty and idle", "definite");
       return threadId;
     },
-    async send(threadId, message, clientRequestId) {
+    async send(threadId, message, clientRequestId, commit) {
       await beforeMutation(threadId);
+      commit?.();
       const ack = await client.call("t3_thread_send", {
         threadId,
         message,

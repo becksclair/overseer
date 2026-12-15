@@ -16,7 +16,7 @@ import {
   type OperatorTarget,
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
-import { CODING_WORKER_POLICY, T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
+import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
 import { createControlService } from "./service.ts";
 import {
   LazyT3OperatorManager,
@@ -203,128 +203,136 @@ function t3StandIn(workspaceRoot: string, port = 0) {
   };
 }
 
-test("a separate coding host gets only worker traffic and never installs operator skills", async () => {
+test("coding uses the operator's stock T3 session and keeps its project and sign-in", async () => {
   const fixture = await lazyFixture();
-  const operator = t3StandIn(fixture.workspaceRoot);
-  const projectId = "worker";
-  const target = { projectId, instanceId: "claude", model: "fixture" };
-  const workspace = join(fixture.workspaceRoot, "..", "worker");
-  const credentialPath = join(workspace, "..", "worker.json");
+  const projectId = "coding";
+  const target = { projectId, instanceId: "claudeAgent", model: "fixture" };
+  const workspace = join(fixture.workspaceRoot, "..", "coding");
   const calls: string[] = [];
-  const thread = { threadId: "job", projectId, archived: false, runCount: 0, status: "idle" };
-  let projectRoot = workspace;
-  let session = "worker-session";
-  let unexpectedAuth = 0;
-  let redirect = false;
-  let revoked = false;
-  using fork = Bun.serve({
+  let handshakes = 0;
+  let codingRoot = workspace;
+  let token = "fixture";
+  const thread = {
+    threadId: "job",
+    projectId,
+    archived: false,
+    runCount: 0,
+    status: "idle",
+    activeRunId: null,
+    latestRunId: null,
+    providerInstanceId: target.instanceId,
+    model: target.model,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+  };
+  using stock = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      if (request.headers.get("authorization") !== `Bearer ${session}`) unexpectedAuth++;
-      if (revoked) return new Response(null, { status: 403 });
-      if (redirect) return Response.redirect(`${operator.origin}/mcp`, 307);
+      if (request.headers.get("authorization") !== `Bearer ${token}`)
+        return new Response(null, { status: 403 });
       const { id, method, params } = await request.json();
+      if (method === "initialize") handshakes++;
       if (id === undefined) return new Response(null, { status: 202 });
       if (method === "tools/call") calls.push(params.name);
       const replies: Record<string, unknown> = {
-        t3_project_read: { id: projectId, workspaceRoot: projectRoot },
+        t3_project_read: {
+          id: params.arguments?.projectId,
+          workspaceRoot:
+            params.arguments?.projectId === projectId ? codingRoot : fixture.workspaceRoot,
+        },
         orchestrator_capabilities: {
-          workerNamespace: session,
-          providers: [{ providerInstanceId: "claude", workerPolicies: [CODING_WORKER_POLICY] }],
-        },
-        t3_worker_launch: {
-          ...params.arguments,
-          threadId: "job",
-          runtimeMode: "approval-required",
+          runtimeMode: "full-access",
           interactionMode: "default",
-          resumed: false,
+          providers: [
+            {
+              providerInstanceId: target.instanceId,
+              models: [{ id: target.model }],
+              runtimeModes: ["full-access"],
+              canRunChildTask: true,
+              constraints: [],
+            },
+          ],
         },
-        t3_thread_read: { thread },
-        t3_thread_send: { threadId: "job", messageId: "msg", runId: "run", delivery: "sent" },
+        t3_thread_launch: {
+          threadId: thread.threadId,
+          projectId,
+          runId: null,
+          status: null,
+          modelSelection: { instanceId: target.instanceId, model: target.model, options: null },
+        },
+        t3_thread_read: { thread, items: [] },
+        t3_thread_send: {
+          threadId: thread.threadId,
+          messageId: "msg",
+          runId: "run",
+          delivery: "started",
+          status: "running",
+        },
+        t3_thread_interrupt: { threadId: thread.threadId, status: "no_active_run", runId: null },
       };
       return Response.json(
         { jsonrpc: "2.0", id, result: { structuredContent: replies[params.name] } },
-        { headers: { "mcp-session-id": session } },
+        { headers: { "mcp-session-id": "stock" } },
       );
     },
   });
-  const origin = fork.url.origin;
-  const store = (address = origin, expiresAt = Date.now() + 60_000) =>
-    writeFile(
-      credentialPath,
-      JSON.stringify({ origin: address, clientId: "test", accessToken: session, expiresAt }),
-      { mode: 0o600 },
-    );
-  const host = fixture.manager.codingWorkerHost(target, { origin, credentialPath });
+  const host = fixture.manager.codingWorkerHost(target);
   try {
     await mkdir(workspace);
-    await fixture.writeCredential(operator.origin);
+    await expect(host.binding()).rejects.toMatchObject({ reason: "credential-missing" });
+    await fixture.writeCredential(stock.url.origin);
     await fixture.manager.probe();
-    await expect(host.binding()).rejects.toThrow();
-    expect(calls).toEqual([]);
-    await store();
-    expect(await host.binding()).toEqual({ ...target, namespace: session });
+    const first = await host.binding();
+    expect(first).toMatchObject(target);
+    expect(first!.namespace).not.toContain(token);
     const id = await host.launch("start", "title");
     await host.send(id, "task", "first");
     expect((await host.read(id)).status).toBe("idle");
     await host.interrupt(id, "stop");
-    expect(calls).toEqual([
-      "orchestrator_capabilities",
-      "t3_project_read",
-      "t3_worker_launch",
-      "t3_thread_read",
-      "t3_thread_send",
-      "t3_thread_read",
-      "t3_thread_interrupt",
-    ]);
+    expect(
+      calls.filter((tool) =>
+        ["t3_thread_launch", "t3_thread_send", "t3_thread_interrupt"].includes(tool),
+      ),
+    ).toEqual(["t3_thread_launch", "t3_thread_send", "t3_thread_interrupt"]);
+    expect(handshakes).toBe(1);
     expect(await readdir(workspace)).toEqual([]);
 
-    // A replacement session needs new capabilities before it can touch a thread.
-    const before = calls.length;
-    session = "new-worker-session";
-    await store();
-    await expect(host.send(id, "later", "next")).rejects.toThrow();
-    await store(operator.origin);
-    await expect(host.binding()).rejects.toThrow();
-    const sameServer = fixture.manager.codingWorkerHost(target, {
-      origin: operator.origin,
-      credentialPath,
+    const restarted = new LazyT3OperatorManager({
+      workspaceRoot: fixture.workspaceRoot,
+      projectId: "project",
+      credentialPath: fixture.credentialPath,
     });
-    await expect(sameServer.binding()).rejects.toThrow(/separate/i);
-    await store(origin, Date.now() - 1);
-    await expect(host.binding()).rejects.toThrow();
+    expect(await restarted.codingWorkerHost(target).binding()).toEqual(first);
+    // A replacement login cannot send under the previous binding, even between checks.
+    await Bun.sleep(5);
+    token = "replacement";
+    await writeFile(
+      fixture.credentialPath,
+      JSON.stringify({
+        origin: stock.url.origin,
+        clientId: "test",
+        accessToken: token,
+        expiresAt: Date.now() + 60_000,
+      }),
+    );
+    const before = calls.length;
+    await expect(host.send(id, "later", "next")).rejects.toThrow();
     expect(calls).toHaveLength(before);
-    await store();
-    expect((await host.binding())?.namespace).toBe(session);
-    expect(unexpectedAuth).toBe(0);
+    const changed = await host.binding();
+    expect(changed).toMatchObject(target);
+    expect(changed!.namespace).not.toBe(first!.namespace);
 
-    projectRoot = fixture.workspaceRoot;
+    await expect(
+      fixture.manager.codingWorkerHost({ ...target, projectId: "project" }).binding(),
+    ).rejects.toThrow(/operator/i);
+    codingRoot = join(workspace, "alias");
+    await symlink(fixture.workspaceRoot, codingRoot, "dir");
     await expect(host.binding()).rejects.toThrow(/operator/i);
     await expect(host.read(id)).rejects.toThrow();
-    projectRoot = workspace;
-    revoked = true;
-    await expect(host.binding()).rejects.toMatchObject({
-      code: "unauthorized",
-      kind: "definite",
-      message: expect.stringContaining("OVERSEER_CODING_T3_CREDENTIAL"),
-    });
-    revoked = false;
-    redirect = true;
-    await expect(host.binding()).rejects.toThrow();
-    await expect(fixture.manager.codingWorkerHost(target, { origin }).binding()).rejects.toThrow();
-    await expect(
-      fixture.manager.codingWorkerHost(target, { credentialPath }).binding(),
-    ).rejects.toThrow();
-    await fork.stop(true);
-    await expect(host.binding()).rejects.toThrow();
     await fixture.manager.probe();
     expect(fixture.manager.availabilitySnapshot().status).toBe("available");
-    expect(operator.calls).toEqual(["t3_project_read", "t3_project_read"]);
-    await fixture.manager.codingWorkerHost(target).binding();
-    expect(operator.calls.at(-1)).toBe("orchestrator_capabilities");
   } finally {
-    operator.stop();
     await fixture.cleanup();
   }
 });

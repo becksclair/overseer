@@ -3,7 +3,6 @@ import { lstat, readlink, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { OperatorModelChoice } from "@overseer/protocol";
-import { dedicatedCodingHost, type WorkerConnection } from "./t3-coding-host.ts";
 import {
   OperatorUnavailableError,
   operatorUnavailableReason,
@@ -85,10 +84,6 @@ const AVAILABILITY_STALE_AFTER_MS = 10_000;
 export async function createT3OperatorManager(
   options: T3OperatorSettings,
 ): Promise<T3OperatorManager> {
-  return (await connectToT3(options)).manager;
-}
-
-async function connectToT3(options: T3OperatorSettings) {
   const credentialPath = options.credentialPath ?? defaultT3CredentialPath();
   const credential = await readT3Credential(credentialPath);
   if (credential.expiresAt <= Date.now())
@@ -132,8 +127,7 @@ async function connectToT3(options: T3OperatorSettings) {
         "Could not install the operator skills",
       ),
     );
-  const manager = new T3OperatorManager({ client, projectId, onError: options.onError });
-  return { manager, workspaceRoot };
+  return new T3OperatorManager({ client, projectId, onError: options.onError });
 }
 
 /**
@@ -145,7 +139,6 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
   readonly #settings: T3OperatorSettings;
   #availability: OperatorAvailability = { status: "connecting" };
   #manager: T3OperatorManager | undefined;
-  #operatorRoot: string | undefined;
   #attempt: Promise<T3OperatorManager> | undefined;
   #refresh: Promise<void> | undefined;
   #answeredAt = Date.now();
@@ -180,11 +173,10 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
    */
   connect(): Promise<T3OperatorManager> {
     if (this.#manager) return Promise.resolve(this.#manager);
-    this.#attempt ??= connectToT3(this.#settings)
+    this.#attempt ??= createT3OperatorManager(this.#settings)
       .then(
-        ({ manager, workspaceRoot }) => {
+        (manager) => {
           this.#manager = manager;
-          this.#operatorRoot = workspaceRoot;
           this.#availability = { status: "available" };
           return manager;
         },
@@ -276,22 +268,25 @@ export class LazyT3OperatorManager implements OperatorManagerContract {
     return (await this.connect()).launchProblemReport(input);
   }
 
-  /** Connects on first use, so an offline T3 only makes the lane unsupported until it returns. */
-  codingWorkerHost(target: CodingWorkerTarget, worker: WorkerConnection = {}): CodingWorkerHost {
-    if (worker.origin !== undefined || worker.credentialPath !== undefined) {
-      return dedicatedCodingHost(target, worker, this.#settings, async () => {
-        // An explicitly selected operator project can live outside OVERSEER_T3_WORKSPACE.
-        if (this.#settings.projectId) await this.connect();
-        return this.#operatorRoot ?? this.#settings.workspaceRoot;
-      });
+  /** The lane serializes each binding check with the operation it authorizes. */
+  codingWorkerHost(target: CodingWorkerTarget): CodingWorkerHost {
+    let bound: CodingWorkerHost | undefined;
+    function current() {
+      if (!bound) throw new Error("Coding workers are unavailable");
+      return bound;
     }
-    const host = async () => (await this.connect()).codingWorkerHost(target);
     return {
-      binding: async () => (await host()).binding(),
-      launch: async (...args) => (await host()).launch(...args),
-      send: async (...args) => (await host()).send(...args),
-      read: async (...args) => (await host()).read(...args),
-      interrupt: async (...args) => (await host()).interrupt(...args),
+      binding: async () => {
+        bound = undefined;
+        const host = await (await this.connect()).codingWorkerHost(target);
+        const binding = await host.binding();
+        if (binding) bound = host;
+        return binding;
+      },
+      launch: async (...args) => current().launch(...args),
+      send: async (...args) => current().send(...args),
+      read: async (...args) => current().read(...args),
+      interrupt: async (...args) => current().interrupt(...args),
     };
   }
 
