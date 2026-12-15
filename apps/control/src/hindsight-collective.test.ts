@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective.ts";
-import { configureHindsight } from "./hindsight-daemon.ts";
+import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
@@ -58,7 +58,6 @@ test("only the installed app and its own canonical profile may open the producti
     expect(hindsightProfile(ledger, "owned", host)).toBe("production");
     for (const change of [
       { parent: () => "" },
-      { environment: development },
       { home: "/temporary" },
       { cwd: home },
       { executable: join(home, "build/Helpers/overseerd") },
@@ -67,6 +66,9 @@ test("only the installed app and its own canonical profile may open the producti
         "owning desktop",
       );
     }
+    expect(() => hindsightProfile(ledger, "owned", { ...host, environment: development })).toThrow(
+      "OVERSEER_HINDSIGHT_DEV_",
+    );
     expect(() => hindsightProfile(ledger, undefined, host)).toThrow("owning desktop");
     const alias = join(home, "copied-name");
     linkSync(ledger, alias);
@@ -169,6 +171,65 @@ function setup() {
 }
 
 const identity = { peer_id: "kate-dev", bank_id: bank, scope: "development", private_only: true };
+
+test("an offline Collective backs off, then a fresh turn wakes the pending capture", async () => {
+  using source = setup();
+  const times: number[] = [];
+  const again = Promise.withResolvers<void>();
+  const memory = configureHindsight(
+    source.ledger.database,
+    development,
+    fail,
+    "development",
+    async () => {
+      times.push(performance.now());
+      if (times.length === 3) again.resolve();
+      return new Response(null, { status: 503 });
+    },
+  )!;
+  const stop = startHindsightCapture({
+    database: source.ledger.database,
+    feed: source.ledger.brainTranscripts,
+    hindsight: memory,
+    isCurrent: binding.isCurrent,
+    onError: fail,
+  });
+  try {
+    source.commit("Synthetic turn");
+    await again.promise;
+    expect(times[1]! - times[0]!).toBeGreaterThan(900);
+    expect(times[2]! - times[1]!).toBeGreaterThan(1800);
+    await Bun.sleep(10);
+    source.commit("New synthetic turn");
+    await Bun.sleep(100);
+    expect(times).toHaveLength(4);
+    expect(source.receipts.cursor(scope)).toBe(0);
+  } finally {
+    await stop();
+  }
+}, 8000);
+
+test("invalid Collective queries are denied before grant checks, not reported as outages", async () => {
+  using source = setup();
+  let requests = 0;
+  const memory = configureHindsight(
+    source.ledger.database,
+    development,
+    fail,
+    "development",
+    async () => {
+      requests++;
+      throw new Error("unexpected request");
+    },
+  )!;
+  const tools = memory.bind(binding);
+  const input = { query: "x".repeat(2001) };
+  expect(await tools.invoke("memory_recall", input)).toMatchObject({ kind: "denied" });
+  expect(tools.tools[0]!.inputSchema.safeParse(input).success).toBe(false);
+  expect(tools.tools[0]!.inputSchema.safeParse({ query: "x".repeat(2000) }).success).toBe(true);
+  expect(requests).toBe(0);
+  await memory.close();
+});
 
 test.each([
   { scope: "production" },
@@ -370,6 +431,36 @@ test("the production companion can read shared and own results, a capture grant 
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
   expect(paths).toEqual(["identity", "recall", "identity"]);
+  await memory.close();
+});
+
+test("private capture fits the Collective byte limit without splitting a Unicode scalar", async () => {
+  using source = setup();
+  const operation_id = crypto.randomUUID();
+  let sent: string | undefined;
+  const memory = configureHindsight(
+    source.ledger.database,
+    development,
+    fail,
+    "development",
+    async (url, init) => {
+      if (url.endsWith("/identity")) return Response.json({ ...identity, role: "capture" });
+      if (url.endsWith("/retain")) {
+        const item = JSON.parse(String(init.body)).items[0];
+        sent = item.content;
+        return Response.json(
+          { bank_id: bank, operation_id, document_ids: [item.document_id] },
+          { status: 202 },
+        );
+      }
+      return Response.json({ bank_id: bank, operation_id, status: "completed", terminal: true });
+    },
+  )!;
+  const prefix = "歌".repeat(10922);
+  source.commit(prefix + "🌺");
+  await memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent);
+  expect(sent?.length).toBe(prefix.length);
+  expect(sent === prefix).toBe(true);
   await memory.close();
 });
 

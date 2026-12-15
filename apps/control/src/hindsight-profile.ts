@@ -38,11 +38,15 @@ export function hindsightProfile(
     ledgerPath === installed &&
     desktopInstance &&
     host.home === accountHome &&
-    host.cwd === join(accountHome, ".overseer") &&
-    !Object.keys(host.environment).some((key) =>
-      /^OVERSEER_HINDSIGHT_(DEV_|FIXTURE_|MCP_URL$)/.test(key),
-    )
+    host.cwd === join(accountHome, ".overseer")
   ) {
+    for (const key of Object.keys(host.environment)) {
+      const conflict = /^OVERSEER_HINDSIGHT_(DEV_|FIXTURE_|MCP_URL$)/.exec(key);
+      if (conflict)
+        throw new StartupError(
+          `Remove ${conflict[0]} settings from the installed app's launch environment.`,
+        );
+    }
     for (const root of [accountHome, "/"]) {
       const contents = join(root, "Applications/Overseer.app/Contents");
       if (

@@ -89,6 +89,16 @@ type Settings = NonNullable<ReturnType<typeof collectiveSettings>>;
 /** Collective uses one logical alias for many physical banks. The grant's verified
  * peer and deployment scope determine where reads and writes actually go. */
 export class CollectiveMemory {
+  readonly recallInput = memoryRecallInput.extend({ query: z.string().trim().min(1).max(2000) });
+  /** The service rejects the entire record above 32 KiB. Buffer.write preserves scalar boundaries. */
+  captureText(text: string) {
+    const limit = 32_768;
+    if (Buffer.byteLength(text) <= limit) return text;
+    const prefix = Buffer.alloc(limit);
+    const length = prefix.write(text);
+    return prefix.toString("utf8", 0, length);
+  }
+
   readonly #lifetime = new AbortController();
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
@@ -153,8 +163,8 @@ export class CollectiveMemory {
   }
 
   async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
-    const request = memoryRecallInput.safeParse(input).data;
-    if (!request || Array.from(request.query).length > 2000) throw unavailable();
+    const request = this.recallInput.safeParse(input).data;
+    if (!request) throw unavailable();
     const signal = AbortSignal.any([
       this.#lifetime.signal,
       AbortSignal.timeout(70_000),

@@ -103,6 +103,7 @@ export function startHindsightCapture({
   let stopped = false;
   let draining: Promise<void> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let delayMs = captureRetryDelayMs;
 
   async function drain() {
     for (const [key, scope] of queue) {
@@ -128,9 +129,11 @@ export function startHindsightCapture({
           retry = setTimeout(() => {
             retry = undefined;
             startDrain();
-          }, captureRetryDelayMs).unref();
+          }, delayMs).unref();
+          delayMs = Math.min(delayMs * 2, 60_000);
           return;
         }
+        delayMs = captureRetryDelayMs;
       } catch {
         onError();
       }
@@ -149,6 +152,10 @@ export function startHindsightCapture({
 
   function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
     if (stopped) return;
+    // A new eligible turn can retry a pre-write outage immediately. A reserved write is never replayed.
+    clearTimeout(retry);
+    retry = undefined;
+    delayMs = captureRetryDelayMs;
     queue.set(brainThreadId(voiceSessionId, threadGeneration), {
       sessionId: voiceSessionId,
       threadGeneration,

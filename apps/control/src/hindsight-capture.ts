@@ -83,10 +83,14 @@ export class HindsightIntegration {
         if (!Number.isSafeInteger(sequence) || sequence <= after)
           throw new Error("Hindsight capture feed is out of sequence");
 
-        const content = capture?.text
+        const trimmed = capture?.text
           .trim()
           .slice(0, MAX_MEMORY_CONTENT)
           .replace(/[\uD800-\uDBFF]$/u, "");
+        const content =
+          trimmed && this.memory instanceof CollectiveMemory
+            ? this.memory.captureText(trimmed)
+            : trimmed;
         const request = content
           ? hindsightRetainRequest(
               source,
@@ -119,9 +123,13 @@ export class HindsightIntegration {
 
   bind({ scope, trigger, isCurrent, claimRetain }: Binding) {
     const source = { ...scope };
-    const explicitRetain = trigger === "user" && !(this.memory instanceof CollectiveMemory);
+    const collective = this.memory instanceof CollectiveMemory;
+    const explicitRetain = trigger === "user" && !collective;
+    const recall = collective
+      ? { ...recallTool, inputSchema: this.memory.recallInput }
+      : recallTool;
     return {
-      tools: explicitRetain ? [recallTool, retainTool] : [recallTool],
+      tools: explicitRetain ? [recall, retainTool] : [recall],
       invoke: async (
         name: string,
         args: unknown,
@@ -131,7 +139,7 @@ export class HindsightIntegration {
         const current = () => !this.#closing && !signal?.aborted && isCurrent() === true;
         if (!current()) return stale();
         if (name === recallTool.name) {
-          const input = memoryRecallInput.safeParse(args).data;
+          const input = recall.inputSchema.safeParse(args).data;
           if (!input) return denied("Invalid memory recall arguments");
           try {
             const value = await this.memory.recall(input, current, signal);

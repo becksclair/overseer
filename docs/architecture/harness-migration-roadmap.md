@@ -250,7 +250,7 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 - **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
 - **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
 - **Permissions and injection gate passed on 2026-12-15** for the current tool set. Keep the synthetic suite and extend its coverage as new capabilities become available.
-- **Compiled binary gate.** Test the shipped `Helpers/overseerd` from a clean temporary directory with T3 offline, a real OAuth refresh and a real Hindsight MCP connection. No live routine provider is required. The signed 7.6.2 helper passed offline startup and two real Codex grant rotations across process restarts on 2026-12-15. Both model turns used a loopback fixture. The isolated Collective capture and recall check exercises the personal integration separately.
+- **Compiled binary gate passed on 2026-12-15.** The signed 7.6.2 `Helpers/overseerd` started with T3 offline and rotated a separate real Codex OAuth grant twice across restarts in a clean profile. It also retained a synthetic fact over authenticated MCP to stock Hindsight 1.3.1 with temporary Postgres storage. A fresh process recalled the fact and Brain received it inside the untrusted-data fence. The Codex model, embeddings and memory inference used local fixtures. No live routine provider is required. Personal Collective capture and recall have their own verification.
 
 ### First opt-in trial
 
