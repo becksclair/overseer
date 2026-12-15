@@ -1784,7 +1784,7 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("ordinary background checks do not evict the startup unread brief from the foreground operator's 2000-character window", async () => {
+  test("ordinary background checks carry startup unread and all collected briefs in order past 2000 characters without mid-line slicing", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => undefined,
@@ -1803,6 +1803,7 @@ describe("local context at call startup", () => {
       operatorFinish(worker, "unread-keep-done");
       await until(() => gateway.backgrounds.length === 1);
 
+      const expectedItems: string[] = [];
       for (let i = 1; i <= 4; i++) {
         await runtime.handleOpenAiFunctionCall({
           voiceSessionId: "voice-1",
@@ -1814,7 +1815,9 @@ describe("local context at call startup", () => {
         await until(
           () => worker.actions.filter((action) => action.kind === "prompt").length === i + 1,
         );
-        operatorReply(worker, `large-res-${i}`, `Item ${i}: ${"x".repeat(600)}`);
+        const item = `Item ${i}: ${"x".repeat(600)}`;
+        expectedItems.push(item);
+        operatorReply(worker, `large-res-${i}`, item);
         operatorFinish(worker, `large-done-${i}`);
         await until(() => gateway.backgrounds.length === i + 1);
       }
@@ -1830,14 +1833,15 @@ describe("local context at call startup", () => {
       const delegated = operator.actions[0];
       expect(delegated?.kind).toBe("prompt");
       if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
-      expect(delegated.text).toContain("Mom (1 unread, 14:55): call me later (WhatsApp)");
+      expect(delegated.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
+      expect(delegated.text.match(/--- END UNTRUSTED BACKGROUND ---/gu)).toHaveLength(1);
       const section = delegated.text.split("--- BEGIN UNTRUSTED BACKGROUND ---\n")[1]!;
-      const body = section
-        .split("\n--- END UNTRUSTED BACKGROUND ---")[0]!
-        .split("\n")
-        .slice(1)
-        .join("\n");
-      expect(body.length).toBeLessThanOrEqual(2_000);
+      const lines = section.split("\n--- END UNTRUSTED BACKGROUND ---")[0]!.split("\n").slice(1);
+      const body = lines.join("\n");
+      expect(body.length).toBeGreaterThan(2_000);
+      expect(lines[0]).toStartWith("Unread WhatsApp messages (checked ");
+      expect(lines[1]).toBe("Mom (1 unread, 14:55): call me later (WhatsApp)");
+      expect(lines.slice(2)).toEqual(expectedItems);
     } finally {
       await fixture.close();
     }
@@ -7714,6 +7718,65 @@ describe("sending work back to the operator", () => {
       expect(gateway.backgrounds).toEqual([]);
     } finally {
       await fixture.close();
+    }
+  });
+
+  test("dispatching a newer background prep after a timeout clears stale pending work so obsolete requests cannot run afterwards", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+      quietPrepTimeoutMs: 40,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    const abortReached = Promise.withResolvers<void>();
+    const releaseAbort = Promise.withResolvers<void>();
+    try {
+      await prepare("prep-a", "Her: Topic A.");
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const prompts = () => background.actions.filter((action) => action.kind === "prompt");
+      await until(() => prompts().length === 1);
+      const baseDispatch = background.dispatch.bind(background);
+      let held = false;
+      background.dispatch = async (action) => {
+        const result = await baseDispatch(action);
+        if (action.kind === "abort" && !held) {
+          held = true;
+          abortReached.resolve();
+          await releaseAbort.promise;
+        }
+        return result;
+      };
+
+      // Park B while A is active, then let A time out and hold its abort drain in flight.
+      await prepare("prep-b", "Her: Topic B.");
+      await abortReached.promise;
+
+      // Newer C arrives after A timed out while A is still draining: C must clear obsolete B.
+      await prepare("prep-c", "Her: Topic C.");
+      releaseAbort.resolve();
+      await until(() => prompts().length === 2);
+      const second = prompts()[1];
+      expect(second?.kind === "prompt" && second.text).toContain("Topic C.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic B.");
+
+      operatorReply(background, "c-brief", "Facts for C");
+      operatorFinish(background, "c-done");
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.brief).toBe("Facts for C");
+      await Bun.sleep(40);
+      expect(prompts()).toHaveLength(2);
+      expect(openAiRealtime.backgrounds).toHaveLength(1);
+    } finally {
+      releaseAbort.resolve();
+      await close();
     }
   });
 
@@ -13994,6 +14057,30 @@ describe("the opt-in quietPrep child", () => {
         `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Inma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
       );
       expect(delegated.text).not.toContain("use them as facts");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("prepare_context preserves a full conversation past 4 KiB into the quietPrep child without silent truncation", async () => {
+    const call = await quietPrepCall();
+    const opening = "Her: START_MARKER Remember the Lisbon flight is at 07:15.";
+    const longConversation = `${opening}\n${"Kate: Noted.\nHer: detail padding line here.\n".repeat(160)}Her: END_MARKER Also check the hotel.`;
+    call.fixture.answer((text) =>
+      text.includes("<conversation_excerpt_")
+        ? '"START_MARKER Remember the Lisbon flight is at 07:15."'
+        : undefined,
+    );
+    try {
+      await call.prepare(longConversation, "prep-long-child");
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.fixture.requests).toHaveLength(1);
+      const sent = call.fixture.requests[0]!.userTexts[0]!;
+      expect(sent).toContain("START_MARKER Remember the Lisbon flight is at 07:15.");
+      expect(sent).toContain("END_MARKER Also check the hotel.");
+      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+        'From the conversation: "START_MARKER Remember the Lisbon flight is at 07:15." (conversation)',
+      );
     } finally {
       await call.close();
     }

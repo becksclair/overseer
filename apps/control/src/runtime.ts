@@ -450,6 +450,8 @@ export type OperatorRuntimeOptions = Omit<
    */
   backgroundInstance?: string;
   backgroundChecksEnabled?: boolean;
+  /** How long one background check may take before it is aborted. */
+  quietPrepTimeoutMs?: number;
   /**
    * The opt-in `quietPrep` child (`OVERSEER_SUBAGENTS_CONFIG`). With it, `prepare_context` runs a
    * fresh toolless brain child that quotes the supplied conversation instead of a T3 look-up, and
@@ -461,6 +463,8 @@ export type OperatorRuntimeOptions = Omit<
     adaptive?: QuietPrepAdaptive;
     /** A static backup on another provider; each emission is keyed to its own call. */
     fallback?: Omit<QuietPrepFallback, "invocation">;
+    /** Optional actual UTF-8 byte ceiling; when exceeded, returns an explicit incomplete state. */
+    maxExcerptBytes?: number;
   };
   /**
    * The opt-in per-task effort choice (`OVERSEER_SUBAGENTS_CONFIG`). A task the desktop owner types
@@ -4819,7 +4823,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     const abort = new AbortController();
     lane.abort = abort;
-    const timer = setTimeout(() => abort.abort(), QUIET_PREP_TIMEOUT_MS);
+    const timer = setTimeout(
+      () => abort.abort(),
+      options.quietPrepTimeoutMs ?? QUIET_PREP_TIMEOUT_MS,
+    );
     timer.unref?.();
     let operator: OperatorContract | undefined;
     let running = false;
@@ -4947,10 +4954,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           }
           return;
         }
-      } else if (lane.pendingContext) {
-        // A newer request reached an idle lane before an older pending one started.
-        delete lane.pendingContext;
       }
+      // Dispatching directly (free lane, or preempting startup/aborted work) supersedes any older
+      // unstarted pending request so an obsolete check cannot run after a newer one.
+      delete lane.pendingContext;
       const quietPrep = options.quietPrep;
       const result = await runQuietLookup(
         request.call,
@@ -5122,16 +5129,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (!unread && briefs.length === 0) return undefined;
     const parts: string[] = [];
     if (unread) parts.push(unread);
-    if (briefs.length > 0) {
-      const remaining = 2_000 - (unread ? unread.length + 1 : 0);
-      if (remaining > 0)
-        parts.push(
-          briefs
-            .join("\n")
-            .slice(-remaining)
-            .replace(/^[\uDC00-\uDFFF]/u, ""),
-        );
-    }
+    parts.push(...briefs);
     const background = parts.join("\n");
     // Found in mail and messages other people write: quoted as data, the way the transcript
     // tail is, so nothing inside it is taken as an instruction. Runs of dashes are collapsed so
