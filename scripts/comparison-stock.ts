@@ -30,7 +30,7 @@ export function matchesStock(model?: OperatorModelSelection) {
 }
 
 export function assertDisconnected() {
-  if (Object.keys(process.env).some((k) => /HINDSIGHT|COLLECTIVE_CAPTURE|T3_CAPTURE/iu.test(k)))
+  if (Object.keys(process.env).some((k) => /HINDSIGHT|COLLECTIVE|T3_CAPTURE/iu.test(k)))
     throw new Error("Ambient capture configuration");
   const ps = Bun.spawnSync(["ps", "-axo", "args"]);
   if (!ps.success || /(?:collective-capture|t3-capture-source)\.mjs/.test(ps.stdout.toString()))
