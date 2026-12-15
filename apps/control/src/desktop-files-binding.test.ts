@@ -192,7 +192,10 @@ test.skipIf(process.platform !== "darwin")(
     expect((await change("sample.txt"))[0]).toMatchObject({ effect: "verified" });
     expect((await change("other.txt"))[0]).toMatchObject({ code: "DestinationExists" });
     await p.batch([list, {}]);
-    expect((await change("third.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect((await change("third.txt"))[0]).toMatchObject({
+      effect: "verified",
+      reportScope: expect.stringContaining("[observed]"),
+    });
     expect(p.binding.desktop!.canReport!("observed")).toBe(true);
     expect(p.scopes.at(-1)).toBe("partial");
     expect(p.binding.desktop!.canReport!("effect")).toBe(false);
@@ -291,11 +294,24 @@ test.skipIf(process.platform !== "darwin")(
     expect(proof).toMatchObject({
       kind: "action",
       effect: "verified",
-      proof: { kind: "file_moved", sourceAbsent: true, folder: dest, name: "sample.txt" },
+      proof: {
+        kind: "file_moved",
+        sourceAbsent: true,
+        folder: dest,
+        name: "sample.txt",
+        folderName: "Ready",
+      },
+      reportScope: expect.stringContaining("independently verified"),
     });
     expect(p.events).toEqual(["invalidate"]);
     expect(await p.binding.desktop!.beforeSend()).toBe(true);
     expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    const [lookedAgain] = await p.batch([list, { folder: dest }]);
+    expect(lookedAgain).not.toHaveProperty("reportScope");
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
     expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);
     expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
     expect(existsSync(path("Archive", "sample.txt"))).toBe(false);

@@ -487,9 +487,11 @@ export function bindDesktop(
     if (evidence.awaitingReadback()) return;
     const partial = !!fileRefusal() || !!proposal?.blocked || evidence.hasRefusal();
     if (partial && (reading || claim !== "observed")) return;
+    // A report phrased as an observation can still describe a file change
+    // we independently verified. An unresolved sibling always takes priority.
+    if (!partial && fileReport === "effect") return "verified";
     if (claim === "observed" && (fileReport || verifiedFile || evidence.supports(claim)))
       return partial ? "partial" : "observed";
-    if (fileReport === "effect") return "verified";
     if (fileReport === "observed") return claim === "effect" ? undefined : "observed";
     if (evidence.supports(claim)) return evidence.scope(claim);
   }
@@ -558,8 +560,14 @@ export function bindDesktop(
       if (fileReport !== "effect") fileReport = "observed";
       desktopTelemetry({ kind: "capture", ...step, status: "ok" });
     }
-    const data = { ...result, ...observationOnly() };
-    return desktopObservation({ data, isCurrent });
+    const scope =
+      result.kind === "action" && reportScope("effect") === "verified"
+        ? {
+            reportScope:
+              "The file change in this result was independently verified at the destination and source. If that completes the request, report it now. No further lookup is needed to verify this step.",
+          }
+        : observationOnly();
+    return desktopObservation({ data: { ...result, ...scope }, isCurrent });
   }
 
   function response(
