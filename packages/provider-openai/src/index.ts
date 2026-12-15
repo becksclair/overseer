@@ -26,6 +26,7 @@ import {
   type RegisterJudge,
   type TurnClassifier,
   type TurnIntent,
+  type TurnIntentRequest,
   type WaitingTask,
 } from "./intent.ts";
 
@@ -305,6 +306,8 @@ type DesktopSpeech = {
   speaking?: boolean;
   finished?: boolean;
   noTranscript?: Timer;
+  /** A handoff can arrive while the caller's finished turn is being judged. */
+  handoff?: { ids: string[]; wake?: () => void };
 };
 type DialogueTurn = {
   role: "user" | "assistant";
@@ -363,6 +366,8 @@ type ActiveCall = {
   mobile: boolean;
   desktopSpeech?: DesktopSpeech;
   desktopWork?: VisualTurnState;
+  /** Last caller action in this grant, for resolving references in the turn judge only. */
+  desktopRequest?: string;
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -450,6 +455,8 @@ const ANDROID_SCREEN_OFFER_NOTE =
   "She offered her phone screen for her next turn. If she asks about it, wait for the screen reader's result before answering. Handle unrelated requests normally.";
 const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer active.";
 const DESKTOP_STOPPED_NOTE = "Disregard the previous desktop request. Do not speak a result.";
+const DESKTOP_STATUS_NOTE =
+  "No change to the Mac task. If asked how it is going, give only the latest verified progress on this task. If none has arrived, say so. Do not guess or start new work.";
 const VISUAL_FAILED_NOTE = "Visual inspection failed and is no longer active.";
 const VISUAL_ALREADY_ANSWERED =
   "That visual question was already handled by the screen inspection lane. Do not repeat it.";
@@ -1173,7 +1180,9 @@ export class OpenAiLiveGateway {
   private endDesktopSpeech(call: ActiveCall, phase: Exclude<DesktopPhase, "start">): void {
     const speech = call.desktopSpeech;
     clearTimeout(speech?.noTranscript);
+    speech?.handoff?.wake?.();
     call.desktopSpeech = undefined;
+    if (phase !== "resume" || !call.desktopWork) call.desktopRequest = undefined;
     if (phase !== "resume" && call.desktopWork) this.invalidateVisualTurn(call, call.desktopWork);
     this.desktopPhase(call, phase, speech?.turnId);
     if (phase === "resume") this.flushPendingVisualAnswers(call);
@@ -1417,6 +1426,12 @@ export class OpenAiLiveGateway {
       this.armTurn(call, "user", speaking);
       return;
     }
+    const handoff = call.desktopSpeech?.handoff;
+    if (handoff) {
+      handoff.ids.push(delegationId);
+      handoff.wake?.();
+      return;
+    }
     const waiting = call.unclaimed?.shift();
     if (waiting) {
       clearTimeout(waiting.timer);
@@ -1471,17 +1486,62 @@ export class OpenAiLiveGateway {
     call.orphan = orphan;
   }
 
-  private inspection(call: ActiveCall, turn: DialogueTurn) {
+  private inspection(call: ActiveCall, turn: DialogueTurn, dialogue: Dialogue) {
+    const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
+    const prior = desktop?.mode === "on" && call.desktopRequest;
     return {
+      dialogue: prior
+        ? [
+            { role: "user" as const, text: prior },
+            { role: "user" as const, text: turn.text },
+          ]
+        : dialogue,
       allowVisual: turn.provisionalVisual === true,
       ...(turn.androidScreen ? { screenOffered: true } : {}),
-      ...(turn.desktopSpeech && turn.provisionalVisual
+      ...(desktop
         ? {
-            desktopMode: turn.desktopSpeech.mode,
+            desktopMode: desktop.mode,
             desktopActive: !!call.desktopWork,
           }
         : {}),
     };
+  }
+
+  /** Keep a native handoff bound to this utterance throughout classification. Only
+   * an affirmative action waits for one. Stop and status take effect immediately. */
+  private async judgeTurn(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    input: TurnIntentRequest,
+    delegationId: string | undefined,
+    folded: string[],
+  ) {
+    const speech = turn.desktopSpeech;
+    if (!speech || delegationId || call.desktopSpeech !== speech)
+      return { intent: await this.classify(input), delegationId };
+    const handoff: NonNullable<DesktopSpeech["handoff"]> = { ids: [] };
+    speech.handoff = handoff;
+    try {
+      const intent = await this.classify(input);
+      if (
+        intent === "desktop" &&
+        speech.mode === "on" &&
+        !handoff.ids.length &&
+        call.desktopSpeech === speech
+      ) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.timing.orphanDelegationMs);
+          handoff.wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      folded.push(...handoff.ids.slice(1));
+      return { intent, delegationId: handoff.ids[0] };
+    } finally {
+      speech.handoff = undefined;
+    }
   }
 
   /** Decide what a finished user turn means for the operator, and act on it. */
@@ -1501,15 +1561,23 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
-      const inspection = this.inspection(call, request.turn);
+      const inspection = this.inspection(call, request.turn, dialogue);
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (activeTask !== undefined) {
         // The voice model says "cancelling" without telling anyone, so every turn spoken while
         // work runs is judged here.
-        const intent = await this.classify({ dialogue, activeTask, ...inspection });
+        const judged = await this.judgeTurn(
+          call,
+          request.turn,
+          { activeTask, ...inspection },
+          delegationId,
+          folded,
+        );
+        const { intent } = judged;
+        delegationId = judged.delegationId;
         if (superseded()) return;
         // If the work ended while she was being judged, her turn is a new request.
-        if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+        if (inspection.desktopActive || this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
           if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
           // A native handoff alone must never turn conversation into a desktop steer.
           if (inspection.desktopMode && delegationId && intent === "none") {
@@ -1542,7 +1610,7 @@ export class OpenAiLiveGateway {
         // yet. Hold it back only on a confident verdict: when unsure, the work goes ahead.
         // Her answer is judged against this offer, and applies to it alone.
         const waiting = this.waiting(call);
-        const intent = await this.classify({ dialogue, ...waiting, ...inspection });
+        const intent = await this.classify({ ...waiting, ...inspection });
         if (call.closed) return;
         this.passOffer(call, intent, waiting);
         if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
@@ -1610,19 +1678,36 @@ export class OpenAiLiveGateway {
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
   private async recover(call: ActiveCall, request: Request, dialogue: Dialogue): Promise<void> {
     try {
-      const inspection = this.inspection(call, request.turn);
+      const inspection = this.inspection(call, request.turn, dialogue);
       const waiting = this.waiting(call);
-      const intent = await this.classify({ dialogue, ...waiting, ...inspection });
+      const folded: string[] = [];
+      const { intent, delegationId } = await this.judgeTurn(
+        call,
+        request.turn,
+        { ...waiting, ...inspection },
+        undefined,
+        folded,
+      );
       await call.starting;
       // A late delegation may have acted on her words meanwhile.
       if (call.closed || call.claimed.has(request.turn)) return;
       this.passOffer(call, intent, waiting);
-      if (this.routeScreenIntent(call, request.turn, intent)) return;
-      if (await this.routeWaiting(call, request.turn, intent, waiting)) return;
-      if (intent !== "delegate") return;
-      if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) return;
+      if (this.routeScreenIntent(call, request.turn, intent, delegationId, folded)) return;
+      if (await this.routeWaiting(call, request.turn, intent, waiting, delegationId, folded))
+        return;
+      if (intent !== "delegate") {
+        if (delegationId)
+          for (const id of [delegationId, ...folded])
+            this.tell(call, id, intent === "offer" ? NOT_ASKED : NOT_WORK);
+        return;
+      }
+      if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+        if (delegationId) for (const id of [delegationId, ...folded]) this.fold(call, id);
+        return;
+      }
       call.claimed.add(request.turn);
-      await this.emit(call, "delegate_to_operator", undefined, request.turn.text);
+      await this.emit(call, "delegate_to_operator", delegationId, request.turn.text, folded);
+      if (delegationId) return;
       this.append(
         call,
         "thinking",
@@ -1705,7 +1790,10 @@ export class OpenAiLiveGateway {
       const current = call.desktopSpeech === speech;
       const changed = this.desktopMode(call) !== speech.mode;
       const action = intent === "desktop";
-      const stop = intent === "cancel" && !!call.desktopWork;
+      const stop =
+        intent === "cancel" &&
+        (!!call.desktopWork ||
+          (!this.opts.activeTask?.(call.voiceSessionId) && !this.waiting(call).waitingTask));
       const blocked =
         action && (speech.mode !== "on" || !delegationId || !this.opts.onDesktopRequest);
       if (!current || changed || stop || intent === "unsure" || blocked) {
@@ -1725,10 +1813,20 @@ export class OpenAiLiveGateway {
       }
       if (intent === "visual" || action) {
         this.endDesktopSpeech(call, "replace");
+        if (action) call.desktopRequest = turn.text;
         this.claimVisualTurn(call, turn, action ? "desktop" : "voice", delegationId, folded);
         return true;
       }
+      const conversation = call.desktopWork && intent === "none";
       this.endDesktopSpeech(call, "resume");
+      if (conversation) {
+        this.promoteNonVisualTurn(call, turn);
+        call.claimed.add(turn);
+        call.heldBack.set(turn, DESKTOP_STATUS_NOTE);
+        for (const id of [delegationId, ...(folded ?? [])])
+          if (id) this.tell(call, id, DESKTOP_STATUS_NOTE);
+        return true;
+      }
     }
     const text = turn.text.trim();
     const explicitReference =
@@ -1850,7 +1948,10 @@ export class OpenAiLiveGateway {
     const failVisualTurn = () => {
       if (state.answered || state.cleared || state.failed) return;
       state.failed = true;
-      if (call.desktopWork === state) call.desktopWork = undefined;
+      if (call.desktopWork === state) {
+        call.desktopWork = undefined;
+        call.desktopRequest = undefined;
+      }
       turn.androidScreen?.finish();
       state.pendingSummary = undefined;
       if (state.androidScreen && state.delegationIds.size === 0)
@@ -2023,6 +2124,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed) return false;
     const minGen = input.minClientGeneration;
+    call.desktopRequest = undefined;
     if (
       call.expectVisualAssistantTurn === "desktop" ||
       call.open.assistant?.visualAnswer === "desktop"
@@ -2058,7 +2160,10 @@ export class OpenAiLiveGateway {
   }
 
   private invalidateVisualTurn(call: ActiveCall, state: VisualTurnState): void {
-    if (call.desktopWork === state) call.desktopWork = undefined;
+    if (call.desktopWork === state) {
+      call.desktopWork = undefined;
+      call.desktopRequest = undefined;
+    }
     state.cleared = true;
     state.pendingSummary = undefined;
     if (state.androidScreen && state.delegationIds.size === 0)

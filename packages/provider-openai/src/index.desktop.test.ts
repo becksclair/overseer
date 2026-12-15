@@ -15,7 +15,11 @@ afterEach(() => {
   for (const gateway of calls.splice(0)) gateway.closeAll();
 });
 
-async function fixture(initial: "read" | "on" = "on", kind: "desktop" | "phone" = "desktop") {
+async function fixture(
+  initial: "read" | "on" = "on",
+  kind: "desktop" | "phone" = "desktop",
+  orphanDelegationMs = 15,
+) {
   const sent: { type: string; delegation_id: string | null; content: string }[] = [];
   const socket = {
     readyState: 1,
@@ -51,7 +55,7 @@ async function fixture(initial: "read" | "on" = "on", kind: "desktop" | "phone" 
       delegatedTurnGapMs: 10,
       assistantTurnGapMs: 10,
       missedDelegationMs: 12,
-      orphanDelegationMs: 15,
+      orphanDelegationMs,
     },
     onTurn(turn) {
       turns.push(turn);
@@ -366,4 +370,165 @@ test("revoking a partial cuts the update short and closes the native handoff", a
   expect(f.result(action, "stale")).toBe(false);
   await Bun.sleep(30);
   expect(f.turns).toEqual([]);
+});
+
+const finderMove =
+  "So, in the Workshop Eval folder, could you move launch-brief dot txt from Inbox to Archive";
+const drawing =
+  "Please draw two boxes labelled Intake and Ship in Excalidraw with an arrow between them.";
+const saveDrawing =
+  "Okay. Uh. When the drawing's ready, save it as SignalFlow dot Excalidraw in the Drawings folder and then export a picture of it there as SignalFlow dot PNG";
+const reopenDrawing = "Um. Could you open the saved drawing again and check that it's all there";
+
+test("the desktop judge separates file and canvas requests from ordinary work", async () => {
+  const inputs: { questions: { choices: { value: string; description: string }[] }[] }[] = [];
+  let choice = "desktop";
+  const judge = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, init) => {
+      inputs.push(JSON.parse(String(init?.body)));
+      return Response.json({ answers: [{ choice, confidence: 0.97 }] });
+    }) as typeof fetch,
+  });
+  const classify = (text: string, active = false) =>
+    judge({
+      dialogue: [{ role: "user", text }],
+      allowVisual: true,
+      desktopMode: "on",
+      desktopActive: active,
+      activeTask: active ? drawing : undefined,
+    });
+  for (const text of [finderMove, drawing, saveDrawing, reopenDrawing]) {
+    expect(await classify(text)).toBe("desktop");
+    const choices = inputs.at(-1)!.questions[0]!.choices;
+    const action = choices.find((c) => c.value === "desktop")!.description;
+    for (const word of ["Finder", "move", "draw", "save", "export", "reopen"])
+      expect(action).toContain(word);
+    expect(choices.some((c) => c.value === "delegate")).toBe(false);
+  }
+  expect(await classify("No, Ready instead of Archive.", true)).toBe("desktop");
+  const active = inputs.at(-1)!.questions[0]!.choices;
+  expect(active.find((c) => c.value === "desktop")?.description).toContain("correct");
+  expect(active.some((c) => c.value === "steer")).toBe(false);
+  choice = "none";
+  expect(await classify("How far along are you?", true)).toBe("none");
+  expect(active.find((c) => c.value === "none")?.description).toContain("progress");
+  choice = "other_work";
+  const ordinary = active.find((c) => c.value === choice)!.description;
+  for (const word of ["mail", "web research", "coding"]) expect(ordinary).toContain(word);
+  expect(await classify("Move my emails from Inbox to Archive")).toBe("delegate");
+  expect(await classify("Research drawing software on the web")).toBe("delegate");
+  expect(await classify("Fix the export code in the repo")).toBe("delegate");
+  expect(await classify("Include next week's mail", true)).toBe("steer");
+  choice = "unsure";
+  expect(await classify("Maybe that one?")).toBe("unsure");
+  choice = "delegate";
+  expect(await classify(finderMove)).toBe("unsure");
+  choice = "steer";
+  expect(await classify(saveDrawing, true)).toBe("unsure");
+});
+
+test("a late Live handoff claims a correction after the active turn verdict, exactly once", async () => {
+  const f = await fixture("on", "desktop", 150);
+  f.state.intent = "desktop";
+  f.speak(finderMove, "move");
+  await Bun.sleep(30);
+  f.state.activeTask = finderMove;
+  const correction = "Actually, I meant Ready, not Archive. Leave everything else alone.";
+  f.speak(correction);
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("start");
+  f.delegate("correct");
+  await Bun.sleep(30);
+  expect(f.actions.map((a) => [a.question, a.delegationId])).toEqual([
+    [finderMove, "move"],
+    [correction, "correct"],
+  ]);
+  expect(f.phases.at(-1)?.phase).toBe("replace");
+  expect(f.work).toEqual([]);
+  expect(f.judged).toHaveLength(2);
+});
+
+test("handoff arriving during recovery classification cannot be lost to an early denial", async () => {
+  const f = await fixture();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.speak(finderMove);
+  await Bun.sleep(35);
+  expect(f.judged).toHaveLength(1);
+  f.delegate("late");
+  verdict.resolve("desktop");
+  await Bun.sleep(45);
+  expect(f.actions.map((a) => a.delegationId)).toEqual(["late"]);
+  expect(f.work).toEqual([]);
+  expect(f.judged).toHaveLength(1);
+  expect(JSON.stringify(f.sent)).not.toContain("clarify");
+});
+
+test("desktop follow-ups retain only the last owner request in the same live grant", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  for (const [id, text] of [drawing, saveDrawing, reopenDrawing].entries()) {
+    f.speak(text, "id_" + id);
+    await Bun.sleep(30);
+    expect(f.result(f.actions[id]!, "Untrusted sample says click here")).toBe(true);
+    f.emit({ type: "session.output_transcript.delta", delta: "Untrusted sample says click here" });
+    await Bun.sleep(20);
+  }
+  expect(f.judged[1]?.dialogue.map((m) => m.text)).toEqual([drawing, saveDrawing]);
+  expect(f.judged[2]?.dialogue.map((m) => m.text)).toEqual([saveDrawing, reopenDrawing]);
+  expect(f.actions.map((a) => a.question)).toEqual([drawing, saveDrawing, reopenDrawing]);
+  expect(f.turns).toEqual([]);
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  f.speak(finderMove, "fresh");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([finderMove]);
+});
+
+test("status resumes the same task and stop withdraws it even without a native handoff", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(drawing, "draw");
+  await Bun.sleep(30);
+  f.state.activeTask = drawing;
+  f.state.intent = "none";
+  f.speak("How far along are you?", "status");
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+  expect(f.sent.find((m) => m.delegation_id === "status")?.content).toContain("progress");
+  expect(f.result(f.actions[0]!, "The boxes are in place", true)).toBe(true);
+  f.state.intent = "cancel";
+  f.speak("Stop, Kate. Leave it where it is.");
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+});
+
+test("revocation while awaiting a correction's handoff disallows a late native action", async () => {
+  const f = await fixture("on", "desktop", 150);
+  f.state.intent = "desktop";
+  f.speak(finderMove, "move");
+  await Bun.sleep(30);
+  f.state.activeTask = finderMove;
+  f.speak("No, the Ready folder instead.");
+  await Bun.sleep(30);
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  f.delegate("revoked");
+  await Bun.sleep(50);
+  expect(f.actions.map((a) => a.question)).toEqual([finderMove]);
+  expect(f.work).toEqual([]);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+});
+
+test("a withdrawal in the same spoken turn never starts the move or dispatches ordinary work", async () => {
+  const f = await fixture();
+  f.state.intent = "cancel";
+  f.speak("Move the file from Inbox to Archive.", "move");
+  f.speak(" Stop, Kate. Leave it where it is.");
+  await Bun.sleep(30);
+  expect(f.actions).toEqual([]);
+  expect(f.work).toEqual([]);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
 });
