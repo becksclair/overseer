@@ -71,6 +71,7 @@ import {
   clientCapture,
   DRAIN_CAPTURE,
   partialRecording,
+  PRIME_PLAYBACK,
   START_CAPTURE,
   START_REHEARSAL,
   STOP_CAPTURE,
@@ -352,6 +353,7 @@ async function rehearse() {
       capture.add(drained);
       partial.add(drained);
     };
+    report.playbackReady = await page.evaluate(PRIME_PLAYBACK);
     await page.evaluate(START_CAPTURE);
     await page.evaluate(START_REHEARSAL);
     const connectedAt = Date.now();
@@ -703,6 +705,7 @@ async function main() {
         await until("the start button", 30_000, async () =>
           (await current.evaluate<unknown>(centreOf("#start-session"))) ? true : undefined,
         );
+        report.playbackReady = await current.evaluate(PRIME_PLAYBACK);
         await current.evaluate(START_CAPTURE);
         await current.evaluate(WATCH_SESSIONS);
         started.kate = true;

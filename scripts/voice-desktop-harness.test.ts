@@ -37,6 +37,7 @@ import {
   checkTones,
   clientCapture,
   partialRecording,
+  PRIME_PLAYBACK,
   savedPlayout,
   START_CAPTURE,
   type Drained,
@@ -55,6 +56,127 @@ test("the guest rehearsal and call ask Chromium for enough time to run the outpu
   expect(cmd).toContain("--synthetic-mic");
   expect(cmd).toContain("--mute-audio");
   expect(cmd).not.toContain("--disable-audio-output");
+});
+
+function simulatedOutput(stats: number[]) {
+  const trace: string[] = [];
+  const track = { stop: () => trace.push("stop track") };
+  const stream = { getAudioTracks: () => [track] };
+  const element = {
+    play: async () => trace.push("play"),
+    pause: () => trace.push("pause"),
+    srcObject: null,
+  };
+  class Context {
+    sampleRate = 48_000;
+    baseLatency = 0.02;
+    get outputLatency() {
+      return trace.includes("reading") ? 0.04 : 0;
+    }
+    destination = {};
+    async resume() {}
+    createMediaStreamDestination = () => ({ stream });
+    createMediaElementSource = () => ({ connect() {} });
+    close = async () => trace.push("closed output");
+  }
+  class Silent {
+    constructor(_: Context, { offset }: { offset: number }) {
+      expect(offset).toBe(0);
+    }
+    connect() {}
+    start() {}
+    stop() {
+      trace.push("stop silence");
+    }
+  }
+  class Peer {
+    connectionState = "connected";
+    listeners = new Map<string, () => void>();
+    addEventListener(name: string, f: () => void) {
+      this.listeners.set(name, f);
+    }
+    addTrack() {}
+    async createOffer() {}
+    async createAnswer() {}
+    async setLocalDescription() {}
+    async setRemoteDescription() {
+      this.listeners.get("connectionstatechange")?.();
+      (this.listeners.get("track") as ((e: { track: typeof track }) => void) | undefined)?.({
+        track,
+      });
+    }
+    async getStats() {
+      trace.push("reading");
+      const totalSamplesDuration = stats.shift();
+      if (totalSamplesDuration === undefined) throw new Error("Missing playout");
+      return new Map([[0, { type: "inbound-rtp", totalSamplesDuration }]]);
+    }
+    close() {
+      trace.push("closed peer");
+    }
+  }
+  const page: Record<string, any> = {};
+  let now = 0;
+  const run = new Function(
+    "window",
+    "document",
+    "AudioContext",
+    "ConstantSourceNode",
+    "RTCPeerConnection",
+    "MediaStream",
+    "performance",
+    "setTimeout",
+    "clearTimeout",
+    "return " + PRIME_PLAYBACK,
+  );
+  return {
+    trace,
+    page,
+    element,
+    prime: () =>
+      run(
+        page,
+        { createElement: () => element },
+        Context,
+        Silent,
+        Peer,
+        class {
+          constructor(readonly tracks: unknown[]) {}
+        },
+        { now: () => now },
+        (f: () => void, ms: number) => {
+          if (ms > 1000) return;
+          now += ms;
+          f();
+        },
+        () => {},
+      ),
+  };
+}
+
+describe("guest audio startup", () => {
+  test("silent WebRTC playout advances before either call track is exposed", async () => {
+    const { trace, page, prime, element } = simulatedOutput([0, 0.1, 0.14, 0.17]);
+    expect(await prime()).toMatchObject({ sampleRate: 48_000, playedMs: 170 });
+    expect(trace).toEqual(["play", "reading", "reading", "reading", "reading"]);
+    expect(page.overseerSyntheticMic).toBeUndefined();
+    expect(page).not.toHaveProperty("__capture");
+    page.releaseSyntheticPlayback();
+    expect(page.releaseSyntheticPlayback).toBeUndefined();
+    expect(element.srcObject).toBeNull();
+    expect(trace.filter((s) => s === "closed peer")).toHaveLength(2);
+    expect(trace).toContain("closed output");
+    expect(trace).toContain("stop track");
+  });
+
+  test("a failed playout check releases both peers and stops before a call", async () => {
+    const { trace, page, prime } = simulatedOutput([0, 0]);
+    await expect(prime()).rejects.toThrow("Missing playout");
+    expect(page.releaseSyntheticPlayback).toBeUndefined();
+    expect(trace.filter((s) => s === "closed peer")).toHaveLength(2);
+    expect(trace).toContain("stop track");
+    expect(trace).toContain("closed output");
+  });
 });
 
 const directory = mkdtempSync(join(tmpdir(), "overseer-joe-test-"));
@@ -651,6 +773,9 @@ describe("the recording made in the page", () => {
       readable = { getReader: () => ({ read: async () => ({ done: true }) }) };
     }
     const page: Record<string, any> = {
+      releaseSyntheticPlayback: () => {
+        delete page.releaseSyntheticPlayback;
+      },
       overseerSyntheticMic: { heard: { getAudioTracks: () => [track] } },
     };
     const names = ["window", "MediaStreamTrackProcessor", "RTCPeerConnection", "setInterval"];
@@ -659,7 +784,9 @@ describe("the recording made in the page", () => {
     );
     const connection = new Connection();
     await connection.setRemoteDescription();
+    expect(page.releaseSyntheticPlayback).toBeFunction();
     await timers.at(-1)!();
+    expect(page.releaseSyntheticPlayback).toBeUndefined();
     Object.assign(connection.stats, { packetsDiscarded: 4 });
     await timers.at(-1)!();
     const packets = (Object.values(page).at(-1) as { playout: unknown[][] }).playout.map(

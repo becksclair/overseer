@@ -45,6 +45,95 @@ const HANG_UP_MS = 2_000;
 /** Past this the epoch times would mislead more than they tell. */
 const MAX_UNCERTAINTY_MS = 500;
 
+const LOOPBACK = `async (near, far, context, element, stream, receive) => {
+  near.addEventListener("icecandidate", ({ candidate }) => candidate && far.addIceCandidate(candidate));
+  far.addEventListener("icecandidate", ({ candidate }) => candidate && near.addIceCandidate(candidate));
+  let timeout;
+  const deadline = new Promise((_, fail) => {
+    timeout = setTimeout(() => fail(new Error("Local audio did not connect")), 15000);
+  });
+  const connected = new Promise((done) => {
+    near.addEventListener("connectionstatechange", () => near.connectionState === "connected" && done());
+  });
+  const playing = new Promise((done, fail) => {
+    near.addEventListener("track", ({ track }) => {
+      try {
+        element.srcObject = new MediaStream([track]);
+        receive(element.srcObject);
+        context.createMediaElementSource(element).connect(context.destination);
+        done(element.play());
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
+  far.addTrack(stream.getAudioTracks()[0], stream);
+  const connect = async () => {
+    await far.setLocalDescription(await far.createOffer());
+    await near.setRemoteDescription(far.localDescription);
+    await near.setLocalDescription(await near.createAnswer());
+    await far.setRemoteDescription(near.localDescription);
+  };
+  try {
+    await Promise.race([deadline, Promise.all([connected, playing, connect()])]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}`;
+
+/**
+ * In the guest, starting WebRTC playout stalled both tracks in their first few buffers.
+ * Starting just Web Audio did not fix that. Run digital silence through a local peer pair
+ * before starting either voice. These tracks never belong to the call or its recorder.
+ */
+export const PRIME_PLAYBACK = `(async () => {
+  const started = performance.now();
+  const context = new AudioContext();
+  const source = new ConstantSourceNode(context, { offset: 0 });
+  const sink = context.createMediaStreamDestination();
+  const element = document.createElement("audio");
+  const near = new RTCPeerConnection();
+  const far = new RTCPeerConnection();
+  const release = () => {
+    delete window.releaseSyntheticPlayback;
+    source.stop();
+    element.pause();
+    element.srcObject = null;
+    near.close();
+    far.close();
+    sink.stream.getAudioTracks()[0].stop();
+    void context.close();
+  };
+  source.connect(sink);
+  source.start();
+  try {
+    await context.resume();
+    await (${LOOPBACK})(near, far, context, element, sink.stream, () => {});
+    // A connected peer can still have no output. After the first positive reading,
+    // wait for another device pipeline's worth of playout. Chromium updates the
+    // output latency as the device starts, so use the latest estimate.
+    let first, played;
+    do {
+      if (performance.now() - started > 15000) throw new Error("Local audio did not play");
+      await new Promise((done) => setTimeout(done, ${BUFFER_MS}));
+      const stats = [...(await near.getStats()).values()].find(({type}) => type === "inbound-rtp");
+      played = stats?.totalSamplesDuration ?? 0;
+      if (played > 0) first ??= played;
+    } while (!first || played <= first || played - first < context.baseLatency + context.outputLatency);
+    window.releaseSyntheticPlayback = release;
+    return {
+      sampleRate: context.sampleRate,
+      baseLatencyMs: context.baseLatency * 1000,
+      outputLatencyMs: context.outputLatency * 1000,
+      playedMs: played * 1000,
+      elapsedMs: performance.now() - started,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+})()`;
+
 /** Run before the call starts, so it misses nothing. Each voice joins as soon as it exists. */
 export const START_CAPTURE = `(() => {
   if (typeof MediaStreamTrackProcessor !== "function")
@@ -117,6 +206,7 @@ export const START_CAPTURE = `(() => {
     try {
       const stats = [...(await receiver.getStats()).values()].find(({ type }) => type === "inbound-rtp");
       if (!stats?.totalSamplesReceived) return;
+      window.releaseSyntheticPlayback?.();
       const ms = (samples = 0) => (samples * stats.totalSamplesDuration * 1000) / stats.totalSamplesReceived;
       capture.playout.push([
         stats.timestamp,
@@ -163,6 +253,8 @@ export const STOP_CAPTURE = `(async () => {
   const endAt = performance.now();
   await new Promise((done) => setTimeout(done, 300));
   window.__capture.endAt = endAt;
+  // A cancelled or failed call may not have received any playout statistics.
+  window.releaseSyntheticPlayback?.();
 })()`;
 
 /** `[taken, samples, read]`: when the browser took a buffer, its length, and when the page got it. */
@@ -276,26 +368,9 @@ export const START_REHEARSAL = `(async () => {
   const voices = { caller: await voice(), assistant: await voice() };
   const mic = (window.overseerSyntheticMic = { stream: voices.caller.stream, trace: [] });
   const [near, far] = [new RTCPeerConnection(), new RTCPeerConnection()];
-  near.addEventListener("icecandidate", ({ candidate }) => candidate && far.addIceCandidate(candidate));
-  far.addEventListener("icecandidate", ({ candidate }) => candidate && near.addIceCandidate(candidate));
-  const connected = new Promise((done, fail) => {
-    setTimeout(() => fail(new Error("The rehearsal call did not connect")), 15000);
-    near.addEventListener("connectionstatechange", () => near.connectionState === "connected" && done());
-  });
   const element = document.createElement("audio");
-  near.addEventListener("track", ({ track }) => {
-    element.srcObject = mic.heard = new MediaStream([track]);
-    const { context } = voices.caller;
-    context.createMediaElementSource(element).connect(context.destination);
-    void element.play();
-  });
-  const [track] = voices.assistant.stream.getAudioTracks();
-  far.addTrack(track, voices.assistant.stream);
-  await far.setLocalDescription(await far.createOffer());
-  await near.setRemoteDescription(far.localDescription);
-  await near.setLocalDescription(await near.createAnswer());
-  await far.setRemoteDescription(near.localDescription);
-  await connected;
+  await (${LOOPBACK})(near, far, voices.caller.context, element, voices.assistant.stream,
+    (stream) => { mic.heard = stream; });
   const flash = document.createElement("div");
   Object.assign(flash.style, { position: "fixed", inset: "0", zIndex: "2147483647", background: "black" });
   const strip = document.createElement("div");

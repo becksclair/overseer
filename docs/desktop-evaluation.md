@@ -40,6 +40,12 @@ verify speech and desktop work together.
 The guest harness requests a 1,024-frame Chromium audio buffer for both the
 rehearsal and the live call. Check the actual buffer size independently if
 diagnosing a stall. The requested size can differ from the active device.
+Before either call track starts, a local peer pair plays digital silence until
+WebRTC reports that playout has advanced through the current output latency.
+`playbackReady` records this warmup. The pair closes on the first playout
+report from the call, or at shutdown. Its tracks never enter the recording.
+The recorder still checks every buffer from the start of both call tracks.
+
 Compare the original playback counters to delivered sample counts on both
 sides of a pause. A reading on a buffer edge is ambiguous. If too few clear
 readings surround a gap, leave it unproven. Keep losses and late discards
