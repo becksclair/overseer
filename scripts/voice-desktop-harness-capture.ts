@@ -228,6 +228,8 @@ const TONE_LIMIT_MS = 250;
  * turn, every two seconds. The caller's comes from a graph like the app's synthetic microphone, and
  * the assistant's arrives over a WebRTC connection within the page and is played as the app plays
  * her. The window turns white for the caller's tone and blue for the assistant's, for the video.
+ * Along the bottom a mark keeps moving beside the number of the cycle, as a screen in use would:
+ * once the app's own animation rests, a video can miss the single change that a flash then is.
  */
 export const START_REHEARSAL = `(async () => {
   const voice = async () => {
@@ -270,32 +272,73 @@ export const START_REHEARSAL = `(async () => {
   await connected;
   const flash = document.createElement("div");
   Object.assign(flash.style, { position: "fixed", inset: "0", zIndex: "2147483647", background: "black" });
+  const strip = document.createElement("div");
+  Object.assign(strip.style, { position: "absolute", left: "0", right: "0", bottom: "0", height: "40px", background: "black", color: "white", font: "24px/40px monospace", paddingLeft: "8px" });
+  const mark = document.createElement("div");
+  Object.assign(mark.style, { position: "absolute", left: "100px", top: "10px", width: "20px", height: "20px", background: "lime" });
+  const label = document.createTextNode("0");
+  strip.append(label, mark);
+  flash.append(strip);
   document.body.append(flash);
   const tones = [];
+  // What the window should show, and the moments to note once a frame has shown it.
+  let wanted = { color: "black", cycle: 0 };
+  let shown = wanted;
+  let drawn;
+  let previous;
+  const motion = { frames: 0, longestGapMs: 0 };
+  const draw = (frameAt) => {
+    requestAnimationFrame(draw);
+    // A next frame means the last one is done.
+    if (drawn) drawn.tone[drawn.moment] = drawn.at;
+    drawn = undefined;
+    if (previous !== undefined) motion.longestGapMs = Math.max(motion.longestGapMs, frameAt - previous);
+    previous = frameAt;
+    motion.frames += 1;
+    mark.style.transform = "translateX(" + ((frameAt / 5) % 200) + "px)";
+    if (shown === wanted) return;
+    shown = wanted;
+    flash.style.background = shown.color;
+    label.data = String(shown.cycle);
+    const at = Date.now() - performance.now() + frameAt;
+    drawn = { tone: tones[shown.cycle - 1], moment: shown.color === "black" ? "clearedAt" : "drawnAt", at };
+  };
+  requestAnimationFrame(draw);
   const timer = setInterval(() => {
     const side = tones.length % 2 ? "assistant" : "caller";
     const { context, level } = voices[side];
     const tone = new OscillatorNode(context, { frequency: side === "caller" ? 440 : 660 });
     tone.connect(level);
-    tones.push({ side, at: Date.now() });
+    const cycle = tones.length + 1;
+    tones.push({ cycle, side, at: Date.now(), drawnAt: null, clearedAt: null });
     tone.start();
     tone.stop(context.currentTime + ${TONE_MS / 1_000});
-    flash.style.background = side === "caller" ? "white" : "blue";
-    setTimeout(() => (flash.style.background = "black"), ${TONE_MS});
+    wanted = { color: side === "caller" ? "white" : "blue", cycle };
+    setTimeout(() => (wanted = { color: "black", cycle }), ${TONE_MS});
   }, 2000);
   // Kept on the page, so nothing still in use is collected.
-  window.__rehearsal = { voices, near, far, element, tones, timer };
+  window.__rehearsal = { voices, near, far, element, tones, motion, timer };
 })()`;
 
-/** Lets the last tone finish and returns every tone's side and start, in epoch milliseconds. */
+/** Lets the last tone finish and returns every tone, and how steadily the window was drawn. */
 export const STOP_REHEARSAL = `(async () => {
-  const { tones, timer } = window.__rehearsal;
+  const { tones, motion, timer } = window.__rehearsal;
   clearInterval(timer);
   await new Promise((done) => setTimeout(done, ${TONE_MS + 800}));
-  return tones;
+  return { tones, motion };
 })()`;
 
-export type Tone = { side: SideName; at: number };
+/** Times are in epoch milliseconds. */
+export type Tone = {
+  /** Counts from 1, and is on screen from this tone's flash to the next. */
+  cycle: number;
+  side: SideName;
+  at: number;
+  /** The frames the page drew the flash and its end in, or null if it never did. */
+  drawnAt: number | null;
+  clearedAt: number | null;
+};
+export type Rehearsal = { tones: Tone[]; motion: { frames: number; longestGapMs: number } };
 type Spans = Array<{ startMs: number; endMs: number }>;
 
 /** Finds each tone in the recording and says how late it was heard and for how long. */
@@ -304,14 +347,15 @@ export function checkTones(
   audioStartMs: number,
   heard: { user: Spans; assistant: Spans },
 ) {
-  const found = tones.map(({ side, at }) => {
+  const found = tones.map((tone) => {
+    const { side, at } = tone;
     const due = at - audioStartMs;
     const spans = side === "caller" ? heard.user : heard.assistant;
     const span = spans.find(({ startMs }) => Math.abs(startMs - due) <= TONE_LIMIT_MS);
     const lateMs = span ? span.startMs - due : null;
     const lengthMs = span ? span.endMs - span.startMs : null;
     const ok = lengthMs !== null && Math.abs(lengthMs - TONE_MS) <= TONE_LIMIT_MS;
-    return { side, at, lateMs, lengthMs, ok };
+    return Object.assign({}, tone, { lateMs, lengthMs, ok });
   });
   const extra = heard.user.length + heard.assistant.length - tones.length;
   return { tones: found, ok: found.length > 0 && extra === 0 && found.every(({ ok }) => ok) };

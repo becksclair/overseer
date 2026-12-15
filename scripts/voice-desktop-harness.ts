@@ -65,7 +65,7 @@ import {
   STOP_REHEARSAL,
   type ClientRecording,
   type Drained,
-  type Tone,
+  type Rehearsal,
 } from "./voice-desktop-harness-capture.ts";
 import {
   assertGuest,
@@ -301,12 +301,13 @@ async function rehearse() {
       await drain();
       await Bun.sleep(250);
     }
-    const tones = await page.evaluate<Tone[]>(STOP_REHEARSAL);
+    const { tones, motion } = await page.evaluate<Rehearsal>(STOP_REHEARSAL);
     const endedAt = Date.now();
     await page.evaluate(STOP_CAPTURE);
     await drain();
     page.close();
 
+    report.motion = motion;
     report.markers = [
       { at: connectedAt, name: "call.connected" },
       { at: endedAt, name: "call.ended" },

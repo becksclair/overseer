@@ -488,8 +488,8 @@ describe("the recording made in the page", () => {
     const { audioStartMs, wav } = finish([drained({ assistant: side(2_500, 3_500) })]);
     const heard = analyzeRecording(wav!);
     const tones: Tone[] = [
-      { side: "caller", at: wall + 990 },
-      { side: "assistant", at: wall + 2_450 },
+      { cycle: 1, side: "caller", at: wall + 990, drawnAt: wall + 998, clearedAt: wall + 1_998 },
+      { cycle: 2, side: "assistant", at: wall + 2_450, drawnAt: null, clearedAt: null },
     ];
     expect(checkTones(tones, audioStartMs!, heard)).toEqual({
       ok: true,
