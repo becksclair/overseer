@@ -125,6 +125,33 @@ test("routing evidence keeps only fixed decisions and hold transitions on the pr
   );
 });
 
+test("keeps a fixed refusal code only on blocked desktop steps, including replay", () => {
+  for (const replay of [false, true]) {
+    const blocked = {
+      kind: "capture",
+      status: "blocked",
+      operation: "draw",
+      refusal: "ActionRequiresPhysicalInput",
+    } as const;
+    expect(projectDesktopEvent(blocked, replay)).toEqual(blocked);
+    expect(
+      projectDesktopEvent(
+        { ...blocked, kind: "failure", operation: "move_file", refusal: "DestinationExists" },
+        replay,
+      ),
+    ).toHaveProperty("refusal", "DestinationExists");
+    for (const refusal of ["PermissionRequired: private", "constructor", "__proto__", "secret", ""])
+      expect(projectDesktopEvent({ ...blocked, refusal }, replay)).not.toHaveProperty("refusal");
+    expect(projectDesktopEvent({ ...blocked, status: "ok" }, replay)).not.toHaveProperty("refusal");
+    expect(projectDesktopEvent({ ...blocked, kind: "action" }, replay)).not.toHaveProperty(
+      "refusal",
+    );
+    expect(projectDesktopEvent({ ...blocked, operation: "private" }, replay)).not.toHaveProperty(
+      "refusal",
+    );
+  }
+});
+
 test("names a rejection stage only on a failure, also on replay", () => {
   for (const operation of ["raw_arguments", "host_invoke", "authority"]) {
     expect(projectDesktopEvent({ kind: "failure", status: "failed", operation })).toEqual({

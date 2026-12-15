@@ -114,6 +114,8 @@ export type SkyDesktopResult =
       kind: "refused";
       code: string;
       reason: string;
+      /** Repeated pre-input refusals for a drag in this window. Cause unknown. */
+      repeatedGesture?: true;
       observation?: SkyDesktopObservation;
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -179,7 +181,8 @@ const reasons: Record<string, string> = {
   StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
   SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
   AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
-  WindowNotFound: "No open window matches.",
+  WindowNotFound:
+    "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
   UnknownElement: "The observation has no such element.",
   ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
@@ -241,6 +244,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   let latest: Observed | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let selected: SkyWindow | undefined;
+  let refusedGesture: string | undefined;
   /** Windows in the last listing, to notice what an action opens or closes. */
   let known = new Set<number>();
 
@@ -376,10 +380,20 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       keep({ ...base, id: before.id, pages: before.pages });
+      if (call.name === "desktop_drag" || call.name === "desktop_draw") {
+        // Both issue native drags. A fresh capture, changing coordinates or
+        // refocusing the same window doesn't by itself resolve an obstruction.
+        const { appId, pid, windowId } = base.window;
+        const target = JSON.stringify([appId, pid, windowId, outcome.code]);
+        const repeated = refusedGesture === target;
+        refusedGesture = target;
+        return refused(outcome.code, repeated ? { repeatedGesture: true } : {});
+      }
       const unknownKey = call.name === "desktop_press_key" && outcome.code === "InvalidRequest";
       return refused(outcome.code, unknownKey ? { reason: badKey } : {});
     }
 
+    refusedGesture = undefined;
     const judged = await judge(call, before, completed, live);
     if (!isLive(live)) {
       judged.observation?.png.fill(0);
@@ -590,10 +604,12 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     },
     isLatest: (id) => latest?.id === id,
     invalidate: () => {
+      refusedGesture = undefined;
       keep(undefined);
       selected = undefined;
     },
     dispose() {
+      refusedGesture = undefined;
       ended.abort();
       keep(undefined);
       selected = undefined;
@@ -633,7 +649,7 @@ function refused(
   extra: Partial<
     Pick<
       Extract<SkyDesktopResult, { kind: "refused" }>,
-      "reason" | "observation" | "windows" | "windowsOmitted"
+      "reason" | "repeatedGesture" | "observation" | "windows" | "windowsOmitted"
     >
   > = {},
 ) {

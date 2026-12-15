@@ -381,6 +381,7 @@ function fileResult(
     const step: FileStep = {
       input,
       entryCount: entries.length,
+      folderName: displayName(row.folderName, ids, edits),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
       omittedCount:
         typeof missing === "number" && Number.isSafeInteger(missing) && missing >= 0

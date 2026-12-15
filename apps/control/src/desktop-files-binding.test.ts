@@ -167,6 +167,79 @@ test.skipIf(process.platform !== "darwin")(
 );
 
 test.skipIf(process.platform !== "darwin")(
+  "a verified native move describes the immediate source and leaves earlier changes unclaimed",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const archive = entry(root, "Archive");
+    const ready = entry(root, "Ready");
+    const [current] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const [first] = await p.batch([
+      move,
+      { source: entry(current, "sample.txt"), folder: archive },
+    ]);
+    expect(first).toMatchObject({
+      proof: { sourceFolderName: "Inbox", folderName: "Archive", sourceAbsent: true },
+    });
+    const [later] = await p.batch([list, { folder: archive }]);
+    const [last] = await p.batch([move, { source: entry(later, "sample.txt"), folder: ready }]);
+    expect(last).toMatchObject({
+      proof: { sourceFolderName: "Archive", folderName: "Ready", sourceAbsent: true },
+      reportScope: expect.stringContaining("Do not infer"),
+    });
+    expect(JSON.stringify(last)).not.toContain("Inbox");
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "rotating folder checks remember each page and empty search independently, including parallel lookups",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, { folder: "root" }]);
+    const inbox = entry(root, "Inbox");
+    const archive = entry(root, "Archive");
+    const ready = entry(root, "Ready");
+    const look = (folder: string): [string, object] => [list, { folder }];
+    const search = (name: string): [string, object] => [find, { folder: ready, name }];
+    const [a, b] = await p.batch(look(inbox), look(archive));
+    expect(a).toMatchObject({ folderName: "Inbox" });
+    expect(b).toMatchObject({ folderName: "Archive" });
+    expect(a).not.toHaveProperty("repetition");
+    expect(b).not.toHaveProperty("repetition");
+    const [firstMiss] = await p.batch(search("missing.txt"));
+    expect(firstMiss).not.toHaveProperty("repetition");
+    await p.batch([windows, { app: "Finder" }]);
+    const [empty, listed, otherMiss] = await p.batch(
+      look(archive),
+      look(inbox),
+      search("different.txt"),
+    );
+    expect(empty).toHaveProperty("repetition");
+    expect(listed).toHaveProperty("repetition");
+    expect(otherMiss).not.toHaveProperty("repetition");
+    const [sameMiss] = await p.batch(search("missing.txt"));
+    expect(sameMiss).toHaveProperty("repetition");
+    expect(JSON.stringify(sameMiss)).not.toContain("missing.txt");
+    writeFileSync(path("Inbox", "added.txt"), "added");
+    const [fresh, prior] = await p.batch(look(inbox), look(archive));
+    expect(fresh).not.toHaveProperty("repetition");
+    expect(prior).toHaveProperty("repetition");
+    const [moved] = await p.batch([move, { source: entry(fresh, "sample.txt"), folder: ready }]);
+    expect(moved).toMatchObject({
+      effect: "verified",
+      proof: { sourceFolderName: "Inbox", folderName: "Ready" },
+    });
+    const [after] = await p.batch(look(archive));
+    expect(after).not.toHaveProperty("repetition");
+    expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "a verified move and a refused sibling retain distinct outcomes and progress",
   async () => {
     const { files, path } = directory();

@@ -996,6 +996,32 @@ test("a failed announcement can be retried on fresh proof without narrating each
   expect(p.state.progress).toEqual(["The app has a window open."]);
 });
 
+test("a second refused gesture on the same window suggests checking for an obstruction without announcing one", async () => {
+  const p = proposalFixture(async () => ({
+    kind: "refused",
+    code: "ActionRequiresPhysicalInput",
+    reason: "That input was refused.",
+    repeatedGesture: true,
+  }));
+  const [token] = await Promise.all(
+    p.batch([
+      [
+        "desktop_drag",
+        { observation: "private-observation", from_x: 23, from_y: 5, to_x: 77, to_y: 2 },
+      ],
+    ]),
+  );
+  const result = await inspectStep(token);
+  expect(result?.data).toMatchObject({
+    kind: "refused",
+    repetition: expect.stringContaining("obstruction"),
+  });
+  expect(JSON.stringify(result?.data)).not.toContain("private-observation");
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(p.state.progress).toEqual([]);
+  expect(p.state.stopped).toEqual([]);
+});
+
 test("one refused operation does not imply the window is blocked", async () => {
   const work = acting({ effect: "changed" });
   for (const code of [

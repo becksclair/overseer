@@ -93,6 +93,18 @@ const rejections = new Set<string>(
     tool_result: true,
   } satisfies Record<Rejection, true>),
 );
+// Closed diagnostic vocabulary. The service reason, paths, target and any
+// additional detail must never enter a trace, including on offline replay.
+const refusals = new Set(
+  `InvalidArguments StaleObservation SnapshotStale AmbiguousApp WindowNotFound
+   UnknownCursor UnknownElement ElementNotVisible PointOutsideImage ActionRequiresPhysicalInput
+   ActionUnsupportedForEnvironment PermissionRequired MacosAppLaunchDisabled DesktopBusy
+   ComputerUseInactive ServiceUnavailable InvalidRequest SKY_CUA_INVALID_REQUEST
+   SKY_CUA_INVALID_CONTEXT SKY_CUA_INVALID_ARGUMENT SKY_CUA_TARGET_UNAVAILABLE
+   SKY_CUA_DUPLICATE_ACTIVE_TURN SKY_CUA_TURN_CANCELLED SKY_CUA_DEADLINE_EXCEEDED
+   StaleEntry DestinationExists DuplicateAction SpeechChanged FileUnavailable FileLimit
+   UncertainChange PriorStepIncomplete ReadLimit`.split(/\s+/u),
+);
 const metrics = [
   "durationMs",
   "attempt",
@@ -108,6 +120,7 @@ export type DesktopEvent = {
   id?: string;
   stepId?: string;
   operation?: string;
+  refusal?: string;
 } & Partial<Record<(typeof metrics)[number], number>>;
 
 export const desktopTraceLimit = 1024 * 1024;
@@ -131,6 +144,14 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
           : operations;
   if (allowed.has(operation) || (event.kind === "failure" && rejections.has(operation)))
     safe.operation = operation;
+  if (
+    (safe.kind === "failure" || safe.kind === "capture") &&
+    safe.status === "blocked" &&
+    operations.has(operation) &&
+    event.refusal &&
+    refusals.has(event.refusal)
+  )
+    safe.refusal = event.refusal;
   for (const key of ["id", "stepId"] as const) {
     const id = event[key];
     if (typeof id === "string" && id.length > 0 && id.length <= 256)

@@ -132,8 +132,10 @@ native readback. Retain the original recording and the review separately.
 Keep recordings, trace data and fixture artifacts private and outside the
 repository. Production trace collection is off by default. The opt-in control
 trace contains timing, operation categories, hashed identifiers, usage and
-verified outcomes. It excludes raw prompts, tool arguments, image bytes, window
-content and private model reasoning.
+verified outcomes. For blocked steps it can include a recognized refusal code.
+Treat a missing code as unknown. An input check alone cannot show whether
+the input arrived. The trace excludes raw prompts, tool arguments, service
+messages, image bytes, window content and private model reasoning.
 
 For a model comparison, freeze the same app, tool schemas, fixture and workflow
 for both arms. Use [the comparison reader](../scripts/desktop-model-comparison.md).

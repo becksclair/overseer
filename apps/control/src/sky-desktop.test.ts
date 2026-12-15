@@ -1256,6 +1256,50 @@ describe("input", () => {
     expectAction(await click(result.observation!.id));
   });
 
+  test("a refused gesture can replan after a fresh view and changed coordinates without claiming a dialog", async () => {
+    const denial = {
+      type: "error",
+      code: "ActionRequiresPhysicalInput",
+      message: "private diagnostic",
+    };
+    service.act = () => denial;
+    const first = await observe();
+    const drag = (observation: string, x: number) =>
+      invoke("desktop_drag", { observation, from_x: x, from_y: 10, to_x: x + 10, to_y: 30 });
+    const result = await drag(first.id, 3);
+    expect(result).toMatchObject({ kind: "refused", code: "ActionRequiresPhysicalInput" });
+    expect(result).not.toHaveProperty("repeatedGesture");
+
+    const next = await observe();
+    const repeated = await invoke("desktop_draw", {
+      observation: next.id,
+      points: [
+        { x: 12, y: 15 },
+        { x: 39, y: 19 },
+      ],
+    });
+    expect(repeated).toMatchObject({ kind: "refused", repeatedGesture: true });
+    expect(JSON.stringify(repeated)).not.toContain("private diagnostic");
+    expect(desktop.isLatest(next.id)).toBe(true);
+    service.act = () => undefined;
+    expectAction(await drag(next.id, 11));
+    service.act = () => denial;
+    expect(await drag((await observe()).id, 5)).not.toHaveProperty("repeatedGesture");
+    desktop.invalidate?.();
+    expect(await drag((await observe()).id, 5)).not.toHaveProperty("repeatedGesture");
+    expect(service.actions()).toHaveLength(5);
+
+    const other = await observe({ app: "Paint" });
+    expect(await drag(other.id, 5)).not.toHaveProperty("repeatedGesture");
+    service.act = () => ({ ...denial, code: "PermissionRequired" });
+    expect(await drag(other.id, 5)).not.toHaveProperty("repeatedGesture");
+    expect(await drag(other.id, 11)).toMatchObject({
+      kind: "refused",
+      code: "PermissionRequired",
+      repeatedGesture: true,
+    });
+  });
+
   test("keeps the observation when the choice or the service refuses before input", async () => {
     const { id } = await observe();
     for (const [args, code] of [

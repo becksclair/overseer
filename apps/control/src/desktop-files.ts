@@ -44,6 +44,8 @@ export type DesktopFilesResult =
       kind: "entries";
       root: Entry;
       folder: string;
+      /** Name of the folder just checked. This label is not a handle or a path. */
+      folderName: string;
       entries: Entry[];
       knownFolders?: (Entry & { parent: string })[];
       knownFoldersOmitted?: number;
@@ -63,6 +65,7 @@ export type DesktopFilesResult =
         kind: "file_moved" | "file_renamed";
         folder: string;
         folderName?: string;
+        sourceFolderName?: string;
         name: string;
         sourceAbsent: true;
       };
@@ -520,6 +523,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
       ...(knownSource && { knownSource }),
       root: root.entry,
       folder: folder.entry.handle,
+      folderName: folder.entry.name,
       entries,
       truncated,
       ...(nextCursor && { cursor: nextCursor }),
@@ -621,7 +625,10 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
             proof: {
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
-              ...(call.name === "desktop_move_file" && { folderName: target.entry.name }),
+              ...(call.name === "desktop_move_file" && {
+                sourceFolderName: source.parent.entry.name,
+                folderName: target.entry.name,
+              }),
               name: after.name,
               sourceAbsent: true,
             },
