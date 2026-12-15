@@ -208,8 +208,8 @@ export type OperatorToolBinding = {
     beforeSend: () => Promise<boolean>;
     /** Earlier owner requests on this grant. Context for a correction, never authority to act. */
     references?: readonly string[];
-    /** Require fresh evidence before an answer can enter the conversation. */
-    canReport?: () => boolean;
+    /** A view can describe the current state without proving an input changed it. */
+    canReport?: (claim?: "observed" | "effect") => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (

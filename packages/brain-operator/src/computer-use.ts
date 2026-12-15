@@ -1020,10 +1020,15 @@ export class ObservationRun {
       }));
     }
     if (answer.stopReason !== "stop") throw unavailable();
-    if (!frames.length || (desktop?.canReport && desktop.canReport() !== true))
-      throw this.#failure("missing_observation");
-    const text = observationText(answer, frames);
+    if (!frames.length) throw this.#failure("missing_observation");
+    let text = observationText(answer, frames);
     if (desktop) {
+      // Only a scoped description can use a view without claiming a change.
+      // Remove the marker here, before either Live or history sees the reply.
+      const observed = /^\[observed\]\s+/iu.exec(text);
+      if (desktop.canReport && !desktop.canReport(observed ? "observed" : "effect"))
+        throw this.#failure("missing_observation");
+      if (observed) text = text.slice(observed[0].length);
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
       if (
         /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(

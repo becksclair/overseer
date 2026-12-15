@@ -1484,6 +1484,9 @@ test.each<[string, Scene[], string, string[]]>([
   ],
   ["contradicted", [look(), closing, listing([draft])], "", []],
   ["uncertain", [look(), unsure], "", []],
+  ["unsubstantiated move", [look()], "", []],
+  ["unsubstantiated save", [look(), closing, listing([])], "", []],
+  ["unsubstantiated move after copy", [look(), copying, look()], "", []],
 ])("the Brain's final answer: %s", async (_name, scenes, answer, stopped) => {
   const { binding, state, queue } = evidence();
   let step = 0;
@@ -1498,7 +1501,15 @@ test.each<[string, Scene[], string, string[]]>([
     queue(scenes[step++]![2]);
     return invoke(...call);
   };
-  const { events, fixture } = await setup("", {}, binding, false, script, answer || "All done.");
+  const { events, fixture } = await setup(
+    "",
+    {},
+    binding,
+    false,
+    script,
+    answer ? `[observed] ${answer}` : "All done.",
+  );
+  expect(JSON.stringify(events)).not.toContain("[observed]");
   expect(step).toBe(scenes.length);
   expect(fixture.requests).toHaveLength(scenes.length + 1);
   expect(state.stopped).toEqual(stopped);

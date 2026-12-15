@@ -2357,6 +2357,7 @@ describe("brain driver", () => {
     "cycle",
     "no-window",
     "look",
+    "unseen",
     "unconfirmed",
     "refused",
   ] as const)(
@@ -2446,7 +2447,7 @@ describe("brain driver", () => {
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
       const deliveries = spyOn(gateway, "deliverVisualAnswer");
-      const cannotConfirm = ["unconfirmed", "refused", "no-window"].includes(scenario);
+      const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
       const release = Promise.withResolvers<void>();
       let active = false,
@@ -2481,7 +2482,7 @@ describe("brain driver", () => {
           fixture.answer(() => "");
         } else {
           fixture.end({});
-          fixture.answer(() => answer);
+          fixture.answer(() => (scenario === "look" ? `[observed] ${answer}` : answer));
         }
       });
       runtime = (
@@ -2617,7 +2618,7 @@ describe("brain driver", () => {
           expect(bank.records).toHaveLength(0);
         }
         const question =
-          scenario === "replace"
+          scenario === "replace" || scenario === "unseen"
             ? "Move the synthetic file in Finder to Archive."
             : "Read the label in the Synthetic window.";
         push!({
@@ -2721,6 +2722,7 @@ describe("brain driver", () => {
           expect(wire[1]).toContain("Untrusted Secret");
           expect(wire[1]).toContain(question);
           expect(wire[1]).toContain("sky-cua");
+          expect(sent.join("")).not.toContain("[observed]");
           expect(png.every((b) => b === 0)).toBe(true);
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);

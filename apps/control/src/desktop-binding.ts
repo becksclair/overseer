@@ -210,6 +210,7 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
   let fact: WindowFact | undefined;
   let listed = false;
   let acted = false;
+  let showedEffect = false;
   let unsettled: Unsettled[] = [];
 
   function check(listing: Listing, settles: (step: Unsettled) => boolean | undefined) {
@@ -232,7 +233,10 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
   }
 
   return {
-    supports: () => !unsettled.length && (!!fact || listed || (!!seen && isLatest(seen.id))),
+    supports: (claim?: "observed" | "effect") =>
+      (reading || claim !== "effect" || showedEffect) &&
+      !unsettled.length &&
+      (!!fact || listed || (!!seen && isLatest(seen.id))),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
     end() {
@@ -300,6 +304,9 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         completed &&
         (closed || (effect === "verified" && !!proof) || (effect === "changed" && !!observation));
       acted = true;
+      // A later inspection cannot turn an unconfirmed input into a confirmed
+      // effect. A closed window supports only the fact that it is gone.
+      showedEffect = effective && !closed;
       listed = false;
       fact = seen = undefined;
       if (effective) {
@@ -516,6 +523,11 @@ export function bindDesktop(
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
+        ...(!reading &&
+          !evidence.supports("effect") && {
+            reportScope:
+              "Observation only. If answering now, start your answer with [observed] and describe only the state you see or what remains unconfirmed. Never claim an unverified change.",
+          }),
         ...(replan && {
           repetition:
             "Recent steps revisited the same view. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
@@ -544,9 +556,9 @@ export function bindDesktop(
     desktop: {
       ...(!reading && options.references?.length && { references: options.references }),
       isCurrent: current,
-      canReport: () => {
+      canReport: (claim) => {
         if (proposal?.remaining) return false;
-        const supported = evidence.supports() && !proposal?.blocked;
+        const supported = evidence.supports(claim) && !proposal?.blocked;
         if (!supported) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
           const refusal = proposal?.refusal ?? evidence.refusal();
@@ -725,6 +737,6 @@ export const desktopInstructions = [
   desktopScope,
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
   "Check each requested outcome against what you observe. A sent input or a screen change alone proves no outcome.",
-  "If the goal is already met, say so without another input. If only part is done, say what is done and what you couldn't confirm. A closed window does not show a save, and a copy does not show a move.",
+  "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",
   desktopAnswer,
 ].join(" ");
