@@ -265,6 +265,53 @@ describe("ordinary Live dialogue settlement", () => {
     ]);
   });
 
+  test.each(["second", "every"] as const)(
+    "matches answers that precede caller transcription across exchanges (%s)",
+    async (late) => {
+      const r = dialogueHarness();
+      await r.start();
+      const starts = [100, 300, 600, 900];
+      for (const start of starts) {
+        if (late === "every" || start === 300) {
+          r.speak("assistant", start + 55, start + 70);
+          r.speak("assistant", start + 70, start + 85);
+          if (late === "every") await Bun.sleep(45);
+          r.speak("user", start, start + 40);
+        } else r.pair(start);
+        await Bun.sleep(100);
+      }
+      expect(r.settled.map((e) => e.userStartMs)).toEqual(starts.slice(0, -1));
+      r.gateway.closeCall("voice-1");
+      expect(r.settled).toEqual(
+        starts.map((userStartMs) => ({
+          providerSessionId: "live_1",
+          userStartMs,
+          assistantStartMs: userStartMs + 55,
+        })),
+      );
+    },
+  );
+
+  test.each(["split", "overlap", "interrupted"] as const)(
+    "an unmatched second reply cannot complete an ambiguous exchange (%s)",
+    async (reason) => {
+      const r = dialogueHarness();
+      await r.start();
+      r.pair();
+      await Bun.sleep(100);
+      r.speak("assistant", 355, 385);
+      if (reason === "overlap") r.speak("user", 300, 360);
+      if (reason === "interrupted") r.speak("user", 170, 205);
+      await Bun.sleep(100);
+      r.pair(600);
+      await Bun.sleep(100);
+      r.gateway.closeCall("voice-1");
+      expect(r.settled).toEqual([
+        { providerSessionId: "live_1", userStartMs: 600, assistantStartMs: 655 },
+      ]);
+    },
+  );
+
   test("a real interruption drops the exchange without tainting later replies", async () => {
     const r = dialogueHarness();
     await r.start();

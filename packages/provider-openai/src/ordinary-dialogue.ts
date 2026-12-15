@@ -120,16 +120,19 @@ export class OrdinaryDialogueTracker {
     if (role === "assistant") {
       if (opening) {
         const answer: Answer = { start, end };
-        this.answer = answer;
-        if (last) {
-          if (last.answer || start < last.userEndMs) return this.discard();
+        if (last?.answer) {
+          // Hold one possible next reply until a caller fits between the two.
+          // Without that caller this is a split, not a finished exchange.
+          if (this.answer !== last.answer || start < last.answer.end) return this.discard();
+        } else if (last) {
+          if (start < last.userEndMs) return this.discard();
           last.answer = answer;
         }
+        this.answer = answer;
       } else if (this.answer) {
         this.answer.end = Math.max(this.answer.end, end);
         // A later assistant fragment can reveal that she was interrupted.
-        if (last && this.answer !== last.answer && this.answer.end > last.userStartMs)
-          return this.discard();
+        if (last && !last.answer && this.answer.end > last.userStartMs) return this.discard();
       }
       return;
     }
@@ -142,11 +145,6 @@ export class OrdinaryDialogueTracker {
       }
       return;
     }
-    if (last?.answer) {
-      if (start < last.answer.end) return this.discard();
-      last.boundary = true;
-      this.release();
-    } else if (last) this.pending.pop();
     const entry: Exchange = { userStartMs: start, userEndMs: end };
     if (this.answer && this.answer !== last?.answer) {
       // A short question may reach us entirely after Live has begun answering.
@@ -154,6 +152,14 @@ export class OrdinaryDialogueTracker {
       if (end <= this.answer.start) entry.answer = this.answer;
       else if (start < this.answer.end) return this.discard();
     }
+    if (last?.answer) {
+      if (start < last.answer.end) return this.discard();
+      if (this.answer !== last.answer && !entry.answer) this.discard();
+      else {
+        last.boundary = true;
+        this.release();
+      }
+    } else if (last) this.pending.pop();
     if (this.pending.length >= 12) this.pending.shift();
     this.pending.push(entry);
   }
@@ -178,7 +184,7 @@ export class OrdinaryDialogueTracker {
 
   close() {
     const last = this.pending.at(-1);
-    if (last?.answer?.final) last.boundary = true;
+    if (last?.answer?.final && last.answer === this.answer) last.boundary = true;
     this.release();
     this.discard();
   }
