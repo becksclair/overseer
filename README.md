@@ -125,7 +125,10 @@ procedure under `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-lea
 The first native procedures cover checks of the requested model and effort, the
 saved session voice, and daemon health. A tool call must have a matching successful
 host result. The learner keeps the useful checks and their order, never the values
-they returned. It skips unrecognized requests, ambiguous steers, personal lookups,
+they returned. An empty procedure search is harmless. Once a search returns
+saved text, the task cannot teach another procedure. A requested availability
+check may teach one recheck if the first status was `connecting` and the second
+was `available`. Denials and other failures never count as a recovery. It skips unrecognized requests, ambiguous steers, personal lookups,
 images, attachments, parallel calls and deleted or reset sources. It will not
 overwrite a human or bundled skill or recreate an archived one. The
 [maintenance commands](docs/operator-learning-skill-cli.md) support inspection,
@@ -139,8 +142,9 @@ Development defaults to a separate `dev` workspace and checkpoint under
 ledger cannot run learning. The installed Mac owner keeps its existing library
 and checkpoint. Hindsight availability does not control either library.
 
-For the legacy T3 schedule or its rollback reader, run `bun run learning:install` on
-the daemon host. Set `--workspace`
+Run `bun run learning:install --production-owner` on the daemon host to
+install the legacy T3 schedule's reader or prepare it for rollback. The command
+defaults to a separate development library without that flag. Set `--workspace`
 when the operator project uses a custom location. Set `--database` to the live ledger path
 for a packaged Mac app or a standalone daemon with a custom database path. This
 installs the authoring skill and a standalone history reader in the operator workspace, so
@@ -193,8 +197,9 @@ three absolute paths. Separate checkpoints can repeat reviews even with a shared
   if you use a custom checkpoint.
 
 Installer flags `--workspace` and `--database` override `OVERSEER_T3_WORKSPACE` and `OVERSEER_DATABASE`.
-The installed reader saves all three defaults, including the checkpoint under the install
-workspace. The T3 task's environment overrides each independently at run time. Changing
+The installed production reader saves all three defaults, including the
+checkpoint under the install workspace. The T3 task's environment overrides
+each independently at run time. Changing
 only the workspace leaves the saved checkpoint path in effect. The bundled daemon fills
 unset path variables from `~/.overseer/daemon.env`. The reader does not load that file.
 
