@@ -1,4 +1,4 @@
-import type { DraftCard as DraftCardState } from "@overseer/protocol";
+import { draftMessageSchema, type DraftCard as DraftCardState } from "@overseer/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
@@ -10,6 +10,12 @@ export interface DraftCardActions {
   edit(draft: PendingDraft, change: DraftEditInput): Promise<void>;
 }
 
+const editFields = draftMessageSchema.pick({ subject: true, body: true });
+
+export function parseDraftEdit(subject: string, body: string) {
+  return editFields.safeParse(subject === "" ? { body } : { subject, body });
+}
+
 const outcomeText: Record<Extract<DraftCardState, { state: "resolved" }>["outcome"], string> = {
   sent: "Message sent.",
   cancelled: "Message cancelled. Nothing was sent.",
@@ -17,7 +23,13 @@ const outcomeText: Record<Extract<DraftCardState, { state: "resolved" }>["outcom
   indeterminate: "Send outcome unknown. Check the conversation before sending again.",
 };
 
-function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCardActions }) {
+export function DraftCard({
+  draft,
+  actions,
+}: {
+  draft: DraftCardState;
+  actions: DraftCardActions;
+}) {
   const [expired, setExpired] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -63,15 +75,23 @@ function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCa
       <h2>Review message</h2>
       <dl>
         <dt>To</dt>
-        <dd>
-          {pending.recipient.name} <code>{pending.recipient.address}</code>
+        <dd className="action-approval-card__verbatim" dir="auto">
+          {pending.recipient.name}
+        </dd>
+        <dt>Address</dt>
+        <dd className="action-approval-card__verbatim" dir="auto">
+          <code>{pending.recipient.address}</code>
         </dd>
         <dt>Channel</dt>
-        <dd>{pending.channel}</dd>
+        <dd className="action-approval-card__verbatim" dir="auto">
+          {pending.channel}
+        </dd>
         {pending.subject && !editing && (
           <>
             <dt>Subject</dt>
-            <dd>{pending.subject}</dd>
+            <dd className="action-approval-card__verbatim" dir="auto">
+              {pending.subject}
+            </dd>
           </>
         )}
       </dl>
@@ -80,24 +100,30 @@ function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCa
           className="draft-card__edit"
           onSubmit={(event) => {
             event.preventDefault();
-            void run((current) =>
-              actions.edit(current, { ...(subject.trim() ? { subject } : {}), body }),
-            );
+            const change = parseDraftEdit(subject, body);
+            if (!change.success) {
+              const issue = change.error.issues[0]!;
+              setError(`${issue.path[0] === "subject" ? "Subject" : "Message"}: ${issue.message}`);
+              return;
+            }
+            void run((current) => actions.edit(current, change.data));
           }}
         >
           <label htmlFor={`${fieldId}-subject`}>Subject</label>
-          <input
+          {/* A text input would silently strip pasted line breaks before validation. */}
+          <textarea
             id={`${fieldId}-subject`}
+            dir="auto"
             value={subject}
-            maxLength={500}
+            rows={1}
             onChange={(event) => setSubject(event.target.value)}
           />
           <label htmlFor={`${fieldId}-body`}>Message</label>
           <textarea
             id={`${fieldId}-body`}
+            dir="auto"
             value={body}
             rows={6}
-            maxLength={20_000}
             required
             onChange={(event) => setBody(event.target.value)}
           />
@@ -110,6 +136,7 @@ function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCa
               onClick={() => {
                 setSubject(pending.subject ?? "");
                 setBody(pending.body);
+                setError("");
                 setEditing(false);
               }}
             >
@@ -122,7 +149,9 @@ function DraftCard({ draft, actions }: { draft: DraftCardState; actions: DraftCa
         </form>
       ) : (
         <>
-          <p className="draft-card__body">{pending.body}</p>
+          <p className="draft-card__body" dir="auto">
+            {pending.body}
+          </p>
           {error && <p role="alert">{error}</p>}
           {busy ? (
             // A Send pressed before expiry may still be delivering; only the daemon knows.
