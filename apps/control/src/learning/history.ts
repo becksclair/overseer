@@ -9,6 +9,7 @@ import {
   eligibleBrainSource,
   findBrainEvidence,
   installBrainHistory,
+  isLearnThatRequest,
 } from "./brain-evidence.ts";
 import { readSkill, sha256, SkillWriteError, withWriteLock, writeSkill } from "./skill.ts";
 
@@ -63,7 +64,9 @@ export function openHistory(ledgerPath: string, statePath: string) {
           WHERE s.session_id = d.session_id AND s.task_id = d.task_id
             AND s.state IN ('dispatching', 'completed', 'indeterminate'))
         AND NOT EXISTS (SELECT 1 FROM ledger.deletion_operation_sessions s WHERE s.session_id = e.session_id);
-      CREATE TEMP VIEW tasks AS SELECT * FROM eligibleEvents WHERE eventType IN ('TaskCompleted','TaskFailed');
+      CREATE TEMP VIEW tasks AS SELECT * FROM eligibleEvents
+        WHERE (eventType = 'TaskCompleted' AND sourceRef GLOB 't3:?*:completed:completed')
+           OR (eventType = 'TaskFailed' AND sourceRef GLOB 't3:?*:failed:failed');
       CREATE TEMP VIEW recentTasks AS SELECT * FROM tasks
         WHERE completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days');
     `);
@@ -270,10 +273,10 @@ type Evidence = ReturnType<typeof evidence> & {
   previousPending?: true;
 };
 
-/** T3 activity stays T3-only. The local queue merges both sources in completion order. */
+/** Only the combined "local" queue includes Brain. Legacy model tools use "local-t3". */
 export async function nextEvidence(
   db: Database,
-  read: Read | "local",
+  read: Read | "local" | "local-t3",
   threadId: string | null = null,
 ): Promise<Evidence | null> {
   await recoverSkillWrites(db);
@@ -294,15 +297,17 @@ export async function nextEvidence(
   `);
   for (const task of candidates) {
     if (brain && brain.completedAt <= task.completedAt) return brain;
+    if (isLearnThatRequest(task.request)) continue;
     if (unavailableThreads.has(task.threadId)) continue;
-    const previous = db
+    const prior = db
       .query<Task, [string, number]>(
         "SELECT * FROM recentTasks WHERE threadId = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
       )
       .get(task.threadId, task.sequence);
+    const previous = prior && !isLearnThatRequest(prior.request) ? prior : null;
     const tasks = previous ? [task, previous] : [task];
     const actions =
-      read === "local"
+      typeof read !== "function"
         ? localActionsFor(db, tasks)
         : await actionsFor(db, tasks, read).catch((error: unknown) => {
             if (error instanceof T3McpError && error.code === "thread_not_found") return null;

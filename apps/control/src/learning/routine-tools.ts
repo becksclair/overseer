@@ -117,7 +117,9 @@ export function learningRoutineTools({
           case "learning_next_evidence": {
             if (current) return untrusted(current);
             if (counts.served >= allowance) return { kind: "exhausted" };
-            const packet = await nextEvidence(history(), "local");
+            // Brain records are settled only by the deterministic reviewer. Never
+            // hand one to a model even if it arrives after the run's initial check.
+            const packet = await nextEvidence(history(), "local-t3");
             if (!live()) return inactive;
             // Only a read delivered to the model, a record or an empty queue, settles a failed one.
             unserved = false;

@@ -8,6 +8,13 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import learningSkill from "../../../packages/t3-operator/skills/kate-learn/SKILL.md" with { type: "text" };
+import { findBrainEvidence } from "./learning/brain-evidence.ts";
+import { nextEvidence } from "./learning/history.ts";
+import {
+  openReviewHistory,
+  reviewBrainTask,
+  type NativeReviewPaths,
+} from "./learning/native-review.ts";
 import { LEARNING_RECORD_LIMIT, type learningRoutineTools } from "./learning/routine-tools.ts";
 import {
   RoutineNotStartedError,
@@ -50,6 +57,17 @@ type Tools = ReturnType<typeof learningRoutineTools>;
 
 /** Fixed, so no error text reaches the run's outcome or receipt. */
 const UNSERVED = "The learning review could not read its evidence";
+const INACTIVE = "The learning run is no longer active";
+const NO_RECEIPT = "The learning receipt is unavailable";
+const NATIVE_REVIEW_MS = 15_000;
+
+/** Use the same local T3 eligibility test as the model tools, including missing step proofs. */
+async function pending(paths: NativeReviewPaths) {
+  using db = await openReviewHistory(paths);
+  const legacy = !!(await nextEvidence(db, "local-t3"));
+  const native = db.transaction(() => !!findBrainEvidence(db, {}))();
+  return { legacy, native };
+}
 
 export type LearningExecutorOptions = {
   /** Opens a fresh brain thread for one run, recorded in the routine transcript. */
@@ -68,18 +86,21 @@ export type LearningExecutorOptions = {
   tools: Tools;
   /** The ledger, to check a run is still recorded as running under its ref. */
   database: Database;
-  transcripts: Pick<RoutineTranscriptStore, "records">;
+  transcripts: Pick<RoutineTranscriptStore, "records"> &
+    Partial<Pick<RoutineTranscriptStore, "transcripts">>;
   /** This process, as the runner records it with each start. */
   owner: RoutineOwner;
+  /** Resolved by the host, never from a claim or a model tool. */
+  nativePaths?: NativeReviewPaths;
+  signal?: AbortSignal;
   prompt?: string;
 };
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
 /**
- * Runs a scheduled learning review as one fresh brain run with the learning tools. Its receipts
- * are the run's routine transcript and the process that owned it; recovery reads both and never
- * resumes, re-prompts or reissues a write.
+ * The native reviewer and the legacy model share the routine receipt format. A run uses only
+ * one of them. Recovery reads the receipt and never resumes, re-prompts or reissues a write.
  */
 export function learningExecutor(options: LearningExecutorOptions): RoutineExecutor {
   const { brain, model, tools, database, transcripts, owner } = options;
@@ -91,9 +112,134 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
 
   async function start(claim: RoutineClaim, run: RoutineStart) {
     const { runId } = claim;
-    const limit = limitOf(claim.action) ?? LEARNING_RECORD_LIMIT;
     const ref = routineThreadId(runId);
+    if (live.has(runId)) throw new Error("Learning review already running");
     live.add(runId);
+    const done = () => {
+      live.delete(runId);
+    };
+    try {
+      const settled = options.nativePaths
+        ? scheduled(claim, run, options.nativePaths).catch((): RoutineSettlement => ({
+            status: "indeterminate",
+            reason: NO_RECEIPT,
+          }))
+        : (await startLegacy(claim, run, () => !!recordedRunning.get(runId, ref))).settled;
+      return { ref, settled: settled.finally(done) };
+    } catch (error) {
+      done();
+      throw error;
+    }
+  }
+
+  async function scheduled(
+    claim: RoutineClaim,
+    run: RoutineStart,
+    paths: NativeReviewPaths,
+  ): Promise<RoutineSettlement> {
+    const { runId } = claim;
+    const ref = routineThreadId(runId);
+    const recordedOwner = JSON.stringify(owner);
+    const owned = database.query(`
+      SELECT 1 FROM routine_executions WHERE run_id = ? AND state = 'running'
+        AND ref = ? AND executor = 'learning' AND owner = ?
+    `);
+    const owns = () => !!owned.get(runId, ref, recordedOwner);
+    if (!(await run.admitted) || !owns()) return { status: "failed", error: INACTIVE };
+    const store = transcripts.transcripts;
+    if (!store || transcripts.records(runId).length)
+      return { status: "indeterminate", reason: NO_RECEIPT };
+
+    const deadline = performance.now() + NATIVE_REVIEW_MS;
+    const active = () => !options.signal?.aborted && owns();
+    const current = () => active() && performance.now() < deadline;
+    const requested = (claim.action as { limit?: unknown } | null)?.limit;
+    const limit = requested === undefined ? LEARNING_RECORD_LIMIT : requested;
+    const counts = { saved: 0, updated: 0, unchanged: 0 };
+    let admitted = false;
+    let legacyDeferred = false;
+    const admit = () => {
+      if (admitted) return;
+      if (transcripts.records(runId).length) throw new Error(NO_RECEIPT);
+      store.commit(ref, {
+        kind: "admission",
+        payload: JSON.stringify({ commandId: runId, run: 1, eligible: false }),
+      });
+      admitted = true;
+    };
+    const finish = (reason: string, failure?: string): RoutineSettlement => {
+      if (!owns()) return { status: "indeterminate", reason: INACTIVE };
+      admit();
+      const event: OperatorEvent = failure
+        ? { kind: "failed", threadId: ref, eventId: runId, message: failure }
+        : { kind: "completed", threadId: ref, eventId: runId };
+      store.commit(ref, {
+        kind: "event",
+        payload: JSON.stringify({ event, review: { reason, ...counts, legacyDeferred } }),
+      });
+      return outcomeOf(event);
+    };
+    const stopped = () =>
+      finish(
+        "stopped",
+        options.signal?.aborted ? INACTIVE : "The learning review time limit was reached",
+      );
+    if (
+      typeof limit !== "number" ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > LEARNING_RECORD_LIMIT
+    )
+      return finish("invalid-limit", "Invalid learning record limit");
+    if (!current()) return stopped();
+    const work = await pending(paths).catch(() => null);
+    if (!work) return finish("failed", UNSERVED);
+    if (!current()) return stopped();
+    if (!work.native) {
+      if (!work.legacy) return finish("no-eligible");
+      try {
+        const legacy = await startLegacy(claim, run, active, async () => {
+          if (!current()) return stopped();
+          const next = await pending(paths).catch(() => null);
+          if (!next) return finish("failed", UNSERVED);
+          if (!current()) return stopped();
+          if (next.native) {
+            legacyDeferred = next.legacy;
+            return finish("native-deferred");
+          }
+          if (!next.legacy) return finish("no-eligible");
+        });
+        return legacy.settled;
+      } catch {
+        return finish("failed", "The legacy learning review could not start");
+      }
+    }
+
+    // Commit admission before the first possible skill change. A model thread requires a
+    // pristine transcript, so an eligible T3 backlog gets a separate, later run.
+    legacyDeferred = work.legacy;
+    admit();
+    for (let i = 0; i < limit; i++) {
+      if (!current()) return stopped();
+      const { status } = await reviewBrainTask(paths, { kind: "scheduled" }, current);
+      if (status === "failed" || status === "invalidated") {
+        if (!current()) return stopped();
+        return finish(status, "The native learning review could not complete");
+      }
+      if (status === "no-eligible") return finish(legacyDeferred ? "legacy-deferred" : "exhausted");
+      counts[status]++;
+    }
+    return finish("record-limit");
+  }
+
+  async function startLegacy(
+    claim: RoutineClaim,
+    run: RoutineStart,
+    isCurrent: () => boolean,
+    beforeDispatch?: () => Promise<RoutineSettlement | undefined>,
+  ) {
+    const { runId } = claim;
+    const limit = limitOf(claim.action) ?? LEARNING_RECORD_LIMIT;
     let operator: OperatorContract;
     /** The run's tools, once bound. */
     let bound: ReturnType<Tools["bind"]> | undefined;
@@ -109,13 +255,12 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
         !bound || bound.unserved() ? UNSERVED : undefined,
       );
     } catch (error) {
-      live.delete(runId);
       throw new RoutineNotStartedError(describe(error));
     }
     let ended = false;
     const binding = tools.bind({
       runId,
-      isCurrent: () => !ended && !!recordedRunning.get(runId, ref),
+      isCurrent: () => !ended && isCurrent(),
       limit,
     });
     bound = binding;
@@ -130,17 +275,15 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     const finish = async () => {
       ended = true;
       controller.abort();
-      try {
-        // Waits for a write already under way to finish its acknowledgement.
-        await binding.close();
-        await brain.discard(operator);
-      } finally {
-        live.delete(runId);
-      }
+      // Waits for a write already under way to finish its acknowledgement.
+      await binding.close();
+      await brain.discard(operator);
     };
     let events: AsyncIterable<OperatorEvent>;
     try {
-      events = await operator.events(controller.signal);
+      events = await operator.events(
+        options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
+      );
     } catch (error) {
       await finish();
       throw error;
@@ -149,8 +292,13 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     // leave a successful Brain receipt for work the runner never authorized.
     const settled = (async (): Promise<RoutineSettlement> => {
       try {
-        if (!(await run.admitted) || !recordedRunning.get(runId, ref))
+        if (!(await run.admitted))
           return { status: "failed", error: "The learning run was not admitted" };
+        if (beforeDispatch) {
+          const refused = await beforeDispatch();
+          if (refused) return refused;
+        }
+        if (!isCurrent()) return { status: "failed", error: "The learning run was not admitted" };
         let result: Awaited<ReturnType<OperatorContract["dispatch"]>>;
         try {
           result = await operator.dispatch(
@@ -174,7 +322,7 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
         await finish();
       }
     })();
-    return { ref, settled };
+    return { settled };
   }
 
   async function reconcile(

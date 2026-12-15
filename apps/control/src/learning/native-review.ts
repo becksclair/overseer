@@ -18,7 +18,7 @@ import {
   SkillWriteError,
 } from "./skill.ts";
 
-type Paths = { workspace: string; ledgerPath: string; statePath: string };
+export type NativeReviewPaths = { workspace: string; ledgerPath: string; statePath: string };
 const id = z.string().min(1);
 const scope = { sessionId: id, ownerId: id, threadGeneration: z.int().positive() };
 const triggerSchema = z.discriminatedUnion("kind", [
@@ -149,9 +149,17 @@ Use only the requested checks available in this conversation. If a check fails, 
 
 class Invalidated extends Error {}
 
+export async function openReviewHistory({ workspace, ledgerPath, statePath }: NativeReviewPaths) {
+  await mkdir(workspace, { recursive: true, mode: 0o700 });
+  if (dirname(statePath) === join(workspace, ".overseer-learning"))
+    await ensureProjectSubdirectory(workspace, [".overseer-learning"]);
+  else await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  return openHistory(ledgerPath, statePath);
+}
+
 /** One source per invocation. The host owns the run budget and the current owner/lease check. */
 export async function reviewBrainTask(
-  { workspace, ledgerPath, statePath }: Paths,
+  paths: NativeReviewPaths,
   input: BrainReviewTrigger,
   isCurrent: () => boolean,
 ): Promise<BrainReviewResult> {
@@ -159,11 +167,8 @@ export async function reviewBrainTask(
     const parsed = triggerSchema.safeParse(input);
     if (!parsed.success || isCurrent() !== true) return { status: "invalidated" };
     const trigger = parsed.data;
-    await mkdir(workspace, { recursive: true, mode: 0o700 });
-    if (dirname(statePath) === join(workspace, ".overseer-learning"))
-      await ensureProjectSubdirectory(workspace, [".overseer-learning"]);
-    else await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
-    using history = openHistory(ledgerPath, statePath);
+    const { workspace } = paths;
+    using history = await openReviewHistory(paths);
     await recoverSkillWrites(history);
     const proof = history.transaction(() => select(history, trigger))();
     if (!proof) return { status: "no-eligible" };
