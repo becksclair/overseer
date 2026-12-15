@@ -61,6 +61,12 @@ the composer switch and the delivery of the caller’s lines. It must not simula
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections
 and questions. Keep the driver passive until the scored interaction ends.
 
+A native move can finish in its first input. In that case the caller gets the
+correction or Stop cue as soon as file discovery begins and the caller is quiet.
+The receipt distinguishes this cue (`lookup`) from a first input (`work`).
+A lookup alone earns no interruption credit. Check the actual speech, native
+input times and final file locations independently.
+
 Monitor both sessions and every Brain request. The default scene limit is 140
 requests. For multiple tasks, `--max-requests 240` allows up to 240 across the
 call while each task stays capped at 140. Calls without an identifiable task

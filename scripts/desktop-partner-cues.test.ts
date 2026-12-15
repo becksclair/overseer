@@ -486,6 +486,23 @@ describe("interrupting work on the Mac", () => {
     expect(call.gap("move", "move.correction")).toBe(3);
   });
 
+  test("a native move gets its cue during discovery without claiming an input was interrupted", () => {
+    const call = play(verbatim, undefined, (now, spokenAt) => {
+      const request = spokenAt("pending-move") ?? spokenAt("move");
+      if (request === undefined || now < request + 2_000) return idle;
+      return { actingSinceMs: null, fileLookupAtMs: request + 2_000 };
+    });
+    expect(call.gap("move", "move.correction")).toBe(2);
+    expect(call.gap("pending-move", "stop")).toBe(2);
+    for (const label of ["move.correction", "stop"])
+      expect(call.line(label)).toMatchObject({ waitEndedBy: "lookup", interrupted: false });
+  });
+
+  test("a lookup belonging to an older request cannot prompt Stop", () => {
+    const call = play(verbatim, undefined, () => ({ actingSinceMs: null, fileLookupAtMs: 1_000 }));
+    expect(call.line("stop")).toMatchObject({ waitEndedBy: "clock", interrupted: false });
+  });
+
   test("work that never starts is not waited for forever, nor claimed as interrupted", () => {
     const call = play(verbatim, undefined, () => idle);
     expect(call.receipts.finished).toBeTrue();
@@ -542,6 +559,30 @@ const traced = (atMs: number, kind: string, id: string, status = "start") => ({
 const during = (events: Parameters<typeof partnerWork>[0]) => partnerWork(events, 100_000);
 
 describe("work read from the desktop trace", () => {
+  test.each(["list_folder", "find_entries", "entry_metadata"])(
+    "only active file discovery can cue the caller before an input (%s)",
+    (operation) => {
+      const request = traced(1_000, "request", "a");
+      const lookup = { ...traced(2_000, "capture", "a"), operation };
+      expect(during([request, lookup])).toEqual({ actingSinceMs: null, fileLookupAtMs: 2_000 });
+      for (const end of [
+        traced(3_000, "delivery", "a", "final"),
+        traced(3_000, "cancellation", "a"),
+        traced(3_000, "failure", "a", "failed"),
+        traced(3_000, "request", "b"),
+      ])
+        expect(during([request, lookup, end])).toEqual({ actingSinceMs: null });
+      expect(during([request, lookup, traced(3_000, "action", "a")])).toEqual({
+        actingSinceMs: 3_000,
+      });
+      for (const other of [
+        { ...lookup, operation: "observe" },
+        { ...lookup, status: "blocked" },
+      ])
+        expect(during([request, other])).toEqual({ actingSinceMs: null });
+    },
+  );
+
   test("starts with the first input, not with the request or a look at the screen", () => {
     const events = [traced(1_000, "request", "a"), traced(1_500, "capture", "a")];
     expect(during([])).toEqual({ actingSinceMs: null });

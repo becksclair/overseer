@@ -2,7 +2,7 @@
  * Paces the scripted caller of a Computer Use call, one line at a time. The caller is a real voice
  * session that hears Kate and speaks for itself; this only decides when it gets its next line.
  *
- * Pacing sees the clock, the caller's own words and whether input to the Mac is under way. It is
+ * Pacing sees the clock, the caller's words and when file lookup or Mac input starts. It is
  * never told what Kate said, what is on the screen or whether a file changed, so a line cannot leak
  * an outcome. Only the correction and the stop use the work, because they are there to interrupt
  * it. Any other wait ends early only when the caller, having listened to Kate, says "Great, that's
@@ -29,6 +29,8 @@ export type PartnerSpeech = { atMs: number; text: string };
 export type PartnerWork = {
   /** When the latest request first sent input. Null before that and once the request is over. */
   actingSinceMs: number | null;
+  /** Cue only. A native move can finish in its first input. Lookup proves no interruption. */
+  fileLookupAtMs?: number;
 };
 
 export type PartnerLineReceipt = PartnerPrompt & {
@@ -40,8 +42,8 @@ export type PartnerLineReceipt = PartnerPrompt & {
   heard: string;
   /** Every name or phrase that matters in the line was heard. */
   complete: boolean;
-  /** What ended the wait before this line: the caller's words, work on the Mac or the time. */
-  waitEndedBy: "caller" | "work" | "clock";
+  /** What prompted this line, separately from any evidence of an interruption. */
+  waitEndedBy: "caller" | "work" | "lookup" | "clock";
   /**
    * Only on the correction and the stop: whether the work they are about was under way from the
    * caller's first word until the line counted as spoken. Null if the pacer was not told about the
@@ -77,7 +79,7 @@ type Step = Pick<PartnerPrompt, "type" | "label" | "text"> & {
   skipWhenDone?: boolean;
   /** Quiet needed before this line, even in mid-sentence. Only for lines that have to be quick. */
   quietMs?: number;
-  /** Wait for input to start on the last request, up to `UNSTARTED_MS`. */
+  /** Wait for file discovery or input on the last request, up to `UNSTARTED_MS`. */
   interrupts?: boolean;
 };
 
@@ -276,6 +278,11 @@ export function partnerCues(scene: Fixture["scene"]) {
   const underway = () =>
     work ? work.actingSinceMs !== null && work.actingSinceMs >= requestAt : null;
 
+  const lookupAt = () => {
+    const started = work?.fileLookupAtMs;
+    return started !== undefined && started >= requestAt ? started : undefined;
+  };
+
   const open = (waitEndedBy: PartnerLineReceipt["waitEndedBy"]) => {
     const { type, label, text, interrupts } = steps[next++]!;
     const line: PartnerLineReceipt = {
@@ -423,7 +430,7 @@ export function partnerCues(scene: Fixture["scene"]) {
   /** When a step may go out, with time added before a request if the last one was repeated. */
   const dueAt = (step: Step) => {
     if (step.interrupts && doneAt === undefined && underway() === false) {
-      const dueMs = settledAt + UNSTARTED_MS;
+      const dueMs = lookupAt() ?? settledAt + UNSTARTED_MS;
       return { planned: dueMs, dueMs };
     }
     const due = (from: number, asked: number) => {
@@ -467,9 +474,10 @@ export function partnerCues(scene: Fixture["scene"]) {
       if (lastWordAt !== undefined && elapsedMs - lastWordAt < quietNeeded(step)) return undefined;
 
       roomMs -= dueMs - planned;
-      const worked = step.interrupts && underway();
-      const ended = doneAt === undefined ? (worked ? "work" : "clock") : "caller";
-      return prompt(open(ended), elapsedMs);
+      if (doneAt !== undefined) return prompt(open("caller"), elapsedMs);
+      if (step.interrupts && underway()) return prompt(open("work"), elapsedMs);
+      if (step.interrupts && lookupAt() !== undefined) return prompt(open("lookup"), elapsedMs);
+      return prompt(open("clock"), elapsedMs);
     },
     get finished() {
       return finished;
@@ -486,7 +494,7 @@ export function partnerCues(scene: Fixture["scene"]) {
   };
 }
 
-type TraceEvent = { atMs: number; kind: string; id?: string; status?: string };
+type TraceEvent = { atMs: number; kind: string; id?: string; status?: string; operation?: string };
 
 /**
  * Reads the pacer's `work` from the desktop trace so far. A request that has only been taken, or has
@@ -501,8 +509,18 @@ export function partnerWork(trace: TraceEvent[], joinedAtMs: number): PartnerWor
       (kind === "delivery" && status === "final") ||
       (kind === "failure" && status === "failed"),
   );
+  if (over) return { actingSinceMs: null };
   const action = events.find(({ kind, status }) => kind === "action" && status === "start");
-  return { actingSinceMs: over || !action ? null : action.atMs - joinedAtMs };
+  if (action) return { actingSinceMs: action.atMs - joinedAtMs };
+  const lookup = events.find(
+    ({ kind, status, operation }) =>
+      kind === "capture" &&
+      status === "start" &&
+      (operation === "list_folder" ||
+        operation === "find_entries" ||
+        operation === "entry_metadata"),
+  );
+  return { actingSinceMs: null, ...(lookup && { fileLookupAtMs: lookup.atMs - joinedAtMs }) };
 }
 
 /** The event that gives the caller a line. Send it only on the caller's own data channel. */
