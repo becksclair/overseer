@@ -160,6 +160,64 @@ test("only the list tool accepts an empty filter, and its schema stays closed", 
       expect(parseSkyDesktopCall(name, { app: null })).toBeUndefined();
 });
 
+test("resolving an ambiguous app spends no part of the one-image read", async () => {
+  const stop = new AbortController();
+  const png = new Uint8Array([5]);
+  let calls = 0;
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      isLatest: () => true,
+      dispose() {},
+      async invoke() {
+        if (++calls === 1)
+          return { kind: "refused", code: "AmbiguousApp", reason: "Choose one window." };
+        return { kind: "observation", observation: { id: "frame", png } } as SkyDesktopResult;
+      },
+    },
+    {
+      id: "read",
+      mode: "read",
+      signal: stop.signal,
+      current: () => true,
+      ready: async () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    { readOnly: true, admitted: Promise.resolve(true), current: () => true, progress() {} },
+  );
+  const observe = (args: object) =>
+    binding.invoke("desktop_observe", args, {
+      signal: stop.signal,
+      toolCallId: "observe-" + calls,
+    });
+  const first = await observe({ app: "Finder" });
+  await consumeComputerObservation(
+    first,
+    async (frame) => {
+      expect(frame.png).toBeUndefined();
+      expect(frame.data).toMatchObject({ code: "AmbiguousApp" });
+    },
+    "desktop",
+  );
+  const second = await observe({ pid: 5, window_id: 7 });
+  await consumeComputerObservation(
+    second,
+    async (frame) => {
+      expect(frame.png).toBe(png);
+    },
+    "desktop",
+  );
+  expect(png[0]).toBe(0);
+  await expect(Promise.resolve(observe({ pid: 5, window_id: 8 }))).rejects.toThrow(
+    "outside the live grant",
+  );
+  expect(calls).toBe(2);
+});
+
 type Action = Extract<SkyDesktopResult, { kind: "action" }>;
 const owner = {
   sessionId: "session",

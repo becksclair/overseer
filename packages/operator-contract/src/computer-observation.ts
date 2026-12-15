@@ -3,22 +3,25 @@ type DesktopObservation = { png?: Uint8Array; data: unknown; isCurrent: () => bo
 type Live<T> = T & { signal: AbortSignal };
 type Lease = Live<Observation | DesktopObservation> & { dispose: () => void };
 const observations = new WeakMap<object, Lease>();
-const LIFETIME_MS = 20_000;
+const LOOK_LIFETIME_MS = 20_000;
+// A spoken interruption can hold the native desktop between steps. Keep the
+// native observation deadline as the ceiling and revoke with the owner sooner.
+const DESKTOP_LIFETIME_MS = 120_000;
 
 /**
  * Host only. Transfer ownership of the bytes, including responsibility for erasing them.
  * Neither JSON nor a structured clone can carry this authority across a process boundary.
  */
 export function computerObservation({ png, isCurrent }: Observation): unknown {
-  return mint({ png, isCurrent });
+  return mint({ png, isCurrent }, LOOK_LIFETIME_MS);
 }
 
 /** A desktop result carries a single response, including refusals and text-only observations. */
 export function desktopObservation({ png, data, isCurrent }: DesktopObservation): unknown {
-  return mint({ png, data, isCurrent });
+  return mint({ png, data, isCurrent }, DESKTOP_LIFETIME_MS);
 }
 
-function mint(input: Observation | DesktopObservation) {
+function mint(input: Observation | DesktopObservation, lifetimeMs: number) {
   const { png, isCurrent } = input;
   const token = Object.freeze({
     toJSON() {
@@ -26,7 +29,7 @@ function mint(input: Observation | DesktopObservation) {
     },
   });
   const expiry = new AbortController();
-  const deadline = performance.now() + LIFETIME_MS;
+  const deadline = performance.now() + lifetimeMs;
   const dispose = () => {
     observations.delete(token);
     clearTimeout(timer);
@@ -34,7 +37,7 @@ function mint(input: Observation | DesktopObservation) {
     expiry.abort();
   };
   // Also erase an abandoned result, e.g. when capture completes after its caller has left.
-  const timer = setTimeout(dispose, LIFETIME_MS);
+  const timer = setTimeout(dispose, lifetimeMs);
   timer.unref();
   observations.set(token, {
     ...input,

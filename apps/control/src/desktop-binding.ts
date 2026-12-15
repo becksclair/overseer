@@ -272,6 +272,10 @@ export function bindDesktop(
         isCurrent: current,
         input: { ready, dispatchable: run.dispatchable, speechEpoch: run.speechEpoch },
       });
+      // Reserve the read while the native capture is pending. A refusal with
+      // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
+      if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)
+        observed = false;
       return response(result, request, signal, stepId, operation, performance.now() - start);
     },
   };

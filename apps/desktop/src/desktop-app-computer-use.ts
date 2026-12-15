@@ -351,9 +351,11 @@ export function createComputerUseController(options: ComputerUseControllerOption
       try {
         awaitingConnect = true;
         const connected = await ensureControl();
-        awaitingConnect = false;
         if (requestSeq !== seq) return;
+        // Keep the initiating request current while binding a newly opened
+        // connection, just as when the socket emits its identity first.
         if (!sameIdentity(identity, connected)) bindConnection(connected);
+        awaitingConnect = false;
         bound = identity;
         if (
           !bound ||
@@ -369,8 +371,8 @@ export function createComputerUseController(options: ComputerUseControllerOption
         pendingTarget = true;
         emit();
       } catch (cause) {
-        awaitingConnect = false;
         if (requestSeq !== seq) return;
+        awaitingConnect = false;
         clearPendingTimer();
         pendingTarget = undefined;
         reportFailure(cause instanceof Error ? cause.message : "Couldn't turn Computer Use on.");

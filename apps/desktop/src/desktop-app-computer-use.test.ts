@@ -300,6 +300,24 @@ describe("createComputerUseController", () => {
     expect(controller.view().pending).toBe(false);
   });
 
+  test("a failed enable after reset clears pending even when ensureControl returns a fresh identity", async () => {
+    const errors: string[] = [];
+    const controller = createComputerUseController({
+      supported: true,
+      ensureControl: async () => ({ sessionId: "s-new", connectionEpoch: 2 }),
+      send: async () => ({ sent: false, reason: "connection lost" }),
+      onRender: () => {},
+      onError: (message) => errors.push(message),
+      ...createFakeTimers(),
+    });
+    controller.bindConnection({ sessionId: "s-before", connectionEpoch: 1 });
+    controller.reset();
+    await controller.toggle();
+    expect(controller.view().pending).toBe(false);
+    expect(controller.view().pressed).toBe(false);
+    expect(errors).toEqual(["connection lost"]);
+  });
+
   test("never silently restores ON after reconnect, reset, owner change, or session switch", async () => {
     const sent: ComputerUseControl[] = [];
     const controller = createComputerUseController({
