@@ -135,7 +135,11 @@ import {
 } from "@overseer/protocol";
 export { Ledger } from "./ledger.ts";
 
-export type CallDevice = { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
+export type CallDevice = {
+  kind: "desktop" | "phone" | "watch" | "ipad";
+  name?: string;
+  timeZone?: string;
+};
 
 type SocketData = {
   callDevice?: CallDevice;
@@ -520,7 +524,22 @@ function readCallDevice(
   const name = Array.from(raw.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim())
     .slice(0, 96)
     .join("");
-  return name ? { kind, name } : { kind };
+  const device: CallDevice = name ? { kind, name } : { kind };
+  if (
+    kind === "ipad" &&
+    "timeZone" in value &&
+    typeof value.timeZone === "string" &&
+    value.timeZone.length <= 64
+  ) {
+    try {
+      device.timeZone = new Intl.DateTimeFormat("en-US", {
+        timeZone: value.timeZone,
+      }).resolvedOptions().timeZone;
+    } catch {
+      // An unknown device time zone must not prevent a call.
+    }
+  }
+  return device;
 }
 
 function describeConversationDevice(
@@ -552,7 +571,17 @@ function describeConversationDevice(
   const delivery = wrist
     ? " The caller is speaking through their watch. Make the spoken answer useful by ear. Lead with the takeaway for practical requests and follow their lead on detail and conversation. When an image or other visual helps, put it in the shared chat and give the useful gist aloud. Say it is there once delivery is confirmed."
     : "";
-  const identity = `Overseer conversation device: ${surface}.${detail}${delivery}`;
+  const clock = callDevice?.timeZone
+    ? ` Local date and time on the iPad when this context was prepared (${callDevice.timeZone}): ${new Intl.DateTimeFormat(
+        "en-US",
+        {
+          timeZone: callDevice.timeZone,
+          dateStyle: "full",
+          timeStyle: "short",
+        },
+      ).format(new Date())}.`
+    : "";
+  const identity = `Overseer conversation device: ${surface}.${detail}${delivery}${clock}`;
   // A connected device can support actions that the Brain cannot call.
   if (driver === "brain") return identity;
 
@@ -732,9 +761,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
   });
   function actionTarget(threadId: string) {
     return targetFor(ledger.operatorActionSession(threadId));
-  }
-  function sessionActionTarget(sessionId: string) {
-    return targetFor(ledger.actionSession(sessionId));
   }
   function targetFor(session: ReturnType<Ledger["actionSession"]>, requireActionProvider = true) {
     if (!session) return;
@@ -953,7 +979,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
     );
   }
   async function callLocality(sessionId: string, epoch: number) {
-    const target = sessionActionTarget(sessionId);
+    // A device can supply coarse call context without supporting map or intent actions.
+    const target = targetFor(ledger.actionSession(sessionId), false);
     if (!target?.socket?.data.callLocality || target.session.epoch !== epoch) return;
     const result = await phoneActions.send(target.socket, sessionId, epoch, {
       kind: "local_context",
@@ -962,7 +989,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       result.status === "local_context" &&
       result.locality &&
       result.observedAt &&
-      sessionActionTarget(sessionId)?.socket === target.socket
+      targetFor(ledger.actionSession(sessionId), false)?.socket === target.socket
     )
       return {
         locality: result.locality,
@@ -2584,9 +2611,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 value.desktopMapActions === 1)
             ) {
               data.actionProvider = init.provider;
-              data.callLocality = value.callLocality === 1;
               data.intentActions = init.owner === "android" && value.intentActions === 1;
             }
+            data.callLocality =
+              value.callLocality === 1 &&
+              (!!data.actionProvider ||
+                (data.principal.kind === "device" &&
+                  data.callDevice?.kind === "ipad" &&
+                  !!voiceCallId));
             if (
               data.principal.kind === "admin" &&
               init.owner === "desktop" &&
@@ -2739,7 +2771,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             return;
           }
           if (value?.type === "phone.result") {
-            if (data.actionProvider || data.desktopSnapshotActions)
+            if (data.actionProvider || data.callLocality || data.desktopSnapshotActions)
               phoneActions.receive(socket, value);
             return;
           }

@@ -717,7 +717,9 @@ This syncs the web app, builds and verifies a signed debug app, installs it and 
 
 Connect the iPad to Tailscale. On the daemon host, generate a one-use mobile enrollment code with `bun run android:enroll:qr https://host.tailnet.ts.net "My iPad"` using the daemon's actual HTTPS origin. Scan it in Overseer. The device stores its own credential in Keychain.
 
-Use ⌘J for chat, ⌘L for sessions, ⌘, for settings and ⌘Return to send. The app uses native WebRTC for OpenAI voice. Keep Gemini in the foreground. Android assistant, screen capture, intents, location sharing and problem reports are unavailable on iPad.
+Use ⌘J for chat, ⌘L for sessions, ⌘, for settings and ⌘Return to send. The app uses native WebRTC for OpenAI voice. Keep Gemini in the foreground. Android assistant, screen capture, intents and problem reports are unavailable on iPad.
+
+On iPad, allow location **While Using the App** for local conditions. Approximate access is enough. At GPT-Live call startup the iPad requests one foreground fix and shares the locality, observation time and coordinates rounded to a tenth of a degree with the daemon. The daemon supplies locality and available weather to Kate and the current operator. Turn off **Use my location during calls** in Overseer Settings to stop future requests. The local date and time use the iPad’s time zone independently of location access.
 
 ### Build Android on macOS
 
