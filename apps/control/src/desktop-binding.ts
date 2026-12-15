@@ -429,7 +429,7 @@ export function bindDesktop(
   const tools = reading
     ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE || name === INSPECT)
     : files
-      ? [...native.tools, ...files.tools]
+      ? [...files.tools, ...native.tools]
       : native.tools;
   const repetition = watchRepetition();
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
@@ -447,6 +447,7 @@ export function bindDesktop(
   let uncertainFile = false;
   let fileReport: "observed" | "effect" | undefined;
   let verifiedFile = false;
+  let lastListing: string | undefined;
   // A new successful lookup settles a missed read. A successful write can
   // only settle an earlier refusal for that exact source.
   const refusedChanges = new Map<string, string>();
@@ -567,7 +568,29 @@ export function bindDesktop(
               "The file change in this result was independently verified at the destination and source. If that completes the request, report it now. No further lookup is needed to verify this step.",
           }
         : observationOnly();
-    return desktopObservation({ data: { ...result, ...scope }, isCurrent });
+    // Looking at Finder between two native listings does not change the pinned
+    // folder. Compare just this page, including its revalidated entry identities.
+    const listing =
+      operation === "list_folder" && result.kind === "entries" && result.entries.length
+        ? createHash("sha256")
+            .update(JSON.stringify([result.folder, result.entries]))
+            .digest("hex")
+        : undefined;
+    const repeated = listing !== undefined && listing === lastListing;
+    lastListing = listing;
+    if (repeated)
+      desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
+    return desktopObservation({
+      data: {
+        ...result,
+        ...scope,
+        ...(repeated && {
+          repetition:
+            "This page shows the same entries again. Use a listed folder handle to look inside that folder, or report what you can verify. Looking at Finder does not change the root.",
+        }),
+      },
+      isCurrent,
+    });
   }
 
   function response(
@@ -700,9 +723,13 @@ export function bindDesktop(
       tool.name === OBSERVE
         ? {
             ...tool,
-            description: [tool.description, reading ? readInstructions : desktopInstructions]
-              .join(" ")
-              .trim(),
+            description: [
+              tool.description,
+              reading ? readInstructions : desktopInstructions,
+              files && fileInstructions,
+            ]
+              .filter(Boolean)
+              .join(" "),
           }
         : tool,
     ),
@@ -914,6 +941,9 @@ const readInstructions = [
   "Observe one window once. Read any remaining elements with desktop_inspect_elements on that observation and answer from what you can verify.",
   desktopAnswer,
 ].join(" ");
+
+const fileInstructions =
+  "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Use the listed names to resolve spoken spelling and punctuation. Ask if more than one file fits. Use desktop_move_file or desktop_rename_file directly without clicking or copying.";
 
 export const desktopInstructions = [
   desktopScope,

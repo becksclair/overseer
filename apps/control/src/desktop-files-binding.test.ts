@@ -134,6 +134,39 @@ function entry(result: unknown, name: string) {
 }
 
 test.skipIf(process.platform !== "darwin")(
+  "a repeated root listing after a Finder check guides the next lookup without spending a move",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const observe = (binding: typeof p.binding) =>
+      binding.tools.find((t) => t.name === "desktop_observe")!.description;
+    const [root] = await p.batch([list, { folder: "root" }]);
+    expect(root).not.toHaveProperty("repetition");
+    await p.batch([windows, { app: "Finder" }]);
+    const [again] = await p.batch([list, {}]);
+    expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
+    expect(again).toMatchObject({ entries: (root as Listings).entries });
+    expect(p.status).toEqual([]);
+    const [child] = await p.batch([list, { folder: entry(again, "Inbox") }]);
+    expect(child).not.toHaveProperty("repetition");
+    const [another] = await p.batch([find, { folder: "root", name: "Ready" }]);
+    expect(another).not.toHaveProperty("repetition");
+    writeFileSync(path("fresh.txt"), "new");
+    const [changed] = await p.batch([list, {}]);
+    expect(changed).not.toHaveProperty("repetition");
+    const [moved] = await p.batch([
+      move,
+      { folder: entry(changed, "Ready"), source: entry(child, "sample.txt") },
+    ]);
+    expect(moved).toMatchObject({ effect: "verified" });
+    expect(p.binding.tools[0]!.name).toBe(list);
+    expect(observe(p.binding)).toContain("desktop_list_folder");
+    expect(observe(fixture("on").binding)).not.toContain("desktop_list_folder");
+    expect(observe(fixture("on", files, true).binding)).not.toContain("desktop_list_folder");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "a verified move and a refused sibling retain distinct outcomes and progress",
   async () => {
     const { files, path } = directory();
