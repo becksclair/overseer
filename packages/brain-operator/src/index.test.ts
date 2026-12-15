@@ -5587,6 +5587,198 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify(transcripts.commits)).not.toContain(echo);
   });
 
+  test.each([
+    [
+      "long unix path",
+      "The terminal is open in /Users/example/worktrees/overseer/feature-vision-a124567890abcdef/apps/control.",
+    ],
+    [
+      "long worktree path",
+      "Opened /Users/example/.t3/worktrees/overseer/bex-limits-measure-91dca2c6036a0501/packages/brain-operator/src/computer-use.ts.",
+    ],
+    [
+      "long snake_case filename",
+      "Selected quarterly_financial_report_2026_q4_final_reviewed_by_finance_team_v2.pdf.",
+    ],
+    [
+      "long title-case filename",
+      "Saved Quarterly_Financial_Report_2026_Q4_Final_Reviewed_By_Finance_Team_V2.pdf.",
+    ],
+    [
+      "long hyphenated filename",
+      "Downloaded 2026-12-15-overseer-release-verification-artifact-macOS-arm64-signed.dmg.",
+    ],
+    [
+      "long acronym filename",
+      "Opened AWS_GCP_SDK_API_V2_2026_12_15_QA_CI_CD_MacOS_ARM64_Log_Test_Run_001.log.",
+    ],
+    [
+      "long camelCase filename",
+      "Renamed QuarterlyReport2026Q4FinalReviewedByFinanceTeamV2.pdf.",
+    ],
+    ["observed SHA-256 digest", `The checksum is ${"cafe".repeat(16)}.`],
+    [
+      "fw_ filename and assignment",
+      "Updated fw_update_2026_12_15_macOS_arm64_signed_verification_package_v2.bin with MyLongConfigVariableName2=enabled.",
+    ],
+    [
+      "two long filenames across lines",
+      "Found two files:\nquarterly_financial_report_2026_q4_final_reviewed_by_finance_team_v2.pdf\nannual_engineering_roadmap_2027_q1_draft_approved_by_architecture_v3.pdf",
+    ],
+  ])("desktop allows observed long filename, path or digest (%s)", async (_kind, answer) => {
+    const { run, state, rejections } = await desktopSetup();
+    state.final = answer;
+    expect(texts(await run())).toEqual([answer]);
+    expect(rejections).toEqual([]);
+  });
+
+  test.each([
+    ["wrapped old image fragment", sample.slice(18, 82).match(/.{1,16}/gu)!.join("\n")],
+    [
+      "base64url old image fragment",
+      sample.slice(18, 82).replaceAll("+", "-").replaceAll("/", "_"),
+    ],
+    ["midpoint-corrupted old image echo", `${sample.slice(18, 50)}!${sample.slice(50, 82)}`],
+    [
+      "heavily corrupted base64 echo",
+      "EAAAABCAQAAxC1HAwCAAAyC0lEQVR42mNk+z8AAQUBAScY42YAAwAASUVORK5CYI",
+    ],
+    [
+      "wrapped corrupted base64 echo",
+      "EAAAABCAQAAxC1HA\nwCAAAyC0lEQVR42m\nNk+z8AAQUBAScY42\nYAAwAASUVORK5CYI.",
+    ],
+    ["padded base64 blob", "U29tZSByYXcgYmluYXJ5IGJsb2IgZW5jb2RlZCBpbiBiYXNlNjQ="],
+    ["malformed data URL", "data:image;base64,abc"],
+    ["truncated octet-stream base64", "data:application/octet-stream;base64 broken"],
+    ["colon PNG hex magic", "89:50:4e:47:0d:0a:1a:0a"],
+    ["0x PNG hex array", "0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a"],
+    [
+      "JWT token",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    ],
+    [
+      "wrapped JWT token",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\ndozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    ],
+    ["Fireworks API key", "fw_3Z8xK2mN9pQ4rS7tV1wX5yZ0aB6c"],
+    ["Bearer token", "Bearer aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"],
+    ["opaque mixed token", "opaqueTokenX9kLm2Pq7Rs4Tv8Wx1Yz5Ab3Cd6Ef"],
+    ["line-wrapped observation id", "private-\ntoken"],
+    ["line-wrapped call id", "private-\ncall-0"],
+    ["untrusted fence tag", `<untrusted_data_${"a".repeat(32)}>`],
+    ["markdown link", "[open](private-link)"],
+  ])("desktop suppresses malformed echo, token or wrapped id (%s)", async (_kind, echo) => {
+    const { run, state, transcripts, rejections } = await desktopSetup();
+    state.final = `The result is ${echo}`;
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(texts(events)).toEqual([]);
+    expect(rejections).toEqual([["invalid_output"]]);
+    expect(JSON.stringify(transcripts.commits)).not.toContain(echo.replaceAll(/\s/gu, ""));
+  });
+
+  test("desktop blocks an observed 64-char hex observation id across repeated runs while allowing long filenames", async () => {
+    const firstId = "a".repeat(64);
+    const secondId = "b".repeat(64);
+    const thirdId = "c".repeat(64);
+    const fourthId = "d".repeat(64);
+    const idsByDispatch = [firstId, secondId, thirdId, fourthId];
+    const longFilename =
+      "Opened /Users/example/worktrees/overseer/feature-vision-a124567890abcdef/quarterly_financial_report_2026_q4_final.pdf.";
+    const { operator, tools, fixture, transcripts, rejections, state } = await desktopSetup();
+    let dispatchIndex = 0;
+    let step = 0;
+    const enteredCancelStep = Promise.withResolvers<void>();
+    const releaseCancelStep = Promise.withResolvers<void>();
+    tools.invoke = async (name, _args, call) => {
+      step++;
+      const currentId = idsByDispatch[dispatchIndex]!;
+      if (dispatchIndex === 2 && name === "desktop_type_text") {
+        enteredCancelStep.resolve();
+        await releaseCancelStep.promise;
+        if (call.signal?.aborted) throw new Error("aborted");
+      }
+      if (name === "desktop_list_windows") {
+        return desktopObservation({ data: { windows: ["private-window"] }, isCurrent: () => true });
+      }
+      return desktopObservation({
+        png: pngBytes(),
+        data: { observation: { id: currentId, ax: "private-label" } },
+        isCurrent: () => true,
+      });
+    };
+    fixture.inspect(() => {
+      const currentId = idsByDispatch[dispatchIndex]!;
+      const callStep = step;
+      if (callStep === 0) {
+        return desktopProposal([`d${dispatchIndex}-call-0`, "desktop_list_windows", "{}"]);
+      }
+      if (callStep === 1) {
+        return desktopProposal([
+          `d${dispatchIndex}-call-1`,
+          "desktop_observe",
+          '{"app":"private-window"}',
+        ]);
+      }
+      if (callStep === 2) {
+        return desktopProposal([
+          `d${dispatchIndex}-call-2`,
+          "desktop_type_text",
+          JSON.stringify({ observation: currentId, text: "Done" }),
+        ]);
+      }
+      fixture.end({});
+      fixture.answer(() => state.final);
+    });
+
+    // First dispatch: legitimate long path+filename succeeds even when the run holds a 64-char hex id.
+    state.final = longFilename;
+    const firstEvents = await subscribe(operator);
+    expect((await operator.dispatch(modelPrompt("d1", "Check file"), { tools })).kind).toBe(
+      "accepted",
+    );
+    expect(texts(await untilTerminal(firstEvents))).toEqual([longFilename]);
+    expect(rejections).toEqual([]);
+
+    // Second dispatch on the same operator: echoing its 64-char hex observation id is suppressed.
+    dispatchIndex = 1;
+    step = 0;
+    state.final = `Observed ${secondId}`;
+    const secondEvents = await subscribe(operator);
+    expect((await operator.dispatch(modelPrompt("d2", "Check again"), { tools })).kind).toBe(
+      "accepted",
+    );
+    const terminal = await untilTerminal(secondEvents);
+    expect(terminal.at(-1)?.kind).toBe("failed");
+    expect(texts(terminal)).toEqual([]);
+    expect(rejections).toEqual([["invalid_output"]]);
+    expect(JSON.stringify(transcripts.commits)).not.toContain(secondId);
+
+    // Third dispatch cancelled after observing an image releases chunk/id state cleanly.
+    dispatchIndex = 2;
+    step = 0;
+    const cancelledEvents = await subscribe(operator);
+    expect((await operator.dispatch(modelPrompt("d3", "Cancel mid-run"), { tools })).kind).toBe(
+      "accepted",
+    );
+    await enteredCancelStep.promise;
+    expect((await operator.dispatch({ kind: "abort", commandId: "abort-d3" })).kind).toBe(
+      "accepted",
+    );
+    releaseCancelStep.resolve();
+    expect((await untilTerminal(cancelledEvents)).at(-1)?.kind).toBe("cancelled");
+
+    // Fourth dispatch on the same operator starts clean and accepts a legitimate long filename.
+    dispatchIndex = 3;
+    step = 0;
+    state.final = longFilename;
+    const fourthEvents = await subscribe(operator);
+    expect((await operator.dispatch(modelPrompt("d4", "Check after cancel"), { tools })).kind).toBe(
+      "accepted",
+    );
+    expect(texts(await untilTerminal(fourthEvents))).toEqual([longFilename]);
+  });
+
   test("a tool round trip reports the exact high request, then reopens once with the same transcript", async () => {
     const { fixture, manager, codex, operator, open, transcripts, keyFile } =
       await setupFireworks();

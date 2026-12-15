@@ -22,8 +22,18 @@ export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_VISUAL_ANSWER = 8_000;
+const IMAGE_CHUNK_LENGTH = 20;
+const IMAGE_CHUNK_STRIDE = 12;
 const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
+const MALFORMED_DATA_URL = /data:[^\s,;]*;base64\b/iu;
+const IMAGE_MAGIC =
+  /data:[a-z0-9.+-]*image[a-z0-9.+-]*(?:\/|;|,)|;base64(?:,|$)|iVBORw0KGgo|\/9j\/4AAQSkZJRg|R0lGOD[ld]h|137,80,78,71,13,10,26,10|"0":137,"1":80,"2":78,"3":71/iu;
+const PNG_HEX =
+  /89(?:[,:-](?:0x)?|0x)?50(?:[,:-](?:0x)?|0x)?4e(?:[,:-](?:0x)?|0x)?47(?:[,:-](?:0x)?|0x)?0d(?:[,:-](?:0x)?|0x)?0a(?:[,:-](?:0x)?|0x)?1a(?:[,:-](?:0x)?|0x)?0a/iu;
+const AUTH_HEADER = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{16,}/iu;
+const SECRET_TOKEN =
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\b(?:fw_(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|OPENSSH)-----/u;
 
 type Call = { localId: string; original: ToolCall; control?: string };
 type Frame = Call & {
@@ -671,6 +681,9 @@ export class ObservationRun {
   readonly #names: string[];
   readonly #desktop: OperatorToolBinding["desktop"];
   readonly #ids = new Set<string>();
+  readonly #imageSeedA: bigint;
+  readonly #imageSeedB: bigint;
+  readonly #imageChunks = new Set<bigint>();
   #steps?: StepHistory;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
@@ -680,6 +693,9 @@ export class ObservationRun {
     readonly binding: OperatorToolBinding,
     readonly fence: (value: unknown) => string,
   ) {
+    const [seedA = 0n, seedB = 0n] = crypto.getRandomValues(new BigUint64Array(2));
+    this.#imageSeedA = seedA;
+    this.#imageSeedB = seedB;
     this.#names = binding.tools.map((tool) => tool.name);
     this.#desktop = binding.desktop;
     if (
@@ -720,6 +736,7 @@ export class ObservationRun {
 
   release() {
     this.#ids.clear();
+    this.#imageChunks.clear();
     this.#edits.clear();
     this.#attempted.clear();
     this.#steps = undefined;
@@ -797,6 +814,7 @@ export class ObservationRun {
           ? undefined
           : await abortable(() => encode(png, () => !signal.aborted && this.current()), signal);
       if (!this.current()) throw this.#failure("authority");
+      if (image) this.#rememberImage(image);
       const label = this.fence({
         tool: name,
         toolCallId: pending.original.id,
@@ -1140,7 +1158,7 @@ export class ObservationRun {
     }
     if (answer.stopReason !== "stop") throw unavailable();
     if (!frames.length) throw this.#failure("missing_observation");
-    let text = observationText(answer, frames);
+    let text = observationText(answer, frames, (compact) => this.#hasImageEcho(compact));
     if (desktop) {
       // Only a scoped description can use a view without claiming a change.
       // Remove the marker here, before either Live or history sees the reply.
@@ -1149,17 +1167,51 @@ export class ObservationRun {
         throw this.#failure("missing_observation");
       text = text.replaceAll(/[*_]*\[observed\][*_]*:?\s*/giu, "").trim();
       if (!text) throw unavailable();
-      // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
+      // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
+      const compact = text.replaceAll(/\s/gu, "");
       if (
         /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
-        /[a-z0-9+/_-]{64}/iu.test(text.replaceAll(/[\r\n]/gu, ""))
+        hasOpaqueOrMalformedEcho(text)
       )
         throw unavailable();
-      for (const id of this.#ids) if (text.includes(id)) throw unavailable();
+      for (const id of this.#ids)
+        if (text.includes(id) || compact.includes(id)) throw unavailable();
     }
     return [{ type: "text", text }];
+  }
+
+  #chunkHash(chunk: string) {
+    return (
+      (Bun.hash.wyhash(chunk, this.#imageSeedA) << 64n) | Bun.hash.wyhash(chunk, this.#imageSeedB)
+    );
+  }
+
+  // Index keyed 20-char chunks at stride 12 (plus tail) without retaining image bytes.
+  // Any intact >=31-char slice from any step's image contains at least one indexed chunk.
+  #rememberImage(image: string) {
+    if (image.length < IMAGE_CHUNK_LENGTH) return;
+    const end = image.length - IMAGE_CHUNK_LENGTH;
+    for (let offset = 0; offset <= end; offset += IMAGE_CHUNK_STRIDE) {
+      const slice = image.slice(offset, offset + IMAGE_CHUNK_LENGTH);
+      if (!/^(.)\1+$/u.test(slice)) this.#imageChunks.add(this.#chunkHash(slice));
+    }
+    const tail = image.slice(end);
+    if (!/^(.)\1+$/u.test(tail)) this.#imageChunks.add(this.#chunkHash(tail));
+  }
+
+  #hasImageEcho(compact: string) {
+    if (!this.#imageChunks.size) return false;
+    const normalized = compact.replaceAll("-", "+").replaceAll("_", "/");
+    for (const match of normalized.matchAll(/[A-Za-z0-9+/]{20,}/gu)) {
+      const run = match[0];
+      for (let i = 0; i <= run.length - IMAGE_CHUNK_LENGTH; i++) {
+        if (this.#imageChunks.has(this.#chunkHash(run.slice(i, i + IMAGE_CHUNK_LENGTH))))
+          return true;
+      }
+    }
+    return false;
   }
 
   #rememberIds(data: unknown) {
@@ -1303,7 +1355,92 @@ async function encode(png: Uint8Array, current: () => boolean) {
   return data;
 }
 
-function observationText(answer: AssistantMessage, frames: Frame[]) {
+function wordCoverage(value: string) {
+  let letters = 0;
+  for (const match of value.matchAll(/[A-Z]?[a-z]{4,}/gu)) letters += match[0].length;
+  return letters / value.length;
+}
+
+function isOpaqueSegment(segment: string) {
+  if (segment.length < 8) return false;
+  if (!/[A-Z]/u.test(segment) || !/[a-z]/u.test(segment)) return false;
+  const hasDigit = /\d/u.test(segment);
+  const hasPlus = segment.includes("+");
+  const caseJumps = segment.match(/[a-z][A-Z]/gu)?.length ?? 0;
+  if (!hasDigit && !(hasPlus && segment.length >= 16) && !(caseJumps >= 4 && segment.length >= 24))
+    return false;
+  return wordCoverage(segment) < 0.35;
+}
+
+function isOpaqueBlob(candidate: string) {
+  const padded = candidate.endsWith("=");
+  const body = candidate.replace(/=+$/u, "");
+  if (body.length < 24) return false;
+  if (padded) {
+    const hasUpper = /[A-Z]/u.test(body);
+    const hasLower = /[a-z]/u.test(body);
+    const hasDigit = /\d/u.test(body);
+    if (
+      (hasUpper && hasLower) ||
+      body.includes("+") ||
+      (hasDigit && (hasUpper || hasLower) && !/[_-]/u.test(body))
+    )
+      return true;
+  }
+  let opaqueChars = 0;
+  for (const segment of body.split(/[/_-]/u)) {
+    if (isOpaqueSegment(segment)) opaqueChars += segment.length;
+  }
+  return opaqueChars >= 28;
+}
+
+function hasOpaqueOrMalformedEcho(text: string) {
+  if (
+    SECRET_TOKEN.test(text) ||
+    SECRET_TOKEN.test(text.replaceAll(/[\r\n]/gu, "")) ||
+    AUTH_HEADER.test(text)
+  )
+    return true;
+  for (const match of text.matchAll(/[A-Za-z0-9+/_-]{24,}(?:={1,2}(?![A-Za-z0-9+/_=-]))?/gu)) {
+    if (isOpaqueBlob(match[0])) return true;
+  }
+  let wrapped = "";
+  let wrappedLines = 0;
+  let prevTrimmedEnd = "";
+  const flush = () => {
+    const hit = wrappedLines >= 2 && (SECRET_TOKEN.test(wrapped) || isOpaqueBlob(wrapped));
+    wrapped = "";
+    wrappedLines = 0;
+    return hit;
+  };
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    const leading =
+      !wrappedLines && prevTrimmedEnd
+        ? /[A-Za-z0-9+/_-]{12,}$/u.exec(prevTrimmedEnd)?.[0]
+        : undefined;
+    const body = wrappedLines || leading ? trimmed.replace(/[.,;!?)]+$/u, "") : trimmed;
+    if (/^[A-Za-z0-9+/_-]{12,}={0,2}$/u.test(body)) {
+      if (leading) {
+        wrapped = leading;
+        wrappedLines = 1;
+      }
+      wrapped += body;
+      wrappedLines++;
+      if (body !== trimmed && flush()) return true;
+    } else if (flush()) {
+      return true;
+    }
+    prevTrimmedEnd = line.trimEnd();
+  }
+  return flush();
+}
+
+function observationText(
+  answer: AssistantMessage,
+  frames: Frame[],
+  hasPriorImageEcho?: (compact: string) => boolean,
+) {
   if (answer.content.some((part) => part.type === "toolCall"))
     throw new Error("Incomplete observation");
   separateFireworksAnswer(answer);
@@ -1311,8 +1448,8 @@ function observationText(answer: AssistantMessage, frames: Frame[]) {
     .flatMap((part) => (part.type === "text" ? [part.text] : []))
     .join("")
     .trim();
-  // Ignore wrapping and base64url spelling. Any 64-character echo includes a whole 32-character
-  // block, even with a prose prefix. Check against this image so paths and digests can pass.
+  // Ignore wrapping and base64url spelling. Check against current and earlier run images
+  // without retaining raw bytes, so legitimate long filenames, paths and digests can pass.
   const compact = text.replaceAll(/\s/gu, "");
   const blocks = compact
     .replaceAll("-", "+")
@@ -1321,8 +1458,11 @@ function observationText(answer: AssistantMessage, frames: Frame[]) {
   if (
     !text ||
     text.length > MAX_VISUAL_ANSWER ||
-    /data:image\/|;base64,|iVBORw0KGgo|89504e470d0a1a0a|137,80,78,71,13,10,26,10/iu.test(compact) ||
-    blocks?.some((part) => frames.some((frame) => frame.image?.includes(part)))
+    MALFORMED_DATA_URL.test(text) ||
+    IMAGE_MAGIC.test(compact) ||
+    PNG_HEX.test(compact) ||
+    blocks?.some((part) => frames.some((frame) => frame.image?.includes(part))) ||
+    hasPriorImageEcho?.(compact)
   )
     throw new Error("Invalid observation description");
   return text;
