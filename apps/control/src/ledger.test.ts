@@ -4010,7 +4010,7 @@ describe("SQLite ledger", () => {
       providerSessionId: "rtc-1",
       providerCallId: "steer-call-1",
       connectionEpoch: epoch,
-      instruction: "Use the newer constraint.",
+      instruction: "New constraint. ".repeat(128) + "Keep this as a draft until I review it.",
     } as const;
     expect(ledger.commitDelegationSteer(input)).toEqual(
       expect.objectContaining({
@@ -4034,11 +4034,17 @@ describe("SQLite ledger", () => {
         .query<{ count: number }, []>("SELECT count(*) AS count FROM delegations")
         .get()?.count,
     ).toBe(1);
-    expect(ledger.claimDelegationSteer("steer-1")?.state).toBe("dispatching");
+    expect(ledger.claimDelegationSteer("steer-1")).toMatchObject({
+      state: "dispatching",
+      instruction: input.instruction,
+    });
     expect(ledger.transitionDelegationSteer("steer-1", "dispatching", "completed").state).toBe(
       "completed",
     );
-    expect(ledger.recoverDelegationSteers()[0]?.state).toBe("completed");
+    expect(ledger.recoverDelegationSteers()[0]).toMatchObject({
+      state: "completed",
+      instruction: input.instruction,
+    });
     ledger.close();
   });
 

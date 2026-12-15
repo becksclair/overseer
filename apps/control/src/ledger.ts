@@ -5829,8 +5829,7 @@ export class Ledger {
       throw new Error("Steering identity is required");
     if (!input.providerSessionId || !input.providerCallId)
       throw new Error("Steering provider correlation is required");
-    if (!input.instruction.trim() || input.instruction.length > 2000)
-      throw new Error("Steering instruction must contain 1-2000 characters");
+    if (!input.instruction.trim()) throw new Error("Steering instruction is required");
 
     return this.transaction(() => {
       const existing = this.delegationSteer(input.steerId);

@@ -4309,7 +4309,9 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         providerCallId: "steer-call",
         name: "steer_operator" as const,
-        instruction: "Focus the final answer on the package manager",
+        instruction:
+          "Focus the final answer on the package manager. ".repeat(48) +
+          "Keep this as a draft until I review it.",
       };
       openAiRealtime.connected = false;
       const steering = runtime.handleOpenAiFunctionCall(steerCall);
