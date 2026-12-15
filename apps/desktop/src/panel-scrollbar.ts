@@ -50,6 +50,10 @@ export function installPanelScrollbar() {
     if (target && event.clientX >= target.getBoundingClientRect().right - 18) show(target);
   });
   document.addEventListener("overseer-panel-change", hide);
+  document.addEventListener("transitionend", (event) => {
+    // Scrolling during entry can leave a fixed thumb at an intermediate pane position.
+    if (panel && event.target === panel && event.propertyName === "transform") show(panel);
+  });
   window.addEventListener("resize", hide);
 
   thumb.addEventListener("pointerenter", () => clearTimeout(timer));

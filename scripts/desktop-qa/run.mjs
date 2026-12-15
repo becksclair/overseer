@@ -451,12 +451,29 @@ try {
       );
       await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
       await page.getByRole("button", { name: "Open voice settings" }).click();
+      const panel = page.locator(".settings-panel");
+      const scrollbar = page.locator(".panel-scrollbar");
+      await panel.evaluate((node) => {
+        node.scrollTop = 42;
+      });
       await page.locator(".settings-panel .panel-close").waitFor();
       assert(await voice.isHidden(), "Voice control is still accessible behind settings");
       await delay(400);
+      const edge = await panel.boundingBox();
+      const openingThumb = await scrollbar.boundingBox();
+      assert(
+        edge &&
+          openingThumb &&
+          Math.abs(edge.x + edge.width - openingThumb.x - openingThumb.width - 1) < 1,
+        "Scrollbar missed the moving pane",
+      );
+      await panel.evaluate((node) => {
+        node.scrollTop = 0;
+      });
+      await page.waitForFunction(
+        () => getComputedStyle(document.querySelector(".panel-scrollbar")).opacity === "0",
+      );
       await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
-      const panel = page.locator(".settings-panel");
-      const scrollbar = page.locator(".panel-scrollbar");
       const dimensions = await panel.evaluate((node) => ({
         gutter: node.offsetWidth - node.clientWidth,
         scrollable: node.scrollHeight > node.clientHeight,

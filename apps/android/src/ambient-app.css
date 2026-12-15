@@ -5,7 +5,6 @@
 }
 
 :root {
-  --drawer-closed-height: 4.85rem;
   --titlebar-height: calc(3.4rem + env(safe-area-inset-top));
   --titlebar-sky-height: calc(var(--titlebar-height) * 1.85);
 
@@ -36,13 +35,21 @@ body {
 }
 
 main {
+  --grip-height: 1.25rem;
+  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
+  --drawer-closed-height: max(
+    calc(4.85rem + env(safe-area-inset-bottom)),
+    calc(
+      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
+    )
+  );
   width: 100%;
   height: 100%;
   padding: var(--titlebar-height) 0 env(safe-area-inset-bottom);
   overflow: hidden auto;
 }
 main:has(.voice-stage:not([hidden])) {
-  padding-bottom: calc(var(--drawer-closed-height) + env(safe-area-inset-bottom));
+  padding-bottom: var(--drawer-closed-height);
 }
 
 .page-header {
@@ -498,19 +505,12 @@ button:active:not(:disabled) {
 }
 
 .chat-drawer:not([hidden]) {
-  --grip-height: 1.25rem;
-  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
   position: fixed;
   inset: auto 0 0;
   z-index: 55;
   display: flex;
   flex-direction: column;
-  height: max(
-    calc(var(--drawer-closed-height) + env(safe-area-inset-bottom)),
-    calc(
-      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
-    )
-  );
+  height: var(--drawer-closed-height);
   max-height: calc(100dvh - var(--header-bottom));
   border: 1px solid color-mix(in srgb, var(--overseer-sheet-border), transparent var(--drawer-dock));
   border-bottom: 0;

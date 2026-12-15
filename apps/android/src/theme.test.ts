@@ -43,7 +43,7 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).toContain("outline: 3px solid var(--t3-focus)");
     expect(androidCss).toContain("@media (max-width: 24rem)");
     expect(androidCss).toContain("env(safe-area-inset-top)");
-    expect(ambientCss).toContain("--drawer-closed-height: 4.85rem");
+    expect(ambientCss).toContain("calc(4.85rem + env(safe-area-inset-bottom))");
     expect(ambientCss).toContain('.thread-feed[aria-hidden="true"]');
     expect(ambientCss).toContain("var(--glass-canvas)");
     expect(html).toContain('<div id="chat-drawer-content" class="chat-drawer__content">');
@@ -54,10 +54,16 @@ describe("Android T3 Chat theme", () => {
 
   test("sizes the voice stage within the dynamic viewport and both system insets", async () => {
     const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+    const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+    expect(source).toContain('mountComposerAttachments(taskForm, $("#app"),');
     expect(ambientCss).toMatch(/body\s*\{[^}]*height: 100dvh;/);
     expect(ambientCss).toContain("padding: var(--titlebar-height) 0 env(safe-area-inset-bottom)");
-    expect(ambientCss).toContain(
-      "padding-bottom: calc(var(--drawer-closed-height) + env(safe-area-inset-bottom))",
+    expect(ambientCss).toMatch(
+      /main\s*\{[^}]*--drawer-closed-height: max\([^}]*var\(--drawer-composer-height/,
+    );
+    expect(ambientCss).toContain("padding-bottom: var(--drawer-closed-height)");
+    expect(ambientCss).toMatch(
+      /\.chat-drawer:not\(\[hidden\]\)\s*\{[^}]*height: var\(--drawer-closed-height\)/,
     );
     expect(ambientCss).toMatch(/\.voice-stage\s*\{[^}]*height: 100%;/);
     expect(ambientCss).not.toContain("calc(100vh - 4.5rem)");
