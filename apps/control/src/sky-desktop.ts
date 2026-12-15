@@ -43,6 +43,8 @@ export type SkyDesktopElement = {
   actions?: string[];
   /** Left, top, width and height in image pixels. */
   box?: [number, number, number, number];
+  /** Listed without its actions, box and any value beside its label. Its id still works. */
+  brief?: true;
 };
 export type SkyDesktopObservation = {
   /** The only id the next action accepts. A later observation or action retires it. */
@@ -52,8 +54,10 @@ export type SkyDesktopObservation = {
   width: number;
   height: number;
   elements: SkyDesktopElement[];
-  /** Elements left out of the list. `desktop_observe` with `find` reaches them. */
+  /** Elements left out of the list entirely. `desktop_observe` with `find` reaches them. */
   omitted: number;
+  /** Says what the list leaves out, when it leaves anything out. */
+  note?: string;
   accessibility: SkyShot["accessibility"];
   /** Owned by the caller, who erases it after use. */
   png: Uint8Array;
@@ -132,7 +136,7 @@ const OBSERVATION_LIFETIME_MS = 120_000;
 /** A second look for apps that had not drawn yet. */
 const SETTLE_AGAIN_MS = 250;
 const MAX_WINDOWS = 100;
-const MAX_ELEMENTS = 250;
+/** Every step resends this list, so its text is bounded. The number of elements is not. */
 const MAX_ELEMENT_CHARS = 16_000;
 const MAX_LABEL_CHARS = 200;
 
@@ -765,9 +769,9 @@ function prove(
     });
     return field && { kind: "text", observed: clip(valueOf(field) ?? "") };
   }
-  const point = selectingPoint(call, before);
-  if (point)
-    return selectedAt(point, before, after) ? { kind: "state", observed: "selected" } : undefined;
+  const aim = selectingAim(call, before);
+  if (aim)
+    return selectedAt(aim, before, after) ? { kind: "state", observed: "selected" } : undefined;
   if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
 
   const previous = before.elements[call.args.element]!;
@@ -792,36 +796,41 @@ function prove(
     return { kind: "state", observed: expected };
 }
 
-/** Where an input that can select an item was aimed. Other clicks ask for something else. */
-function selectingPoint(call: SkyDesktopCall, shot: Observed["shot"]) {
-  let element: number | undefined;
-  if (call.name === "desktop_click") {
-    const { x, y, button = "left", clicks = 1 } = call.args;
-    if (button !== "left" || clicks !== 1) return;
-    if (x !== undefined && y !== undefined) return { x, y };
-    element = call.args.element;
-  } else if (call.name === "desktop_element" && call.args.operation === "activate")
-    element = call.args.element;
+/** An activation names its element. A click reaches whatever is at its point. */
+type Aim = { named: SkyElement } | { point: { x: number; y: number } };
+
+/** What an input that can select an item was aimed at. Other clicks ask for something else. */
+function selectingAim(call: SkyDesktopCall, shot: Observed["shot"]): Aim | undefined {
+  if (call.name === "desktop_element" && call.args.operation === "activate") {
+    const named = shot.elements[call.args.element];
+    return named && { named };
+  }
+  if (call.name !== "desktop_click") return;
+  const { x, y, element, button = "left", clicks = 1 } = call.args;
+  if (button !== "left" || clicks !== 1) return;
+  if (x !== undefined && y !== undefined) return { point: { x, y } };
   const target = element === undefined ? undefined : shot.elements[element];
-  return target && visibleCenter(target, shot);
+  const point = target && visibleCenter(target, shot);
+  return point && { point };
 }
 
 /**
- * Whether the item at this point, and nothing elsewhere, went from unselected to selected. Items
- * are matched by place and content, because ids shift and several can share a label.
+ * Whether the item aimed at, and nothing elsewhere, went from unselected to selected. Items are
+ * matched by place and content, because ids shift and several can share a label.
  */
-function selectedAt(
-  point: { x: number; y: number },
-  before: Observed["shot"],
-  after: Observed["shot"],
-) {
+function selectedAt(aim: Aim, before: Observed["shot"], after: Observed["shot"]) {
   const held = new Set(before.elements.filter(isSelected).map(identity));
   const gained = after.elements.filter((item) => isSelected(item) && !held.has(identity(item)));
   const chosen = new Set(gained.map(identity));
   const remaining = new Set(after.elements.map(identity));
-  // A control inside the item has its own effect, which the selection does not show.
+  if ("named" in aim && !chosen.has(identity(aim.named))) return false;
+
+  const aimedAt = (item: SkyElement) =>
+    "named" in aim ? within(item, aim.named) || within(aim.named, item) : covers(item, aim.point);
+  // A click can land on a control inside the item, whose own effect the selection does not show.
   const diverts = (element: SkyElement) =>
-    covers(element, point) &&
+    "point" in aim &&
+    covers(element, aim.point) &&
     !chosen.has(identity(element)) &&
     element.semantic_actions.some((action) => action === "click" || action === "toggle");
 
@@ -830,7 +839,7 @@ function selectedAt(
     gained.every((item) => {
       const contents = before.elements.filter((element) => within(element, item));
       return (
-        covers(item, point) &&
+        aimedAt(item) &&
         contents.filter((element) => identity(element) === identity(item)).length === 1 &&
         contents.every((element) => remaining.has(identity(element)) && !diverts(element))
       );
@@ -903,7 +912,11 @@ function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
   };
 }
 
-/** Labelled or operable elements within a fixed budget, visible ones first, in window order. */
+/**
+ * Labelled or operable elements, in window order. All share one text budget: as many as possible
+ * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
+ * or the focus, and any dialog, comes first in both, then what is visible.
+ */
 function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
   const wanted = find?.toLowerCase();
   const useful = elements.flatMap((element) => {
@@ -920,12 +933,15 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
       (flag) => !["ax", "enabled", "focusable"].includes(flag),
     );
     const { bounds } = element;
-    const listed: SkyDesktopElement = {
+    const short: SkyDesktopElement = {
       id: element.element_index,
       role: clip(element.role),
-      ...(label && { label: clip(label) }),
-      ...(value && value !== label && { value: clip(value) }),
+      ...(label ? { label: clip(label) } : value && { value: clip(value) }),
       ...(states.length && { states }),
+    };
+    const full: SkyDesktopElement = {
+      ...short,
+      ...(value && value !== label && { value: clip(value) }),
       ...(actions.length && { actions }),
       ...(bounds?.space === "stream_pixels" && {
         box: [bounds.x, bounds.y, bounds.width, bounds.height].map(Math.round) as [
@@ -936,17 +952,44 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
         ],
       }),
     };
-    return [{ listed, visible: !!visibleCenter(element, { width, height }) }];
+    const brief: SkyDesktopElement = { ...short, brief: true };
+    const fullSize = JSON.stringify(full).length + 1;
+    const briefSize = JSON.stringify(brief).length + 1;
+    const complete = fullSize <= briefSize;
+    return {
+      full,
+      listed: complete ? full : brief,
+      size: complete ? fullSize : briefSize,
+      detail: complete ? 0 : fullSize - briefSize,
+      visible: !!visibleCenter(element, { width, height }),
+      holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
+    };
   });
 
-  let budget = MAX_ELEMENT_CHARS;
-  const chosen = [
-    ...useful.filter((item) => item.visible),
-    ...useful.filter((item) => !item.visible),
-  ]
-    .slice(0, MAX_ELEMENTS)
-    .filter(({ listed }) => (budget -= JSON.stringify(listed).length) >= 0)
-    .map(({ listed }) => listed)
-    .toSorted((a, b) => a.id - b.id);
-  return { elements: chosen, omitted: useful.length - chosen.length };
+  const ranked = useful.toSorted(
+    (a, b) => Number(b.holds) - Number(a.holds) || Number(b.visible) - Number(a.visible),
+  );
+  let left = MAX_ELEMENT_CHARS - 1;
+  const spend = (size: number, keep = 0) => {
+    if (left - size < keep) return false;
+    left -= size;
+    return true;
+  };
+  // Selecting everything in a long list must not crowd out the controls around it.
+  const chosen = new Set(
+    ranked.filter(({ holds, size }) => holds && spend(size, MAX_ELEMENT_CHARS / 2)),
+  );
+  for (const item of useful.toSorted((a, b) => Number(b.visible) - Number(a.visible)))
+    if (!chosen.has(item) && spend(item.size)) chosen.add(item);
+  for (const item of ranked)
+    if (chosen.has(item) && item.detail && spend(item.detail)) item.listed = item.full;
+
+  const listed = [...chosen].map((item) => item.listed).toSorted((a, b) => a.id - b.id);
+  const omitted = useful.length - listed.length;
+  const notes = [
+    listed.some(({ brief }) => brief) &&
+      "Elements marked brief may also have a value, actions and a box. Their ids still work.",
+    omitted && `${omitted} more elements are not listed. Observing again with find can list them.`,
+  ].filter((text) => typeof text === "string");
+  return { elements: listed, omitted, ...(notes.length && { note: notes.join(" ") }) };
 }

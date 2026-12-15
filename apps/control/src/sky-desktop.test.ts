@@ -253,6 +253,16 @@ const box = (y: number, x = 10, width = 100, height = 10) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
 
+const entry = (index: number, extra: Json = {}) =>
+  element(index, "list_item", `Entry ${index} ${"x".repeat(24)}`, {
+    semantic_actions: ["focus", "activate", "select"],
+    bounds: { x: 1, y: index % 90, width: 90, height: 9, space: "stream_pixels" },
+    ...extra,
+  });
+const flags = (...states: string[]) => ({ state_flags: ["ax", "enabled", ...states] });
+const textSize = (elements: object[]) => JSON.stringify(elements).length;
+const tinyCell = (index: number) => element(index, "cell", "a", { bounds: null });
+
 async function attempt(name: string, args: object) {
   const { id } = await observe();
   return expectAction(await invoke(name, { observation: id, ...args }));
@@ -437,11 +447,114 @@ describe("selection", () => {
       element(i, "text", `${i} ${"x".repeat(i === 899 ? 5000 : 5)}`),
     );
     const dense = await observe();
-    expect(dense.elements.length).toBeLessThanOrEqual(250);
+    expect(JSON.stringify(dense.elements).length).toBeLessThanOrEqual(16_000);
     expect(dense.elements.length + dense.omitted).toBe(900);
     const found = await observe({ find: "899 " });
     expect(found.elements).toHaveLength(1);
     expect(found.elements[0]!.label!.length).toBeLessThan(210);
+  });
+
+  describe("a window with more elements than fit", () => {
+    const offscreen = { bounds: { x: 0, y: 500, width: 9, height: 9, space: "stream_pixels" } };
+
+    test("lists every row of a long list, the selected one in full", async () => {
+      service.elements = Array.from({ length: 160 }, (_, i) =>
+        entry(i, i === 158 ? { ...flags("selected"), ...offscreen } : {}),
+      );
+      const { elements, omitted, note } = await observe();
+      expect(omitted).toBe(0);
+      expect(elements.map(({ id }) => id)).toEqual(Array.from({ length: 160 }, (_, i) => i));
+      expect(elements[158]).toMatchObject({ states: ["selected"], box: [0, 500, 9, 9] });
+      expect(elements[158]!.brief).toBeUndefined();
+
+      const brief = elements.filter((item) => item.brief);
+      expect(brief.length).toBeGreaterThan(0);
+      expect(brief.every((item) => item.label && !item.box && !item.actions)).toBe(true);
+      expect(note).toContain("marked brief");
+      expect(note).not.toContain("not listed");
+      expect(textSize(elements)).toBeLessThanOrEqual(16_000);
+    });
+
+    test("a briefly listed element keeps its id and can be used without another look", async () => {
+      service.elements = Array.from({ length: 160 }, (_, i) => entry(i));
+      const { id, elements } = await observe();
+      const captures = service.requests.filter(({ type }) => type === "mac_appshot").length;
+      const brief = elements.findLast((item) => item.brief)!;
+      expect(captures).toBe(1);
+      await invoke("desktop_element", {
+        observation: id,
+        element: brief.id,
+        operation: "activate",
+      });
+      const sent = service.requests.find(({ type }) => type === "execute_action")!.request;
+      expect(sent.element_index).toBe(brief.id);
+      expect(service.elements[sent.element_index]!.name).toBe(brief.label);
+    });
+
+    test.each(["selected", "focused"])(
+      "keeps the %s element and dialogs, and counts what is left out",
+      async (state) => {
+        service.elements = Array.from({ length: 2000 }, (_, i) => entry(i));
+        service.elements[1998] = entry(1998, { ...flags(state), ...offscreen });
+        service.elements[1999] = element(1999, "dialog", "Save", offscreen);
+        const { elements, omitted, note } = await observe();
+        expect(elements.find(({ id }) => id === 1998)).toMatchObject({ states: [state] });
+        expect(elements.find(({ id }) => id === 1999)).toMatchObject({ role: "dialog" });
+        expect(omitted).toBe(2000 - elements.length);
+        expect(omitted).toBeGreaterThan(0);
+        expect(note).toContain(`${omitted} more elements are not listed`);
+        expect(service.requests.filter(({ type }) => type === "mac_appshot")).toHaveLength(1);
+
+        const found = await observe({ find: "Entry 1500 " });
+        expect(found).toMatchObject({ omitted: 0, elements: [{ id: 1500 }] });
+        expect(found.note).toBeUndefined();
+      },
+    );
+
+    test("selecting everything leaves room for the visible controls", async () => {
+      service.elements = [
+        ...Array.from({ length: 2000 }, (_, i) => entry(i, { ...flags("selected"), ...offscreen })),
+        element(2000, "button", "Move", { semantic_actions: ["click"] }),
+      ];
+      service.elements[2000]!.bounds = { x: 1, y: 1, width: 9, height: 9, space: "stream_pixels" };
+      const { elements } = await observe();
+      expect(elements.at(-1)).toMatchObject({ id: 2000, label: "Move" });
+      expect(textSize(elements)).toBeLessThanOrEqual(16_000);
+    });
+
+    test("the count alone leaves nothing out, and one large element does not hide the rest", async () => {
+      service.elements = Array.from({ length: 300 }, (_, i) => tinyCell(i));
+      const all = await observe();
+      expect(all).toMatchObject({ omitted: 0 });
+      expect(all.elements).toHaveLength(300);
+      expect(all.note).toBeUndefined();
+
+      // Full budget but for a little space: the long labels do not fit, the short ones still do.
+      service.elements = Array.from({ length: 400 }, (_, i) =>
+        i < 390 ? element(i, "text", "y".repeat(180), { bounds: null }) : tinyCell(i),
+      );
+      const { elements, omitted } = await observe();
+      expect(elements.some(({ label }) => label === "a")).toBe(true);
+      expect(elements.length + omitted).toBe(400);
+    });
+
+    test("an unlabelled field is still told apart by its value when listed briefly", async () => {
+      service.elements = Array.from({ length: 160 }, (_, i) =>
+        entry(i, { name: null, value: `Value ${i} ${"v".repeat(24)}` }),
+      );
+      const { elements } = await observe();
+      const brief = elements.find((item) => item.brief)!;
+      expect(brief.value).toStartWith(`Value ${brief.id} `);
+    });
+
+    test("a brief entry never carries a secure value", async () => {
+      service.elements = Array.from({ length: 160 }, (_, i) =>
+        entry(i, { ...flags("password"), value: "hunter2" }),
+      );
+      const observation = await observe();
+      expect(observation.elements.some(({ brief }) => brief)).toBe(true);
+      expect(JSON.stringify({ ...observation, png: undefined })).not.toContain("hunter2");
+    });
   });
 
   test("refuses an image of another window", async () => {
@@ -655,6 +768,34 @@ describe("input", () => {
         for (const [index, item] of service.elements.entries()) item.element_index = index;
       };
       expect(await attempt("desktop_click", { element: 0 })).toMatchObject(proven);
+    });
+
+    test("an activation names its row, whatever control sits at the row's center", async () => {
+      service.elements[2]!.bounds = box(10, 50, 20).bounds;
+      service.act = () => select(0);
+      expect(await attempt("desktop_element", { element: 0, operation: "activate" })).toMatchObject(
+        proven,
+      );
+
+      // The same geometry stays ambiguous for a click, which would reach that control.
+      service.elements = rows();
+      service.elements[2]!.bounds = box(10, 50, 20).bounds;
+      service.screen = screens[0];
+      const clicked = await attempt("desktop_click", { element: 0 });
+      expect(clicked.effect).toBe("changed");
+      expect(clicked.proof).toBeUndefined();
+    });
+
+    test.each<[string, number, () => undefined]>([
+      ["the control inside the row", 2, () => select(0)],
+      ["another row", 0, () => select(3)],
+      ["more rows than the one named", 0, () => select(0, 3)],
+      ["a row that was already selected", 4, () => select()],
+    ])("an activation proves nothing for %s", async (_name, target, change) => {
+      service.act = change;
+      const result = await attempt("desktop_element", { element: target, operation: "activate" });
+      expect(result.effect).toBe("changed");
+      expect(result.proof).toBeUndefined();
     });
 
     test.each<[string, object, () => undefined]>([
