@@ -894,6 +894,45 @@ test("a verbatim source part is still partial after the final local page and exp
   await memory.close();
 });
 
+test("verbatim recall keeps dates and attribution without internal identifiers", async () => {
+  using source = setup();
+  const first = { event_time: "2026-03-01T10:00:00Z", time_kind: "source", author: "bex" };
+  const later = { event_time: "2026-03-02T10:00:00+01:00", time_kind: "source", author: "Morgan" };
+  const { memory } = recallFixture(source, [
+    envelope("The flight is Thursday.", later),
+    envelope("The flight is Tuesday.", first),
+    envelope("Another note.", {
+      author: "kate-dev",
+      event_time: "2026-03-02T13:00:00Z",
+      time_kind: "ingestion",
+    }),
+  ]);
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  expect(result).toMatchObject({
+    kind: "recall",
+    value: {
+      trust: "untrusted",
+      results: [
+        {
+          text: "The flight is Thursday.",
+          sourceAuthor: "Morgan",
+          eventTime: later.event_time,
+          timeKind: "source",
+        },
+        {
+          text: "The flight is Tuesday.",
+          sourceRole: "user",
+          eventTime: first.event_time,
+          timeKind: "source",
+        },
+        { text: "Another note.", sourceRole: "assistant", timeKind: "ingestion" },
+      ],
+    },
+  });
+  expect(JSON.stringify(result)).not.toContain("synthetic-");
+  await memory.close();
+});
+
 test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
   using source = setup();
   const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";

@@ -116,7 +116,15 @@ function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: str
   const claim = { ...item, text: item.text.slice(header[0].length) };
   const sourceRole =
     record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
-  const attributed = sourceRole ? ({ ...claim, sourceRole } as const) : claim;
+  // Preserve the source's date and authorship as untrusted data so two
+  // conflicting memories can be distinguished. Never forward the full header.
+  const attributed = {
+    ...claim,
+    ...(sourceRole && ({ sourceRole } as const)),
+    ...(!sourceRole && typeof record.author === "string" && { sourceAuthor: record.author }),
+    ...(typeof record.event_time === "string" && { eventTime: record.event_time }),
+    ...(typeof record.time_kind === "string" && { timeKind: record.time_kind }),
+  } as const;
   if (record.part === undefined && record.parts === undefined && record.turn_id === undefined)
     return attributed;
   const part = Number(record.part);

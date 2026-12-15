@@ -255,8 +255,6 @@ function weatherPrompt(locality: string, observation: string) {
   ].join("\n");
 }
 
-const MAX_WHATSAPP_UNREAD_BRIEF_CHARS = 720;
-
 const WHATSAPP_UNREAD_PROMPT = [
   "Quiet call-startup background check for the voice assistant. Nobody asked for this, and your reply is never shown or read aloud; it becomes silent background the assistant may draw on if the conversation turns there.",
   "Call the WhatsApp Connector tool `whatsapp_get_unread_messages` once with its default arguments (direct chats, voice-note transcription and missed calls enabled). Do not call any other tools, do not scan other chats, and do not poll pending voice-note jobs.",
@@ -268,11 +266,7 @@ const WHATSAPP_UNREAD_PROMPT = [
 
 function formatWhatsAppUnreadBrief(summary: string, checkedAt: number): string {
   const header = `Unread WhatsApp messages (checked ${new Date(checkedAt).toISOString()}):`;
-  const maxBody = Math.max(0, MAX_WHATSAPP_UNREAD_BRIEF_CHARS - header.length - 1);
-  return `${header}\n${summary
-    .trim()
-    .slice(0, maxBody)
-    .replace(/[\uD800-\uDBFF]$/u, "")}`;
+  return `${header}\n${summary.trim()}`;
 }
 
 /**
@@ -5062,7 +5056,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // The voice model already has the source observation. Keep the operator summary
       // for foreground requests on this call without sending the same weather twice.
       if (result.brief && current())
-        surroundings.weather = { ...weather, brief: prefix + result.brief.slice(0, 500) };
+        surroundings.weather = { ...weather, brief: prefix + result.brief };
     }
   }
 

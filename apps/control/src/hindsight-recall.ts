@@ -10,6 +10,9 @@ type Claim = {
   part?: number;
   parts?: number;
   sourceRole?: "user" | "assistant";
+  sourceAuthor?: string;
+  eventTime?: string;
+  timeKind?: string;
 };
 type Snapshot = {
   results: Claim[];

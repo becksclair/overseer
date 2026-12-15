@@ -966,7 +966,9 @@ describe("local context at call startup", () => {
       operatorReply(
         worker,
         "weather-result",
-        "ExampleWeather reported 12 °C and clear skies at 12:00 UTC.",
+        "ExampleWeather reported 12 °C and clear skies at 12:00 UTC. " +
+          "Notes. ".repeat(80) +
+          "Later observation corrected it to rain.",
       );
       operatorFinish(worker, "weather-finished");
       // Yield to the completed operator turn before requesting the foreground draft.
@@ -985,6 +987,7 @@ describe("local context at call startup", () => {
       if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
       expect(delegated.deviceContext).toContain("Test Borough");
       expect(delegated.deviceContext).toContain("clear skies");
+      expect(delegated.deviceContext).toContain("Later observation corrected it to rain.");
       expect(delegated.deviceContext).not.toContain("123.4");
       expect((await first.signal("DELETE")).ok).toBeTrue();
       const next = await fixture.begin("resume");
@@ -1526,11 +1529,12 @@ describe("local context at call startup", () => {
       const secondWorker = [...manager.operators.values()].find(
         (item) => item !== operator && item !== firstWorker,
       )!;
-      operatorReply(secondWorker, "big-unread", "A".repeat(1200));
+      const unread = "A".repeat(1200) + "\nThe last message cancels the invitation.";
+      operatorReply(secondWorker, "big-unread", unread);
       operatorFinish(secondWorker, "big-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.brief).not.toContain("Stale unread");
-      expect(gateway.backgrounds[0]!.brief.length).toBeLessThanOrEqual(720);
+      expect(gateway.backgrounds[0]!.brief).toEndWith(unread);
 
       // Ownership transfer fences any later call's unread result.
       expect((await second.signal("DELETE")).ok).toBeTrue();
