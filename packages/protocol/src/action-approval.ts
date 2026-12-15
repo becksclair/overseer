@@ -4,13 +4,15 @@ export function isDaemonApprovalId(id: string): boolean {
   return id.startsWith("daemon:");
 }
 
+const uuid = z.uuid();
+
 const watchRemoval = {
   approvalId: z.string().startsWith("daemon:watch:"),
   tool: z.literal("remove_watch_rule"),
-  args: z.strictObject({ ruleId: z.uuid() }),
+  args: z.strictObject({ ruleId: uuid }),
 };
 
-const actionApproval = z.discriminatedUnion("state", [
+const watchApproval = z.discriminatedUnion("state", [
   z.strictObject({
     ...watchRemoval,
     state: z.literal("pending"),
@@ -26,6 +28,53 @@ const actionApproval = z.discriminatedUnion("state", [
   }),
 ]);
 
+const CODING_APPROVAL_PREFIX = "daemon:coding:";
+
+const codingApprovalId = z
+  .string()
+  .startsWith(CODING_APPROVAL_PREFIX)
+  .refine((id) => uuid.safeParse(id.slice(CODING_APPROVAL_PREFIX.length)).success, {
+    message: "Coding approval ID must end with a UUID",
+  });
+
+const codingText = z.string().min(1).max(8_000);
+
+const codingTarget = z.strictObject({
+  projectId: z.string().min(1),
+  instanceId: z.string().min(1),
+  model: z.string().min(1),
+  reasoningEffort: z.string().min(1).optional(),
+});
+
+const codingApprovalBase = {
+  state: z.literal("pending"),
+  taskId: z.string().min(1),
+  approvalId: codingApprovalId,
+  expiresAt: z.number().int().positive(),
+  reason: z.string().min(1),
+  target: codingTarget,
+};
+
+const codingApproval = z.discriminatedUnion("tool", [
+  z.strictObject({
+    ...codingApprovalBase,
+    tool: z.literal("delegate_coding"),
+    args: z.strictObject({ task: codingText }),
+  }),
+  z.strictObject({
+    ...codingApprovalBase,
+    tool: z.literal("coding_steer"),
+    args: z.strictObject({ jobId: uuid, message: codingText }),
+  }),
+  z.strictObject({
+    ...codingApprovalBase,
+    tool: z.literal("coding_cancel"),
+    args: z.strictObject({ jobId: uuid }),
+  }),
+]);
+
+const actionApproval = z.union([watchApproval, codingApproval]);
+
 export const actionApprovalControlMessageSchema = z.strictObject({
   type: z.literal("action.approval"),
   sessionId: z.string().min(1),
@@ -33,5 +82,6 @@ export const actionApprovalControlMessageSchema = z.strictObject({
   approval: actionApproval.nullable(),
 });
 
+export type CodingApproval = z.infer<typeof codingApproval>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;

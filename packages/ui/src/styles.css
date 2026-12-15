@@ -47,6 +47,61 @@
   gap: 0.5rem;
 }
 
+.action-approval-card [role="alert"] {
+  color: var(--t3-danger-foreground);
+}
+
+.action-approval-card__meta {
+  color: var(--t3-foreground-secondary);
+}
+
+.action-approval-card__payload-group {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.action-approval-card__payload-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.action-approval-card__payload-label {
+  color: var(--t3-foreground-secondary);
+}
+
+.action-approval-card__payload {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.6rem;
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+.action-approval-card__payload:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+
+.action-approval-card__payload--expanded {
+  max-height: min(60vh, 32rem);
+}
+
+.action-approval-card__scope {
+  padding: 0.45rem 0.65rem;
+  border: 1px solid var(--t3-danger-border);
+  border-radius: 0.6rem;
+  background: var(--t3-danger);
+  color: var(--t3-danger-foreground);
+}
+
 :root {
   -webkit-tap-highlight-color: transparent;
   --overseer-titlebar-sky: url("./nightly-sky.svg");

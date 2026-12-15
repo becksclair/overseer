@@ -2,7 +2,11 @@ import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 
 export { actionApprovalControlMessageSchema, isDaemonApprovalId } from "./action-approval.ts";
-export type { ActionApproval, ActionApprovalControlMessage } from "./action-approval.ts";
+export type {
+  ActionApproval,
+  ActionApprovalControlMessage,
+  CodingApproval,
+} from "./action-approval.ts";
 export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";
 export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";
 export { reminderPauseControlMessageSchema } from "./reminder-pause.ts";

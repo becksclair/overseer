@@ -1304,6 +1304,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           owner: "desktop",
           callDevice: device,
           actionApprovalCards: 1,
+          codingApprovalCards: 1,
           draftCards: 1,
           reminderPauseCards: 1,
           reminderCreateCards: 1,
