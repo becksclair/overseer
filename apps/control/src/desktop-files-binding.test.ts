@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -177,6 +179,82 @@ test.skipIf(process.platform !== "darwin")(
 );
 
 test.skipIf(process.platform !== "darwin")(
+  "repairing one collision leaves a skipped file pending until it also moves",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Inbox", "third.txt"), "third");
+    writeFileSync(path("Ready", "other.txt"), "control");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const a = entry(inbox, "sample.txt"),
+      b = entry(inbox, "other.txt"),
+      c = entry(inbox, "third.txt");
+    const [first, collision, skipped] = await p.batch(
+      [move, { source: a, folder }],
+      [move, { source: b, folder }],
+      [move, { source: c, folder }],
+    );
+    expect(first).toMatchObject({ effect: "verified" });
+    expect(collision).toMatchObject({ code: "DestinationExists" });
+    expect(skipped).toMatchObject({ code: "PriorStepIncomplete" });
+    const [repaired] = await p.batch([move, { source: b, folder, new_name: "another.txt" }]);
+    expect(repaired).toMatchObject({
+      effect: "verified",
+      reportScope: expect.stringContaining("[observed]"),
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("didn't run");
+    expect(readFileSync(path("Inbox", "third.txt"), "utf8")).toBe("third");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("control");
+    expect((await p.batch([move, { source: c, folder }]))[0]).toMatchObject({ effect: "verified" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    expect(readFileSync(path("Ready", "third.txt"), "utf8")).toBe("third");
+  },
+);
+
+test.skipIf(process.platform !== "darwin").each(["metadata", "replacement", "unissued"] as const)(
+  "a later verified move settles only a refusal for the same file or a missed lookup (%s)",
+  async (change) => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const parent = entry(root, "Inbox"),
+      folder = entry(root, "Ready");
+    const [original] = await p.batch([list, { folder: parent }]);
+    const source = change === "unissued" ? crypto.randomUUID() : entry(original, "sample.txt");
+    const before = path("Inbox", "sample.txt");
+    if (change === "metadata") chmodSync(before, 0o400);
+    if (change === "replacement") {
+      renameSync(before, path("Inbox", "old.txt"));
+      writeFileSync(before, "new file");
+    }
+    const [stale] = await p.batch([move, { source, folder }]);
+    expect(stale).toMatchObject({ code: "StaleEntry" });
+    expect(existsSync(path("Ready", "sample.txt"))).toBe(false);
+    const [refreshed] = await p.batch([list, { folder: parent }]);
+    const fresh = entry(refreshed, "sample.txt");
+    expect(fresh).not.toBe(source);
+    expect((await p.batch([move, { source: fresh, folder }]))[0]).toMatchObject({
+      effect: "verified",
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe(change === "replacement" ? "partial" : "verified");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(change !== "replacement");
+    if (change === "replacement")
+      expect(readFileSync(path("Inbox", "old.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe(
+      change === "replacement" ? "new file" : "synthetic-source",
+    );
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "only resolving the blocked source clears a collision, even across intervening reads and writes",
   async () => {
     const { files, path } = directory();
@@ -266,6 +344,7 @@ test.skipIf(process.platform !== "darwin")(
 test("a read or an unanchored action never acquires file tools", async () => {
   const files: DesktopFiles = {
     tools: [],
+    sourceKey: () => undefined,
     invoke: async () => {
       throw Error("unexpected file access");
     },

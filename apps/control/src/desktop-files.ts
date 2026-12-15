@@ -73,6 +73,8 @@ export type DesktopFilesResult =
 
 export type DesktopFiles = {
   readonly tools: typeof desktopFileTools;
+  /** Host-only bookkeeping. Never accepted as a handle or sent to the model. */
+  sourceKey(handle: string): string | undefined;
   invoke(name: string, args: unknown, grant: Grant): Promise<DesktopFilesResult>;
   dispose(): void;
 };
@@ -694,6 +696,12 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
 
   return {
     tools: desktopFileTools,
+    sourceKey(handle) {
+      // Match the native readback's sameObject test across a metadata refresh.
+      // A replacement in the same path must not settle the earlier refusal.
+      const id = handles.get(handle)?.identity;
+      return id?.type === "file" ? `${id.dev}:${id.ino}:${id.birth}` : undefined;
+    },
     invoke(name, args, grant) {
       const call = parseDesktopFileCall(name, args);
       if (!call || !grant.toolCallId) return Promise.resolve(refused("InvalidArguments"));

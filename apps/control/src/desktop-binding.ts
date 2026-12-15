@@ -775,6 +775,12 @@ export function bindDesktop(
     const stepId = call.toolCallId;
     const operation = name.slice("desktop_".length);
     const kind = isRead(name) ? "capture" : "action";
+    const service = files?.tools.some((tool) => tool.name === name) ? files : undefined;
+    // Resolve only the reporting key before a successful rename retires its handle.
+    // Unknown handles are missed lookups, never evidence of a particular file.
+    const source = (args as { source?: unknown } | null)?.source;
+    const sourceKey =
+      typeof source === "string" && kind === "action" ? service?.sourceKey(source) : undefined;
     // Give each skipped sibling its own result, without attributing another
     // attempt to the Mac or overwriting the reason the sequence stopped.
     const handle = (args as { observation?: unknown } | null)?.observation;
@@ -782,6 +788,8 @@ export function bindDesktop(
       const skipped = (code: string, reason: string) => {
         group.blocked = true;
         group.refusal ??= refusalNotice(code);
+        if (sourceKey && !refusedChanges.has(sourceKey))
+          refusedChanges.set(sourceKey, "Another file change didn't run.");
         desktopTelemetry({ kind: "capture", id, stepId, operation, status: "blocked" });
         return desktopObservation({
           data: { kind: "refused", code, reason },
@@ -836,12 +844,11 @@ export function bindDesktop(
           }),
       },
     };
-    if (files?.tools.some((tool) => tool.name === name)) {
-      const result = await files.invoke(name, args, { ...live, toolCallId: stepId });
-      const source = (args as { source?: unknown } | null)?.source;
+    if (service) {
+      const result = await service.invoke(name, args, { ...live, toolCallId: stepId });
       return fileResponse(
         result,
-        typeof source === "string" && kind === "action" ? source : undefined,
+        sourceKey,
         signal,
         stepId,
         operation,
