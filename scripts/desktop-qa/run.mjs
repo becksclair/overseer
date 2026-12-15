@@ -94,6 +94,19 @@ async function proveApprovals(page, lines) {
     for (const theme of ["light", "dark"]) {
       await useTheme(page, theme);
       assert(await region.evaluate((node) => node.scrollWidth <= node.clientWidth + 1));
+      if (label.startsWith("coding-")) {
+        assert(
+          await region.evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            return (
+              rect.top >= 0 &&
+              rect.bottom <= innerHeight &&
+              node.scrollHeight <= node.clientHeight + 1
+            );
+          }),
+          `${label} must keep the heading, target and both decisions in view`,
+        );
+      }
       await page.screenshot({ path: `test-results/${label}-${theme}.png` });
     }
   }

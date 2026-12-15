@@ -51,13 +51,23 @@
   color: var(--t3-danger-foreground);
 }
 
+/* Leave the composer accessible. Extra lines scroll inside the message first. */
+.action-approval-card--coding {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 8rem);
+  overflow: auto;
+}
+
 .action-approval-card__meta {
   color: var(--t3-foreground-secondary);
 }
 
 .action-approval-card__payload-group {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 0.3rem;
+  min-height: 0;
 }
 
 .action-approval-card__payload-header {
@@ -81,7 +91,8 @@
   font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 12rem;
+  min-height: 2lh;
+  max-height: 9rem;
   overflow: auto;
 }
 

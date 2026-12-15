@@ -4,8 +4,8 @@ import { createRoot } from "react-dom/client";
 import { Button } from "./button";
 
 type PendingApproval = Extract<ActionApproval, { state: "pending" }>;
-export type ApprovalDecision = "approve" | "deny";
-export type ApprovalDecisionState = { busy: boolean; expired: boolean; error: string };
+type ApprovalDecision = "approve" | "deny";
+type ApprovalDecisionState = { busy: boolean; expired: boolean; error: string };
 
 const outcomeText: Record<Extract<ActionApproval, { state: "resolved" }>["outcome"], string> = {
   removed: "Watch rule removed.",
@@ -19,17 +19,17 @@ const codingCopy: Record<CodingApproval["tool"], { heading: string; scope: strin
   delegate_coding: {
     heading: "Start coding job",
     scope:
-      "Runs in stock T3 Code with full access: its harness, shell, and configured connectors can run commands and read or change files beyond this project. Approving allows this exact request once.",
+      "T3 runs this job with full access. The shell and configured connectors can read and change files outside this project.",
   },
   coding_steer: {
     heading: "Send coding follow-up",
     scope:
-      "Sends this follow-up to the full-access T3 Code job: its harness, shell, and configured connectors can run commands and read or change files beyond this project. Approving allows this exact follow-up once.",
+      "Sends this message once to the full-access T3 job. Its shell and configured connectors can change files outside this project.",
   },
   coding_cancel: {
     heading: "Cancel coding job",
     scope:
-      "Requests a stop for this full-access T3 Code job (which has access to its harness, shell, and configured connectors). Work already started may continue until T3 Code confirms the stop. Approving allows this cancel request once.",
+      "Asks T3 to stop this full-access job. The shell and configured connectors may keep working until T3 confirms the stop.",
   },
 };
 
@@ -46,73 +46,6 @@ function codingPayload(approval: CodingApproval): { label: string; text: string 
 
 function isLongPayload(text: string): boolean {
   return text.length > 320 || text.split("\n").length > 6;
-}
-
-/**
- * Enforces one-shot submission, expiry gating, and failure recovery for a single pending approval.
- * Once a decision succeeds, submission stays locked until the daemon clears or resolves the card.
- */
-export class ApprovalDecisionController {
-  #state: ApprovalDecisionState;
-  #submitting = false;
-  readonly #listeners = new Set<(state: ApprovalDecisionState) => void>();
-  readonly #approval: ActionApproval;
-  readonly #respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
-  readonly #now: () => number;
-
-  constructor(
-    approval: ActionApproval,
-    respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>,
-    now: () => number = Date.now,
-  ) {
-    this.#approval = approval;
-    this.#respond = respond;
-    this.#now = now;
-    this.#state = {
-      busy: false,
-      expired: approval.state === "pending" && approval.expiresAt <= now(),
-      error: "",
-    };
-  }
-
-  get state(): ApprovalDecisionState {
-    return this.#state;
-  }
-
-  subscribe(listener: (state: ApprovalDecisionState) => void): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  }
-
-  markExpired(): void {
-    if (this.#state.expired) return;
-    this.#set({ ...this.#state, expired: true });
-  }
-
-  async decide(decision: ApprovalDecision): Promise<void> {
-    if (this.#approval.state !== "pending" || this.#submitting) return;
-    if (this.#now() >= this.#approval.expiresAt) {
-      this.markExpired();
-      return;
-    }
-    this.#submitting = true;
-    this.#set({ ...this.#state, busy: true, error: "" });
-    try {
-      await this.#respond(this.#approval, decision);
-      // The daemon's next projection supplies the durable outcome or clears the card.
-    } catch (failure) {
-      const error =
-        failure instanceof Error ? failure.message : "The decision could not be confirmed.";
-      const expired = this.#now() >= this.#approval.expiresAt;
-      this.#submitting = false;
-      this.#set({ busy: false, expired, error });
-    }
-  }
-
-  #set(next: ApprovalDecisionState): void {
-    this.#state = next;
-    for (const listener of this.#listeners) listener(next);
-  }
 }
 
 function ApprovalActions({
@@ -154,49 +87,41 @@ function ApprovalActions({
 export function ActionApprovalCard({
   approval,
   respond,
-  controller,
-  now,
-  defaultExpanded = false,
 }: {
   approval: ActionApproval;
   respond: (approval: PendingApproval, decision: ApprovalDecision) => Promise<void>;
-  /** Optional externally owned controller for deterministic state tests. */
-  controller?: ApprovalDecisionController;
-  /** Fixed timestamp for deterministic rendering tests; defaults to Date.now. */
-  now?: number;
-  defaultExpanded?: boolean;
 }) {
-  const respondRef = useRef(respond);
-  respondRef.current = respond;
-  const [ownController] = useState(
-    () =>
-      new ApprovalDecisionController(
-        approval,
-        (pending, decision) => respondRef.current(pending, decision),
-        now !== undefined ? () => now : Date.now,
-      ),
-  );
-  const activeController = controller ?? ownController;
-  const [state, setState] = useState(activeController.state);
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [expanded, setExpanded] = useState(false);
   const payloadId = useId();
   const expiresAt = approval.state === "pending" ? approval.expiresAt : undefined;
-
-  useEffect(() => {
-    setState(activeController.state);
-    return activeController.subscribe(setState);
-  }, [activeController]);
+  const [expired, setExpired] = useState(() => expiresAt !== undefined && expiresAt <= Date.now());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submitting = useRef(false);
 
   useEffect(() => {
     if (expiresAt === undefined) return;
-    const remaining = expiresAt - (now ?? Date.now());
-    if (remaining <= 0) {
-      activeController.markExpired();
-      return;
-    }
-    const timer = setTimeout(() => activeController.markExpired(), remaining);
+    const timer = setTimeout(() => setExpired(true), Math.max(0, expiresAt - Date.now()));
     return () => clearTimeout(timer);
-  }, [activeController, expiresAt, now]);
+  }, [expiresAt]);
+
+  async function decide(decision: ApprovalDecision) {
+    if (approval.state !== "pending" || submitting.current || Date.now() >= approval.expiresAt)
+      return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await respond(approval, decision);
+      // A receipt keeps the buttons locked until the daemon resolves or clears the card.
+    } catch (failure) {
+      submitting.current = false;
+      setBusy(false);
+      setError(failure instanceof Error ? failure.message : "The decision could not be confirmed.");
+    }
+  }
+
+  const actions = <ApprovalActions state={{ busy, expired, error }} onDecide={decide} />;
 
   if (approval.tool === "remove_watch_rule") {
     return (
@@ -223,10 +148,7 @@ export function ActionApprovalCard({
         ) : (
           <>
             <p>{approval.reason}</p>
-            <ApprovalActions
-              state={state}
-              onDecide={(decision) => void activeController.decide(decision)}
-            />
+            {actions}
           </>
         )}
       </section>
@@ -305,10 +227,7 @@ export function ActionApprovalCard({
         </div>
       )}
       <p className="action-approval-card__scope">{copy.scope}</p>
-      <ApprovalActions
-        state={state}
-        onDecide={(decision) => void activeController.decide(decision)}
-      />
+      {actions}
     </section>
   );
 }
