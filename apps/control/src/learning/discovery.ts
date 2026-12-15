@@ -141,11 +141,16 @@ export function procedureDiscovery(workspace: string) {
   }
 
   async function catalog(current: () => boolean) {
-    const path = await skillsDirectory();
-    const entries = await readdir(path, { withFileTypes: true }).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    // A fresh profile gets its workspace on the first write, never on a search.
+    let path, entries;
+    try {
+      path = await skillsDirectory();
+      entries = await readdir(path, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        return { found: [], incomplete: false };
       throw error;
-    });
+    }
     const names = entries
       .filter((entry) => entry.isDirectory() && NAME.test(entry.name) && entry.name.length <= 64)
       .map(({ name }) => name)

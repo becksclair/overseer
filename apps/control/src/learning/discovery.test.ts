@@ -67,6 +67,10 @@ describe("finding procedures", () => {
 
   test("creates nothing in a project without skills", async () => {
     const workspace = project();
+    expect(await bound(join(workspace, "not-created")).find()).toEqual({
+      kind: "unavailable",
+      reason: "There are no saved procedures",
+    });
     expect(await bound(workspace).find()).toEqual({
       kind: "unavailable",
       reason: "There are no saved procedures",
@@ -149,7 +153,8 @@ describe("finding procedures", () => {
     const refused = { kind: "unavailable", reason: "Saved procedures could not be read" };
     expect(await bound(workspace).find()).toEqual(refused);
     expect(await bound(homedir()).find()).toEqual(refused);
-    expect(await bound(join(workspace, "absent")).find()).toEqual(refused);
+    writeFileSync(join(workspace, "not-a-directory"), "unexpected");
+    expect(await bound(join(workspace, "not-a-directory")).find()).toEqual(refused);
   });
 });
 
