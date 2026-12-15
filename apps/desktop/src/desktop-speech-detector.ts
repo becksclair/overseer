@@ -2,7 +2,7 @@ export type SpeechPhase = "start" | "end";
 
 const FRAME_SECONDS = 0.01;
 /** Loud frames needed for a start. Each quiet frame cancels one, so clicks never add up. */
-const ONSET_FRAMES = 8;
+const ONSET_FRAMES = 6;
 const HANGOVER_FRAMES = 30;
 /** Quietest level a start can have (about -44 dBFS), and the least the room floor can be. */
 const MIN_ONSET_LEVEL = 0.006;
@@ -37,13 +37,14 @@ export class SpeechEdgeDetector {
   constructor(sampleRate: number) {
     this.#frameSamples = Math.round(sampleRate * FRAME_SECONDS);
     this.#highPass = Math.exp((-2 * Math.PI * 150) / sampleRate);
-    this.#lowPass = 1 - Math.exp((-2 * Math.PI * 3_500) / sampleRate);
+    this.#lowPass = 1 - Math.exp((-2 * Math.PI * 8_000) / sampleRate);
   }
 
   push(input: Float32Array, emit: (phase: SpeechPhase) => void): void {
     for (const value of input) {
       const sample = Number.isFinite(value) ? value : 0;
-      // Keep the voice band: two high-pass stages drop hum and rumble, one low-pass drops hiss.
+      // Two high-pass stages drop hum and rumble. The low-pass keeps the hiss that opens a word
+      // such as "Stop", which comes a tenth of a second before its voice.
       const first = this.#highPass * (this.#firstHighPass + sample - this.#previousInput);
       this.#secondHighPass = this.#highPass * (this.#secondHighPass + first - this.#firstHighPass);
       this.#firstHighPass = first;

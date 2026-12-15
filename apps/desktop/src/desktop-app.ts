@@ -2391,7 +2391,15 @@ function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: strin
       running && call === callGeneration && !controlLost && identity?.sessionId === sessionId
         ? identity
         : undefined,
-    send: (edge) => window.overseer.control.send(edge),
+    async send(edge) {
+      // Scripted runs compare these times with the recording and the Mac's own actions.
+      const trace = (step: string) =>
+        syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
+      trace("heard");
+      const result = await window.overseer.control.send(edge);
+      trace(result.sent ? "sent" : "refused");
+      return result;
+    },
   });
   desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
 }

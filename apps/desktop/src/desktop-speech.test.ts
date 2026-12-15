@@ -28,6 +28,7 @@ const voice: Signal = (t) => {
     buzz += Math.sin(2 * Math.PI * 130 * harmonic * t) / harmonic;
   return buzz * 0.08 * Math.abs(Math.sin(2 * Math.PI * 2 * t));
 };
+const steady: Signal = (t) => Math.sin(2 * Math.PI * 200 * t) * 0.1;
 const mix =
   (...signals: Signal[]): Signal =>
   (t) =>
@@ -57,6 +58,26 @@ describe("speech detection", () => {
     expect(edges[1]!.at - 3).toBeLessThan(0.4);
   });
 
+  test("hears a word that opens on a hiss, such as Stop, from the hiss", () => {
+    const breath = noise();
+    let last = 0;
+    // The difference of two neighbours keeps the hiss high, where an S lives.
+    const s: Signal = (t) => {
+      const value = breath(t);
+      const high = value - last;
+      last = value;
+      return high * 0.02;
+    };
+    const edges = detect([1, room], [0.16, mix(room, s)], [0.5, mix(room, voice)], [1, room]);
+    expect(edges.map((edge) => edge.phase)).toEqual(["start", "end"]);
+    expect(edges[0]!.at - 1).toBeLessThan(0.1);
+  });
+
+  test("holds within 70 ms of a voice", () => {
+    const edges = detect([1, room], [0.5, mix(room, steady)], [1, room]);
+    expect(edges[0]!.at - 1).toBeLessThan(0.07);
+  });
+
   test("holds through a short pause and separates two utterances", () => {
     const speech = mix(room, voice);
     expect(detect([1, room], [1, speech], [0.15, room], [1, speech], [1, room])).toHaveLength(2);
@@ -76,6 +97,7 @@ describe("speech detection", () => {
     ["a steady fan", fan],
     ["mains hum", (t: number) => Math.sin(2 * Math.PI * 60 * t) * 0.03],
     ["typing", (t: number) => (t % 0.12 < 0.015 ? clickNoise(0) * 0.4 : 0)],
+    ["knocks", (t: number) => (t % 0.4 < 0.04 ? clickNoise(0) * 0.2 : 0)],
     ["broken samples", () => Number.NaN],
   ] as Array<[string, Signal]>)
     test(`stays silent for ${name}`, () => expect(detect([6, signal])).toEqual([]));
