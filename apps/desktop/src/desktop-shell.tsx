@@ -1,5 +1,6 @@
 import "@fontsource-variable/inter";
 import "@overseer/ui/styles.css";
+import { GlassControls } from "@overseer/ui/glass-controls";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -238,8 +239,8 @@ function DeviceManagementPanel() {
           <span className="eyebrow">App settings</span>
           <h2 id="devices-panel-title">Devices</h2>
         </div>
-        <button className="panel-close" data-close-panel type="button">
-          Close
+        <button className="panel-close" data-close-panel type="button" aria-label="Close">
+          ×
         </button>
       </div>
 
@@ -428,8 +429,8 @@ function ConnectionPanel() {
           <span className="eyebrow">App settings</span>
           <h2 id="connection-panel-title">Service connection</h2>
         </div>
-        <button className="panel-close" data-close-panel type="button">
-          Close
+        <button className="panel-close" data-close-panel type="button" aria-label="Close">
+          ×
         </button>
       </div>
 
@@ -515,10 +516,9 @@ function DesktopShell() {
           <DropdownMenuTrigger asChild>
             <Button variant="outline" size="sm" aria-label="Open navigation menu">
               <Menu aria-hidden="true" />
-              Browse
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent className="glass-menu" align="end">
             <DropdownMenuLabel>Overseer</DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => setPanel("sessions")}>
@@ -552,7 +552,12 @@ function DesktopShell() {
 
 const root = document.querySelector("#app-chrome-root");
 if (!root) throw new Error("Desktop app chrome root is missing");
-createRoot(root).render(<DesktopShell />);
+createRoot(root).render(
+  <>
+    <GlassControls />
+    <DesktopShell />
+  </>,
+);
 
 document.addEventListener("click", (event) => {
   const target = event.target;

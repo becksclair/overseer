@@ -8,7 +8,7 @@ import {
   type ProblemReportResult,
   type SettingsCapabilities,
 } from "@overseer/protocol";
-import { ArrowUp, LoaderCircle, Plus, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Button } from "./button";
@@ -280,13 +280,11 @@ function ReportComposer({
               </Button>
               <Button
                 type="submit"
-                size="icon"
+                size="sm"
                 className="report-send"
-                aria-label={busy ? "Sending…" : "Send"}
-                title="Send"
                 disabled={busy || !description.trim()}
               >
-                {busy ? <LoaderCircle size={20} /> : <ArrowUp size={20} />}
+                {busy ? "Sending…" : "Send report"}
               </Button>
             </div>
           </div>

@@ -5,6 +5,7 @@ import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events"
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
+import "@overseer/ui/glass.css";
 import "@overseer/ui/voice-orb.css";
 import type {
   EventEnvelope,

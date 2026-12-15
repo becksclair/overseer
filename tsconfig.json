@@ -12,6 +12,7 @@
     { "path": "./packages/operator-contract" },
     { "path": "./packages/brain-operator" },
     { "path": "./packages/t3-operator" },
-    { "path": "./packages/ui" }
+    { "path": "./packages/ui" },
+    { "path": "./vendor/liquid-glass" }
   ]
 }

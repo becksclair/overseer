@@ -345,7 +345,7 @@ async function captureConversationDesignQa(window: BrowserWindow) {
     const headerRect = document.querySelector('.topbar').getBoundingClientRect();
     const brandRect = document.querySelector('.brand strong').getBoundingClientRect();
     const statusRect = document.querySelector('#connection-status').getBoundingClientRect();
-    const browseRect = document.querySelector('.app-chrome .ui-button:first-child').getBoundingClientRect();
+    const navigationRect = document.querySelector('.app-chrome').getBoundingClientRect();
     const expandedHit = document.elementFromPoint(addRect.left - 6, addRect.top + addRect.height / 2);
     return {
       drawerOpen: document.querySelector('#chat-drawer').dataset.open === 'true',
@@ -357,8 +357,8 @@ async function captureConversationDesignQa(window: BrowserWindow) {
       compactHeader: headerRect.height <= 60,
       headerVerticallyAligned:
         Math.max(
-          Math.abs((brandRect.top + brandRect.bottom - browseRect.top - browseRect.bottom) / 2),
-          Math.abs((statusRect.top + statusRect.bottom - browseRect.top - browseRect.bottom) / 2)
+          Math.abs((brandRect.top + brandRect.bottom - navigationRect.top - navigationRect.bottom) / 2),
+          Math.abs((statusRect.top + statusRect.bottom - navigationRect.top - navigationRect.bottom) / 2)
         ) <= 1,
       minimalDrawerChrome:
         !document.querySelector('.chat-drawer__title') &&
@@ -559,6 +559,14 @@ function canvasColor() {
   return nativeTheme.shouldUseDarkColors ? "#171018" : "#f2e1f4";
 }
 
+function windowControls() {
+  return {
+    color: "#00000000",
+    symbolColor: nativeTheme.shouldUseDarkColors ? "#fffaff" : "#281b32",
+    height: 52,
+  };
+}
+
 function createWindow() {
   const appPath = app.getAppPath();
   const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
@@ -578,7 +586,7 @@ function createWindow() {
         }
       : {
           titleBarStyle: "hidden",
-          titleBarOverlay: { color: "#00000000", symbolColor: "#ffffff", height: 52 },
+          titleBarOverlay: windowControls(),
         }),
     backgroundColor: canvasColor(),
     icon: path.join(bundleRoot, "app-icon.png"),
@@ -591,7 +599,10 @@ function createWindow() {
     },
   });
   const ownerWebContentsId = window.webContents.id;
-  const updateCanvasColor = () => window.setBackgroundColor(canvasColor());
+  const updateCanvasColor = () => {
+    window.setBackgroundColor(canvasColor());
+    if (process.platform !== "darwin") window.setTitleBarOverlay(windowControls());
+  };
   const rendererPage = developmentUrl ?? pathToFileURL(path.join(sourceRoot, "renderer.html")).href;
   const fromDesktopPage = (event: IpcMainInvokeEvent) =>
     event.senderFrame === window.webContents.mainFrame &&

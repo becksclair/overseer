@@ -1,0 +1,9 @@
+{
+  "name": "@overseer/liquid-glass",
+  "private": true,
+  "type": "module",
+  "exports": { "types": "./index.d.ts", "default": "./glass-layer.tsx" },
+  "peerDependencies": {
+    "react": "19.3.1"
+  }
+}
