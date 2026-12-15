@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -775,5 +776,324 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       effect: "verified",
       proof: { kind: "file_moved", folder: ready, name: "bulk-1100.txt", sourceAbsent: true },
     });
+  });
+
+  test("knownFolders keeps sibling folders on filtered finds and later pages; knownSource handles inverse order", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 70; i++) {
+      writeFileSync(join(f.root, `page-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    writeFileSync(join(f.root, "Archive", "brief.txt"), "exact-source");
+
+    const rootPage = entries(await f.invoke(list));
+    const archive = handle(rootPage, "Archive");
+    const ready = handle(rootPage, "Ready");
+    // Root folders already in entries are not duplicated in knownFolders.
+    expect(rootPage.knownFolders).toBeUndefined();
+
+    // Same-root filtered find keeps previously discovered sibling folders in knownFolders.
+    const filtered = entries(await f.invoke(find, { name: "alpha" }));
+    expect(filtered.knownFolders).toEqual(
+      expect.arrayContaining([
+        { handle: archive, name: "Archive", type: "folder", parent: rootPage.root.handle },
+        { handle: ready, name: "Ready", type: "folder", parent: rootPage.root.handle },
+      ]),
+    );
+
+    // Later pages of the same folder also retain prior folder handles from page 1.
+    const page2 = entries(await f.invoke(list, { cursor: rootPage.cursor }));
+    expect(page2.knownFolders).toEqual(
+      expect.arrayContaining([
+        { handle: archive, name: "Archive", type: "folder", parent: rootPage.root.handle },
+        { handle: ready, name: "Ready", type: "folder", parent: rootPage.root.handle },
+      ]),
+    );
+    const page2KnownReady = page2.knownFolders!.find((item) => item.name === "Ready")!.handle;
+    const page2File = page2.entries.find((item) => item.type === "file")!;
+    expect(
+      await f.invoke(move, { source: page2File.handle, folder: page2KnownReady }),
+    ).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+
+    // Inverse order: substring find with 1 match must NOT implicitly set knownSource.
+    const subFind = entries(await f.invoke(find, { folder: archive, name: "bri" }));
+    expect(subFind.entries.map((e) => e.name)).toEqual(["brief.txt"]);
+    const afterSubFind = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterSubFind.knownSource).toBeUndefined();
+
+    // Unambiguous exact-filename find sets freshly revalidated knownSource on subsequent directory search.
+    const exactFind = entries(await f.invoke(find, { folder: archive, name: "BRIEF.TXT" }));
+    const briefHandle = handle(exactFind, "brief.txt");
+    const destSearch = entries(await f.invoke(find, { name: "Ready" }));
+    expect(destSearch.knownSource).toEqual({
+      handle: briefHandle,
+      name: "brief.txt",
+      type: "file",
+      parent: archive,
+    });
+
+    // If the file changes before the next directory search, stale knownSource is dropped.
+    writeFileSync(join(f.root, "Archive", "brief.txt"), "mutated-source");
+    const afterMutate = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterMutate.knownSource).toBeUndefined();
+
+    // Successful file metadata check also sets freshly revalidated knownSource.
+    const refreshedArchive = entries(await f.invoke(list, { folder: archive }));
+    const freshBrief = handle(refreshedArchive, "brief.txt");
+    expect(await f.invoke(metadata, { entry: freshBrief })).toMatchObject({ kind: "metadata" });
+    const afterMeta = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterMeta.knownSource).toEqual({
+      handle: freshBrief,
+      name: "brief.txt",
+      type: "file",
+      parent: archive,
+    });
+    expect(
+      await f.invoke(move, { source: afterMeta.knownSource!.handle, folder: ready }),
+    ).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+    // Completed move clears knownSource.
+    expect(entries(await f.invoke(list)).knownSource).toBeUndefined();
+  });
+
+  test("definite failed rename with verified unchanged readback does not poison run; uncertain readback stays terminal", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+    });
+    const setFlags = (path: string, value: number) =>
+      libc.symbols.chflags(Buffer.from(path + "\0"), value);
+
+    const readOnlyDir = join(f.root, "ReadOnly");
+    mkdirSync(readOnlyDir);
+    const lockedPath = join(f.root, "locked.txt");
+    writeFileSync(lockedPath, "locked-body");
+
+    try {
+      // Lock before listing so the handle reflects the immutable file's ctime and reaches rename().
+      expect(setFlags(lockedPath, 0x2)).toBe(0);
+      const initial = entries(await f.invoke(list));
+      const alpha = handle(initial, "alpha.txt");
+      const alphaCopy = handle(initial, "alpha-copy.txt");
+      const locked = handle(initial, "locked.txt");
+      const ready = handle(initial, "Ready");
+      const roHandle = handle(initial, "ReadOnly");
+
+      // 1. Permission denied on read-only destination (EACCES): verified unchanged -> FileUnavailable, not uncertain.
+      chmodSync(readOnlyDir, 0o500);
+      expect(await f.invoke(move, { source: alpha, folder: roHandle })).toMatchObject({
+        kind: "refused",
+        code: "FileUnavailable",
+      });
+      // Run is NOT poisoned; moving alpha.txt to writable Ready still succeeds.
+      expect(await f.invoke(move, { source: alpha, folder: ready })).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      });
+
+      // 2. Locked source file (UF_IMMUTABLE -> EPERM): verified unchanged -> FileUnavailable, not uncertain.
+      expect(
+        await f.invoke(rename, { source: locked, new_name: "renamed-locked.txt" }),
+      ).toMatchObject({
+        kind: "refused",
+        code: "FileUnavailable",
+      });
+      expect(existsSync(lockedPath)).toBe(true);
+      expect(existsSync(join(f.root, "renamed-locked.txt"))).toBe(false);
+
+      // Run is STILL not poisoned; another legitimate move succeeds.
+      expect(await f.invoke(move, { source: alphaCopy, folder: ready })).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      });
+
+      // 3. Nonzero errno where readback CANNOT confirm unchanged state (destination appeared) -> stays terminal.
+      const racedGrant = f.grant();
+      racedGrant.input.onInputCheck = (allowed) => {
+        if (allowed) writeFileSync(join(f.root, "raced-dest.txt"), "appeared");
+      };
+      expect(
+        await f.invoke(rename, { source: locked, new_name: "raced-dest.txt" }, racedGrant),
+      ).toMatchObject({
+        kind: "action",
+        completed: false,
+        effect: "unknown",
+      });
+      const readyList = entries(await f.invoke(list, { folder: ready }));
+      expect(
+        await f.invoke(rename, {
+          source: handle(readyList, "alpha.txt"),
+          new_name: "blocked-after-uncertain.txt",
+        }),
+      ).toMatchObject({
+        kind: "refused",
+        code: "UncertainChange",
+      });
+    } finally {
+      chmodSync(readOnlyDir, 0o700);
+      setFlags(lockedPath, 0);
+      libc.close();
+    }
+  });
+
+  test("reused toolCallId in a later batch allows a different source while blocking same ID and source", async () => {
+    using f = fixture();
+    const initial = entries(await f.invoke(list));
+    const sourceA = handle(initial, "alpha.txt");
+    const sourceB = handle(initial, "alpha-copy.txt");
+    const ready = handle(initial, "Ready");
+    const archive = handle(initial, "Archive");
+
+    const sharedGrant = (): Grant => ({
+      signal: f.stop.signal,
+      isCurrent: () => true,
+      toolCallId: "reused-call-1",
+      input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+    });
+
+    expect(await f.invoke(move, { source: sourceA, folder: ready }, sharedGrant())).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+    // Same toolCallId + same source remains blocked as DuplicateAction.
+    expect(await f.invoke(move, { source: sourceA, folder: archive }, sharedGrant())).toMatchObject(
+      {
+        kind: "refused",
+        code: "DuplicateAction",
+      },
+    );
+    // Same toolCallId + different source in a later batch succeeds.
+    expect(await f.invoke(move, { source: sourceB, folder: archive }, sharedGrant())).toMatchObject(
+      {
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      },
+    );
+  });
+
+  test("omitted non-hidden unsafe or unrepresentable entries never imply complete results", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+      setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+    });
+
+    const hiddenByFlag = join(f.root, "bsd-hidden.txt");
+    writeFileSync(hiddenByFlag, "hidden");
+    writeFileSync(join(f.root, ".dot-hidden"), "hidden");
+
+    try {
+      expect(libc.symbols.chflags(Buffer.from(hiddenByFlag + "\0"), 0x8000)).toBe(0);
+
+      // Clean folder with only hidden entries reports complete: true and no omitted count.
+      const clean = entries(await f.invoke(list));
+      expect(clean.complete).toBe(true);
+      expect(clean.omitted).toBeUndefined();
+      expect(clean.entries.map((e) => e.name).toSorted()).toEqual([
+        "Archive",
+        "Ready",
+        "alpha-copy.txt",
+        "alpha.txt",
+      ]);
+
+      // Add 5 non-hidden unsafe/unrepresentable entries: hardlink, colon, 94-CJK (>255 bytes), symlink, alias.
+      writeFileSync(join(f.outside, "hardlink-backing.txt"), "backing");
+      linkSync(join(f.outside, "hardlink-backing.txt"), join(f.root, "linked-item.txt"));
+      const colonName = "budget:2026.txt";
+      writeFileSync(join(f.root, colonName), "colon");
+      const longCjk = "漢".repeat(94);
+      writeFileSync(join(f.root, longCjk), "cjk");
+      symlinkSync(f.outside, join(f.root, "sym-link"));
+      const aliasPath = join(f.root, "FinderAlias");
+      writeFileSync(aliasPath, "");
+      const aliasInfo = Buffer.alloc(32);
+      aliasInfo.writeUInt16BE(0x8000, 8);
+      expect(
+        libc.symbols.setxattr(
+          Buffer.from(aliasPath + "\0"),
+          Buffer.from("com.apple.FinderInfo\0"),
+          aliasInfo,
+          32,
+          0,
+          0,
+        ),
+      ).toBe(0);
+
+      const partial = entries(await f.invoke(list));
+      expect(partial.truncated).toBe(false);
+      expect(partial.omitted).toBe(5);
+      expect(partial.complete).toBe(false);
+      expect(partial.entries.map((e) => e.name).toSorted()).toEqual([
+        "Archive",
+        "Ready",
+        "alpha-copy.txt",
+        "alpha.txt",
+      ]);
+      // Privacy: omitted names and raw paths never leak.
+      const serialized = JSON.stringify(partial);
+      for (const secret of [
+        f.root,
+        colonName,
+        longCjk,
+        "linked-item.txt",
+        "sym-link",
+        "FinderAlias",
+      ])
+        expect(serialized).not.toContain(secret);
+
+      // Filtered find matching omitted entries reports omitted count and complete: false.
+      const findColon = entries(await f.invoke(find, { name: "budget" }));
+      expect(findColon.entries).toEqual([]);
+      expect(findColon.omitted).toBe(1);
+      expect(findColon.complete).toBe(false);
+
+      const findCjk = entries(await f.invoke(find, { name: "漢" }));
+      expect(findCjk.entries).toEqual([]);
+      expect(findCjk.omitted).toBe(1);
+      expect(findCjk.complete).toBe(false);
+
+      const findHardlink = entries(await f.invoke(find, { name: "linked-item" }));
+      expect(findHardlink.entries).toEqual([]);
+      expect(findHardlink.omitted).toBe(1);
+      expect(findHardlink.complete).toBe(false);
+
+      // Filtered find matching only normal entries stays complete: true.
+      const findNormal = entries(await f.invoke(find, { name: "alpha" }));
+      expect(findNormal.omitted).toBeUndefined();
+      expect(findNormal.complete).toBe(true);
+
+      // Pagination across omitted entries never double-counts or loses entries.
+      for (let i = 1; i <= 80; i++) {
+        writeFileSync(join(f.root, `z-item-${String(i).padStart(3, "0")}.txt`), "");
+      }
+      const allNames: string[] = [];
+      let totalOmitted = 0;
+      let cursor: string | undefined;
+      for (;;) {
+        const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+        allNames.push(...page.entries.map((e) => e.name));
+        totalOmitted += page.omitted ?? 0;
+        if (!page.truncated) break;
+        cursor = page.cursor;
+      }
+      expect(new Set(allNames).size).toBe(84);
+      expect(allNames).toHaveLength(84);
+      expect(totalOmitted).toBe(5);
+    } finally {
+      libc.symbols.chflags(Buffer.from(hiddenByFlag + "\0"), 0);
+      libc.close();
+    }
   });
 });

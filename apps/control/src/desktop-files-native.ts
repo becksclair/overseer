@@ -33,23 +33,24 @@ function darwin() {
   // ATTR_CMN_NAME, ATTR_CMN_FNDRINFO and ATTR_CMN_FLAGS. Darwin packs the name
   // reference, 32 Finder bytes and BSD flags after a 4-byte length.
   const attributes = new Uint32Array([5, 0x0001 | 0x4000 | 0x40000, 0, 0, 0, 0]);
-  function describe(fd: number) {
+  function describeEntry(fd: number) {
     const stat = fstatSync(fd, { bigint: true });
-    const type = stat.isDirectory()
-      ? ("folder" as const)
-      : stat.isFile() && stat.nlink === 1n
-        ? ("file" as const)
-        : undefined;
-    if (!type) return;
     const info = Buffer.alloc(1100);
     if (symbols.fgetattrlist(fd, attributes, info, info.length, 0) !== 0) throw new Error();
     const start = 4 + info.readInt32LE(4);
     const end = start + info.readUInt32LE(8);
     if (start < 48 || end <= start || end > info.length || info[end - 1] !== 0) throw new Error();
-    if (info.readUInt16BE(20) & 0xc000) return; // kIsAlias or kIsInvisible
-    if (info.readUInt32LE(44) & 0x8000) return; // UF_HIDDEN
+    if (info.readUInt16BE(20) & 0x4000) return "hidden" as const; // kIsInvisible
+    if (info.readUInt32LE(44) & 0x8000) return "hidden" as const; // UF_HIDDEN
+    if (info.readUInt16BE(20) & 0x8000) return "omitted" as const; // kIsAlias
+    const type = stat.isDirectory()
+      ? ("folder" as const)
+      : stat.isFile() && stat.nlink === 1n
+        ? ("file" as const)
+        : undefined;
+    if (!type) return "omitted" as const;
     const name = decoder.decode(info.subarray(start, end - 1));
-    if (!visibleName(name)) return;
+    if (!visibleName(name)) return "omitted" as const;
     return {
       name,
       type,
@@ -60,6 +61,10 @@ function darwin() {
       modified: stat.mtimeNs,
       changed: stat.ctimeNs,
     };
+  }
+  function describe(fd: number) {
+    const entry = describeEntry(fd);
+    return typeof entry === "object" ? entry : undefined;
   }
 
   function openRoot(path: string) {
@@ -82,6 +87,20 @@ function darwin() {
         }
         try {
           return describe(fd);
+        } finally {
+          closeSync(fd);
+        }
+      },
+      inspectEntry(relative: string) {
+        const fd = relative ? open(relative, O_EVTONLY) : openRoot(path);
+        if (fd < 0) {
+          if (errno() === 2) return "absent" as const; // ENOENT only
+          return "omitted" as const;
+        }
+        try {
+          return describeEntry(fd);
+        } catch {
+          return "omitted" as const;
         } finally {
           closeSync(fd);
         }
