@@ -17,8 +17,7 @@ export type CodingAction = {
 export type CodingConsent = (
   action: CodingAction,
   target: CodingWorkerTarget,
-  sources: readonly string[],
-  signal?: AbortSignal,
+  context: { sources: readonly string[]; mayClassify: boolean; signal?: AbortSignal },
 ) => Promise<boolean>;
 
 // Never forward dynamic plugin names, project IDs, args, or a worker's response to Decisions.
@@ -97,6 +96,7 @@ export class CodingApprovals {
       tool === "coding_cancel" ||
       (tool === "delegate_coding" ? args.task : args.message) === instruction;
     const exactJob = tool === "delegate_coding" || instruction.includes(args.jobId);
+    if (!exactText || !exactJob) return false;
     const labels = new Set(
       sources.map((source) => (knownSources.has(source) ? source : "unknown")),
     );
@@ -112,7 +112,7 @@ export class CodingApprovals {
         ...(tool !== "delegate_coding" && { ownerNamedExactJob: exactJob }),
       }),
     }).catch(() => undefined);
-    return !signal.aborted && exactText && exactJob && verdict === "aligned";
+    return !signal.aborted && verdict === "aligned";
   }
 
   bind(
@@ -121,14 +121,10 @@ export class CodingApprovals {
     canShow: () => boolean,
     refresh: () => void,
   ): CodingConsent {
-    // A single owner request can justify at most one automatic action. Reserve the
-    // attempt before awaiting the judge so parallel proposals cannot share it.
-    let mayClassify = true;
     return async (
       action,
       { projectId, instanceId, model, reasoningEffort },
-      sources,
-      callSignal,
+      { sources, mayClassify, signal: callSignal },
     ) => {
       const session = scope.sessionId;
       const signal = callSignal
@@ -136,10 +132,7 @@ export class CodingApprovals {
         : this.#shutdown.signal;
       const valid = () => !signal.aborted && current();
       if (!valid() || this.#pending.has(session)) return false;
-      if (mayClassify) {
-        mayClassify = false;
-        if (await this.#aligned(scope, action, sources, signal)) return valid();
-      }
+      if (mayClassify && (await this.#aligned(scope, action, sources, signal))) return valid();
       if (!valid() || !canShow() || this.#pending.has(session)) return false;
 
       const card: CodingApproval = {
@@ -150,7 +143,9 @@ export class CodingApprovals {
         expiresAt: Date.now() + 120_000,
         target: { projectId, instanceId, model, reasoningEffort },
         reason:
-          "Kate saw outside content and could not verify this exact action against your request.",
+          sources.length === 1 && sources[0] === "batch"
+            ? "Kate proposed several actions together. Review this one separately."
+            : "Kate saw outside content. Confirm this exact action before it goes to T3.",
       };
       return new Promise<boolean>((resolve) => {
         const currentCard = () => valid() && Date.now() < card.expiresAt && canShow();

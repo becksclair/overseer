@@ -1091,7 +1091,10 @@ expires after two minutes. Cancelling the request, reconnecting or restarting in
 Job status stays read-only.
 
 Set `OVERSEER_TOOL_INTENT_DECISIONS=1` to enable a metered OpenAI Decisions check on the
-first eligible coding action in that context. This is off by default. It uses the configured
+first coding action of each typed request after outside content. An earlier clean action
+uses up that opportunity. If the proposed text differs or the request omits a required job ID,
+the daemon goes straight to the card without calling OpenAI. Parallel proposals get separate
+decisions, one at a time. This check is off by default. It uses the configured
 OpenAI connection. The request includes the original eligible owner instruction (up to 1,000
 characters), tool name, fixed source labels and argument checks such as whether the text
 matches. It omits generated instructions, project and job fields, raw results, files and

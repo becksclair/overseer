@@ -847,11 +847,7 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   const action = brain.call(operator, tools, "delegate_coding", args);
   const card = await owner.card("action.approval", "approval");
   expect(card).toMatchObject({ tool: "delegate_coding", args });
-  expect(requests).toEqual([
-    expect.objectContaining({ instruction, tool: "delegate_coding", sources: ["fastmail"] }),
-  ]);
-  expect(JSON.stringify(requests)).not.toContain(MARKER);
-  expect(JSON.stringify(requests)).not.toContain(args.task);
+  expect(requests).toEqual([]);
   expect(gate.hostCalls).toEqual([]);
   expect(await owner.answer("refuse", scope, card.approvalId, "deny")).toMatchObject({
     type: "command",
@@ -862,7 +858,11 @@ test("P18 a Brain read reaches the coding gate without the content or proposed t
   const renewed = gate.tools(await owner.begin("renewed", instruction));
   const exact = await brain.call(operator, renewed, "delegate_coding", { task: instruction });
   expect(exact.outcome).toBe("completed");
-  expect(requests).toHaveLength(2);
+  expect(requests).toEqual([
+    expect.objectContaining({ instruction, tool: "delegate_coding", sources: ["fastmail"] }),
+  ]);
+  expect(JSON.stringify(requests)).not.toContain(MARKER);
+  expect(JSON.stringify(requests)).not.toContain(args.task);
   expect(gate.hostCalls.map(([name]) => name)).toEqual(["launch", "send"]);
   expect(gate.hostCalls[1]?.[2]).toBe(instruction);
 });

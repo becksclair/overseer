@@ -116,6 +116,15 @@ export function releaseCodingWorkers(ledger: Ledger): void {
   handOffCodingJobs(ledger.database);
 }
 
+function serialQueue() {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(work: () => Promise<T>): Promise<T> => {
+    const next = tail.then(work);
+    tail = next.catch(() => {});
+    return next;
+  };
+}
+
 /** Each full-access job keeps its original binding. Reset stops the previous generation's jobs. */
 export function createCodingWorkerLane(options: {
   ledger: Ledger;
@@ -132,13 +141,8 @@ export function createCodingWorkerLane(options: {
     call.finally(() => {
       if (disposed) throw new LaneClosed();
     });
-  let tail: Promise<unknown> = Promise.resolve();
   /** Host calls run one at a time, so a sweep never races a tool call on the same job. */
-  const serial = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = tail.then(work, work);
-    tail = next.catch(() => {});
-    return next;
-  };
+  const serial = serialQueue();
 
   const row = (jobId: string) =>
     database
@@ -350,6 +354,10 @@ export function createCodingWorkerLane(options: {
         return;
       const available = offered.canSend ? tools : managementTools;
       const target = jobTarget(offered);
+      // Only decisions on this request wait for each other. Status, Reset and other
+      // sessions can still use the host while the owner is reading a card.
+      const review = serialQueue();
+      let firstAction = true;
       const owned = (jobId: string) => {
         const job = row(jobId);
         return job?.session_id === expected.sessionId &&
@@ -362,15 +370,27 @@ export function createCodingWorkerLane(options: {
         async invoke(name, args, call) {
           const sources = call.untrustedSources;
           try {
-            if (sources?.length && name !== "coding_status") {
-              const action = mutation.safeParse({ tool: name, args });
-              if (!consent || !action.success || !available.some((tool) => tool.name === name))
-                return denied("Coding request is unavailable");
+            if (name === "coding_status") return await serial(() => run(name, args, call));
+            if (!sources?.length) {
+              firstAction = false;
+              return await serial(() => run(name, args, call));
+            }
+            const action = mutation.safeParse({ tool: name, args });
+            if (!consent || !action.success || !available.some((tool) => tool.name === name))
+              return denied("Coding request is unavailable");
+            return await review(async () => {
               // Validate the owner, job and actual destination before involving Decisions or
               // showing any card. Leave the serial queue free for Reset while awaiting consent.
               const current = await serial(async () => {
                 if (disposed || call.signal?.aborted || !isCurrentRun()) return;
                 const job = "jobId" in action.data.args ? owned(action.data.args.jobId) : undefined;
+                if (
+                  name === "coding_cancel" &&
+                  job &&
+                  job.state !== "open" &&
+                  job.state !== "launching"
+                )
+                  return job.state === "cancelling" ? "stopping" : job.state;
                 if (name !== "delegate_coding" && (!job?.thread_id || job.state !== "open")) return;
                 const live = await binding();
                 if (
@@ -383,12 +403,21 @@ export function createCodingWorkerLane(options: {
                   return;
                 return live;
               });
-              if (!current || !(await consent(action.data, current, sources, call.signal)))
+              if (!current) return denied("Coding action was not authorized");
+              if (typeof current === "string") return { kind: "result", status: current };
+              const mayClassify = firstAction;
+              firstAction = false;
+              if (
+                !(await consent(action.data, current, {
+                  sources,
+                  mayClassify,
+                  signal: call.signal,
+                }))
+              )
                 return denied("Coding action was not authorized");
               // Use the parsed snapshot that was shown, never a caller's mutable argument object.
-              args = action.data.args;
-            }
-            return await serial(() => run(name, args, call));
+              return await serial(() => run(name, action.data.args, call));
+            });
           } catch (error) {
             if (error instanceof LaneClosed) return denied("Coding workers have shut down");
             throw error;

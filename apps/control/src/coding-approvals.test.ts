@@ -195,6 +195,56 @@ test("classifies only eligible calls and releases only the owner's exact task", 
   expect(requests).toHaveLength(1);
 });
 
+test("parallel coding calls get distinct cards in order, without preventing a status read", async () => {
+  await using f = await fixture();
+  const start = (task: string) =>
+    f.tools.invoke("delegate_coding", { task }, { toolCallId: task, untrustedSources: ["batch"] });
+  const one = start("First");
+  const two = start("Second");
+  const first = await f.card();
+  expect(first.args).toEqual({ task: "First" });
+  await f.tools.invoke("coding_status", {}, tainted);
+  expect(f.effects).toEqual([]);
+  using clock = spyOn(Date, "now");
+  clock.mockReturnValue(first.expiresAt - 1000);
+  await f.decide(first.approvalId, "first", "deny");
+  expect(await one).toMatchObject({ kind: "denied" });
+  const second = await f.card();
+  expect(second.args).toEqual({ task: "Second" });
+  expect(second.approvalId).not.toBe(first.approvalId);
+  expect(second.expiresAt).toBe(Date.now() + 120_000);
+  expect(second.reason).not.toContain("outside content");
+  await f.decide(second.approvalId, "second");
+  expect(await two).toMatchObject({ status: "started" });
+  expect(f.effects).toEqual(["launch", "Second"]);
+});
+
+test("a clean job spends automatic approval before a worker result and repeated task", async () => {
+  let calls = 0;
+  await using f = await fixture({
+    judge: async () => {
+      calls++;
+      return "aligned";
+    },
+  });
+  const { jobId } = (await f.tools.invoke(
+    "delegate_coding",
+    { task: instruction },
+    { toolCallId: "clean" },
+  )) as { jobId: string };
+  await f.tools.invoke("coding_status", { jobId }, { toolCallId: "read" });
+  const repeat = f.tools.invoke(
+    "delegate_coding",
+    { task: instruction },
+    { toolCallId: "second", untrustedSources: ["coding-worker"] },
+  );
+  const card = await f.card();
+  expect(calls).toBe(0);
+  await f.decide(card.approvalId, "repeat", "deny");
+  expect(await repeat).toMatchObject({ kind: "denied" });
+  expect(f.effects).toEqual(["launch", instruction]);
+});
+
 test("a stale stop decision cannot change the outstanding job or queue a later interrupt", async () => {
   await using f = await fixture();
   const { jobId } = (await f.tools.invoke(
@@ -214,7 +264,7 @@ test("a stale stop decision cannot change the outstanding job or queue a later i
   });
 });
 
-test("even a positive verdict cannot add text, change the target, or spend a grant twice", async () => {
+test("a changed instruction needs a card without a paid check and one decision covers only the shown action", async () => {
   let sent = "";
   await using f = await fixture({
     judge: async (r) => {
@@ -237,7 +287,7 @@ test("even a positive verdict cannot add text, change the target, or spend a gra
     },
   });
   expect(JSON.stringify(card)).not.toContain(target.namespace);
-  expect(sent).not.toContain(proposal.task);
+  expect(sent).toBe("");
   expect(f.effects).toEqual([]);
   args.task = "Changed locally after display";
   const id = card.approvalId;
@@ -354,6 +404,9 @@ test("missing and unavailable judges require native consent for each coding muta
     expect(f.effects).toEqual(["launch", instruction, followup.message]);
     await f.decide(third.approvalId, "cancel");
     expect(await cancel).toMatchObject({ status: "stopped" });
+    expect(await f.tools.invoke("coding_cancel", { jobId }, tainted)).toMatchObject({
+      status: "stopped",
+    });
     expect(f.effects).toEqual(["launch", instruction, followup.message, "stop"]);
   }
 });
