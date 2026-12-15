@@ -108,6 +108,19 @@ driver instead opens a second GPT-Live session from inside the app page: its own
 `RTCPeerConnection` takes her voice as its microphone, and its voice goes into hers through the
 synthetic microphone, so the two talk in real time with no driver in between.
 
+### Computer Use on a real desktop
+
+`scripts/voice-desktop-harness.ts` has Joe ask Kate to drive a desktop by voice
+(`scenes/desktop-joe.md`). It launches a built `Overseer.app` that owns its bundled daemon, which
+Computer Use requires, and presses the composer's Computer Use button when Joe says he is turning it
+on or off. It refuses to run outside a Sky Box Mac. Without `--live` it checks the setup and places
+no call. The header of the script has the options, the evidence it writes and how to compile it for
+a guest without Bun.
+
+The exit code is 0 only if Joe reached his goodbye, the operator ran on the Fireworks Brain and the
+files on disk changed as asked. Judge the rest from the fixture's scorer, the conversation
+(`voice:transcript <evidence folder>`) and the recording.
+
 ## Iterating on her persona
 
 Persona and behavior work runs as a loop: run a scene, read and listen to it, change one thing,
