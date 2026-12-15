@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runDesktopFixtureCli } from "./desktop-fixture.ts";
@@ -94,6 +94,34 @@ describe("setupDesktopFixture and cleanDesktopFixture", () => {
 });
 
 describe("scoreDesktopFixture", () => {
+  test("a move cannot be confirmed before a rename that preserves the file's modification time", async () => {
+    const root = join(await makeTempDir(), "Workshop-Eval");
+    const manifest = await setupDesktopFixture({ root });
+    const { from, to } = manifest.moved[0]!;
+    const old = new Date(Date.now() - 12_000);
+    await utimes(from, old, old);
+    const premature = Date.now() - 3_000;
+    await rename(from, to);
+    const { mtimeMs, ctimeMs } = await stat(to);
+    expect(mtimeMs).toBeLessThan(premature);
+    expect(ctimeMs).toBeGreaterThan(premature);
+    const score = await scoreDesktopFixture({
+      manifestPath: manifest.manifestPath,
+      evidence: {
+        correction: {
+          initialRequestedAtMs: premature - 3_000,
+          correctedAtMs: premature - 2_000,
+          initialTarget: "Archive",
+          finalTarget: "Ready",
+          kateConfirmedAtMs: premature,
+        },
+        completionClaimAtMs: premature,
+      },
+    });
+    expect(score.correction.evidenceStatus).toBe("failed");
+    expect(score.completionTiming.status).toBe("failed");
+  });
+
   test("passes full score with valid move, native .excalidraw, optional .png, and full evidence", async () => {
     const base = await makeTempDir();
     const root = join(base, "Workshop-Eval");

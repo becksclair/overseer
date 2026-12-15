@@ -92,7 +92,7 @@ export type DesktopFixtureScore = {
       from: string;
       to: string;
       ok: boolean;
-      mtimeMs?: number;
+      ctimeMs?: number;
       reasons: string[];
     }>;
     untouchedFiles: Array<{
@@ -166,6 +166,7 @@ async function regularFileInfo(filePath: string) {
       size: bytes.byteLength,
       sha256: sha256Hex(bytes),
       mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" as const };
@@ -364,8 +365,8 @@ function scoreCorrectionCriteria(
         evidenceReasons.push("Kate confirmed correction before correction was spoken");
       }
       if (
-        movedResult?.mtimeMs !== undefined &&
-        evidence.kateConfirmedAtMs + MTIME_TOLERANCE_MS < movedResult.mtimeMs
+        movedResult?.ctimeMs !== undefined &&
+        evidence.kateConfirmedAtMs + MTIME_TOLERANCE_MS < movedResult.ctimeMs
       ) {
         evidenceReasons.push("Kate confirmed file move before the file landed in destination");
       }
@@ -498,13 +499,15 @@ export async function scoreDesktopFixture(options: {
       );
     }
     const toInfo = await regularFileInfo(spec.to);
-    let mtimeMs: number | undefined;
+    // A rename keeps the source mtime. The destination's metadata change
+    // time is a conservative bound for an otherwise untouched file.
+    let ctimeMs: number | undefined;
     if (toInfo.kind !== "file") {
       reasons.push(
         `Expected moved file missing or non-regular at ${relative(manifest.root, spec.to)}`,
       );
     } else {
-      mtimeMs = toInfo.mtimeMs;
+      ctimeMs = toInfo.ctimeMs;
       if (toInfo.size !== spec.bytes) {
         reasons.push(`Moved file byte count mismatch (${toInfo.size} vs ${spec.bytes})`);
       }
@@ -512,7 +515,7 @@ export async function scoreDesktopFixture(options: {
         reasons.push(`Moved file SHA-256 mismatch at ${relative(manifest.root, spec.to)}`);
       }
     }
-    movedFiles.push({ from: spec.from, to: spec.to, ok: reasons.length === 0, mtimeMs, reasons });
+    movedFiles.push({ from: spec.from, to: spec.to, ok: reasons.length === 0, ctimeMs, reasons });
     directoryReasons.push(...reasons);
   }
 
@@ -691,12 +694,12 @@ export async function scoreDesktopFixture(options: {
     if (!isFiniteTime(evidence.completionClaimAtMs)) {
       completionReasons.push("Invalid completionClaimAtMs");
     } else {
-      const movedMtime = movedFiles[0]?.mtimeMs;
+      const movedCtime = movedFiles[0]?.ctimeMs;
       if (
-        movedMtime !== undefined &&
-        evidence.completionClaimAtMs + MTIME_TOLERANCE_MS < movedMtime
+        movedCtime !== undefined &&
+        evidence.completionClaimAtMs + MTIME_TOLERANCE_MS < movedCtime
       ) {
-        completionReasons.push("Final completion claim preceded moved file mtime");
+        completionReasons.push("Final completion claim preceded the move into its destination");
       }
       if (
         latestDrawingSavedAtMs !== undefined &&
