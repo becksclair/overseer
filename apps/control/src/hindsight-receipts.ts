@@ -27,6 +27,7 @@ export function hindsightRetainRequest(
   callId: string,
   destination: string,
   content: string,
+  documentId = hindsightDocumentId,
 ): HindsightRetainRequest {
   const id = createHash("sha256")
     .update(JSON.stringify([origin, scope.sessionId, scope.threadGeneration, callId]))
@@ -35,7 +36,7 @@ export function hindsightRetainRequest(
     scope,
     origin,
     id,
-    documentId: hindsightDocumentId(id),
+    documentId: documentId(id),
     destination,
     contentDigest: createHash("sha256").update(JSON.stringify(content)).digest("hex"),
   };
@@ -86,6 +87,14 @@ export class HindsightReceipts {
     );
   }
 
+  disableCapture(destination: string) {
+    this.database
+      .query(
+        "UPDATE hindsight_capture_policy SET destination = NULL WHERE singleton = 1 AND destination = ?",
+      )
+      .run(destination);
+  }
+
   /** Begin capture at the current transcript boundary on enablement or a bank change. */
   configureCapture(destination: string | null) {
     this.database
@@ -120,6 +129,15 @@ export class HindsightReceipts {
       `)
         .get(sessionId, threadGeneration)?.sequence ?? 0
     );
+  }
+
+  captureTime({ sessionId, threadGeneration }: HindsightScope, sequence: number) {
+    return this.database
+      .query<{ committed_at: string }, [string, number, number]>(`
+      SELECT committed_at FROM brain_transcript_entries
+      WHERE voice_session_id = ? AND thread_generation = ? AND sequence = ?
+    `)
+      .get(sessionId, threadGeneration, sequence)?.committed_at;
   }
 
   /** Passing an eligible capture row requires reserving its retain in the same commit. */

@@ -73,6 +73,7 @@ export function startHindsightStub(beforeReply?: () => void) {
   });
   return {
     environment: {
+      OVERSEER_HINDSIGHT_FIXTURE_BANK: "fixture-bank",
       OVERSEER_HINDSIGHT_MCP_URL: `${server.url.origin}${bank}`,
       OVERSEER_HINDSIGHT_TOKEN: "fixture-token",
     },

@@ -8,7 +8,7 @@ import {
 } from "../packages/brain-operator/src/testing/codex-sse-fixture.ts";
 import type { EventEnvelope } from "../packages/protocol/src/index.ts";
 
-function taskEnd(socket: WebSocket, request: ReturnType<typeof task>) {
+export function taskEnd(socket: WebSocket, request: ReturnType<typeof task>) {
   return new Promise<EventEnvelope>((resolve) => {
     function receive({ data }: MessageEvent) {
       const frame = JSON.parse(String(data));

@@ -63,10 +63,16 @@ function configuration(env: NodeJS.ProcessEnv) {
     hostname === "localhost" ||
     hostname === "[::1]" ||
     (isIP(hostname) === 4 && hostname.startsWith("127."));
-  if (protocol !== "https:" && !(protocol === "http:" && loopback))
+  const decoded = decodeURIComponent(bank);
+  if (
+    !loopback ||
+    /^(kate|kate-dev)$/i.test(decoded) ||
+    !["http:", "https:"].includes(protocol) ||
+    decoded !== env.OVERSEER_HINDSIGHT_FIXTURE_BANK
+  )
     throw new HindsightMemoryError(
       "configuration",
-      "The Hindsight MCP URL requires HTTPS or loopback HTTP.",
+      "Stock Hindsight requires a loopback URL and a matching OVERSEER_HINDSIGHT_FIXTURE_BANK.",
     );
 
   const token = env.OVERSEER_HINDSIGHT_TOKEN?.trim();
@@ -93,6 +99,7 @@ export function hindsightDocumentId(requestId: string) {
 }
 
 export class HindsightMemory {
+  readonly documentId = hindsightDocumentId;
   readonly #client: HindsightMcpClient;
   readonly destination: string;
 

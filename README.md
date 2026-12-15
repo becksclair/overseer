@@ -79,7 +79,7 @@ Clients send audio directly to the chosen realtime provider. The two providers s
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                                                   |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd`                                    |
 
-The driver is chosen when a session generation is created and never changes for that generation. On a T3 generation, `overseerd` transports and normalizes operator decisions, T3 approval prompts stay in T3 Code, and voice alone never constitutes approval. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Memory recall goes through Hindsight's MCP endpoint; automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+The driver is chosen when a session generation is created and never changes for that generation. On a T3 generation, `overseerd` transports and normalizes operator decisions, T3 approval prompts stay in T3 Code, and voice alone never constitutes approval. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Brain recalls memories through the configured Hindsight service. Automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -1243,11 +1243,82 @@ without the read if the grant is missing or stale. After explicitly re-enabling 
 changed server, inspect it again, update the revision in the file, and restart to
 offer the read under the new grant.
 
+### Verify the signed helper's Codex refresh
+
+Use the signed release app's helper and a fresh private directory outside the Codex and
+Overseer profiles. The first command requests its own ChatGPT device authorization.
+The second runs two helper processes with isolated home directories. Each refreshes
+the grant at OpenAI and sends its model request to a local fixture.
+
+```sh
+bun run verify:compiled-live oauth-sign-in --helper "$HELPER" --profile "$PROFILE"
+bun run verify:compiled-live oauth --helper "$HELPER" --profile "$PROFILE"
+```
+
+Only run one check at a time for that profile. The profile holds a separate grant.
+Removing the directory removes the local copy. Revocation is a separate account action.
+
 ### Using Hindsight memory
 
-Set `OVERSEER_HINDSIGHT_MCP_URL` to a single-bank Hindsight URL such as
-`http://127.0.0.1:8888/mcp/test-bank/`. Set `OVERSEER_HINDSIGHT_TOKEN` in the
-environment if that endpoint requires a bearer token. Remote endpoints require HTTPS.
+Brain offers `memory_recall` on admitted foreground tasks. Results reach the model as
+untrusted data. Automatic capture is a separate opt-in. The daemon talks directly to
+Collective for personal memory. It does not need T3 Code for either operation.
+
+#### Configure Collective
+
+Use the prefix for the profile, followed by each setting below. Keep the two sets of
+grants separate. Never pass production grants to a development or test process.
+
+| Profile              | Prefix                           | Peer       | Configuration source                |
+| -------------------- | -------------------------------- | ---------- | ----------------------------------- |
+| Installed Mac app    | `OVERSEER_HINDSIGHT_PRODUCTION_` | `kate`     | Owner-only `~/.overseer/daemon.env` |
+| Development and test | `OVERSEER_HINDSIGHT_DEV_`        | `kate-dev` | Isolated daemon process environment |
+
+- `BASE_URL` is the HTTPS service base, including any deployment prefix, before
+  `/ext/overseer/v1`. Redirects are rejected.
+- `PEER_ID` must match the profile. `BANK_ID` is the deployment's logical bank ID.
+  The alias can be shared across peers. Each peer must own a separate physical bank.
+- `COMPANION_TOKEN` is the Overseer read grant. Use `CAPTURE=1` and an independent
+  `CAPTURE_TOKEN` to enable private conversation capture. Omit both for recall only.
+
+Production requires the owning desktop and matching helper in `~/Applications` or
+`/Applications`, the account's normal home, the app's `~/.overseer` working directory
+and `~/Library/Application Support/Overseer/overseer.sqlite`. Until that file exists, an
+upgraded app can still use its previous `~/projects/overseer/.overseer/overseer.sqlite`.
+Standalone helpers cannot open the installed app’s ledger or seed its fallback path.
+Keep development and fixture settings out of the desktop launch
+environment. Start development with a fresh home and ledger. Do not copy a live
+ledger, grant file or T3 profile. T3 can have its own capture hooks outside Overseer.
+
+Before each recall or retain, the daemon checks the grant's authenticated `/identity`
+against the expected role, peer, scope and bank. Development requires private-only
+access for both grants. Production can read shared and own memories. All writes are
+private to the selected peer. Missing or invalid settings never select another profile.
+
+#### Verify development memory
+
+With the six development settings above in the process environment, run one of these
+commands. Each invocation writes one new synthetic user turn to the development peer.
+
+```sh
+bun --no-env-file scripts/probe-hindsight.ts --development
+bun --no-env-file scripts/probe-hindsight.ts --development --helper "$SIGNED_HELPER"
+```
+
+The check authenticates both grants, starts Brain in a temporary profile with a loopback
+model and T3 offline, and waits for a completed receipt. It restarts the daemon with
+capture off and asks about the marker in a fresh session. The answer must reach the
+model through `memory_recall`. The check cancels both model replies, removes its local
+profile, and reports only the result or failing phase. A failed check may already have
+written the turn. Never run this probe against production.
+
+#### Stock MCP fixtures
+
+For a disposable loopback Hindsight service, set `OVERSEER_HINDSIGHT_MCP_URL` to its
+single-bank `/mcp/<bank>/` endpoint and `OVERSEER_HINDSIGHT_FIXTURE_BANK` to the same
+decoded fixture bank ID. Set `OVERSEER_HINDSIGHT_TOKEN` if the fixture requires it.
+The stock CLI accepts only this loopback configuration. Leave Collective development
+settings unset when using a fixture.
 
 ```sh
 bun run apps/control/src/main.ts memory retain <<'JSON'
@@ -1266,22 +1337,20 @@ payload. Hindsight replaces the existing document if you reuse its ID with diffe
 content. A completed receipt means Hindsight finished storing the memory. Recall returns
 untrusted text with any associated source context.
 
-The foreground tool registry offers `memory_recall` against the configured bank when
-the operator supports daemon tools. It requires an admitted foreground task and works
-with automatic capture off.
+#### Capture boundaries
 
-Set `OVERSEER_HINDSIGHT_CAPTURE=1` in the daemon environment to retain eligible finalized
-text from brain sessions automatically. A bank URL by itself configures explicit memory
-access. First enable, re-enable, and switching banks start capture at the current
-transcript position. A restart with capture still enabled for the same bank resumes from
-the recorded position, including when no client has reconnected. If the bank is
-unavailable before a write starts, capture retries the pending turn. Capture uses the
-same retain size limit as the CLI. Overseer records unconfirmed writes and skips them on
-replay.
+For stock fixtures only, `OVERSEER_HINDSIGHT_CAPTURE=1` enables automatic capture.
+On either route the first enable, re-enable or destination change starts at the current
+transcript position. Only eligible, finalized text from active Brain generations is
+captured. Restarting with the same destination resumes the existing queue, even before
+a client reconnects. A temporary outage before dispatch leaves the turn pending.
+Unconfirmed writes are recorded and skipped on replay. Collective requires a matching
+terminal receipt before marking a write complete.
 
 After a personal read, **the answer and later assistant replies stay out of automatic
 memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,
-Google Contacts, Gmail and Google Drive. An excluded turn or a private
+Google Contacts, Gmail, Google Drive, coding workers and desktop window observations.
+Desktop images never enter memory. An excluded turn or a private
 briefing added to a voice request also stops reply capture. A denied or unavailable read alone
 doesn't change capture.
 

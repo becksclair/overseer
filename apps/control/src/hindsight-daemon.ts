@@ -2,6 +2,12 @@ import type { Database } from "bun:sqlite";
 import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { HindsightIntegration, type HindsightCaptureRow } from "./hindsight-capture.ts";
+import {
+  CollectiveMemory,
+  collectiveSettings,
+  type CollectiveFetch,
+} from "./hindsight-collective.ts";
+import type { HindsightProfile } from "./hindsight-profile.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, type HindsightScope } from "./hindsight-receipts.ts";
@@ -17,20 +23,29 @@ export function configureHindsight(
   database: Database,
   environment: NodeJS.ProcessEnv,
   onError: (message: string) => void,
+  profile: HindsightProfile = "development",
+  transport?: CollectiveFetch,
 ): HindsightIntegration | undefined {
-  let memory: HindsightMemory | undefined;
-  if (environment.OVERSEER_HINDSIGHT_MCP_URL) {
-    try {
+  let memory: HindsightMemory | CollectiveMemory | undefined;
+  let capture = false;
+  try {
+    const settings = collectiveSettings(environment, profile);
+    const fixture = profile === "development" && environment.OVERSEER_HINDSIGHT_MCP_URL;
+    if (settings && fixture)
+      throw new HindsightMemoryError("configuration", "Select one Hindsight destination.");
+    if (settings) {
+      memory = new CollectiveMemory(settings, transport);
+      capture = !!settings.capture;
+    } else if (fixture) {
       memory = new HindsightMemory(environment);
-    } catch (error) {
-      if (!(error instanceof HindsightMemoryError) || error.code !== "configuration") throw error;
-      onError(error.message);
+      capture = environment.OVERSEER_HINDSIGHT_CAPTURE === "1";
     }
+  } catch (error) {
+    if (!(error instanceof HindsightMemoryError) || error.code !== "configuration") throw error;
+    onError(error.message);
   }
   const receipts = new HindsightReceipts(database);
-  receipts.configureCapture(
-    environment.OVERSEER_HINDSIGHT_CAPTURE === "1" ? (memory?.destination ?? null) : null,
-  );
+  receipts.configureCapture(capture && memory ? memory.destination : null);
   if (memory) return new HindsightIntegration(memory, receipts);
 }
 
@@ -88,6 +103,7 @@ export function startHindsightCapture({
   let stopped = false;
   let draining: Promise<void> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let delayMs = captureRetryDelayMs;
 
   async function drain() {
     for (const [key, scope] of queue) {
@@ -113,9 +129,11 @@ export function startHindsightCapture({
           retry = setTimeout(() => {
             retry = undefined;
             startDrain();
-          }, captureRetryDelayMs).unref();
+          }, delayMs).unref();
+          delayMs = Math.min(delayMs * 2, 60_000);
           return;
         }
+        delayMs = captureRetryDelayMs;
       } catch {
         onError();
       }
@@ -134,6 +152,10 @@ export function startHindsightCapture({
 
   function wake({ voiceSessionId, threadGeneration }: CaptureScope) {
     if (stopped) return;
+    // A new eligible turn can retry a pre-write outage immediately. A reserved write is never replayed.
+    clearTimeout(retry);
+    retry = undefined;
+    delayMs = captureRetryDelayMs;
     queue.set(brainThreadId(voiceSessionId, threadGeneration), {
       sessionId: voiceSessionId,
       threadGeneration,

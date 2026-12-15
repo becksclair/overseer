@@ -142,6 +142,7 @@ function memoryFixture(
     documents,
     directory: home,
     memoryEnv: {
+      OVERSEER_HINDSIGHT_FIXTURE_BANK: decodeURIComponent(options.bank ?? "fixture-bank"),
       OVERSEER_HINDSIGHT_MCP_URL: `${server.url.origin}${bankPath}`,
       OVERSEER_HINDSIGHT_TOKEN: "fixture-token",
     },
@@ -162,6 +163,7 @@ function memoryFixture(
           HOME: home,
           HTTP_PROXY: options.proxy,
           OVERSEER_DATABASE: ledger,
+          OVERSEER_HINDSIGHT_FIXTURE_BANK: decodeURIComponent(options.bank ?? "fixture-bank"),
           OVERSEER_HINDSIGHT_MCP_URL: endpoint,
           OVERSEER_HINDSIGHT_TOKEN: "fixture-token",
           OVERSEER_T3_CREDENTIAL: join(home, "missing-t3.json"),
@@ -951,6 +953,7 @@ test.each([
   ["obsidian", "obsidian_read_note", 2],
   ["google-drive", "drive_doc_modified_time", 0],
   ["google-drive", "drive_doc_modified_time", 2],
+  ["sky-cua", "sky_cua_observe", 2],
 ] as const)(
   "startup skips queued answers after %s read with %s and cursor at %i",
   async (source, toolName, cursor) => {

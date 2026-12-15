@@ -19,6 +19,7 @@ import { Ledger } from "./ledger.ts";
 import { LEARNING_EXECUTOR, learningExecutor } from "./learning-executor.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { currentOwner } from "./routine-transcripts.ts";
+import { hindsightProfile } from "./hindsight-profile.ts";
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
@@ -91,10 +92,16 @@ function bearerMatches(request: Request, expected: string): boolean {
 }
 
 /** Applies `~/.overseer/daemon.env` under any variable the environment already sets. */
-async function loadDaemonEnv(): Promise<void> {
+async function loadDaemonEnv(): Promise<NodeJS.ProcessEnv> {
+  const memory: NodeJS.ProcessEnv = {};
   try {
     const values = parseEnv(await readFile(join(homedir(), ".overseer", "daemon.env"), "utf8"));
     for (const [name, value] of Object.entries(values)) {
+      // Keep profile-specific grants out of process.env and any child processes.
+      if (name.startsWith("OVERSEER_HINDSIGHT_")) {
+        memory[name] = value;
+        continue;
+      }
       // Finder supplies a minimal PATH; allow a configured PATH to locate daemon tools.
       if (value !== undefined && (name === "PATH" || process.env[name] === undefined))
         process.env[name] = value;
@@ -102,6 +109,7 @@ async function loadDaemonEnv(): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  return memory;
 }
 
 export async function runDaemon(args: string[]): Promise<void> {
@@ -136,7 +144,7 @@ export async function runDaemon(args: string[]): Promise<void> {
     process.stdin.once("error", stop);
     process.stdin.resume();
   }
-  if (desktopOwned || signIn) await loadDaemonEnv();
+  const installedMemory = desktopOwned || signIn ? await loadDaemonEnv() : {};
   if (signIn) {
     await import("./t3-sign-in.ts");
     return;
@@ -160,6 +168,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       listener,
       enrollmentQr,
       desktopOwned && process.platform === "darwin",
+      installedMemory,
       desktopInstance,
     );
   } catch (error) {
@@ -172,6 +181,7 @@ async function startDaemon(
   listener: ReturnType<typeof reserveControlListener>,
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
+  installedMemory: NodeJS.ProcessEnv,
   desktopInstance?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
@@ -289,6 +299,10 @@ async function startDaemon(
   }
 
   const ledgerPath = await overseerLedgerPath(process.env, macAppOwned);
+  const memoryProfile =
+    process.platform === "darwin"
+      ? hindsightProfile(ledgerPath, macAppOwned ? desktopInstance : undefined)
+      : "development";
   const operatorWorkspace =
     process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
   const t3Operators = new LazyT3OperatorManager({
@@ -311,8 +325,11 @@ async function startDaemon(
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
-  const hindsight = configureHindsight(ledger.database, process.env, (message) =>
-    console.error("Hindsight configuration", message),
+  const hindsight = configureHindsight(
+    ledger.database,
+    memoryProfile === "production" ? installedMemory : process.env,
+    (message) => console.error("Hindsight configuration", message),
+    memoryProfile,
   );
   const codingTarget = codingWorkerTarget(process.env, () =>
     console.error(
