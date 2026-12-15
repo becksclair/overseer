@@ -22,6 +22,7 @@ const blockedCommandId = "android-lifecycle-blocked-command";
 const repositoryRoot = `${import.meta.dir}/..`;
 const androidProject = `${repositoryRoot}/apps/android/android`;
 const ledger = new Ledger(":memory:");
+ledger.operatorDriver = "t3";
 const backendGenerations = new Map<string, { contentItems: number }>();
 let explicitResumeSessionId: string | undefined;
 let explicitResumeEpoch: number | undefined;
@@ -64,7 +65,7 @@ for (const sessionId of [sessionA, sessionB, blockedSession]) {
   backendGenerations.set(initial.opencodeSessionId, { contentItems: 0 });
   ledger.startSessionConnection(sessionId, "openai", "android", DEFAULT_VOICE_SETTINGS, deviceId);
   // Each session's thread exists, as it does after its first task.
-  ledger.bindOperatorThread(initial);
+  if (!ledger.bindOperatorThread(initial)) throw new Error("Cannot seed the T3 fixture thread");
 }
 const blockedEpoch = ledger
   .sessionCatalogPage(deviceId, { limit: 50 })

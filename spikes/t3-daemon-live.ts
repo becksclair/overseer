@@ -49,6 +49,7 @@ const runtime = await createOperatorRuntime({
     closeAll() {},
   },
 });
+runtime.ledger.operatorDriver = "t3";
 const base = `http://127.0.0.1:${runtime.port}`;
 const headers = { "content-type": "application/json", "x-client-id": "live-desktop" };
 

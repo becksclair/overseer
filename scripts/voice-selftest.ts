@@ -532,6 +532,7 @@ async function main() {
         cwd: projectRoot,
         env: {
           ...process.env,
+          OVERSEER_OPERATOR_DRIVER: process.env.OVERSEER_OPERATOR_DRIVER ?? "t3",
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
