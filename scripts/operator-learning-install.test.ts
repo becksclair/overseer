@@ -339,3 +339,157 @@ test("a scheduled review that opened its instructions before reinstall keeps its
     await running.close();
   }
 });
+
+async function runSource(script: string, args: string[], env: Record<string, string | undefined>) {
+  const cleanEnv: Record<string, string> = { PATH: process.env.PATH ?? "" };
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) cleanEnv[key] = value;
+  }
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, script), ...args], {
+    env: cleanEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+test("source history CLI isolates workspace, ledger, and checkpoint with no T3 credential access", async () => {
+  const home = join(directory, "home");
+  const prodWorkspace = join(home, ".overseer", "operator");
+  const prodDb = join(home, "projects", "overseer", ".overseer", "overseer.sqlite");
+  const profileRoot = join(directory, "profiles");
+  const isolatedRoot = join(profileRoot, "dev-hist");
+  const isolatedDb = join(isolatedRoot, "ledger.sqlite");
+  await mkdir(join(home, "projects", "overseer", ".overseer"), { recursive: true });
+  await mkdir(isolatedRoot, { recursive: true });
+
+  // Seed production ledger AND isolated ledger; put a live T3 fixture credential in ambient env.
+  const prodSeed = seedCompletedTask();
+  await Bun.write(prodDb, await Bun.file(prodSeed).bytes());
+  await rm(prodSeed, { force: true });
+  const localStepDb = seedCompletedTask([
+    {
+      eventId: "t3:tool:settled:progress",
+      payload: {
+        message: "Play music",
+        itemId: "tool",
+        item: { type: "dynamic_tool", local: true, status: "completed", tool: "music.play" },
+      },
+    },
+  ]);
+  await Bun.write(isolatedDb, await Bun.file(localStepDb).bytes());
+
+  const ambientEnv = {
+    HOME: home,
+    OVERSEER_DATABASE: prodDb,
+    OVERSEER_T3_WORKSPACE: prodWorkspace,
+    OVERSEER_LEARNING_STATE: join(prodWorkspace, ".overseer-learning", "reviewed.sqlite"),
+    OVERSEER_T3_CREDENTIAL: credentialPath,
+  };
+
+  // Even without --local and with T3 credentials + production env set, source history stays
+  // isolated and local-only (zero T3 calls, zero production checkpoint/workspace writes).
+  const next = await runSource(
+    "operator-learning-history.ts",
+    ["next", "--profile", "dev-hist", "--profile-root", profileRoot],
+    ambientEnv,
+  );
+  expect(next.exitCode).toBe(0);
+  expect(JSON.parse(next.stdout)).toMatchObject({
+    sourceRef,
+    status: "completed",
+    actions: [{ kind: "dynamic_tool", status: "completed", tool: "music.play" }],
+  });
+  expect(calls).toEqual([]);
+  expect(existsSync(prodWorkspace)).toBe(false);
+  expect(existsSync(join(isolatedRoot, "workspace", ".overseer-learning", "reviewed.sqlite"))).toBe(
+    true,
+  );
+
+  // Refuses explicit production database without --production-owner.
+  const refusedProdDb = await runSource(
+    "operator-learning-history.ts",
+    ["next", "--database", prodDb, "--profile", "dev-hist", "--profile-root", profileRoot],
+    ambientEnv,
+  );
+  expect(refusedProdDb.exitCode).toBe(1);
+  expect(refusedProdDb.stderr).toStartWith("isolation_violation: ");
+
+  // Explicit --production-owner allows reading production evidence and T3 activity.
+  const owned = await runSource(
+    "operator-learning-history.ts",
+    ["next", "--production-owner"],
+    ambientEnv,
+  );
+  expect(owned.exitCode).toBe(0);
+  expect(JSON.parse(owned.stdout)).toMatchObject({ sourceRef });
+  expect(calls).toEqual(["t3_thread_read"]);
+});
+
+test("source install CLI isolates by default and preserves user-owned skill edits on explicit production reinstall", async () => {
+  const home = join(directory, "home");
+  const prodWorkspace = join(home, ".overseer", "operator");
+  const prodDb = join(home, "projects", "overseer", ".overseer", "overseer.sqlite");
+  const profileRoot = join(directory, "profiles");
+  await mkdir(join(home, "projects", "overseer", ".overseer"), { recursive: true });
+  await mkdir(join(prodWorkspace, ".agents", "skills", "kate-learn"), { recursive: true });
+  await writeFile(
+    join(prodWorkspace, ".agents/skills/kate-learn/SKILL.md"),
+    "Owner edited skill\n",
+  );
+
+  const ambientEnv = {
+    HOME: home,
+    OVERSEER_T3_WORKSPACE: prodWorkspace,
+    OVERSEER_DATABASE: prodDb,
+  };
+
+  // Without --production-owner, --workspace and production --database are refused.
+  expect(
+    (
+      await runSource(
+        "operator-learning-install.ts",
+        ["--workspace", prodWorkspace, "--database", prodDb],
+        ambientEnv,
+      )
+    ).exitCode,
+  ).toBe(1);
+  expect(
+    (
+      await runSource(
+        "operator-learning-install.ts",
+        ["--database", prodDb, "--profile", "dev-inst", "--profile-root", profileRoot],
+        ambientEnv,
+      )
+    ).exitCode,
+  ).toBe(1);
+
+  // Default isolated install writes only inside the isolated profile, leaving production untouched.
+  const isolated = await runSource(
+    "operator-learning-install.ts",
+    ["--profile", "dev-inst", "--profile-root", profileRoot],
+    ambientEnv,
+  );
+  expect(isolated.exitCode).toBe(0);
+  expect(
+    existsSync(join(profileRoot, "dev-inst", "workspace", ".overseer-learning", "history.js")),
+  ).toBe(true);
+  expect(existsSync(join(prodWorkspace, ".overseer-learning"))).toBe(false);
+
+  // Explicit --production-owner reinstall keeps existing paths and preserves user-owned skill edits.
+  const owned = await runSource(
+    "operator-learning-install.ts",
+    ["--production-owner", "--workspace", prodWorkspace, "--database", prodDb],
+    ambientEnv,
+  );
+  expect(owned.exitCode).toBe(0);
+  expect(existsSync(join(prodWorkspace, ".overseer-learning", "skill.js"))).toBe(true);
+  expect(await Bun.file(join(prodWorkspace, ".agents/skills/kate-learn/SKILL.md")).text()).toBe(
+    "Owner edited skill\n",
+  );
+});

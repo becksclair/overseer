@@ -1,4 +1,4 @@
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -28,6 +28,7 @@ import {
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const POSITIVE_INT = /^[1-9]\d*$/;
+const MACOS_SYSTEM_LINKS = new Set(["/var", "/tmp", "/etc"]);
 const MAINTENANCE_COMMANDS = new Set([
   "list",
   "archived",
@@ -39,12 +40,23 @@ const MAINTENANCE_COMMANDS = new Set([
   "rollback",
 ]);
 
-export const USAGE = `Usage:
-  Scheduled review commands (unchanged):
-    bun scripts/operator-learning-skill.ts read <name>
-    bun scripts/operator-learning-skill.ts write <name> <file> --expect <sha256|absent>
+/** Baked into owner-deployed bundles by `operator-learning-install.ts`; absent when run from source. */
+export type InstalledLearningPaths = Readonly<{
+  workspace: string;
+  ledgerPath: string;
+  statePath: string;
+}>;
 
-  Maintenance commands (isolated profile by default; add --production-owner for production):
+export const INSTALLED_LEARNING_KEY = Symbol.for("overseer.installedLearning");
+
+export function installedLearningPaths(): InstalledLearningPaths | undefined {
+  return (globalThis as Record<symbol, InstalledLearningPaths | undefined>)[INSTALLED_LEARNING_KEY];
+}
+
+export const USAGE = `Usage:
+  Skill commands (isolated profile by default from source; add --production-owner for production):
+    bun scripts/operator-learning-skill.ts read <name> [scope]
+    bun scripts/operator-learning-skill.ts write <name> <file> --expect <sha256|absent> [scope]
     bun scripts/operator-learning-skill.ts list [scope]
     bun scripts/operator-learning-skill.ts archived [scope]
     bun scripts/operator-learning-skill.ts inspect <name> [scope]
@@ -59,47 +71,74 @@ export const USAGE = `Usage:
     --profile-root <abs-dir> Base directory for isolated profiles (default: ~/.overseer/learning-profiles)
     --production-owner       Explicit owner operation on the production operator workspace`;
 
-type MaintenanceOptions = {
-  expect?: string;
-  previous: boolean;
-  revision?: number;
-  sha256?: string;
+export type CliScopeOptions = {
   profile?: string;
   profileRoot?: string;
   productionOwner: boolean;
 };
 
-function parseMaintenanceArgs(args: string[]): {
-  positionals: string[];
-  options: MaintenanceOptions;
-} {
-  const positionals: string[] = [];
-  const options: MaintenanceOptions = { previous: false, productionOwner: false };
+type ParsedSkillArgs = CliScopeOptions & {
+  expect?: string;
+  previous: boolean;
+  revision?: number;
+  sha256?: string;
+};
 
-  const takeValue = (flag: string, index: number): string => {
-    const value = args[index + 1];
-    if (value === undefined || value.startsWith("--"))
-      throw new Error(`Missing value for ${flag}\n\n${USAGE}`);
-    return value;
-  };
+function takeFlagValue(args: string[], flag: string, index: number, usage = USAGE): string {
+  const value = args[index + 1];
+  if (value === undefined || value.startsWith("--"))
+    throw new Error(`Missing value for ${flag}\n\n${usage}`);
+  return value;
+}
 
+/** Extract shared scope flags (`--profile`, `--profile-root`, `--production-owner`), leaving other args intact. */
+export function extractScopeFlags(
+  args: string[],
+  usage = USAGE,
+): { rest: string[]; scope: CliScopeOptions } {
+  const rest: string[] = [];
+  const scope: CliScopeOptions = { productionOwner: false };
   for (let index = 0; index < args.length; index++) {
     const token = args[index]!;
+    if (token === "--production-owner") {
+      scope.productionOwner = true;
+    } else if (token === "--profile") {
+      if (scope.profile !== undefined) throw new Error("Duplicate --profile flag");
+      scope.profile = takeFlagValue(args, token, index, usage);
+      index++;
+    } else if (token === "--profile-root") {
+      if (scope.profileRoot !== undefined) throw new Error("Duplicate --profile-root flag");
+      scope.profileRoot = takeFlagValue(args, token, index, usage);
+      index++;
+    } else {
+      rest.push(token);
+    }
+  }
+  return { rest, scope };
+}
+
+function parseSkillArgs(
+  args: string[],
+  { allowAbsentExpect = false } = {},
+): { positionals: string[]; options: ParsedSkillArgs } {
+  const { rest, scope } = extractScopeFlags(args);
+  const positionals: string[] = [];
+  const options: ParsedSkillArgs = { ...scope, previous: false };
+
+  for (let index = 0; index < rest.length; index++) {
+    const token = rest[index]!;
     if (!token.startsWith("--")) {
       positionals.push(token);
       continue;
     }
     switch (token) {
-      case "--production-owner":
-        options.productionOwner = true;
-        break;
       case "--previous":
         options.previous = true;
         break;
       case "--expect": {
         if (options.expect !== undefined) throw new Error("Duplicate --expect flag");
-        const value = takeValue(token, index);
-        if (!SHA256_HEX.test(value))
+        const value = takeFlagValue(rest, token, index);
+        if (!(allowAbsentExpect && value === "absent") && !SHA256_HEX.test(value))
           throw new Error("--expect must be a 64-character lowercase hex sha256");
         options.expect = value;
         index++;
@@ -107,7 +146,7 @@ function parseMaintenanceArgs(args: string[]): {
       }
       case "--revision": {
         if (options.revision !== undefined) throw new Error("Duplicate --revision flag");
-        const value = takeValue(token, index);
+        const value = takeFlagValue(rest, token, index);
         if (!POSITIVE_INT.test(value)) throw new Error("--revision must be a positive integer");
         const parsed = Number(value);
         if (!Number.isSafeInteger(parsed)) throw new Error("--revision must be a safe integer");
@@ -117,22 +156,10 @@ function parseMaintenanceArgs(args: string[]): {
       }
       case "--sha256": {
         if (options.sha256 !== undefined) throw new Error("Duplicate --sha256 flag");
-        const value = takeValue(token, index);
+        const value = takeFlagValue(rest, token, index);
         if (!SHA256_HEX.test(value))
           throw new Error("--sha256 must be a 64-character lowercase hex digest");
         options.sha256 = value;
-        index++;
-        break;
-      }
-      case "--profile": {
-        if (options.profile !== undefined) throw new Error("Duplicate --profile flag");
-        options.profile = takeValue(token, index);
-        index++;
-        break;
-      }
-      case "--profile-root": {
-        if (options.profileRoot !== undefined) throw new Error("Duplicate --profile-root flag");
-        options.profileRoot = takeValue(token, index);
         index++;
         break;
       }
@@ -143,7 +170,7 @@ function parseMaintenanceArgs(args: string[]): {
   return { positionals, options };
 }
 
-function resolveRevisionTarget(options: MaintenanceOptions): SkillRevisionTarget {
+function resolveRevisionTarget(options: ParsedSkillArgs): SkillRevisionTarget {
   const count =
     Number(options.previous) +
     Number(options.revision !== undefined) +
@@ -154,7 +181,7 @@ function resolveRevisionTarget(options: MaintenanceOptions): SkillRevisionTarget
   return "previous";
 }
 
-function assertNoRevisionSelectors(command: string, options: MaintenanceOptions): void {
+function assertNoRevisionSelectors(command: string, options: ParsedSkillArgs): void {
   if (options.previous || options.revision !== undefined || options.sha256 !== undefined)
     throw new Error(`Revision selectors are not valid for ${command}`);
 }
@@ -166,10 +193,8 @@ async function statOrNull(path: string) {
   });
 }
 
-const MACOS_SYSTEM_LINKS = new Set(["/var", "/tmp", "/etc"]);
-
 /** Reject symlinked workspace paths or symlinked ancestor segments (allowing only macOS root links). */
-async function assertNoWorkspaceSymlinkAlias(workspace: string): Promise<boolean> {
+export async function assertNoWorkspaceSymlinkAlias(workspace: string): Promise<boolean> {
   const resolvedWorkspace = resolve(workspace);
   const parts = resolvedWorkspace.split("/").filter(Boolean);
   let cursor = "/";
@@ -194,51 +219,110 @@ async function assertNoWorkspaceSymlinkAlias(workspace: string): Promise<boolean
   return true;
 }
 
-function resolveMaintenanceLibrary(
-  options: MaintenanceOptions,
-  env: NodeJS.ProcessEnv,
-  homeDirectory: string,
-): LearningLibrary {
-  if (options.productionOwner) {
-    if (options.profile !== undefined && options.profile !== PRODUCTION_LEARNING_PROFILE) {
+export type ResolvedCliScope = {
+  profile: string;
+  isolated: boolean;
+  installed: boolean;
+  allowT3: boolean;
+  workspace: string;
+  ledgerPath: string;
+  statePath: string;
+};
+
+/**
+ * Resolve trusted learning CLI paths.
+ *
+ * Owner-deployed bundles (baked by `operator-learning-install.ts`) keep their baked paths and T3
+ * reader authority when `allowInstalled` is true and no explicit isolated profile flags are passed.
+ * Source/dev/test invocations always isolate via `resolveLearningLibrary({ productionOwner: false })`
+ * with no production fallback or T3 access unless `--production-owner` is passed explicitly.
+ */
+export function resolveCliScope(
+  scope: CliScopeOptions,
+  {
+    env = process.env,
+    homeDirectory = homedir(),
+    runtimeLedgerPath,
+    allowInstalled = false,
+  }: {
+    env?: NodeJS.ProcessEnv;
+    homeDirectory?: string;
+    runtimeLedgerPath?: string;
+    allowInstalled?: boolean;
+  } = {},
+): ResolvedCliScope {
+  const baked = allowInstalled ? installedLearningPaths() : undefined;
+  const hasExplicitProfile =
+    scope.profile !== undefined || scope.profileRoot !== undefined || scope.productionOwner;
+
+  if (baked && !hasExplicitProfile) {
+    return {
+      profile: PRODUCTION_LEARNING_PROFILE,
+      isolated: false,
+      installed: true,
+      allowT3: true,
+      workspace: resolve(env.OVERSEER_T3_WORKSPACE || baked.workspace),
+      ledgerPath: resolve(runtimeLedgerPath ?? (env.OVERSEER_DATABASE || baked.ledgerPath)),
+      statePath: resolve(env.OVERSEER_LEARNING_STATE || baked.statePath),
+    };
+  }
+
+  let library: LearningLibrary;
+  if (scope.productionOwner) {
+    if (scope.profile !== undefined && scope.profile !== PRODUCTION_LEARNING_PROFILE) {
       throw new LearningProfileError(
         "--production-owner cannot be combined with a non-production --profile",
         "invalid_profile",
       );
     }
-    if (options.profileRoot !== undefined) {
+    if (scope.profileRoot !== undefined) {
       throw new LearningProfileError(
         "--production-owner cannot be combined with --profile-root",
         "invalid_profile",
       );
     }
-    return resolveLearningLibrary({
+    library = resolveLearningLibrary({
       env,
       productionOwner: true,
       profile: PRODUCTION_LEARNING_PROFILE,
+      ...(runtimeLedgerPath !== undefined ? { runtimeLedgerPath } : {}),
+      homeDirectory,
+    });
+  } else {
+    library = resolveLearningLibrary({
+      env,
+      productionOwner: false,
+      ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
+      ...(scope.profileRoot !== undefined ? { profileRoot: scope.profileRoot } : {}),
+      ...(runtimeLedgerPath !== undefined ? { runtimeLedgerPath } : {}),
       homeDirectory,
     });
   }
-  return resolveLearningLibrary({
-    env,
-    productionOwner: false,
-    ...(options.profile !== undefined ? { profile: options.profile } : {}),
-    ...(options.profileRoot !== undefined ? { profileRoot: options.profileRoot } : {}),
-    homeDirectory,
-  });
-}
 
-function scopeSummary(library: LearningLibrary) {
+  if (!library.enabled) {
+    throw new LearningProfileError(library.disabledReason, "isolation_violation");
+  }
+
   return {
     profile: library.profile,
     isolated: library.isolated,
+    installed: false,
+    allowT3: !library.isolated && scope.productionOwner,
     workspace: library.workspace,
+    ledgerPath: library.ledgerPath,
+    statePath: library.statePath,
   };
 }
 
+export function formatCliError(error: unknown): string {
+  if (error instanceof SkillWriteError || error instanceof LearningProfileError)
+    return `${error.code}: ${error.message}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
- * Execute one operator-learning-skill CLI invocation and return its structured output (or `help`
- * text). Exported for deterministic offline testing.
+ * Execute one operator-learning-skill CLI invocation and return its output text. Exported for
+ * deterministic offline testing.
  */
 export async function runSkillCli(
   argv: string[],
@@ -251,17 +335,33 @@ export async function runSkillCli(
   if (!command || command === "--help" || command === "-h" || command === "help")
     return { text: USAGE };
 
-  // Preserve exact scheduled-review CLI behavior for `read` and `write`.
   if (command === "read" || command === "write") {
-    const [name, file, flag, expected, ...extra] = rest;
-    const workspace = env.OVERSEER_T3_WORKSPACE ?? join(homeDirectory, ".overseer", "operator");
-    if (command === "read" && name && file === undefined)
-      return { text: JSON.stringify(await readSkill(workspace, name)) };
-    if (command !== "write" || !name || !file || flag !== "--expect" || !expected || extra.length)
+    const { positionals, options } = parseSkillArgs(rest, { allowAbsentExpect: true });
+    assertNoRevisionSelectors(command, options);
+    const resolved = resolveCliScope(options, {
+      env,
+      homeDirectory,
+      allowInstalled: true,
+    });
+    const workspaceExists = await assertNoWorkspaceSymlinkAlias(resolved.workspace);
+
+    if (command === "read") {
+      const [name] = positionals;
+      if (!name || positionals.length !== 1 || options.expect !== undefined)
+        throw new Error("Usage: skill read <name> | write <name> <file> --expect <sha256|absent>");
+      assertValidSkillName(name);
+      if (!workspaceExists)
+        return { text: JSON.stringify({ name, sha256: null, learned: false, content: null }) };
+      return { text: JSON.stringify(await readSkill(resolved.workspace, name)) };
+    }
+
+    const [name, file] = positionals;
+    if (!name || !file || positionals.length !== 2 || !options.expect)
       throw new Error("Usage: skill read <name> | write <name> <file> --expect <sha256|absent>");
+    if (!workspaceExists) await mkdir(resolved.workspace, { recursive: true, mode: 0o700 });
     return {
       text: JSON.stringify(
-        await writeSkill(workspace, name, await readFile(file, "utf8"), expected),
+        await writeSkill(resolved.workspace, name, await readFile(file, "utf8"), options.expect),
       ),
     };
   }
@@ -269,24 +369,28 @@ export async function runSkillCli(
   if (!MAINTENANCE_COMMANDS.has(command))
     throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
 
-  const { positionals, options } = parseMaintenanceArgs(rest);
-  const library = resolveMaintenanceLibrary(options, env, homeDirectory);
-  const workspaceExists = await assertNoWorkspaceSymlinkAlias(library.workspace);
-  const scope = scopeSummary(library);
+  const { positionals, options } = parseSkillArgs(rest);
+  const resolved = resolveCliScope(options, { env, homeDirectory });
+  const workspaceExists = await assertNoWorkspaceSymlinkAlias(resolved.workspace);
+  const scope = {
+    profile: resolved.profile,
+    isolated: resolved.isolated,
+    workspace: resolved.workspace,
+  };
 
   switch (command) {
     case "list": {
       if (positionals.length || options.expect !== undefined)
         throw new Error("Usage: bun scripts/operator-learning-skill.ts list [scope]");
       assertNoRevisionSelectors(command, options);
-      const skills = workspaceExists ? await listSkills(library.workspace) : [];
+      const skills = workspaceExists ? await listSkills(resolved.workspace) : [];
       return { text: JSON.stringify({ ...scope, skills }) };
     }
     case "archived": {
       if (positionals.length || options.expect !== undefined)
         throw new Error("Usage: bun scripts/operator-learning-skill.ts archived [scope]");
       assertNoRevisionSelectors(command, options);
-      const archived = workspaceExists ? await listArchivedSkills(library.workspace) : [];
+      const archived = workspaceExists ? await listArchivedSkills(resolved.workspace) : [];
       return { text: JSON.stringify({ ...scope, archived }) };
     }
     case "inspect": {
@@ -312,8 +416,8 @@ export async function runSkillCli(
         };
       }
       const [skill, protection] = await Promise.all([
-        readSkill(library.workspace, name),
-        checkSkillProtection(library.workspace, name),
+        readSkill(resolved.workspace, name),
+        checkSkillProtection(resolved.workspace, name),
       ]);
       return { text: JSON.stringify({ ...scope, skill, protection }) };
     }
@@ -330,7 +434,7 @@ export async function runSkillCli(
       if (!workspaceExists)
         throw new SkillWriteError(`${name} is not in the active skill catalog`, "not_found");
       const result = await archiveSkill(
-        library.workspace,
+        resolved.workspace,
         name,
         options.expect !== undefined ? { expected: options.expect } : undefined,
       );
@@ -349,7 +453,7 @@ export async function runSkillCli(
       if (!workspaceExists)
         throw new SkillWriteError(`${name} is not in .overseer-skill-archive`, "not_found");
       const result = await restoreSkill(
-        library.workspace,
+        resolved.workspace,
         name,
         options.expect !== undefined ? { expected: options.expect } : undefined,
       );
@@ -361,7 +465,7 @@ export async function runSkillCli(
         throw new Error("Usage: bun scripts/operator-learning-skill.ts revisions <name> [scope]");
       assertNoRevisionSelectors(command, options);
       assertValidSkillName(name);
-      const revisions = workspaceExists ? await listSkillRevisions(library.workspace, name) : [];
+      const revisions = workspaceExists ? await listSkillRevisions(resolved.workspace, name) : [];
       return { text: JSON.stringify({ ...scope, name, revisions }) };
     }
     case "revision": {
@@ -374,7 +478,7 @@ export async function runSkillCli(
       const target = resolveRevisionTarget(options);
       if (!workspaceExists)
         throw new SkillWriteError(`No recorded revisions exist for ${name}`, "not_found");
-      const record = await readSkillRevision(library.workspace, name, target);
+      const record = await readSkillRevision(resolved.workspace, name, target);
       return { text: JSON.stringify({ ...scope, ...record }) };
     }
     case "rollback": {
@@ -389,7 +493,7 @@ export async function runSkillCli(
         throw new SkillWriteError(`${name} is a bundled skill; leave it to its owner`, "protected");
       if (!workspaceExists)
         throw new SkillWriteError(`${name} is not in the active skill catalog`, "not_found");
-      const result = await rollbackSkill(library.workspace, name, {
+      const result = await rollbackSkill(resolved.workspace, name, {
         expected: options.expect,
         target,
       });
@@ -405,8 +509,6 @@ if (import.meta.main)
       console.log(text);
     })
     .catch((error: unknown) => {
-      if (error instanceof SkillWriteError || error instanceof LearningProfileError)
-        console.error(`${error.code}: ${error.message}`);
-      else console.error(error instanceof Error ? error.message : String(error));
+      console.error(formatCliError(error));
       process.exit(1);
     });

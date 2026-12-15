@@ -271,37 +271,71 @@ test("explicit --production-owner protects human/bundled skills and rejects syml
   expect(aliased.stderr).toStartWith("isolation_violation: ");
 });
 
-test("preserves existing scheduled read/write CLI behavior and validates maintenance arguments", async () => {
-  const root = tempDir("overseer-sched-");
-  const workspace = join(root, "workspace");
-  mkdirSync(workspace, { recursive: true });
-  const draft = join(root, "draft.md");
-  writeFileSync(draft, learned("sched-skill", "Scheduled step"));
+test("source read/write isolate by default, require --production-owner for production, and validate arguments", async () => {
+  const home = tempDir("overseer-home-");
+  const prodWorkspace = join(home, ".overseer", "operator");
+  mkdirSync(prodWorkspace, { recursive: true });
+  await writeSkill(prodWorkspace, "prod-skill", learned("prod-skill", "Prod step"), "absent");
 
-  const written = await runCli(["write", "sched-skill", draft, "--expect", "absent"], {
-    HOME: root,
-    OVERSEER_T3_WORKSPACE: workspace,
-  });
+  const profileRoot = tempDir("overseer-profiles-");
+  const draft = join(profileRoot, "draft.md");
+  writeFileSync(draft, learned("dev-skill", "Isolated step"));
+  const ambientEnv = {
+    HOME: home,
+    OVERSEER_T3_WORKSPACE: prodWorkspace,
+    OVERSEER_LEARNING_STATE: join(prodWorkspace, ".overseer-learning", "reviewed.sqlite"),
+  };
+
+  // Source read/write ignore ambient production env and stay inside the isolated profile.
+  const prodReadIsolated = await runCli(
+    ["read", "prod-skill", "--profile", "dev-rw", "--profile-root", profileRoot],
+    ambientEnv,
+  );
+  expect(prodReadIsolated.exitCode).toBe(0);
+  expect(JSON.parse(prodReadIsolated.stdout)).toMatchObject({ sha256: null, content: null });
+
+  const written = await runCli(
+    [
+      "write",
+      "dev-skill",
+      draft,
+      "--expect",
+      "absent",
+      "--profile",
+      "dev-rw",
+      "--profile-root",
+      profileRoot,
+    ],
+    ambientEnv,
+  );
   expect(written.exitCode).toBe(0);
   const { sha256 } = JSON.parse(written.stdout);
+  expect(existsSync(join(prodWorkspace, ".agents/skills/dev-skill"))).toBe(false);
+  expect(
+    existsSync(join(profileRoot, "dev-rw", "workspace", ".agents/skills/dev-skill/SKILL.md")),
+  ).toBe(true);
 
-  const read = await runCli(["read", "sched-skill"], {
-    HOME: root,
-    OVERSEER_T3_WORKSPACE: workspace,
-  });
-  expect(read.exitCode).toBe(0);
-  expect(JSON.parse(read.stdout)).toMatchObject({ name: "sched-skill", sha256, learned: true });
+  const readBack = await runCli(
+    ["read", "dev-skill", "--profile", "dev-rw", "--profile-root", profileRoot],
+    ambientEnv,
+  );
+  expect(readBack.exitCode).toBe(0);
+  expect(JSON.parse(readBack.stdout)).toMatchObject({ name: "dev-skill", sha256, learned: true });
+
+  // Explicit --production-owner reads the production workspace.
+  const prodReadOwned = await runCli(["read", "prod-skill", "--production-owner"], ambientEnv);
+  expect(prodReadOwned.exitCode).toBe(0);
+  expect(JSON.parse(prodReadOwned.stdout)).toMatchObject({ name: "prod-skill", learned: true });
 
   // Invalid maintenance arguments fail cleanly.
-  const profileRoot = tempDir("overseer-profiles-");
   for (const badArgs of [
-    ["rollback", "sched-skill", "--profile-root", profileRoot], // missing --expect
-    ["revision", "sched-skill", "--previous", "--revision", "1", "--profile-root", profileRoot], // mutually exclusive
-    ["revision", "sched-skill", "--revision", "0", "--profile-root", profileRoot], // non-positive
-    ["archive", "sched-skill", "--expect", "not-hex", "--profile-root", profileRoot], // malformed digest
+    ["rollback", "dev-skill", "--profile-root", profileRoot], // missing --expect
+    ["revision", "dev-skill", "--previous", "--revision", "1", "--profile-root", profileRoot], // mutually exclusive
+    ["revision", "dev-skill", "--revision", "0", "--profile-root", profileRoot], // non-positive
+    ["archive", "dev-skill", "--expect", "not-hex", "--profile-root", profileRoot], // malformed digest
     ["list", "--unknown-flag", "--profile-root", profileRoot],
   ]) {
-    const failed = await runCli(badArgs, { HOME: root });
+    const failed = await runCli(badArgs, { HOME: home });
     expect(failed.exitCode).toBe(1);
     expect(failed.stderr.length).toBeGreaterThan(0);
   }

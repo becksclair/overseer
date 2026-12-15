@@ -247,7 +247,9 @@ test("a writer waits out another write, and a writer that died holding the lock 
 });
 
 test("two writer processes that read the same digest produce exactly one write", async () => {
-  const root = workspace();
+  const profileRoot = workspace();
+  const root = join(profileRoot, "concurrent-test", "workspace");
+  mkdirSync(root, { recursive: true });
   const { sha256 } = await writeSkill(root, "queue-music", skill("queue-music", "Base"), "absent");
   for (const expected of [sha256, "absent"]) {
     const name = expected === "absent" ? "new-skill" : "queue-music";
@@ -267,8 +269,12 @@ test("two writer processes that read the same digest produce exactly one write",
             file,
             "--expect",
             expected,
+            "--profile",
+            "concurrent-test",
+            "--profile-root",
+            profileRoot,
           ],
-          { env: { ...process.env, OVERSEER_T3_WORKSPACE: root }, stdout: "pipe", stderr: "pipe" },
+          { env: { ...process.env }, stdout: "pipe", stderr: "pipe" },
         );
         return { file, code: await child.exited, stderr: await new Response(child.stderr).text() };
       }),
