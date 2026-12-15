@@ -7,32 +7,37 @@ import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
 
-type Action = Extract<SkyDesktopResult, { kind: "action" }>;
+/** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
+const milestones = new Map([
+  ["app_window", "The app has a window open."],
+  ["window_closed", "A window closed."],
+  ["text", "Text that was typed is in its field."],
+  ["value", "A control now has the value it was set to."],
+  ["state:toggle_on", "An option was switched."],
+  ["state:toggle_off", "An option was switched."],
+  ["state:selected", "An item is selected."],
+]);
 
-const proven = {
-  window_focused: "The window is in front.",
-  app_window: "The app has a window open.",
-  text: "The typed text is in the field.",
-  value: "The control's value matches the one that was set.",
-  state: "The control is in the expected state.",
-  window_closed: "The window is no longer open.",
-};
+/**
+ * What this readback proves about the task so far, if anything. The caller hears it, so it is
+ * fixed text that never repeats the screen or the input. A changed window alone proves nothing.
+ */
+function milestonesIn(result: SkyDesktopResult, repeating: boolean): string[] {
+  if (result.kind === "refused")
+    return result.code === "ActionRequiresPhysicalInput"
+      ? ["The window can't take input. Something may be in the way."]
+      : [];
+  if (result.kind !== "action") return [];
+  if (!result.completed) return ["One input could not be confirmed."];
 
-/** Spoken to the caller, so it is fixed text. It never repeats what the screen showed. */
-function progressText({ action, completed, effect, proof }: Action) {
-  if (proof?.kind === "window_closed")
-    return completed
-      ? proven.window_closed
-      : "The window is no longer open, but the last input is unconfirmed.";
-  if (effect === "verified" && proof) return proven[proof.kind];
-  if (!completed) return "The last input may not have gone through.";
-  if (effect === "changed") return "The window looks different, but the result is unconfirmed.";
-  if (effect === "unchanged") return "The window looks the same after the last input.";
-  if (action === "desktop_launch_app")
-    return "The app was asked to open, but no window is confirmed yet.";
-  if (action === "desktop_activate_window")
-    return "The window was asked to come forward, but that is unconfirmed.";
-  return "The last input was sent, but its effect is unconfirmed.";
+  const { effect, proof, observation } = result;
+  const holds = effect === "verified" || proof?.kind === "window_closed";
+  const fact = proof?.kind === "state" ? `state:${proof.observed}` : proof?.kind;
+  return [
+    repeating && "The same steps led back to the same screen.",
+    holds && fact && milestones.get(fact),
+    observation?.elements.some(({ role }) => role === "dialog") && "A dialog is open.",
+  ].filter((text) => typeof text === "string");
 }
 
 /**
@@ -107,9 +112,9 @@ export function bindDesktop(
     ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE)
     : native.tools;
   const repetition = watchRepetition();
+  const reported = new Set<string>();
   let observed = false;
   let count = 0;
-  let actions = 0;
   let applied = false;
   let supported = false;
   let refusal: string | undefined;
@@ -122,8 +127,10 @@ export function bindDesktop(
     if (!(await ready())) return false;
     const next = progress;
     progress = undefined;
-    if (next && run.dispatchable() && next.isCurrent())
-      options.progress(`${next.text} The task is still open.`);
+    if (next && run.dispatchable() && next.isCurrent()) {
+      reported.add(next.text);
+      options.progress(next.text);
+    }
     return true;
   };
   const id = run.id;
@@ -161,7 +168,6 @@ export function bindDesktop(
           ? operation
           : undefined;
       if (result.kind === "action") {
-        actions++;
         desktopTelemetry({
           kind: "action",
           id,
@@ -178,11 +184,6 @@ export function bindDesktop(
           operation,
           status: verified ? "verified" : view ? "ok" : "failed",
         });
-        if (actions === 1 || actions % 6 === 0)
-          progress = {
-            text: progressText(result),
-            isCurrent: () => !signal.aborted && isCurrent(),
-          };
       } else {
         desktopTelemetry({
           kind: "capture",
@@ -194,6 +195,8 @@ export function bindDesktop(
         });
       }
       const repeating = repetition.record(request, result);
+      const text = milestonesIn(result, repeating).find((fact) => !reported.has(fact));
+      if (text && !reading) progress = { text, isCurrent: () => !signal.aborted && isCurrent() };
       if (repeating)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
       // Overwrite the entire nested member so there is no second route to the bytes.
