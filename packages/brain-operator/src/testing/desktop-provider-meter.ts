@@ -16,6 +16,7 @@ type Receipt = {
   requested: Fields;
   served: Fields;
   status: "unavailable" | "completed" | "failed" | "cancelled";
+  nativeEnd?: "completed" | "incomplete" | "failed" | "error" | "truncated" | "cancelled" | null;
   durationMs: number | null;
   firstTokenMs: number | null;
   usage: {
@@ -122,17 +123,28 @@ function fields(data: Json): Fields {
 }
 
 // The transport already serialized and validated this JSON. Skip nested strings in place,
-// especially image data. Read just the three bounded strings and the top-level parallel flag.
-function outgoing(body: string) {
+// especially image data. Keep only model settings, tool count and the parallel flag.
+function outgoing(body: string, provider: Provider) {
   const data: Json = {};
+  let inputArray = false;
+  let effort: string | undefined;
+  let nested = "";
+  let toolCount: number | null = null;
   let parallelToolCalls: boolean | null = null;
   let depth = 0;
   let key = "";
   for (let i = 0; i < body.length; i++) {
     const c = body[i];
-    if (c === "{" || c === "[") depth++;
-    else if (c === "}" || c === "]") depth--;
-    else if (c === "," && depth === 1) key = "";
+    if (c === "{" || c === "[") {
+      if (depth === 1 && c === "[") {
+        if (key === "input") inputArray = true;
+        if (key === "tools") toolCount = 0;
+      }
+      if (depth === 2 && key === "tools" && c === "{" && toolCount !== null) toolCount++;
+      depth++;
+    } else if (c === "}" || c === "]") depth--;
+    else if (c === "," && depth === 1) key = nested = "";
+    else if (c === "," && depth === 2) nested = "";
     else if (c === ":" && depth === 1 && key === "parallel_tool_calls") {
       let start = i + 1;
       while (start < body.length && /\s/u.test(body[start]!)) start++;
@@ -150,6 +162,11 @@ function outgoing(body: string) {
         while (body[j] === "\\") j--;
         if ((i - j) % 2 === 1) break;
       }
+      if (depth === 2 && key === "reasoning") {
+        if (!nested) nested = body.slice(start + 1, Math.min(i, start + 32));
+        else if (nested === "effort")
+          effort = i - start < 160 ? JSON.parse(body.slice(start, i + 1)) : "other";
+      }
       if (depth !== 1) continue;
       if (!key) key = i - start < 32 ? body.slice(start + 1, i) : "skip";
       else if (key === "model" || key === "service_tier" || key === "reasoning_effort") {
@@ -158,7 +175,9 @@ function outgoing(body: string) {
     }
   }
   if (depth !== 0 || typeof data.model !== "string") throw unavailable();
-  return { requested: fields(data), parallelToolCalls };
+  const responses = provider === "openai" && inputArray;
+  if (responses) data.reasoning_effort = effort;
+  return { requested: fields(data), parallelToolCalls, responses, toolCount };
 }
 
 const text = (v: unknown) => typeof v === "string" && v.length > 0;
@@ -174,16 +193,22 @@ function hasToken(choice: unknown) {
 
 const count = (v: unknown) =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
-function usage(row: Receipt, data: Json) {
+function usage(row: Receipt, data: Json, responses = false) {
   const u = object(data.usage);
-  const inputTokens = count(u.prompt_tokens);
-  const outputTokens = count(u.completion_tokens);
+  const inputTokens = count(responses ? u.input_tokens : u.prompt_tokens);
+  const outputTokens = count(responses ? u.output_tokens : u.completion_tokens);
   if (inputTokens !== null && outputTokens !== null) {
     const cached = count(
-      object(u.prompt_tokens_details).cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens,
+      responses
+        ? object(u.input_tokens_details).cached_tokens
+        : (object(u.prompt_tokens_details).cached_tokens ??
+            u.prompt_cache_hit_tokens ??
+            u.cached_tokens),
     );
     const reasoning = count(
-      object(u.completion_tokens_details).reasoning_tokens ?? u.reasoning_tokens,
+      responses
+        ? object(u.output_tokens_details).reasoning_tokens
+        : (object(u.completion_tokens_details).reasoning_tokens ?? u.reasoning_tokens),
     );
     row.usage = {
       inputTokens,
@@ -199,6 +224,60 @@ function usage(row: Receipt, data: Json) {
   }
 }
 
+const nativeDeltas = new Set([
+  "response.output_text.delta",
+  "response.function_call_arguments.delta",
+  "response.refusal.delta",
+  "response.reasoning_text.delta",
+  "response.reasoning_summary_text.delta",
+]);
+
+// Only the terminal response can attest to the served settings. In particular,
+// response.created may echo the requested tier even when the final tier differs.
+function responseEvent(
+  row: Receipt,
+  event: Json,
+  elapsed: number,
+  tools?: ToolCapture,
+): Receipt["status"] | undefined {
+  const type = event.type;
+  if (typeof type !== "string") return;
+  if (row.firstTokenMs === null && nativeDeltas.has(type) && text(event.delta))
+    row.firstTokenMs = elapsed;
+  if (type === "error") {
+    row.nativeEnd = "error";
+    return "failed";
+  }
+  if (
+    type !== "response.completed" &&
+    type !== "response.incomplete" &&
+    type !== "response.failed" &&
+    type !== "response.cancelled"
+  ) {
+    tools?.event(type, event);
+    return;
+  }
+  const response = object(event.response);
+  const end = type.slice("response.".length) as NonNullable<Receipt["nativeEnd"]>;
+  row.nativeEnd = end;
+  if (
+    !event.response ||
+    typeof event.response !== "object" ||
+    Array.isArray(event.response) ||
+    (response.status != null && response.status !== end)
+  )
+    return "unavailable";
+  row.served = fields({
+    model: response.model,
+    service_tier: response.service_tier,
+    reasoning_effort: object(response.reasoning).effort,
+  });
+  usage(row, response, true);
+  tools?.output(response.output);
+  if (end === "cancelled") return "cancelled";
+  return end === "completed" && response.error == null ? "completed" : "failed";
+}
+
 // A bounded incremental SSE observer. Dispatch at the blank line, even when the SDK
 // cancels the HTTP body immediately after reading [DONE]. No stream clone or read-ahead.
 function observer(row: Receipt, tools?: ToolCapture) {
@@ -208,8 +287,9 @@ function observer(row: Receipt, tools?: ToolCapture) {
   let cr = false;
   let invalid = false;
   let error = false;
-  function consume(payload: string, elapsed: number) {
+  function consume(payload: string, elapsed: number): Receipt["status"] | undefined {
     const event = object(JSON.parse(payload));
+    if (row.nativeEnd !== undefined) return responseEvent(row, event, elapsed, tools);
     if (event.error != null) error = true;
     else tools?.observe(event.choices);
     const native = fields(event);
@@ -235,13 +315,23 @@ function observer(row: Receipt, tools?: ToolCapture) {
         if (line.startsWith("event:")) error = line.slice(6).trim() === "error";
         else if (line.startsWith("data:")) data += line.slice(5).trimStart() + "\n";
         else if (line === "") {
-          if (error) return "failed";
+          if (error) {
+            if (row.nativeEnd !== undefined) row.nativeEnd = "error";
+            return "failed";
+          }
           const payload = data.trim();
           data = "";
-          if (payload === "[DONE]") return invalid ? "unavailable" : "completed";
+          if (payload === "[DONE]") {
+            if (row.nativeEnd !== undefined) {
+              row.nativeEnd = "truncated";
+              return "failed";
+            }
+            return invalid ? "unavailable" : "completed";
+          }
           if (payload) {
             try {
-              consume(payload, elapsed);
+              const status = consume(payload, elapsed);
+              if (status) return invalid && status === "completed" ? "unavailable" : status;
               if (error) return "failed";
             } catch {
               invalid = true;
@@ -274,18 +364,23 @@ async function observe(
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
   let ended = false;
+  let aborted = false;
   let storageFailed = false;
   const finish = (status: Receipt["status"], elapsed = performance.now() - start) => {
     if (ended) return;
     ended = true;
     signal?.removeEventListener("abort", abort);
     row.status = status;
+    if (row.nativeEnd === null)
+      row.nativeEnd =
+        status === "cancelled" ? "cancelled" : status === "failed" ? "failed" : "error";
     row.durationMs = elapsed;
     tools?.finish(status);
     save();
   };
   const cancelSource = () => reader?.cancel().catch(() => {});
   function abort() {
+    aborted = true;
     try {
       finish("cancelled");
     } catch {
@@ -332,11 +427,13 @@ async function observe(
           next = await input.read();
         } catch (error) {
           const stopped = signal?.aborted || object(error).name === "AbortError";
+          if (!stopped && row.nativeEnd === null) row.nativeEnd = "truncated";
           finish(stopped ? "cancelled" : "failed");
           throw stopped ? cancelled() : failed();
         }
-        if (row.status === "cancelled") return;
+        if (aborted) return;
         if (next.done) {
+          if (row.nativeEnd === null) row.nativeEnd = "truncated";
           finish("failed");
           controller.close();
           return;
@@ -398,8 +495,13 @@ export function desktopMeter(provider: Provider, path: string, options?: { synth
     let projected: ReturnType<typeof outgoing>;
     let capture: ToolCapture | undefined;
     try {
-      projected = outgoing(body);
-      capture = tools?.(rows.length + 1, projected.parallelToolCalls, onAttempt);
+      projected = outgoing(body, provider);
+      capture = tools?.(
+        rows.length + 1,
+        projected.parallelToolCalls,
+        onAttempt,
+        projected.responses ? projected.toolCount : undefined,
+      );
     } catch {
       throw unavailable();
     }
@@ -409,6 +511,7 @@ export function desktopMeter(provider: Provider, path: string, options?: { synth
       requested: projected.requested,
       served: fields({}),
       status: "unavailable",
+      ...(projected.responses && { nativeEnd: null }),
       durationMs: null,
       firstTokenMs: null,
       usage: null,

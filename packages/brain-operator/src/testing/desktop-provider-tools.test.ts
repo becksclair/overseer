@@ -312,3 +312,27 @@ test("redacts nested image, prompt and private fields even with escaped keys", a
   expect(row.redacted).toBe(true);
   expect(row.calls.every((c: { arguments: unknown }) => c.arguments === null)).toBe(true);
 });
+
+test("Chat repeated identity is metadata, while changing IDs on one index are ambiguous", async () => {
+  const { meter, rows } = await fixture();
+  for (const id of ["wire_a", "wire_b"]) {
+    const data =
+      event([call(0, "x", "desktop_click", "wire_a")]) +
+      event([call(0, "x", "desktop_click", id)]) +
+      done;
+    await (await meter(body(true), () => response(data))).text();
+  }
+  expect(rows()[0]).toMatchObject({
+    partial: false,
+    count: 1,
+    calls: [{ id: "wire_a", name: "desktop_click", arguments: "xx" }],
+  });
+  expect(rows()[1]).toMatchObject({
+    partial: true,
+    count: null,
+    calls: [
+      { id: "wire_a", arguments: "x" },
+      { id: "wire_b", arguments: "x" },
+    ],
+  });
+});

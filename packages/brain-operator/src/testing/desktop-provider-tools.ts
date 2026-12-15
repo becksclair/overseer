@@ -39,6 +39,7 @@ type ToolRow = {
   taskOrdinal: number | null;
   wireStep: number | null;
   parallelToolCalls: boolean | null;
+  requestedToolCount?: number | null;
   status: Status;
   partial: boolean;
   overflow: boolean;
@@ -73,7 +74,7 @@ function sensitive(value: string) {
     /data:|base64|https?:|image_url|screenshot|reasoning|scratchpad|<\/?(?:think|analysis)|[a-z0-9+/_-]{64}/iu.test(
       decoded,
     ) ||
-    /["']?(?:image|png|thinking|analysis|prompt|response(?:_text)?|messages?|content)["']?\s*:/iu.test(
+    /["']?(?:image|png|thinking|analysis|prompt|instructions?|input(?:_text|_image)?|response(?:_text)?|messages?|content)["']?\s*:/iu.test(
       decoded,
     )
   );
@@ -139,7 +140,134 @@ function adapter(row: ToolRow, save: () => void): DesktopAdapterRecord {
   };
 }
 
+// Item IDs correlate streaming events only. The public call ID is a separate field.
+// The terminal output list, including an explicit empty list, supersedes all deltas.
+function responseCalls(row: ToolRow) {
+  type Entry = { itemId: string; call: Call; done: boolean; hasDelta: boolean };
+  const items = new Map<number, Entry>();
+  let bytes = 0;
+  let ambiguous = false;
+  let final: Call[] | undefined;
+  function bounded(value: unknown) {
+    if (typeof value !== "string") return null;
+    bytes += Buffer.byteLength(value);
+    if (bytes > maxBytes) {
+      overflow(row);
+      return null;
+    }
+    return value;
+  }
+  function read(item: Record<string, unknown>, index: number, order: number): Call {
+    return {
+      choice: null,
+      index,
+      order,
+      id: bounded(item.call_id),
+      name: bounded(item.name),
+      arguments: bounded(item.arguments),
+    };
+  }
+  function event(type: string, e: Record<string, unknown>) {
+    if (row.overflow || ambiguous) return;
+    const item = record(e.item);
+    const isItem = type === "response.output_item.added" || type === "response.output_item.done";
+    if (
+      isItem
+        ? item.type !== "function_call"
+        : type !== "response.function_call_arguments.delta" &&
+          type !== "response.function_call_arguments.done"
+    )
+      return;
+    const index = indexOf(e.output_index);
+    const id = isItem ? item.id : e.item_id;
+    if (index === null || typeof id !== "string" || !id || id.length > 256) {
+      ambiguous = true;
+      return;
+    }
+    const entry = items.get(index);
+    if (entry ? entry.itemId !== id : [...items.values()].some((other) => other.itemId === id)) {
+      ambiguous = true;
+      return;
+    }
+    if (isItem) {
+      if (!entry && items.size >= maxCalls) {
+        overflow(row);
+        return;
+      }
+      const done = type === "response.output_item.done";
+      if (entry && (!done || entry.call.id !== item.call_id || entry.call.name !== item.name)) {
+        ambiguous = true;
+        return;
+      }
+      if (entry) bytes -= size(entry.call);
+      const call = read(item, index, entry?.call.order ?? items.size);
+      items.set(index, { itemId: id, call, done, hasDelta: false });
+      return;
+    }
+    if (!entry || entry.done) {
+      ambiguous = true;
+      return;
+    }
+    if (type === "response.function_call_arguments.done") {
+      bytes -= Buffer.byteLength(entry.call.arguments ?? "");
+      entry.call.arguments = bounded(e.arguments);
+      entry.done = true;
+    } else {
+      const part = bounded(e.delta);
+      if (part === null) ambiguous = true;
+      else {
+        entry.hasDelta ||= part.length > 0;
+        entry.call.arguments = (entry.call.arguments ?? "") + part;
+      }
+    }
+  }
+  function output(list: unknown) {
+    if (list === undefined || row.overflow) return;
+    items.clear();
+    bytes = 0;
+    final = [];
+    ambiguous = !Array.isArray(list);
+    if (!Array.isArray(list)) return;
+    for (const [index, value] of list.entries()) {
+      const item = record(value);
+      if (item.type !== "function_call") continue;
+      if (final.length >= maxCalls) {
+        overflow(row);
+        return;
+      }
+      final.push(read(item, index, final.length));
+      if (row.overflow) return;
+    }
+  }
+  function collect() {
+    const calls = final ?? [];
+    if (!final) {
+      if (items.size === 0) ambiguous = true;
+      if (!ambiguous)
+        for (const { call, done, hasDelta } of items.values()) {
+          // A complete response can seal matched deltas when item snapshots are omitted.
+          // EOF, cancellation and errors cannot establish the end of the argument string.
+          if (done || (row.status === "completed" && hasDelta)) calls.push(call);
+          else ambiguous = true;
+        }
+    }
+    if (calls.some((c) => !c.name || !c.id || c.arguments === null)) ambiguous = true;
+    items.clear();
+    return { calls, ambiguous };
+  }
+  return { event, output, collect };
+}
+
+function size(call: Call) {
+  return (
+    Buffer.byteLength(call.id ?? "") +
+    Buffer.byteLength(call.name ?? "") +
+    Buffer.byteLength(call.arguments ?? "")
+  );
+}
+
 function capture(row: ToolRow) {
+  const responses = responseCalls(row);
   // Mutable fragments are deliberately unreachable from any published snapshot, even
   // when another concurrent request or adapter callback publishes while this one runs.
   const calls: Call[] = [];
@@ -162,7 +290,13 @@ function capture(row: ToolRow) {
         let call =
           index === null || which === null
             ? undefined
-            : calls.find((c) => c.choice === which && c.index === index);
+            : calls.findLast((c) => c.choice === which && c.index === index);
+        // Changing IDs might be fragments or separate calls reusing an index.
+        // Keep both pieces, without attributing their arguments to a single call.
+        if (call?.id && typeof tool.id === "string" && tool.id && tool.id !== call.id) {
+          ambiguous = true;
+          call = undefined;
+        }
         if (!call) {
           if (calls.length >= maxCalls) {
             overflow(row);
@@ -182,6 +316,7 @@ function capture(row: ToolRow) {
         for (const key of ["id", "name", "arguments"] as const) {
           const part = key === "id" ? tool.id : fn[key];
           if (part == null) continue;
+          if (key !== "arguments" && call[key] === part) continue;
           if (typeof part !== "string") {
             ambiguous = true;
             continue;
@@ -198,6 +333,11 @@ function capture(row: ToolRow) {
   }
   function finish(status: Status) {
     row.status = status;
+    if (row.requestedToolCount !== undefined && !row.overflow) {
+      const result = responses.collect();
+      calls.push(...result.calls);
+      ambiguous = result.ambiguous;
+    }
     row.partial = status !== "completed" || ambiguous || row.overflow || row.redacted;
     if (!row.overflow) {
       row.count = ambiguous ? null : calls.length;
@@ -214,7 +354,13 @@ function capture(row: ToolRow) {
     }
     calls.length = 0;
   }
-  return { observe, finish, overflow: () => overflow(row) };
+  return {
+    observe,
+    finish,
+    overflow: () => overflow(row),
+    event: responses.event,
+    output: responses.output,
+  };
 }
 export type ToolCapture = ReturnType<typeof capture>;
 
@@ -224,6 +370,7 @@ export function syntheticToolLog(publish: (rows: ToolRow[]) => void) {
     index: number,
     parallelToolCalls: boolean | null,
     onAttempt?: (record: DesktopAdapterRecord, index: number) => void,
+    requestedToolCount?: number | null,
   ) => {
     if (index !== rows.length + 1) throw new Error("Desktop provider receipt unavailable");
     if (rows.length >= maxAttempts) {
@@ -235,6 +382,7 @@ export function syntheticToolLog(publish: (rows: ToolRow[]) => void) {
     const row: ToolRow = {
       index,
       parallelToolCalls,
+      requestedToolCount,
       taskOrdinal: null,
       wireStep: null,
       status: "unavailable",
@@ -257,6 +405,8 @@ export function syntheticToolLog(publish: (rows: ToolRow[]) => void) {
     const native = capture(row);
     return {
       observe: native.observe,
+      event: native.event,
+      output: native.output,
       overflow: native.overflow,
       finish(status: Status) {
         native.finish(status);
