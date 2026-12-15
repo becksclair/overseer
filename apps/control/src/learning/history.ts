@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import {
-  type BrainFilter,
   eligibleBrainSource,
   findBrainEvidence,
   installBrainHistory,
@@ -261,11 +260,6 @@ function evidence(task: Task, actions: Action[]) {
     outcome: task.outcome,
     actions,
   };
-}
-
-export async function nextBrainEvidence(db: Database, filter: BrainFilter = {}) {
-  await recoverSkillWrites(db);
-  return db.transaction(() => findBrainEvidence(db, filter))();
 }
 
 type Evidence = ReturnType<typeof evidence> & {

@@ -176,7 +176,16 @@ export async function reviewBrainTask(
     using history = await openReviewHistory(paths);
     await recoverSkillWrites(history);
     const proof = history.transaction(() => select(history, trigger))();
-    if (!proof) return { status: "no-eligible" };
+    if (!proof) {
+      // Auto-review can finish before the owner says "learn that". Check the very same
+      // eligible source, including its current owner and generation, without replaying it.
+      if (
+        trigger.kind === "explicit" &&
+        findBrainEvidence(history, { ...trigger, latestOnly: true, reviewedOnly: true })
+      )
+        return { status: "unchanged" };
+      return { status: "no-eligible" };
+    }
 
     const verify = () => {
       if (isCurrent() !== true || !isDeepStrictEqual(proof, select(history, trigger)))

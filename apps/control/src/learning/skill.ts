@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { linkSync, lstatSync, readFileSync, renameSync } from "node:fs";
+import { linkSync, lstatSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -551,6 +551,7 @@ export async function writeSkill(
         }
         try {
           linkSync(temporary, target);
+          unlinkSync(temporary);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           throw new SkillWriteError(`${name} changed since it was read`, "conflict");

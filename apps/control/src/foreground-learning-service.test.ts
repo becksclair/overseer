@@ -16,7 +16,8 @@ import {
   procedureDiscovery,
   readProcedureToolName,
 } from "./learning/discovery.ts";
-import { nextBrainEvidence, openHistory } from "./learning/history.ts";
+import { nextBrainEvidence } from "./learning/brain-test-fixture.ts";
+import { openHistory } from "./learning/history.ts";
 import { cleanup, databases, project } from "./learning/test-fixture.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { type ControlServiceOptions, createControlService, type DesktopLookup } from "./service.ts";

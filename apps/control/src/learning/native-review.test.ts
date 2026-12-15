@@ -2,9 +2,17 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { command } from "../brain-driver-fixture.ts";
-import { health, model, ownerId, sessionId, setup, voice } from "./brain-test-fixture.ts";
+import {
+  health,
+  model,
+  nextBrainEvidence,
+  ownerId,
+  sessionId,
+  setup,
+  voice,
+} from "./brain-test-fixture.ts";
 import { procedureDiscovery } from "./discovery.ts";
-import { acknowledge, nextBrainEvidence } from "./history.ts";
+import { acknowledge } from "./history.ts";
 import { archiveSkill, listSkillRevisions, rollbackSkill } from "./maintenance.ts";
 import { type BrainReviewTrigger, isLearnThatRequest, reviewBrainTask } from "./native-review.ts";
 import { listSkills, readSkill, withWriteLock, writeSkill } from "./skill.ts";
@@ -69,7 +77,7 @@ test("explicit and proactive reviews improve one discoverable procedure and shar
   const beforeDispatchId = await run("Kate, learn that", []);
   const request = { ...explicit, beforeDispatchId };
   expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "saved" });
-  expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "no-eligible" });
+  expect(await reviewBrainTask(paths, request, current)).toEqual({ status: "unchanged" });
   const initial = await readSkill(workspace, modelSkill);
   expect(initial.learned).toBe(true);
   expect(initial.content).toContain("get_current_model");
@@ -80,7 +88,7 @@ test("explicit and proactive reviews improve one discoverable procedure and shar
   expect(await reviewBrainTask(paths, proactive(corrected), current)).toEqual({
     status: "updated",
   });
-  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "no-eligible" });
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "unchanged" });
   expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "no-eligible" });
   const updated = await readSkill(workspace, modelSkill);
   expect(updated.content?.startsWith(initial.content!)).toBe(true);

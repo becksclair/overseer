@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { command as fixtureCommand } from "../brain-driver-fixture.ts";
 import {
   setup,
+  nextBrainEvidence,
   ownerId,
   sessionId,
   model,
@@ -12,13 +13,7 @@ import {
   search,
 } from "./brain-test-fixture.ts";
 import { procedureDiscovery } from "./discovery.ts";
-import {
-  acknowledge,
-  markReviewed,
-  nextBrainEvidence,
-  nextEvidence,
-  writeLearnedSkill,
-} from "./history.ts";
+import { acknowledge, markReviewed, nextEvidence, writeLearnedSkill } from "./history.ts";
 import { readSkill, writeSkill } from "./skill.ts";
 import { cleanup, learnedSkill, project } from "./test-fixture.ts";
 
@@ -169,6 +164,24 @@ test("owner corrections tolerate punctuation and case, but never borrow quoted o
     result: { kind: "untrusted", source: "current-model", data: {} },
   });
   expect(await nextBrainEvidence(db, latest)).toBeNull();
+});
+
+test("a typed command may omit attachments or send [], never a nonempty or malformed list", async () => {
+  const { db, ledger, run } = setup();
+  const id = await run("Check the session voice", [voice]);
+  const change = ledger.database.query(
+    "UPDATE command_receipts SET envelope_json = json_set(envelope_json, '$.payload.attachmentIds', json(?)) WHERE command_id = ?",
+  );
+  for (const candidate of [["file-id"], "[]", null, {}]) {
+    change.run(JSON.stringify(candidate), id);
+    expect(await nextBrainEvidence(db, latest)).toBeNull();
+  }
+  ledger.database
+    .query(
+      "UPDATE command_receipts SET envelope_json = json_remove(envelope_json, '$.payload.attachmentIds') WHERE command_id = ?",
+    )
+    .run(id);
+  expect(await nextBrainEvidence(db, latest)).not.toBeNull();
 });
 
 test("unknown calls, duplicate IDs, review instructions and private context fail closed", async () => {

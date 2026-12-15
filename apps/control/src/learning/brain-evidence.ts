@@ -144,6 +144,8 @@ export type BrainFilter = {
    */
   skipRoutineReads?: boolean;
   latestOnly?: boolean;
+  /** Report a prior review to the owner without offering it for publication again. */
+  reviewedOnly?: boolean;
   /** When "learn that" was itself accepted, resolve the task immediately before it. */
   beforeDispatchId?: string;
 };
@@ -222,7 +224,8 @@ export function installBrainHistory(db: Database) {
       AND c.envelope_json ->> '$.payload.instruction' = d.instruction
       AND length(d.instruction) BETWEEN 1 AND 256
       AND c.envelope_json ->> '$.payload.includeTranscriptTail' IS NOT 1
-      AND c.envelope_json ->> '$.payload.attachmentIds' IS NULL
+      -- The Mac composer sends [] for a plain typed request. Other clients can omit the field.
+      AND coalesce(c.envelope_json -> '$.payload.attachmentIds', '[]') = '[]'
       AND NOT EXISTS (SELECT 1 FROM ledger.session_events x
         WHERE x.session_id = d.session_id AND x.command_id = d.command_id
           AND (x.envelope_json ->> '$.ingestionPolicy' IS NOT 'eligible'
@@ -478,7 +481,7 @@ export function findBrainEvidence(
   const candidates = db
     .query<Task, [string | null, number | null, string | null, string | null]>(`
     SELECT * FROM brainTasks WHERE completedAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
-      AND sourceRef NOT IN (SELECT source_ref FROM reviewed)
+      AND sourceRef ${filter.reviewedOnly ? "" : "NOT"} IN (SELECT source_ref FROM reviewed)
       AND (?1 IS NULL OR sessionId = ?1) AND (?2 IS NULL OR threadGeneration = ?2)
       AND (?3 IS NULL OR ownerId = ?3) AND (?4 IS NULL OR dispatchId = ?4)
     ORDER BY completedAt ${direction}, accepted ${direction}, sourceRef

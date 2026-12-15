@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import {
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -42,7 +43,13 @@ test("creates a learned skill only while absent and replaces it only at the dige
   expect(await readSkill(root, "queue-music")).toMatchObject({ sha256: null, content: null });
   // Reading an absent skill does not create .agents/skills on disk.
   expect(existsSync(join(root, ".agents"))).toBe(false);
-  const created = await writeSkill(root, "queue-music", skill("queue-music", "First"), "absent");
+  const created = await writeSkill(root, "queue-music", skill("queue-music", "First"), "absent", {
+    publish(place) {
+      place();
+      // A restart after publication must not mistake our temporary link for an external alias.
+      expect(lstatSync(join(root, ".agents/skills/queue-music/SKILL.md")).nlink).toBe(1);
+    },
+  });
   await expect(
     writeSkill(root, "queue-music", skill("queue-music", "Again"), "absent"),
   ).rejects.toMatchObject({ code: "conflict" });

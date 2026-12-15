@@ -22,7 +22,7 @@ export function task(
     ...command(sessionId, connectionEpoch, commandId),
     taskId: `task-${commandId}`,
     type: "TaskSteer",
-    payload: { instruction },
+    payload: { instruction, attachmentIds: [] as string[] },
   } as const;
 }
 

@@ -3482,6 +3482,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? task.question
       : undefined;
 
+  // Only an explicit review waits for the previous background publication. Otherwise both
+  // reviews can contend for the same source and the second one reports a failed write.
+  let lastRecovery: Promise<void> | undefined;
+
   // A direct owner command reviews only the immediately preceding task. It never
   // enters a model, and a pending review does not give the operator a live turn.
   async function learnFromPrevious(
@@ -3496,6 +3500,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       !task.cancelledBy &&
       service.ownsDesktopBrain(owner, true);
     const { sessionId, threadGeneration, ownerId } = owner;
+    await lastRecovery;
     const { status } = await reviewBrainTask(
       native.paths,
       {
@@ -3521,7 +3526,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     task.replyText = {
       saved: "I saved that procedure for next time.",
       updated: "I updated the existing procedure.",
-      unchanged: "The procedure already covers that.",
+      unchanged: "I reviewed that task. There’s nothing new to save.",
       "no-eligible": "I couldn't find a new verified procedure in the previous task.",
     }[status];
     completeTask(task, base);
@@ -3555,7 +3560,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       if (status === "failed") failed();
     };
-    setImmediate(() => void review().catch(failed));
+    lastRecovery = new Promise<void>((resolve) => setImmediate(resolve)).then(review).catch(failed);
   }
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {

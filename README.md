@@ -126,9 +126,11 @@ The first native procedures cover checks of the requested model and effort, the
 saved session voice, and daemon health. A tool call must have a matching successful
 host result. The learner keeps the useful checks and their order, never the values
 they returned. An empty procedure search is harmless. Once a search returns
-saved text, the task cannot teach another procedure. A requested availability
-check may teach one recheck if the first status was `connecting` and the second
-was `available`. Denials and other failures never count as a recovery. It skips unrecognized requests, ambiguous steers, personal lookups,
+saved text, the rest of that conversation cannot teach another procedure
+until Reset. A requested availability check may teach one recheck if the first
+status was `connecting` and the second was `available`. Denials and other
+failures never count as a recovery. Kate skips unrecognized requests,
+ambiguous steers, personal lookups,
 images, attachments, parallel calls and deleted or reset sources. It will not
 overwrite a human or bundled skill or recreate an archived one. The
 [maintenance commands](docs/operator-learning-skill-cli.md) support inspection,

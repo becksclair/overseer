@@ -204,6 +204,7 @@ async function session(paths: NativeReviewPaths, id: string, mode: "discover" | 
         expect(t3Attempts).toBe(0);
       },
       requests: provider.requests,
+      accepted: () => received.filter((e) => e.type === "TaskAccepted").length,
       async invalidate(change: "reset" | "reconnect") {
         if (change === "reconnect") {
           client = await connect("resume");
@@ -295,6 +296,9 @@ test("a verified detour teaches a fresh Brain session which check answers the sa
     checkpoint = corrected.checkpoint;
     await until(checkpoint, "automatic recovery checkpoint");
     await corrected.replay();
+    const repeat = await training.ask("Kate, learn that");
+    expect(repeat.summary).toBe("I reviewed that task. There’s nothing new to save.");
+    expect(repeat.policy).toBe("exclude");
     expect(training.requests.length).toBe(4);
   }
 
@@ -363,6 +367,26 @@ test("typed learn that saves the previous verified read without a second Pi disp
 
 const version = (db: Database) =>
   db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+
+test("learn that while recovery is publishing reports one completed review", async () => {
+  const paths = library();
+  await using local = await session(paths, "immediate", "direct");
+  const pending = await withWriteLock(paths.workspace, 0, async () => {
+    const corrected = await local.ask(question);
+    await until(
+      () => existsSync(join(paths.workspace, ".agents", "skills", "check-current-model")),
+      "proactive review",
+    );
+    const followup = local.ask("Kate, learn that");
+    await until(() => local.accepted() === 2, "explicit review accepted");
+    return { followup, corrected };
+  });
+  expect((await pending.followup).summary).toBe(
+    "I reviewed that task. There’s nothing new to save.",
+  );
+  expect(pending.corrected.checkpoint()).toBe(true);
+  expect(await listSkillRevisions(paths.workspace, "check-current-model")).toHaveLength(1);
+});
 
 test.each(["reset", "reconnect"] as const)(
   "a %s while proactive review waits for the write lock invalidates the original owner",

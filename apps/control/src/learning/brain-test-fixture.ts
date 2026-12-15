@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { join } from "node:path";
 import type { OperatorAvailability } from "@overseer/operator-contract";
@@ -5,10 +6,20 @@ import { task } from "../brain-driver-fixture.ts";
 import { DaemonToolPolicy } from "../daemon-tool-policy.ts";
 import { Ledger } from "../ledger.ts";
 import { startBoundSession } from "../test-support.ts";
-import { bindBrainEvidence, migrateBrainEvidence } from "./brain-evidence.ts";
+import {
+  type BrainFilter,
+  bindBrainEvidence,
+  findBrainEvidence,
+  migrateBrainEvidence,
+} from "./brain-evidence.ts";
 import { findProceduresToolName as search } from "./discovery.ts";
-import { openHistory } from "./history.ts";
+import { openHistory, recoverSkillWrites } from "./history.ts";
 import { databases, project } from "./test-fixture.ts";
+
+export async function nextBrainEvidence(db: Database, filter: BrainFilter = {}) {
+  await recoverSkillWrites(db);
+  return db.transaction(() => findBrainEvidence(db, filter))();
+}
 
 export const sessionId = "synthetic-session";
 export const ownerId = "synthetic-owner";
