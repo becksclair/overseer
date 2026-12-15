@@ -5,7 +5,11 @@ export type OrdinaryDialogue = {
   assistantStartMs?: number;
 };
 
-type Answer = { start: number; end: number; final?: boolean };
+type Answer = { start: number; end: number; queuedUntil: number; onset?: number; final?: boolean };
+
+// ASR delivery slightly postdates the caller's audio. Allow a small offset on
+// the inferred clock only, never on audio still queued at transcript receipt.
+const INPUT_CLOCK_TOLERANCE_MS = 50;
 
 type Exchange = {
   userStartMs: number;
@@ -56,6 +60,10 @@ export class OrdinaryDialogueTracker {
     if (this.appends.size > 32) this.appends.delete(this.appends.keys().next().value!);
   }
 
+  speechStarted() {
+    if (this.answer) this.answer.onset ??= Date.now();
+  }
+
   observe(type: string, clientId?: unknown) {
     // The local append already applied the privacy policy. Only a matching
     // acknowledgement of that exact send can skip it, and only once.
@@ -81,6 +89,7 @@ export class OrdinaryDialogueTracker {
     event: Record<string, unknown>,
     opening: boolean,
     blocked: boolean,
+    receivedAt: number,
   ) {
     const { start_ms: start, end_ms: end } = event;
     if (role === "user" && opening && this.reattaching) {
@@ -91,6 +100,8 @@ export class OrdinaryDialogueTracker {
       blocked ||
       event.temporary ||
       event.interrupted ||
+      event.truncated ||
+      event.partial ||
       event.suggestion ||
       event.delegation_id ||
       event.superseded ||
@@ -119,7 +130,7 @@ export class OrdinaryDialogueTracker {
     const last = this.pending.at(-1);
     if (role === "assistant") {
       if (opening) {
-        const answer: Answer = { start, end };
+        const answer: Answer = { start, end, queuedUntil: receivedAt + (end - start) };
         if (last?.answer) {
           // Hold one possible next reply until a caller fits between the two.
           // Without that caller this is a split, not a finished exchange.
@@ -130,6 +141,10 @@ export class OrdinaryDialogueTracker {
         }
         this.answer = answer;
       } else if (this.answer) {
+        // Batched fragments can arrive long after the question. Count overlapping
+        // media only once and never carry a previous reply's queue into this one.
+        const duration = Math.max(0, end - Math.max(start, this.answer.end));
+        this.answer.queuedUntil = Math.max(this.answer.queuedUntil, receivedAt) + duration;
         this.answer.end = Math.max(this.answer.end, end);
         // A later assistant fragment can reveal that she was interrupted.
         if (last && !last.answer && this.answer.end > last.userStartMs) return this.discard();
@@ -182,9 +197,19 @@ export class OrdinaryDialogueTracker {
     this.release();
   }
 
-  close() {
+  close(inputClockOrigin: number | undefined) {
     const last = this.pending.at(-1);
-    if (last?.answer?.final && last.answer === this.answer) last.boundary = true;
+    // At hangup there is no subsequent caller timestamp to prove playout. A
+    // speech onset without words may have cut the answer short before hangup.
+    if (last?.answer?.final && last.answer === this.answer && inputClockOrigin !== undefined) {
+      const { answer } = last;
+      const until = Math.max(
+        answer.queuedUntil,
+        inputClockOrigin + answer.start,
+        inputClockOrigin + answer.end - INPUT_CLOCK_TOLERANCE_MS,
+      );
+      if ((answer.onset ?? Date.now()) >= until) last.boundary = true;
+    }
     this.release();
     this.discard();
   }

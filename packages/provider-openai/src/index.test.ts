@@ -312,6 +312,40 @@ describe("ordinary Live dialogue settlement", () => {
     },
   );
 
+  test.each(["long", "scheduled", "onset", "truncated", "partial"] as const)(
+    "hangup excludes audio that was cut short (%s)",
+    async (reason) => {
+      const r = dialogueHarness();
+      await r.start();
+      r.speak("user", 100, 140);
+      r.push({
+        type: "session.output_transcript.delta",
+        delta: "Synthetic answer",
+        start_ms: reason === "scheduled" ? 29_990 : 155,
+        end_ms: reason === "long" || reason === "scheduled" ? 30_000 : 185,
+        truncated: reason === "truncated",
+        partial: reason === "partial",
+      });
+      if (reason === "onset") r.push({ type: "session.input_audio.speech_started" });
+      await Bun.sleep(100);
+      r.gateway.closeCall("voice-1");
+      expect(r.turns).toHaveLength(2);
+      expect(r.settled).toEqual([]);
+    },
+  );
+
+  test("hangup waits for queued audio even with an old input clock", async () => {
+    const r = dialogueHarness();
+    await r.start();
+    r.speak("user", 100, 140);
+    await Bun.sleep(280);
+    r.speak("assistant", 150, 260);
+    r.speak("assistant", 260, 370);
+    await Bun.sleep(130);
+    r.gateway.closeCall("voice-1");
+    expect(r.settled).toEqual([]);
+  });
+
   test("a real interruption drops the exchange without tainting later replies", async () => {
     const r = dialogueHarness();
     await r.start();

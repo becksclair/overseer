@@ -1264,6 +1264,7 @@ export class OpenAiLiveGateway {
   private desktopEdge(input: SessionIds, source: "local" | "provider", start: boolean): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.providerSessionId !== input.providerSessionId) return false;
+    if (start) call.ordinary?.speechStarted();
     if (call.awaitDesktopOnset && (!start || source !== call.awaitDesktopOnset)) return false;
     const speech = start ? this.beginDesktopSpeech(call) : call.desktopSpeech;
     if (!speech || (!start && !speech[source])) return false;
@@ -1364,12 +1365,13 @@ export class OpenAiLiveGateway {
     if (call.standby && role === "user" && event.delta.trim())
       this.setStandby(call, false, event.event_id);
     call.lastTranscriptAt = Date.now();
-    if (call.farewell && call.connected) {
+    if ((call.farewell || call.ordinary) && call.connected) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
       // session clock there so a short reply scheduled after a gap cannot close early.
       if (role === "user" && Number.isFinite(event.end_ms))
         call.inputClockOrigin = call.lastTranscriptAt - event.end_ms;
       if (
+        call.farewell &&
         role === "assistant" &&
         Number.isFinite(event.start_ms) &&
         Number.isFinite(event.end_ms)
@@ -1383,7 +1385,7 @@ export class OpenAiLiveGateway {
           (call.inputClockOrigin ?? 0) + event.end_ms,
         );
       }
-      call.farewell.hear(role, event.delta, role === "user" ? event.start_ms : event.end_ms);
+      call.farewell?.hear(role, event.delta, role === "user" ? event.start_ms : event.end_ms);
     }
     // She is speaking, so any acknowledgement owed has started.
     if (role === "assistant") call.ackDueUntil = undefined;
@@ -1398,6 +1400,7 @@ export class OpenAiLiveGateway {
         !!turn?.androidScreen ||
         !!turn?.armedCapture ||
         !!turn?.visualAnswer,
+      call.lastTranscriptAt,
     );
     if (!turn) {
       turn = { text: "", startMs: Number(event.start_ms) || 0, endMs: 0 };
@@ -3145,7 +3148,7 @@ export class OpenAiLiveGateway {
     this.calls.delete(voiceSessionId);
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.farewell?.close();
-    if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close();
+    if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);
     call.ordinary = undefined;
     // Keep what was said up to the hang-up, without acting on it.
     this.finishTurn(call, "user", false);
