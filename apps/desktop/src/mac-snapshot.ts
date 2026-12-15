@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { windowLookupSchema } from "@overseer/protocol";
 
 export interface MacSnapshotWindow {
   id: number;
@@ -79,6 +80,225 @@ export const BROWSER_BUNDLES = new Set([
   "com.microsoft.edgemac",
   "com.vivaldi.vivaldi",
 ]);
+
+export const OWN_APP_BUNDLES = new Set(["com.heliasar.overseer"]);
+
+export const SYSTEM_CHROME_BUNDLES = new Set([
+  "com.apple.dock",
+  "com.apple.windowmanager",
+  "com.apple.systemuiserver",
+  "com.apple.controlcenter",
+  "com.apple.notificationcenterui",
+  "com.apple.loginwindow",
+  "com.apple.spotlight",
+  "com.apple.screencaptureui",
+]);
+
+export const SYSTEM_CHROME_OWNERS = new Set([
+  "Dock",
+  "Window Server",
+  "SystemUIServer",
+  "Control Center",
+  "Wallpaper",
+]);
+
+export const MAX_LISTED_WINDOWS = 64;
+
+export interface MacEligibleWindow {
+  pid: number;
+  id: number;
+  bundleId: string;
+  ownerName: string;
+  title: string;
+}
+
+export type MacWindowListResult =
+  | { status: "ok"; windows: MacEligibleWindow[] }
+  | { status: "unavailable"; reason: string; message: string };
+
+export interface MacWindowListEligibilityInput {
+  pid: number;
+  id: number;
+  bundleId?: string | null;
+  ownerName?: string | null;
+  title?: string | null;
+}
+
+export interface MacWindowListEligibilityOptions {
+  excludePid?: number;
+  policy?: MacSnapshotPolicy;
+}
+
+function matchesBundleOrSubBundle(bundleLower: string, excluded: ReadonlySet<string>): boolean {
+  for (const prefix of excluded) {
+    if (bundleLower === prefix || bundleLower.startsWith(`${prefix}.`)) return true;
+  }
+  return false;
+}
+
+function cleanMetadataText(raw: string, maxLength: number): string {
+  return raw
+    .replace(/[\p{Cc}\r\n]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+/**
+ * Pure policy evaluation mirroring `SnapShot.swift list-windows`:
+ * CG metadata only (no AX reads, no screen capture, no activation). Excludes our own app by PID
+ * and bundle ID, fails closed on missing/invalid identity, enforces sensitive/configured bundles,
+ * requires a verifiable CG title when a title denylist is configured, and declines browser windows
+ * fail-closed whenever a domain denylist is configured.
+ */
+export function evaluateWindowListEligibility(
+  input: MacWindowListEligibilityInput,
+  options: MacWindowListEligibilityOptions = {},
+): { allowed: true } | { allowed: false; reason: string; message: string } {
+  const bundleId = typeof input.bundleId === "string" ? input.bundleId.trim() : "";
+  const identityCheck = windowLookupSchema.safeParse({
+    pid: input.pid,
+    windowId: input.id,
+    bundleId,
+  });
+  const ownerName = typeof input.ownerName === "string" ? input.ownerName.trim() : "";
+  if (!identityCheck.success || !ownerName) {
+    return {
+      allowed: false,
+      reason: "missing_identity",
+      message: "Window is missing verified process, window, or bundle identity.",
+    };
+  }
+  if (options.excludePid !== undefined && input.pid === options.excludePid) {
+    return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
+  }
+  const bundleLower = bundleId.toLowerCase();
+  if (matchesBundleOrSubBundle(bundleLower, OWN_APP_BUNDLES)) {
+    return { allowed: false, reason: "own_app", message: "Overseer windows cannot be observed." };
+  }
+  if (SYSTEM_CHROME_OWNERS.has(ownerName) || SYSTEM_CHROME_BUNDLES.has(bundleLower)) {
+    return {
+      allowed: false,
+      reason: "system_chrome",
+      message: "System chrome windows cannot be observed.",
+    };
+  }
+  const extraDenied = new Set(
+    (options.policy?.deniedBundles ?? []).map((b) => b.trim().toLowerCase()).filter(Boolean),
+  );
+  if (
+    matchesBundleOrSubBundle(bundleLower, DEFAULT_DENIED_BUNDLES) ||
+    matchesBundleOrSubBundle(bundleLower, extraDenied)
+  ) {
+    return {
+      allowed: false,
+      reason: "denied_app",
+      message: `Observation is blocked for ${ownerName}.`,
+    };
+  }
+  if (matchesBundleOrSubBundle(bundleLower, MESSAGING_BUNDLES)) {
+    return {
+      allowed: false,
+      reason: "denied_messaging",
+      message: `Observation is blocked for messaging app ${ownerName}.`,
+    };
+  }
+  const deniedDomains = (options.policy?.deniedDomains ?? [])
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  if (deniedDomains.length > 0 && matchesBundleOrSubBundle(bundleLower, BROWSER_BUNDLES)) {
+    return {
+      allowed: false,
+      reason: "denied_domain",
+      message:
+        "Browser windows are declined fail-closed while a domain denylist is active (no AX reads).",
+    };
+  }
+  const deniedTitles = (options.policy?.deniedTitles ?? [])
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (deniedTitles.length > 0) {
+    const titleLower = (input.title ?? "").trim().toLowerCase();
+    if (!titleLower) {
+      return {
+        allowed: false,
+        reason: "unverified_window_title",
+        message: "Could not verify CG window title against your denylist; declined fail-closed.",
+      };
+    }
+    if (deniedTitles.some((needle) => titleLower.includes(needle))) {
+      return {
+        allowed: false,
+        reason: "denied_title",
+        message: "Observation is blocked by your window-title denylist.",
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export function parseMacWindowListOutput(
+  stdout: string,
+  options: MacWindowListEligibilityOptions = {},
+): MacWindowListResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return {
+      status: "unavailable",
+      reason: "invalid_helper_output",
+      message: "Mac snapshot helper returned malformed output.",
+    };
+  }
+  if (!Array.isArray(parsed)) {
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      (parsed as { status?: unknown }).status === "unavailable"
+    ) {
+      const obj = parsed as { reason?: unknown; message?: unknown };
+      return {
+        status: "unavailable",
+        reason: typeof obj.reason === "string" ? obj.reason : "window_list_unavailable",
+        message:
+          typeof obj.message === "string" ? obj.message : "Could not list eligible macOS windows.",
+      };
+    }
+    return {
+      status: "unavailable",
+      reason: "invalid_helper_output",
+      message: "Mac snapshot helper returned malformed output.",
+    };
+  }
+  const windows: MacEligibleWindow[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (windows.length >= MAX_LISTED_WINDOWS) break;
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const pid = typeof record.pid === "number" ? record.pid : Number.NaN;
+    const id = typeof record.id === "number" ? record.id : Number.NaN;
+    const bundleId = typeof record.bundleId === "string" ? record.bundleId.trim() : "";
+    const ownerName = typeof record.ownerName === "string" ? record.ownerName.trim() : "";
+    const title = typeof record.title === "string" ? record.title.trim() : "";
+    const verdict = evaluateWindowListEligibility({ pid, id, bundleId, ownerName, title }, options);
+    if (!verdict.allowed) continue;
+    const key = `${pid}:${id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const cleanedOwner = cleanMetadataText(ownerName, 160);
+    if (!cleanedOwner) continue;
+    windows.push({
+      pid,
+      id,
+      bundleId,
+      ownerName: cleanedOwner,
+      title: cleanMetadataText(title, 200),
+    });
+  }
+  return { status: "ok", windows };
+}
 
 export function domainMatchesDenied(host: string, deniedDomains: readonly string[]): boolean {
   const lower = host.trim().toLowerCase();
@@ -310,6 +530,68 @@ function invokeMacSnapshotCapture(
         }
       },
     );
+  });
+}
+
+export function listEligibleMacWindows(options: {
+  bundleRoot: string;
+  excludePid?: number;
+  policy?: MacSnapshotPolicy;
+  timeoutMs?: number;
+  platform?: NodeJS.Platform;
+  resolveHelper?: (bundleRoot: string) => string | undefined;
+  execHelper?: (
+    helper: string,
+    args: string[],
+    timeoutMs: number,
+  ) => Promise<{ stdout: string; error?: Error | null }>;
+}): Promise<MacWindowListResult> {
+  if ((options.platform ?? process.platform) !== "darwin") {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "unsupported_platform",
+      message: "Window observation is currently supported on macOS only.",
+    });
+  }
+  const helper = (options.resolveHelper ?? resolveMacSnapshotHelperPath)(options.bundleRoot);
+  if (!helper) {
+    return Promise.resolve({
+      status: "unavailable",
+      reason: "helper_missing",
+      message: "Mac snapshot helper binary is unavailable.",
+    });
+  }
+  const args = ["list-windows"];
+  if (options.excludePid !== undefined) args.push("--exclude-pid", String(options.excludePid));
+  if (options.policy?.deniedBundles?.length)
+    args.push("--denied-bundles", options.policy.deniedBundles.join(","));
+  if (options.policy?.deniedTitles?.length)
+    args.push("--denied-titles", options.policy.deniedTitles.join(","));
+  if (options.policy?.deniedDomains?.length)
+    args.push("--denied-domains", options.policy.deniedDomains.join(","));
+
+  const timeoutMs = options.timeoutMs ?? 6_000;
+  const runHelper =
+    options.execHelper ??
+    ((bin: string, binArgs: string[], timeout: number) =>
+      new Promise<{ stdout: string; error?: Error | null }>((resolve) => {
+        execFile(bin, binArgs, { timeout, maxBuffer: 1024 * 1024 }, (error, stdout) =>
+          resolve({ stdout, error }),
+        );
+      }));
+
+  return runHelper(helper, args, timeoutMs).then(({ stdout, error }) => {
+    if (error) {
+      return {
+        status: "unavailable",
+        reason: "helper_error",
+        message: "Could not list eligible macOS windows.",
+      };
+    }
+    return parseMacWindowListOutput(stdout, {
+      excludePid: options.excludePid,
+      policy: options.policy,
+    });
   });
 }
 

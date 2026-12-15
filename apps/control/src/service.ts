@@ -13,6 +13,11 @@ import {
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { gmailLabelReadToolName, type GmailLabelReadBinding } from "./gmail-label-read.ts";
 import { googleDriveReadToolName, type GoogleDriveReadBinding } from "./google-drive-read.ts";
+import {
+  skyCuaObserveToolName,
+  type CaptureWindow,
+  type selectWindow,
+} from "./sky-cua-observation.ts";
 import { workerLaneToolNames, type createCodingWorkerLane } from "./worker-lane.ts";
 import {
   obsidianFindNotesToolName,
@@ -150,7 +155,9 @@ type SocketData = {
   owner?: SessionOwner;
 };
 export type CommandHandler = (command: CommandEnvelope) => readonly EventDraft[];
-export type AuthPrincipal = { kind: "admin" } | { kind: "device"; deviceId: string };
+export type AuthPrincipal =
+  | { kind: "admin"; ownedDesktop?: true }
+  | { kind: "device"; deviceId: string };
 export type AuthPredicate = (
   request: Request,
 ) => boolean | AuthPrincipal | Promise<boolean | AuthPrincipal>;
@@ -198,7 +205,10 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
 };
 
 /** Only the live desktop command carries the owner's choice, never the prompt or a receipt. */
-export type DesktopLookup = { kind: "contact"; prefix: string } | { kind: "drive" };
+export type DesktopLookup =
+  | { kind: "contact"; prefix: string }
+  | { kind: "drive" }
+  | ReturnType<typeof selectWindow>;
 
 /** The owner's selected Contacts lookup for one dispatch, or nothing when none is selected. */
 export type GoogleContactsReadBinding = {
@@ -221,6 +231,8 @@ export type ControlServiceOptions = {
   /** This process, as its executors know it; recorded with each routine start it reserves. */
   routineOwner?: RoutineOwner;
   authenticate?: AuthPredicate;
+  /** Look up the installed client at request time. It can be installed after the Mac app starts. */
+  resolveWindowCapture?: () => CaptureWindow | undefined;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
   hindsight?: Pick<HindsightIntegration, "bind">;
@@ -788,11 +800,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
     return current !== undefined && daemonToolScopeKey(current) === daemonToolScopeKey(expected);
   }
   /** Whether the session's owner is the admin desktop app, on a brain generation. */
-  function hasDesktopBrainOwner(sessionId: string): boolean {
+  function hasDesktopBrainOwner(sessionId: string, localOnly = false): boolean {
     const target = targetFor(ledger.actionSession(sessionId), false);
     return (
       target?.session.owner === "desktop" &&
       target.socket?.data.principal.kind === "admin" &&
+      (!localOnly || target.socket.data.principal.ownedDesktop === true) &&
       ledger.operatorGeneration(sessionId)?.driver === "brain"
     );
   }
@@ -2947,8 +2960,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 { taskId: command.taskId, dispatchId: command.commandId },
                 socket,
               );
-              const { driveLookup, contactNamePrefix } = command.payload;
-              if (driveLookup || contactNamePrefix !== undefined) {
+              const { driveLookup, contactNamePrefix, windowLookup } = command.payload;
+              if (driveLookup || contactNamePrefix !== undefined || windowLookup) {
                 if (!foregroundToolScope || !hasDesktopBrainOwner(command.sessionId))
                   throw new Error(
                     "This lookup requires the current desktop owner and a Brain session.",
@@ -2957,6 +2970,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   throw new Error("Drive is not configured for this desktop.");
                 if (contactNamePrefix !== undefined && !options.googleContactsRead)
                   throw new Error("Contacts is not configured for this desktop.");
+                if (
+                  windowLookup &&
+                  (!hasDesktopBrainOwner(command.sessionId, true) ||
+                    !options.resolveWindowCapture?.())
+                )
+                  throw new Error(
+                    "Window observation requires the local Mac app with sky-cua and Fireworks.",
+                  );
               }
             }
           }
@@ -3031,12 +3052,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const scopeKey = daemonToolScopeKey(expected);
       const sameOwner = () => sameDispatchOwner(expected);
       if (!isCurrentRun() || !sameOwner()) return;
-      const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
-      const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       const isCurrent = () => {
         const current = isCurrentRun() && daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
+      // The window cannot be combined with any other capability, including memory and coding.
+      if (lookup?.kind === "window") {
+        if (trigger !== "user" || !hasDesktopBrainOwner(sessionId, true)) return;
+        const capture = options.resolveWindowCapture?.();
+        if (!capture) return;
+        return lookup.bind(
+          expected,
+          capture,
+          admissionAccepted,
+          () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
+        );
+      }
+      const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
+      const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       const memory = options.hindsight?.bind({
         scope: { sessionId, threadGeneration: expected.threadGeneration },
         trigger: "read-only",
@@ -3105,6 +3138,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === googleCalendarReadToolName ||
           name === googleDriveReadToolName ||
           name === googleContactsReadToolName ||
+          name === skyCuaObserveToolName ||
           name === gmailLabelReadToolName ||
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName,

@@ -1066,6 +1066,8 @@ export const CONTACT_LOOKUP_INSTRUCTION =
   "Look up the name I selected in Google Contacts. Report matching display names or tell me if the lookup is unavailable.";
 export const DRIVE_LOOKUP_INSTRUCTION =
   "Check when the Google Doc I selected was last modified. Report the time from this lookup or tell me if it is unavailable.";
+export const WINDOW_LOOKUP_INSTRUCTION =
+  "Call sky_cua_observe once with {} to describe the window I selected, or tell me if the observation is unavailable.";
 export const contactNamePrefixSchema = z
   .string()
   .refine(
@@ -1073,6 +1075,22 @@ export const contactNamePrefixSchema = z
       value.trim() !== "" && utf8Length(value) <= 64 && !/[\p{Cc}\p{Surrogate}]/u.test(value),
     "Enter a name prefix of at most 64 UTF-8 bytes without control characters.",
   );
+export const windowBundleIdSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/,
+    "Enter a valid macOS bundle identifier of at most 255 characters.",
+  )
+  .refine(
+    (value) => !value.endsWith(".") && !value.includes(".."),
+    "Enter a valid macOS bundle identifier.",
+  );
+export const windowLookupSchema = z.strictObject({
+  pid: z.number().int().positive().max(2_147_483_647),
+  windowId: z.number().int().positive().max(4_294_967_295),
+  bundleId: windowBundleIdSchema,
+});
+export type WindowLookup = z.infer<typeof windowLookupSchema>;
 
 const commandPayloadSchemas = {
   PairDevice: z.object({
@@ -1095,6 +1113,7 @@ const commandPayloadSchemas = {
       instruction: z.string().min(1),
       contactNamePrefix: contactNamePrefixSchema.optional(),
       driveLookup: z.literal(true).optional(),
+      windowLookup: windowLookupSchema.optional(),
       includeTranscriptTail: z.boolean().optional(),
       attachmentIds: z
         .array(z.string().min(1))
@@ -1312,18 +1331,26 @@ const commandEnvelopeCoreSchema = envelopeBaseSchema
   .and(commandSchema)
   .refine(consultIsExcluded, { message: "Consult traffic must be excluded from ingestion" })
   .superRefine((value, context) => {
-    if (
-      value.type === "TaskSteer" &&
-      (value.payload.contactNamePrefix !== undefined || value.payload.driveLookup) &&
-      (value.source !== "desktop" ||
-        value.ingestionPolicy !== "exclude" ||
-        (value.payload.contactNamePrefix !== undefined &&
-          value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION) ||
-        (value.payload.driveLookup && value.payload.instruction !== DRIVE_LOOKUP_INSTRUCTION) ||
-        value.payload.attachmentIds?.length ||
-        value.payload.includeTranscriptTail)
-    )
-      context.addIssue({ code: "custom", message: "Invalid desktop lookup" });
+    if (value.type === "TaskSteer") {
+      const lookupKinds =
+        Number(value.payload.contactNamePrefix !== undefined) +
+        Number(Boolean(value.payload.driveLookup)) +
+        Number(value.payload.windowLookup !== undefined);
+      if (
+        lookupKinds > 1 ||
+        (lookupKinds === 1 &&
+          (value.source !== "desktop" ||
+            value.ingestionPolicy !== "exclude" ||
+            (value.payload.contactNamePrefix !== undefined &&
+              value.payload.instruction !== CONTACT_LOOKUP_INSTRUCTION) ||
+            (value.payload.driveLookup && value.payload.instruction !== DRIVE_LOOKUP_INSTRUCTION) ||
+            (value.payload.windowLookup !== undefined &&
+              value.payload.instruction !== WINDOW_LOOKUP_INSTRUCTION) ||
+            value.payload.attachmentIds !== undefined ||
+            value.payload.includeTranscriptTail !== undefined))
+      )
+        context.addIssue({ code: "custom", message: "Invalid desktop lookup" });
+    }
 
     if (
       (value.type === "TaskSteer" ||

@@ -43,13 +43,21 @@ test("starts the bundled executable with its own working directory, route and li
     `
     const fs = require("node:fs");
     fs.writeFileSync("args", JSON.stringify(process.argv.slice(2)));
+    fs.writeFileSync("instance", process.env.OVERSEER_DESKTOP_INSTANCE);
     process.stdin.resume().once("end", () => fs.writeFileSync("stopped", "EOF"));
     process.stdout.write("overseerd listening on ");
     setImmediate(() => console.log("127.0.0.1:" + process.env.OVERSEER_PORT));
   `,
-    { environment: { OVERSEER_CONTROL_URL: "ws://localhost:28787/v1/control" } },
+    {
+      environment: {
+        OVERSEER_CONTROL_URL: "ws://localhost:28787/v1/control",
+        OVERSEER_DESKTOP_INSTANCE: "inherited",
+      },
+    },
   );
   expect(await service.ready).toBe(28787);
+  expect(service.desktopInstance).not.toBe("inherited");
+  expect(await readFile(join(directory, "instance"), "utf8")).toBe(service.desktopInstance);
   expect(await readFile(join(directory, "args"), "utf8")).toBe('["--desktop-owned"]');
   await Promise.all([service.stop(), service.stop()]);
   expect(await readFile(join(directory, "stopped"), "utf8")).toBe("EOF");
@@ -84,7 +92,8 @@ test("detects a daemon that stops after becoming ready", async () => {
     report = resolve;
   });
   const { service, directory } = await startFixture(
-    `require("node:fs").watch(".", (event, file) => { if (file === "crash") process.exit(12); });
+    `const fs = require("node:fs");
+    setInterval(() => { if (fs.existsSync("crash")) process.exit(12); }, 10);
     console.log("overseerd listening on 127.0.0.1:12345");`,
     { onUnexpectedExit: report },
   );

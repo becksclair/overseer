@@ -5,6 +5,7 @@ import {
   androidEnrollmentQrResponseSchema,
   CONTACT_LOOKUP_INSTRUCTION,
   DRIVE_LOOKUP_INSTRUCTION,
+  WINDOW_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
   geminiEnabled,
   operatorReasoningChoice,
@@ -1123,8 +1124,11 @@ describe("protocol envelopes", () => {
       { instruction: "other" },
       { driveLookup: "other-doc" },
       { contactNamePrefix: "A" },
+      { windowLookup: { pid: 10, windowId: 20, bundleId: "dev.zed.Zed" } },
       { attachmentIds: ["a"] },
+      { attachmentIds: [] },
       { includeTranscriptTail: true },
+      { includeTranscriptTail: false },
     ])
       expect(() =>
         parseCommandEnvelope({ ...command, payload: { ...command.payload, ...extra } }),
@@ -1132,6 +1136,74 @@ describe("protocol envelopes", () => {
     for (const source of ["android", "openai", "operator"])
       expect(() => parseCommandEnvelope({ ...command, source })).toThrow();
     expect(() => parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" })).toThrow();
+  });
+
+  test("a window observation lookup is a strict desktop-only request without title or extra context", () => {
+    expect(WINDOW_LOOKUP_INSTRUCTION).toContain("sky_cua_observe");
+    expect(WINDOW_LOOKUP_INSTRUCTION).toContain("{}");
+    const command = {
+      ...base,
+      type: "TaskSteer",
+      commandId: "window-command",
+      taskId: "window-task",
+      source: "desktop",
+      ingestionPolicy: "exclude",
+      payload: {
+        instruction: WINDOW_LOOKUP_INSTRUCTION,
+        windowLookup: { pid: 4242, windowId: 9001, bundleId: "com.apple.TextEdit" },
+      },
+    } as const;
+    expect(parseCommandEnvelope(command)).toEqual(command);
+
+    for (const windowLookup of [
+      { pid: 0, windowId: 9001, bundleId: "com.apple.TextEdit" },
+      { pid: -1, windowId: 9001, bundleId: "com.apple.TextEdit" },
+      { pid: 1.5, windowId: 9001, bundleId: "com.apple.TextEdit" },
+      { pid: 2_147_483_648, windowId: 9001, bundleId: "com.apple.TextEdit" },
+      { pid: 4242, windowId: 0, bundleId: "com.apple.TextEdit" },
+      { pid: 4242, windowId: -5, bundleId: "com.apple.TextEdit" },
+      { pid: 4242, windowId: 4_294_967_296, bundleId: "com.apple.TextEdit" },
+      { pid: 4242, windowId: 9001, bundleId: "" },
+      { pid: 4242, windowId: 9001, bundleId: " " },
+      { pid: 4242, windowId: 9001, bundleId: ".com.apple.TextEdit" },
+      { pid: 4242, windowId: 9001, bundleId: "com.apple.TextEdit." },
+      { pid: 4242, windowId: 9001, bundleId: "com..TextEdit" },
+      { pid: 4242, windowId: 9001, bundleId: "com.apple/TextEdit" },
+      { pid: 4242, windowId: 9001, bundleId: "com.apple.TextEdit\n" },
+      { pid: 4242, windowId: 9001, bundleId: "a".repeat(256) },
+      {
+        pid: 4242,
+        windowId: 9001,
+        bundleId: "com.apple.TextEdit",
+        title: "Must not include title",
+      },
+    ]) {
+      expect(() =>
+        parseCommandEnvelope({ ...command, payload: { ...command.payload, windowLookup } }),
+      ).toThrow();
+    }
+
+    for (const extra of [
+      { instruction: "other" },
+      { instruction: DRIVE_LOOKUP_INSTRUCTION },
+      { instruction: CONTACT_LOOKUP_INSTRUCTION },
+      { driveLookup: true },
+      { contactNamePrefix: "Ada" },
+      { attachmentIds: ["a"] },
+      { attachmentIds: [] },
+      { includeTranscriptTail: true },
+      { includeTranscriptTail: false },
+      { extraField: true },
+    ])
+      expect(() =>
+        parseCommandEnvelope({ ...command, payload: { ...command.payload, ...extra } }),
+      ).toThrow();
+
+    for (const source of ["android", "openai", "operator", "consult"])
+      expect(() => parseCommandEnvelope({ ...command, source })).toThrow();
+    expect(() => parseCommandEnvelope({ ...command, ingestionPolicy: "eligible" })).toThrow();
+    const { taskId: _omitted, ...withoutTaskId } = command;
+    expect(() => parseCommandEnvelope(withoutTaskId)).toThrow();
   });
 
   test("accepts ordered attachment IDs and rejects duplicates or overflow", () => {

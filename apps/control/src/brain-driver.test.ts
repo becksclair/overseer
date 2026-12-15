@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  FIREWORKS_BRAIN_MODEL,
   type OperatorAction,
   type OperatorContract,
   type OperatorEvent,
@@ -18,11 +19,14 @@ import {
 import {
   CONTACT_LOOKUP_INSTRUCTION,
   DRIVE_LOOKUP_INSTRUCTION,
+  WINDOW_LOOKUP_INSTRUCTION,
   DEFAULT_VOICE_SETTINGS,
   type VoiceSettings,
 } from "@overseer/protocol";
 import { OpenAiLiveGateway, type ReplyJudge } from "@overseer/provider-openai";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { z } from "zod";
 import { command, startHindsightStub, task } from "./brain-driver-fixture.ts";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
@@ -31,6 +35,7 @@ import { googleCalendarReadToolName } from "./google-calendar-read.ts";
 import { gmailLabelRead, gmailLabelReadToolName } from "./gmail-label-read.ts";
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
+import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
 import { configureHindsight } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
@@ -1165,11 +1170,213 @@ describe("brain driver", () => {
     }
   });
 
-  test.each(["drive", "contact", "ordinary"] as const)(
+  test.each([
+    "owner",
+    "unpaired",
+    "stale",
+    "codex",
+    "t3",
+    "cancel",
+    "reconnect",
+    "window-changed",
+    "missing-client",
+    "no-image",
+    "child-failed",
+    "no-call",
+    "intermediate-text",
+  ] as const)("window observation through the control socket and Pi (%s)", async (scenario) => {
+    const {
+      directory,
+      fixture: codex,
+      openLedger,
+      start,
+    } = await daemonParts(() =>
+      scenario === "unpaired" ? { kind: "admin" } : { kind: "admin", ownedDesktop: true },
+    );
+    const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+    const t3 = new RecordingT3();
+    const fixture = startCompletionsFixture();
+    cleanups.push(() => fixture.stop());
+    const keyFile = join(directory, "fixture-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const manager = new BrainOperatorManager({
+      projectId: BRAIN_PROJECT_ID,
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: fixture.baseUrl,
+      systemPrompt: "Private foreground fixture",
+      transcripts: ledger.brainTranscripts.transcripts,
+    });
+    const operators = new OperatorDrivers(
+      t3,
+      { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+      (id, generation) => ledger.operatorGenerationDriver(id, generation),
+    );
+    const target = { pid: 4512, windowId: 4152, bundleId: "org.example.PrivateWindow" };
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const encoded = png.toString("base64");
+    const release = Promise.withResolvers<void>();
+    const captures: unknown[] = [];
+    const wire: string[] = [];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      if (wire.length === 1 && scenario !== "no-call") {
+        fixture.end({ toolCall: skyCuaObserveToolName });
+        fixture.answer(() => (scenario === "intermediate-text" ? "Unverified screenshot." : ""));
+      } else {
+        fixture.end({});
+        fixture.answer(() =>
+          messages.at(-1)?.role === "user"
+            ? scenario === "child-failed"
+              ? "data:image/png;base64,abc"
+              : "Synthetic code 425."
+            : "Code 425.",
+        );
+      }
+    });
+    const { portableRead, invocations } = collidingPortable(skyCuaObserveToolName);
+    let judges = 0;
+    const { runtime } = await start(ledger, t3, true, undefined, undefined, {
+      ...(scenario !== "codex" && { operators }),
+      portableRead,
+      async judgeReply() {
+        judges++;
+        return "partial";
+      },
+      async judgeNarration() {
+        judges++;
+        return true;
+      },
+      resolveWindowCapture() {
+        if (scenario === "missing-client") return;
+        return async (selected) => {
+          captures.push(selected);
+          if (scenario === "no-image") throw new Error("Private title");
+          if (scenario === "cancel" || scenario === "reconnect") await release.promise;
+          return { png, verify: async () => scenario !== "window-changed" || wire.length < 3 };
+        };
+      },
+    });
+    const id = "observation";
+    const owner = await connect(
+      runtime.port!,
+      id,
+      { type: "start", owner: "desktop" },
+      "local-owner",
+    );
+    let replacement: Awaited<ReturnType<typeof connect>> | undefined;
+    const steer = {
+      ...task(id, owner.epoch, "read", WINDOW_LOOKUP_INSTRUCTION),
+      createdAt: new Date(Date.now() - (scenario === "stale" ? 120_000 : 0)).toISOString(),
+      ingestionPolicy: "exclude",
+      payload: { instruction: WINDOW_LOOKUP_INSTRUCTION, windowLookup: target },
+    };
+    try {
+      owner.send(steer);
+      if (scenario === "unpaired" || scenario === "t3" || scenario === "missing-client") {
+        await until(() => owner.errors.length > 0);
+        expect(ledger.taskDispatchForCommand("read")).toBeNull();
+      } else if (scenario === "cancel" || scenario === "reconnect") {
+        await until(() => captures.length === 1);
+        if (scenario === "cancel") {
+          owner.send({
+            ...command(id, owner.epoch, "cancel"),
+            type: "TaskCancel",
+            taskId: "task-read",
+            payload: {},
+          });
+          await until(() => ledger.taskDispatchForCommand("read")?.state === "cancelled");
+        } else {
+          owner.close();
+          replacement = await connect(runtime.port!, id, undefined, "local-owner");
+          expect(replacement.epoch).toBeGreaterThan(owner.epoch);
+        }
+        release.resolve();
+        await until(() => png.every((byte) => byte === 0));
+        expect(wire.join("")).not.toContain(encoded);
+      } else {
+        await until(() => outcomes(ledger, id).length === 1);
+        const outcome = outcomes(ledger, id)[0];
+        expect(outcome?.ingestionPolicy).toBe("exclude");
+        if (scenario === "owner" || scenario === "intermediate-text") {
+          expect(outcome?.type).toBe("TaskCompleted");
+          expect(captures).toEqual([target]);
+          expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.tools])).toEqual(
+            [1, 0, 1].map((n) => [FIREWORKS_BRAIN_MODEL, "high", n]),
+          );
+          expect(wire[1]).toContain(encoded);
+          expect(wire[1]).not.toContain("Private foreground fixture");
+          expect(wire[2]).toContain("sky-cua");
+          expect(JSON.stringify([wire[0], wire[2]])).not.toContain(encoded);
+          expect(png.every((byte) => byte === 0)).toBe(true);
+          expect(captured(ledger, id)).toEqual([]);
+          expect(ledger.commitCommand(steer).duplicate).toBe(true);
+          const history = JSON.stringify([
+            ledger.replay(id, 0),
+            ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+          ]);
+          expect(history).not.toContain(encoded);
+          expect(history).not.toContain(target.bundleId);
+          expect(history).not.toContain("image_url");
+          expect(history).not.toContain("windowLookup");
+          expect(history).not.toContain("Unverified screenshot.");
+        } else expect(outcome?.type).toBe("TaskFailed");
+      }
+      if (
+        scenario === "window-changed" ||
+        scenario === "no-call" ||
+        scenario === "no-image" ||
+        scenario === "child-failed"
+      ) {
+        if (scenario === "window-changed") expect(wire).toHaveLength(3);
+        if (scenario === "no-call") expect(captures).toEqual([]);
+        if (scenario === "no-image") expect(wire.join("")).not.toContain("Private title");
+        expect(ledger.replay(id, 0).events.some((e) => e.type === "AssistantTurnFinal")).toBe(
+          false,
+        );
+        expect(
+          JSON.stringify(
+            ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+          ),
+        ).not.toContain("Code 425.");
+      } else if (
+        scenario !== "owner" &&
+        scenario !== "intermediate-text" &&
+        scenario !== "cancel" &&
+        scenario !== "reconnect"
+      ) {
+        expect(wire).toEqual([]);
+        expect(captures).toEqual([]);
+      }
+      expect([
+        invocations(),
+        judges,
+        codex.requests.length,
+        t3.actions.length,
+        t3.created.length,
+      ]).toEqual([0, 0, 0, 0, 0]);
+    } finally {
+      release.resolve();
+      owner.close();
+      replacement?.close();
+      await runtime.close();
+      await manager.close();
+      ledger.close();
+    }
+  });
+
+  test.each(["drive", "contact", "window", "ordinary"] as const)(
     "pending lookup instruction on restart (%s)",
     async (kind) => {
       const selected = kind !== "ordinary";
-      const instruction = kind === "drive" ? DRIVE_LOOKUP_INSTRUCTION : CONTACT_LOOKUP_INSTRUCTION;
+      const instruction =
+        kind === "window"
+          ? WINDOW_LOOKUP_INSTRUCTION
+          : kind === "drive"
+            ? DRIVE_LOOKUP_INSTRUCTION
+            : CONTACT_LOOKUP_INSTRUCTION;
       const { fixture, openLedger, start } = await daemonParts();
       const before = openLedger("brain");
       const id = "lookup-recovery";
@@ -1181,10 +1388,23 @@ describe("brain driver", () => {
           instruction,
           ...(kind === "contact" && { contactNamePrefix: "Zéli" }),
           ...(kind === "drive" && { driveLookup: true }),
+          ...(kind === "window" && {
+            windowLookup: { pid: 1234, windowId: 4567, bundleId: "test.fixture" },
+          }),
         },
       };
       before.commitCommand(original);
       expect(before.taskDispatchForCommand("read")?.state).toBe("pending");
+      if (kind === "window") {
+        expect(before.taskDispatchForCommand("read")?.requiredLookup).toBe("window");
+        const receipt = before.database
+          .query<{ envelope_json: string }, []>(
+            "SELECT envelope_json FROM command_receipts WHERE command_id = 'read'",
+          )
+          .get()!;
+        expect(JSON.parse(receipt.envelope_json).payload).toEqual({ instruction });
+        expect(receipt.envelope_json).not.toContain("test.fixture");
+      }
       before.close();
 
       const after = openLedger("brain");

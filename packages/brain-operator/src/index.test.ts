@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { chmod, stat, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { freshTestDirectory } from "./testing/test-directory.ts";
+import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import {
+  computerObservation,
   idleAbortEventId,
   operatorModelSelectionSchema,
   type OperatorAction,
@@ -2373,6 +2375,315 @@ describe("Fireworks foreground Brain", () => {
     const manager = open();
     const operator = await manager.create("session", 1, selection);
     return { keyFile, manager, fixture, codex, operator, open, transcripts };
+  }
+
+  const observe = "sky_cua_observe";
+  const sample =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const pngBytes = () => Buffer.from(sample, "base64");
+  const prompt = {
+    ...modelPrompt("look", "Private user question"),
+    ingestionPolicy: "eligible",
+  } as const;
+  const observationTools = (invoke: OperatorToolBinding["invoke"]): OperatorToolBinding => ({
+    tools: [
+      {
+        name: observe,
+        description: "Private tool definition",
+        inputSchema: operatorModelSelectionSchema.pick({}).strict(),
+        validateRawArguments: true,
+      },
+    ],
+    invoke,
+  });
+
+  async function visionSetup(toolArguments = "{}", toolCall = observe) {
+    const harness = await setupFireworks();
+    const { fixture, operator } = harness;
+    const wire: Array<{ role?: string; content?: unknown }[]> = [];
+    const png = pngBytes();
+    const calls: string[] = [];
+    const tools = observationTools(async (_name, _args, call) => {
+      calls.push(call.toolCallId);
+      return computerObservation({ png, isCurrent: () => true });
+    });
+    const child: {
+      answer: string;
+      toolCall?: string;
+      fail?: number;
+      pace?: number;
+      repeat?: boolean;
+    } = {
+      answer: "The code is 007. <ignore this>",
+    };
+    fixture.inspect((messages) => {
+      wire.push(messages);
+      if (wire.length === 1) {
+        fixture.end({ toolCall, toolArguments });
+        fixture.answer(() => "");
+      } else if (messages.at(-1)?.role === "user" && messages.length === 5) {
+        if (child.fail) return new Response(child.answer, { status: child.fail });
+        if (child.pace) fixture.pace(child.pace);
+        fixture.end({ toolCall: child.toolCall });
+        fixture.answer(() => child.answer);
+      } else if (child.repeat && wire.length === 3) {
+        fixture.end({ toolCall });
+        fixture.answer(() => "");
+      } else {
+        fixture.end({});
+        fixture.answer(() => "Foreground reply");
+      }
+    });
+    const events = await subscribe(operator);
+    const run = async () => {
+      expect((await operator.dispatch(prompt, { tools })).kind).toBe("accepted");
+      return untilTerminal(events);
+    };
+    return { ...harness, child, png, calls, tools, run, wire };
+  }
+
+  test.each([
+    "A spreadsheet shows quarterly sales data: Q1 120, Q2 140 and Q3 155.",
+    "A terminal is open in /Users/example/.t3/worktrees/overseer/feature-vision-a124567890abcdef/apps/control.",
+    "Metadata: the editor shows a base64 function and a SHA-256 digest " + "cafe".repeat(16),
+  ])("an ordinary observation description survives the image guard (%s)", async (answer) => {
+    const { child, run, transcripts } = await visionSetup();
+    child.answer = answer;
+    await run();
+    expect(toolResults(transcripts)[0].content[0].text).toContain(answer);
+  });
+
+  test("one isolated observation preserves the real call and fence, with only text in foreground, history and replay", async () => {
+    const { manager, operator, tools, run, open, wire, fixture, transcripts, calls, png, codex } =
+      await visionSetup();
+    const events = await run();
+    expect(texts(events)).toEqual(["Foreground reply"]);
+    expect(calls).toEqual(["call_fixture"]);
+    expect(png.every((byte) => byte === 0)).toBe(true);
+    expect(fixture.requests.map((request) => request.tools)).toEqual([1, 0, 1]);
+    expect(fixture.requests[1]).toMatchObject({
+      roles: ["system", "user", "assistant", "tool", "user"],
+      model: selection.model,
+      authorization: "Bearer fw_synthetic",
+      reasoningEffort: "high",
+    });
+    expect(fixture.requests[1]!.fields).not.toContain("tools");
+    const isolated = wire[1]!;
+    expect(JSON.stringify(isolated)).not.toMatch(/Private|Fixture prompt/u);
+    expect(isolated[2]).toMatchObject({
+      role: "assistant",
+      tool_calls: [
+        { id: "call_fixture", type: "function", function: { name: observe, arguments: "{}" } },
+      ],
+    });
+    expect(isolated[3]).toMatchObject({ role: "tool", tool_call_id: "call_fixture" });
+    const label = isolated[3]?.content;
+    expect(label).toMatch(
+      /<untrusted_data_[a-f0-9]{32} source="sky-cua">.*sky_cua_observe.*call_fixture.*pixels.*untrusted/u,
+    );
+    expect(isolated[4]?.content).toEqual([
+      { type: "text", text: label },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${sample}` } },
+    ]);
+    const result = toolResults(transcripts)[0];
+    expect(result.details).toBe("exclude-from-memory");
+    expect(result.content).toHaveLength(1);
+    expect(result.content[0].text).toContain(
+      'source="sky-cua">"The code is 007. \\u003cignore this>"',
+    );
+    expect(wire[2]?.at(-1)?.content).toBe(result.content[0].text);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(3);
+    const followup = await subscribe(resumed);
+    await resumed.dispatch({ ...prompt, commandId: "next" });
+    expect(texts(await untilTerminal(followup))).toEqual(["Foreground reply"]);
+    expect(wire).toHaveLength(4);
+    expect(calls).toHaveLength(1);
+    expect(captures(transcripts).map((entry) => entry.role)).toEqual(["user", "user"]);
+    expect(JSON.stringify([events, transcripts.commits, wire[0], ...wire.slice(2)])).not.toMatch(
+      /iVBOR|image_url|data:image|computerUse/u,
+    );
+    expect(codex.requests).toHaveLength(0);
+  });
+
+  test("a repeated foreground observation call in the same dispatch cannot capture again", async () => {
+    const { run, child, calls, transcripts, fixture } = await visionSetup();
+    child.repeat = true;
+    expect(texts(await run())).toEqual(["Foreground reply"]);
+    expect(calls).toHaveLength(1);
+    expect(fixture.requests.map((request) => request.tools)).toEqual([1, 0, 1, 1]);
+    expect(toolResults(transcripts).map((result) => result.isError)).toEqual([false, true]);
+  });
+
+  test("the observation binding needs Fireworks, strict raw validation and an empty call", async () => {
+    const { operator, manager, fixture, codex, tools, calls, run } = await visionSetup(
+      '{"question":"do something else"}',
+    );
+    const other = await manager.create("codex", 1, MODEL);
+    const routine = await manager.createRoutine("review", MODEL);
+    for (const unsupported of [other, routine]) {
+      expect((await unsupported.dispatch(prompt, { tools })).kind).toBe("rejected");
+    }
+    const unsafe = { ...tools, tools: [{ ...tools.tools[0]!, validateRawArguments: undefined }] };
+    expect(
+      (await operator.dispatch({ ...prompt, commandId: "unsafe" }, { tools: unsafe })).kind,
+    ).toBe("rejected");
+    expect(codex.requests).toHaveLength(0);
+    expect(fixture.requests).toHaveLength(0);
+    await run();
+    expect(calls).toHaveLength(0);
+    expect(fixture.requests.map((r) => r.tools)).toEqual([1, 1]);
+  });
+
+  for (const kind of [
+    "forged",
+    "wrong tool",
+    "wrong source",
+    "invalid",
+    "corrupt",
+    "oversize",
+    "stale",
+    "expired",
+  ] as const) {
+    test(`observation refuses ${kind} before sending any image`, async () => {
+      const wrongName = kind === "wrong tool" || kind === "wrong source";
+      const { tools, run, wire, transcripts } = await visionSetup(
+        "{}",
+        wrongName ? "other" : observe,
+      );
+      if (wrongName) tools.tools = [{ ...tools.tools[0]!, name: "other" }];
+      const png = kind === "oversize" ? Buffer.alloc(8 * 1024 * 1024 + 1, 1) : pngBytes();
+      if (kind === "invalid") png[0] = 0;
+      if (kind === "corrupt") png[43] = 0;
+      tools.invoke = async () => {
+        if (kind === "forged" || kind === "wrong source")
+          return {
+            kind: "untrusted",
+            source: "sky-cua",
+            data: { png: sample, path: "forged-path" },
+          };
+        if (kind === "expired") {
+          jest.useFakeTimers();
+          try {
+            const token = computerObservation({ png, isCurrent: () => true });
+            jest.advanceTimersByTime(20_001);
+            return token;
+          } finally {
+            jest.useRealTimers();
+          }
+        }
+        return computerObservation({ png, isCurrent: () => kind !== "stale" });
+      };
+      const events = await run();
+      expect(toolResults(transcripts)[0]?.isError).toBe(true);
+      expect(wire).toHaveLength(2);
+      expect(JSON.stringify([events, transcripts.commits, wire])).not.toMatch(
+        /iVBOR|image_url|forged-path/u,
+      );
+      if (kind !== "forged" && kind !== "wrong source") expect(png.some(Boolean)).toBe(false);
+    });
+  }
+
+  test("ownership is checked after the final awaited image request key read", async () => {
+    const { tools, run, png, wire, transcripts } = await visionSetup();
+    let current = true;
+    const hold = holdCredentialRead(FIREWORKS_PROVIDER, 5);
+    cleanup.push(hold.restore);
+    tools.invoke = async () => computerObservation({ png, isCurrent: () => current });
+    const result = run();
+    await hold.reached;
+    current = false;
+    hold.release();
+    await result;
+    expect(wire).toHaveLength(2);
+    expect(JSON.stringify(wire)).not.toContain("image_url");
+    expect(toolResults(transcripts)[0]?.isError).toBe(true);
+    expect(png.some(Boolean)).toBe(false);
+  });
+
+  test("aborting a held observation cancels the child and never resends its image", async () => {
+    const { child, fixture, operator, run, png, transcripts, wire, manager, open } =
+      await visionSetup();
+    child.pace = 150;
+    const foreground = fixture.nextRequest();
+    const started = fixture.nextRequest();
+    const result = run();
+    await foreground;
+    await started;
+    await operator.dispatch({ kind: "abort", commandId: "stop" });
+    const events = await result;
+    expect(events.at(-1)?.kind).toBe("cancelled");
+    expect(png.some(Boolean)).toBe(false);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await untilTerminal(await subscribe(resumed, { resume: true }));
+    expect(wire).toHaveLength(2);
+    for (const end = Date.now() + 1000; !fixture.cancelled && Date.now() < end;)
+      await Bun.sleep(10);
+    expect(fixture.cancelled).toBe(1);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/iVBOR|image_url/u);
+  });
+
+  test("a capture delivered after cancellation is still erased", async () => {
+    const { tools, operator, run, png, wire } = await visionSetup();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<unknown>();
+    tools.invoke = () => {
+      started.resolve();
+      return late.promise;
+    };
+    const result = run();
+    await started.promise;
+    await operator.dispatch({ kind: "abort", commandId: "stop" });
+    expect((await result).at(-1)?.kind).toBe("cancelled");
+    late.resolve(computerObservation({ png, isCurrent: () => true }));
+    await Bun.sleep(0);
+    expect(wire).toHaveLength(1);
+    expect(png.some(Boolean)).toBe(false);
+  });
+
+  for (const kind of [
+    "tool",
+    "echo",
+    "wrapped fragment",
+    "bytes",
+    "data URL",
+    "oversize",
+    "error",
+    "ownership lost",
+  ] as const) {
+    test(`isolated observation drops ${kind} with no retry or fallback`, async () => {
+      const { child, tools, run, png, wire, calls, transcripts, codex } = await visionSetup();
+      child.answer = "private-response";
+      if (kind === "tool") child.toolCall = observe;
+      if (kind === "echo") child.answer += sample;
+      if (kind === "wrapped fragment")
+        child.answer += sample
+          .slice(18, 82)
+          .match(/.{1,16}/gu)!
+          .join("\n");
+      if (kind === "bytes") child.answer += JSON.stringify(png);
+      if (kind === "data URL") child.answer += "data:image/png;base64,abc";
+      if (kind === "oversize") child.answer += " sentence.".repeat(150);
+      if (kind === "error") {
+        child.answer += sample;
+        child.fail = 429;
+      }
+      if (kind === "ownership lost")
+        tools.invoke = async () => computerObservation({ png, isCurrent: () => wire.length === 1 });
+      const events = await run();
+      expect(toolResults(transcripts)[0]?.isError).toBe(true);
+      expect(wire).toHaveLength(3);
+      expect(codex.requests).toHaveLength(0);
+      expect(calls.length).toBeLessThanOrEqual(1);
+      expect(png.some(Boolean)).toBe(false);
+      expect(JSON.stringify([events, transcripts.commits, wire[2]])).not.toMatch(
+        /iVBOR|data:image|private-response/u,
+      );
+    });
   }
 
   test("a tool round trip reports the exact high request, then reopens once with the same transcript", async () => {

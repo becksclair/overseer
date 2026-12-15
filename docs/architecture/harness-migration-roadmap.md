@@ -11,7 +11,7 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
 4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
 
-## Progress through `59c29d04`
+## Migration progress
 
 **T3 remains the default.** The first isolated Brain session passed its four checks. A change of default still needs a review of real use across both drivers. Choose a driver for new generations in Settings or with `OVERSEER_OPERATOR_DRIVER`. Resuming a generation keeps its original driver.
 
@@ -26,6 +26,10 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 - Scheduled learning reviews eligible tasks on current T3 bindings, even when Brain runs the review. The daemon can pin an `openai-codex` model and effort at claim time (`2cccb0d8`). Later configuration changes affect future claims only. Desktop Settings shows the schedule, any open run and the last settled outcome when available (`93108212`). Startup creates no routine. The [administrator handoff](../../README.md#moving-the-schedule-into-the-daemon) from the T3 scheduled task still awaits a live cutover.
 
 ### Stage 3 is available for opt-in trials
+
+The 7.2.0 baseline includes opt-in Fireworks Brain. Stage 3 now includes a single read-only `/look` from the local Mac desktop. The owner chooses and confirms one window. Only `sky_cua_observe` is available for that task. A separate, tool-free `computerUse` completion reads the pixels on the pinned high-effort route. The general executor remains open. T3 remains the default driver and handles coding.
+
+On December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts) read a random six-digit image through Brain and the live Fireworks router. A separate disposable Mac test verified denial without Screen Recording, then captured one synthetic window with Screen Recording alone. The installed Sky CUA service produced WebP. The adapter removed the temporary file, converted the image to PNG and verified the same PNG reached Pi’s outgoing request at a local fixture. No guest screenshot went to a live provider.
 
 - Brain tools include weather, daemon health, routine and reminder reads, the reminder cards above, watch-rule listing and approved removal, and `memory_recall`. Automatic memory capture is a separate opt-in.
 - On typed tasks from the desktop owner, `get_current_model` reports the requested model and effort (`a9d0f7a2`). `get_session_voice` reports the conversation's saved provider and voice, even outside a call (`d66195ea`).
@@ -47,6 +51,10 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 The desktop Brain offers `delegate_coding`, `coding_status`, `coding_steer` and `coding_cancel` only when the owner opts in to one T3 project, instance and model and the T3 host advertises its enforced coding worker policy, under which T3 asks for approval of each edit; ordinary installs are unaffected. Brain does not offer `codex_lookup`, since no enforced read-only connector boundary exists yet. Other gaps include display assets, phone tools, broader portable MCP support, skill and command support beyond drafts, executable hooks and the full injection test suite. Only scoped policy tests cover that last gate.
 
 ### Stage 4 is underway
+
+**On hold until the macOS migration and Stage 3 both finish.** Keep one GPT-Live conversation and microphone owner. First prove that one fresh Mac observation is heard on the original call. Bind the call owner, session and epoch separately from the Mac grant, process, window, observation revision and expiry. Drop stale results and queued speech on revocation, target switch or owner change. A phone or watch cannot grant Mac access. Then test one explicitly approved reversible effect with independent readback.
+
+For later cancellable plans, pause dispatch locally on interruption and resolve intent from speech, including unrelated speech. Verify the actual state before claiming a stop or completion. Keep transcript guesses and optional latest-only local previews outside the authority path. Measure interruption, recognition, verified guest effects, actual playback and false claims separately. These follow-ons are outside the current release.
 
 `overseerd plugins import` copies packages into `~/.overseer/plugins`. The OpenCode operator adapter is retired. Legacy snapshot compatibility remains.
 

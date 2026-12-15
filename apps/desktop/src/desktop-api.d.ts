@@ -118,6 +118,9 @@ interface Window {
       list(): Promise<Array<{ label: string; id: string }> | null>;
       preview(id: string): Promise<string | null>;
     };
+    windows: {
+      list(): Promise<import("./mac-snapshot.ts").MacWindowListResult>;
+    };
     attachments: {
       pick(request: {
         requestId: string;

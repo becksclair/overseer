@@ -14,6 +14,7 @@ if (!marker) throw new Error("Run mise run desktop:qa from the worktree to use i
 const build = resolve("dist/desktop-qa");
 const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
+const look = process.argv.includes("--look");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
@@ -61,10 +62,13 @@ function pick(filePaths) {
   }, filePaths);
 }
 
-async function selectQaSession(page) {
+async function selectQaSession(page, click = false) {
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
-  await card.focus();
-  await page.keyboard.press("Enter");
+  if (click) await card.click();
+  else {
+    await card.focus();
+    await page.keyboard.press("Enter");
+  }
   await page.waitForFunction(
     (id) =>
       document.querySelector(`[data-session-id="${id}"]`)?.getAttribute("aria-selected") === "true",
@@ -73,6 +77,100 @@ async function selectQaSession(page) {
   const library = page.locator(".session-library");
   await library.getByRole("button", { name: "Close", exact: true }).click();
   await library.waitFor({ state: "hidden" });
+}
+
+// Exercise the real packaged preload and renderer with synthetic metadata. This fixture has no
+// desktop grant, no screen capture and no provider. Record the one command at the IPC boundary.
+async function proveWindowSelection() {
+  const opened = app.waitForEvent("window");
+  await app.evaluate(async ({ BrowserWindow }, root) => {
+    const window = new BrowserWindow({
+      width: 520,
+      height: 720,
+      webPreferences: {
+        preload: root + "/dist/preload.cjs",
+        additionalArguments: ["--overseer-local-commands"],
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    const contents = window.webContents;
+    contents.ipc.handle("desktop-eligible-windows", () => ({
+      status: "ok",
+      windows: [
+        { pid: 24, id: 17, bundleId: "test.editor", ownerName: "Editor", title: "<b>Notes</b>" },
+        { pid: 25, id: 18, bundleId: "test.viewer", ownerName: "Viewer", title: "Test card" },
+      ],
+    }));
+    globalThis.lookSubmissions = [];
+    contents.ipc.handle("control-send", (_event, command) => {
+      if (command.type === "TaskSteer") globalThis.lookSubmissions.push(command);
+      return { sent: true };
+    });
+    await window.loadFile(root + "/renderer.html");
+  }, resolve("apps/desktop"));
+  const page = await opened;
+  await page.bringToFront();
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
+  await selectQaSession(page, true);
+  const submissions = () => app.evaluate(() => globalThis.lookSubmissions);
+  const input = page.locator("#task-input");
+  const confirm = page.locator("#look-confirm");
+  const options = page.locator(".look-window-option");
+  const open = async () => {
+    await input.fill("/look");
+    await input.press("Enter");
+    await options.first().waitFor({ state: "visible", timeout: 10000 });
+    assert(await confirm.isDisabled());
+    assert.equal(await options.first().locator("b").count(), 0);
+    assert.match(await options.first().innerText(), /<b>Notes<\/b>/);
+    assert.match(await page.locator("#look-disclosure").innerText(), /Fireworks/);
+  };
+  await open();
+  await options.first().click();
+  await page.keyboard.press("Escape");
+  await page.locator("#look-dialog").waitFor({ state: "hidden" });
+  await open();
+  await options.last().click();
+  await page.locator("#look-refresh").click();
+  await options.first().waitFor({ state: "visible" });
+  assert(await confirm.isDisabled());
+  assert.deepEqual(await submissions(), []);
+  await options.last().click();
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await page.screenshot({ path: `test-results/look-${theme}.png` });
+  }
+  await confirm.click();
+  await page.waitForFunction(() => !document.querySelector("#look-dialog").open);
+  await page.waitForFunction(() => document.querySelector("#task-input").disabled);
+  const sent = await submissions();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].ingestionPolicy, "exclude");
+  assert.deepEqual(sent[0].payload.windowLookup, {
+    pid: 25,
+    windowId: 18,
+    bundleId: "test.viewer",
+  });
+  assert(!JSON.stringify(sent).includes("Test card"));
+  await writeFile(
+    "test-results/look.json",
+    JSON.stringify({ marker, confirmed: sent.length, cancel: true, refresh: true }),
+  );
+}
+
+async function useTheme(page, theme) {
+  await app.evaluate(({ nativeTheme }, source) => {
+    nativeTheme.themeSource = source;
+  }, theme);
+  // Playwright pins the page's colour scheme, which would override nativeTheme.
+  await page.emulateMedia({ colorScheme: theme });
+  await page.waitForFunction(
+    (dark) => matchMedia("(prefers-color-scheme: dark)").matches === dark,
+    theme === "dark",
+  );
 }
 
 // Synthetic files only: two Unicode names, one ASCII name and one NUL-byte file the daemon rejects.
@@ -87,15 +185,7 @@ async function proveCompleteAttachmentSend(page) {
   const dangerColour = { light: "rgb(157, 23, 77)", dark: "rgb(251, 208, 232)" };
   const shot = async (name) => {
     for (const theme of ["light", "dark"]) {
-      await app.evaluate(({ nativeTheme }, source) => {
-        nativeTheme.themeSource = source;
-      }, theme);
-      // Playwright pins the page's colour scheme, which would override nativeTheme.
-      await page.emulateMedia({ colorScheme: theme });
-      await page.waitForFunction(
-        (dark) => matchMedia("(prefers-color-scheme: dark)").matches === dark,
-        theme === "dark",
-      );
+      await useTheme(page, theme);
       const hint = page.locator(".attachment-hint");
       if (await hint.count())
         assert.equal(
@@ -252,7 +342,11 @@ try {
   await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
-  if (attachments) {
+  if (look) {
+    await mkdir("test-results", { recursive: true });
+    await proveWindowSelection();
+    await closeApp();
+  } else if (attachments) {
     await selectQaSession(page);
     await proveCompleteAttachmentSend(page);
     const video = page.video();

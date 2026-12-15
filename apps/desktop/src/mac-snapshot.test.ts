@@ -3,6 +3,9 @@ import {
   domainMatchesDenied,
   evaluateRegionEligibility,
   evaluateSnapshotEligibility,
+  evaluateWindowListEligibility,
+  listEligibleMacWindows,
+  parseMacWindowListOutput,
   selectFocusSafeWindow,
 } from "./mac-snapshot.ts";
 
@@ -177,5 +180,305 @@ describe("mac-snapshot policy and focus safety", () => {
     expect(overlapBrowserToctou.allowed).toBe(false);
     if (!overlapBrowserToctou.allowed)
       expect(overlapBrowserToctou.reason).toBe("origin_changed_during_capture");
+  });
+});
+
+describe("mac-snapshot metadata-only window listing (list-windows)", () => {
+  test("excludes our entire own app by PID, bundle ID, and sub-bundles", () => {
+    const byPid = evaluateWindowListEligibility(
+      {
+        pid: 999,
+        id: 101,
+        bundleId: "dev.zed.Zed",
+        ownerName: "Zed",
+        title: "index.ts",
+      },
+      { excludePid: 999 },
+    );
+    expect(byPid).toMatchObject({ allowed: false, reason: "own_app" });
+
+    for (const bundleId of [
+      "com.heliasar.overseer",
+      "com.heliasar.overseer.helper",
+      "com.heliasar.overseer.helper.Renderer",
+    ]) {
+      const verdict = evaluateWindowListEligibility({
+        pid: 123,
+        id: 456,
+        bundleId,
+        ownerName: "Overseer",
+        title: "Overseer",
+      });
+      expect(verdict).toMatchObject({ allowed: false, reason: "own_app" });
+    }
+  });
+
+  test("fails closed on missing or malformed window identity", () => {
+    const invalidInputs = [
+      { pid: 0, id: 10, bundleId: "com.apple.TextEdit", ownerName: "TextEdit", title: "Notes" },
+      { pid: 10, id: 0, bundleId: "com.apple.TextEdit", ownerName: "TextEdit", title: "Notes" },
+      { pid: 10, id: 20, bundleId: undefined, ownerName: "TextEdit", title: "Notes" },
+      { pid: 10, id: 20, bundleId: "", ownerName: "TextEdit", title: "Notes" },
+      { pid: 10, id: 20, bundleId: "bad/bundle", ownerName: "TextEdit", title: "Notes" },
+      { pid: 10, id: 20, bundleId: "com.apple.TextEdit", ownerName: "   ", title: "Notes" },
+    ];
+    for (const input of invalidInputs) {
+      expect(evaluateWindowListEligibility(input)).toMatchObject({
+        allowed: false,
+        reason: "missing_identity",
+      });
+    }
+  });
+
+  test("blocks sensitive bundles, messaging apps, system chrome, configured CG titles, and browser windows when domain denylist is active (no AX reads)", async () => {
+    const policy = {
+      deniedBundles: ["com.acme.Vault"],
+      deniedTitles: ["payroll", "private"],
+      deniedDomains: ["bank.example.com"],
+    };
+
+    for (const [bundleId, ownerName, expectedReason] of [
+      ["com.1password.1password", "1Password", "denied_app"],
+      ["com.1password.1password.helper", "1Password", "denied_app"],
+      ["com.acme.Vault", "Vault", "denied_app"],
+      ["com.apple.MobileSMS", "Messages", "denied_messaging"],
+      ["org.whispersystems.signal-desktop", "Signal", "denied_messaging"],
+      ["com.apple.dock", "Dock", "system_chrome"],
+    ] as const) {
+      expect(
+        evaluateWindowListEligibility(
+          { pid: 200, id: 300, bundleId, ownerName, title: "Safe" },
+          { policy },
+        ),
+      ).toMatchObject({ allowed: false, reason: expectedReason });
+    }
+
+    // Configured title denylist requires a non-empty CG title and fails closed when missing.
+    expect(
+      evaluateWindowListEligibility(
+        { pid: 200, id: 301, bundleId: "com.apple.TextEdit", ownerName: "TextEdit", title: "" },
+        { policy },
+      ),
+    ).toMatchObject({ allowed: false, reason: "unverified_window_title" });
+
+    // Matches CG title even beyond display truncation length.
+    expect(
+      evaluateWindowListEligibility(
+        {
+          pid: 200,
+          id: 302,
+          bundleId: "com.apple.TextEdit",
+          ownerName: "TextEdit",
+          title: `${"x".repeat(240)} Payroll 2026`,
+        },
+        { policy },
+      ),
+    ).toMatchObject({ allowed: false, reason: "denied_title" });
+
+    // Non-browser with non-denied CG title remains eligible even when deniedDomains is configured.
+    expect(
+      evaluateWindowListEligibility(
+        {
+          pid: 200,
+          id: 303,
+          bundleId: "com.apple.TextEdit",
+          ownerName: "TextEdit",
+          title: "Release notes",
+        },
+        { policy },
+      ),
+    ).toEqual({ allowed: true });
+
+    // Any browser window is declined fail-closed when deniedDomains is configured (no AX reads).
+    for (const [bundleId, ownerName] of [
+      ["com.brave.Browser", "Brave Browser"],
+      ["com.apple.Safari", "Safari"],
+      ["com.google.Chrome", "Google Chrome"],
+    ] as const) {
+      expect(
+        evaluateWindowListEligibility(
+          { pid: 200, id: 304, bundleId, ownerName, title: "Docs" },
+          { policy },
+        ),
+      ).toMatchObject({ allowed: false, reason: "denied_domain" });
+    }
+
+    // Browser windows are eligible when no domain denylist is configured.
+    expect(
+      evaluateWindowListEligibility(
+        {
+          pid: 200,
+          id: 306,
+          bundleId: "com.brave.Browser",
+          ownerName: "Brave Browser",
+          title: "Docs",
+        },
+        { policy: { deniedTitles: ["payroll"] } },
+      ),
+    ).toEqual({ allowed: true });
+
+    // Verify Swift list-windows stays strictly CG metadata-only: zero AX reads, capture, or activation.
+    const swiftSource = await Bun.file(
+      new URL("../native/mac-snapshot/SnapShot.swift", import.meta.url),
+    ).text();
+    const listCaseStart = swiftSource.indexOf('case "list-windows":');
+    const captureCaseStart = swiftSource.indexOf('case "capture-window":');
+    expect(listCaseStart).toBeGreaterThan(-1);
+    expect(captureCaseStart).toBeGreaterThan(listCaseStart);
+    const listCaseBody = swiftSource.slice(listCaseStart, captureCaseStart);
+    expect(listCaseBody).toContain("CGWindowSharingType.none");
+    for (const forbidden of [
+      "AXIsProcessTrusted",
+      "matchAxWindow",
+      "axAttribute",
+      "readBrowserActiveHost",
+      "screencapture",
+      "captureWindowPng",
+      "CGWindowListCreateImage",
+      "CGRequestScreenCaptureAccess",
+      "activate(",
+    ]) {
+      expect(listCaseBody).not.toContain(forbidden);
+    }
+  });
+
+  test("listEligibleMacWindows passes policy flags and re-filters helper output fail-closed", async () => {
+    const capturedCalls: Array<{ helper: string; args: string[] }> = [];
+    const helperJson = JSON.stringify([
+      {
+        pid: 500,
+        id: 1001,
+        bundleId: "com.apple.TextEdit",
+        ownerName: "TextEdit",
+        title: "<b>Untrusted</b>\nnotes",
+      },
+      // Duplicate pid+id should be collapsed.
+      {
+        pid: 500,
+        id: 1001,
+        bundleId: "com.apple.TextEdit",
+        ownerName: "TextEdit",
+        title: "Duplicate",
+      },
+      // Own app and sensitive/missing-identity entries must be dropped even if helper returned them.
+      {
+        pid: 999,
+        id: 1002,
+        bundleId: "com.heliasar.overseer",
+        ownerName: "Overseer",
+        title: "Overseer",
+      },
+      {
+        pid: 501,
+        id: 1003,
+        bundleId: "com.1password.1password",
+        ownerName: "1Password",
+        title: "Vault",
+      },
+      {
+        pid: 502,
+        id: 1004,
+        bundleId: "",
+        ownerName: "Unsigned",
+        title: "Mystery",
+      },
+      {
+        pid: 503,
+        id: 1005,
+        bundleId: "dev.zed.Zed",
+        ownerName: "Zed",
+        title: "Secret Payroll",
+      },
+      {
+        pid: 504,
+        id: 1006,
+        bundleId: "com.brave.Browser",
+        ownerName: "Brave Browser",
+        title: "Safe Docs",
+      },
+    ]);
+
+    const result = await listEligibleMacWindows({
+      bundleRoot: "/fake/bundle",
+      excludePid: 999,
+      policy: {
+        deniedBundles: ["com.acme.Private"],
+        deniedTitles: ["payroll"],
+        deniedDomains: ["bank.example.com"],
+      },
+      platform: "darwin",
+      resolveHelper: () => "/fake/overseer-snapshot",
+      execHelper: async (helper, args) => {
+        capturedCalls.push({ helper, args });
+        return { stdout: helperJson };
+      },
+    });
+
+    expect(capturedCalls).toEqual([
+      {
+        helper: "/fake/overseer-snapshot",
+        args: [
+          "list-windows",
+          "--exclude-pid",
+          "999",
+          "--denied-bundles",
+          "com.acme.Private",
+          "--denied-titles",
+          "payroll",
+          "--denied-domains",
+          "bank.example.com",
+        ],
+      },
+    ]);
+    expect(result).toEqual({
+      status: "ok",
+      windows: [
+        {
+          pid: 500,
+          id: 1001,
+          bundleId: "com.apple.TextEdit",
+          ownerName: "TextEdit",
+          title: "<b>Untrusted</b> notes",
+        },
+      ],
+    });
+
+    // Unavailable / malformed / non-darwin / missing-helper all fail closed.
+    expect(
+      await listEligibleMacWindows({
+        bundleRoot: "/fake",
+        platform: "darwin",
+        resolveHelper: () => "/fake/overseer-snapshot",
+        execHelper: async () => ({ error: new Error("timed out"), stdout: helperJson }),
+      }),
+    ).toMatchObject({ status: "unavailable", reason: "helper_error" });
+    expect(
+      parseMacWindowListOutput(
+        JSON.stringify({
+          status: "unavailable",
+          reason: "window_list_unavailable",
+          message: "No list",
+        }),
+      ),
+    ).toEqual({
+      status: "unavailable",
+      reason: "window_list_unavailable",
+      message: "No list",
+    });
+    expect(parseMacWindowListOutput("not json")).toMatchObject({
+      status: "unavailable",
+      reason: "invalid_helper_output",
+    });
+    expect(await listEligibleMacWindows({ bundleRoot: "/fake", platform: "linux" })).toMatchObject({
+      status: "unavailable",
+      reason: "unsupported_platform",
+    });
+    expect(
+      await listEligibleMacWindows({
+        bundleRoot: "/fake",
+        platform: "darwin",
+        resolveHelper: () => undefined,
+      }),
+    ).toMatchObject({ status: "unavailable", reason: "helper_missing" });
   });
 });

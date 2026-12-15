@@ -78,7 +78,7 @@ import {
   expireComposerFiles,
 } from "./attachment-policy.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
-import { desktopLookup, lookupCommand } from "./personal-lookup.ts";
+import { desktopLookup, desktopWindowLookup, lookupCommand } from "./personal-lookup.ts";
 import {
   VoiceOrb,
   type VoiceOrbActivity,
@@ -116,6 +116,8 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
+import { windowKey, windowPicker } from "./window-picker.ts";
+import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { operatorDriverForm } from "./operator-driver-form.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
 import {
@@ -1054,6 +1056,7 @@ function updateComposerAvailability() {
   taskInput.disabled = !canCompose;
   commandButton.disabled = !commandScope();
   chooser.current();
+  lookPicker.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
   sendTaskButton.disabled = !canCompose || !hasText || !!sendBlock;
@@ -1168,6 +1171,7 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
+  if (lookDialog.open) lookPicker.cancel();
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
@@ -1640,6 +1644,7 @@ function clearTaskState(taskId: string | undefined) {
 function handleControlEvent(event: EventEnvelope) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
+  if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
@@ -1837,6 +1842,7 @@ window.overseer.control.onMessage((raw) => {
 
 window.overseer.control.onStatus(() => {
   if (commandDialog.open) chooser.cancel();
+  if (lookDialog.open) lookPicker.cancel();
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
@@ -2640,6 +2646,12 @@ cancelButton.addEventListener("click", () => {
 const contactDialog = element<HTMLDialogElement>("#contact-dialog");
 const driveDialog = element<HTMLDialogElement>("#drive-dialog");
 const contactPrefix = element<HTMLInputElement>("#contact-prefix");
+const lookDialog = element<HTMLDialogElement>("#look-dialog");
+const lookList = element<HTMLElement>("#look-list");
+const lookStatus = element<HTMLElement>("#look-status");
+const lookRefresh = element<HTMLButtonElement>("#look-refresh");
+const lookCancel = element<HTMLButtonElement>("#look-cancel");
+const lookConfirm = element<HTMLButtonElement>("#look-confirm");
 
 for (const [dialog, cancel, confirm] of [
   [contactDialog, "#contact-cancel", "#contact-find"],
@@ -2648,6 +2660,143 @@ for (const [dialog, cancel, confirm] of [
   element(cancel).addEventListener("click", () => dialog.close());
   element(confirm).addEventListener("click", () => dialog.close("confirmed"));
 }
+
+let lookOwner: ControlIdentity | undefined;
+let renderedLookWindows: readonly MacEligibleWindow[] | undefined;
+
+function lookScope() {
+  if (
+    !lookOwner ||
+    controlLost ||
+    identity !== lookOwner ||
+    identity.sessionId !== sessionSelection.sessionId ||
+    taskInput.value.trim() !== "/look" ||
+    composerAttachments.size > 0 ||
+    activeTaskId !== undefined ||
+    selectedCatalogItem()?.deletion
+  )
+    return undefined;
+  return JSON.stringify([
+    sessionSelection,
+    selectedCatalogItem()?.contextEpoch,
+    lookOwner.sessionId,
+    lookOwner.connectionEpoch,
+  ]);
+}
+
+const lookPicker = windowPicker({
+  listWindows: () => window.overseer.windows.list(),
+  scope: lookScope,
+  show() {
+    renderedLookWindows = undefined;
+    lookList.replaceChildren();
+    lookList.hidden = true;
+    lookStatus.textContent = "";
+    lookConfirm.disabled = true;
+    lookRefresh.disabled = true;
+    lookDialog.returnValue = "";
+    lookDialog.showModal();
+    lookCancel.focus();
+  },
+  close() {
+    renderedLookWindows = undefined;
+    lookList.replaceChildren();
+    lookList.hidden = true;
+    lookStatus.textContent = "";
+    lookConfirm.disabled = true;
+    lookRefresh.disabled = false;
+    if (lookDialog.open) lookDialog.close();
+  },
+  render(view) {
+    if ("status" in view) {
+      renderedLookWindows = undefined;
+      lookList.replaceChildren();
+      lookList.hidden = true;
+      lookStatus.textContent = view.status;
+      lookConfirm.disabled = true;
+      lookRefresh.disabled = Boolean(view.busy);
+      return;
+    }
+    lookRefresh.disabled = false;
+    lookConfirm.disabled = !view.canConfirm;
+    lookStatus.textContent = view.selectedKey
+      ? "One window selected. Confirm to share one image with Fireworks."
+      : "Choose one eligible window below.";
+    if (renderedLookWindows !== view.windows) {
+      renderedLookWindows = view.windows;
+      lookList.replaceChildren();
+      for (const win of view.windows) {
+        const key = windowKey(win);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "look-window-option";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", String(view.selectedKey === key));
+        item.dataset.windowKey = key;
+
+        const app = document.createElement("span");
+        app.className = "look-window-option__app";
+        app.textContent = win.ownerName;
+
+        const title = document.createElement("span");
+        title.className = "look-window-option__title";
+        if (win.title) {
+          title.textContent = win.title;
+        } else {
+          title.textContent = "Untitled window";
+          title.dataset.untitled = "true";
+        }
+
+        const bundle = document.createElement("span");
+        bundle.className = "look-window-option__bundle";
+        bundle.textContent = win.bundleId;
+
+        item.append(app, title, bundle);
+        item.addEventListener("click", () => lookPicker.select(key));
+        lookList.append(item);
+      }
+      lookList.hidden = false;
+    } else {
+      for (const item of lookList.querySelectorAll<HTMLButtonElement>(".look-window-option")) {
+        item.setAttribute("aria-selected", String(item.dataset.windowKey === view.selectedKey));
+      }
+    }
+  },
+});
+
+lookList.addEventListener("keydown", (event) => {
+  const options = [...lookList.querySelectorAll<HTMLButtonElement>(".look-window-option")];
+  if (!options.length) return;
+  const active = document.activeElement;
+  const index = active instanceof HTMLButtonElement ? options.indexOf(active) : -1;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    options[(index + 1) % options.length]!.focus();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    options[(index - 1 + options.length) % options.length]!.focus();
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    options[0]!.focus();
+  } else if (event.key === "End") {
+    event.preventDefault();
+    options.at(-1)!.focus();
+  }
+});
+
+lookDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  lookPicker.cancel();
+});
+lookDialog.addEventListener("close", () => {
+  // A queued close event can outlive Escape and arrive after the next /look has opened.
+  if (!lookDialog.open) lookPicker.cancel();
+});
+lookCancel.addEventListener("click", lookPicker.cancel);
+lookRefresh.addEventListener("click", () => void lookPicker.refresh());
+lookConfirm.addEventListener("click", () => {
+  void lookPicker.confirm();
+});
 
 async function submitComposer(instruction: string, attachmentIds: string[]) {
   const lookup = lookupCommand(instruction, window.overseer.localCommands, !!attachmentIds.length);
@@ -2660,9 +2809,43 @@ async function submitComposer(instruction: string, attachmentIds: string[]) {
     composerAttachments.size ||
     activeTaskId ||
     contactDialog.open ||
-    driveDialog.open
+    driveDialog.open ||
+    lookDialog.open
   )
     return;
+
+  if (lookup === "/look") {
+    const select = desktopWindowLookup(owner);
+    lookOwner = owner;
+    let target;
+    try {
+      target = await lookPicker.open();
+    } finally {
+      if (lookOwner === owner) lookOwner = undefined;
+    }
+    if (!target) return;
+
+    return delegate((taskId) =>
+      queueCommand(async () => {
+        const current =
+          !controlLost &&
+          identity === owner &&
+          identity.sessionId === sessionSelection.sessionId &&
+          !composerAttachments.size &&
+          taskInput.value.trim() === "/look"
+            ? identity
+            : undefined;
+        const command = select(target, current, taskId, voiceProvider);
+        // The confirmation belongs to this connection only. Never retry across a reconnect.
+        const result = await window.overseer.control.send(command);
+        if (result.uncertain)
+          throw new Error(
+            "Lookup delivery is uncertain. Check the conversation before trying again.",
+          );
+        if (!result.sent) throw new Error(result.reason ?? "Lookup was not sent.");
+      }),
+    );
+  }
 
   const select = desktopLookup(owner, lookup);
   const dialog = lookup === "/drive" ? driveDialog : contactDialog;

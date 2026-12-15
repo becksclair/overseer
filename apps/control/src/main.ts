@@ -8,6 +8,12 @@ export async function main(): Promise<void> {
     console.log(`overseerd ${projectPackage.version}`);
     return;
   }
+  if (args[0] === "sky-cua-cleanup") {
+    // Internal: a window capture starts this child to remove its screenshot if the daemon dies.
+    const { skyCuaCleanupCommand } = await import("./sky-cua-client-cleanup.ts");
+    await skyCuaCleanupCommand(args.slice(1));
+    return;
+  }
   if (args[0] === "memory") {
     const { hindsightMemoryCommand } = await import("./hindsight-memory-cli.ts");
     await hindsightMemoryCommand(args.slice(1));
