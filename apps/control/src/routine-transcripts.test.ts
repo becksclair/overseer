@@ -4,6 +4,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { brainThreadId } from "./brain-transcript-store.ts";
 import { LEARNING_NOW, scheduleLearning } from "./learning-executor-fixture.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import {
@@ -115,7 +116,9 @@ describe("routine transcripts", () => {
 
     const after = new Ledger(path);
     cleanups.push(() => after.close());
-    expect(after.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(after.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(after.database.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
     expect(after.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(rows()).toEqual([

@@ -17,6 +17,7 @@ import {
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { HindsightReceipts, hindsightRetainRequest } from "./hindsight-receipts.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { QUIET_PREP_BACKGROUND_LEAD } from "./quiet-prep.ts";
 import { BRAIN_PROJECT_ID } from "./operator-drivers.ts";
@@ -925,7 +926,9 @@ test("schema 41 preserves the current brain transcript and starts with capture o
 
   const ledger = new Ledger(path);
   try {
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(ledger.operatorGeneration(scope.sessionId)).toMatchObject({
       driver: "brain",
       ...source,

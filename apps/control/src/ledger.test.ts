@@ -12,6 +12,7 @@ import {
   DEFAULT_VOICE_SETTINGS,
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
 } from "@overseer/protocol";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
 import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 
@@ -726,7 +727,7 @@ describe("SQLite ledger", () => {
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     omitted.close();
 
     const empty = t3Ledger(":memory:");
@@ -1484,7 +1485,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM coordinator_worker_tasks")
@@ -1865,7 +1866,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM late_outcome_candidates")
@@ -2641,7 +2642,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     expect(
       ledger.database
         .query(
@@ -2754,7 +2755,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     for (const row of before) row.queued_at = null;
     expect(
       ledger.database.query("SELECT * FROM task_dispatches ORDER BY command_id").all(),
@@ -3401,7 +3402,7 @@ describe("SQLite ledger", () => {
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
-    ).toBe(54);
+    ).toBe(SCHEMA_VERSION);
     expect(
       ledger.database
         .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM deletion_operations")
@@ -4657,4 +4658,74 @@ describe("SQLite ledger", () => {
     expect(ledger.personaSnapshot("sky-r2")).toEqual(legacy);
     ledger.close();
   });
+});
+
+test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with its session", () => {
+  const directory = mkdtempSync(join(tmpdir(), "overseer-ledger-evidence-"));
+  temporaryDirectories.push(directory);
+  const path = join(directory, "ledger.sqlite");
+  let ledger = new Ledger(path);
+  const version = () => ledger.database.query("PRAGMA user_version").get();
+  const schema = () =>
+    ledger.database
+      .query(
+        "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'brain_learning_actions' AND sql IS NOT NULL ORDER BY name",
+      )
+      .all();
+  const fresh = schema();
+  expect(fresh).toHaveLength(2);
+  expect(version()).toEqual({ user_version: 55 });
+
+  for (const sessionId of ["voice-1", "voice-2"]) {
+    const epoch = startBoundSession(
+      ledger,
+      sessionId,
+      "openai",
+      "desktop",
+      operatorBinding(sessionId, `thread-${sessionId}`),
+    );
+    ledger.commitCommand(
+      command(epoch, { sessionId, eventId: `event-${sessionId}`, commandId: `task-${sessionId}` }),
+      () => [accepted(`accepted-${sessionId}`)],
+    );
+    ledger.transitionTaskDispatch(`task-${sessionId}`, "pending", "completed");
+  }
+  const prior = () =>
+    ["sessions", "task_dispatches", "command_receipts", "session_events"].map((table) =>
+      ledger.database.query(`SELECT * FROM ${table}`).all(),
+    );
+  const before = prior();
+  ledger.database.exec("DROP TABLE brain_learning_actions; PRAGMA user_version = 54");
+  ledger.close();
+
+  ledger = new Ledger(path);
+  try {
+    expect(version()).toEqual({ user_version: 55 });
+    expect(schema()).toEqual(fresh);
+    expect(prior()).toEqual(before);
+
+    const stamp = ledger.database.query(
+      "INSERT INTO brain_learning_actions VALUES (?, ?, 'owner', 'source', 'action', 'get_daemon_health')",
+    );
+    for (const sessionId of ["voice-1", "voice-2"]) stamp.run(sessionId, `task-${sessionId}`);
+    expect(() => stamp.run("voice-1", "absent")).toThrow("FOREIGN KEY");
+
+    const epoch = ledger.resumeSessionConnection("voice-1", "openai", "desktop");
+    const preview = ledger.createDeletionPreview("desktop-client", {
+      scope: { kind: "session", sessionId: "voice-1" },
+    });
+    const { operation } = ledger.prepareDeletion(
+      deletionCommand(epoch, preview.confirmationToken, { sessionId: "voice-1" }),
+      "desktop-client",
+    );
+    ledger.recordDeletionTargetResult(operation.deletionOperationId, "thread-voice-1", {
+      state: "verified-absent",
+    });
+    ledger.finalizeDeletion(operation.deletionOperationId);
+    expect(ledger.database.query("SELECT session_id FROM brain_learning_actions").all()).toEqual([
+      { session_id: "voice-2" },
+    ]);
+  } finally {
+    ledger.close();
+  }
 });

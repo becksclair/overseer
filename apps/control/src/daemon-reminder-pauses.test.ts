@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { DaemonApprovalCommand, DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { DaemonReminderMoves, DaemonReminderPauses } from "./daemon-reminder-pauses.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -350,7 +351,7 @@ test("schema 46 adds the pause table to an existing ledger and keeps its reminde
   const upgraded = open(path);
   try {
     expect(upgraded.ledger.database.query("PRAGMA user_version").get()).toEqual({
-      user_version: 54,
+      user_version: SCHEMA_VERSION,
     });
     expect(upgraded.row(id).next_due_at).toBe(DUE);
     const pause = upgraded.proposed(id);

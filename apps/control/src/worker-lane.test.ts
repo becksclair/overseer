@@ -12,6 +12,7 @@ import {
 } from "@overseer/t3-operator";
 import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { resetBoundSession, startBoundSession } from "./test-support.ts";
@@ -437,7 +438,9 @@ test("schema 52 restricted jobs stay local even when the stock binding matches e
   for (const offline of [true, false]) {
     const reopened = new Ledger(local.path);
     try {
-      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
       expect(local.outstanding(reopened)).toBe(false);
       local.state.binding = offline ? undefined : workerBinding;
       using lane = await local.lane(reopened);
@@ -1459,7 +1462,9 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
   local.ledger.close();
   const upgraded = new Ledger(local.path);
   try {
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(upgraded.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
       sessionId: "voice-1",
       hasOutstandingWork: false,

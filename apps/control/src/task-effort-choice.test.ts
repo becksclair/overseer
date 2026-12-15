@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import type { TandemPicker } from "@overseer/provider-openai";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { DEFAULT_BRAIN_MODEL } from "./operator-drivers.ts";
 import {
@@ -359,7 +360,9 @@ describe("schema 49", () => {
       ledger.close();
 
       ledger = new Ledger(path);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
       expect(ledger.taskDispatchForCommand("before")?.state).toBe("pending");
       let choices = new TaskEffortChoices(ledger.database);
       // A task from before the upgrade has no choice, and none is invented for it.
@@ -393,7 +396,9 @@ describe("schema 49", () => {
       // Reopening is a no-op that keeps every row.
       ledger = new Ledger(path);
       choices = new TaskEffortChoices(ledger.database);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
       expect(choices.lookup("before")).toEqual(deep);
       expect(choices.lookup("other")).toEqual({ state: "reserved" });
 

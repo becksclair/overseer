@@ -10,6 +10,7 @@ import {
   type DaemonToolResult,
 } from "./daemon-tool-policy.ts";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 import { startBoundSession } from "./test-support.ts";
@@ -265,7 +266,9 @@ test("upgrading a populated schema 36 ledger preserves the reminder and watch da
     ledger.close();
 
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect<unknown>(ledger.reminders.scheduled()).toEqual([reminder]);
     const reopened = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
@@ -653,7 +656,9 @@ test("upgrading schema 53 keeps old receipts and refuses pending approvals witho
     );
     ledger.close();
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     policy = new DaemonToolPolicy(ledger);
     const restored = new WatchRuleStore(ledger.database);
 
