@@ -1425,6 +1425,7 @@ export class ObservationRun {
       for (const entry of [
         row.root,
         row.entry,
+        row.knownSource,
         ...(Array.isArray(row.entries) ? row.entries : []),
         ...(Array.isArray(row.knownFolders) ? row.knownFolders : []),
       ]) {

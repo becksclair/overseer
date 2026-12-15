@@ -346,6 +346,80 @@ test.skipIf(process.platform !== "darwin")(
   },
 );
 
+test.skipIf(process.platform !== "darwin").each(["destination-first", "source-first"] as const)(
+  "Brain can use separate finds in one folder and remember the verified action after relisting (%s)",
+  async (order) => {
+    const { path, files } = directory();
+    const key = path(".test-key");
+    writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
+    writeFileSync(path("Brief 350.txt"), "synthetic-only");
+    const p = fixture("on", files);
+    const model = startCompletionsFixture();
+    cleanup.push(() => model.stop());
+    let source = "",
+      target = "",
+      confirmed = false,
+      privateHandle = false;
+    const steps =
+      order === "source-first" ? ["Brief 350.txt", "Ready"] : ["Ready", "Brief 350.txt"];
+    model.inspect((messages, tools) => {
+      const step = model.requests.length;
+      const last = messages.at(-1)?.content;
+      const current = typeof last === "string" ? last : "";
+      const call = (toolCall: string, args: object) => {
+        expect(tools.some((t) => t.function.name === toolCall)).toBe(true);
+        model.end({ toolCall, toolArguments: JSON.stringify(args) });
+        model.answer(() => "");
+      };
+      if (step <= 2) return call(find, { name: steps[step - 1] });
+      if (step === 3) {
+        source = current.match(/"handle":"([a-f0-9-]+)","name":"Brief 350\.txt"/u)?.[1] ?? "";
+        target = current.match(/"handle":"([a-f0-9-]+)","name":"Ready"/u)?.[1] ?? "";
+        if (source && target) return call(move, { source, folder: target });
+      }
+      if (step === 4 && current.includes('"sourceAbsent":true')) return call(list, {});
+      if (step === 5) {
+        confirmed =
+          current.includes('"proofKind":"file_moved"') && current.includes('"effect":"verified"');
+        privateHandle = current.includes(source);
+      }
+      model.end({});
+      model.answer(() => (confirmed ? "The brief reached Ready." : "I couldn't confirm the move."));
+    });
+    const manager = new BrainOperatorManager({
+      systemPrompt: "File fixture",
+      fireworksKeyFile: key,
+      fireworksTestBaseUrl: model.baseUrl,
+    });
+    cleanup.push(() => manager.close());
+    const operator = await manager.create("same-root", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const stream = await operator.events(AbortSignal.timeout(6000));
+    const result = await operator.dispatch(
+      { kind: "prompt", commandId: "place", text: "Put Brief 350.txt in Ready." },
+      { tools: p.binding },
+    );
+    expect(result.kind).toBe("accepted");
+    const events = [];
+    for await (const e of stream) {
+      events.push(e);
+      if (["completed", "failed", "cancelled"].includes(e.kind)) break;
+    }
+    expect(model.requests).toHaveLength(5);
+    expect(confirmed).toBe(true);
+    expect(privateHandle).toBe(false);
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(p.events).toEqual(["invalidate"]);
+    expect(existsSync(path("Brief 350.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "Brief 350.txt"), "utf8")).toBe("synthetic-only");
+    for (const secret of [source, target, path(), "synthetic-only"])
+      expect(JSON.stringify(events)).not.toContain(secret);
+  },
+);
+
 test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
   "Brain file dispatch keeps references private, checks the corrected destination (%s)",
   async (mode) => {

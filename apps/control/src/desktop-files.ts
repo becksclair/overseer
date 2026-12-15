@@ -21,8 +21,6 @@ const PAGE_SIZE = 64;
 const WINDOW_SIZE = 128;
 const MAX_HANDLES = 1024;
 const MAX_CURSORS = 32;
-const MAX_ATTEMPTS = 4096;
-const MAX_SCANNED_NAMES = 262_144;
 const MAX_INSPECTED_PER_CALL = 2048;
 
 export const desktopFileRefusals = {
@@ -167,15 +165,6 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     if (lastCheckedFile === target) lastCheckedFile = undefined;
   }
 
-  function recordAttempt(key: string) {
-    attempts.add(key);
-    while (attempts.size > MAX_ATTEMPTS) {
-      const oldest = attempts.values().next().value;
-      if (oldest === undefined) break;
-      attempts.delete(oldest);
-    }
-  }
-
   function lookup(identity: FileIdentity, parent?: Target): Target | undefined {
     const existing = byIdentity.get(identityKey(identity, parent));
     if (
@@ -290,8 +279,9 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       const window: string[] = [];
       let hasBeyondWindow = false;
       for (const name of directory.names(folder.relative, folder.identity)) {
-        if (++totalScanned > MAX_SCANNED_NAMES) return refused("FileLimit");
-        if (totalScanned % 64 === 0) {
+        // The sort window stays fixed in memory. Keep scanning the directory
+        // until EOF, yielding to cancellation and rechecking the anchor.
+        if (++totalScanned % 64 === 0) {
           await setImmediate();
           if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
           if (!refresh(folder)) return refused("StaleEntry");
@@ -388,7 +378,9 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
         target.parent &&
         target.identity.type === "folder" &&
         !currentHandles.has(target.entry.handle) &&
-        !currentRelatives.has(target.relative)
+        !currentRelatives.has(target.relative) &&
+        handles.get(target.parent.entry.handle) === target.parent &&
+        refresh(target)
       ) {
         known.set(target.relative, { ...target.entry, parent: target.parent.entry.handle });
       }
@@ -452,7 +444,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     const allowed = dispatchable();
     if (check) queueMicrotask(() => check(allowed));
     if (!allowed) return live() ? refused("SpeechChanged") : cancelled();
-    recordAttempt(attemptKey);
+    // A settled attempt remains spent for the lifetime of this task.
+    attempts.add(attemptKey);
     let completed = false;
     try {
       const error = directory.rename(source.relative, destination);

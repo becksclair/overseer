@@ -778,6 +778,21 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     });
   });
 
+  test("a previously discovered folder which was replaced is never advertised as a usable reference", async () => {
+    using f = fixture();
+    const before = entries(await f.invoke(list));
+    const old = handle(before, "Ready");
+    renameSync(join(f.root, "Ready"), join(f.root, "FormerReady"));
+    mkdirSync(join(f.root, "Ready"));
+    const fresh = entries(await f.invoke(find, { name: "alpha.txt" }));
+    expect(fresh.knownFolders?.some((item) => item.handle === old) ?? false).toBe(false);
+    expect(fresh.knownFolders?.some((item) => item.name === "Archive")).toBe(true);
+    expect(await f.invoke(move, { source: handle(fresh, "alpha.txt"), folder: old })).toMatchObject(
+      { kind: "refused", code: "StaleEntry" },
+    );
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+  });
+
   test("knownFolders keeps sibling folders on filtered finds and later pages; knownSource handles inverse order", async () => {
     using f = fixture();
     for (let i = 1; i <= 70; i++) {
