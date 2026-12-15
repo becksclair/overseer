@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorAvailability } from "@overseer/operator-contract";
-import { type DaemonApprovalCommand, type DaemonToolScope } from "./daemon-tool-approvals.ts";
+import {
+  migrateDaemonToolApprovals,
+  type DaemonApprovalCommand,
+  type DaemonToolScope,
+} from "./daemon-tool-approvals.ts";
 import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
@@ -442,6 +446,135 @@ test("an approval is limited to the exact active owner, task, generation, connec
     now = approval.expiresAt;
     expect(() => policy.respond(confirmed, currentScope)).toThrow(/expired/);
     expect(broker.listRules()).toEqual([rule]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("an approval never removes or displays a rule that changed under the same ID and name", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
+    const currentScope = () => originalScope;
+    const store = new WatchRuleStore(ledger.database);
+    const broker = new WatchRulesBroker({ store });
+    const policy = new DaemonToolPolicy(ledger);
+    const user = policy.bind("user", currentScope);
+    const rule = broker.addRule({ name: "Sample rule", action: "badge" });
+    const replaceRule = (replacement: typeof rule) => {
+      store.removeRule(rule.id);
+      store.addRule(replacement);
+    };
+    const propose = () => approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
+
+    for (const [index, change] of [
+      { containsText: "different scope" },
+      { kinds: ["failed"] },
+      { action: "nudge" as const },
+      { active: false },
+      { createdAt: "2026-12-11T00:00:00.000Z" },
+    ].entries()) {
+      replaceRule(rule);
+      const approval = propose();
+      expect(policy.currentCard(originalScope, originalScope)).toMatchObject({
+        state: "pending",
+        approvalId: approval.approvalId,
+      });
+
+      const changed = { ...rule, ...change };
+      replaceRule(changed);
+      expect(policy.currentCard(originalScope, originalScope)).toBeNull();
+      const confirm = response(approval.approvalId, `changed-${index}`);
+      expect(policy.respond(confirm, currentScope)).toMatchObject({
+        duplicate: false,
+        outcome: { status: "failed" },
+      });
+      expect(broker.listRules()).toEqual([changed]);
+
+      // The refused approval stays spent, even once the displayed rule is back.
+      replaceRule(rule);
+      expect(policy.respond(confirm, currentScope)).toMatchObject({
+        duplicate: true,
+        outcome: { status: "failed" },
+      });
+      expect(() =>
+        policy.respond(response(approval.approvalId, `retry-${index}`), currentScope),
+      ).toThrow(/consumed/);
+      expect(broker.listRules()).toEqual([rule]);
+    }
+
+    const stale = propose();
+    replaceRule({ ...rule, containsText: "different scope" });
+    const fresh = propose();
+    expect(fresh.approvalId).not.toBe(stale.approvalId);
+    expect(() => policy.respond(response(stale.approvalId, "stale"), currentScope)).toThrow(
+      /stale/,
+    );
+    expect(policy.respond(response(fresh.approvalId, "fresh"), currentScope)).toMatchObject({
+      outcome: { status: "succeeded" },
+    });
+    expect(broker.listRules()).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("an approval that expires after its claim is spent without removing the rule", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    let now = 0;
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const rule = broker.addRule({ name: "Sample rule", action: "badge" });
+    const policy = new DaemonToolPolicy(ledger, { now: () => now });
+    const approval = approvalFrom(
+      policy.bind("user", () => originalScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+    );
+    let checks = 0;
+    const expiresBeforeEffect = () => {
+      if (++checks === 2) now = approval.expiresAt;
+      return originalScope;
+    };
+    expect(
+      policy.respond(response(approval.approvalId, "confirm"), expiresBeforeEffect),
+    ).toMatchObject({ duplicate: false, outcome: { status: "failed" } });
+    expect(checks).toBe(2);
+    expect(broker.listRules()).toEqual([rule]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("adding rule revisions keeps old receipts and refuses approvals from before the upgrade", () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
+    const currentScope = () => originalScope;
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const rule = broker.addRule({ name: "Sample rule", action: "badge" });
+    const policy = new DaemonToolPolicy(ledger);
+    const user = policy.bind("user", currentScope);
+    const propose = () => approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
+    const denied = response(propose().approvalId, "denied-before", "deny");
+    policy.respond(denied, currentScope);
+    const unbound = propose();
+
+    ledger.database.exec("ALTER TABLE daemon_tool_approvals DROP COLUMN rule_hash");
+    migrateDaemonToolApprovals(ledger.database);
+    migrateDaemonToolApprovals(ledger.database);
+
+    expect(policy.lookup(denied, originalScope)).toMatchObject({
+      duplicate: true,
+      outcome: { status: "succeeded" },
+    });
+    expect(policy.currentCard(originalScope, originalScope)).toBeNull();
+    expect(policy.respond(response(unbound.approvalId, "unbound"), currentScope)).toMatchObject({
+      outcome: { status: "failed" },
+    });
+    expect(broker.listRules()).toEqual([rule]);
+    expect(policy.respond(response(propose().approvalId, "fresh"), currentScope)).toMatchObject({
+      outcome: { status: "succeeded" },
+    });
+    expect(broker.listRules()).toEqual([]);
   } finally {
     ledger.close();
   }

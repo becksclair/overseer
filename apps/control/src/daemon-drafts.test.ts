@@ -215,6 +215,73 @@ test("an edit makes a new revision and the old one can no longer be sent", async
   }
 });
 
+test("a claimed send is refused if its content, channel, expiry or owner changed", async () => {
+  const { transport, calls } = fixtureTransport();
+  let now = 1_000;
+  const { ledger, drafts } = open(transport, () => now);
+  try {
+    const rerouted = new DaemonDrafts(ledger, { ...transport, channel: "other" }, () => now);
+    const editedCard = (name: string) => {
+      const draft = proposed(drafts, `Proposed ${name}.`);
+      drafts.edit(edit(draft, `edit-${name}`, `Edited ${name}.`), current);
+      const card = drafts.currentCard(scope, scope);
+      if (card?.state !== "pending") throw new Error("Expected the edited draft");
+      return card;
+    };
+    const refuses = async (
+      card: DraftRevision,
+      commandId: string,
+      { via = drafts, scopeNow = current as () => DaemonToolScope | undefined } = {},
+    ) => {
+      const confirm = send(card, commandId);
+      expect(await via.respond(confirm, scopeNow)).toMatchObject({
+        duplicate: false,
+        outcome: { status: "failed" },
+      });
+      expect(await drafts.respond(confirm, current)).toMatchObject({
+        duplicate: true,
+        outcome: { status: "failed" },
+      });
+      await expect(drafts.respond(send(card, `${commandId}-retry`), current)).rejects.toThrow(
+        /stale/,
+      );
+    };
+
+    for (const [column, value] of [
+      ["channel", "other"],
+      ["recipient_name", "Other Contact"],
+      ["recipient_address", "other@example.invalid"],
+      ["subject", null],
+      ["body", "Never displayed."],
+    ] as const) {
+      const card = editedCard(column);
+      ledger.database
+        .query(`UPDATE daemon_drafts SET ${column} = ? WHERE draft_id = ? AND revision = 2`)
+        .run(value, card.draftId);
+      await refuses(card, `send-${column}`, { via: column === "channel" ? rerouted : drafts });
+    }
+    await refuses(editedCard("rerouted"), "send-rerouted", { via: rerouted });
+
+    const onSecondCheck = (change: () => DaemonToolScope | undefined) => {
+      let checks = 0;
+      return () => (++checks === 2 ? change() : scope);
+    };
+    await refuses(editedCard("handoff"), "send-handoff", {
+      scopeNow: onSecondCheck(() => ({ ...scope, ownerId: "other-owner" })),
+    });
+    const expiring = editedCard("expiring");
+    await refuses(expiring, "send-expiring", {
+      scopeNow: onSecondCheck(() => {
+        now = expiring.expiresAt;
+        return scope;
+      }),
+    });
+    expect(calls).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
 test("cancel, expiry, replacement and another owner never reach the transport", async () => {
   const { transport, calls } = fixtureTransport();
   let now = 1_000;

@@ -328,13 +328,16 @@ export class DaemonDrafts {
     }
     if (key !== admitted.scope_key) return settle("failed");
     if (action === "cancel") return settle("cancelled");
+    if (admitted.expires_at <= this.now()) return settle("failed");
     if (!this.transport || this.transport.channel !== admitted.channel) return settle("failed");
+    const message = messageOf(admitted);
+    if (draftRevisionHash(admitted.channel, message) !== revisionHash) return settle("failed");
 
     const claimKey = `${draftId}:${revision}`;
     this.sending.set(claimKey, this.now());
     try {
       const result = await this.transport.send(
-        { channel: admitted.channel, draftId, revision, ...messageOf(admitted) },
+        { channel: admitted.channel, draftId, revision, ...message },
         claimKey,
       );
       return result.status === "sent" ? settle("sent", result.messageRef) : settle("failed");
