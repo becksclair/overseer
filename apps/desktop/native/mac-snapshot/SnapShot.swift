@@ -470,6 +470,72 @@ func matchAxWindow(pid: Int32, target: WindowMeta) -> AXUIElement? {
     return tightMatches.count == 1 ? tightMatches[0] : nil
 }
 
+// An open Finder directory is the scope, never a path supplied by a tool call.
+// Finder can omit AXDocument. In that case its file rows must agree on one parent.
+func finderFolder(_ window: AXUIElement, title: String) -> URL? {
+    func local(_ url: URL) -> Bool {
+        guard url.isFileURL, (url.host ?? "").isEmpty,
+              url.user == nil, url.query == nil, url.fragment == nil else { return false }
+        let components = url.pathComponents
+        return !components.contains("..") && !components.contains(".")
+    }
+    let document = axAttribute(window, kAXDocumentAttribute)
+    if let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:)) {
+        return local(url) && url.lastPathComponent == title ? url : nil
+    }
+    var folder: URL?
+    var remaining = maxAxNodes
+    func visit(_ node: AXUIElement, depth: Int, listing: Bool) -> Bool {
+        guard depth <= maxAxDepth, remaining > 0 else { return false }
+        remaining -= 1
+        let role = axAttribute(node, kAXRoleAttribute) as? String
+        let subrole = axAttribute(node, kAXSubroleAttribute) as? String
+        if role == kAXToolbarRole || subrole == "AXSourceList" { return true }
+        if listing, let name = axAttribute(node, "AXFilename") as? String {
+            guard let url = axAttribute(node, kAXURLAttribute) as? URL, local(url),
+                  url.lastPathComponent == name else { return false }
+            let parent = url.deletingLastPathComponent()
+            guard parent.lastPathComponent == title,
+                  folder == nil || folder?.path == parent.path else { return false }
+            folder = parent
+            return true
+        }
+        let rows = listing || role == kAXListRole || role == kAXOutlineRole || role == kAXTableRole
+        let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        return children.allSatisfy { visit($0, depth: depth + 1, listing: rows) }
+    }
+    return visit(window, depth: 0, listing: false) ? folder : nil
+}
+
+func currentFinderFolder(_ flags: [String: String]) -> [String: String]? {
+    let bundle = "com.apple.finder"
+    let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+    guard AXIsProcessTrusted(), candidates.count == 1, let finder = candidates.first,
+          !finder.isHidden, finder.bundleURL?.path == "/System/Library/CoreServices/Finder.app",
+          !matchesBundleOrSubBundle(bundle, excluded: Set(splitCsv(flags["--denied-bundles"]))),
+          let target = resolveTargetWindow(excludePid: getpid(), preferredPid: finder.processIdentifier),
+          target.pid == finder.processIdentifier, target.bundleId == bundle,
+          let window = matchAxWindow(pid: target.pid, target: target),
+          axAttribute(window, kAXMainAttribute) as? Bool == true,
+          axAttribute(window, kAXMinimizedAttribute) as? Bool == false,
+          axAttribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+          let title = axAttribute(window, kAXTitleAttribute) as? String, !title.isEmpty,
+          !splitCsv(flags["--denied-titles"]).contains(where: { title.lowercased().contains($0) }),
+          let folder = finderFolder(window, title: title),
+          let account = getpwuid(geteuid()) else { return nil }
+
+    let home = URL(fileURLWithPath: String(cString: account.pointee.pw_dir), isDirectory: true)
+    let relative = folder.pathComponents.dropFirst(home.pathComponents.count)
+    guard folder.pathComponents.starts(with: home.pathComponents), !relative.isEmpty,
+          relative.first?.lowercased() != "library",
+          !relative.contains(where: { $0.hasPrefix(".") }),
+          axAttribute(window, kAXMainAttribute) as? Bool == true,
+          axAttribute(window, kAXTitleAttribute) as? String == title else { return nil }
+    var identity = stat()
+    guard lstat(folder.path, &identity) == 0, identity.st_mode & S_IFMT == S_IFDIR else { return nil }
+    return ["path": folder.path, "dev": String(identity.st_dev), "ino": String(identity.st_ino)]
+}
+
 func extractOriginHost(from raw: String) -> String? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -698,6 +764,12 @@ func captureRegionPng(rect: CGRect) -> (png: Data, width: Int, height: Int)? {
 let (command, flags, bools) = parseArgs()
 
 switch command {
+case "finder-folder":
+    guard let result = currentFinderFolder(flags) else {
+        fail("folder_unavailable", "No unambiguous Finder folder is available.")
+    }
+    writeJson(result)
+
 case "preflight":
     writeJson(PreflightResult(
         screenCaptureGranted: CGPreflightScreenCaptureAccess(),
