@@ -8,7 +8,7 @@ import {
   type OperatorManagerContract,
 } from "@overseer/operator-contract";
 import { DEFAULT_VOICE_SETTINGS, type EventEnvelope } from "@overseer/protocol";
-import { task } from "../brain-driver-fixture.ts";
+import { command, task } from "../brain-driver-fixture.ts";
 import { reviewProvider } from "../learning-executor-fixture.ts";
 import { Ledger } from "../ledger.ts";
 import { brainFromEnvironment, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "../operator-drivers.ts";
@@ -21,7 +21,7 @@ import {
 } from "./discovery.ts";
 import { listSkillRevisions } from "./maintenance.ts";
 import type { NativeReviewPaths } from "./native-review.ts";
-import { listSkills, readSkill } from "./skill.ts";
+import { listSkills, readSkill, withWriteLock } from "./skill.ts";
 import { cleanup, project } from "./test-fixture.ts";
 
 afterEach(cleanup);
@@ -175,23 +175,28 @@ async function session(paths: NativeReviewPaths, id: string, mode: "discover" | 
     let epoch = 0;
     let rejected = false;
     const received: EventEnvelope[] = [];
-    const client = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
-    socket = client;
+    const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
     let duplicate: string | undefined;
-    client.addEventListener("open", () =>
-      client.send(
-        JSON.stringify({ type: "start", owner: "desktop", sessionId: id, provider: "openai" }),
-      ),
-    );
-    client.addEventListener("message", ({ data }) => {
-      const message = JSON.parse(String(data));
-      if (message.type === "session") epoch = message.connectionEpoch;
-      if (message.type === "event") received.push(message.event);
-      if (message.type === "command" && message.duplicate) duplicate = message.commandId;
-      if (message.type === "error") rejected = true;
-    });
-    await until(() => !!epoch || rejected, "local desktop session");
-    expect(rejected).toBe(false);
+    async function connect(type: "start" | "resume") {
+      const previous = epoch;
+      socket?.close();
+      const client = new WebSocket(url);
+      socket = client;
+      client.addEventListener("open", () =>
+        client.send(JSON.stringify({ type, owner: "desktop", sessionId: id, provider: "openai" })),
+      );
+      client.addEventListener("message", ({ data }) => {
+        const message = JSON.parse(String(data));
+        if (message.type === "session") epoch = message.connectionEpoch;
+        if (message.type === "event") received.push(message.event);
+        if (message.type === "command" && message.duplicate) duplicate = message.commandId;
+        if (message.type === "error") rejected = true;
+      });
+      await until(() => epoch > previous || rejected, "local desktop session");
+      expect(rejected).toBe(false);
+      return client;
+    }
+    let client = await connect("start");
     let serial = 0;
     return {
       async [Symbol.asyncDispose]() {
@@ -199,10 +204,27 @@ async function session(paths: NativeReviewPaths, id: string, mode: "discover" | 
         expect(t3Attempts).toBe(0);
       },
       requests: provider.requests,
+      async invalidate(change: "reset" | "reconnect") {
+        if (change === "reconnect") {
+          client = await connect("resume");
+          return;
+        }
+        client.send(
+          JSON.stringify({
+            ...command(id, epoch, "reset"),
+            type: "SessionReset",
+            payload: { expectedThreadGeneration: 1, expectedContextEpoch: 1 },
+          }),
+        );
+        await until(
+          () => ledger.operatorGeneration(id)?.threadGeneration === 2,
+          "reset generation",
+        );
+      },
       async ask(instruction: string) {
         const commandId = id + "-task-" + ++serial;
-        const command = JSON.stringify(task(id, epoch, commandId, instruction));
-        client.send(command);
+        const frame = JSON.stringify(task(id, epoch, commandId, instruction));
+        client.send(frame);
         const forCommand = (row: EventEnvelope) => row.commandId === commandId;
         await until(
           () =>
@@ -237,12 +259,19 @@ async function session(paths: NativeReviewPaths, id: string, mode: "discover" | 
         const stamped = stamps.map((row) => row.tool);
         const checkpoint = () => stamps.length > 0 && reviewed(paths, stamps[0]!.source_ref);
         async function replay() {
-          client.send(command);
+          client.send(frame);
           await until(() => duplicate === commandId || rejected, "duplicate command receipt");
           expect(rejected).toBe(false);
           expect(durable().length).toBe(rows.length);
         }
-        return { actions, stamped, summary: completed.payload.summary, replay, checkpoint };
+        return {
+          actions,
+          stamped,
+          summary: completed.payload.summary,
+          policy: completed.ingestionPolicy,
+          replay,
+          checkpoint,
+        };
       },
     };
   } catch (error) {
@@ -322,11 +351,51 @@ test("typed learn that saves the previous verified read without a second Pi disp
   expect(result.checkpoint()).toBe(false);
   const learned = await local.ask("Kate, learn that");
   expect(/sav|learn|updat/i.test(learned.summary ?? "")).toBe(true);
+  expect(learned.policy).toBe("exclude");
+  expect(learned.stamped).toEqual([]);
   await learned.replay();
+  const repeated = await local.ask("Kate, learn that");
+  expect(repeated.policy).toBe("exclude");
+  expect(repeated.stamped).toEqual([]);
+  expect(/couldn't find|no (new |eligible )?procedure/i.test(repeated.summary ?? "")).toBe(true);
   expect(local.requests.length).toBe(2);
   await until(result.checkpoint, "explicit checkpoint");
   const skills = await listSkills(paths.workspace);
   expect(skills.length).toBe(1);
   const saved = await readSkill(paths.workspace, skills[0]!.name);
   expect(saved.content?.includes(health)).toBe(true);
+  expect((await listSkillRevisions(paths.workspace, saved.name)).length).toBe(1);
 }, 10_000);
+
+const version = (db: Database) =>
+  db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+
+test.each(["reset", "reconnect"] as const)(
+  "a %s while proactive review waits for the write lock invalidates the original owner",
+  async (change) => {
+    const paths = library();
+    await using local = await session(paths, "stale", "direct");
+    let before = 0;
+    using observer = await withWriteLock(paths.workspace, 0, async () => {
+      const corrected = await local.ask(question);
+      expect(corrected.stamped).toEqual([model, voice]);
+      const target = join(paths.workspace, ".agents", "skills", "check-current-model");
+      await until(() => existsSync(target), "pending proactive write");
+      await local.invalidate(change);
+      if (change === "reconnect") await corrected.replay();
+      const db = new Database(paths.statePath, { readonly: true });
+      before = version(db);
+      return db;
+    });
+
+    // The writer records its intent and withdraws it when the owner check fails.
+    // Observe the database change so a still-blocked writer cannot give a false pass.
+    await until(() => version(observer) !== before, "proactive publication attempt");
+    expect(
+      observer.query("SELECT 1 FROM skill_writes UNION ALL SELECT 1 FROM reviewed").get(),
+    ).toBeNull();
+    expect((await listSkills(paths.workspace)).length).toBe(0);
+    expect(local.requests.length).toBe(3);
+  },
+  10_000,
+);
