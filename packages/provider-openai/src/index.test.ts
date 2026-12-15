@@ -1691,6 +1691,25 @@ describe("OpenAiLiveGateway", () => {
     expect(live.calls.map((call) => call.name)).toEqual(["delegate_to_operator"]);
   });
 
+  test("an ordinary hand-off already judged on a read-capable call keeps its offline contract", async () => {
+    const live = harness({ intent: "none", desktopMode: "read" });
+    await live.start();
+    const verdict = Promise.withResolvers<void>();
+    live.state.classifyGate = verdict.promise;
+    live.say("I have to make this pie today!");
+    live.delegate("ordinary");
+    await Bun.sleep(45);
+    expect(live.classified).toHaveLength(1);
+    live.state.failAttach = 100;
+    live.socket().onclose();
+    verdict.resolve();
+    await Bun.sleep(45);
+    expect(live.calls.map((c) => [c.name, c.providerCallId])).toEqual([
+      ["delegate_to_operator", "ordinary"],
+    ]);
+    live.gateway.closeAll();
+  });
+
   test("two hand-offs checked at the same time start one piece of work and steer it", async () => {
     const live = harness({ intent: "delegate" });
     await live.start();
@@ -2187,6 +2206,39 @@ const judgeAddition = (choice: string, confidence: number, probabilities: Record
   });
 
 describe("Decisions judges", () => {
+  test.each(["unsure", "desktop_unclear"] as const)(
+    "a read-capable Mac keeps an open offer on %s",
+    async (choice) => {
+      const waitingTask = {
+        state: "offered",
+        instruction: "Check the train times",
+        offerId: "trains",
+      } as const;
+      const words =
+        choice === "unsure" ? "Maybe, I'm not sure yet" : "There's something highlighted and…";
+      const verdict = answering([{ choice, confidence: 0.03 }]);
+      const classify = createDecisionsClassifier({ apiKey: "fixture", fetch: verdict.fetcher });
+      const intent = await classify({
+        desktopMode: "read",
+        allowVisual: true,
+        waitingTask,
+        dialogue: [{ role: "user", text: words }],
+      });
+      expect(intent).toBe(choice);
+      const live = harness({ desktopMode: "read", intent });
+      await live.start();
+      live.state.waitingTask = waitingTask;
+      live.say(words);
+      live.delegate("reply");
+      await Bun.sleep(45);
+      expect(live.calls).toEqual([]);
+      expect(live.passedOffers).toEqual([]);
+      if (choice === "unsure") expect(live.appends("commentary")[0].content).toContain("clear yes");
+      else expect(live.turns).toEqual([]);
+      live.gateway.closeAll();
+    },
+  );
+
   test("listening sounds leave an offline offer open while full answers are judged", async () => {
     const verdict = answering([{ choice: "queue", confidence: 1 }]);
     const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });

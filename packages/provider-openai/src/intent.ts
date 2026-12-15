@@ -255,6 +255,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       ...(waitingTask ? WAITING_CHOICES[waitingTask.state] : []),
     ];
     let choices = activeTask ? activeChoices : idleChoices;
+    const ordinaryContext =
+      desktopMode === "read" &&
+      !desktopActive &&
+      (activeTask !== undefined || waitingTask?.state === "offered");
+    const unclearTarget = ordinaryContext ? "desktop_unclear" : "unsure";
     if (desktopMode) {
       // The same scope decision applies whether or not Live supplied a commentary ID.
       choices = choices.filter(
@@ -283,8 +288,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         },
         {
           value: "unsure",
-          description:
-            "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
+          description: ordinaryContext
+            ? "An unclear addition to the running work or an uncertain response to the pending offer. Excludes possible screen content or Mac interaction."
+            : "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
         },
         {
           value: "other_work",
@@ -292,6 +298,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, local file management, drawing and screen inspection.",
         },
       );
+      if (ordinaryContext)
+        choices.push({
+          value: "desktop_unclear",
+          description:
+            "An incomplete or ambiguous reference to the screen, selection or Mac interaction. Also choose this when you cannot distinguish screen content from ordinary work.",
+        });
       if (!choices.some((choice) => choice.value === "cancel"))
         choices.push({
           value: "cancel",
@@ -359,9 +371,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts. Stop overrides any earlier request. Questions about how to do something yourself are conversation.",
                     desktopReference
                       ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
-                      : "There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires unsure. A progress question never authorizes an interaction.",
+                      : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
                     "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
-                    "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media. If the addressee or intent is unclear, choose unsure.",
+                    "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
+                    ordinaryContext
+                      ? "If the addressee or scope is unclear, choose desktop_unclear."
+                      : "If the addressee or intent is unclear, choose unsure.",
                   ].join(" "),
                 },
               ]
@@ -400,7 +415,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // or bypass the caller and connection checks at dispatch.
       if (answer.choice === "ambient") return "desktop_comment";
       if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
-      if (desktopMode === "read" && answer.choice === "unsure") return "desktop_unclear";
+      if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
+        return "desktop_unclear";
       return answer.choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);

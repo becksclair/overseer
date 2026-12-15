@@ -1829,3 +1829,252 @@ test("neither active nor completed owner context crosses a connection change", a
     expect(f.actions).toHaveLength(1);
   }
 });
+
+test.each(["judging", "mid-speech", "waiting", "no ID"] as const)(
+  "a read-only sideband drop preserves an ordinary request once (%s)",
+  async (when) => {
+    const f = await fixture("read", "desktop", 15, when === "waiting" ? 300 : 12);
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    const native = when === "judging" || when === "mid-speech";
+    if (when === "mid-speech") f.emit({ type: "session.input_audio.speech_started" });
+    timedSpeech(f)("input", "Check my calendar for tomorrow", 100);
+    if (native) f.delegate("calendar");
+    if (when !== "mid-speech") await Bun.sleep(45);
+    f.disconnect();
+    f.speak("Then inspect the window", "detached");
+    verdict.resolve("delegate");
+    await Bun.sleep(60);
+    expect(f.judged.map((j) => j.dialogue.at(-1)?.text)).toEqual([
+      "Check my calendar for tomorrow",
+    ]);
+    expect(f.work.map((c) => [c.name, c.instruction])).toEqual([
+      ["delegate_to_operator", "Check my calendar for tomorrow"],
+    ]);
+    if (native) expect(f.work[0]?.providerCallId).toBe("calendar");
+    expect(f.reads).toEqual([]);
+    expect(f.actions).toEqual([]);
+    expect(f.settled).toEqual([]);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+  },
+);
+
+test.each(["visual", "desktop", "desktop_unclear", "desktop_comment", "unsure"] as const)(
+  "read-mode disconnect cannot promote or act on private speech (%s)",
+  async (intent) => {
+    for (const midSpeech of [true, false]) {
+      const f = await fixture("read");
+      const verdict = Promise.withResolvers<TurnIntent>();
+      f.state.intent = verdict.promise;
+      if (midSpeech) f.gateway.desktopSpeechStarted(session);
+      timedSpeech(f)("input", "The private window says…", 100);
+      f.delegate("instruction");
+      if (!midSpeech) await Bun.sleep(35);
+      f.disconnect();
+      verdict.resolve(intent);
+      await Bun.sleep(40);
+      expect(f.work).toEqual([]);
+      expect(f.actions).toEqual([]);
+      expect(f.reads).toEqual([]);
+      expect(f.turns).toEqual([]);
+      expect(f.settled).toEqual([]);
+    }
+  },
+);
+
+test("a dropped ordinary request cannot pass a changed owner or an unfinished VAD edge without an ID", async () => {
+  for (const boundary of ["epoch", "unfinished", "revoked", "partial", "truncated"]) {
+    const f = await fixture("read");
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    if (boundary === "unfinished") f.gateway.desktopSpeechStarted(session);
+    f.emit({
+      type: "session.input_transcript.delta",
+      delta: "Check my calendar",
+      partial: boundary === "partial",
+      truncated: boundary === "truncated",
+    });
+    if (boundary !== "unfinished") f.delegate("native");
+    await Bun.sleep(30);
+    if (boundary === "revoked")
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    f.disconnect();
+    if (boundary === "epoch") f.state.epoch++;
+    verdict.resolve("delegate");
+    await Bun.sleep(35);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+  }
+});
+
+test("read mode keeps ordinary steering and ambiguous screen content separate in one decision", async () => {
+  const f = await fixture("read");
+  f.state.activeTask = "Check the team calendar";
+  let choice = "unsure";
+  const choices: string[][] = [];
+  const prompts: string[] = [];
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      const question = body.questions[0];
+      prompts.push(JSON.stringify(body.input));
+      choices.push(question.choices.map((option: { value: string }) => option.value));
+      return Response.json({ answers: [{ choice, confidence: 0.01 }] });
+    }) as typeof fetch,
+  });
+  f.speak("And maybe include tomorrow", "steer");
+  await Bun.sleep(30);
+  expect(f.work.map((c) => c.name)).toEqual(["steer_operator"]);
+  expect(choices[0]).toContain("desktop_unclear");
+  expect(prompts[0]).not.toContain("requires unsure");
+  choice = "desktop_unclear";
+  f.speak("That highlighted part on the window, could you…", "private");
+  await Bun.sleep(30);
+  expect(f.routes.at(-1)).toBe("uncertain");
+  expect(f.work).toHaveLength(1);
+  expect(f.turns.map((t) => t.text)).toEqual(["And maybe include tomorrow"]);
+  expect(f.actions).toEqual([]);
+  expect(f.reads).toEqual([]);
+  expect(f.settled).toEqual([]);
+});
+
+test("an idle read-mode ambiguity stays private and asks a neutral question", async () => {
+  const f = await fixture("read");
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice: "unsure", confidence: 0.97 }] })) as typeof fetch,
+  });
+  f.speak("Would you just…", "idle");
+  await Bun.sleep(30);
+  expect(f.sent.at(-1)?.content).not.toContain("look at");
+  expect(f.sent.at(-1)?.content).not.toContain("Mac");
+  expect(f.routes).toEqual(["uncertain"]);
+  expect(f.work).toEqual([]);
+  expect(f.reads).toEqual([]);
+  expect(f.turns).toEqual([]);
+});
+
+test.each(["desktop", "unsure"] as const)(
+  "a late %s intervention asks once after a newer listening turn, then expires once",
+  async (prior) => {
+    const f = await fixture("on", "desktop", 15, 12, 190);
+    f.state.intent = "desktop";
+    f.speak("Move the outline to the blue folder");
+    await Bun.sleep(30);
+    const original = f.actions[0]!;
+    f.state.activeTask = original.question;
+    const late = Promise.withResolvers<TurnIntent>();
+    f.state.intent = late.promise;
+    f.speak(prior === "desktop" ? "Actually, put it in the green folder." : "Use the other…");
+    await Bun.sleep(30);
+    const newer = Promise.withResolvers<TurnIntent>();
+    f.state.intent = newer.promise;
+    f.speak("Thanks very much");
+    await Bun.sleep(30);
+    late.resolve(prior);
+    await Bun.sleep(25);
+    expect(f.sent).toEqual([]);
+    expect(f.result(original, "private held final")).toBe(false);
+    newer.resolve("none");
+    await Bun.sleep(20);
+    const question = f.sent.at(-1)?.content;
+    expect(question).toContain("paused");
+    expect(question).toContain(prior === "desktop" ? "change" : "missing detail");
+    f.state.intent = "none";
+    f.speak("Okay.");
+    await Bun.sleep(30);
+    f.state.intent = "unsure";
+    f.speak("Wait, actually…");
+    await Bun.sleep(40);
+    expect(f.sent.filter((m) => m.content === question)).toHaveLength(1);
+    expect(f.result(original, "private late progress", true)).toBe(false);
+    await Bun.sleep(105);
+    expect(f.routes.filter((r) => r === "expired")).toHaveLength(1);
+    expect(f.sent.filter((m) => m.content.includes("stopped"))).toHaveLength(1);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(JSON.stringify(f.sent)).not.toContain("private");
+    expect(f.settled).toEqual([]);
+  },
+);
+
+test.each(["cancel", "resume", "desktop", "status", "listening"] as const)(
+  "a late correction asks only if the task remains held after %s",
+  async (next) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open Maps");
+    await Bun.sleep(30);
+    const prior = Promise.withResolvers<TurnIntent>();
+    f.state.intent = prior.promise;
+    f.speak("Actually, I meant…");
+    await Bun.sleep(30);
+    const utterances = {
+      cancel: "Stop.",
+      resume: "Keep opening Maps as originally requested.",
+      desktop: "Open Notes instead.",
+      status: "Any progress?",
+      listening: "Mm-hmm.",
+    };
+    f.state.intent = next === "listening" ? "none" : next;
+    f.speak(utterances[next], "new");
+    await Bun.sleep(30);
+    prior.resolve("unsure");
+    await Bun.sleep(35);
+    const held = next === "status" || next === "listening";
+    expect(f.sent.filter((m) => m.content.includes("missing detail"))).toHaveLength(held ? 1 : 0);
+    if (next === "status") expect(f.sent.at(-1)?.content).toContain("no verified progress");
+    expect(f.actions).toHaveLength(next === "desktop" ? 2 : 1);
+    expect(f.phases.at(-1)?.phase).toBe(held ? "start" : next === "desktop" ? "replace" : next);
+    expect(f.work).toEqual([]);
+  },
+);
+
+test.each(["revoked", "new speech", "owner changed"] as const)(
+  "a held task cannot announce expiry into a stale conversation (%s)",
+  async (boundary) => {
+    const f = await fixture("on", "desktop", 15, 12, 100);
+    f.state.intent = "desktop";
+    f.speak("Open Maps");
+    await Bun.sleep(30);
+    f.state.intent = "unsure";
+    f.speak("Oh, I meant…");
+    await Bun.sleep(35);
+    const sent = f.sent.length;
+    if (boundary === "revoked")
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    if (boundary === "new speech") f.gateway.desktopSpeechStarted(session);
+    if (boundary === "owner changed") f.state.epoch++;
+    await Bun.sleep(115);
+    expect(f.sent.slice(sent).filter((m) => m.type === "session.commentary.append")).toEqual([]);
+    expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  },
+);
+
+test("a detached read cannot revive on reattachment or after a fresh toggle", async () => {
+  for (const intent of ["visual", "desktop"] as const) {
+    const f = await fixture("read");
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    timedSpeech(f)("input", "Check the contents of the form", 100);
+    f.delegate("read");
+    await Bun.sleep(30);
+    f.disconnect();
+    f.state.mode = "on";
+    f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    f.state.mode = "read";
+    await f.gateway.waitUntilConnected(session, 1000);
+    verdict.resolve(intent);
+    await Bun.sleep(25);
+    expect(f.reads).toEqual([]);
+    expect(f.actions).toEqual([]);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+  }
+});

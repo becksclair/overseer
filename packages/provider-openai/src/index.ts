@@ -332,8 +332,8 @@ type DesktopSpeech = {
   /** A second onset cannot release effects before the first interruption is understood. */
   judgment?: Promise<TurnIntent>;
   predecessor?: Promise<TurnIntent>;
-  /** A later onset retired screen authority, but an ordinary handoff may still finish. */
-  ordinaryOnly?: boolean;
+  /** Screen authority is retired. A cut-off turn requires positive ordinary intent. */
+  ordinaryOnly?: "superseded" | "disconnected" | "cutOff";
   noTranscript?: Timer;
   /** A handoff can arrive while the caller's finished turn is being judged. */
   handoff?: string[];
@@ -361,6 +361,8 @@ type VisualTurnState = {
   references?: readonly string[];
   progress?: string;
   detailTimer?: Timer;
+  /** Pending until Live has accepted the question, independently of the deadline. */
+  detailQuestion?: string;
   delegationIds: Set<string>;
   answered: boolean;
   cleared?: boolean;
@@ -996,7 +998,7 @@ export class OpenAiLiveGateway {
             call.connected = false;
             call.socket = undefined;
             if (call.desktopSpeech || call.desktopWork || call.desktopRequest)
-              this.clearDesktop(call);
+              this.clearDesktop(call, "disconnect");
           }
           if (!call.closed && this.calls.get(call.voiceSessionId) === call)
             this.scheduleReconnect(call);
@@ -1239,7 +1241,8 @@ export class OpenAiLiveGateway {
     if (previous && !predecessor) {
       // An idle read-capable call still accepts ordinary work. Retire only the
       // earlier turn's screen access. Never resume past an unresolved intervention.
-      previous.ordinaryOnly = mode === "read" && previous.mode === "read" && !call.desktopWork;
+      if (mode === "read" && previous.mode === "read" && !call.desktopWork)
+        previous.ordinaryOnly = "superseded";
       this.endDesktopSpeech(call, previous.ordinaryOnly ? "resume" : "cancel");
     }
     const speech = {
@@ -1299,11 +1302,16 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  private holdDesktop(call: ActiveCall, work: VisualTurnState) {
-    work.detailTimer ??= setTimeout(() => {
+  private holdDesktop(call: ActiveCall, work: VisualTurnState, question = DESKTOP_HELD) {
+    if (work.detailTimer) return;
+    work.detailQuestion = question;
+    work.detailTimer = setTimeout(() => {
       if (call.desktopWork !== work || !work.detailTimer) return;
+      const announce = !call.desktopSpeech && !call.standby && this.currentDesktopOwner(call, work);
       this.clearDesktop(call);
       this.desktopRoute("expired");
+      if (announce)
+        this.desktopNotice(call, "I stopped the paused Mac task when the clarification timed out.");
     }, this.timing.desktopClarificationMs);
   }
 
@@ -1426,6 +1434,8 @@ export class OpenAiLiveGateway {
       (event.replayed ||
         event.temporary ||
         event.interrupted ||
+        event.truncated ||
+        event.partial ||
         event.superseded ||
         event.suggestion ||
         event.tool_call_id)
@@ -1756,6 +1766,13 @@ export class OpenAiLiveGateway {
     }
   }
 
+  private desktopNotice(call: ActiveCall, note: string, delegationId?: string) {
+    if (!this.append(call, "commentary", delegationId, note)) return false;
+    call.expectVisualAssistantTurn = "desktop";
+    if (call.open.assistant) call.open.assistant.visualAnswer = "desktop";
+    return true;
+  }
+
   /** A time-sensitive answer belongs only to the current utterance. Later handoffs
    * and reconnects release their own IDs without replaying progress or questions. */
   private desktopReply(
@@ -1768,12 +1785,16 @@ export class OpenAiLiveGateway {
   ): true {
     call.claimed.add(turn);
     call.heldBack.set(turn, DESKTOP_RETIRED);
-    if (!note || !this.append(call, "commentary", delegationId, note)) {
+    const work = call.desktopWork;
+    const question =
+      !call.desktopSpeech &&
+      (reason === "conversation" || reason === "status" || reason === "uncertain")
+        ? work?.detailQuestion
+        : undefined;
+    if (question) note = note ? question + " " + note : question;
+    if (!note || !this.desktopNotice(call, note, delegationId)) {
       if (delegationId) this.tell(call, delegationId, DESKTOP_RETIRED);
-    } else if (reason === "status") {
-      call.expectVisualAssistantTurn = "desktop";
-      if (call.open.assistant) call.open.assistant.visualAnswer = "desktop";
-    }
+    } else if (question && work) work.detailQuestion = undefined;
     for (const id of folded) this.tell(call, id, DESKTOP_RETIRED);
     this.desktopRoute(reason);
     return true;
@@ -1784,7 +1805,8 @@ export class OpenAiLiveGateway {
       return "There's no active Mac task. Use only a result you received for this task. Do not guess which steps remain.";
     // Releasing the speech hold can deliver a final answer. Don't talk over it.
     if (call.desktopWork !== work) return;
-    const state = work.detailTimer ? "The Mac task is paused for clarification. " : "";
+    const state =
+      work.detailTimer && !work.detailQuestion ? "The Mac task is paused for clarification. " : "";
     return (
       state +
       (work.progress
@@ -1831,7 +1853,13 @@ export class OpenAiLiveGateway {
         }
         // Preserve the effect hold. Only the current utterance can ask a question.
         if (call.desktopWork && previous !== "none" && previous !== "status")
-          this.holdDesktop(call, call.desktopWork);
+          this.holdDesktop(
+            call,
+            call.desktopWork,
+            previous === "desktop" || previous === "visual"
+              ? "The Mac task is paused. Ask which change the caller wants to keep."
+              : DESKTOP_HELD,
+          );
       }
       if (speech?.unconfirmed) {
         this.routeScreenIntent(call, request.turn, "desktop_unclear", delegationId, folded);
@@ -1906,7 +1934,10 @@ export class OpenAiLiveGateway {
           return;
         }
       }
-      if (!delegationId && speech?.mode === "on" && this.opts.onDesktopRequest)
+      if (
+        !delegationId &&
+        (speech?.ordinaryOnly || (speech?.mode === "on" && this.opts.onDesktopRequest))
+      )
         return await this.recover(call, request, dialogue);
       if (delegationId !== undefined) {
         // The voice model sometimes hands off what is only talk, or what she has not asked for
@@ -1931,7 +1962,7 @@ export class OpenAiLiveGateway {
         // regardless and closed once the sideband is back.
         if (
           (intent === "none" || intent === "offer") &&
-          (inspection.desktopMode ||
+          ((inspection.desktopMode && speech?.ordinaryOnly !== "disconnected") ||
             (call.connected && call.socket) ||
             waiting.waitingTask?.state === "offered")
         ) {
@@ -2062,7 +2093,13 @@ export class OpenAiLiveGateway {
     { waitingTask }: { waitingTask?: WaitingTask },
   ) {
     if (waitingTask?.state !== "offered") return;
-    if (intent === "unsure" || intent === "queue" || intent === "cancel") return;
+    if (
+      intent === "unsure" ||
+      intent === "desktop_unclear" ||
+      intent === "queue" ||
+      intent === "cancel"
+    )
+      return;
     this.opts.offerPassed?.(call.voiceSessionId, waitingTask.offerId);
   }
 
@@ -2107,8 +2144,11 @@ export class OpenAiLiveGateway {
   }
 
   private currentDesktopOwner(call: ActiveCall, state: DesktopSpeech | VisualTurnState) {
+    return call.connected && this.sameDesktopGrant(call, state);
+  }
+
+  private sameDesktopGrant(call: ActiveCall, state: DesktopSpeech | VisualTurnState) {
     return (
-      call.connected &&
       this.desktopMode(call) === ("mode" in state ? state.mode : state.desktopMode) &&
       state.connectionEpoch === this.opts.snapshotConnectionEpoch?.(call.voiceSessionId)
     );
@@ -2125,7 +2165,8 @@ export class OpenAiLiveGateway {
     const speech = turn.desktopSpeech;
     if (speech) {
       const current = call.desktopSpeech === speech;
-      const changed = !this.currentDesktopOwner(call, speech);
+      const sameGrant = this.sameDesktopGrant(call, speech);
+      const changed = !call.connected || !sameGrant;
       const work = call.desktopWork;
       const idleRead = speech.mode === "read" && !work;
       const desktopContext =
@@ -2133,16 +2174,24 @@ export class OpenAiLiveGateway {
       const stop = intent === "cancel" && desktopContext;
       const reply = (reason: DesktopRouteReason, note?: string) =>
         this.desktopReply(call, turn, reason, delegationId, folded, note);
-      if (
-        !changed &&
-        idleRead &&
-        speech.ordinaryOnly &&
-        intent !== "desktop" &&
-        intent !== "desktop_unclear" &&
-        intent !== "desktop_comment" &&
-        intent !== "visual" &&
-        !stop
-      ) {
+      if (idleRead && speech.ordinaryOnly && sameGrant) {
+        // A dropped link never confers screen access. Only a completed ordinary
+        // handoff can use the existing offline fallback when Live cannot close it.
+        const ordinary =
+          speech.ordinaryOnly === "superseded"
+            ? call.connected &&
+              intent !== "desktop" &&
+              intent !== "desktop_unclear" &&
+              intent !== "desktop_comment" &&
+              intent !== "visual" &&
+              !stop
+            : intent === "delegate" ||
+              intent === "steer" ||
+              (speech.ordinaryOnly === "disconnected" &&
+                !call.connected &&
+                delegationId &&
+                intent === "none");
+        if (!ordinary) return reply("stale");
         this.desktopRoute("ordinary");
         this.promoteNonVisualTurn(call, turn);
         return false;
@@ -2163,17 +2212,10 @@ export class OpenAiLiveGateway {
         (intent === "unsure" && !idleRead)
       ) {
         const hold = !!work && speech.mode === "on";
-        const asked = !!work?.detailTimer;
         this.endDesktopSpeech(call, hold ? "hold" : "cancel");
         return reply(
           "uncertain",
-          asked
-            ? undefined
-            : hold
-              ? DESKTOP_HELD
-              : idleRead
-                ? "What would you like me to look at?"
-                : DESKTOP_CLARIFY,
+          hold ? undefined : idleRead ? "What would you like me to do?" : DESKTOP_CLARIFY,
         );
       }
       if (intent === "visual" || intent === "desktop") {
@@ -2207,6 +2249,7 @@ export class OpenAiLiveGateway {
         if (intent === "resume" && work) {
           clearTimeout(work.detailTimer);
           work.detailTimer = undefined;
+          work.detailQuestion = undefined;
         }
         this.endDesktopSpeech(call, "resume");
         return intent === "status"
@@ -2521,7 +2564,7 @@ export class OpenAiLiveGateway {
     return true;
   }
 
-  private clearDesktop(call: ActiveCall): void {
+  private clearDesktop(call: ActiveCall, reason?: "disconnect"): void {
     call.desktopRequest = undefined;
     if (
       call.expectVisualAssistantTurn === "desktop" ||
@@ -2537,12 +2580,28 @@ export class OpenAiLiveGateway {
     }
     const speech = call.desktopSpeech;
     if (speech || call.desktopWork) {
+      const user = call.open.user;
+      // Separate already received ordinary words from a reattached socket.
+      // An open speech edge needs an ID. Pending captures are never eligible.
+      if (
+        reason === "disconnect" &&
+        speech?.mode === "read" &&
+        !call.desktopWork &&
+        !call.visualArm &&
+        !user?.armedCapture &&
+        !user?.androidScreen &&
+        (speech.finished ||
+          (user?.desktopSpeech === speech &&
+            (user.delegationId || !(speech.local || speech.provider))))
+      ) {
+        speech.ordinaryOnly = speech.finished ? "disconnected" : "cutOff";
+      }
       if (speech && !speech.finished) {
         if (speech.local !== undefined) call.awaitDesktopOnset = "local";
         else if (speech.provider !== undefined) call.awaitDesktopOnset = "provider";
       }
       this.endDesktopSpeech(call, "cancel");
-      const user = call.open.user;
+      if (speech?.ordinaryOnly === "cutOff") return this.finishTurn(call, "user");
       if (user?.desktopSpeech && !user.androidScreen && !user.armedCapture) {
         // Drop unfinished words with the revoked grant, before a fresh onset.
         clearTimeout(user.timer);
@@ -2589,6 +2648,7 @@ export class OpenAiLiveGateway {
     state.progress = undefined;
     clearTimeout(state.detailTimer);
     state.detailTimer = undefined;
+    state.detailQuestion = undefined;
   }
 
   private invalidateVisualTurn(call: ActiveCall, state: VisualTurnState): void {
