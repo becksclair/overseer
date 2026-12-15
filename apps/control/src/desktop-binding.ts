@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
-import {
-  desktopFileRefusals,
-  isDesktopFileRead,
-  type DesktopFiles,
-  type DesktopFilesResult,
-} from "./desktop-files.ts";
+import { isDesktopFileRead, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
 import type { Live } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
@@ -16,6 +11,19 @@ import type {
   SkyDesktopResult,
   SkyDesktopWindow,
 } from "./sky-desktop.ts";
+
+// These are spoken only when no scoped answer could be delivered. Keep the
+// operator's recovery instructions and untrusted names out of the call.
+const fileNotice = {
+  InvalidArguments: "I couldn't identify the requested file or folder.",
+  StaleEntry: "That file or folder changed or is no longer available.",
+  DestinationExists: "An entry already exists there. Nothing was replaced.",
+  DuplicateAction: "I already tried that file change and didn't repeat it.",
+  SpeechChanged: "I paused the file change when you spoke.",
+  FileUnavailable: "I couldn't complete that file operation on your Mac.",
+  FileLimit: "I couldn't check the whole folder.",
+  UncertainChange: "I couldn't verify the previous file change and didn't try it again.",
+} satisfies Record<Extract<DesktopFilesResult, { kind: "refused" }>["code"], string>;
 
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
@@ -259,6 +267,8 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
       if (reading || claim === "observed" || !proofSeen) return "observed" as const;
       return "verified" as const;
     },
+    awaitingReadback: () => unsettled.some(({ sent }) => sent),
+    hasRefusal: () => unsettled.some(({ sent }) => !sent),
     closedWindow: () => (fact?.kind === "closed" ? fact.window : undefined),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
@@ -426,12 +436,13 @@ export function bindDesktop(
   let retry: string | undefined;
   let status: string | undefined;
   let progress:
-    | { text: string; key: string; silent: boolean; isCurrent: () => boolean }
+    | { text: string; key: string; silent: boolean; file?: true; isCurrent: () => boolean }
     | undefined;
   // A dispatched file change without independent proof is terminal for both
   // drivers, even if a later request offers to try the same change through Finder.
   let uncertainFile = false;
-  let fileReport: "observed" | "effect" | "refused" | undefined;
+  let fileReport: "observed" | "effect" | undefined;
+  let verifiedFile = false;
   let fileRefusal: string | undefined;
   const current = () => !uncertainFile && run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
@@ -458,6 +469,28 @@ export function bindDesktop(
   }
   if (run.signal.aborted) dispose();
   else run.signal.addEventListener("abort", dispose, { once: true });
+
+  // A file read and a GUI read describe different things. A folder listing
+  // cannot settle an input sent to a window. An explicit refusal sent no
+  // input and cannot erase proof of a different step in the same request.
+  function reportScope(claim?: "observed" | "effect") {
+    if (evidence.awaitingReadback()) return;
+    const partial = !!fileRefusal || !!proposal?.blocked || evidence.hasRefusal();
+    if (partial && (reading || claim !== "observed")) return;
+    if (claim === "observed" && (fileReport || verifiedFile || evidence.supports(claim)))
+      return partial ? "partial" : "observed";
+    if (fileReport === "effect") return "verified";
+    if (fileReport === "observed") return claim === "effect" ? undefined : "observed";
+    if (evidence.supports(claim)) return evidence.scope(claim);
+  }
+
+  const observationOnly = () =>
+    !reading && reportScope("observed") && !reportScope("effect")
+      ? {
+          reportScope:
+            "If answering now, start your answer with [observed]. Report verified steps separately from anything blocked or still unconfirmed. Describe the current state without assuming that your inputs caused it.",
+        }
+      : {};
 
   function fileResponse(
     result: DesktopFilesResult,
@@ -491,16 +524,16 @@ export function bindDesktop(
         throw new Error("Unconfirmed file change");
       }
       fileReport = "effect";
+      verifiedFile = true;
       fileRefusal = undefined;
       const text =
         result.proof.kind === "file_moved"
           ? "I verified that the file reached its destination and left the original folder."
           : "I verified the new filename and that the old name is gone.";
       if (status && status !== text && options.progress("", true) !== false) status = undefined;
-      progress = { text, key: text, silent: reported.has(text), isCurrent };
+      progress = { text, key: text, file: true, silent: reported.has(text), isCurrent };
     } else if (result.kind === "refused") {
-      fileReport = "refused";
-      fileRefusal = desktopFileRefusals[result.code];
+      fileRefusal = fileNotice[result.code];
       if (group) {
         group.blocked = true;
         group.refusal ??= fileRefusal;
@@ -508,17 +541,9 @@ export function bindDesktop(
       desktopTelemetry({ kind: "failure", ...step, status: "blocked" });
     } else {
       if (fileReport !== "effect") fileReport = "observed";
-      fileRefusal = undefined;
       desktopTelemetry({ kind: "capture", ...step, status: "ok" });
     }
-    const data =
-      fileReport === "observed"
-        ? {
-            ...result,
-            reportScope:
-              "Discovery only. Start a report of current state or a blocker with [observed].",
-          }
-        : result;
+    const data = { ...result, ...observationOnly() };
     return desktopObservation({ data, isCurrent });
   }
 
@@ -629,12 +654,7 @@ export function bindDesktop(
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
-        ...(!reading &&
-          evidence.supports("observed") &&
-          !evidence.supports("effect") && {
-            reportScope:
-              "Observation only. If answering now, start your answer with [observed] and describe only the state you see or what remains unconfirmed. Never claim an unverified change.",
-          }),
+        ...observationOnly(),
         ...(replan && {
           repetition:
             "Recent steps revisited the same view. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
@@ -665,25 +685,15 @@ export function bindDesktop(
       isCurrent: current,
       canReport: (claim) => {
         if (proposal?.remaining) return false;
-        // A refusal blocks sibling effects. It cannot undo facts seen before it.
-        const supported =
-          fileReport === undefined
-            ? evidence.supports(claim) && (!proposal?.blocked || (!reading && claim === "observed"))
-            : !proposal?.blocked &&
-              (fileReport === "effect" || (fileReport === "observed" && claim !== "effect"));
-        if (!supported) {
+        const scope = reportScope(claim);
+        if (!scope) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
           const refusal = proposal?.refusal ?? fileRefusal ?? evidence.refusal();
-          if (refusal && current()) options.stopped?.(refusal);
+          if (refusal && current())
+            options.stopped?.(verifiedFile ? "I verified a file change. " + refusal : refusal);
         }
-        if (!supported || !current()) return false;
-        options.reportScope?.(
-          fileReport === undefined
-            ? evidence.scope(claim)
-            : fileReport === "effect" && claim !== "observed"
-              ? "verified"
-              : "observed",
-        );
+        if (!scope || !current()) return false;
+        options.reportScope?.(scope);
         return true;
       },
       beforeSend,
@@ -773,7 +783,7 @@ export function bindDesktop(
       desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
     desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
-    if (!group || name !== LIST) progress = undefined;
+    if (!group || (name !== LIST && !progress?.file)) progress = undefined;
     const start = performance.now();
     if (name === OBSERVE) observed = true;
     if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
@@ -799,10 +809,7 @@ export function bindDesktop(
       return fileResponse(result, signal, stepId, operation, performance.now() - start, group);
     }
     const result = await native.invoke(name, args, live);
-    if (kind === "action") {
-      fileReport = undefined;
-      fileRefusal = undefined;
-    }
+    if (result.kind === "action") fileReport = undefined;
     // Reserve the read while the native capture is pending. A refusal with
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
     if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)

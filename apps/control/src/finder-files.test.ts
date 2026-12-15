@@ -17,7 +17,12 @@ function folder() {
   const identity = { path, dev: String(dev), ino: String(ino) };
   const script = join(path, ".finder-fixture");
   const owner = new AbortController();
-  const run = { mode: "on" as const, signal: owner.signal, dispatchable: () => true };
+  const run = {
+    mode: "on" as const,
+    signal: owner.signal,
+    ready: async () => true,
+    dispatchable: () => true,
+  };
   function result(data: unknown) {
     writeFileSync(
       script,
@@ -59,6 +64,37 @@ mac("the Finder bridge accepts only the native identity and retires it at grant 
     kind: "cancelled",
   });
 });
+
+mac(
+  "an interruption while reading the Finder identity can resume only the same grant",
+  async () => {
+    const { owner, script, env, run } = folder();
+    const hold = Promise.withResolvers<boolean>();
+    let awake = true;
+    const waiting = Promise.withResolvers<void>();
+    const request = openFinderFiles(
+      env,
+      {
+        ...run,
+        dispatchable: () => awake,
+        ready: () => {
+          waiting.resolve();
+          return hold.promise;
+        },
+      },
+      script,
+    );
+    awake = false;
+    expect(
+      await Promise.race([request.then(() => "early"), waiting.promise.then(() => "held")]),
+    ).toBe("held");
+    awake = true;
+    hold.resolve(true);
+    const files = await request;
+    expect(files).toBeDefined();
+    owner.abort();
+  },
+);
 
 mac("no file driver for an ungranted, stale, malformed or unavailable Finder anchor", async () => {
   const { owner, script, env, run, result, identity } = folder();

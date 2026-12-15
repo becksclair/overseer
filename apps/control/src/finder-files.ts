@@ -17,7 +17,7 @@ const query = promisify(execFile);
 // This is called once before dispatch, so a tool cannot navigate to widen its own grant.
 export async function openFinderFiles(
   env: NodeJS.ProcessEnv,
-  run: Pick<DesktopRun, "mode" | "signal" | "dispatchable">,
+  run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready">,
   helper = join(dirname(process.execPath), "../MacOS/overseer-snapshot"),
 ): Promise<DesktopFiles | undefined> {
   if (
@@ -40,6 +40,7 @@ export async function openFinderFiles(
       timeout: 2500,
       maxBuffer: 16384,
     });
+    if (!run.dispatchable() && !(await run.ready())) return;
     if (run.signal.aborted || !run.dispatchable()) return;
     const target = folder.parse(JSON.parse(stdout));
     const files = createDesktopFiles(target.path, target);

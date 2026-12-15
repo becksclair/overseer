@@ -17,6 +17,7 @@ import { startCompletionsFixture } from "@overseer/brain-operator/testing/comple
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
+import type { SkyDesktopResult } from "./sky-desktop.ts";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -37,6 +38,8 @@ const windows = "desktop_list_windows";
 const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
 
 function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
+  const next: SkyDesktopResult[] = [];
+  const scopes: string[] = [];
   const events: string[] = [],
     notices: string[] = [],
     status: string[] = [];
@@ -66,7 +69,7 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
       tools: skyDesktopTools,
       invoke: async (name) => {
         events.push(name);
-        return { kind: "windows", windows: [], omitted: 0 };
+        return next.shift() ?? { kind: "windows", windows: [], omitted: 0 };
       },
       isLatest: (id) => id === held,
       invalidate() {
@@ -87,6 +90,7 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
       progress: (text, silent) => {
         if (!silent) status.push(text);
       },
+      reportScope: (scope) => scopes.push(scope),
       stopped: (text) => notices.push(text),
     },
   );
@@ -103,7 +107,7 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
       }),
     );
   }
-  return { events, notices, status, binding, access, batch, run };
+  return { events, notices, status, binding, access, batch, run, next, scopes };
 }
 
 function directory() {
@@ -126,6 +130,91 @@ function entry(result: unknown, name: string) {
   if (!found) throw new Error("Missing synthetic entry");
   return found.handle;
 }
+
+test.skipIf(process.platform !== "darwin")(
+  "a verified move and a refused sibling retain distinct outcomes and progress",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Ready", "other.txt"), "untouched");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const [ok, blocked, skipped] = await p.batch(
+      [move, { source: entry(source, "sample.txt"), folder }],
+      [move, { source: entry(source, "other.txt"), folder }],
+      apple,
+    );
+    expect(ok).toMatchObject({ effect: "verified", proof: { sourceAbsent: true } });
+    expect(blocked).toMatchObject({ code: "DestinationExists" });
+    expect(skipped).toMatchObject({ code: "PriorStepIncomplete" });
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.status.join(" ")).toContain("reached its destination");
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("Nothing was replaced");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Inbox", "other.txt"), "utf8")).toBe("second");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("untouched");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a GUI refusal leaves file proof available for a partial report",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    p.next.push({ kind: "refused", code: "PermissionRequired", reason: "private" });
+    await p.batch(
+      [move, { source: entry(source, "sample.txt"), folder: entry(root, "Ready") }],
+      apple,
+    );
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.status.join(" ")).toContain("reached its destination");
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join(" ")).not.toContain("private");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a refused file lookup and a fresh GUI check can support a partial answer",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
+    expect(denied).toMatchObject({ kind: "refused" });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    await p.batch([windows, {}]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "file discovery cannot settle or mask an unconfirmed GUI input",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    p.next.push({
+      kind: "action",
+      action: "desktop_press_key",
+      completed: false,
+      effect: "unknown",
+    });
+    await p.batch(["desktop_press_key", { observation: "before", key: "cmd+v" }]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    await p.batch([list, {}]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    expect(p.scopes).toEqual([]);
+  },
+);
 
 test("a read or an unanchored action never acquires file tools", async () => {
   const files: DesktopFiles = {
