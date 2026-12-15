@@ -497,8 +497,9 @@ const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer act
 // Releasing a native delegation requires audible commentary. Never give Live a
 // bookkeeping instruction that it could paraphrase to the caller.
 const DESKTOP_RETIRED = "Mm.";
-const DESKTOP_HELD = "I've paused the Mac task. What should change, if anything?";
-const DESKTOP_CLARIFY = "What would you like me to do on your Mac?";
+const DESKTOP_HELD = "The Mac task is paused. Ask for only the missing detail in the change.";
+const DESKTOP_CLARIFY =
+  "No new Mac work started. If the caller was asking for work, ask for only the missing detail. Otherwise continue the conversation.";
 const VISUAL_FAILED_NOTE = "Visual inspection failed and is no longer active.";
 const VISUAL_ALREADY_ANSWERED =
   "That visual question was already handled by the screen inspection lane. Do not repeat it.";
@@ -2162,10 +2163,17 @@ export class OpenAiLiveGateway {
         (intent === "unsure" && !idleRead)
       ) {
         const hold = !!work && speech.mode === "on";
+        const asked = !!work?.detailTimer;
         this.endDesktopSpeech(call, hold ? "hold" : "cancel");
         return reply(
           "uncertain",
-          hold ? DESKTOP_HELD : idleRead ? "What would you like me to look at?" : DESKTOP_CLARIFY,
+          asked
+            ? undefined
+            : hold
+              ? DESKTOP_HELD
+              : idleRead
+                ? "What would you like me to look at?"
+                : DESKTOP_CLARIFY,
         );
       }
       if (intent === "visual" || intent === "desktop") {

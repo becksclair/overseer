@@ -885,7 +885,7 @@ test("a real stop clears the reference and asks only for the missing action", as
   f.speak("Ready.");
   await Bun.sleep(40);
   expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual(["Ready."]);
-  expect(f.sent.at(-1)?.content).toContain("What would you like me to do");
+  expect(f.sent.at(-1)?.content).toContain("only the missing detail");
   expect(JSON.stringify(f.sent)).not.toContain("full request");
   expect(f.actions).toHaveLength(1);
   expect(f.work).toEqual([]);
@@ -1205,6 +1205,25 @@ test("a quoted inspection stays private even with a handoff while Computer Use i
   expect(f.reads).toEqual([]);
   expect(f.turns).toEqual([]);
   expect(f.routes).toEqual(["conversation"]);
+});
+
+test("uncertain speech cannot keep prompting for the same paused Mac goal", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open the folder marked Archived for review", "start");
+  await Bun.sleep(35);
+  f.state.intent = "unsure";
+  f.speak("Oh, I meant the one from...");
+  await Bun.sleep(40);
+  f.speak("Er, just...");
+  await Bun.sleep(40);
+  f.speak("Um.", "later");
+  await Bun.sleep(40);
+  expect(f.sent.filter((m) => m.content.includes("paused"))).toHaveLength(1);
+  expect(f.sent.at(-1)).toMatchObject({ delegation_id: "later", content: "Mm." });
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+  expect(f.phases.some((p) => p.phase === "cancel" || p.phase === "resume")).toBe(false);
 });
 
 test("an unresolved change holds the same goal through conversation, status and a stray yes", async () => {
@@ -1540,7 +1559,7 @@ test("an uncertain predecessor keeps the hold but does not ask over a valid chan
   old.resolve("unsure");
   await Bun.sleep(50);
   expect(f.actions.map((a) => a.question)).toEqual([f.state.activeTask, change]);
-  expect(f.sent.some((m) => m.content.includes("What should change"))).toBe(false);
+  expect(f.sent.some((m) => m.content.includes("only the missing detail"))).toBe(false);
   expect(f.actions[1]?.desktopReferences).toEqual([f.state.activeTask]);
 });
 

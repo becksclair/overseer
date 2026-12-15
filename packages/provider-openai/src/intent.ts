@@ -301,7 +301,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       choices.push({
         value: "none",
         description:
-          "Conversation only, including how-to questions asking for instructions, reassurance, acknowledgement, a mention without asking, filler or an aside. No instruction, correction, progress request or stop.",
+          "Conversation only, including how-to questions asking for instructions, reassurance, acknowledgement, a mention without asking, filler or an aside. Asking what we already know or remember from the conversation is conversation too. No instruction, correction, progress request or stop.",
       });
       if (desktopReference && !desktopActive)
         choices.push({
@@ -313,7 +313,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "status",
           description:
-            "Asks only for the current or last known progress or outcome, even if the task ended. No new check, change or action requested.",
+            "Asks about progress, what remains, a blocker or the outcome of prior work. This includes indirect follow-ups and questions after work ended. No new check, change or action requested.",
         });
       if (desktopActive && desktopHeld)
         choices.push({
@@ -359,7 +359,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts. Stop overrides any earlier request. Questions about how to do something yourself are conversation.",
                     desktopReference
                       ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
-                      : "There is no earlier desktop request to continue. If a necessary reference is missing, choose unsure.",
+                      : "There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires unsure. A progress question never authorizes an interaction.",
                     "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media. If the addressee or intent is unclear, choose unsure.",
                   ].join(" "),
