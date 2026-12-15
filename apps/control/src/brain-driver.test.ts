@@ -2644,6 +2644,187 @@ describe("brain driver", () => {
     }
   });
 
+  test("with no override, new sessions and Reset default to Brain while pinned T3 generations stay on T3", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const path = join(directory, "ledger.sqlite");
+    // Seed an existing bound T3 session from before the default switch.
+    let ledger = openLedger("t3");
+    const epoch = startBoundSession(
+      ledger,
+      "voice-legacy",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "voice-legacy",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-legacy-thread",
+        directory: "/project",
+        agent: "t3",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+      },
+      SETTINGS,
+    );
+    ledger.commitCommand(task("voice-legacy", epoch, "c-t3-1", "Legacy T3 turn"));
+    let { runtime, t3 } = await start(ledger);
+    try {
+      await until(() => outcomes(ledger, "voice-legacy").length === 1);
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(fixture.requests).toHaveLength(0);
+    } finally {
+      await runtime.close();
+      ledger.close();
+    }
+
+    // Reopen with default Ledger settings (no OVERSEER_OPERATOR_DRIVER override).
+    ledger = new Ledger(path, SETTINGS);
+    ({ runtime, t3 } = await start(ledger));
+    let legacyControl: Awaited<ReturnType<typeof connect>> | undefined;
+    let freshControl: Awaited<ReturnType<typeof connect>> | undefined;
+    try {
+      expect(ledger.operatorDriver).toBe("brain");
+      expect(ledger.operatorDriverOverride()).toEqual({ revision: 1, driver: null });
+
+      // Existing pinned T3 generation keeps running on T3 and preserves stored history.
+      legacyControl = await connect(runtime.port!, "voice-legacy");
+      expect(ledger.operatorGeneration("voice-legacy")?.driver).toBe("t3");
+      legacyControl.send(
+        task("voice-legacy", legacyControl.epoch, "c-t3-2", "Still T3 after upgrade"),
+      );
+      await until(() => outcomes(ledger, "voice-legacy").length === 2);
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(fixture.requests).toHaveLength(0);
+
+      // A brand-new session defaults to Brain.
+      ledger.startSessionConnection("voice-fresh", "openai", "desktop", SETTINGS);
+      expect(ledger.operatorGeneration("voice-fresh")?.driver).toBe("brain");
+      freshControl = await connect(runtime.port!, "voice-fresh");
+      freshControl.send(task("voice-fresh", freshControl.epoch, "c-brain-1", "Default Brain turn"));
+      await until(() => outcomes(ledger, "voice-fresh").length === 1);
+      expect(fixture.requests).toHaveLength(1);
+      expect(t3.created).toEqual([]);
+
+      // Resetting the legacy T3 session moves generation 2 to Brain while keeping generation 1 pinned to T3.
+      legacyControl.send(reset("voice-legacy", legacyControl.epoch, "r-to-brain", 1));
+      await until(() => ledger.operatorGeneration("voice-legacy")?.threadGeneration === 2);
+      expect(ledger.operatorGenerationDriver("voice-legacy", 1)).toBe("t3");
+      expect(ledger.operatorGeneration("voice-legacy")).toMatchObject({
+        threadGeneration: 2,
+        driver: "brain",
+      });
+      legacyControl.send(
+        task("voice-legacy", legacyControl.epoch, "c-brain-2", "After Reset on Brain"),
+      );
+      await until(() => outcomes(ledger, "voice-legacy").length === 3);
+      expect(fixture.requests).toHaveLength(2);
+    } finally {
+      freshControl?.close();
+      legacyControl?.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("default launch without Codex sign-in or overrides fails closed on Brain while preserving T3 and explicit T3 override", async () => {
+    const { directory, fixture, openLedger, start } = await daemonParts();
+    const path = join(directory, "ledger.sqlite");
+    // Seed a bound T3 generation from before the default switch.
+    let ledger = openLedger("t3");
+    startBoundSession(
+      ledger,
+      "voice-legacy",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "voice-legacy",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-legacy-thread",
+        directory: "/project",
+        agent: "t3",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+      },
+      SETTINGS,
+    );
+    ledger.close();
+
+    // Reopen with default Ledger settings, no Codex sign-in (brainEnabled = false), and no override.
+    ledger = new Ledger(path, SETTINGS);
+    const { runtime, t3 } = await start(ledger, new RecordingT3(), false);
+    const driverUrl = `http://127.0.0.1:${runtime.port}/v1/settings/operator-driver`;
+    let legacyControl: Awaited<ReturnType<typeof connect>> | undefined;
+    let freshControl: Awaited<ReturnType<typeof connect>> | undefined;
+    try {
+      expect(await (await fetch(driverUrl)).json()).toEqual({
+        revision: 1,
+        override: null,
+        environment: "brain",
+        effective: "brain",
+        brain_credentials_configured: false,
+      });
+
+      // New session defaults to Brain and fails closed unsent when no Brain credential is configured.
+      ledger.startSessionConnection("voice-fresh", "openai", "desktop", SETTINGS);
+      expect(ledger.operatorGeneration("voice-fresh")?.driver).toBe("brain");
+      freshControl = await connect(runtime.port!, "voice-fresh");
+      freshControl.send(task("voice-fresh", freshControl.epoch, "c-unauth", "No sign-in"));
+      await until(() => outcomes(ledger, "voice-fresh").length === 1);
+      expect(outcomes(ledger, "voice-fresh")[0]).toMatchObject({
+        type: "TaskFailed",
+        payload: { code: "operator_unavailable", retryable: true },
+      });
+      expect(fixture.requests).toHaveLength(0);
+      expect(t3.created).toEqual([]);
+
+      // Existing pinned T3 generation still runs on T3 even while Brain has no credential.
+      legacyControl = await connect(runtime.port!, "voice-legacy");
+      legacyControl.send(task("voice-legacy", legacyControl.epoch, "c-t3", "Still works on T3"));
+      await until(() => outcomes(ledger, "voice-legacy").length === 1);
+      expect(outcomes(ledger, "voice-legacy")[0]).toMatchObject({ type: "TaskCompleted" });
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+
+      // Explicit Brain override stays rejected without credentials; explicit T3 override works and applies on Reset.
+      const refusedBrain = await fetch(driverUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedRevision: 1, driver: "brain" }),
+      });
+      expect(refusedBrain.status).toBe(400);
+      expect(await refusedBrain.json()).toMatchObject({
+        error: { code: "brain_credentials_missing" },
+      });
+      const switchedToT3 = await fetch(driverUrl, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedRevision: 1, driver: "t3" }),
+      });
+      expect(switchedToT3.status).toBe(200);
+      expect(await switchedToT3.json()).toMatchObject({
+        revision: 2,
+        override: "t3",
+        environment: "brain",
+        effective: "t3",
+        brain_credentials_configured: false,
+      });
+      freshControl.send(reset("voice-fresh", freshControl.epoch, "r-to-t3", 1));
+      await until(() => ledger.operatorGeneration("voice-fresh")?.threadGeneration === 2);
+      expect(ledger.operatorGenerationDriver("voice-fresh", 1)).toBe("brain");
+      expect(ledger.operatorGeneration("voice-fresh")).toMatchObject({
+        threadGeneration: 2,
+        driver: "t3",
+      });
+    } finally {
+      freshControl?.close();
+      legacyControl?.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
   test("after a restart the brain resumes the generation from its transcript", async () => {
     const { fixture, openLedger, start } = await daemonParts();
     let ledger = openLedger("brain");

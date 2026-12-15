@@ -2,6 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { buildDesktopMainArtifacts } from "./build-desktop";
+import { inheritedPersonalMemoryVariables } from "./dev-environment";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const desktopRoot = resolve(projectRoot, "apps/desktop");
@@ -11,6 +12,9 @@ const electronExecutable = createRequire(resolve(desktopRoot, "package.json"))(
 ) as string;
 const developmentUrl = process.env.OVERSEER_DESKTOP_DEV_URL;
 if (!developmentUrl) throw new Error("OVERSEER_DESKTOP_DEV_URL is required");
+const childEnvironment: Record<string, string | undefined> = { ...process.env };
+for (const name of inheritedPersonalMemoryVariables(childEnvironment))
+  delete childEnvironment[name];
 
 type Child = ReturnType<typeof Bun.spawn>;
 const children = new Set<Child>();
@@ -25,7 +29,12 @@ const finished = new Promise<number>((resolveFinished) => {
 });
 
 function spawn(command: string[], cwd = projectRoot): Child {
-  const child = Bun.spawn(command, { cwd, stdout: "inherit", stderr: "inherit" });
+  const child = Bun.spawn(command, {
+    cwd,
+    env: childEnvironment,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
   children.add(child);
   void child.exited.finally(() => children.delete(child));
   return child;

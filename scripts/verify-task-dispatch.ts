@@ -329,6 +329,7 @@ function stateCount(output: string): string {
  */
 async function seed(path: string, bound = true, queued = false): Promise<void> {
   const ledger = new Ledger(path);
+  ledger.operatorDriver = "t3";
   try {
     const epoch = ledger.startSessionConnection(SESSION, "openai", "desktop");
     if (bound && !ledger.bindOperatorThread(binding()))
@@ -398,6 +399,7 @@ function claimWithoutSending(path: string): void {
 async function boot(path: string, kind: OperatorResult["kind"], available: boolean) {
   // The operator reads the runtime's own ledger, so it sees exactly what was recorded before a send.
   const ledger = new Ledger(path);
+  ledger.operatorDriver = "t3";
   const operator = new CountingOperator(kind, ledger);
   const manager = new CountingManager(operator);
   manager.available = available;
@@ -644,6 +646,7 @@ async function liveSession(ledgerPath?: string, mode: "start" | "resume" = "star
     recoveryRetryMs: 10,
     onError: (error) => errors.push(error),
   });
+  runtime.ledger.operatorDriver = "t3";
   const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
   const messages: Array<Record<string, unknown>> = [];
   socket.addEventListener("message", (event) => messages.push(JSON.parse(String(event.data))));

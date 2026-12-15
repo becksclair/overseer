@@ -4,6 +4,19 @@ import { dirname, resolve } from "node:path";
 
 const WORKTREE_PORT_BASE = 20_000;
 const WORKTREE_PORT_SPAN = 30_000;
+const SHELL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const INHERITED_PERSONAL_MEMORY_VAR =
+  /^(?:OVERSEER_HINDSIGHT_(?!DEV_)|HINDSIGHT_|COLLECTIVE_CAPTURE|T3_CAPTURE)/iu;
+
+/**
+ * Inherited personal/production memory and external-capture variables that local dev helpers
+ * must drop. Explicit isolated `OVERSEER_HINDSIGHT_DEV_*` settings stay allowed.
+ */
+export function inheritedPersonalMemoryVariables(environment: NodeJS.ProcessEnv): string[] {
+  return Object.keys(environment)
+    .filter((name) => SHELL_IDENTIFIER.test(name) && INHERITED_PERSONAL_MEMORY_VAR.test(name))
+    .toSorted();
+}
 
 export interface DevelopmentEnvironment {
   OVERSEER_CONTROL_TOKEN: string;
@@ -81,6 +94,9 @@ if (import.meta.main) {
   const commonGitDirectory = realpathSync(
     Bun.spawnSync(["git", "-C", root, "rev-parse", "--git-common-dir"]).stdout.toString().trim(),
   );
+  for (const name of inheritedPersonalMemoryVariables(process.env)) {
+    console.log(`unset ${name}`);
+  }
   const values = resolveDevelopmentEnvironment(root, dirname(commonGitDirectory), process.env);
   for (const [name, value] of Object.entries(values)) {
     console.log(`export ${name}=${shellQuote(value)}`);

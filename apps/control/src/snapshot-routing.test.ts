@@ -136,6 +136,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
 
   test("visual turns marked ingestionPolicy:'exclude' never leak into subsequent TaskSteer transcript tails", () => {
     const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
     try {
       const epoch = startBoundSession(ledger, "sess-canary", "openai", "desktop", {
         voiceSessionId: "sess-canary",
@@ -674,6 +675,7 @@ describe("Snapshot HTTP fence and TaskSteer canary exclusion (Phase 1a)", () => 
 
   test("Ledger.setEventIngestionPolicy supports provisional exclude-then-eligible promotion and SnapshotStore.remove removes by exact snapshotId", () => {
     const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     try {
       const epoch = startBoundSession(ledger, "sess-promo", "openai", "desktop", {

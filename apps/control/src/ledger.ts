@@ -864,7 +864,7 @@ export class Ledger {
   readonly brainTranscripts: BrainTranscriptStore;
   readonly routineTranscripts: RoutineTranscriptStore;
   /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
-  operatorDriver: OperatorDriverName = "t3";
+  operatorDriver: OperatorDriverName = "brain";
 
   constructor(
     path: string,

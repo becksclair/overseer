@@ -41,6 +41,7 @@ function fixture() {
   const home = mkdtempSync(join(tmpdir(), "overseerd-worker-lane-"));
   const path = join(home, "ledger.sqlite");
   const ledger = new Ledger(path);
+  ledger.operatorDriver = "t3";
   const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", operatorBinding(1));
   const scope = (threadGeneration = 1): DaemonToolScope => ({
     sessionId: "voice-1",

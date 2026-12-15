@@ -29,6 +29,7 @@ const fixture = spawn(
     marker,
     ...(permissions ? ["--permissions"] : []),
     ...(glass ? ["--glass"] : []),
+    ...(attachments ? ["--attachments"] : []),
   ],
   {
     cwd: home,

@@ -9,11 +9,11 @@ Confirmed on 2026-12-01. ADRs 0001 through 0004 were accepted on 2026-12-01. The
 1. Establish deterministic cloud CI, then make voice and control available while T3 is offline. Add the offline startup assertion when the decoupling lands.
 2. Ship a local one-shot reminder. The daemon owns the clock, the reminder and its acknowledgement. Remote desktop mode and the learning routine ship independently after their prerequisites.
 3. Open an opt-in trial for new session generations once a real lookup, a one-use approved effect, memory recall and a final voice callback pass. Continue the larger tool and provider work during the trial.
-4. Review actual voice and text use before choosing a new default. Changing the default affects future session generations only.
+4. Default new generations and Reset to Brain. Preserve explicit choices and the original driver when resuming an existing generation.
 
 ## Migration progress
 
-**T3 remains the default.** The first isolated Brain session passed its four checks. A change of default still needs a review of real use across both drivers. Choose a driver for new generations in Settings or with `OVERSEER_OPERATOR_DRIVER`. Resuming a generation keeps its original driver.
+**Brain is the default for new generations and Reset.** Settings and `OVERSEER_OPERATOR_DRIVER` can select T3 explicitly. Existing generations keep their original driver. Stock T3 remains the coding arm with Astra High in production. A provider failure never switches the driver.
 
 ### Stages 1 and 2 passed their exit checks
 
@@ -25,9 +25,9 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 - Admin senders can [retry watch events](operator-control-runtime.md#retrying-a-watch-event) with a stable ID. A retry after interrupted classification can recover an unread badge without a second Decisions request while the pending claim is retained.
 - Scheduled learning reviews eligible tasks on current T3 bindings, even when Brain runs the review. The daemon can pin an `openai-codex` model and effort at claim time (`2cccb0d8`). Later configuration changes affect future claims only. Desktop Settings shows the schedule, any open run and the last settled outcome when available (`93108212`). Startup creates no routine. The [administrator handoff](../../README.md#moving-the-schedule-into-the-daemon) from the T3 scheduled task still awaits a live cutover.
 
-### Stage 3 is available for opt-in trials
+### Stage 3 delivery and verification
 
-The 7.6.0 baseline includes opt-in Fireworks Brain, stock T3 coding and one-window `/look`. The current desktop work brings pixel understanding, target selection and verification into the same foreground DeepSeek High conversation. T3 remains the default driver and handles coding. The owner can change a future generation separately.
+7.6.2 shipped same-context Fireworks High images for `/look`. 8.2.0 added direct Collective memory with separate production and development grants. The broader Mac voice and action path and native procedural learning still require their own proofs. Driver selection is independent of those checks.
 
 #### Native desktop delivery order
 
@@ -60,16 +60,20 @@ Earlier on December 15 the [synthetic trial](../../scripts/trial-brain-vision.ts
 
 | Evidence                                                                                                                                                 | What it establishes                                                                                                   | What remains open                                                                               |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| [First opt-in trial](#first-opt-in-trial)                                                                                                                | One live SSE session with a read, approved effect, memory recall and voice callback                                   | Repeated measurements across tasks                                                              |
-| [Live operator comparison](../spikes/brain-and-t3-2026-12-13.md)                                                                                         | Recorded speech, text arrival, effort selection, memory after restart and historical restricted-host coding           | Native T3 first-token timing and repeated accuracy and latency measurements                     |
+| [First opt-in trial](#first-opt-in-trial)                                                                                                                | One live SSE session with a read, approved effect, memory recall and voice callback                                   | See the subsequent checks below.                                                                |
+| [Earlier experiments](../spikes/brain-and-t3-2026-12-13.md) and [matched trials](../../scripts/comparison.md)                                            | Historical driver measurements, routing and lazy coding                                                               | Four follow-ups included zero and extra speech. Two earlier clips were unavailable.             |
 | [Text timing](../../scripts/trial-text-timing.ts) and [voice timing](../../scripts/trial-voice-timing.ts)                                                | Client time to a matching final text answer and daemon time to mark a callback sent                                   | These intervals alone cannot establish first-token latency, audible playout or spoken accuracy. |
-| [Archived helper check](../../scripts/smoke-brain-recall.ts)                                                                                             | Offline admission, grant re-read, Hindsight recall and cancellation using local fixtures                              | OAuth refresh and a clean-profile Hindsight connection in the shipped helper                    |
+| [Signed helper](../../scripts/verify-compiled-live.ts) and [private restart probe](../../scripts/probe-hindsight.ts)                                     | Offline start, actual OAuth refresh, stock MCP and isolated Collective retention and recall                           | Check the first eligible production turn separately.                                            |
 | [Compiled routine fixture](../../apps/control/src/ollama-routine-compiled.test.ts) and [quiet-prep comparison](../../scripts/trial-ollama-quiet-prep.ts) | A separate test executable exercises run recovery. The comparison measures completion of a fixed quote at low effort. | Optional integration. A live Ollama routine is outside the Stage 3 exit checks.                 |
-| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12)                                                        | Live WebSocket tool turns, reuse, continuation, cancellation and teardown passed                                      | Production routing and comparative latency                                                      |
+| [Compiled Pi preflight](../spikes/pi-transport-preflight-2026-12-11.md#live-check-on-december-12)                                                        | Live WebSocket tool turns, reuse, continuation, cancellation and teardown passed                                      | Production WebSocket routing is a separate choice.                                              |
 
 The [desktop Brain coding tools](../../README.md#delegate-coding-to-stock-t3) use the operator's existing stock T3 connection. Only typed requests from the owning admin desktop can delegate trusted work to the configured project, instance and model. The December 13 experiment used a separate restricted host and does not establish behavior on stock T3.
 
-**Stock T3 check, 2026-12-15.** A compiled helper with a loopback Brain delegated a disposable file edit to Claude Haiku 5.5 on stock T3. The live thread reported `full-access`. After the helper restarted, the same job returned the file's random stamp as untrusted text with one run on record. A follow-up ran in the same thread. Cancellation ended it, and the ledger had no pending send. This checks the coding handoff. Comparing live foreground models remains open.
+**Brain trials, 2026-12-15.** Two runs each of arithmetic, session context and a watch count produced six correct text answers. Brain's median first provider token arrived at 290 ms and the median final answer at 479 ms. All six Brain voice runs used the intended route, read once and returned the right callback. In the repeated single-count protocol the decoded answer audio for one began 6.93 s and 7.70 s after the end of the question. The two zero-count samples did not match in independent speech recognition. Those two replies were never recorded. These measurements used received WebRTC audio and exclude speaker delay.
+
+**Recorded Brain follow-ups.** Four more calls each read the empty watch list once, returned the correct callback and closed. Independent recognition of the saved audio found “zero” on all four, preceded by a wait cue or other speech. None passed the one-word instruction. The apparent starts of “zero” were 5.37, 6.87, 7.20 and 9.58 seconds after the question. These are diagnostic timings. The last required manual separation from the preceding sounds. Voice routing and answer content passed in the repeats. Exact brevity remains open.
+
+**Stock T3 check, 2026-12-15.** A compiled helper with a loopback Brain delegated a disposable file edit to Claude Haiku 5.5 on stock T3. The live thread reported `full-access`. After the helper restarted, the same job returned the file's random stamp as untrusted text with one run on record. A follow-up ran in the same thread. Cancellation ended it, and the ledger had no pending send. The separate watch trial launched no coding thread before the explicit request. That request launched one Haiku job and the disposable file matched the expected edit.
 
 **Permissions and injection check, 2026-12-15.** The [19 sandbox cases](../../apps/control/src/permission-gate.test.ts) exercise Brain fencing, daemon policy, immutable approvals and bounded Decisions checks using synthetic content and local sinks. The [coding tests](../../apps/control/src/coding-approvals.test.ts) cover one-use decisions, parallel actions, changing targets and unavailable judges. Run `bun run test:permissions` locally. The Mac guest exercised approved start, denied follow-up, approved cancellation and an edited draft in both themes. The live Decisions sample returned a low-confidence match on the exact request and requested confirmation on an unrelated one. Both required a card. The daemon now handles that mismatch locally. Silent approval was tested with a fixture.
 
@@ -206,7 +210,7 @@ flowchart LR
 
 ## Stage 3 — Owned Brain + Parallel Tool/Plugin Plane + A/B Switch
 
-**Objective:** Stand up Overseer's owned general-purpose brain alongside the T3 operator so both can be compared head-to-head on latency, reliability, and feel—**with a complete first-class tool, memory, approval, and fencing plane built in parallel** so the first opt-in session can complete a useful task. The first trial gate below precedes completion of both tracks.
+**Objective.** Run the foreground operator in Overseer. Prove Brain's own responsiveness, accuracy, tool routing, durable memory, permissions and safe recovery. Keep stock T3 available by explicit choice and for delegated coding.
 
 ### Stage 3 Pre-Flight Gate — Pi WebSocket Foundation Hardening
 
@@ -247,10 +251,12 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 
 ### Exit Gate (Proof Bar)
 
-- **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
-- **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
+- **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial).
+- **Brain responsiveness and accuracy.** Measure first provider token and time to the audible answer separately. Check the spoken content against the actual tool result, including zero and nonzero counts. Verify routing, fresh-session recall of an eligible retained turn after restart and one lazy stock T3 coding handoff. The completed comparison is historical evidence. There is no T3 timing requirement.
+- **Native learning.** With T3 offline, turn an attributable verified recovery into a scoped procedure, then show that a new session discovers it and avoids the detour. Check idempotence, exclusions and independent development state before handing the single 08:30 Europe/Madrid review to the daemon.
+- **Native Mac Computer Use.** Complete the [guest proof](#native-desktop-delivery-order) on a disposable Mac. The focused `/look` proof does not cover voice, actions, interruption or the recorded result.
 - **Permissions and injection gate passed on 2026-12-15** for the current tool set. Keep the synthetic suite and extend its coverage as new capabilities become available.
-- **Compiled binary gate passed on 2026-12-15.** The signed 7.6.2 `Helpers/overseerd` started with T3 offline and rotated a separate real Codex OAuth grant twice across restarts in a clean profile. It also retained a synthetic fact over authenticated MCP to stock Hindsight 1.3.1 with temporary Postgres storage. A fresh process recalled the fact and Brain received it inside the untrusted-data fence. The Codex model, embeddings and memory inference used local fixtures. No live routine provider is required. Personal Collective capture and recall have their own verification.
+- **Compiled binary gate passed on 2026-12-15.** The signed 7.6.2 `Helpers/overseerd` started with T3 offline and rotated a separate real Codex OAuth grant twice across restarts in a clean profile. It also retained a synthetic fact over authenticated MCP to stock Hindsight 1.3.1 with temporary Postgres storage. A fresh process recalled the fact and Brain received it inside the untrusted-data fence. The Codex model, embeddings and memory inference used local fixtures. No live routine provider is required. The signed 8.2.0 helper repeated offline startup and two real refreshes. The signed release candidate retained one synthetic private turn in the separate development peer and recalled it through Brain after restart. Production was enabled at its existing transcript boundary. Verify actual use from aggregate receipts without inserting test data.
 
 ### First opt-in trial
 
@@ -265,7 +271,7 @@ On `8b79a861`, the macOS desktop used a fresh profile and a separate `overseerd`
 
 All five tasks completed on generation 1 across two restarts. Two early attempts stopped before voice because the transport observer assumed a response content type and an uncompressed request. The desktop needed cleanup on both attempts. The final desktop and daemon exited normally.
 
-The callback arrived 8.48 seconds after the test question ended. The voice transcript included a brief “No” before the callback and the explicit count afterward. Treat this as one observed result. The trial disabled metered Decisions for typed turns and left it enabled for voice. Broader A/B comparisons and the compiled release gate remain separate.
+The callback arrived 8.48 seconds after the test question ended. The voice transcript included a brief “No” before the callback and the explicit count afterward. Treat this as one observed result. The trial disabled metered Decisions for typed turns and left it enabled for voice. The later checks are recorded above.
 
 ---
 

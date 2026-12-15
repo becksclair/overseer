@@ -132,6 +132,7 @@ function seedCompletedTask(
 ) {
   const database = join(directory, "daemon.sqlite");
   const ledger = new Ledger(database);
+  ledger.operatorDriver = "t3";
   try {
     const connectionEpoch = startBoundSession(ledger, "voice", "openai", "desktop", {
       voiceSessionId: "voice",

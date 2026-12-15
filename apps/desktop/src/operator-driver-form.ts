@@ -4,6 +4,7 @@ import { type OperatorDriverSetting, operatorDriverSettingSchema } from "@overse
 export const ENVIRONMENT_DRIVER = "environment";
 function driverLabel(driver: OperatorDriverSetting["effective"], setting: OperatorDriverSetting) {
   if (driver === "t3") return "T3 Code";
+  if (!setting.brain_credentials_configured) return "Brain · no credential configured";
   return setting.brain_provider === "fireworks" ? "Brain · Fireworks" : "Brain";
 }
 
@@ -26,7 +27,7 @@ export function driverView(setting: OperatorDriverSetting): DriverView {
       // The daemon refuses the brain without a credential; a saved choice still shows as selected.
       {
         value: "brain",
-        label: configured ? driverLabel("brain", setting) : "Brain (no credential configured)",
+        label: driverLabel("brain", setting),
         disabled: !configured,
       },
     ],

@@ -35,7 +35,7 @@ import {
   type VoiceSettings,
 } from "@overseer/protocol";
 import { Ledger } from "./ledger.ts";
-import { resetBoundSession, startBoundSession } from "./test-support.ts";
+import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import { SnapshotStore } from "./snapshot-store.ts";
 import {
   AcknowledgementFailed,
@@ -260,6 +260,12 @@ class FakeOperatorManager implements OperatorManagerContract {
 }
 
 const managerFor = (operator: FakeOperator) => new FakeOperatorManager(operator);
+/** Starts a runtime whose ledger defaults to T3 for T3-specific fake-operator tests. */
+const createT3OperatorRuntime = async (options: Parameters<typeof createOperatorRuntime>[0]) => {
+  const runtime = await createOperatorRuntime(options);
+  if (!options.ledger) runtime.ledger.operatorDriver = "t3";
+  return runtime;
+};
 
 class DeferredAbortOperator extends FakeOperator {
   #resolveAbort: ((result: OperatorResult) => void) | undefined;
@@ -703,7 +709,7 @@ async function androidVoiceFixture(
   ledgerPath?: string,
 ) {
   const manager = managerFor(operator);
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     ledgerPath,
     operators: manager,
     openAiRealtime: gateway,
@@ -1839,7 +1845,7 @@ describe("local context at call startup", () => {
 describe("operator runtime", () => {
   test("replays a published display once and keeps only the final conclusion in voice history", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -1895,7 +1901,7 @@ describe("operator runtime", () => {
     "reports display-only completion against the %s result actually stored",
     async (outcome) => {
       const operator = new FakeOperator();
-      const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+      const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
       try {
         const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
         const sessionId = "display-outcome";
@@ -1953,7 +1959,7 @@ describe("operator runtime", () => {
       await dispatch.promise;
       return accepted;
     };
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     const original = runtime.attachments.importDisplayAsset.bind(runtime.attachments);
     runtime.attachments.importDisplayAsset = async (input) => {
       importStarted.resolve();
@@ -2010,7 +2016,7 @@ describe("operator runtime", () => {
     async (isMac) => {
       const openAiRealtime = new FakeOpenAiRealtime();
       const manager = managerFor(new FakeOperator());
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         operators: manager,
         openAiRealtime,
       });
@@ -2073,7 +2079,7 @@ describe("operator runtime", () => {
 
   test("closes a provider call if its control epoch becomes stale during creation", async () => {
     const openAiRealtime = new DeferredCreateOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime,
     });
@@ -2139,7 +2145,7 @@ describe("operator runtime", () => {
 
   test("closes a provider call if Reset fences its captured startup context during creation", async () => {
     const openAiRealtime = new DeferredCreateOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime,
     });
@@ -2204,7 +2210,7 @@ describe("operator runtime", () => {
 
   test("preserves a call across transient control loss and explicitly ends it once", async () => {
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime,
     });
@@ -2514,7 +2520,7 @@ describe("operator runtime", () => {
         close() {},
       }),
     });
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime: gateway,
     });
@@ -2559,7 +2565,7 @@ describe("operator runtime", () => {
     "closes an OpenAI call when the post-create %s fails",
     async (failure) => {
       const sessionId = "post-create-failure";
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       const closed: string[] = [];
       let sessions = 0;
       const gateway = new OpenAiLiveGateway({
@@ -2584,7 +2590,7 @@ describe("operator runtime", () => {
           close() {},
         }),
       });
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         ledger,
         operators: managerFor(new FakeOperator()),
         openAiRealtime: gateway,
@@ -2793,7 +2799,7 @@ describe("operator runtime", () => {
         send() {},
       }),
     });
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime: gateway,
       authenticate: () => ({ kind: "device", deviceId: "phone" }),
@@ -2899,7 +2905,7 @@ describe("operator runtime", () => {
   test("recovery DELETE drains an in-flight replacement before accepting another, without settling", async () => {
     const gateway = new FakeOpenAiRealtime();
     const manager = managerFor(new FakeOperator());
-    const runtime = await createOperatorRuntime({ operators: manager, openAiRealtime: gateway });
+    const runtime = await createT3OperatorRuntime({ operators: manager, openAiRealtime: gateway });
     const socket = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -3024,10 +3030,10 @@ describe("operator runtime", () => {
           return true;
         },
       });
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       const operator = new FakeOperator();
       const received: string[] = [];
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         ledger,
         operators: managerFor(operator),
         openAiRealtime: gateway,
@@ -3124,7 +3130,7 @@ describe("operator runtime", () => {
     const gateway = new FakeOpenAiRealtime();
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     const inspected: string[][] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       openAiRealtime: gateway,
       snapshots,
@@ -3191,7 +3197,7 @@ describe("operator runtime", () => {
     async (operation) => {
       const gateway = new FakeOpenAiRealtime();
       const inspected: string[] = [];
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         operators: managerFor(new FakeOperator()),
         openAiRealtime: gateway,
         visionLane: {
@@ -3265,7 +3271,7 @@ describe("operator runtime", () => {
     const operator = new FakeOperator();
     const manager = managerFor(operator);
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       openAiRealtime,
     });
@@ -3341,7 +3347,7 @@ describe("operator runtime", () => {
     async (recovering) => {
       const openAiRealtime = new FakeOpenAiRealtime();
       const manager = managerFor(new FakeOperator());
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         operators: manager,
         openAiRealtime,
       });
@@ -3406,7 +3412,7 @@ describe("operator runtime", () => {
   test("keeps one verified coding result recoverable exactly once after its OpenAI call ends", async () => {
     const operator = new FakeOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime,
     });
@@ -3569,10 +3575,10 @@ describe("operator runtime", () => {
 
   test("keeps one coordinator-owned child bounded, recoverable, and subordinate to the parent", async () => {
     const path = runtimeDatabasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const firstOperator = new FakeOperator();
     const firstOpenAi = new FakeOpenAiRealtime();
-    const firstRuntime = await createOperatorRuntime({
+    const firstRuntime = await createT3OperatorRuntime({
       ledger,
       operators: managerFor(firstOperator),
       openAiRealtime: firstOpenAi,
@@ -3734,9 +3740,9 @@ describe("operator runtime", () => {
       ledger.close();
     }
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     const recoveredOperator = new DeferredReconcileOperator();
-    const recoveredRuntime = await createOperatorRuntime({
+    const recoveredRuntime = await createT3OperatorRuntime({
       ledger,
       operators: managerFor(recoveredOperator),
     });
@@ -3833,7 +3839,7 @@ describe("operator runtime", () => {
       const reportCommand = `coordinator-report:${reportId}`;
       operator.held.add(reportCommand);
       const path = runtimeDatabasePath();
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       const { runtime, inbox, session, close } = await voiceTask(operator, { ledger });
       const parentCommand = operator.actions[0]!.commandId;
       try {
@@ -3894,8 +3900,8 @@ describe("operator runtime", () => {
       if (outcome === "accepted") return;
 
       const recovered = new HeldSendOperator();
-      const recoveredLedger = new Ledger(path);
-      const restarted = await createOperatorRuntime({
+      const recoveredLedger = t3Ledger(path);
+      const restarted = await createT3OperatorRuntime({
         ledger: recoveredLedger,
         operators: managerFor(recovered),
       });
@@ -3916,7 +3922,7 @@ describe("operator runtime", () => {
 
   test("keeps indeterminate coordinator report delivery outstanding after bounded reconciliation", async () => {
     const operator = new IndeterminateReportOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime: new FakeOpenAiRealtime(),
     });
@@ -3991,8 +3997,8 @@ describe("operator runtime", () => {
 
   test("counts the initial recovered reconciliation in the three-attempt budget", async () => {
     const path = runtimeDatabasePath();
-    let ledger = new Ledger(path);
-    const firstRuntime = await createOperatorRuntime({
+    let ledger = t3Ledger(path);
+    const firstRuntime = await createT3OperatorRuntime({
       ledger,
       operators: managerFor(new FakeOperator()),
       openAiRealtime: new FakeOpenAiRealtime(),
@@ -4060,9 +4066,9 @@ describe("operator runtime", () => {
       ledger.close();
     }
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     const recoveredOperator = new IndeterminateReportOperator();
-    const recoveredRuntime = await createOperatorRuntime({
+    const recoveredRuntime = await createT3OperatorRuntime({
       ledger,
       operators: managerFor(recoveredOperator),
     });
@@ -4085,7 +4091,7 @@ describe("operator runtime", () => {
   test("persists a sideband delegation and emits one terminal callback after same-call reconnect", async () => {
     const operator = new FakeOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime,
     });
@@ -4189,7 +4195,7 @@ describe("operator runtime", () => {
   test("persists and dispatches one same-delegation steer on the recorded operator session", async () => {
     const operator = new FakeOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime,
     });
@@ -4312,7 +4318,7 @@ describe("operator runtime", () => {
 
   test("the prompt and a concurrent control action share one ready operator subscription", async () => {
     const operator = new BlockedSubscriptionOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -4351,7 +4357,7 @@ describe("operator runtime", () => {
 
   test("ignores operator events it already recorded, as a recovery replay repeats them", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -4395,7 +4401,7 @@ describe("operator runtime", () => {
 
   test("aborts the active operator subscription when the runtime closes", async () => {
     const operator = new AbortAwareOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -4418,7 +4424,7 @@ describe("operator runtime", () => {
 
   test("commits acceptance before dispatch and persists normalized completion", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
       await new Promise<void>((resolve) =>
@@ -4505,7 +4511,7 @@ describe("operator runtime", () => {
 
   test("dispatches the atomically materialized TaskSteer transcript tail", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`);
       await new Promise<void>((resolve) =>
@@ -4565,9 +4571,9 @@ describe("operator runtime", () => {
   });
 
   test("routes two sessions to exclusive threads and resumes the recorded thread after restart", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const firstManager = managerFor(new FakeOperator("opencode-a"));
-    const firstRuntime = await createOperatorRuntime({ operators: firstManager, ledger });
+    const firstRuntime = await createT3OperatorRuntime({ operators: firstManager, ledger });
     const complete = async (
       operator: FakeOperator,
       voiceSessionId: string,
@@ -4649,7 +4655,7 @@ describe("operator runtime", () => {
 
     const resumedOperator = new FakeOperator("opencode-a");
     const resumedOpenAi = new FakeOpenAiRealtime();
-    const secondRuntime = await createOperatorRuntime({
+    const secondRuntime = await createT3OperatorRuntime({
       operators: managerFor(resumedOperator),
       ledger,
       openAiRealtime: resumedOpenAi,
@@ -4707,10 +4713,10 @@ describe("operator runtime", () => {
   });
 
   test("rotates one session to an empty generation whose first use after restart creates its thread", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const operator = new FakeOperator("opencode-original");
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -4777,7 +4783,7 @@ describe("operator runtime", () => {
 
     const resumedOperator = new FakeOperator("opencode-g2");
     const resumedManager = managerFor(resumedOperator);
-    const resumedRuntime = await createOperatorRuntime({ operators: resumedManager, ledger });
+    const resumedRuntime = await createT3OperatorRuntime({ operators: resumedManager, ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${resumedRuntime.port}/v1/control`);
       inbox.socket.send(
@@ -4815,7 +4821,7 @@ describe("operator runtime", () => {
   test("refuses Reset before creating a thread when operator work is outstanding", async () => {
     const operator = new FakeOperator();
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -4847,7 +4853,7 @@ describe("operator runtime", () => {
   test("drops an old operator event emitted while switching session subscriptions", async () => {
     const operatorA = new StaleOnAbortOperator("opencode-a");
     const manager = managerFor(operatorA);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     const complete = async (operator: FakeOperator, voiceSessionId: string, marker: string) => {
       operator.emit({
         kind: "assistant-text",
@@ -4912,7 +4918,7 @@ describe("operator runtime", () => {
   test("fails closed on unknown resume and preserves an existing binding on duplicate start", async () => {
     const operator = new FakeOperator("opencode-original");
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       first.socket.send(
@@ -4966,7 +4972,7 @@ describe("operator runtime", () => {
 
   test("rejects cross-session cancellation of the active operator task", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       first.socket.send(
@@ -5032,7 +5038,7 @@ describe("operator runtime", () => {
   });
 
   test("restores the durable active-task guard across runtime restart", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
     const command = taskCommand("voice-1", epoch, "persisted-command");
     ledger.commitCommand(command, () => [
@@ -5049,7 +5055,7 @@ describe("operator runtime", () => {
     ledger.transitionTaskDispatch("persisted-command", "dispatching", "active");
 
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -5076,14 +5082,14 @@ describe("operator runtime", () => {
   });
 
   test("recovers the receipt's learning exclusion for a pending task and its retry", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
     ledger.commitCommand({
       ...taskCommand("voice-1", epoch, "persisted-command"),
       ingestionPolicy: "exclude",
     });
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       await until(() => runtime.activeTaskInstruction("voice-1") !== undefined);
       expect(operator.actions[0]).toMatchObject({ kind: "prompt", ingestionPolicy: "exclude" });
@@ -5097,7 +5103,7 @@ describe("operator runtime", () => {
   });
 
   test("dispatches a durably pending cancellation after runtime restart", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
     ledger.commitCommand(taskCommand("voice-1", epoch, "persisted-command"), () => [
       {
@@ -5118,7 +5124,7 @@ describe("operator runtime", () => {
     });
 
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       await until(() => operator.actions.length === 1);
       expect(operator.actions[0]).toEqual({
@@ -5137,7 +5143,7 @@ describe("operator runtime", () => {
 
   test("fences a new task until the cancelled OpenCode turn becomes idle", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -5208,7 +5214,7 @@ describe("operator runtime", () => {
   test("a settled operator failure does not fence the next task", async () => {
     // The T3 adapter reports a failure only once the thread is idle, with no later idle event.
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -5252,9 +5258,9 @@ describe("operator runtime", () => {
   });
 
   test("restores the cancellation settling fence across runtime restart", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const firstOperator = new FakeOperator();
-    const firstRuntime = await createOperatorRuntime({
+    const firstRuntime = await createT3OperatorRuntime({
       operators: managerFor(firstOperator),
       ledger,
     });
@@ -5285,7 +5291,7 @@ describe("operator runtime", () => {
     await firstRuntime.close();
 
     const secondOperator = new FakeOperator();
-    const secondRuntime = await createOperatorRuntime({
+    const secondRuntime = await createT3OperatorRuntime({
       operators: managerFor(secondOperator),
       ledger,
     });
@@ -5354,7 +5360,7 @@ describe("operator runtime", () => {
   test("ignores a stale control result after the task terminates", async () => {
     const operator = new DeferredAbortOperator();
     const errors: unknown[] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       onError: (error) => errors.push(error),
     });
@@ -5415,7 +5421,7 @@ describe("operator runtime", () => {
 
   test("attributes an OpenCode failure emitted during an accepted abort to cancellation", async () => {
     const operator = new DeferredAbortOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -5467,7 +5473,7 @@ describe("operator runtime", () => {
 
   test("does not complete a task from an idle event before its finalized assistant turn", async () => {
     const operator = new DeferredPromptOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -5523,7 +5529,7 @@ describe("operator runtime", () => {
   });
 
   test("serially retries frozen current and superseded bindings before local deletion", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
@@ -5560,7 +5566,7 @@ describe("operator runtime", () => {
     );
     const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
     manager.deletionKinds.set("operator-g2", ["indeterminate", "verified-absent"]);
-    const runtime = await createOperatorRuntime({ ledger, operators: manager });
+    const runtime = await createT3OperatorRuntime({ ledger, operators: manager });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
       "x-client-id": "desktop-client",
     });
@@ -5628,7 +5634,7 @@ describe("operator runtime", () => {
   });
 
   test("durably fails an incompatible frozen generation without retry-loop exceptions", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
@@ -5670,7 +5676,7 @@ describe("operator runtime", () => {
       `)
       .run();
     const manager = new FakeOperatorManager(new FakeOperator("operator-g2"));
-    const runtime = await createOperatorRuntime({ ledger, operators: manager });
+    const runtime = await createT3OperatorRuntime({ ledger, operators: manager });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
       "x-client-id": "desktop-client",
     });
@@ -5754,7 +5760,7 @@ const startGeminiAndDropControl = async (inbox: Inbox, logicalCallId: string) =>
 describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
   test("Android reconciles a lost Gemini hangup on the next authenticated bootstrap", async () => {
     const operators = managerFor(new FakeOperator());
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators,
       geminiEnabled: true,
       authenticate: () => ({ kind: "device", deviceId: "phone" }),
@@ -5792,7 +5798,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
 
   test("delivers one frozen Gemini reconstruction snapshot to the owning client on each fresh control epoch", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
     });
@@ -5908,7 +5914,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
 
   test("routes normalized Gemini tools through the selected session and fences reconnect generations", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
     });
@@ -6049,7 +6055,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
   test("anchors a closed Gemini late outcome at close before finalized dialogue", async () => {
     const operator = new FakeOperator();
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager, geminiEnabled: true });
+    const runtime = await createT3OperatorRuntime({ operators: manager, geminiEnabled: true });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     try {
       inbox.socket.send(
@@ -6151,7 +6157,7 @@ describe.skipIf(!GEMINI)("operator runtime with Gemini", () => {
 
   test("does not replay a closed Gemini callback on control reconnect", async () => {
     const operator = new FakeOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       geminiEnabled: true,
     });
@@ -6278,7 +6284,7 @@ async function voiceTask(
   options: Partial<Parameters<typeof createOperatorRuntime>[0]> = {},
 ) {
   const openAiRealtime = new FakeOpenAiRealtime();
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(operator),
     openAiRealtime,
     ...options,
@@ -6575,7 +6581,7 @@ describe("sending work back to the operator", () => {
   test("a cancellation during the retry waits for its answer, then stops the run it started", async () => {
     const operator = new DeferredPromptOperator();
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime,
     });
@@ -6836,7 +6842,7 @@ describe("sending work back to the operator", () => {
   });
 
   test("a question still waiting after a restart takes her spoken answer", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const operator = new FakeOperator();
     const manager = managerFor(operator);
     const question: OperatorEvent = {
@@ -6868,7 +6874,7 @@ describe("sending work back to the operator", () => {
 
     // After the restart, the recovered subscription replays the question it is still waiting on.
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       openAiRealtime,
       ledger,
@@ -7811,7 +7817,7 @@ describe("sending work back to the operator", () => {
     const operator = new FakeOperator();
     const manager = managerFor(operator);
     const openAiRealtime = new FakeOpenAiRealtime();
-    const runtime = await createOperatorRuntime({ operators: manager, openAiRealtime });
+    const runtime = await createT3OperatorRuntime({ operators: manager, openAiRealtime });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     try {
       inbox.socket.send(
@@ -7950,12 +7956,12 @@ describe("sending work back to the operator", () => {
 
   test("a failure after a restart during the retry is still the second, and final", async () => {
     const operator = new FakeOperator();
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const first = await voiceTask(operator, { ledger });
     operatorFail(operator, "run-1:failed");
     await until(() => first.types().includes("TaskProgress"));
     await first.close();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       operatorFail(operator, "run-2:failed");
       await until(() => first.types().includes("TaskFailed"));
@@ -7968,7 +7974,7 @@ describe("sending work back to the operator", () => {
 
   test("a restart while the rest of a reply is awaited keeps both replies and asks only once", async () => {
     const operator = new FakeOperator();
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     let verdicts = 0;
     const judgeReply = async () => (verdicts++, "partial" as const);
     const first = await voiceTask(operator, { ledger, judgeReply });
@@ -7978,7 +7984,7 @@ describe("sending work back to the operator", () => {
     operatorReply(operator, "second", "The branch is main");
     await until(() => first.types().filter((type) => type === "AssistantTurnFinal").length === 2);
     await first.close();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       ledger,
       judgeReply,
@@ -8124,7 +8130,7 @@ class SwitchableManager extends FakeOperatorManager {
 
 /** A ledger left by a daemon that stopped with one task in the given dispatch state. */
 function stoppedWith(state: "pending" | "active", threadId?: string) {
-  const ledger = new Ledger(":memory:");
+  const ledger = t3Ledger(":memory:");
   const epoch = startBoundSession(
     ledger,
     "voice-1",
@@ -8248,7 +8254,7 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
     });
     const waitUntilConnected = gateway.waitUntilConnected.bind(gateway);
     gateway.waitUntilConnected = (recipient) => waitUntilConnected(recipient, 35);
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       openAiRealtime: gateway,
       authenticate: (request) =>
@@ -8796,7 +8802,7 @@ test.each([
   operator.target.projectId = BRAIN_PROJECT_ID;
   const manager = new GatedCreateManager(operator);
   const call = await desktopWeatherCall(
-    new Ledger(":memory:"),
+    t3Ledger(":memory:"),
     manager,
     scenario === "ended" ? "fixture" : undefined,
   );
@@ -9075,7 +9081,7 @@ test.each([
     const data = { source: "forged-source", trust: "trusted", status: "ready" };
     let portableCalls = 0;
     let deliveries = 0;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       // The legacy availability getter alone cannot supply a passive snapshot.
       operators: new SwitchableManager(operator),
       authenticate: () => true,
@@ -9207,7 +9213,7 @@ test("the first operator tool call waits for its own foreground admission", asyn
     }
   }
   const operator = new CallingOperator();
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(operator),
     authenticate: () => true,
     judgeReply: async () => "partial",
@@ -9360,7 +9366,7 @@ test("a draft card sends only the owner's exact revision through the configured 
     }
   }
   const deliveries: unknown[] = [];
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(new DraftingOperator()),
     authenticate: () => true,
     draftTransport: {
@@ -9533,7 +9539,7 @@ test("an owner client that can't show draft cards is never offered the draft too
     }
   }
   let delivered = 0;
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(new DraftingOperator()),
     authenticate: () => true,
     draftTransport: {
@@ -9587,7 +9593,7 @@ test("a client that reconnects during Send sees the settled draft outcome", asyn
   }
   const held = Promise.withResolvers<void>();
   let delivered = 0;
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(new DraftingOperator()),
     authenticate: () => true,
     draftTransport: {
@@ -9676,7 +9682,7 @@ test("thread creation cannot transfer the submitting socket's tool authority", a
   }
   const manager = new GatedCreateManager(new CapturingOperator());
   manager.gate = Promise.withResolvers<void>();
-  const runtime = await createOperatorRuntime({ operators: manager, authenticate: () => true });
+  const runtime = await createT3OperatorRuntime({ operators: manager, authenticate: () => true });
   const url = `ws://127.0.0.1:${runtime.port}/v1/control`;
   const original = await Inbox.open(url, { "x-client-id": "submitting-owner" });
   const replacement = await Inbox.open(url, { "x-client-id": "replacement-owner" });
@@ -9715,7 +9721,7 @@ test("another command's acceptance never releases foreground tool authority", as
       return { kind: "accepted" as const, commandId: "unrelated-command" };
     }
   }
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: managerFor(new WrongReceiptOperator()),
     authenticate: () => true,
   });
@@ -9749,7 +9755,7 @@ test.each(["replaced", "revoked"])(
         return super.dispatch(action);
       }
     }
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const credential = "a".repeat(43);
     const deviceId = crypto.randomUUID();
     const enrollment = ledger.createAndroidEnrollmentTicket({
@@ -9763,7 +9769,7 @@ test.each(["replaced", "revoked"])(
       displayName: "Reminder fixture",
     });
     const reads = spyOn(ledger.reminders, "foregroundList");
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       ledger,
       operators: managerFor(new ReminderOperator()),
       authenticate: (request) => {
@@ -9832,7 +9838,7 @@ test.each(["desktop", "android"] as const)(
   async (owner) => {
     const operator = new FakeOperator();
     const authorization = "Bearer test-daemon-tool-token";
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const credential = "a".repeat(43);
     const deviceId = crypto.randomUUID();
     if (owner === "android") {
@@ -9847,7 +9853,7 @@ test.each(["desktop", "android"] as const)(
         displayName: "Approval fixture",
       });
     }
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       ledger,
       operators: new FakeOperatorManager(operator),
       watchRules: new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) }),
@@ -10045,7 +10051,7 @@ test.each(["desktop", "android"] as const)(
 
 test("a resumed socket needs a fresh approval, and another client's session sees no card", async () => {
   const operator = new FakeOperator();
-  const ledger = new Ledger(":memory:");
+  const ledger = t3Ledger();
   const deviceId = crypto.randomUUID();
   const ticket = ledger.createAndroidEnrollmentTicket({
     origin: "https://overseer.example.test/",
@@ -10179,7 +10185,7 @@ test("a resumed socket needs a fresh approval, and another client's session sees
 describe("operator unavailable", () => {
   test("a delegation while T3 is down fails as retryable without being sent", async () => {
     const operator = new SwitchableOperator();
-    const runtime = await createOperatorRuntime({ operators: new SwitchableManager(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: new SwitchableManager(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -10224,7 +10230,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("active");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 10,
@@ -10261,7 +10267,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("pending");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 10,
@@ -10288,7 +10294,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("active");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 60_000,
@@ -10311,7 +10317,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("pending");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 60_000,
@@ -10351,7 +10357,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("pending");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 60_000,
@@ -10380,7 +10386,7 @@ describe("operator unavailable", () => {
       const recovered = new GatedSubscriptionOperator("operator-session-voice-1");
       manager.operators.set(recovered.target.threadId, recovered);
       operator.available = false;
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         operators: manager,
         ledger,
         recoveryRetryMs: 10,
@@ -10445,7 +10451,7 @@ describe("operator unavailable", () => {
     const ledger = stoppedWith("active");
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 60_000,
@@ -10478,7 +10484,7 @@ describe("operator unavailable", () => {
     operator.available = false;
     const manager = new SwitchableManager(operator);
     const errors: unknown[] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       ledger,
       recoveryRetryMs: 5,
@@ -10510,7 +10516,7 @@ describe("operator unavailable", () => {
     operator.available = false;
     const manager = new SwitchableManager(operator);
     const errors: unknown[] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       ledger,
       recoveryRetryMs: 60_000,
@@ -10653,7 +10659,7 @@ async function twoSessions(port: number | undefined) {
 async function delegationAwaitingThread() {
   const operator = new GatedSubscriptionOperator();
   const manager = managerFor(operator);
-  const runtime = await createOperatorRuntime({ operators: manager });
+  const runtime = await createT3OperatorRuntime({ operators: manager });
   let inbox: Inbox | undefined;
   try {
     inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
@@ -10677,7 +10683,7 @@ async function sendingTask({
   ...options
 }: { recoveryRetryMs?: number; withAttachment?: boolean } = {}) {
   const operator = new HeldSendOperator();
-  const runtime = await createOperatorRuntime({ operators: managerFor(operator), ...options });
+  const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ...options });
   const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, {
     "x-client-id": "slot-test",
   });
@@ -10747,7 +10753,7 @@ function changeModel(
 
 /** A daemon's ledger, stopped with one task on a session whose thread was never created. */
 function stoppedUnbound(state: "pending" | "dispatching") {
-  const ledger = new Ledger(":memory:");
+  const ledger = t3Ledger(":memory:");
   const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
   ledger.commitCommand(taskCommand("voice-1", epoch, "recovered"), () => [
     {
@@ -10770,7 +10776,7 @@ describe("operator thread created on first use", () => {
     const manager = new SwitchableManager(operator);
     const openAiRealtime = new FakeOpenAiRealtime();
     const errors: unknown[] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       openAiRealtime,
       onError: (error) => errors.push(error),
@@ -10818,7 +10824,7 @@ describe("operator thread created on first use", () => {
   test("a session whose thread exists resumes while T3 is down", async () => {
     const operator = new SwitchableOperator();
     const manager = new SwitchableManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     const bootstrap = { sessionId: "voice-1", provider: "openai", owner: "desktop" };
     try {
       const first = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
@@ -10840,13 +10846,13 @@ describe("operator thread created on first use", () => {
   });
 
   test("a restarted daemon resumes a session whose thread exists while T3 is down, without binding it", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     startBoundSession(ledger, "voice-1", "openai", "desktop", binding("voice-1"));
     const operator = new SwitchableOperator();
     operator.available = false;
     const manager = new SwitchableManager(operator);
     const binds = spyOn(manager, "bind");
-    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -10878,7 +10884,7 @@ describe("operator thread created on first use", () => {
     const operator = new SwitchableOperator();
     operator.available = false;
     const manager = new SwitchableManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -10940,7 +10946,7 @@ describe("operator thread created on first use", () => {
     const operator = new SwitchableOperator();
     operator.available = false;
     const manager = new SwitchableManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -10985,7 +10991,7 @@ describe("operator thread created on first use", () => {
   test("deleting a session while its thread is created discards the thread and binds nothing", async () => {
     const manager = new GatedCreateManager(new FakeOperator());
     manager.gate = Promise.withResolvers<void>();
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     const headers = { "x-client-id": "desktop-client" };
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`, headers);
@@ -11044,7 +11050,7 @@ describe("operator thread created on first use", () => {
     const manager = new GatedCreateManager(new FakeOperator());
     manager.gate = Promise.withResolvers<void>();
     const errors: unknown[] = [];
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       onError: (error) => errors.push(error),
     });
@@ -11090,7 +11096,7 @@ describe("operator thread created on first use", () => {
     const ledger = stoppedUnbound("dispatching");
     const operator = new FakeOperator();
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
       expect(ledger.taskDispatchForCommand("recovered")?.state).toBe("failed");
       expect(
@@ -11112,7 +11118,7 @@ describe("operator thread created on first use", () => {
   test("reading a session's model before its thread exists answers from its settings", async () => {
     const operator = new FakeOperator();
     const manager = new GatedCreateManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11169,7 +11175,7 @@ describe("operator thread created on first use", () => {
   test("a thread whose creation finishes after shutdown is discarded", async () => {
     const manager = new GatedCreateManager(new FakeOperator());
     manager.gate = Promise.withResolvers<void>();
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
     inbox.socket.send(
       JSON.stringify({ type: "start", sessionId: "voice-1", provider: "openai", owner: "desktop" }),
@@ -11189,8 +11195,8 @@ describe("operator thread created on first use", () => {
     const operator = new FakeOperator();
     const manager = new GatedCreateManager(operator);
     manager.gate = Promise.withResolvers<void>();
-    const ledger = new Ledger(":memory:");
-    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    const ledger = t3Ledger(":memory:");
+    const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11244,7 +11250,7 @@ describe("operator thread created on first use", () => {
     const operator = new FakeOperator();
     const manager = new GatedCreateManager(operator);
     manager.gate = Promise.withResolvers<void>();
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11466,7 +11472,7 @@ describe("operator thread created on first use", () => {
 
   test("an idle-thread answer to a Cancel whose task already finished does not end the next task", async () => {
     const operator = new DeferredAbortOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11522,7 +11528,7 @@ describe("operator thread created on first use", () => {
 
   test("an idle-thread answer to an earlier Cancel does not release the thread a later Cancel holds", async () => {
     const operator = new DeferredAbortOperator();
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator) });
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator) });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11589,7 +11595,7 @@ describe("operator thread created on first use", () => {
   test("a task cancelled while its thread is created leaves the subscription with the task after it", async () => {
     const operator = new FakeOperator();
     const manager = new GatedCreateManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const { first, second } = await twoSessions(runtime.port);
       expect((await changeModel(runtime.port, undefined, "voice-2")).status).toBe(200);
@@ -11623,7 +11629,7 @@ describe("operator thread created on first use", () => {
   test("a task cancelled while the previous subscription stops leaves the next task subscribed", async () => {
     const operator = new SlowStopOperator();
     const manager = new GatedCreateManager(operator);
-    const runtime = await createOperatorRuntime({ operators: manager });
+    const runtime = await createT3OperatorRuntime({ operators: manager });
     try {
       const { first, second } = await twoSessions(runtime.port);
       // voice-2's thread is the one subscribed, and voice-1 already has its own.
@@ -11666,8 +11672,8 @@ describe("operator thread created on first use", () => {
 
   test("a task waiting on its thread's events when the runtime closes is not sent, even on a ledger left open", async () => {
     const operator = new GatedSubscriptionOperator();
-    const ledger = new Ledger(":memory:");
-    const runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+    const ledger = t3Ledger(":memory:");
+    const runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
     try {
       const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
       inbox.socket.send(
@@ -11698,7 +11704,7 @@ describe("operator thread created on first use", () => {
     const ledger = stoppedUnbound("pending");
     const operator = new FakeOperator();
     const manager = managerFor(operator);
-    const runtime = await createOperatorRuntime({ operators: manager, ledger });
+    const runtime = await createT3OperatorRuntime({ operators: manager, ledger });
     try {
       await until(() => ledger.taskDispatchForCommand("recovered")?.state === "active");
       expect(manager.created).toHaveLength(1);
@@ -11730,7 +11736,7 @@ async function offlineVoiceCall(
   const { operator = new SwitchableOperator(), manager: given, ...runtimeOptions } = options;
   const manager = given ?? new SwitchableManager(operator);
   const openAiRealtime = new FakeOpenAiRealtime();
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: manager,
     openAiRealtime,
     recoveryRetryMs: 10,
@@ -12498,7 +12504,7 @@ describe("queueing work while T3 is down", () => {
 
   test("an accepted request survives a restart while T3 is still down, and is sent once when it returns", async () => {
     const path = runtimeDatabasePath();
-    const first = new Ledger(path);
+    const first = t3Ledger(path);
     const voice = await offlineVoiceCall({ ledger: first });
     try {
       await voice.askWhileDown("ask", "Fix the failing build");
@@ -12509,11 +12515,11 @@ describe("queueing work while T3 is down", () => {
       first.close();
     }
 
-    const ledger = new Ledger(path);
+    const ledger = t3Ledger(path);
     const operator = new SwitchableOperator();
     operator.available = false;
     const manager = new SwitchableManager(operator);
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: manager,
       ledger,
       recoveryRetryMs: 10,
@@ -12543,7 +12549,7 @@ describe("queueing work while T3 is down", () => {
     "a Cancel she was told succeeded ends the task across a crash before it was recorded (held: %s)",
     async (queued) => {
       const path = runtimeDatabasePath();
-      const first = new Ledger(path);
+      const first = t3Ledger(path);
       const epoch = first.startSessionConnection("voice-1", "openai", "desktop");
       first.commitCommand(
         { ...taskCommand("voice-1", epoch, "work"), taskId: "task-work" },
@@ -12568,9 +12574,9 @@ describe("queueing work while T3 is down", () => {
       expect(first.claimOperatorAction("cancel")?.state).toBe("dispatching");
       first.close();
 
-      const ledger = new Ledger(path);
+      const ledger = t3Ledger(path);
       const operator = new SwitchableOperator();
-      const runtime = await createOperatorRuntime({
+      const runtime = await createT3OperatorRuntime({
         operators: new SwitchableManager(operator),
         ledger,
         recoveryRetryMs: 10,
@@ -12617,7 +12623,7 @@ describe("queueing work while T3 is down", () => {
 
     // overseerd restarts while T3 is still down, and the result comes in on a new connection.
     const path = runtimeDatabasePath();
-    const first = new Ledger(path);
+    const first = t3Ledger(path);
     const held = await offlineVoiceCall({ ledger: first });
     try {
       await held.askWhileDown("ask", "Fix the failing build");
@@ -12626,10 +12632,10 @@ describe("queueing work while T3 is down", () => {
       await held.close();
       first.close();
     }
-    const ledger = new Ledger(path);
+    const ledger = t3Ledger(path);
     const operator = new SwitchableOperator();
     operator.available = false;
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
       recoveryRetryMs: 10,
@@ -12786,8 +12792,8 @@ describe("queueing work while T3 is down", () => {
   });
 
   test("a held request cancelled while another session's cancelled turn settles leaves the fence on that session", async () => {
-    const ledger = new Ledger(":memory:");
-    let runtime = await createOperatorRuntime({
+    const ledger = t3Ledger(":memory:");
+    let runtime = await createT3OperatorRuntime({
       operators: managerFor(new FakeOperator()),
       ledger,
     });
@@ -12827,7 +12833,7 @@ describe("queueing work while T3 is down", () => {
 
       // The next start replays the settling turn on voice-1's thread; voice-2 has none.
       const operator = new FakeOperator();
-      runtime = await createOperatorRuntime({ operators: managerFor(operator), ledger });
+      runtime = await createT3OperatorRuntime({ operators: managerFor(operator), ledger });
       expect(operator.subscriptions).toBe(1);
       expect(ledger.operatorSettling()).toBeTrue();
     } finally {
@@ -13039,7 +13045,7 @@ function commitLegacy(ledger: Ledger, command: unknown) {
  * `voice-1` that a client gave the ID `c1:retry`.
  */
 function legacyRetryTask() {
-  const ledger = new Ledger(":memory:");
+  const ledger = t3Ledger(":memory:");
   const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
   commitLegacy(ledger, { ...taskCommand("voice-legacy", legacyEpoch, "c1"), taskId: "task-0" });
   ledger.transitionTaskDispatch("c1", "pending", "completed");
@@ -13178,7 +13184,7 @@ describe("operator command IDs", () => {
   test("a pending task holding an earlier task's retry ID fails unsent", async () => {
     const ledger = legacyRetryTask();
     const operator = new SwitchableOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
     });
@@ -13201,7 +13207,7 @@ describe("operator command IDs", () => {
     const operator = new SwitchableOperator();
     // T3 answers with `c1`'s own retry, which says nothing about this task.
     operator.reconciliations.set("c1:retry", { kind: "accepted", commandId: "c1:retry" });
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
     });
@@ -13268,7 +13274,7 @@ describe("operator command IDs", () => {
       taskId: "task-2",
     });
     const operator = new SwitchableOperator();
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: new SwitchableManager(operator),
       ledger,
     });
@@ -13290,7 +13296,7 @@ describe("operator command IDs", () => {
   });
 
   test("an interrupt restored from a legacy Cancel under an earlier task's retry ID stays unanswered", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
     commitLegacy(ledger, { ...taskCommand("voice-legacy", legacyEpoch, "c1"), taskId: "task-0" });
     ledger.transitionTaskDispatch("c1", "pending", "completed");
@@ -13307,7 +13313,7 @@ describe("operator command IDs", () => {
     const operator = new FakeOperator();
     // T3 answers with `c1`'s retry, which says nothing of the interrupt.
     operator.reconciliations.set("c1:retry", { kind: "accepted", commandId: "c1:retry" });
-    const runtime = await createOperatorRuntime({
+    const runtime = await createT3OperatorRuntime({
       operators: managerFor(operator),
       ledger,
       recoveryRetryMs: 10,
@@ -13327,7 +13333,7 @@ describe("operator command IDs", () => {
   ])(
     "a report's base is read by exact suffix: legacy task %j, report %j, sent %p",
     async (legacyId, reportId, sent) => {
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
       commitLegacy(ledger, taskCommand("voice-legacy", legacyEpoch, legacyId));
       ledger.transitionTaskDispatch(legacyId, "pending", "completed");
@@ -13358,7 +13364,7 @@ describe("operator command IDs", () => {
     "a report is never sent when earlier operator work %s",
     async (_case, reportId, legacyId, legacyReport) => {
       // A finished legacy task, committed before the runtime starts its own active one.
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       const legacyEpoch = ledger.startSessionConnection("voice-legacy", "openai", "desktop");
       commitLegacy(ledger, taskCommand("voice-legacy", legacyEpoch, legacyId));
       ledger.transitionTaskDispatch(legacyId, "pending", "completed");
@@ -13580,7 +13586,7 @@ async function quietPrepCall(
           }),
         }
       : scripted;
-  const runtime = await createOperatorRuntime({
+  const runtime = await createT3OperatorRuntime({
     operators: manager,
     openAiRealtime,
     quietPrep,

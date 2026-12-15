@@ -58,6 +58,8 @@ Spike 0 proved `@earendil-works/pi-agent-core@1.6.0` and `@earendil-works/pi-ai@
 
 **Stage 3 preflight update (2026-12-11).** Evidence from pinned Pi `1.6.0` replaces the planned patches. The `openai-beta: responses_websockets=2026-02-06` header already reaches the wire, so leave its casing alone. An idle pooled socket holds the process open even when its timer is unref'd, so the fix is `cleanupSessionResources` on close and shutdown, not a timer patch. Bounded SSE recovery resets only the affected session through `resetOpenAICodexWebSocketDebugStats(sessionId)`. No `patchedDependencies` are needed. See the [Pi transport preflight](../spikes/pi-transport-preflight-2026-12-11.md).
 
+**Stage 3 default switch update (2026-12-15).** Brain (`brain`) is now the global default operator driver for new session generations and Reset (`OVERSEER_OPERATOR_DRIVER` defaults to `brain` when unset, and `Ledger.operatorDriver` matches). Existing pinned generations and stored history remain untouched on their recorded driver, and explicit `t3` overrides via `OVERSEER_OPERATOR_DRIVER=t3` or Settings > Operator driver remain honored. Fireworks DeepSeek High foreground configuration and stock T3 coding delegation (production Astra High) are preserved unchanged. Reusable desktop QA (`scripts/desktop-qa`) uses the same Brain default, pinning `t3` explicitly only for `--attachments`.
+
 ## Consequences
 
 - **Positive:** Complete ownership of persona, prompt purity, subagent isolation, memory injection, compaction, and multi-model routing inside one compiled binary (`Helpers/overseerd`). Zero coding-harness prompt bleed. Strict Zod-validated boundaries with minimal external dependency sprawl beyond Pi and Zod.
