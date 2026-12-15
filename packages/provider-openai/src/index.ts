@@ -702,8 +702,10 @@ function isDesktopAction(intent: TurnIntent): boolean {
 
 /** What the host established about a Mac report. The wording stays here. */
 const DESKTOP_HOST_LABELS = {
-  observed: "It describes what is visible, not that this request changed anything.",
-  verified: "The host confirmed an effect, not necessarily the whole request.",
+  observed:
+    "Describe only the requested visible facts. Omit unrelated details and do not claim a change.",
+  verified:
+    "The host confirmed a specific effect. Don't infer earlier changes, what stayed untouched or completion of other steps.",
   partial: "The host confirmed only part of the request.",
   uncertain: "The host did not confirm the outcome.",
 } as const;

@@ -268,6 +268,24 @@ test("with no room left, the end of the report is still told as incomplete", asy
   expect(delivery.spoken).toContain("incomplete");
 });
 
+test.each(["observed", "verified"] as const)(
+  "%s desktop result and status stay scoped to the requested fact",
+  async (label) => {
+    const text =
+      label === "verified"
+        ? "Moved the brief from Archive to Ready."
+        : "The five folders are visible.";
+    const { delivery, status } = await finished(text, label);
+    for (const { data, spoken } of [delivery, status]) {
+      expect(data).toBe(text);
+      const instructions = spoken.split("<<<desktop")[0];
+      expect(instructions).toContain(
+        label === "verified" ? "earlier changes" : "unrelated details",
+      );
+    }
+  },
+);
+
 test.each(["observed", "verified", "partial", "uncertain"] as const)(
   "the %s label stays outside the report on delivery and status, and is not inherited",
   async (label) => {
