@@ -1,7 +1,8 @@
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StartupError } from "./daemon-config.ts";
+import { macLedgerPaths } from "./project-directory.ts";
 
 export type HindsightProfile = "production" | "development";
 
@@ -33,9 +34,22 @@ export function hindsightProfile(
   },
 ): HindsightProfile {
   const accountHome = host.accountHome();
-  const installed = join(accountHome, "Library/Application Support/Overseer/overseer.sqlite");
+  const { installed, previous } = macLedgerPaths(accountHome);
+  const bundles = [accountHome, "/"].map((root) =>
+    join(root, "Applications/Overseer.app/Contents"),
+  );
+  // When the app would adopt the previous project ledger, protect that file too.
+  // Reserve its location before a development daemon can seed a future app profile.
+  const protectPrevious =
+    !lstatSync(installed, { throwIfNoEntry: false }) &&
+    bundles.some((bundle) =>
+      statSync(join(bundle, "Helpers/overseerd"), { throwIfNoEntry: false })?.isFile(),
+    );
   if (
-    ledgerPath === installed &&
+    (ledgerPath === installed ||
+      (protectPrevious &&
+        ledgerPath === previous &&
+        lstatSync(previous, { throwIfNoEntry: false })?.isFile())) &&
     desktopInstance &&
     host.home === accountHome &&
     host.cwd === join(accountHome, ".overseer")
@@ -47,8 +61,7 @@ export function hindsightProfile(
           `Remove ${conflict[0]} settings from the installed app's launch environment.`,
         );
     }
-    for (const root of [accountHome, "/"]) {
-      const contents = join(root, "Applications/Overseer.app/Contents");
+    for (const contents of bundles) {
       if (
         host.executable === join(contents, "Helpers/overseerd") &&
         host.parent() === join(contents, "MacOS/Overseer")
@@ -56,7 +69,11 @@ export function hindsightProfile(
         return "production";
     }
   }
-  if (ledgerPath === installed || sameFile(ledgerPath, installed))
+  if (
+    ledgerPath === installed ||
+    sameFile(ledgerPath, installed) ||
+    (protectPrevious && (ledgerPath === previous || sameFile(ledgerPath, previous)))
+  )
     throw new StartupError("The installed Overseer ledger requires its owning desktop app.");
   return "development";
 }

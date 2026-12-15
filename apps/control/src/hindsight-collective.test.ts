@@ -10,6 +10,7 @@ import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
 import { HindsightReceipts } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
+import { overseerLedgerPath } from "./project-directory.ts";
 
 const bank = "synthetic-alias";
 const development = {
@@ -74,6 +75,44 @@ test("only the installed app and its own canonical profile may open the producti
     linkSync(ledger, alias);
     expect(() => hindsightProfile(alias, "owned", host)).toThrow("owning desktop");
     expect(hindsightProfile(join(home, "scratch.sqlite"), undefined, host)).toBe("development");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the owning Mac app protects the previous project ledger until an app ledger exists", async () => {
+  const home = mkdtempSync(join(tmpdir(), "overseer-previous-"));
+  try {
+    const installed = join(home, "Applications/Overseer.app/Contents");
+    const previous = join(home, "projects/overseer/.overseer/overseer.sqlite");
+    const canonical = join(home, "Library/Application Support/Overseer/overseer.sqlite");
+    const host = {
+      home,
+      accountHome: () => home,
+      environment: {},
+      cwd: join(home, ".overseer"),
+      executable: join(installed, "Helpers/overseerd"),
+      parent: () => join(installed, "MacOS/Overseer"),
+    };
+    mkdirSync(dirname(previous), { recursive: true });
+    writeFileSync(previous, "");
+    mkdirSync(dirname(host.executable), { recursive: true });
+    writeFileSync(host.executable, "");
+    const selected = await overseerLedgerPath({}, true, home);
+    expect(selected).toBe(previous);
+    expect(hindsightProfile(selected, "owned", host)).toBe("production");
+    expect(() =>
+      hindsightProfile(selected, "owned", { ...host, environment: development }),
+    ).toThrow("OVERSEER_HINDSIGHT_DEV_");
+    expect(() => hindsightProfile(selected, undefined, host)).toThrow("owning desktop");
+    const alias = join(home, "alias");
+    linkSync(previous, alias);
+    expect(() => hindsightProfile(alias, undefined, host)).toThrow("owning desktop");
+    mkdirSync(dirname(canonical), { recursive: true });
+    writeFileSync(canonical, "");
+    expect(await overseerLedgerPath({}, true, home)).toBe(canonical);
+    expect(hindsightProfile(previous, undefined, host)).toBe("development");
+    expect(hindsightProfile(canonical, "owned", host)).toBe("production");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

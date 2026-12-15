@@ -37,6 +37,13 @@ async function pathExists(path: string) {
   }
 }
 
+export function macLedgerPaths(home: string) {
+  return {
+    installed: join(home, "Library", "Application Support", "Overseer", "overseer.sqlite"),
+    previous: cliLedgerPath({}, home),
+  };
+}
+
 export async function overseerLedgerPath(
   environment: NodeJS.ProcessEnv,
   macAppOwned: boolean,
@@ -48,15 +55,8 @@ export async function overseerLedgerPath(
   }
   if (environment.OVERSEER_DATABASE !== undefined) return environment.OVERSEER_DATABASE;
 
-  const appLedger = join(
-    homeDirectory,
-    "Library",
-    "Application Support",
-    "Overseer",
-    "overseer.sqlite",
-  );
-  if (await pathExists(appLedger)) return appLedger;
+  const { installed, previous } = macLedgerPaths(homeDirectory);
+  if (await pathExists(installed)) return installed;
   // An upgrade must keep serving the existing ledger until the operator migrates it.
-  const previous = join(defaultProjectDirectory(homeDirectory), ".overseer", "overseer.sqlite");
-  return (await pathExists(previous)) ? previous : appLedger;
+  return (await pathExists(previous)) ? previous : installed;
 }

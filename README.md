@@ -1283,8 +1283,10 @@ grants separate. Never pass production grants to a development or test process.
 
 Production requires the owning desktop and matching helper in `~/Applications` or
 `/Applications`, the account's normal home, the app's `~/.overseer` working directory
-and `~/Library/Application Support/Overseer/overseer.sqlite`. A standalone helper cannot
-open this ledger. Keep development and fixture settings out of the desktop launch
+and `~/Library/Application Support/Overseer/overseer.sqlite`. Until that file exists, an
+upgraded app can still use its previous `~/projects/overseer/.overseer/overseer.sqlite`.
+Standalone helpers cannot open the installed app’s ledger or seed its fallback path.
+Keep development and fixture settings out of the desktop launch
 environment. Start development with a fresh home and ledger. Do not copy a live
 ledger, grant file or T3 profile. T3 can have its own capture hooks outside Overseer.
 
