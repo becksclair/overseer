@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { desktopMeter, type DesktopAdapterRecord } from "./desktop-provider-meter.ts";
+import { terraResponses } from "./desktop-terra.ts";
 
 export type Arm = "deepseek" | "terra";
 
@@ -51,6 +52,7 @@ export function desktopExperiment(env: NodeJS.ProcessEnv, machine: () => boolean
   const tasks = new WeakMap<object, number>();
   return {
     arm: arm as Arm,
+    responses: arm === "terra" ? terraResponses : undefined,
     provider,
     model,
     forStep:

@@ -115,6 +115,7 @@ export function fireworksRoute(
       {
         label,
         fields: observation?.desktop ? desktopFields : fields,
+        responses: evaluation?.responses,
         measure:
           evaluation &&
           observation?.desktop &&
