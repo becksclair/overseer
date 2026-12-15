@@ -409,7 +409,7 @@ test("schema 52 restricted jobs stay local even when the stock binding matches e
   for (const offline of [true, false]) {
     const reopened = new Ledger(local.path);
     try {
-      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
       expect(local.outstanding(reopened)).toBe(false);
       local.state.binding = offline ? undefined : workerBinding;
       using lane = await local.lane(reopened);
@@ -1400,7 +1400,7 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
   local.ledger.close();
   const upgraded = new Ledger(local.path);
   try {
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
     expect(upgraded.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
       sessionId: "voice-1",
       hasOutstandingWork: false,

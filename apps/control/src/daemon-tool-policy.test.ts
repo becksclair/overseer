@@ -3,11 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorAvailability } from "@overseer/operator-contract";
-import {
-  migrateDaemonToolApprovals,
-  type DaemonApprovalCommand,
-  type DaemonToolScope,
-} from "./daemon-tool-approvals.ts";
+import { type DaemonApprovalCommand, type DaemonToolScope } from "./daemon-tool-approvals.ts";
 import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
@@ -268,7 +264,7 @@ test("upgrading a populated schema 36 ledger preserves the reminder and watch da
     ledger.close();
 
     ledger = new Ledger(path);
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
     expect(ledger.database.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect<unknown>(ledger.reminders.scheduled()).toEqual([reminder]);
     const reopened = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
@@ -544,23 +540,32 @@ test("an approval that expires after its claim is spent without removing the rul
   }
 });
 
-test("adding rule revisions keeps old receipts and refuses approvals from before the upgrade", () => {
-  const ledger = new Ledger(":memory:");
+test("upgrading schema 53 keeps old receipts and refuses pending approvals without a revision", () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-approval-revisions-"));
+  const path = join(root, "overseer.sqlite");
+  let ledger = new Ledger(path);
   try {
     ledger.startSessionConnection(originalScope.sessionId, "openai", "desktop");
     const currentScope = () => originalScope;
     const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
     const rule = broker.addRule({ name: "Sample rule", action: "badge" });
-    const policy = new DaemonToolPolicy(ledger);
-    const user = policy.bind("user", currentScope);
-    const propose = () => approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
+    let policy = new DaemonToolPolicy(ledger);
+    const propose = () =>
+      approvalFrom(
+        policy.bind("user", currentScope).invoke("remove_watch_rule", { ruleId: rule.id }),
+      );
     const denied = response(propose().approvalId, "denied-before", "deny");
     policy.respond(denied, currentScope);
     const unbound = propose();
 
-    ledger.database.exec("ALTER TABLE daemon_tool_approvals DROP COLUMN rule_hash");
-    migrateDaemonToolApprovals(ledger.database);
-    migrateDaemonToolApprovals(ledger.database);
+    ledger.database.exec(
+      "ALTER TABLE daemon_tool_approvals DROP COLUMN rule_hash; PRAGMA user_version = 53",
+    );
+    ledger.close();
+    ledger = new Ledger(path);
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    policy = new DaemonToolPolicy(ledger);
+    const restored = new WatchRuleStore(ledger.database);
 
     expect(policy.lookup(denied, originalScope)).toMatchObject({
       duplicate: true,
@@ -570,13 +575,14 @@ test("adding rule revisions keeps old receipts and refuses approvals from before
     expect(policy.respond(response(unbound.approvalId, "unbound"), currentScope)).toMatchObject({
       outcome: { status: "failed" },
     });
-    expect(broker.listRules()).toEqual([rule]);
+    expect(restored.listRules()).toEqual([rule]);
     expect(policy.respond(response(propose().approvalId, "fresh"), currentScope)).toMatchObject({
       outcome: { status: "succeeded" },
     });
-    expect(broker.listRules()).toEqual([]);
+    expect(restored.listRules()).toEqual([]);
   } finally {
     ledger.close();
+    rmSync(root, { force: true, recursive: true });
   }
 });
 
