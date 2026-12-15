@@ -3359,7 +3359,9 @@ describe("Fireworks foreground Brain", () => {
     };
     const history: unknown[][] = [];
     const contexts: unknown[] = [];
-    fixture.inspect((messages) => {
+    const descriptions: string[][] = [];
+    fixture.inspect((messages, definitions) => {
+      descriptions.push(definitions.map(({ function: fn }) => fn.description));
       wire.push(JSON.stringify(messages));
       const latest = messages.findLast((message) => message.role === "tool")?.content;
       const match =
@@ -3379,8 +3381,82 @@ describe("Fireworks foreground Brain", () => {
     const events = await run();
     expect(events.at(-1)?.kind).toBe("completed");
     expect(wire).toHaveLength(steps.length + 1);
-    return { ...harness, events, history, contexts };
+    return { ...harness, events, history, contexts, descriptions };
   }
+
+  test("desktop strategy follows observed routes across reads without attaching private instructions", async () => {
+    const source = observedView("private-source", "private-item");
+    const parent = observedView("private-parent", "private-source");
+    const other = observedView("private-parent", "private-other");
+    const { contexts, descriptions, tools, events, transcripts, wire, operator } =
+      await actionSequence([
+        ["observe", {}, source],
+        ["press_key", { key: "Cmd+C" }, { ...source, effect: "unchanged" }],
+        ["press_key", { key: "Cmd+Up" }, parent],
+        ["observe", {}, source],
+        ["press_key", { key: "Cmd+Up" }, parent],
+        ["click", { x: 81, y: 95 }, other],
+        ["observe", {}, { observation: null, kind: "refused" }],
+        ["observe", {}, source],
+        ["press_key", { key: "Cmd+Up" }, parent],
+      ]);
+    expect(contexts[2]).not.toHaveProperty("strategySignal");
+    expect(contexts[4]).toMatchObject({
+      strategySignal: "returned_selection",
+      recentViews: ["view#1/selection#1", "view#2/selection#2", "view#1/selection#1"],
+    });
+    expect(contexts[5]).toMatchObject({ strategySignal: "repeated_transition" });
+    for (const i of [6, 7, 8, 9]) expect(contexts[i]).not.toHaveProperty("strategySignal");
+    expect(JSON.stringify(contexts)).not.toContain("private-");
+    for (const offered of descriptions) expect(offered).toEqual(descriptions[0]!);
+    const guide = descriptions[0]!.join(" ");
+    for (const hint of [
+      "strategySignal",
+      "Cmd+C",
+      "Cmd+Up",
+      "Cmd+Option+V",
+      "Cmd+V",
+      "download",
+      "Reopen",
+      "replacement",
+      "obstacle",
+      "correction",
+    ])
+      expect(guide).toContain(hint);
+    expect(guide).not.toContain("private-");
+    expect(guide.match(/Cmd\+Option\+V/gu)).toHaveLength(1);
+    expect(tools.tools.map((tool) => tool.description)).toEqual(["observe", "press_key", "click"]);
+    await runOnce(operator, "ordinary");
+    expect(descriptions.at(-1)).toEqual([]);
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /strategySignal|repeated_transition|returned_selection|recentViews|Cmd\+Option\+V|private-/u,
+    );
+  });
+
+  test("desktop strategy distinguishes repeated point input from actual navigation and opaque edits", async () => {
+    const first = observedView("private-dialog");
+    const second = observedView("private-other");
+    const { contexts } = await actionSequence([
+      ["observe", {}, first],
+      ["click", { x: 32, y: 84 }, first],
+      ["click", { x: 32, y: 84 }, first],
+      ["click", { x: 32, y: 84 }, second],
+      ["type_text", { text: "private-a" }, second],
+      ["type_text", { text: "private-b" }, second],
+      ["press_key", { key: "private-key" }, second],
+      ["press_key", { key: "private-other-key" }, second],
+      ["press_key", { key: "Cmd+C" }, { ...second, effect: "unchanged" }],
+      ["observe", {}, second],
+      ["press_key", { key: "Command+C" }, { ...second, effect: "unchanged" }],
+      ["observe", {}, { observation: null }],
+      ["observe", {}, second],
+      ["press_key", { key: "Cmd+C" }, { ...second, effect: "unchanged" }],
+    ]);
+    expect(contexts[3]).toMatchObject({ strategySignal: "repeated_input" });
+    expect(contexts[11]).toMatchObject({ strategySignal: "repeated_input" });
+    for (const i of [1, 2, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14])
+      expect(contexts[i]).not.toHaveProperty("strategySignal");
+  });
 
   test("desktop wire preserves the latest exact call and localizes every earlier pair", async () => {
     const steps: Attempt[] = [
@@ -3508,6 +3584,7 @@ describe("Fireworks foreground Brain", () => {
     expect(history.at(-1)).toHaveLength(16);
     expect(contexts.at(-1)).toMatchObject({
       current: { view: "view#18", selection: "selection#18" },
+      recentViews: Array.from({ length: 16 }, (_, i) => `view#${i + 3}/selection#${i + 3}`),
     });
     expect(contexts.at(-1)).not.toHaveProperty("returnedToEarlierView");
     steps.push(steps[0]!);
@@ -3517,14 +3594,16 @@ describe("Fireworks foreground Brain", () => {
     expect(wire.at(-2)).not.toMatch(/workingContext|priorActionAttempts|view#|private-/u);
     expect(contexts.at(-1)).toMatchObject({
       current: { view: "view#1", selection: "selection#1" },
+      recentViews: ["view#1/selection#1"],
     });
     expect(history.at(-1)).toEqual([]);
   });
 
   test("desktop reads without actions keep only the immediate result", async () => {
-    const { wire } = await actionSequence([
+    const { wire, descriptions } = await actionSequence([
       ["observe", {}, observedView("private-only", "private-item")],
     ]);
+    expect(descriptions).toEqual([["observe"], ["observe"]]);
     expect(wire[1]).toContain("private-only");
     expect(wire[1]).not.toMatch(/workingContext|priorActionAttempts|view#|selection#/u);
   });
@@ -3680,9 +3759,15 @@ describe("Fireworks foreground Brain", () => {
         codex,
       } = await desktopSetup();
 
-      const read = modelPrompt("read", "How many folders are visible?");
+      const read = modelPrompt(
+        "read",
+        "How many folders are visible? I plan to label the first one.",
+      );
       const history = "Did you see those folders?";
-      const action = modelPrompt("act", "Now type Done in the selected field.");
+      const action = modelPrompt(
+        "act",
+        "Correction, type Done in the second folder's label field instead.",
+      );
       const readAnswer = "Five folders are visible.";
       const actionAnswer = "The field now reads Done.";
       const image = Buffer.from(await new Bun.Image(first).resize(3, 3).png().bytes());
@@ -3781,8 +3866,15 @@ describe("Fireworks foreground Brain", () => {
           expect(body).not.toContain(readPixels);
         }
         if (i < start) continue;
-        expect(offered[i]).toEqual(["desktop_list_windows", acting, "desktop_type_text"]);
+        expect(offered[i]).toEqual([
+          "desktop_list_windows",
+          expect.stringContaining(acting),
+          "desktop_type_text",
+        ]);
+        expect(offered[i]![1]).toContain("strategySignal");
+        expect(offered[i]).toEqual(offered[start]!);
         expect(body).toContain(action.text);
+        if (sequence !== "directly") expect(body).toContain(history);
         expect(body).toContain(read.text);
         expect(body).toContain(readAnswer);
         expect(body).toContain("A screenshot was captured");
@@ -4125,6 +4217,9 @@ describe("Fireworks foreground Brain", () => {
     ["view metadata", "workingContext"],
     ["view alias", "view#13"],
     ["selection alias", "selection#4"],
+    ["strategy", "strategySignal"],
+    ["route", "recentViews"],
+    ["repeat", "repeated_input"],
     ["call id", "private-call-0"],
     ["link", "https://example.test/private-link"],
     ["arguments", '{"text":"private-text"}'],

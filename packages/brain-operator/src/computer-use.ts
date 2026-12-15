@@ -19,6 +19,11 @@ export const COMPUTER_SOURCE = "sky-cua";
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_VISUAL_ANSWER = 8_000;
 const MAX_ACTION_ATTEMPTS = 16;
+const DESKTOP_STRATEGY = [
+  "Keep the confirmed goal and any destination correction. A strategySignal suggests a possible loop. Check completion, change approach or report the concrete obstacle.",
+  "Finder Cmd+C on the intended selection can be silent. Cmd+Up may leave the source selected in its parent. Open and confirm the destination before Cmd+Option+V (move) or Cmd+V (copy). Verify arrival and, for moves, absence at source.",
+  "For downloads, saves and exports, check the actual file, name and folder before retrying. Reopen safe documents to verify contents. Leave replacement prompts untouched.",
+].join(" ");
 const PNG_START = Buffer.from("89504e470d0a1a0a", "hex");
 const PNG_END = Buffer.from("0000000049454e44ae426082", "hex");
 
@@ -134,7 +139,9 @@ function viewHistory() {
   const key = randomBytes(32);
   const views = ordinalIndex("view", key);
   const selections = ordinalIndex("selection", key);
+  const recentViews: string[] = [];
   let previous: View | undefined;
+  let lastInput: string | undefined;
 
   function observe(data: unknown) {
     if (!data || typeof data !== "object" || !("observation" in data)) return;
@@ -167,21 +174,60 @@ function viewHistory() {
   }
 
   return {
-    advance(data: unknown) {
+    advance(call: ToolCall, data: unknown, captured: boolean) {
       const from = previous;
-      const result = observe(data);
+      const result = captured ? observe(data) : undefined;
       const to = result?.current;
       previous = to;
-      return {
-        from,
-        to,
-        returnedToEarlierView: (result?.seen && from && from.view !== to?.view) || undefined,
-      };
+      const latestAttempt = actionAttempt(call, data, from, to);
+      // Include read-only transitions. Never join a route across missing or ambiguous evidence.
+      const prior = recentViews.at(-1);
+      const current = to?.selection ? `${to.view}/${to.selection}` : to?.view;
+      let strategySignal;
+      if (!current || (to?.selectedItems && !to.selection)) {
+        recentViews.length = 0;
+        lastInput = undefined;
+      } else if (current !== prior) {
+        if (
+          recentViews.some((view, i) => i > 0 && view === current && recentViews[i - 1] === prior)
+        )
+          strategySignal = "repeated_transition";
+        else if (to?.selection && recentViews.includes(current))
+          strategySignal = "returned_selection";
+        if (recentViews.length === MAX_ACTION_ATTEMPTS) recentViews.shift();
+        recentViews.push(current);
+        lastInput = undefined;
+      } else if (latestAttempt) {
+        const input = comparableInput(latestAttempt);
+        if (input && input === lastInput) strategySignal = "repeated_input";
+        lastInput = input;
+      }
+      const workingContext =
+        from || to
+          ? {
+              meaning:
+                "Views match by window and title, selections by listed labels. Contents may change. Missing selection data is inconclusive.",
+              current: to,
+              recentViews,
+              latestAttempt,
+              strategySignal,
+              returnedToEarlierView: (result?.seen && from && from.view !== to?.view) || undefined,
+            }
+          : undefined;
+      return { attempt: latestAttempt, workingContext };
     },
     release() {
       key.fill(0);
     },
   };
+}
+
+type ActionAttempt = NonNullable<ReturnType<typeof actionAttempt>>;
+
+function comparableInput(step: ActionAttempt) {
+  if ("key" in step && step.key && step.times) return `${step.key}:${step.times}`;
+  if ("clicks" in step && step.clicks && step.x !== undefined && step.y !== undefined)
+    return `${step.button}:${step.clicks}:${step.x}:${step.y}`;
 }
 
 function pixel(value: unknown) {
@@ -263,7 +309,7 @@ export class ObservationRun {
   readonly #names: string[];
   readonly #desktop: OperatorToolBinding["desktop"];
   readonly #ids = new Set<string>();
-  readonly #attempts: NonNullable<ReturnType<typeof actionAttempt>>[] = [];
+  readonly #attempts: ActionAttempt[] = [];
   #views?: ReturnType<typeof viewHistory>;
 
   constructor(
@@ -391,19 +437,7 @@ export class ObservationRun {
   #desktopText(call: ToolCall, data: unknown, captured: boolean) {
     this.#rememberIds(data);
     let text = this.fence(data);
-    const { from, to, returnedToEarlierView } =
-      this.#views?.advance(captured ? data : undefined) ?? {};
-    const attempt = actionAttempt(call, data, from, to);
-    const workingContext =
-      from || to
-        ? {
-            meaning:
-              "Views match by window and title. Contents can change. Selections match listed selected labels within a view. Missing observations are gaps. Check completion against the latest evidence.",
-            current: to,
-            latestAttempt: attempt,
-            returnedToEarlierView,
-          }
-        : undefined;
+    const { attempt, workingContext } = this.#views?.advance(call, data, captured) ?? {};
     if (this.#attempts.length || workingContext)
       text += "\n" + this.fence({ priorActionAttempts: this.#attempts, workingContext });
     if (attempt) {
@@ -457,6 +491,22 @@ export class ObservationRun {
         }),
         onPayload: (payload) => {
           if (!this.current() || completionsAmbientSettings().length) throw unavailable();
+          // Stable across continuations. Only the provider copy receives the strategy hints.
+          if (this.#views) {
+            if (
+              !payload ||
+              typeof payload !== "object" ||
+              !("tools" in payload) ||
+              !Array.isArray(payload.tools)
+            )
+              throw unavailable();
+            const name = this.#names.includes("desktop_observe")
+              ? "desktop_observe"
+              : this.#names[0];
+            const tool = payload.tools.find((entry) => entry?.function?.name === name);
+            if (typeof tool?.function?.description !== "string") throw unavailable();
+            tool.function.description += " " + DESKTOP_STRATEGY;
+          }
           if (!frame?.image) return;
           // Pi groups tool images under a synthetic user role. Repeat provenance next to the pixels.
           if (
@@ -538,7 +588,7 @@ export class ObservationRun {
     if (desktop) {
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|priorActionAttempts|workingContext|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         /[a-z0-9+/_-]{64}/iu.test(text.replaceAll(/[\r\n]/gu, ""))
