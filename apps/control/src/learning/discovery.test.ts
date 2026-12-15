@@ -67,7 +67,10 @@ describe("finding procedures", () => {
 
   test("creates nothing in a project without skills", async () => {
     const workspace = project();
-    expect(await bound(workspace).find()).toEqual(listing());
+    expect(await bound(workspace).find()).toEqual({
+      kind: "unavailable",
+      reason: "There are no saved procedures",
+    });
     expect(readdirSync(workspace)).toEqual([]);
   });
 
