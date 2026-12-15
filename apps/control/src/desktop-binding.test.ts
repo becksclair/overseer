@@ -259,7 +259,11 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
   );
   if (!readOnly) access.set(owner, true);
   const run = access.begin(owner, "private-run", readOnly ? "read" : "on")!;
-  const state = { latest: "" };
+  const state = {
+    latest: undefined as string | undefined,
+    stopped: [] as string[],
+    progress: [] as string[],
+  };
   const binding = bindDesktop(
     { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
     run,
@@ -267,7 +271,8 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
       admitted: Promise.resolve(true),
       current: () => true,
       readOnly,
-      progress() {},
+      progress: (text) => state.progress.push(text),
+      stopped: (reason) => state.stopped.push(reason),
     },
   );
   function batch(steps: [string, object][]) {
@@ -399,12 +404,125 @@ test("preflighted siblings never issue an effect after uncertain input, a refusa
     const pair = await results;
     expect(trace).toEqual(["desktop_launch_app"]);
     expect(p.binding.desktop!.canReport!()).toBe(false);
+    expect(p.state.stopped).toEqual(
+      first === "blocked" ? ["The Mac desktop service doesn't have the permission it needs."] : [],
+    );
     if (first !== "stop") {
       expect(pair[1]!.status).toBe("fulfilled");
       const last = await inspectStep((pair[1] as PromiseFulfilledResult<unknown>).value);
       expect(last?.data).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+      expect(await p.binding.desktop!.beforeSend()).toBe(true);
+      expect(p.state.progress).toEqual(
+        first === "unknown" ? ["One input could not be confirmed."] : [],
+      );
     }
   }
+});
+
+test("a later launch without a view retires the input handle but keeps the earlier picture as evidence", async () => {
+  for (const disabled of [true, false]) {
+    const p = proposalFixture(async (name) => {
+      if (name === "desktop_observe") {
+        p.state.latest = "old";
+        return {
+          kind: "observation",
+          observation: {
+            id: "old",
+            width: 42,
+            height: 16,
+            window: {
+              app: "Notes",
+              bundle_id: "test.a",
+              pid: 1,
+              window_id: 9,
+              title: "Example",
+              hidden: false,
+              focused: true,
+            },
+            elements: [],
+            omitted: 0,
+            accessibility: "complete",
+            png: new Uint8Array([5, 2]),
+          },
+        };
+      }
+      if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+      p.state.latest = undefined;
+      return disabled
+        ? { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private reason" }
+        : { kind: "action", action: "desktop_launch_app", completed: true, effect: "unknown" };
+    });
+    const [frame, ...rest] = await Promise.all(
+      p.batch([
+        ["desktop_observe", { app: "Notes" }],
+        ["desktop_launch_app", { bundle_id: "test.a" }],
+        ["desktop_list_windows", {}],
+      ]),
+    );
+    const prior = await consumeComputerObservation(
+      frame,
+      async (view) => {
+        const current = view.isCurrent();
+        p.state.latest = "external";
+        return [current, view.isCurrent()];
+      },
+      "desktop",
+    );
+    expect(prior).toEqual([true, false]);
+    for (const step of rest) await inspectStep(step);
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+    expect(p.state.stopped).toEqual(
+      disabled ? ["Opening apps is disabled in the Mac desktop service."] : [],
+    );
+  }
+});
+
+test("a sibling window list preserves the verified launch in its own proposal only", async () => {
+  const p = proposalFixture(async (name) => {
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "verified",
+      proof: { kind: "app_window", observed: "Notes" },
+    };
+  });
+  const list: [string, object] = ["desktop_list_windows", {}];
+  await Promise.all(p.batch([["desktop_launch_app", { bundle_id: "test.app" }], list]));
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(p.state.progress).toEqual(["The app has a window open."]);
+  await Promise.all(p.batch([list]));
+  expect(p.binding.desktop!.canReport!()).toBe(false);
+});
+
+test("never-dispatched inputs have correlated refusals but no repetition history", async () => {
+  let sent = 0;
+  const p = proposalFixture(async () => {
+    sent++;
+    return { kind: "action", action: "desktop_press_key", completed: true, effect: "unchanged" };
+  });
+  const key: [string, object] = ["desktop_press_key", { observation: "before", key: "Cmd+C" }];
+  const replies = await Promise.all(p.batch(Array.from({ length: 6 }, () => key)));
+  const views = await Promise.all(replies.map(inspectStep));
+  expect(sent).toBe(1);
+  expect(views.slice(1).map((view) => (view?.data as { code: string } | undefined)?.code)).toEqual([
+    "StaleObservation",
+    ...Array(4).fill("PriorStepIncomplete"),
+  ]);
+  expect(p.binding.desktop!.canReport!()).toBe(false);
+  await Promise.all(p.batch([["desktop_press_key", { observation: "fresh", key: "Cmd+C" }]]));
+  expect(sent).toBe(2);
+});
+
+test("one-shot read instructions do not invite grouping multiple looks", () => {
+  const p = proposalFixture(async () => {
+    throw new Error("not called");
+  }, true);
+  const text = p.binding.tools.find((tool) => tool.name === "desktop_observe")?.description;
+  expect(text).toContain("Observe one window once");
+  expect(text).not.toContain("Group independent tools");
 });
 
 test("preflighted siblings cannot spend the same token twice or grant a second private view", async () => {

@@ -111,8 +111,8 @@ export type SkyDesktop = {
     args: unknown,
     call: { signal?: AbortSignal; isCurrent: () => boolean; input?: Live["input"] },
   ): Promise<SkyDesktopResult>;
-  /** Whether an observation can still be acted on, for example before showing its image. */
-  isLatest(observationId: string): boolean;
+  /** Does the current handle match? Undefined checks that the service holds no snapshot. */
+  isLatest(observationId: string | undefined): boolean;
   /** Withdraws running input and forgets the window. Later calls are cancelled. */
   dispose(): void;
 };
