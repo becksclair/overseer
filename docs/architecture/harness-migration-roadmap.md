@@ -236,7 +236,7 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 
 ### Parallel Track B — Tool Plane, Approvals, Fencing, Hooks & Portable Plugins
 
-1. **Hindsight MCP + daemon capture:** Connect `overseerd` directly to Hindsight for memory recall/retention and wire daemon-side conversation capture so memory keeps accumulating in `brain` mode.
+1. **Direct Hindsight memory.** The installed app uses authenticated Collective grants for Kate. Development and tests use a private-only Kate development peer. The daemon captures only eligible new Brain turns after opt-in. The stock MCP adapter remains available for isolated loopback checks. See [memory configuration and verification](../../README.md#using-hindsight-memory).
 2. **Native & self-control tools:** Expose existing daemon capabilities (display assets, phone actions/bookmarks, weather) plus internal self-control/introspection tools (routines, skills, config, daemon health).
 3. **Lazy T3 `WorkerLane`:** Run coding jobs in ordinary `full-access` threads with the provider's harness, shell and configured connectors. Keep recovery and cancellation tied to the original sign-in, target, session and generation. Never replay restricted jobs with wider access. Keep the proposed read-only `codex_lookup` bridge separate.
 4. **Portable Plugin & Hook Loader:** Discover plugins from `~/.agents/plugins` and `~/.overseer/plugins` (`plugin.json`, `.cursor-plugin/plugin.json`, `.codex-plugin/plugin.json`) using `Bun.Glob` / `Bun.YAML` / Zod; wire `skills/*/SKILL.md`, lazy-connected `mcp.json`/`.mcp.json` (stdio + Streamable HTTP), `commands/`, opt-in `rules/`, and configurable lifecycle hooks (user scripts + opt-in plugin hooks).
@@ -250,7 +250,7 @@ The first opt-in trial used SSE. Switching the daemon to WebSocket remains a sep
 - **First opt-in gate passed on 2026-12-12** with the [isolated SSE trial](#first-opt-in-trial). T3 remains the default pending review of the trial results.
 - **Broader A/B parity gate:** Run real voice and text sessions on `brain` vs. `t3`, verifying TTFT, tandem routing, tool accuracy, Hindsight recall/retention, and lazy T3 coding handoff.
 - **Permissions and injection gate passed on 2026-12-15** for the current tool set. Keep the synthetic suite and extend its coverage as new capabilities become available.
-- **Compiled binary gate:** Shipped `Helpers/overseerd` passes offline startup, OAuth refresh and Hindsight MCP connection checks from a clean temporary directory. No live routine provider is required.
+- **Compiled binary gate.** Test the shipped `Helpers/overseerd` from a clean temporary directory with T3 offline, a real OAuth refresh and a real Hindsight MCP connection. No live routine provider is required. The signed 7.6.2 helper passed offline startup and two real Codex grant rotations across process restarts on 2026-12-15. Both model turns used a loopback fixture. The isolated Collective capture and recall check exercises the personal integration separately.
 
 ### First opt-in trial
 

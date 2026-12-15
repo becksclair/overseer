@@ -1243,6 +1243,21 @@ without the read if the grant is missing or stale. After explicitly re-enabling 
 changed server, inspect it again, update the revision in the file, and restart to
 offer the read under the new grant.
 
+### Verify the signed helper's Codex refresh
+
+Use the signed release app's helper and a fresh private directory outside the Codex and
+Overseer profiles. The first command requests its own ChatGPT device authorization.
+The second runs two helper processes with isolated home directories. Each refreshes
+the grant at OpenAI and sends its model request to a local fixture.
+
+```sh
+bun run verify:compiled-live oauth-sign-in --helper "$HELPER" --profile "$PROFILE"
+bun run verify:compiled-live oauth --helper "$HELPER" --profile "$PROFILE"
+```
+
+Only run one check at a time for that profile. The profile holds a separate grant.
+Removing the directory removes the local copy. Revocation is a separate account action.
+
 ### Using Hindsight memory
 
 Brain offers `memory_recall` on admitted foreground tasks. Results reach the model as
