@@ -1,8 +1,14 @@
+import type { OperatorModelSelection, OperatorOptionValue } from "@overseer/operator-contract";
 import { T3McpError, type T3McpClient } from "./mcp-client.ts";
 import { t3ModelSelectionSchema } from "./model-selection.ts";
 
 /** The project and provider the owner opted in to, from daemon configuration. */
-export type CodingWorkerTarget = { projectId: string; instanceId: string; model: string };
+export type CodingWorkerTarget = {
+  projectId: string;
+  instanceId: string;
+  model: string;
+  reasoningEffort?: "high";
+};
 
 /** Provider availability can change without changing the owner of an existing thread. */
 export type CodingWorkerBinding = CodingWorkerTarget & { namespace: string; canSend: boolean };
@@ -65,7 +71,7 @@ type Provider = {
   providerInstanceId: string;
   canRunChildTask: boolean;
   runtimeModes?: string[];
-  models: { id: string }[];
+  models: { id: string; options?: { id: string; values: OperatorOptionValue[] }[] }[];
   omittedModels?: number;
 };
 
@@ -73,12 +79,39 @@ function isId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function readFailure(error: unknown): never {
+  if (!(error instanceof T3McpError)) throw error;
+  if (error.code === "thread_not_found") throw new CodingThreadChanged();
+  if (error.kind === "definite" && error.unavailableReason) throw error;
+  // A failed read cannot send a fresh instruction or settle an earlier attempt.
+  throw new T3McpError(error.message, "definite", "unreachable");
+}
+
 export function codingWorkerHost(
   client: Pick<T3McpClient, "call">,
   target: CodingWorkerTarget,
   namespace: string,
 ): CodingWorkerHost {
-  const modelSelection = { instanceId: target.instanceId, model: target.model };
+  const { instanceId, model, reasoningEffort } = target;
+  let launchOptions: OperatorModelSelection["options"] | undefined;
+
+  function requireSupportedEffort() {
+    if (reasoningEffort !== undefined && !launchOptions)
+      throw new T3McpError("T3 does not offer the configured coding effort", "definite");
+  }
+
+  function matchesTarget(selection: unknown) {
+    const parsed = t3ModelSelectionSchema.safeParse(selection);
+    if (!parsed.success || parsed.data.instanceId !== instanceId || parsed.data.model !== model)
+      return false;
+    if (reasoningEffort === undefined) return true;
+    // Even when the catalog is offline, management still requires the owner's exact effort.
+    const efforts = parsed.data.options.filter(({ id }) => id === "reasoningEffort");
+    if (efforts.length !== 1 || efforts[0]?.value !== reasoningEffort) return false;
+    const tiers = parsed.data.options.filter(({ id }) => id === "serviceTier");
+    if (!tiers.length) return !launchOptions?.some(({ id }) => id === "serviceTier");
+    return tiers.length === 1 && tiers[0]?.value === "default";
+  }
 
   /** False permits management only. An invalid T3 mode permits no operation. */
   async function canSend(search?: string): Promise<boolean | undefined> {
@@ -96,17 +129,31 @@ export function codingWorkerHost(
     // Stock computes canRunChildTask from adapter availability, installation, health and auth.
     const entry = capabilities.providers.find(
       (candidate) =>
-        candidate?.providerInstanceId === target.instanceId &&
+        candidate?.providerInstanceId === instanceId &&
         candidate.canRunChildTask === true &&
         (candidate.runtimeModes === undefined ||
           (Array.isArray(candidate.runtimeModes) &&
             candidate.runtimeModes.includes(MODES.runtimeMode))),
     );
-    if (Array.isArray(entry?.models) && entry.models.some((model) => model?.id === target.model))
+    const selected = Array.isArray(entry?.models) && entry.models.find((m) => m?.id === model);
+    if (selected) {
+      if (reasoningEffort === undefined) return true;
+      const descriptors = selected.options;
+      if (!Array.isArray(descriptors)) return false;
+      const supports = (id: string, value: string) => {
+        const matches = descriptors.filter((option) => option?.id === id);
+        const values = matches[0]?.values;
+        return matches.length === 1 && Array.isArray(values) && values.includes(value);
+      };
+      if (!supports("reasoningEffort", reasoningEffort)) return false;
+      launchOptions = [{ id: "reasoningEffort", value: reasoningEffort }];
+      if (supports("serviceTier", "default"))
+        launchOptions.push({ id: "serviceTier", value: "default" });
       return true;
+    }
     // Stock caps search at 200 characters. Check the complete id even on a truncated catalog.
     if (search === undefined && (entry?.omittedModels ?? 0) > 0)
-      return canSend(target.model.slice(0, 200).trimEnd());
+      return canSend(model.slice(0, 200).trimEnd());
     return false;
   }
 
@@ -120,50 +167,54 @@ export function codingWorkerHost(
         "t3_thread_read",
         activity ? { threadId, view: "activity", limit: 20 } : { threadId, limit: 1 },
       )
-      .catch((error: unknown) => {
-        if (!(error instanceof T3McpError)) throw error;
-        if (error.code === "thread_not_found") throw new CodingThreadChanged();
-        if (error.kind === "definite" && error.unavailableReason) throw error;
-        // A failed read cannot send a fresh instruction or settle an earlier attempt.
-        throw new T3McpError(error.message, "definite", "unreachable");
-      });
+      .catch(readFailure);
     if (
       thread?.threadId !== threadId ||
       thread.projectId !== target.projectId ||
-      thread.providerInstanceId !== target.instanceId ||
-      thread.model !== target.model ||
+      thread.providerInstanceId !== instanceId ||
+      thread.model !== model ||
       thread.runtimeMode !== MODES.runtimeMode ||
       thread.interactionMode !== MODES.interactionMode ||
       thread.archived !== false ||
       thread.readOnly === true
     )
       throw new CodingThreadChanged();
+    if (reasoningEffort !== undefined) {
+      // Stock thread reads omit options. With only a thread id, configure is read-only.
+      const config = await client.call("t3_thread_configure", { threadId }).catch(readFailure);
+      if (
+        config.threadId !== threadId ||
+        config.runtimeMode !== MODES.runtimeMode ||
+        config.interactionMode !== MODES.interactionMode ||
+        !matchesTarget(config.modelSelection)
+      )
+        throw new CodingThreadChanged();
+    }
     return { thread, items };
   }
 
   return {
     async binding() {
+      launchOptions = undefined;
       if (!namespace.trim()) return;
       const available = await canSend();
       if (available !== undefined) return { ...target, namespace, canSend: available };
     },
     async launch(clientRequestId, title) {
+      requireSupportedEffort();
       const receipt = await client.call("t3_thread_launch", {
         clientRequestId,
         projectId: target.projectId,
         title,
-        modelSelection,
+        modelSelection: { instanceId, model, ...(launchOptions && { options: launchOptions }) },
         ...MODES,
       });
       const { threadId } = receipt;
       if (!isId(threadId))
         throw new T3McpError("t3_thread_launch: no thread in the receipt", "ambiguous");
-      const selection = t3ModelSelectionSchema.safeParse(receipt.modelSelection);
       if (
         receipt.projectId !== target.projectId ||
-        !selection.success ||
-        selection.data.instanceId !== target.instanceId ||
-        selection.data.model !== target.model ||
+        !matchesTarget(receipt.modelSelection) ||
         receipt.runId !== null ||
         receipt.status !== null
       )
@@ -179,6 +230,7 @@ export function codingWorkerHost(
       return threadId;
     },
     async send(threadId, message, clientRequestId, commit) {
+      requireSupportedEffort();
       await readThread(threadId);
       commit?.();
       const ack = await client.call("t3_thread_send", {

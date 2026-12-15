@@ -153,6 +153,32 @@ function fixture() {
 const call = (toolCallId: string) => ({ toolCallId });
 type Started = { kind: "result"; jobId: string; status: string };
 
+test("only owner configuration can opt coding workers into explicit high reasoning", () => {
+  const environment = {
+    OVERSEER_CODING_PROJECT_ID: "coding",
+    OVERSEER_CODING_INSTANCE_ID: "codex",
+    OVERSEER_CODING_MODEL: "gpt-6.3-astra",
+  };
+  let incomplete = 0;
+  const parse = (effort: string) =>
+    codingWorkerTarget(
+      { ...environment, OVERSEER_CODING_REASONING_EFFORT: effort },
+      () => incomplete++,
+    );
+  expect(parse("high")).toEqual({
+    projectId: "coding",
+    instanceId: "codex",
+    model: "gpt-6.3-astra",
+    reasoningEffort: "high",
+  });
+  expect(incomplete).toBe(0);
+  for (const effort of ["", " ", "HIGH", "medium", "xhigh"]) expect(parse(effort)).toBeUndefined();
+  expect(
+    codingWorkerTarget({ OVERSEER_CODING_REASONING_EFFORT: "high" }, () => incomplete++),
+  ).toBeUndefined();
+  expect(incomplete).toBe(6);
+});
+
 test("the lane needs the full owner opt-in and T3's worker binding", async () => {
   let incomplete = 0;
   expect(codingWorkerTarget({}, () => incomplete++)).toBeUndefined();
@@ -256,6 +282,7 @@ test("a job runs under its own ids and only its session generation can reach it"
     { task: "x", projectId: "other" },
     { task: "x", instanceId: "other" },
     { task: "x", model: "other" },
+    { task: "x", reasoningEffort: "high" },
     { task: "x", runtimeMode: "approval-required" },
     { task: " " },
   ])
@@ -467,6 +494,7 @@ test("a changed worker binding never replays and leaves the job for the owner in
     { model: "other-model" },
     { instanceId: "other-instance" },
     { projectId: "other-project" },
+    { reasoningEffort: "high" as const },
   ]) {
     using local = fixture();
     local.fail.send = "ambiguous";
@@ -493,6 +521,36 @@ test("a changed worker binding never replays and leaves the job for the owner in
     // A manual job's thread is not read either.
     expect(local.names()).toEqual(["launch", "send"]);
     expect(local.outstanding()).toBe(false);
+  }
+});
+
+test("after restart an explicit effort job replays only with the same effort", async () => {
+  for (const keepEffort of [true, false]) {
+    using local = fixture();
+    local.state.binding = { ...workerBinding, reasoningEffort: "high" };
+    local.fail.send = "ambiguous";
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    lane[Symbol.dispose]();
+    local.ledger.close();
+    local.calls.length = 0;
+    local.fail.send = undefined;
+    if (!keepEffort) local.state.binding = workerBinding;
+    const reopened = new Ledger(local.path);
+    try {
+      await local.lane(reopened);
+      expect(local.calls).toEqual(
+        keepEffort ? [["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`]] : [],
+      );
+      expect(local.outstanding(reopened)).toBe(keepEffort);
+    } finally {
+      reopened.close();
+    }
   }
 });
 

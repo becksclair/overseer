@@ -67,9 +67,13 @@ class LaneClosed extends Error {}
 class StaleInstruction extends Error {}
 const denied = (reason: string) => ({ kind: "denied", reason }) as const;
 
+// Preserve existing job identities when the owner leaves effort at the provider default.
+const jobNamespace = ({ namespace, reasoningEffort }: CodingWorkerBinding) =>
+  reasoningEffort === undefined ? namespace : JSON.stringify([namespace, reasoningEffort]);
+
 const boundTo = (job: JobRow, current: CodingWorkerBinding) =>
   job.stock_full_access === 1 &&
-  job.namespace === current.namespace &&
+  job.namespace === jobNamespace(current) &&
   job.project_id === current.projectId &&
   job.instance_id === current.instanceId &&
   job.model === current.model;
@@ -82,8 +86,12 @@ export function codingWorkerTarget(
   const projectId = environment.OVERSEER_CODING_PROJECT_ID?.trim();
   const instanceId = environment.OVERSEER_CODING_INSTANCE_ID?.trim();
   const model = environment.OVERSEER_CODING_MODEL?.trim();
-  if (projectId && instanceId && model) return { projectId, instanceId, model };
-  if (projectId || instanceId || model) onIncomplete();
+  const reasoningEffort = environment.OVERSEER_CODING_REASONING_EFFORT?.trim();
+  if (projectId && instanceId && model) {
+    if (reasoningEffort === undefined) return { projectId, instanceId, model };
+    if (reasoningEffort === "high") return { projectId, instanceId, model, reasoningEffort };
+  }
+  if (projectId || instanceId || model || reasoningEffort !== undefined) onIncomplete();
 }
 
 /** Without the opt-in, hand outstanding threads to the owner without contacting T3. */
@@ -362,7 +370,7 @@ export function createCodingWorkerLane(options: {
                 jobId,
                 expected.sessionId,
                 expected.threadGeneration,
-                current.namespace,
+                jobNamespace(current),
                 current.projectId,
                 current.instanceId,
                 current.model,
