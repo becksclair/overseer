@@ -28,7 +28,7 @@ const EXPECTED_HEALTH = {
   operator: { status: "unavailable", reason: "credential-missing" },
 };
 
-function freePort(): number {
+export function freePort(): number {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
   const port = server.port!;
   server.stop(true);
@@ -58,7 +58,7 @@ function connectionTrap() {
   };
 }
 
-async function within<T>(milliseconds: number, what: string, work: Promise<T>): Promise<T> {
+export async function within<T>(milliseconds: number, what: string, work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
@@ -112,7 +112,7 @@ export function loopbackJson(url: string, timeoutMs: number): Promise<unknown> {
   });
 }
 
-async function operatorHealth(port: number, daemon: Bun.Subprocess) {
+export async function operatorHealth(port: number, daemon: Bun.Subprocess) {
   for (const deadline = Date.now() + 30_000; ; await Bun.sleep(50)) {
     if (daemon.exitCode !== null) throw new Error(`overseerd exited with ${daemon.exitCode}`);
     const remaining = deadline - Date.now();
@@ -131,11 +131,11 @@ async function operatorHealth(port: number, daemon: Bun.Subprocess) {
  * Open a desktop voice session over the control socket and return its connection epoch once the
  * daemon has recorded it ready. A resume replays the earlier SessionReady, flagged as a replay.
  */
-async function openVoiceSession(
+export async function openVoiceSession(
   port: number,
   token: string,
   bootstrap: { type: "start" | "resume"; sessionId: string },
-  brain?: Awaited<ReturnType<typeof startBrainRecall>>,
+  brain?: Pick<Awaited<ReturnType<typeof startBrainRecall>>, "recall">,
 ): Promise<number> {
   const BunWebSocket = WebSocket as unknown as new (
     url: string,
@@ -182,7 +182,7 @@ async function openVoiceSession(
 }
 
 /** The token file is renamed into place whole, so it can be read as soon as it exists. */
-async function publishedToken(path: string): Promise<string> {
+export async function publishedToken(path: string): Promise<string> {
   for (const deadline = Date.now() + 5_000; ; await Bun.sleep(50)) {
     try {
       return (await readFile(path, "utf8")).trim();
