@@ -1,33 +1,33 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, unlink } from "node:fs/promises";
+import { lstat, open, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import {
+  copyFolder,
+  isMissing,
+  isOwn,
+  isPrivate,
+  ownedCopy,
+  removeCopies,
+  RESPONSE_TIMEOUT_MS,
+  startSkyCuaCleanup,
+} from "./sky-cua-client-cleanup.ts";
 import { MAX_SNAPSHOT_BYTES } from "./snapshot-store.ts";
 
 export type SkyCuaWindowTarget = { pid: number; windowId: number; bundleId: string };
 
 /** How long a caller waits. */
 const CAPTURE_TIMEOUT_MS = 15_000;
-/** How long the service may still answer. Its own capture deadline is 50 seconds after queueing. */
-const RESPONSE_TIMEOUT_MS = 90_000;
 /** A response holds metadata only; the image stays in its private file. */
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 /** sky-cua never encodes a side longer than 4096 pixels. */
 const MAX_PIXELS = 4096 * 4096;
-const LATE_COPY_POLL_MS = 500;
 /** A live capture reads its copy at once, so an older one lost its owner. */
 const ORPHAN_AGE_MS = 120_000;
-
-const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-/** sky-cua names a copy `<request>-<uuid>.<format>`, and `.<request>-<uuid>.tmp` while writing. */
-const ownedCopy = new RegExp(
-  `^(?:(overseer-${uuid})-${uuid}\\.(?:webp|jpg)|\\.(overseer-${uuid})-${uuid}\\.tmp)$`,
-);
 
 /** Requests of this process whose copy is still theirs to remove. */
 const active = new Set<string>();
@@ -45,7 +45,8 @@ const healthSchema = z.object({
   service_socket: z.string(),
   protocol_version: z.literal(1),
   capabilities: z.array(z.string()),
-  browser_env: z.record(z.string(), z.string()).default({}),
+  desktop_env: z.record(z.string(), z.string()),
+  browser_env: z.record(z.string(), z.string()),
 });
 
 /** The response for exactly this request and window; every mismatch is a failed capture. */
@@ -110,13 +111,16 @@ export class SkyCuaCaptureError extends Error {
  * returns it as PNG. `socketPath` is the service's default socket, `~/.cache/sky-cua/service.sock`:
  * only there do its private copies land in the folder this module reads and cleans.
  *
- * The service cannot cancel a capture. A failure or abort returns at once, and the copy that
- * request may still publish is removed in the background.
+ * `isCurrent` is asked as the capture request is about to be written; unless it returns true then,
+ * the service is never asked for pixels. Once asked, it cannot cancel: a failure or abort returns at
+ * once, and the copy it may still publish is removed in the background, by a cleanup child if this
+ * process ends first.
  */
 export async function captureSkyCuaWindow(
   socketPath: string,
   target: SkyCuaWindowTarget,
   signal: AbortSignal,
+  isCurrent: () => boolean = () => true,
 ): Promise<Uint8Array> {
   const exact = targetSchema.safeParse(target).data;
   if (!exact || !isAbsolute(socketPath) || signal.aborted) throw new SkyCuaCaptureError();
@@ -126,7 +130,7 @@ export async function captureSkyCuaWindow(
   const onStop = () => stopped.reject(new SkyCuaCaptureError());
   stop.addEventListener("abort", onStop, { once: true });
   try {
-    return await Promise.race([capture(socketPath, exact, stop), stopped.promise]);
+    return await Promise.race([capture(socketPath, exact, stop, isCurrent), stopped.promise]);
   } catch {
     throw new SkyCuaCaptureError();
   } finally {
@@ -161,11 +165,17 @@ async function sweepOrphans() {
   }
 }
 
-async function capture(socketPath: string, target: SkyCuaWindowTarget, stop: AbortSignal) {
+async function capture(
+  socketPath: string,
+  target: SkyCuaWindowTarget,
+  stop: AbortSignal,
+  isCurrent: () => boolean,
+) {
   await checkService(socketPath, stop);
-  stop.throwIfAborted();
-
   const requestId = `overseer-${randomUUID()}`;
+  const cleanup = await startSkyCuaCleanup(requestId, stop);
+
+  let sent = false;
   active.add(requestId);
   let response: unknown;
   try {
@@ -179,9 +189,13 @@ async function capture(socketPath: string, target: SkyCuaWindowTarget, stop: Abo
       },
       // Not `stop`: the answer tells when an abandoned capture has published its copy.
       AbortSignal.timeout(RESPONSE_TIMEOUT_MS),
+      () => (sent = !stop.aborted && isCurrent()),
     );
   } catch (error) {
-    void removeLateCopy(requestId).finally(() => active.delete(requestId));
+    // Without an answer, the service may still be capturing.
+    if (sent) cleanup.handOver();
+    else cleanup.dismiss();
+    active.delete(requestId);
     throw error;
   }
 
@@ -207,6 +221,7 @@ async function capture(socketPath: string, target: SkyCuaWindowTarget, stop: Abo
     await removeCopies((owner) => owner === requestId).catch(() => undefined);
     throw error;
   } finally {
+    cleanup.dismiss();
     active.delete(requestId);
   }
 }
@@ -219,22 +234,44 @@ async function checkService(socketPath: string, stop: AbortSignal) {
   const health = healthSchema.parse(await exchange(socketPath, { type: "health" }, stop));
   if (health.service_socket !== socketPath || !health.capabilities.includes("appshot_capture.v1"))
     throw new SkyCuaCaptureError();
-  // Unless configured, this socket sits in the service's temporary folder, as its copies do.
-  const suffix = "/sky-cua/codex-browser.sock";
-  const browser = health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH;
-  if (browser?.endsWith(suffix) && browser !== `${tmpdir()}${suffix}`)
+  // The service does not report its temporary folder, but its browser socket sits there by default.
+  // One configured elsewhere proves nothing about the copies, so it is refused too.
+  if (
+    health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH !==
+      join(tmpdir(), "sky-cua/codex-browser.sock") ||
+    health.desktop_env.XDG_RUNTIME_DIR !== undefined
+  )
     throw new SkyCuaCaptureError();
+  // The service creates the folder with its first capture.
+  await copyFolder().catch((error: unknown) => {
+    if (!isMissing(error)) throw error;
+  });
 }
 
-/** Sends one NDJSON request on its own connection and returns the one-line answer. */
-function exchange(socketPath: string, request: object, signal: AbortSignal): Promise<unknown> {
+/**
+ * Sends one NDJSON request on its own connection and returns the one-line answer. `maySend` has the
+ * last word, once connected.
+ */
+function exchange(
+  socketPath: string,
+  request: object,
+  signal: AbortSignal,
+  maySend: () => boolean = () => true,
+): Promise<unknown> {
   const { promise, resolve, reject } = Promise.withResolvers<unknown>();
   const chunks: Buffer[] = [];
   let size = 0;
   const fail = () => reject(new SkyCuaCaptureError());
 
   const socket = createConnection(socketPath);
-  socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+  socket.on("connect", () => {
+    try {
+      if (!maySend()) return fail();
+    } catch {
+      return fail();
+    }
+    socket.write(`${JSON.stringify(request)}\n`);
+  });
   socket.on("error", fail);
   socket.on("close", fail);
   socket.on("data", (chunk) => {
@@ -259,23 +296,6 @@ function exchange(socketPath: string, request: object, signal: AbortSignal): Pro
     // Even a pixel-only answer names the window's title.
     for (const chunk of chunks) chunk.fill(0);
   });
-}
-
-type Owned = { uid: number; mode: number };
-const isOwn = ({ uid }: Owned) => uid === process.geteuid?.();
-const isPrivate = (entry: Owned) => isOwn(entry) && (entry.mode & 0o077) === 0;
-const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-
-/** The service's private folder, refused when it is a link or anyone else can change it. */
-async function copyFolder() {
-  const root = join(tmpdir(), `sky-cua-uid-${process.geteuid?.()}`);
-  const folder = join(root, "appshots");
-  const parent = await lstat(root);
-  const entry = await lstat(folder);
-  if (!parent.isDirectory() || !isOwn(parent) || (parent.mode & 0o022) !== 0)
-    throw new SkyCuaCaptureError();
-  if (!entry.isDirectory() || !isPrivate(entry)) throw new SkyCuaCaptureError();
-  return folder;
 }
 
 /** Reads the request's copy, which is already gone from disk before its first byte is read. */
@@ -307,38 +327,6 @@ async function takeCopy(
     throw new SkyCuaCaptureError();
   } finally {
     await file.close();
-  }
-}
-
-/** Unlinks the Overseer copies that `select` names, never following a link. */
-async function removeCopies(
-  select: (requestId: string, path: string) => boolean | Promise<boolean>,
-) {
-  const folder = await copyFolder();
-  let removed = false;
-  for (const name of await readdir(folder)) {
-    const match = ownedCopy.exec(name);
-    const requestId = match?.[1] ?? match?.[2];
-    if (!requestId) continue;
-    const path = join(folder, name);
-    try {
-      if (!(await select(requestId, path))) continue;
-      await unlink(path);
-      removed = true;
-    } catch (error) {
-      // Another process, or the service renaming a finished copy, got there first.
-      if (!isMissing(error)) throw error;
-    }
-  }
-  return removed;
-}
-
-/** Without an answer, the service may still be capturing: watch for the copy it would publish. */
-async function removeLateCopy(requestId: string) {
-  const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    if (await removeCopies((owner) => owner === requestId).catch(() => false)) return;
-    await delay(LATE_COPY_POLL_MS, undefined, { ref: false });
   }
 }
 

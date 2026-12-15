@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   captureSkyCuaWindow,
@@ -69,10 +69,10 @@ function health(socketPath: string) {
     protocol_version: 1,
     service_version: "0.1.0",
     capabilities: ["action.post_action_sleep_ms", "appshot_capture.v1", "transport.ndjson"],
-    desktop_env: {},
+    desktop_env: { PATH: "/usr/bin:/bin" } as Record<string, string>,
     browser_env: {
       SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(root, "sky-cua/codex-browser.sock"),
-    },
+    } as Record<string, string>,
   };
 }
 
@@ -190,8 +190,22 @@ function leftBehind(name: string, ageMs: number) {
   return path;
 }
 
-const capture = (signal = new AbortController().signal) =>
-  captureSkyCuaWindow(service.socketPath, target, signal);
+const capture = (signal = new AbortController().signal, isCurrent?: () => boolean) =>
+  captureSkyCuaWindow(service.socketPath, target, signal, isCurrent);
+
+const captureRequest = () => service.requests.find(({ type }) => type === "appshot_capture");
+
+/** The process IDs of the cleanup children for one request, or of every one this process started. */
+const cleanups = (requestId?: string) =>
+  Bun.spawnSync([
+    "pgrep",
+    ...(requestId ? [] : ["-P", String(process.pid)]),
+    "-f",
+    `sky-cua-cleanup ${requestId ?? "overseer-"}`,
+  ])
+    .stdout.toString()
+    .split("\n")
+    .filter(Boolean);
 
 /** The one failure callers see, whatever the service said. */
 async function expectFailure(result: Promise<unknown>) {
@@ -330,17 +344,37 @@ test("never touches a copy that belongs to another request", async () => {
   expect(readdirSync(folder).toSorted()).toEqual(others.toSorted());
 });
 
-test("refuses a folder that is a link or open to others", async () => {
+test("asks for no pixels while the folder is a link or open to others", async () => {
   chmodSync(folder, 0o755);
   await expectFailure(capture());
-  expect(readdirSync(folder)).toHaveLength(1);
 
   const elsewhere = join(root, "elsewhere");
   renameSync(folder, elsewhere);
   chmodSync(elsewhere, 0o700);
   symlinkSync(elsewhere, folder);
   await expectFailure(capture());
-  expect(readdirSync(elsewhere)).toHaveLength(2);
+  expect(captureRequest()).toBeUndefined();
+});
+
+test("reads nothing from a folder that became a link", async () => {
+  const elsewhere = join(root, "elsewhere");
+  service.answer = ({ request_id }) => {
+    const answer = line(publish(request_id));
+    renameSync(folder, elsewhere);
+    symlinkSync(elsewhere, folder);
+    return answer;
+  };
+  await expectFailure(capture());
+  expect(readdirSync(elsewhere)).toHaveLength(1);
+});
+
+test("captures before the service has created its folder", async () => {
+  rmSync(join(folder, ".."), { recursive: true });
+  service.answer = ({ request_id }) => {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    return line(publish(request_id));
+  };
+  expect((await capture()).byteLength).toBeGreaterThan(0);
 });
 
 const unsuitable: [string, () => unknown][] = [
@@ -353,12 +387,19 @@ const unsuitable: [string, () => unknown][] = [
       (service.health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH =
         "/private/elsewhere/sky-cua/codex-browser.sock"),
   ],
+  [
+    "with a browser socket that hides its temporary folder",
+    () =>
+      (service.health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH = join(root, "browser.sock")),
+  ],
+  ["that names no browser socket", () => (service.health.browser_env = {})],
+  ["with a runtime folder", () => (service.health.desktop_env.XDG_RUNTIME_DIR = "/run/user/501")],
   ["on a socket open to others", () => chmodSync(service.socketPath, 0o666)],
 ];
 test.each(unsuitable)("asks for no pixels from a service %s", async (_name, change) => {
   change();
   await expectFailure(capture());
-  expect(service.requests.map(({ type }) => type)).not.toContain("appshot_capture");
+  expect(captureRequest()).toBeUndefined();
 });
 
 test("hides what a service error said", async () => {
@@ -403,6 +444,30 @@ test("an abort returns at once and the late copy is still removed", async () => 
   await Bun.sleep(0);
   await until(() => readdirSync(folder).length === 1);
   expect(existsSync(other)).toBe(true);
+});
+
+test("asks for no pixels once the caller's request is no longer current", async () => {
+  const seen: string[][] = [];
+  const stale = () => {
+    seen.push(service.requests.map(({ type }) => type));
+    return false;
+  };
+  await expectFailure(capture(undefined, stale));
+  // Asked once, after everything that could take time.
+  expect(seen).toEqual([["health"]]);
+
+  const controller = new AbortController();
+  const abort = () => {
+    controller.abort();
+    return false;
+  };
+  await expectFailure(capture(controller.signal, abort));
+  await expectFailure(
+    capture(undefined, () => {
+      throw new Error("Private detail");
+    }),
+  );
+  expect(captureRequest()).toBeUndefined();
 });
 
 test("contacts nothing for an aborted call or an inexact target", async () => {
@@ -471,4 +536,111 @@ test("a sweep accepts a missing folder and refuses an unsafe one", async () => {
 
   rmSync(folder, { recursive: true });
   await sweepSkyCuaObservations();
+});
+
+describe("the cleanup child", () => {
+  const entry = join(import.meta.dir, "sky-cua-client-process.ts");
+  const work = mkdtempSync(join(tmpdir(), "overseer-sky-cua-compiled-"));
+  const binary = join(work, "overseerd");
+  beforeAll(() => {
+    // The flags scripts/build-mac-app.ts compiles overseerd with.
+    const compiled = Bun.spawnSync([
+      process.execPath,
+      "--no-env-file",
+      "build",
+      "--compile",
+      "--env=disable",
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
+      "--outfile",
+      binary,
+      entry,
+    ]);
+    expect(compiled.stderr.toString()).not.toContain("error:");
+    expect(compiled.exitCode).toBe(0);
+  }, 120_000);
+  afterAll(() => rmSync(work, { recursive: true, force: true }));
+
+  const daemons: [string, string[]][] = [
+    ["from source", [process.execPath, "--no-env-file", entry]],
+    ["compiled", [binary]],
+  ];
+  test.each(daemons)(
+    "removes the copy published after its daemon %s was killed",
+    async (_name, command) => {
+      const held = Promise.withResolvers<undefined>();
+      service.answer = () => held.promise;
+      const daemon = Bun.spawn(
+        [...command, "capture", service.socketPath, JSON.stringify(target)],
+        {
+          env: { TMPDIR: root, HOME: root, OPENAI_API_KEY: "synthetic-secret" },
+          stdout: "ignore",
+          stderr: "ignore",
+          detached: true,
+        },
+      );
+      try {
+        await until(() => captureRequest() !== undefined);
+        const requestId = captureRequest()!.request_id;
+        const children = cleanups(requestId);
+        expect(children).toHaveLength(1);
+        const shown = Bun.spawnSync(["ps", "eww", "-o", "command=", "-p", children[0]!]);
+        expect(shown.stdout.toString()).toContain(`TMPDIR=${root}`);
+        expect(shown.stdout.toString()).not.toContain("synthetic-secret");
+
+        // The whole process group, as a terminal or a service manager would stop it.
+        process.kill(-daemon.pid, "SIGKILL");
+        await daemon.exited;
+        expect(daemon.signalCode).toBe("SIGKILL");
+        const other = leftBehind(`overseer-${randomUUID()}-${randomUUID()}.webp`, 0);
+        await Bun.sleep(600);
+        expect(cleanups(requestId)).toEqual(children);
+
+        publish(requestId);
+        expect(readdirSync(folder)).toHaveLength(2);
+        await until(() => cleanups(requestId).length === 0);
+        expect(readdirSync(folder)).toEqual([basename(other)]);
+      } finally {
+        daemon.kill("SIGKILL");
+        held.resolve(undefined);
+      }
+    },
+    20_000,
+  );
+
+  test("ends with a capture that needs no cleanup", async () => {
+    let during: string[] = [];
+    service.answer = ({ request_id }) => {
+      during = cleanups(request_id);
+      return line(publish(request_id));
+    };
+    await capture();
+    expect(during).toHaveLength(1);
+    await until(() => cleanups(captureRequest()!.request_id).length === 0);
+
+    service.requests.length = 0;
+    during = [];
+    await expectFailure(
+      capture(undefined, () => {
+        during = cleanups();
+        return false;
+      }),
+    );
+    expect(during).toHaveLength(1);
+    expect(captureRequest()).toBeUndefined();
+    await until(() => cleanups().length === 0);
+  });
+
+  test("accepts nothing but one Overseer request ID", () => {
+    const main = join(import.meta.dir, "main.ts");
+    const requestId = `overseer-${randomUUID()}`;
+    for (const args of [[], ["observe-1"], [`${requestId}/..`], [requestId, "more"]]) {
+      const result = Bun.spawnSync([process.execPath, main, "sky-cua-cleanup", ...args], {
+        cwd: root,
+        env: { TMPDIR: root },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout.toString()).toBe("");
+    }
+  });
 });
