@@ -792,7 +792,7 @@ function actionFromDurable(action: DurableOperatorAction): OperatorAction {
   };
 }
 
-/** Tells the call her words reached the work; a failure says they did, though it was not told. */
+/** Keep the actual dispatch outcome when its voice acknowledgement fails. */
 async function delivered(status: AcknowledgementFailed["status"], tell: () => Promise<void>) {
   try {
     await tell();
@@ -2592,6 +2592,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       );
       return;
     }
+    const notify = async (status: "steered" | "steer_refused" | "steer_unconfirmed") => {
+      const realtime = options.openAiRealtime;
+      if (!acknowledge || !realtime) return;
+      await delivered(status, async () => {
+        await realtime.waitUntilConnected({
+          voiceSessionId: claimed.sessionId,
+          providerSessionId: claimed.providerSessionId,
+        });
+        await realtime.sendFunctionOutput({
+          voiceSessionId: claimed.sessionId,
+          providerSessionId: claimed.providerSessionId,
+          providerCallId: claimed.providerCallId,
+          output: { status },
+          createResponse: false,
+        });
+      });
+    };
     // Resolving the operator sends nothing, so its failure is a refusal rather than ambiguous.
     const operator = await resolveOperator(task);
     let result: OperatorResult;
@@ -2639,6 +2656,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         "indeterminate",
         safeFailure(result),
       );
+      await notify("steer_unconfirmed");
       return;
     }
     if (result.kind === "rejected") {
@@ -2658,26 +2676,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
         }
       }
+      await notify("steer_refused");
       return;
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");
     // The operator is answering more now, so a finished round's replies are parts again.
     if (slot.task === task) task.finishing = false;
-    if (!acknowledge || !options.openAiRealtime) return;
-    const realtime = options.openAiRealtime;
-    await delivered("steered", async () => {
-      await realtime.waitUntilConnected({
-        voiceSessionId: claimed.sessionId,
-        providerSessionId: claimed.providerSessionId,
-      });
-      await realtime.sendFunctionOutput({
-        voiceSessionId: claimed.sessionId,
-        providerSessionId: claimed.providerSessionId,
-        providerCallId: claimed.providerCallId,
-        output: { status: "steered" },
-        createResponse: false,
-      });
-    });
+    await notify("steered");
   };
 
   const sendGeminiResult = <N extends GeminiToolName>(
@@ -5284,12 +5289,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           : [];
         if (!isActive(task) || task.question !== waiting) return;
         task.question = undefined;
-        // Her own words stand in where she named none of the choices.
+        // A label alone can lose a condition ("use staging, but keep this a draft").
+        // Deliver the complete answer atomically. Free text in any slot already carries it.
+        const answers = waiting.questions.map((_, index) => [picks[index] ?? said]);
+        const [first] = answers;
+        if (first && !answers.some(([answer]) => answer === said))
+          first[0] = `${first[0]}\n${said}`;
         const answered = await commitVoiceControl(call, connection.connectionEpoch, task, {
           type: "QuestionRespond",
           payload: {
             questionId: waiting.requestId,
-            answers: waiting.questions.map((_, index) => [picks[index] ?? said]),
+            answers,
           },
         });
         // Refused outright: the question may still be open, so it is asked again and her next
@@ -5304,14 +5314,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         // Refused again: the question is gone, so what she said goes to the work as an addition.
         if (!refused || askAgain) {
+          if (!isActive(task) && answered !== "accepted") return;
+          const status = askAgain
+            ? "answer_refused"
+            : answered === "accepted"
+              ? "answered"
+              : "answer_unconfirmed";
           const tell = () =>
             options.openAiRealtime!.sendFunctionOutput({
               voiceSessionId: call.voiceSessionId,
               providerSessionId: call.providerSessionId,
               providerCallId: call.providerCallId,
-              output: { status: askAgain ? "answer_refused" : "answered" },
+              output: { status },
             });
-          await (askAgain ? tell() : delivered("answered", tell));
+          await (status === "answer_refused" ? tell() : delivered(status, tell));
           return;
         }
       }

@@ -6856,6 +6856,122 @@ describe("sending work back to the operator", () => {
     },
   );
 
+  test.each(["rejected", "indeterminate"] as const)(
+    "reports the %s steer without acknowledging it or replaying it",
+    async (kind) => {
+      class RefusedAddition extends FakeOperator {
+        override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+          if (action.kind !== "prompt" || action.delivery !== "steer")
+            return super.dispatch(action);
+          this.actions.push(action);
+          return { kind, commandId: action.commandId, reason: "private rejection detail" };
+        }
+      }
+      const operator = new RefusedAddition();
+      const { runtime, voiceCall, openAiRealtime, close } = await voiceTask(operator);
+      try {
+        const call = {
+          ...voiceCall,
+          providerCallId: "additional-constraint",
+          name: "steer_operator" as const,
+          instruction: "Keep it as a draft until I review it.",
+        };
+        await runtime.handleOpenAiFunctionCall(call);
+        await runtime.handleOpenAiFunctionCall(call);
+        expect(operator.actions).toHaveLength(2);
+        expect(openAiRealtime.outputs).toHaveLength(1);
+        expect(openAiRealtime.outputs[0]).toMatchObject({
+          providerCallId: call.providerCallId,
+          output: { status: kind === "rejected" ? "steer_refused" : "steer_unconfirmed" },
+        });
+        expect(JSON.stringify(openAiRealtime.outputs)).not.toContain("private rejection");
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("a matched answer preserves the caller's full condition in the same dispatch", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      pickAnswers: async () => ["staging"],
+    });
+    try {
+      operator.emit({
+        kind: "question",
+        eventId: "request-conditions:question",
+        threadId: "operator-session",
+        requestId: "request-conditions",
+        prompt: "Which environment?",
+        questions: [
+          {
+            header: "Environment",
+            question: "Which environment?",
+            options: [
+              { label: "staging", description: "" },
+              { label: "local", description: "" },
+            ],
+          },
+        ],
+        verbatim: {},
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      const instruction =
+        "Use staging for " +
+        "the review copy and ".repeat(104) +
+        "keep this as a draft until I review it.";
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "answer-with-conditions",
+        name: "steer_operator",
+        instruction,
+      });
+      expect(operator.actions).toHaveLength(2);
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "question",
+        requestId: "request-conditions",
+        answers: [[expect.stringContaining(instruction)]],
+      });
+      expect(openAiRealtime.outputs.at(-1)?.output).toEqual({ status: "answered" });
+    } finally {
+      await close();
+    }
+  });
+
+  test("an unconfirmed answer is never acknowledged or sent twice", async () => {
+    class UnknownAnswer extends FakeOperator {
+      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        if (action.kind !== "question") return super.dispatch(action);
+        this.actions.push(action);
+        return { kind: "indeterminate", commandId: action.commandId, reason: "receipt lost" };
+      }
+    }
+    const operator = new UnknownAnswer();
+    const { runtime, voiceCall, openAiRealtime, close } = await voiceTask(operator);
+    try {
+      operator.emit({
+        kind: "question",
+        eventId: "name:question",
+        requestId: "name",
+        threadId: "operator-session",
+        prompt: "Which name?",
+        questions: [{ header: "Name", question: "Which name?", options: [] }],
+        verbatim: {},
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        name: "steer_operator",
+        providerCallId: "question-receipt",
+        instruction: "Use the current name.",
+      });
+      expect(openAiRealtime.outputs.at(-1)?.output).toEqual({ status: "answer_unconfirmed" });
+      expect(operator.actions.filter((action) => action.kind === "question")).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
   test("speaks an operator question and passes the spoken answer back as its answer", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
@@ -6996,7 +7112,7 @@ describe("sending work back to the operator", () => {
       expect(operator.actions.at(-1)).toMatchObject({
         kind: "question",
         requestId: "request-1",
-        answers: [["overseer"]],
+        answers: [["overseer\nThe overseer one"]],
       });
     } finally {
       inbox.socket.close();

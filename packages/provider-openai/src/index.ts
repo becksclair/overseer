@@ -108,8 +108,7 @@ type SocketFactory = (
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 /**
- * Thrown by `onFunctionCall` when her words took effect but the call could not be told so. The
- * call is told once it can be, and never that they did not.
+ * Preserve the dispatch outcome when its acknowledgement failed. Only the notice may be retried.
  */
 export class AcknowledgementFailed extends Error {
   constructor(
@@ -454,7 +453,7 @@ type ActiveCall = {
   /** Claimed user turns that were held back, with what their delegation was told. */
   heldBack: WeakMap<DialogueTurn, string>;
   /** What held-back delegations must still be told, once the sideband is back. */
-  untold: Array<{ delegationId: string; note: string }>;
+  untold: Array<{ delegationId: string; note: string; kind: "conclude" | "commentary" }>;
   /** Capture-armed window for exclusive visual routing (Phase 1a). */
   visualArm?: VisualArm;
   androidScreenOffer?: AndroidScreenOffer;
@@ -595,15 +594,25 @@ const WAITING_STATE = {
 /** Closes a hand-off that was held back, and tells the voice model what to do instead. */
 const OFFER_UNCLEAR =
   "She hasn't given a clear yes to holding the request for later. Nothing was set aside. Ask once for clarification.";
-/** What the voice model is told once her words took effect. */
+/** What the voice model is told about delivery of the caller's words. */
 const ACKNOWLEDGED = {
   steered: "Her addition was passed on to the running work.",
+  steer_refused:
+    "That addition did not reach the running work. Tell her now. Do not claim that the change was made.",
+  steer_unconfirmed:
+    "You could not confirm whether the addition reached the running work. Tell her now. Do not repeat the request.",
+  answer_unconfirmed:
+    "You could not confirm delivery of her answer. Tell her now. Do not assume it was accepted or repeat it.",
   answered: "Her answer was passed on and the work is going on.",
   queued: "Tell her briefly that you're holding the request and will try when you can.",
   not_queued: "Nothing was set aside to do later. Do not say it was.",
   cancellation_requested: "Cancellation was requested. Do not say it has stopped until confirmed.",
   cancellation_refused: "The cancellation request failed. Tell her briefly.",
 } as const;
+const failedAddition = (
+  status: unknown,
+): status is "steer_refused" | "steer_unconfirmed" | "answer_unconfirmed" =>
+  status === "steer_refused" || status === "steer_unconfirmed" || status === "answer_unconfirmed";
 const NOT_WORK =
   "This needs no work on her computer. Nothing was started. Answer her yourself, from what you know, in your own voice.";
 const NOT_ASKED =
@@ -1102,8 +1111,8 @@ export class OpenAiLiveGateway {
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           this.flushPendingVisualAnswers(call);
-          for (const { delegationId, note } of call.untold.splice(0))
-            this.tell(call, delegationId, note);
+          for (const { delegationId, note, kind } of call.untold.splice(0))
+            this.tell(call, delegationId, note, kind);
         },
         message: (event) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
@@ -3091,9 +3100,18 @@ export class OpenAiLiveGateway {
       await sent;
     } catch (error) {
       this.opts.onError?.(error);
-      // They reached the work, so she is not told they did not.
-      if (error instanceof AcknowledgementFailed)
-        return this.tell(call, providerCallId, ACKNOWLEDGED[error.status]);
+      // Retry the receipt only. Never dispatch the underlying work again.
+      if (error instanceof AcknowledgementFailed) {
+        const failed = failedAddition(error.status);
+        if (failed && call.work)
+          call.work.folded = call.work.folded.filter((id) => id !== providerCallId);
+        return this.tell(
+          call,
+          providerCallId,
+          ACKNOWLEDGED[error.status],
+          failed ? "commentary" : "conclude",
+        );
+      }
       if (delegationId && (name === "queue_operator_task" || name === "cancel_operator_task"))
         return this.tell(
           call,
@@ -3336,9 +3354,14 @@ export class OpenAiLiveGateway {
   }
 
   /** Close a held-back delegation with `note`, now or once the sideband is back. */
-  private tell(call: ActiveCall, delegationId: string, note: string): void {
-    if (!this.append(call, "conclude", delegationId, note))
-      call.untold.push({ delegationId, note });
+  private tell(
+    call: ActiveCall,
+    delegationId: string,
+    note: string,
+    kind: "conclude" | "commentary" = "conclude",
+  ): void {
+    if (!this.append(call, kind, delegationId, note))
+      call.untold.push({ delegationId, note, kind });
   }
 
   /** Report an operator outcome into the call. The name is the control runtime's contract. */
@@ -3414,7 +3437,11 @@ export class OpenAiLiveGateway {
     )
       deliver("conclude", ACKNOWLEDGED[output.status]);
     else if (output.status === "steered") deliver("conclude", ACKNOWLEDGED.steered);
-    else if (output.status === "partial") {
+    else if (failedAddition(output.status)) {
+      // Retire only the unsuccessful addition. The operator's original task can still finish.
+      if (call.work) call.work.folded = call.work.folded.filter((item) => item !== id);
+      deliver("commentary", ACKNOWLEDGED[output.status]);
+    } else if (output.status === "partial") {
       deliver(
         "commentary",
         `Part of the result is in, and the rest is still being worked on: ${trimmed(output.summary)}`,

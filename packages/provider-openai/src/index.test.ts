@@ -1436,6 +1436,59 @@ describe("OpenAiLiveGateway", () => {
     ]);
   });
 
+  test.each([
+    ["steer_refused", "did not reach"],
+    ["steer_unconfirmed", "could not confirm"],
+    ["answer_unconfirmed", "could not confirm"],
+  ])(
+    "delivery status %s speaks the uncertainty without ending the active task",
+    async (status, phrase) => {
+      const live = harness();
+      await live.start();
+      live.say("Work on that draft.");
+      live.delegate("item_1");
+      await Bun.sleep(30);
+      const report = async (id: string, output: object) =>
+        live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId: id,
+          output,
+        });
+      await report("item_2", { status });
+      expect(live.appends("commentary").at(-1)?.content).toContain(phrase);
+      await report("item_1", { status: "completed", summary: "The draft is saved." });
+      expect(live.appends("commentary").at(-1)?.content).toContain("The draft is saved.");
+    },
+  );
+
+  test("a failed sideband acknowledgement still reports an unconfirmed addition without a handoff", async () => {
+    const live = harness({ intent: "steer", timing: { reconnectMinMs: 45, reconnectMaxMs: 45 } });
+    await live.start();
+    try {
+      live.state.activeTask = "Prepare the draft";
+      const sent = Promise.withResolvers<void>();
+      live.state.callGate = sent.promise;
+      live.say("Keep it as a draft until review.");
+      await Bun.sleep(125);
+      expect(live.calls).toMatchObject([{ name: "steer_operator" }]);
+      live.socket().onclose();
+      live.state.callError = new AcknowledgementFailed("steer_unconfirmed");
+      sent.resolve();
+      await live.gateway.waitUntilConnected(
+        { voiceSessionId: "voice-1", providerSessionId: "live_1" },
+        800,
+      );
+      expect(live.appends("commentary").at(-1)).toMatchObject({
+        delegation_id: null,
+        content: expect.stringContaining("could not confirm"),
+      });
+      expect(live.calls).toHaveLength(1);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
   test("tells the voice model about a retry silently, and speaks a question the work asks", async () => {
     const live = harness();
     await live.start();
