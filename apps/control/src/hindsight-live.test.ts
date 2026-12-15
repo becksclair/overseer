@@ -52,12 +52,14 @@ function fixture(driver: "brain" | "t3" = "brain", path = ":memory:") {
         });
       }
       if (url.endsWith("/retain")) {
-        const item = JSON.parse(String(init.body)).items[0];
-        records.push(JSON.parse(item.metadata.record));
+        const items: { document_id: string; metadata: { record: string } }[] = JSON.parse(
+          String(init.body),
+        ).items;
+        for (const item of items) records.push(JSON.parse(item.metadata.record));
         hooks.retain();
         if (hooks.uncertain) throw new Error("lost acknowledgement");
         return Response.json(
-          { bank_id: bank, operation_id, document_ids: [item.document_id] },
+          { bank_id: bank, operation_id, document_ids: items.map((item) => item.document_id) },
           { status: 202 },
         );
       }
@@ -523,3 +525,22 @@ test.each([
     await resumed.close();
   },
 );
+
+test("Live retains a long eligible turn once and leaves delegated turns to Brain", async () => {
+  using f = fixture();
+  const memory = f.configure();
+  const settle = memory.beginLiveCapture(sessionId)!;
+  const text = "歌".repeat(10922) + "🌺 final correction";
+  const user = f.turn("user", text);
+  settle([user]);
+  settle([user]);
+  settle([f.turn("user", text, { taskId: "delegated" })]);
+  await memory.captureLive(scope, current);
+  settle([user]);
+  await memory.captureLive(scope, current);
+  expect(f.records.map((r) => r.text).join("") === text).toBe(true);
+  expect(f.records).toHaveLength(2);
+  expect(f.queued).toHaveLength(0);
+  expect(f.receipts.find(hindsightRequestId(scope, "capture", user))?.status).toBe("completed");
+  await memory.close();
+});

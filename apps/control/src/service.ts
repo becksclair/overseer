@@ -3519,7 +3519,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               return {
                 kind: "untrusted",
                 source: "hindsight",
-                data: { results: result.value.results },
+                data: { results: result.value.results, ...result.value.page },
               };
             return result.kind === "retain" ? denied : result;
           }

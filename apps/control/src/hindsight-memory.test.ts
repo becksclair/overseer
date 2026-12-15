@@ -615,7 +615,7 @@ test("an admitted foreground request can recall with capture off and loses that 
   let recallCount = 0;
   using fixture = memoryFixture({
     async onRecall() {
-      if (++recallCount !== 2) return;
+      if (++recallCount !== 3) return;
       lateEntered.resolve();
       await lateReply.promise;
     },
@@ -754,6 +754,15 @@ test("an admitted foreground request can recall with capture off and loses that 
     ).toMatchObject({ kind: "denied" });
     expect(fixture.requests).toBe(afterRead);
 
+    fixture.documents.set("long", "<".repeat(12_000) + "marker");
+    const page = await tools.invoke("memory_recall", query, { toolCallId: "paged-recall" });
+    expect(page).toMatchObject({
+      kind: "untrusted",
+      source: "hindsight",
+      data: { partial: true, more: true, continuation: expect.any(String) },
+    });
+    const { continuation } = (page as { data: { continuation: string } }).data;
+
     const lateRead = tools.invoke("memory_recall", query, { toolCallId: "late-recall" });
     await lateEntered.promise;
     expect(await connect("resume").ready).toBe(connectionEpoch + 1);
@@ -763,8 +772,11 @@ test("an admitted foreground request can recall with capture off and loses that 
     expect(
       await tools.invoke("memory_recall", query, { toolCallId: "stale-recall" }),
     ).toMatchObject({ kind: "denied" });
+    expect(
+      await tools.invoke("memory_recall", { ...query, continuation }, { toolCallId: "stale-page" }),
+    ).toMatchObject({ kind: "denied" });
     expect(fixture.requests).toBe(afterReconnect);
-    expect(recallCount).toBe(2);
+    expect(recallCount).toBe(3);
   } finally {
     admitted.resolve();
     lateReply.resolve();
@@ -1374,6 +1386,28 @@ test("daemon capture shutdown durably marks a sent retain unconfirmed before clo
   } finally {
     release.resolve();
     await stop?.();
+    ledger.close();
+  }
+});
+
+test("stock loopback capture and recall preserve a long eligible correction", async () => {
+  using fixture = memoryFixture();
+  const memory = new HindsightMemory(fixture.memoryEnv);
+  const ledger = new Ledger(":memory:");
+  ledger.startSessionConnection(scope.sessionId, "openai", "desktop");
+  const receipts = new HindsightReceipts(ledger.database);
+  const capture = new HindsightIntegration(memory, receipts);
+  try {
+    const text = "a".repeat(16_000) + " synthetic correction";
+    const read = readCapture({ sequence: 1, capture: { role: "user", text } });
+    await capture.capture(scope, read, alwaysCurrent);
+    await capture.capture(scope, read, alwaysCurrent);
+    expect(fixture.documents.size).toBe(1);
+    expect([...fixture.documents.values()][0] === text).toBe(true);
+    const result = await memory.recall({ query: "notebook" });
+    expect(result.results[0]?.text === text).toBe(true);
+  } finally {
+    await capture.close();
     ledger.close();
   }
 });

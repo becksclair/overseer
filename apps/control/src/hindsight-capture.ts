@@ -1,13 +1,10 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import { HindsightLiveQueue } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
-import {
-  type HindsightMemory,
-  MAX_MEMORY_CONTENT,
-  memoryRecallInput,
-  memoryRetainInput,
-} from "./hindsight-memory.ts";
+import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
+import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -49,7 +46,7 @@ type Binding = {
 };
 type RetainResult = { kind: "retain"; documentId: string; status: RetainOutcome };
 export type HindsightToolResult =
-  | { kind: "recall"; value: Awaited<ReturnType<HindsightMemory["recall"]>> }
+  | { kind: "recall"; value: RecallPage }
   | RetainResult
   | { kind: "denied" | "unavailable"; reason: string };
 
@@ -110,7 +107,7 @@ export class HindsightIntegration {
     while (current()) {
       const row = this.#live.next(scope);
       if (!row) return;
-      const content = this.captureText(row.text);
+      const content = row.text;
       const request = hindsightRetainRequest(
         scope,
         "capture",
@@ -129,17 +126,11 @@ export class HindsightIntegration {
     }
   }
 
-  private captureText(text: string) {
-    const trimmed = text
-      .trim()
-      .slice(0, MAX_MEMORY_CONTENT)
-      .replace(/[\uD800-\uDBFF]$/u, "");
-    return this.memory instanceof CollectiveMemory ? this.memory.captureText(trimmed) : trimmed;
-  }
-
   async capture(scope: HindsightScope, read: ReadHindsightCapture, isCurrent: () => boolean) {
     const source = { ...scope };
-    const current = () => !this.#closing && isCurrent() === true;
+    const collective = this.memory instanceof CollectiveMemory;
+    const current = () =>
+      !this.#closing && (!collective || this.captureEnabled) && isCurrent() === true;
     while (current()) {
       let after = this.receipts.cursor(source);
       const page = read(source, after, 32);
@@ -150,7 +141,7 @@ export class HindsightIntegration {
         if (!Number.isSafeInteger(sequence) || sequence <= after)
           throw new Error("Hindsight capture feed is out of sequence");
 
-        const content = capture && this.captureText(capture.text);
+        const content = capture?.text.trim() ? capture.text : undefined;
         const request = content
           ? hindsightRetainRequest(
               source,
@@ -165,10 +156,7 @@ export class HindsightIntegration {
         if (request && content && capture) {
           const retained = await this.retain(request, content, current, {
             role: capture.role,
-            occurredAt:
-              this.memory instanceof CollectiveMemory
-                ? this.receipts.captureTime(source, sequence)
-                : undefined,
+            occurredAt: collective ? this.receipts.captureTime(source, sequence) : undefined,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
           if (!retained) {
@@ -188,9 +176,13 @@ export class HindsightIntegration {
     const source = { ...scope };
     const collective = this.memory instanceof CollectiveMemory;
     const explicitRetain = trigger === "user" && !collective;
-    const recall = collective
-      ? { ...recallTool, inputSchema: this.memory.recallInput }
-      : recallTool;
+    const pages = new RecallPages(this.memory);
+    const recall = {
+      ...recallTool,
+      inputSchema: (collective ? this.memory.recallInput : memoryRecallInput).extend({
+        continuation: z.uuid().optional(),
+      }),
+    };
     return {
       tools: explicitRetain ? [recall, retainTool] : [recall],
       invoke: async (
@@ -205,8 +197,11 @@ export class HindsightIntegration {
           const input = recall.inputSchema.safeParse(args).data;
           if (!input) return denied("Invalid memory recall arguments");
           try {
-            const value = await this.memory.recall(input, current, signal);
-            return current() ? { kind: "recall", value } : stale();
+            const value = await pages.read(input, current, signal);
+            if (!current()) return stale();
+            return value
+              ? { kind: "recall", value }
+              : denied("Invalid or expired memory continuation");
           } catch {
             return current() ? { kind: "unavailable", reason: "Hindsight recall failed" } : stale();
           }
