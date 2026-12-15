@@ -3134,8 +3134,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return bindDaemonTools(sessionId, dispatchId, trigger);
     },
     /** The admin desktop owner on a brain generation still owns this dispatch. */
-    ownsDesktopBrain(expected: DaemonToolScope): boolean {
-      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId);
+    ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
+      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
     bindOperatorTools(
       expected: DaemonToolScope,

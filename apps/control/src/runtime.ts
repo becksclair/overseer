@@ -109,7 +109,15 @@ import {
   type CoordinatorWorkerReportAuthentication,
 } from "./coordinator-worker-report.ts";
 
+import {
+  isLearnThatRequest,
+  reviewBrainTask,
+  type NativeReviewPaths,
+} from "./learning/native-review.ts";
+
 type ActiveTask = TaskDispatch & {
+  /** Only a locally owned, fresh typed request can teach a procedure. */
+  learningOwner?: DaemonToolScope;
   /** The Cancel waiting for its prompt's send to be answered before it interrupts the thread. */
   cancelledBy?: string;
   /** A refused retry cannot end a different follow-up that T3 took in the meantime. */
@@ -153,7 +161,11 @@ type ActiveTask = TaskDispatch & {
   /** A completion set aside for an addition sent while its reply was judged. */
   heldCompletion?: { base: OperatorEventBase; round: number };
 };
-type OperatorEventBase = { eventId: string; source: "operator"; ingestionPolicy: "eligible" };
+type OperatorEventBase = {
+  eventId: string;
+  source: "operator";
+  ingestionPolicy: "eligible" | "exclude";
+};
 
 /**
  * Wraps a quiet background request, so what comes back is a few facts, not a page of prose.
@@ -292,6 +304,7 @@ export type OperatorRuntimeOptions = Omit<
   "afterCommit" | "decide" | "executeDeletion" | "ledger" | "onSession"
 > & {
   ledger?: Ledger;
+  nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
@@ -1966,6 +1979,28 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         commandId: claimed.commandId,
         reason: desktopLookups[lookup].error,
       };
+    const native = options.nativeLearning;
+    const owner = foregroundTools?.trigger === "user" ? foregroundTools.scope : undefined;
+    if (
+      !result &&
+      native &&
+      options.procedureDiscovery &&
+      owner &&
+      !native.signal.aborted &&
+      !lookup &&
+      background === undefined &&
+      !attachments!.length &&
+      !claimed.queuedAt &&
+      !claimed.transcriptTail &&
+      claimed.ingestionPolicy === "eligible" &&
+      service.ownsDesktopBrain(owner, true)
+    ) {
+      if (isLearnThatRequest(claimed.instruction)) {
+        await learnFromPrevious(claimed, owner, native);
+        return;
+      }
+      claimed.learningOwner = owner;
+    }
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -3447,6 +3482,86 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ? task.question
       : undefined;
 
+  // A direct owner command reviews only the immediately preceding task. It never
+  // enters a model, and a pending review does not give the operator a live turn.
+  async function learnFromPrevious(
+    task: ActiveTask,
+    owner: DaemonToolScope,
+    native: NonNullable<OperatorRuntimeOptions["nativeLearning"]>,
+  ) {
+    const current = () =>
+      !closing &&
+      !native.signal.aborted &&
+      slot.task === task &&
+      !task.cancelledBy &&
+      service.ownsDesktopBrain(owner, true);
+    const { sessionId, threadGeneration, ownerId } = owner;
+    const { status } = await reviewBrainTask(
+      native.paths,
+      {
+        kind: "explicit",
+        sessionId,
+        threadGeneration,
+        ownerId,
+        beforeDispatchId: task.commandId,
+      },
+      current,
+    );
+    if (closing || slot.task !== task) return;
+    if (task.cancelledBy) return cancelActive(task, task.cancelledBy);
+    const base = {
+      eventId: `learn:${task.commandId}`,
+      source: "operator" as const,
+      ingestionPolicy: "exclude" as const,
+    };
+    if (!current() || status === "invalidated" || status === "failed") {
+      failTask(task, base, "I couldn't verify and save a procedure from the previous task.");
+      return;
+    }
+    task.replyText = {
+      saved: "I saved that procedure for next time.",
+      updated: "I updated the existing procedure.",
+      unchanged: "The procedure already covers that.",
+      "no-eligible": "I couldn't find a new verified procedure in the previous task.",
+    }[status];
+    completeTask(task, base);
+  }
+
+  function reviewRecovery(task: ActiveTask) {
+    const native = options.nativeLearning;
+    const owner = task.learningOwner;
+    if (!native || !owner) return;
+    const { sessionId, threadGeneration, ownerId } = owner;
+    const current = () =>
+      !closing && !native.signal.aborted && service.ownsDesktopBrain(owner, true);
+    // Never hold the operator slot or the voice callback on learning I/O.
+    const review = async () => {
+      if (!current()) return;
+      const stamps = ledger.database.query(
+        "SELECT 1 FROM brain_learning_actions WHERE dispatch_id = ? LIMIT 1",
+      );
+      if (!stamps.get(task.commandId)) return;
+      const { status } = await reviewBrainTask(
+        native.paths,
+        {
+          kind: "proactive",
+          sessionId,
+          threadGeneration,
+          ownerId,
+          dispatchId: task.commandId,
+        },
+        current,
+      );
+      if (status === "failed") throw new Error("Automatic procedure review failed");
+    };
+    setImmediate(
+      () =>
+        void review().catch(() =>
+          options.onError?.(new Error("Automatic procedure review failed")),
+        ),
+    );
+  }
+
   function completeTask(task: ActiveTask, base: OperatorEventBase) {
     clearTimeout(task.partialTimer);
     // Parts already spoken are not spoken again: the voice gets only the rest.
@@ -3459,6 +3574,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     slot.endTask(task);
     slot.settled();
+    reviewRecovery(task);
   }
 
   function failTask(task: ActiveTask, base: OperatorEventBase, reason: string) {
