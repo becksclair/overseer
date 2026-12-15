@@ -790,8 +790,10 @@ test("Live status follows the latest readback independently of spoken dialog tra
     const observation = {
       id,
       elements,
+      omitted: 0,
+      accessibility: "complete",
       png: new Uint8Array([index]),
-      window: { window_id: 1 },
+      window: { window_id: 1, pid: 7 },
     } as never;
     return name === "desktop_observe"
       ? { kind: "observation", observation }

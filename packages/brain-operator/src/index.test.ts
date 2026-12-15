@@ -4052,8 +4052,9 @@ describe("Fireworks foreground Brain", () => {
   });
 
   test("desktop removes later edit and ID collisions without dropping other historical selections", async () => {
-    const edit = "Changes to the proposed colour palette for the winter collection and catalogue";
-    const labels = ["First", edit + ".pdf", "LaterHandle.swift", "Last"];
+    const editedText =
+      "Changes to the proposed colour palette for the winter collection and catalogue";
+    const labels = ["First", editedText + ".pdf", "LaterHandle.swift", "Last"];
     const view = selectedView(labels);
     const { observation } = observedView("Now");
     const { history, summaries } = await actionSequence([
@@ -4061,7 +4062,7 @@ describe("Fireworks foreground Brain", () => {
       ["observe", {}, observedView("Between")],
       [
         "type_text",
-        { text: edit.toUpperCase() },
+        { text: editedText.toUpperCase() },
         { observation: { ...observation, id: "LaterHandle" } },
       ],
       ["observe", {}, observedView("Now")],
