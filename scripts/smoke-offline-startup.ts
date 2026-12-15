@@ -136,6 +136,7 @@ export async function openVoiceSession(
   token: string,
   bootstrap: { type: "start" | "resume"; sessionId: string },
   brain?: Pick<Awaited<ReturnType<typeof startBrainRecall>>, "recall">,
+  timeoutMs = 8_000,
 ): Promise<number> {
   const BunWebSocket = WebSocket as unknown as new (
     url: string,
@@ -171,7 +172,7 @@ export async function openVoiceSession(
     const epoch = await within(5_000, `session ${bootstrap.type}`, ready);
     if (brain)
       await within(
-        8_000,
+        timeoutMs,
         "Brain recall and cancellation",
         brain.recall(socket, bootstrap.sessionId, epoch),
       );
