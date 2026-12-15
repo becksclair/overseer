@@ -1,0 +1,173 @@
+import type { ComputerUseState } from "@overseer/protocol";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
+import type { DesktopPreviewWindow } from "./desktop-preview.ts";
+
+export type DesktopOwner = Omit<DaemonToolScope, "taskId" | "dispatchId">;
+export type DesktopMode = "read" | "on";
+type Preview = {
+  start(current: () => boolean): void;
+  stop(): void;
+  latest(): DesktopPreviewWindow | undefined;
+};
+type Connection = {
+  owner: DesktopOwner;
+  current: () => boolean;
+  state: (state: ComputerUseState) => void;
+  enabled: boolean;
+  hold?: ReturnType<typeof Promise.withResolvers<void>>;
+  run?: DesktopRun;
+};
+export type DesktopRun = {
+  id: string;
+  mode: DesktopMode;
+  signal: AbortSignal;
+  current: () => boolean;
+  ready: () => Promise<boolean>;
+  dispatchable: () => boolean;
+  preview: () => DesktopPreviewWindow | undefined;
+  finish: () => void;
+  cancel: () => void;
+};
+
+function matches(a: DesktopOwner, b: DesktopOwner) {
+  return (
+    a.sessionId === b.sessionId &&
+    a.connectionEpoch === b.connectionEpoch &&
+    a.ownerId === b.ownerId &&
+    a.threadGeneration === b.threadGeneration &&
+    a.contextEpoch === b.contextEpoch
+  );
+}
+
+/** One foreground Mac surface. A grant belongs to the socket, never to the saved session. */
+export class DesktopAccess {
+  #connection?: Connection;
+  constructor(
+    readonly options: {
+      preview: Preview;
+      available: (sessionId: string) => boolean;
+      invalidate: (sessionId: string) => void;
+      interrupt: (sessionId: string, id: string) => void;
+    },
+  ) {}
+
+  attach(owner: DesktopOwner, current: () => boolean, state: Connection["state"]) {
+    this.close();
+    const connection = { owner, current, state, enabled: false };
+    this.#connection = connection;
+    this.#publish(connection);
+  }
+
+  #active(c: Connection) {
+    try {
+      return this.#connection === c && c.current() && this.options.available(c.owner.sessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  #publish(c: Connection) {
+    const available = this.#active(c);
+    c.state({
+      type: "computer-use.state",
+      sessionId: c.owner.sessionId,
+      connectionEpoch: c.owner.connectionEpoch,
+      enabled: c.enabled && available,
+      available,
+      ...(!available && {
+        reason: "Use the local Mac app with Sky CUA and Fireworks Brain on high.",
+      }),
+    });
+  }
+
+  #revoke(c: Connection) {
+    c.enabled = false;
+    this.options.preview.stop();
+    c.run?.cancel();
+    c.hold?.resolve();
+    c.hold = undefined;
+    this.options.invalidate(c.owner.sessionId);
+  }
+
+  close(sessionId?: string, epoch?: number) {
+    const c = this.#connection;
+    if (
+      !c ||
+      (sessionId !== undefined && c.owner.sessionId !== sessionId) ||
+      (epoch !== undefined && c.owner.connectionEpoch !== epoch)
+    )
+      return;
+    this.#connection = undefined;
+    this.#revoke(c);
+  }
+
+  mode(owner?: DesktopOwner): DesktopMode | undefined {
+    const c = this.#connection;
+    if (!c || !owner || !matches(c.owner, owner) || !this.#active(c)) return;
+    return c.enabled ? "on" : "read";
+  }
+
+  set(owner: DesktopOwner, enabled: boolean) {
+    const c = this.#connection;
+    if (!c || !matches(c.owner, owner)) return false;
+    if (!enabled || !this.#active(c)) this.#revoke(c);
+    else if (!c.enabled) {
+      this.#revoke(c);
+      c.enabled = true;
+      this.options.preview.start(() => c.enabled && this.#active(c));
+    }
+    this.#publish(c);
+    return true;
+  }
+
+  // The microphone edge must hold a pending action even while the turn judge is outstanding.
+  speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace") {
+    const c = this.#connection;
+    if (!c || !matches(c.owner, owner)) return;
+    if (phase === "start") {
+      c.hold ??= Promise.withResolvers<void>();
+      return;
+    }
+    if (phase !== "resume") c.run?.cancel();
+    c.hold?.resolve();
+    c.hold = undefined;
+  }
+
+  endCall(sessionId: string, epoch: number) {
+    const c = this.#connection;
+    if (c && c.owner.sessionId === sessionId && c.owner.connectionEpoch === epoch)
+      this.speech(c.owner, "cancel");
+  }
+
+  begin(owner: DesktopOwner, id: string, mode: DesktopMode): DesktopRun | undefined {
+    const c = this.#connection;
+    if (!c || c.run || c.hold || this.mode(owner) !== mode) return;
+    const abort = new AbortController();
+    const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
+    const finish = () => {
+      if (c.run !== run) return;
+      c.run = undefined;
+      abort.abort();
+    };
+    const run: DesktopRun = {
+      id,
+      mode,
+      signal: abort.signal,
+      current,
+      dispatchable: () => current() && !c.hold,
+      async ready() {
+        while (c.hold && current()) await c.hold.promise;
+        return current();
+      },
+      preview: () => (mode === "on" && current() ? this.options.preview.latest() : undefined),
+      finish,
+      cancel: () => {
+        if (c.run !== run) return;
+        finish();
+        this.options.interrupt(owner.sessionId, id);
+      },
+    };
+    c.run = run;
+    return run;
+  }
+}

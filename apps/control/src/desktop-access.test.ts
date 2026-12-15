@@ -1,0 +1,135 @@
+import { expect, test } from "bun:test";
+import type { ComputerUseState } from "@overseer/protocol";
+import { DesktopAccess } from "./desktop-access.ts";
+
+const owner = {
+  sessionId: "mac",
+  ownerId: "local",
+  connectionEpoch: 1,
+  threadGeneration: 1,
+  contextEpoch: 2,
+};
+
+function fixture() {
+  let current = true;
+  let active: (() => boolean) | undefined;
+  const interrupted: string[] = [];
+  const states: ComputerUseState[] = [];
+  const access = new DesktopAccess({
+    preview: {
+      start(check) {
+        active = check;
+      },
+      stop() {
+        active = undefined;
+      },
+      latest: () => undefined,
+    },
+    available: () => true,
+    invalidate: () => {},
+    interrupt: (_, id) => interrupted.push(id),
+  });
+  access.attach(
+    owner,
+    () => current,
+    (state) => states.push(state),
+  );
+  return {
+    access,
+    states,
+    interrupted,
+    active: () => active?.() === true,
+    disconnect: () => {
+      current = false;
+    },
+  };
+}
+test("a fresh socket starts off and cannot inherit an old grant or a read", () => {
+  const { access, states, active, interrupted } = fixture();
+  expect(access.mode(owner)).toBe("read");
+  expect(access.begin(owner, "action", "on")).toBeUndefined();
+  const read = access.begin(owner, "once", "read")!;
+  expect(read.current()).toBe(true);
+  expect(active()).toBe(false);
+  access.set(owner, true);
+  expect(read.current()).toBe(false);
+  expect(interrupted).toEqual(["once"]);
+  expect(active()).toBe(true);
+  expect(states.map((state) => state.enabled)).toEqual([false, true]);
+  const run = access.begin(owner, "drive", "on")!;
+  const resumed = { ...owner, connectionEpoch: 2 };
+  access.attach(
+    resumed,
+    () => true,
+    () => {},
+  );
+  expect(access.set(owner, true)).toBe(false);
+  expect(access.mode(resumed)).toBe("read");
+  expect(active()).toBe(false);
+  expect(run.signal.aborted).toBe(true);
+  access.close(owner.sessionId, owner.connectionEpoch);
+  expect(access.mode(resumed)).toBe("read");
+});
+
+test("the first local speech edge holds the next proposal, unrelated speech releases it", async () => {
+  const { access } = fixture();
+  access.set(owner, true);
+  const run = access.begin(owner, "act", "on")!;
+  access.speech(owner, "start");
+  let sent = false;
+  const proposal = run.ready().then((ok) => (sent = ok));
+  expect(run.current()).toBe(true);
+  expect(run.dispatchable()).toBe(false);
+  await Promise.resolve();
+  expect(sent).toBe(false);
+  access.speech({ ...owner, contextEpoch: 3 }, "resume");
+  expect(run.dispatchable()).toBe(false);
+  access.speech(owner, "resume");
+  expect(await proposal).toBe(true);
+  expect(run.dispatchable()).toBe(true);
+  run.finish();
+});
+for (const event of ["cancel", "replace", "off", "disconnect", "reset", "hangup"] as const) {
+  test(event + " revokes a held action and discards a late result", async () => {
+    const { access, interrupted } = fixture();
+    access.set(owner, true);
+    const run = access.begin(owner, "act", "on")!;
+    access.speech(owner, "start");
+    const proposal = run.ready();
+    if (event === "cancel" || event === "replace") access.speech(owner, event);
+    if (event === "off") access.set(owner, false);
+    if (event === "reset")
+      access.attach(
+        { ...owner, threadGeneration: 2 },
+        () => true,
+        () => {},
+      );
+    if (event === "disconnect") access.close();
+    if (event === "hangup") access.endCall(owner.sessionId, owner.connectionEpoch);
+    expect(await proposal).toBe(false);
+    expect(run.current()).toBe(false);
+    expect(run.signal.aborted).toBe(true);
+    run.cancel();
+    expect(interrupted).toEqual(["act"]);
+  });
+}
+test("the grant checks the exact owner and both generation counters through delivery", () => {
+  const { access, disconnect, active } = fixture();
+  for (const delta of [
+    { sessionId: "other" },
+    { ownerId: "other" },
+    { threadGeneration: 2 },
+    { contextEpoch: 3 },
+    { connectionEpoch: 2 },
+  ]) {
+    expect(access.set({ ...owner, ...delta }, true)).toBe(false);
+    expect(access.mode({ ...owner, ...delta })).toBeUndefined();
+  }
+  access.set(owner, true);
+  const run = access.begin(owner, "one", "on")!;
+  expect(access.begin(owner, "two", "on")).toBeUndefined();
+  disconnect();
+  expect(active()).toBe(false);
+  expect(run.current()).toBe(false);
+  expect(run.dispatchable()).toBe(false);
+});

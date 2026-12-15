@@ -1,4 +1,6 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
+import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
+import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
@@ -233,6 +235,8 @@ export type GoogleContactsReadBinding = {
 };
 
 export type ControlServiceOptions = {
+  desktopAccess?: DesktopAccess;
+  onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
   listener?: Bun.Server<SocketData>;
@@ -856,6 +860,63 @@ export function createControlService(options: ControlServiceOptions = {}) {
       ledger.operatorGeneration(sessionId)?.driver === "brain"
     );
   }
+  function localDesktopOwner(socket: ServerWebSocket<SocketData>) {
+    const { sessionId, epoch, owner, principal: auth } = socket.data;
+    if (
+      !sessionId ||
+      !epoch ||
+      closed ||
+      !clients.has(socket) ||
+      owner !== "desktop" ||
+      auth.kind !== "admin" ||
+      !auth.ownedDesktop ||
+      !hasDesktopBrainOwner(sessionId, true)
+    )
+      return;
+    const scope = daemonToolContext(sessionId, socket);
+    if (scope?.connectionEpoch === epoch) return scope;
+  }
+
+  function attachDesktop(socket: ServerWebSocket<SocketData>) {
+    const access = options.desktopAccess;
+    const { sessionId, epoch, principal: auth, owner } = socket.data;
+    if (
+      !access ||
+      !sessionId ||
+      !epoch ||
+      auth.kind !== "admin" ||
+      !auth.ownedDesktop ||
+      owner !== "desktop"
+    )
+      return;
+    const scope = localDesktopOwner(socket);
+    if (!scope) {
+      socket.send(
+        JSON.stringify({
+          type: "computer-use.state",
+          sessionId,
+          connectionEpoch: epoch,
+          available: false,
+          enabled: false,
+          reason: "Choose Fireworks Brain on high for this conversation.",
+        }),
+      );
+      return;
+    }
+    access.attach(
+      scope,
+      () => {
+        const current = localDesktopOwner(socket);
+        return (
+          current?.threadGeneration === scope.threadGeneration &&
+          current.contextEpoch === scope.contextEpoch &&
+          current.ownerId === scope.ownerId
+        );
+      },
+      (state) => socket.send(JSON.stringify(state)),
+    );
+  }
+
   function sendApprovalCards(socket: ServerWebSocket<SocketData>): void {
     const {
       sessionId,
@@ -1082,6 +1143,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const publish = (event: EventEnvelope) => {
+    if (event.type === "SessionOwnerChanged")
+      options.desktopAccess?.close(event.sessionId, event.connectionEpoch);
     for (const [socket, data] of clients) {
       if (
         data.sessionId === event.sessionId &&
@@ -2504,6 +2567,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       close(socket) {
         const closedData = socket.data;
         clients.delete(socket);
+        if (closedData.sessionId && closedData.epoch)
+          options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
         if (
@@ -2644,6 +2709,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               ) {
                 prior.androidScreen?.finish();
+                if (prior.epoch) options.desktopAccess?.close(init.sessionId, prior.epoch);
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
               }
@@ -2739,7 +2805,28 @@ export function createControlService(options: ControlServiceOptions = {}) {
               if (batch) deliverVoiceUpdate(socket, data, batch);
             }
             mark("session-ready-sent");
+            attachDesktop(socket);
             sendApprovalCards(socket);
+            return;
+          }
+          if (value?.type === "client.computer-use" || value?.type === "client.desktop-speech") {
+            const access = options.desktopAccess;
+            const owner = localDesktopOwner(socket);
+            const frame =
+              value.type === "client.computer-use"
+                ? computerUseControlSchema.parse(value)
+                : desktopSpeechSchema.parse(value);
+            if (
+              !access ||
+              !owner ||
+              frame.sessionId !== owner.sessionId ||
+              frame.connectionEpoch !== owner.connectionEpoch
+            )
+              throw new Error("Computer Use requires the current local Mac owner");
+            if (frame.type === "client.computer-use") {
+              if (!access.set(owner, frame.enabled))
+                throw new Error("Computer Use session changed");
+            } else if (access.mode(owner)) options.onDesktopEdge?.(owner, frame.phase);
             return;
           }
           if (typeof value?.type === "string" && value.type.startsWith("android.screen.")) {
@@ -3006,6 +3093,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!result.duplicate) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
+                options.desktopAccess?.close(command.sessionId);
+                attachDesktop(socket);
                 options.afterReset?.(command.sessionId);
               } catch (error) {
                 try {
@@ -3612,6 +3701,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      options.desktopAccess?.close();
       codingApprovals.close();
       reminders.stop();
       await routines.stop();
