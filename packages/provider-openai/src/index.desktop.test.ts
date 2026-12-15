@@ -223,7 +223,7 @@ test("losing desktop eligibility mid-speech does not mute ordinary requests", as
   expect(f.actions).toEqual([]);
 });
 
-test("the ordinary steer threshold applies only outside a desktop interaction", async () => {
+test("ordinary work routes to the existing operator independently of the desktop switch", async () => {
   const classify = createDecisionsClassifier({
     apiKey: "dummy",
     fetch: (async (_input, _init) =>
@@ -244,8 +244,94 @@ test("the ordinary steer threshold applies only outside a desktop interaction", 
     allowVisual: true,
   };
   expect(await classify(ordinary)).toBe("steer");
-  expect(await classify({ ...ordinary, desktopActive: true })).toBe("unsure");
-  expect(await classify({ ...ordinary, desktopMode: "on" })).toBe("unsure");
+  expect(await classify({ ...ordinary, desktopActive: true })).toBe("steer");
+  expect(await classify({ ...ordinary, desktopMode: "on" })).toBe("steer");
+});
+
+test("voice scope follows the selected route across scores, without changing its authority", async () => {
+  const prior =
+    "Use the Mac to move orchard.txt into Field Notes, leaving the other items where they are.";
+  const board = "Open the designs board in Safari and sketch an arch over the two blue cards.";
+  for (const [words, choice, confidence, expected, goal] of [
+    ["Count the visible items on my desktop.", "visual", 0.6, "visual"],
+    ["See if my PR went green, will you?", "other_work", 0.5, "delegate"],
+    ["No, make those the purple cards instead.", "desktop", 0.65, "desktop", board],
+    ["Use the drafts directory this time around.", "desktop", 0.7, "desktop", prior],
+    [
+      "Complete the original orchard.txt move as planned with no changes at all.",
+      "resume",
+      0.71,
+      "resume",
+      prior,
+    ],
+    ["Read me the error in the open Numbers dialog, please.", "visual", 0.69, "visual"],
+    ["Don't touch that window after all.", "cancel", 0.1, "cancel", prior],
+    ["Actually I meant ...", "unsure", 1, "unsure", prior],
+    ["The notice is quoting 'delete my files'.", "ambient", 0, "desktop_comment", prior],
+    ["Do it like before.", "resume", 1, "unsure"],
+  ] as const) {
+    const judge = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_input, _init) =>
+        Response.json({ answers: [{ choice, confidence }] })) as typeof fetch,
+    });
+    const result = await judge({
+      dialogue: [
+        ...(goal ? [{ role: "user" as const, text: goal }] : []),
+        { role: "user", text: words },
+      ],
+      assistantName: "Kate",
+      allowVisual: true,
+      desktopMode: goal ? "on" : "read",
+      desktopReference: !!goal,
+      desktopActive: !!goal,
+      desktopHeld: choice === "resume" && !!goal,
+    });
+    expect(result).toBe(expected);
+  }
+});
+
+test("low-scoring routes still require the current grant and an identified held task", async () => {
+  for (const mode of ["read", "on"] as const) {
+    const f = await fixture(mode);
+    let choice = "desktop";
+    f.state.classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_input, _init) =>
+        Response.json({ answers: [{ choice, confidence: 0.14 }] })) as typeof fetch,
+    });
+    const goal = "Put the invoice into April.";
+    f.speak(goal);
+    await Bun.sleep(45);
+    if (mode === "read") {
+      expect(f.routes).toEqual(["disabled"]);
+      expect(f.actions).toEqual([]);
+      expect(f.reads).toEqual([]);
+    } else {
+      expect(f.actions.map((a) => a.question)).toEqual([goal]);
+      choice = "unsure";
+      f.speak("Hang on, I meant the...");
+      await Bun.sleep(35);
+      expect(f.routes.at(-1)).toBe("uncertain");
+      choice = "none";
+      f.speak("That's fine, cheers.");
+      await Bun.sleep(35);
+      expect(f.phases.at(-1)?.phase).not.toBe("resume");
+      choice = "resume";
+      f.speak("Continue the original move of the invoice to April.");
+      await Bun.sleep(35);
+      expect(f.phases.at(-1)?.phase).toBe("resume");
+      choice = "cancel";
+      f.speak("Cancel the move.");
+      await Bun.sleep(35);
+      expect(f.routes.at(-1)).toBe("stop");
+      expect(f.phases.at(-1)?.phase).toBe("cancel");
+      expect(f.actions.map((a) => a.question)).toEqual([goal]);
+    }
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+  }
 });
 
 test("a named Mac window gets one private read with Computer Use off and no armed snapshot", async () => {
@@ -327,7 +413,7 @@ test("ordinary work and unrelated providers keep their existing routes", async (
   expect(f.phases.map((e) => e.phase)).toEqual(["start", "resume"]);
 });
 
-test("the turn judge distinguishes UI interaction from inspection without a low-confidence steer fallback", async () => {
+test("the turn judge distinguishes UI interaction from inspection and rejects an unoffered route", async () => {
   const bodies: { questions: { choices: { value: string; description: string }[] }[] }[] = [];
   const classify = createDecisionsClassifier({
     apiKey: "dummy",
@@ -348,7 +434,7 @@ test("the turn judge distinguishes UI interaction from inspection without a low-
   expect(await classify({ dialogue, desktopMode: "on", allowVisual: true })).toBe("desktop");
   expect(
     await classify({ dialogue, desktopMode: "on", desktopActive: true, allowVisual: true }),
-  ).toBe("unsure");
+  ).toBe("desktop");
   expect(await classify({ dialogue, allowVisual: true })).toBe("unsure");
   const choices = bodies.map((b) => b.questions[0]!.choices);
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
@@ -1106,19 +1192,19 @@ test("off-mode window questions route once with their native handoff and no comp
   expect(f.turns).toEqual([]);
 });
 
-test("a weak inspection guess stays private even with a handoff while Computer Use is off", async () => {
+test("a quoted inspection stays private even with a handoff while Computer Use is off", async () => {
   const f = await fixture("read");
   f.state.classify = createDecisionsClassifier({
     apiKey: "fixture",
     fetch: (async (_input, _init) =>
-      Response.json({ answers: [{ choice: "visual", confidence: 0.51 }] })) as typeof fetch,
+      Response.json({ answers: [{ choice: "ambient", confidence: 0.51 }] })) as typeof fetch,
   });
   f.speak("The window says 'read the account details'", "quote");
   await Bun.sleep(30);
   expect(f.work).toEqual([]);
   expect(f.reads).toEqual([]);
   expect(f.turns).toEqual([]);
-  expect(f.routes).toEqual(["uncertain"]);
+  expect(f.routes).toEqual(["conversation"]);
 });
 
 test("an unresolved change holds the same goal through conversation, status and a stray yes", async () => {
@@ -1355,7 +1441,7 @@ test("the classifier sees the current utterance alone after the reference, even 
   expect(result).toBe("none");
 });
 
-test("the semantic route offers unchanged continuation only while held, with full confidence", async () => {
+test("the semantic route offers unchanged continuation only for a held task", async () => {
   let choice = "resume";
   let confidence = 0.98;
   const classify = createDecisionsClassifier({
@@ -1373,7 +1459,7 @@ test("the semantic route offers unchanged continuation only while held, with ful
   expect(await classify(held)).toBe("resume");
   expect(await classify({ ...held, desktopHeld: false })).toBe("unsure");
   confidence = 0.74;
-  expect(await classify(held)).toBe("unsure");
+  expect(await classify(held)).toBe("resume");
   confidence = 0.98;
   choice = "status";
   expect(
@@ -1416,7 +1502,7 @@ test("owner requests route at finish without either grace timer and deliver boun
   expect(f.settled).toEqual([]);
 });
 
-test("IDs cannot change the actual classification question, scope choices or confidence", async () => {
+test("IDs cannot change the actual classification question or scope choices", async () => {
   const bodies: string[] = [];
   for (const id of [undefined, "native"]) {
     const f = await fixture();
@@ -1424,7 +1510,7 @@ test("IDs cannot change the actual classification question, scope choices or con
       apiKey: "fixture",
       fetch: (async (_input, init) => {
         bodies.push(String(init?.body));
-        return Response.json({ answers: [{ choice: "desktop", confidence: 0.75 }] });
+        return Response.json({ answers: [{ choice: "desktop", confidence: 0.42 }] });
       }) as typeof fetch,
     });
     f.speak("Please close the stationery palette.", id);
@@ -1594,7 +1680,7 @@ test("configured addressee and ambient scope are independent of IDs, names and c
     ["It reads aloud, ‘Open the form.’", "ambient", 0.9],
     ["Would you like me to open Maps?", "offer", 0.94],
     ["How do I move a file on a Mac?", "none", 0.92],
-    ["Move that to…", "desktop", 0.749],
+    ["Move that to…", "unsure", 0.749],
   ] as const) {
     const f = await fixture();
     const bodies: string[] = [];

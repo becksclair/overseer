@@ -66,10 +66,6 @@ export type TurnIntentRequest = {
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
 
 const DECISIONS_MODEL = "gpt-6-luna";
-/** Below this confidence the verdict is "unsure". */
-const MIN_CONFIDENCE = 0.75;
-/** While work runs, a turn more likely an addition to it than not is passed on even when unsure. */
-const STEER_WHEN_UNSURE = 0.5;
 
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
@@ -218,6 +214,8 @@ async function decide(
   questions: readonly Question[],
   signal?: AbortSignal,
 ): Promise<Array<string | undefined>> {
+  // This helper serves the separate content and approval judges, never spoken turn routing.
+  const MIN_CONFIDENCE = 0.75;
   return (await decideWithConfidence(options, input, questions, signal)).map((answer) =>
     answer && answer.confidence >= MIN_CONFIDENCE ? answer.choice : undefined,
   );
@@ -397,51 +395,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         ],
       );
       if (!answer) return "unsure";
-      if (answer.confidence >= MIN_CONFIDENCE) {
-        if (answer.choice === "ambient") return "desktop_comment";
-        if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
-        if (desktopMode === "read" && answer.choice === "unsure") return "desktop_unclear";
-        return answer.choice as TurnIntent;
-      }
-      if (desktopMode === "on" || desktopActive) return "unsure";
-      if (desktopMode === "read") {
-        if (
-          answer.choice === "visual" ||
-          answer.choice === "desktop" ||
-          answer.choice === "ambient" ||
-          answer.choice === "unsure"
-        )
-          return "desktop_unclear";
-        // The Mac judge calls ordinary work "other_work" even on a call where
-        // Computer Use is off. Apply the same steer threshold on that choice.
-        if (
-          activeTask &&
-          answer.choice === "other_work" &&
-          (answer.probabilities.other_work ?? 0) >= STEER_WHEN_UNSURE
-        )
-          return "steer";
-        const { none = 0, offer = 0 } = answer.probabilities;
-        if (!activeTask && none + offer >= MIN_CONFIDENCE) return offer >= none ? "offer" : "none";
-        return "unsure";
-      }
-      // Sure it is neither work, visual inspection, nor about the waiting request, but split
-      // between offering and talking.
-      const {
-        delegate = 1,
-        visual = 0,
-        offer = 0,
-        none = 0,
-        steer = 0,
-        queue = 0,
-        cancel = 0,
-      } = answer.probabilities;
-      if (!activeTask && 1 - delegate - visual - queue - cancel >= MIN_CONFIDENCE)
-        return offer >= none ? "offer" : "none";
-      // While work runs, an unsure turn is dropped unless it is steered: passing on a remark the
-      // work can ignore costs little, losing what she added to it costs her the answer. A doubt
-      // never cancels work.
-      if (activeTask && answer.choice === "steer" && steer >= STEER_WHEN_UNSURE) return "steer";
-      return "unsure";
+      // Only a choice offered for this turn can reach here. The selected intent
+      // routes the words. It cannot grant access, unlock a held task by itself,
+      // or bypass the caller and connection checks at dispatch.
+      if (answer.choice === "ambient") return "desktop_comment";
+      if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
+      if (desktopMode === "read" && answer.choice === "unsure") return "desktop_unclear";
+      return answer.choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
       return "unsure";

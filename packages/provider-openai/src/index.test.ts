@@ -2217,13 +2217,13 @@ describe("Decisions judges", () => {
     ]);
     const classify = createDecisionsClassifier({ apiKey: "key", fetch: verdict.fetcher });
     const dialogue = [{ role: "user" as const, text: "Yeah, go on then." }];
-    // Unsure between holding it and talking, so it is not taken for talk.
+    // A queue decision applies only to the actual outstanding offer.
     expect(
       await classify({
         dialogue,
         waitingTask: { state: "offered", instruction: "Fix the build", offerId: "offer-1" },
       }),
-    ).toBe("unsure");
+    ).toBe("queue");
     await classify({
       dialogue,
       waitingTask: { state: "queued", instruction: "Fix the build", taskId: "task-1" },
@@ -2252,7 +2252,7 @@ describe("Decisions judges", () => {
     );
   });
 
-  test("a turn that is surely not work is held back even when offer and talk split the vote", async () => {
+  test("the selected offer or conversational route wins without adding up unrelated scores", async () => {
     const split = answering([
       {
         choice: "offer",
@@ -2267,7 +2267,7 @@ describe("Decisions judges", () => {
     const classify = createDecisionsClassifier({ apiKey: "key", fetch: split.fetcher });
     const dialogue = [{ role: "user" as const, text: "I have to make this pie today!" }];
     expect(await classify({ dialogue })).toBe("offer");
-    // Running work is judged on its own terms: a split vote there stays unsure.
+    // An offer is not an available choice while work runs.
     expect(await classify({ dialogue, activeTask: "Count the files" })).toBe("unsure");
     const close = answering([
       {
@@ -2282,18 +2282,18 @@ describe("Decisions judges", () => {
     ]);
     expect(
       await createDecisionsClassifier({ apiKey: "key", fetch: close.fetcher })({ dialogue }),
-    ).toBe("unsure");
+    ).toBe("none");
   });
 
-  test("while work runs, an unsure turn that leans towards adding to it is passed on", async () => {
+  test("steer and stop route as chosen, even when the vote is split", async () => {
     expect(await judgeAddition("steer", 0.6, { steer: 0.6, none: 0.35, cancel: 0.05 })).toBe(
       "steer",
     );
     expect(await judgeAddition("steer", 0.45, { steer: 0.45, none: 0.4, cancel: 0.15 })).toBe(
-      "unsure",
+      "steer",
     );
     expect(await judgeAddition("cancel", 0.6, { cancel: 0.6, steer: 0.3, none: 0.1 })).toBe(
-      "unsure",
+      "cancel",
     );
   });
 
