@@ -438,6 +438,63 @@ test.skipIf(process.platform !== "darwin")(
   },
 );
 
+test
+  .skipIf(process.platform !== "darwin")
+  .each(["ButtonAlreadyPressed", "ButtonDeliveryUncertain"] as const)(
+  "a verified file move after %s preserves the actual button outcome",
+  async (code) => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const confirmed = code === "ButtonAlreadyPressed";
+    p.next.push(
+      {
+        kind: "action",
+        action: "desktop_click",
+        completed: confirmed,
+        effect: confirmed ? "unchanged" : "unknown",
+        ...(confirmed && { buttonStillVisible: true as const }),
+        observation: {
+          id: "before",
+          window: {
+            app: "Safari",
+            bundle_id: "com.apple.Safari",
+            pid: 1,
+            window_id: 42,
+            focused: true,
+            hidden: false,
+            title: "Drawing",
+          },
+          width: 3,
+          height: 2,
+          accessibility: "complete",
+          omitted: 0,
+          elements: [],
+          png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+        },
+      },
+      { kind: "refused", code, reason: "private" },
+    );
+    const click: [string, object] = ["desktop_click", { observation: "before", element: 0 }];
+    await p.batch(click);
+    expect((await p.batch(click))[0]).toMatchObject({ kind: "refused", code });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    const [root] = await p.batch([list, {}]);
+    const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const [change] = await p.batch([
+      move,
+      { source: entry(input, "sample.txt"), folder: entry(root, "Ready") },
+    ]);
+    expect(change).toMatchObject({ effect: "verified" });
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(confirmed);
+    if (confirmed) {
+      expect(p.scopes.at(-1)).toBe("verified");
+      await p.batch([list, {}]);
+      expect((await p.batch([list, {}]))[0]).toMatchObject({ reviewVerifiedChange: true });
+    }
+  },
+);
+
 test.skipIf(process.platform !== "darwin")(
   "file discovery cannot settle or mask an unconfirmed GUI input",
   async () => {

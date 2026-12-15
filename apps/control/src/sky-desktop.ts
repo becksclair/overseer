@@ -963,22 +963,33 @@ function buttonKey(call: ObservedAction, { window, shot }: Observed) {
   const aim = buttonAim(call, shot);
   const button = aim && buttonAt(aim, shot);
   if (!button) return;
-  // Compare the editable settings as seen before the press. Browser chrome,
-  // focus, element renumbering and unrelated animations do not identify a new input.
-  const fields = shot.elements
-    .filter(
-      (item) =>
-        item.semantic_actions.includes("set_value") &&
-        !item.state_flags.some(
-          (flag) => flag === "hidden" || flag === "invisible" || flag === "password",
-        ) &&
-        !item.text?.content_suppressed &&
-        visibleCenter(item, shot),
+  // A new value, checkbox setting or selection can change what the button does.
+  // Ignore focus, the button's own feedback, element numbering and animations.
+  const fields: string[] = [];
+  for (const item of shot.elements) {
+    const flags = item.state_flags;
+    if (
+      flags.some((flag) => flag === "hidden" || flag === "invisible" || flag === "password") ||
+      item.text?.content_suppressed ||
+      !visibleCenter(item, shot)
     )
-    .map(identity)
-    .toSorted();
+      continue;
+    const settings = flags.filter((flag) => flag === "selected" || flag.startsWith("toggle_"));
+    if (!settings.length && !item.semantic_actions.includes("set_value")) continue;
+    const field = identity(item);
+    if (field !== button) fields.push(JSON.stringify([field, settings.toSorted()]));
+  }
   return createHash("sha256")
-    .update(JSON.stringify([window.appId, window.pid, window.windowId, shot.title, button, fields]))
+    .update(
+      JSON.stringify([
+        window.appId,
+        window.pid,
+        window.windowId,
+        shot.title,
+        button,
+        fields.toSorted(),
+      ]),
+    )
     .digest("hex");
 }
 

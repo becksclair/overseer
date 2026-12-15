@@ -311,6 +311,9 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         // Nothing was sent, so earlier evidence stands once this step is settled.
         if (observation) look(observation);
         const { code, windows } = result;
+        // This proposal still stops, but withholding a duplicate sends no new input.
+        // Leave the original press and any later independent proof as they stand.
+        if (code === "ButtonAlreadyPressed") return false;
         // Failing to find the window that was just closed is no obstacle.
         if (
           code === "WindowNotFound" &&

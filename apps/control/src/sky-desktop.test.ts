@@ -1354,6 +1354,45 @@ describe("input", () => {
     expect(JSON.stringify(requests)).not.toContain("repeat_for");
   });
 
+  test("a verified checkbox change makes a new button operation, and switching back restores the guard", async () => {
+    await attempt("desktop_click", { element: 0 });
+    for (const setting of ["toggle_on", "toggle_off"]) {
+      service.act = ({ kind }) => {
+        if (kind === "toggle_element") service.elements[2]!.state_flags = ["ax", setting];
+      };
+      expect(await attempt("desktop_element", { element: 2, operation: "toggle" })).toMatchObject({
+        effect: "verified",
+        proof: { kind: "state", observed: setting },
+      });
+      const { id } = await observe();
+      const sent = await invoke("desktop_click", { observation: id, element: 0 });
+      expect(sent).toMatchObject(
+        setting === "toggle_on"
+          ? { kind: "action", completed: true }
+          : { kind: "refused", code: "ButtonAlreadyPressed" },
+      );
+    }
+    expect(service.actions()).toHaveLength(2);
+    expect(service.requests.filter(({ type }) => type === "execute_action")).toHaveLength(2);
+  });
+
+  test("a new selected row changes a button operation, while focus and the button's own selection do not", async () => {
+    const row = element(4, "row", "Second source", { semantic_actions: ["select"] });
+    service.elements[4] = row;
+    await attempt("desktop_click", { element: 0 });
+    row.state_flags = ["ax", "focused"];
+    service.elements[0]!.state_flags = ["enabled", "selected", "focused"];
+    service.elements[3]!.state_flags = ["ax", "password", "selected", "toggle_on"];
+    const { id } = await observe();
+    expect(await invoke("desktop_click", { observation: id, element: 0 })).toMatchObject({
+      kind: "refused",
+      code: "ButtonAlreadyPressed",
+    });
+    row.state_flags = ["ax", "selected"];
+    expect(await attempt("desktop_click", { element: 0 })).toMatchObject({ completed: true });
+    expect(service.actions()).toHaveLength(2);
+  });
+
   test("a changed field, title or window identifies a different button operation, even with identical pixels", async () => {
     await attempt("desktop_click", { element: 0 });
     service.elements[1]!.value = "new-name";
