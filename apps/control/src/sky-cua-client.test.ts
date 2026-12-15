@@ -1,131 +1,199 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SkyCuaScenario } from "./sky-cua-client-fixture.ts";
-import { captureSkyCuaWindow, SkyCuaCaptureError } from "./sky-cua-client.ts";
+import { createInterface } from "node:readline";
+import {
+  captureSkyCuaWindow,
+  SkyCuaCaptureError,
+  sweepSkyCuaObservations,
+} from "./sky-cua-client.ts";
 
 const target = { pid: 4242, windowId: 117, bundleId: "com.example.Fixture" };
-const request = "observe-0b54f1d0-3c5e-4b0e-9a55-6f0c8b1f7a01";
-const artifactId = `${request}-5f0e7c1a-8d4b-4e0f-8a3d-2b9c6d7e8f02`;
-/** A 2×2 image in each format sky-cua can be configured to encode. */
-const source = new Bun.Image(
+const pixel = new Bun.Image(
   Buffer.from(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
     "base64",
   ),
-).resize(2, 2);
-const webp = await source.webp().toBase64();
-const jpeg = await source.jpeg().toBase64();
-const png = await source.png().toBase64();
+);
+const webp = Buffer.from(await pixel.resize(2, 2).webp().bytes());
+const jpeg = Buffer.from(await pixel.resize(2, 2).jpeg().bytes());
+const png = Buffer.from(await pixel.resize(2, 2).png().bytes());
+
+type Request = { type: string; request_id: string };
+type Service = Awaited<ReturnType<typeof startService>>;
 
 let root: string;
-let clientPath: string;
-let appshots: string;
-let artifact: string;
+let folder: string;
+let service: Service;
 let previousTmpdir: string | undefined;
 
-beforeEach(() => {
+beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-sky-cua-")));
   previousTmpdir = process.env.TMPDIR;
   process.env.TMPDIR = root;
-  appshots = join(root, `sky-cua-uid-${process.geteuid?.()}`, "appshots");
-  artifact = join(appshots, `${artifactId}.webp`);
-  clientPath = join(root, "sky-cua-client");
-  // The installed client is a shell launcher that execs its platform binary.
-  const fixture = join(import.meta.dir, "sky-cua-client-fixture.ts");
-  writeFileSync(clientPath, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' '${root}' "$@"\n`);
-  chmodSync(clientPath, 0o700);
+  folder = join(root, `sky-cua-uid-${process.geteuid?.()}`, "appshots");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  service = await startService(join(root, "service.sock"));
 });
 
 afterEach(() => {
+  service.stop();
   if (previousTmpdir === undefined) delete process.env.TMPDIR;
   else process.env.TMPDIR = previousTmpdir;
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The grouped `observe` envelope sky-cua-client returns for a macOS window (schema 2025-06-18). */
-function observation() {
+function health(socketPath: string) {
   return {
-    content: [
-      { type: "text", text: "observe/desktop. Desktop AppShot for window 117, title=Private" },
-      { type: "image", data: webp, mimeType: "image/webp" },
-    ],
-    structuredContent: {
-      tool: "observe",
-      branch: "desktop",
-      result: {
-        appshot_id: request,
+    type: "health",
+    ok: true,
+    service_socket: socketPath,
+    protocol_version: 1,
+    service_version: "0.1.0",
+    capabilities: ["action.post_action_sleep_ms", "appshot_capture.v1", "transport.ndjson"],
+    desktop_env: {},
+    browser_env: {
+      SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(root, "sky-cua/codex-browser.sock"),
+    },
+  };
+}
+
+/** A sky-cua service on a synthetic socket: one NDJSON answer per request line. */
+async function startService(socketPath: string) {
+  const fake = {
+    socketPath,
+    requests: [] as Request[],
+    health: health(socketPath),
+    /** Returns the raw answer line, or undefined to hang up. */
+    answer: (request: Request): string | undefined | Promise<string | undefined> =>
+      line(publish(request.request_id)),
+    stop: () => void server.close(),
+  };
+  const server = createServer((socket) => {
+    // Callers that gave up have already gone when a late answer is written.
+    socket.on("error", () => undefined);
+    createInterface({ input: socket }).on("line", async (received) => {
+      const request = JSON.parse(received) as Request;
+      fake.requests.push(request);
+      const answer = request.type === "health" ? line(fake.health) : await fake.answer(request);
+      if (answer === undefined) socket.end();
+      else socket.write(answer);
+    });
+  });
+  await once(server.listen(socketPath), "listening");
+  chmodSync(socketPath, 0o600);
+  return fake;
+}
+
+const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+
+/** Writes the private copy and returns the pixel-only answer a macOS service gives for it. */
+function publish(requestId: string, bytes: Buffer = webp, extension = "webp") {
+  const filename = `${requestId}-${randomUUID()}.${extension}`;
+  const path = join(folder, filename);
+  writeFileSync(path, bytes, { mode: 0o600 });
+  const mimeType = `image/${extension === "jpg" ? "jpeg" : extension}`;
+  const windowId = String(target.windowId);
+  return {
+    type: "appshot_capture",
+    result: {
+      request_id: requestId,
+      application: {
+        name: "Fixture",
+        app_id: target.bundleId,
+        pid: target.pid,
+        window_id: windowId,
+        window_title: "Private title",
+      },
+      image: {
+        path,
+        mime_type: mimeType,
+        size_bytes: bytes.length,
+        dimensions: { width: 2, height: 2 },
+      },
+      ax_status: "unavailable",
+      ax_text: undefined as string | undefined,
+      capture_scope: "window",
+      capture_backend: "screen_capture_kit",
+      image_backend: "screen_capture_kit",
+      diagnostics: [],
+      appshot: {
+        appshot_id: requestId,
         trigger: "observe",
         captured_at: "2026-12-15T00:00:00Z",
         consistency: "partial",
         surface: "desktop",
         app_id: target.bundleId,
-        window_id: String(target.windowId),
-        title: "Private",
+        window_id: windowId,
+        title: "Private title",
         bounds: { x: 0, y: 0, width: 2, height: 2, space: "desktop_logical" },
         semantic_projection: {
-          elements: [],
+          elements: [] as unknown[],
           focused_app: {
             app_id: target.bundleId,
             name: "Fixture",
             pid: target.pid,
-            window_handle: String(target.windowId),
+            window_handle: windowId,
           },
-          accessibility: "available",
+          accessibility: "unavailable",
         },
         image: {
-          content_id: artifactId,
-          mime_type: "image/webp",
-          filename: `${artifactId}.webp`,
-          size_bytes: Buffer.from(webp, "base64").length,
-          sha256: "00".repeat(32),
+          content_id: filename.slice(0, filename.lastIndexOf(".")),
+          mime_type: mimeType,
+          filename,
+          size_bytes: bytes.length,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
           source: "host_private_artifact",
+          expires_at_ms: 1_797_000_000_000,
           persistence: "temporary",
         },
         action_snapshot: { snapshot_id: "5f0e7c1a-8d4b-4e0f-8a3d-2b9c6d7e8f03" },
-        capture_scope: "window",
-        capture_backend: "screen_capture_kit",
+        coverage: {
+          pixels_complete: true,
+          semantics_complete: false,
+          secure_regions_redacted: false,
+          projection_truncated: false,
+          total_semantic_nodes: 0,
+          projected_semantic_nodes: 0,
+        },
+        capability_profile_id: "desktop:MacosAccessibility:ScreenCaptureKit",
       },
     },
-    isError: false,
   };
 }
-type Observation = ReturnType<typeof observation>;
+type Answer = ReturnType<typeof publish>;
 
-function arrange(scenario: SkyCuaScenario = {}) {
-  writeFileSync(
-    join(root, "scenario.json"),
-    JSON.stringify({
-      result: observation(),
-      artifact: { path: artifact, data: webp },
-      ...scenario,
-    } satisfies SkyCuaScenario),
-  );
-}
-
-function recorded() {
-  return readFileSync(join(root, "record.jsonl"), "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
+/** A copy of an earlier request, last written `ageMs` ago. */
+function leftBehind(name: string, ageMs: number) {
+  const path = join(folder, name);
+  writeFileSync(path, webp, { mode: 0o600 });
+  const written = new Date(Date.now() - ageMs);
+  utimesSync(path, written, written);
+  return path;
 }
 
 const capture = (signal = new AbortController().signal) =>
-  captureSkyCuaWindow(clientPath, target, signal);
+  captureSkyCuaWindow(service.socketPath, target, signal);
 
-/** The one failure callers see, whatever sky-cua said. */
+/** The one failure callers see, whatever the service said. */
 async function expectFailure(result: Promise<unknown>) {
   const error = await result.then(
     () => undefined,
@@ -141,188 +209,266 @@ async function until(condition: () => boolean) {
   expect(condition()).toBe(true);
 }
 
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
+test("returns the exact window as PNG and removes the service's copy", async () => {
+  const bytes = await capture();
 
-test("returns the exact window as PNG and leaves no copy or client behind", async () => {
-  process.env.OVERSEER_FIXTURE_TOKEN = "synthetic";
-  arrange();
-  try {
-    const bytes = await capture();
-
-    expect(await new Bun.Image(bytes).metadata()).toEqual({ width: 2, height: 2, format: "png" });
-  } finally {
-    delete process.env.OVERSEER_FIXTURE_TOKEN;
-  }
-  expect(readdirSync(appshots)).toEqual([]);
-
-  const [launch, ...messages] = recorded();
-  expect(launch).toMatchObject({ args: ["mcp"], cwd: "/" });
-  expect(launch?.env).toMatchObject({ TMPDIR: root, SKY_CUA_MODEL_SUPPORTS_IMAGES: "true" });
-  expect(launch?.env).not.toHaveProperty("OVERSEER_FIXTURE_TOKEN");
-  expect(messages.map(({ method }) => method)).toEqual([
-    "initialize",
-    "notifications/initialized",
-    "tools/call",
-  ]);
-  expect(messages[2]?.params).toEqual({
-    name: "observe",
-    arguments: {
-      surface: "desktop",
-      window_id: "117",
-      pid: 4242,
-      app_id: "com.example.Fixture",
-      element_limit: 0,
+  expect(await new Bun.Image(bytes).metadata()).toEqual({ width: 2, height: 2, format: "png" });
+  expect(readdirSync(folder)).toEqual([]);
+  expect(service.requests).toEqual([
+    { type: "health" },
+    {
+      type: "appshot_capture",
+      request_id: expect.stringMatching(/^overseer-[0-9a-f-]{36}$/),
+      target: { pid: 4242, window_id: "117" },
+      flags: { include_ax_text: false },
     },
-  });
-  await until(() => !alive(Number(launch?.pid)));
+  ] as never);
 });
 
 test("accepts a service configured for JPEG", async () => {
-  const result = observation();
-  result.content[1] = { type: "image", data: jpeg, mimeType: "image/jpeg" };
-  result.structuredContent.result.image.filename = `${artifactId}.jpg`;
-  artifact = join(appshots, `${artifactId}.jpg`);
-  arrange({ result, artifact: { path: artifact, data: jpeg } });
+  service.answer = ({ request_id }) => line(publish(request_id, jpeg, "jpg"));
 
   expect((await new Bun.Image(await capture()).metadata()).format).toBe("png");
-  expect(existsSync(artifact)).toBe(false);
+  expect(readdirSync(folder)).toEqual([]);
 });
 
-const mismatches: [string, (result: Observation) => void][] = [
-  ["another window", ({ structuredContent: s }) => (s.result.window_id = "118")],
-  ["another app", ({ structuredContent: s }) => (s.result.app_id = "com.example.Other")],
+test("keeps concurrent captures apart", async () => {
+  const large = Buffer.from(await pixel.resize(3, 3).webp().bytes());
+  let first = true;
+  service.answer = ({ request_id }) => {
+    const answer = first ? publish(request_id) : publish(request_id, large);
+    if (!first) answer.result.image.dimensions = { width: 3, height: 3 };
+    first = false;
+    return line(answer);
+  };
+
+  const widths = await Promise.all(
+    [capture(), capture()].map(async (bytes) => {
+      const { width } = await new Bun.Image(await bytes).metadata();
+      return width;
+    }),
+  );
+
+  expect(widths.toSorted()).toEqual([2, 3]);
+  expect(readdirSync(folder)).toEqual([]);
+});
+
+const mismatches: [string, (answer: Answer["result"]) => unknown][] = [
+  ["another request", (r) => (r.request_id = `overseer-${randomUUID()}`)],
+  ["another AppShot", (r) => (r.appshot.appshot_id = `overseer-${randomUUID()}`)],
+  ["another app", (r) => (r.application.app_id = "com.example.Other")],
+  ["another process", (r) => (r.application.pid = 4243)],
+  ["another window", (r) => (r.application.window_id = "118")],
+  ["another envelope app", (r) => (r.appshot.app_id = "com.example.Other")],
+  ["another envelope window", (r) => (r.appshot.window_id = "118")],
+  ["another captured process", (r) => (r.appshot.semantic_projection.focused_app.pid = 4243)],
+  ["a display capture", (r) => (r.capture_scope = "primary_display")],
+  ["another backend", (r) => (r.capture_backend = "x11")],
+  ["a window that changed", (r) => (r.appshot.consistency = "changed_during_capture")],
+  ["accessibility text", (r) => (r.ax_text = "Private")],
+  ["accessibility elements", (r) => r.appshot.semantic_projection.elements.push({})],
+  ["another provenance", (r) => (r.appshot.image.source = "shared_path")],
+  ["disagreeing sizes", (r) => (r.image.size_bytes += 1)],
+  ["disagreeing formats", (r) => (r.image.mime_type = "image/jpeg")],
+  ["other dimensions", (r) => (r.image.dimensions.width = 3)],
+  ["a path outside the folder", (r) => (r.image.path = join(root, "outside.webp"))],
   [
-    "another process",
-    ({ structuredContent: s }) => (s.result.semantic_projection.focused_app.pid = 4243),
+    "different bytes",
+    (r) => writeFileSync(r.image.path, Buffer.alloc(r.image.size_bytes, 1), { mode: 0o600 }),
   ],
-  [
-    "another window handle",
-    ({ structuredContent: s }) => (s.result.semantic_projection.focused_app.window_handle = "118"),
-  ],
-  ["a display capture", ({ structuredContent: s }) => (s.result.capture_scope = "primary_display")],
-  ["another backend", ({ structuredContent: s }) => (s.result.capture_backend = "x11")],
-  ["no image", ({ content }) => content.pop()],
-  ["two images", ({ content }) => content.push(content[1]!)],
-  ["an undeclared format", ({ content }) => (content[1]!.data = png)],
-  ["bytes that are not an image", ({ content }) => (content[1]!.data = "AAAA")],
+  ["a longer file", (r) => writeFileSync(r.image.path, "more", { flag: "a" })],
+  ["a readable file", (r) => chmodSync(r.image.path, 0o644)],
 ];
-test.each(mismatches)("refuses %s and still removes the copy", async (_name, change) => {
-  const result = observation();
-  change(result);
-  arrange({ result });
+test.each(mismatches)("refuses %s and removes the copy", async (_name, change) => {
+  writeFileSync(join(root, "outside.webp"), "keep");
+  service.answer = ({ request_id }) => {
+    const answer = publish(request_id);
+    change(answer.result);
+    return line(answer);
+  };
 
   await expectFailure(capture());
-  expect(existsSync(artifact)).toBe(false);
+  expect(readdirSync(folder)).toEqual([]);
+  expect(readFileSync(join(root, "outside.webp"), "utf8")).toBe("keep");
 });
 
-test("hides what a sky-cua error said", async () => {
-  arrange({
-    artifact: undefined,
-    result: {
-      content: [{ type: "text", text: "no window matched /Users/private/secret" }],
-      structuredContent: {
-        tool: "observe",
-        branch: "desktop",
-        result: { code: "InvalidRequest", message: "/Users/private/secret" },
-      },
-      isError: true,
-    },
-  });
-
+test("refuses bytes in an undeclared format", async () => {
+  service.answer = ({ request_id }) => line(publish(request_id, png, "webp"));
   await expectFailure(capture());
+  expect(readdirSync(folder)).toEqual([]);
 });
 
-test.each(["malformed", "oversized", "exit"] as const)("fails on %s output", async (raw) => {
-  arrange({ artifact: undefined, raw });
-
-  // Malformed lines are skipped, so only the caller's deadline ends that wait.
-  await expectFailure(capture(AbortSignal.timeout(raw === "malformed" ? 1_000 : 10_000)));
-  if (raw === "malformed") process.kill(Number(recorded()[0]?.pid));
-});
-
-test("never deletes outside the observation's own file", async () => {
+test("never reads through a link and removes only the link", async () => {
   const outside = join(root, "outside.webp");
-  for (const filename of [
-    "../outside.webp",
-    outside,
-    "shot-of-another-agent.webp",
-    `${artifactId}.webp/../../../outside.webp`,
-  ]) {
-    const result = observation();
-    result.structuredContent.result.image.filename = filename;
-    writeFileSync(outside, "keep");
-    arrange({ result });
+  for (const link of [symlinkSync, linkSync]) {
+    writeFileSync(outside, webp, { mode: 0o600 });
+    service.answer = ({ request_id }) => {
+      const answer = publish(request_id);
+      rmSync(answer.result.image.path);
+      link(outside, answer.result.image.path);
+      return line(answer);
+    };
 
     await expectFailure(capture());
-    expect(readFileSync(outside, "utf8")).toBe("keep");
-    expect(existsSync(artifact)).toBe(true);
+    expect(readdirSync(folder)).toEqual([]);
+    expect(readFileSync(outside)).toEqual(webp);
   }
 });
 
-test("refuses a copy reached through a symlinked folder", async () => {
+test("never touches a copy that belongs to another request", async () => {
+  const other = `overseer-${randomUUID()}-${randomUUID()}.webp`;
+  const others = [other, `observe-${randomUUID()}-${randomUUID()}.webp`];
+  for (const name of others) leftBehind(name, 0);
+  service.answer = ({ request_id }) => {
+    const answer = publish(request_id);
+    answer.result.appshot.image.filename = other;
+    answer.result.image.path = join(folder, other);
+    return line(answer);
+  };
+
+  await expectFailure(capture());
+  expect(readdirSync(folder).toSorted()).toEqual(others.toSorted());
+});
+
+test("refuses a folder that is a link or open to others", async () => {
+  chmodSync(folder, 0o755);
+  await expectFailure(capture());
+  expect(readdirSync(folder)).toHaveLength(1);
+
   const elsewhere = join(root, "elsewhere");
-  mkdirSync(elsewhere);
-  mkdirSync(join(appshots, ".."));
-  symlinkSync(elsewhere, appshots);
-  arrange();
-
+  renameSync(folder, elsewhere);
+  chmodSync(elsewhere, 0o700);
+  symlinkSync(elsewhere, folder);
   await expectFailure(capture());
-  expect(readdirSync(elsewhere)).toEqual([`${artifactId}.webp`]);
+  expect(readdirSync(elsewhere)).toHaveLength(2);
 });
 
-test("fails when the copy cannot be found to remove", async () => {
-  arrange({ artifact: undefined });
+const unsuitable: [string, () => unknown][] = [
+  ["without the capability", () => (service.health.capabilities = ["transport.ndjson"])],
+  ["of another protocol version", () => (service.health.protocol_version = 2)],
+  ["answering for another socket", () => (service.health.service_socket = "/tmp/other.sock")],
+  [
+    "with another temporary folder",
+    () =>
+      (service.health.browser_env.SKY_CUA_CODEX_BROWSER_SOCKET_PATH =
+        "/private/elsewhere/sky-cua/codex-browser.sock"),
+  ],
+  ["on a socket open to others", () => chmodSync(service.socketPath, 0o666)],
+];
+test.each(unsuitable)("asks for no pixels from a service %s", async (_name, change) => {
+  change();
+  await expectFailure(capture());
+  expect(service.requests.map(({ type }) => type)).not.toContain("appshot_capture");
+});
+
+test("hides what a service error said", async () => {
+  service.answer = () =>
+    line({ type: "error", ok: false, code: "InvalidRequest", message: "/Users/private/secret" });
   await expectFailure(capture());
 });
 
-test("an abort returns at once and the copy is still removed", async () => {
-  arrange({ delayMs: 500 });
+const broken: [string, string | undefined][] = [
+  ["a hangup", undefined],
+  ["malformed JSON", "{/Users/private\n"],
+  ["a second line", "{}\n{}\n"],
+  ["an oversized line", "x".repeat(1024 * 1024 + 1)],
+];
+test.each(broken)("removes the copy published after %s", async (_name, answer) => {
+  let requestId = "";
+  service.answer = (request) => {
+    requestId = request.request_id;
+    return answer;
+  };
+
+  await expectFailure(capture());
+  expect(service.requests).toHaveLength(2);
+  publish(requestId);
+  await until(() => readdirSync(folder).length === 0);
+});
+
+test("an abort returns at once and the late copy is still removed", async () => {
+  const released = Promise.withResolvers<void>();
+  service.answer = async ({ request_id }) => {
+    await released.promise;
+    return line(publish(request_id));
+  };
   const controller = new AbortController();
   const result = capture(controller.signal);
-  await until(
-    () => existsSync(join(root, "record.jsonl")) && recorded().at(-1)?.method === "tools/call",
-  );
+  await until(() => service.requests.length === 2);
 
   controller.abort();
   await expectFailure(result);
-  expect(existsSync(artifact)).toBe(false);
-
-  const pid = Number(recorded()[0]?.pid);
-  expect(alive(pid)).toBe(true);
-  await until(() => !alive(pid));
-  expect(readdirSync(appshots)).toEqual([]);
+  const other = leftBehind(`overseer-${randomUUID()}-${randomUUID()}.webp`, 0);
+  released.resolve();
+  await Bun.sleep(0);
+  await until(() => readdirSync(folder).length === 1);
+  expect(existsSync(other)).toBe(true);
 });
 
-test("an abort before the request stops the client without observing", async () => {
-  arrange({ silentInitialize: true });
-  const controller = new AbortController();
-  const result = capture(controller.signal);
-  await until(
-    () => existsSync(join(root, "record.jsonl")) && recorded().at(-1)?.method === "initialize",
-  );
-
-  controller.abort();
-  await expectFailure(result);
-  await until(() => !alive(Number(recorded()[0]?.pid)));
-  expect(recorded().map(({ method }) => method)).not.toContain("tools/call");
-});
-
-test("starts nothing for an aborted call or an inexact target", async () => {
-  arrange();
+test("contacts nothing for an aborted call or an inexact target", async () => {
   const { signal } = new AbortController();
-
   await expectFailure(capture(AbortSignal.abort()));
-  await expectFailure(captureSkyCuaWindow("sky-cua-client", target, signal));
+  await expectFailure(captureSkyCuaWindow("service.sock", target, signal));
   for (const inexact of [{ pid: 0 }, { windowId: 0 }, { windowId: 1.5 }, { bundleId: "" }])
-    await expectFailure(captureSkyCuaWindow(clientPath, { ...target, ...inexact }, signal));
-  expect(existsSync(join(root, "record.jsonl"))).toBe(false);
+    await expectFailure(captureSkyCuaWindow(service.socketPath, { ...target, ...inexact }, signal));
+  expect(service.requests).toEqual([]);
 
-  await expectFailure(captureSkyCuaWindow(join(root, "missing"), target, signal));
+  await expectFailure(captureSkyCuaWindow(join(root, "missing.sock"), target, signal));
+});
+
+test("a sweep removes only old Overseer copies without an owner", async () => {
+  const name = `overseer-${randomUUID()}-${randomUUID()}`;
+  const old = 121_000;
+  leftBehind(`${name}.webp`, old);
+  leftBehind(`${name}.jpg`, old);
+  leftBehind(`.${name}.tmp`, old);
+  const kept = [
+    `overseer-${randomUUID()}-${randomUUID()}.webp`,
+    `observe-${randomUUID()}-${randomUUID()}.webp`,
+    `overseer-notes-${randomUUID()}.webp`,
+    `${name}.webp.txt`,
+  ];
+  leftBehind(kept[0]!, 60_000);
+  for (const other of kept.slice(1)) leftBehind(other, old);
+
+  await sweepSkyCuaObservations();
+  expect(readdirSync(folder).toSorted()).toEqual(kept.toSorted());
+});
+
+test("a sweep leaves a capture in progress alone", async () => {
+  service.answer = async ({ request_id }) => {
+    const answer = publish(request_id);
+    utimesSync(answer.result.image.path, new Date(0), new Date(0));
+    await sweepSkyCuaObservations();
+    return line(answer);
+  };
+
+  expect((await capture()).byteLength).toBeGreaterThan(0);
+  expect(readdirSync(folder)).toEqual([]);
+});
+
+test("a sweep looks again for copies that were too recent", async () => {
+  jest.useFakeTimers();
+  try {
+    const recent = leftBehind(`overseer-${randomUUID()}-${randomUUID()}.webp`, 0);
+    await sweepSkyCuaObservations();
+    expect(existsSync(recent)).toBe(true);
+
+    jest.advanceTimersByTime(210_000);
+    for (let turn = 0; turn < 1_000 && existsSync(recent); turn++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(existsSync(recent)).toBe(false);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("a sweep accepts a missing folder and refuses an unsafe one", async () => {
+  chmodSync(folder, 0o755);
+  const error = await sweepSkyCuaObservations().catch((reason: unknown) => reason);
+  expect(error).toBeInstanceOf(SkyCuaCaptureError);
+  expect((error as Error).message).toBe("Earlier window captures could not be removed.");
+
+  rmSync(folder, { recursive: true });
+  await sweepSkyCuaObservations();
 });
