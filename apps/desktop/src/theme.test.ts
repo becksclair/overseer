@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import ambientCss from "./ambient-app.css" with { type: "text" };
+import glassCss from "../../../packages/ui/src/glass.css" with { type: "text" };
 import css from "./desktop-app.css" with { type: "text" };
 
 describe("desktop T3 Chat theme", () => {
@@ -85,7 +86,7 @@ describe("desktop T3 Chat theme", () => {
     expect(ambientCss).toContain("--drawer-closed-height: 4.95rem");
     expect(ambientCss).toContain("height: var(--drawer-closed-height)");
     expect(ambientCss).toContain('.conversation[aria-hidden="true"]');
-    expect(ambientCss).toContain("var(--overseer-voice-cta-bg)");
+    expect(ambientCss).toContain("var(--glass-canvas)");
     expect(ambientCss).toMatch(/\.timeline\s*\{[^}]*border:\s*0;/s);
     expect(ambientCss).not.toContain("border-top: 1px solid var(--t3-border)");
     expect(ambientCss).toContain("#cancel-task:disabled");
@@ -105,12 +106,8 @@ describe("desktop T3 Chat theme", () => {
   });
 
   test("uses the accent treatment only for confirmed service availability", () => {
-    expect(ambientCss).toMatch(
-      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*var\(--t3-primary-foreground\);[^}]*background:\s*var\(--t3-primary\);/s,
-    );
-    expect(css).toMatch(
-      /\.status\[data-online="true"\]\s*\{[^}]*color:\s*var\(--t3-primary-foreground\);[^}]*background:\s*var\(--t3-primary\);/s,
-    );
+    expect(glassCss).toContain('.glass-titlebar [data-online="true"]::before');
+    expect(glassCss).toContain("background: light-dark(#11785b, #5fe9aa)");
   });
 
   test("keeps explicit late-result recovery visible and locally deduplicated", async () => {

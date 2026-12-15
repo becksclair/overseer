@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA='; connect-src 'self'; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>
@@ -13,7 +13,7 @@
   </head>
   <body>
     <main class="shell">
-      <header class="topbar nightly-titlebar">
+      <header class="topbar glass-titlebar">
         <div class="brand">
           <strong>Overseer</strong>
           <span class="status" id="connection-status">Offline</span>
@@ -25,11 +25,12 @@
       <aside class="session-library" aria-labelledby="session-library-title">
         <div class="session-library__heading">
           <div>
-            <span class="eyebrow">Continuity</span>
-            <h2 id="session-library-title">Voice sessions</h2>
+            <h2 id="session-library-title">Sessions</h2>
           </div>
-          <button class="button" id="new-session" type="button">New</button>
-          <button class="panel-close" data-close-panel type="button">Close</button>
+          <button class="button" id="new-session" data-glass-host="rose" type="button">
+            New session
+          </button>
+          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
         </div>
         <p class="session-library__status" id="session-library-status" aria-live="polite">
           Loading sessions…
@@ -40,9 +41,12 @@
           role="listbox"
           aria-label="Voice sessions"
         ></div>
-        <button class="button" id="load-more-sessions" type="button" hidden>
-          Load more sessions
-        </button>
+        <div class="session-library__paging">
+          <button class="button" id="load-more-sessions" type="button" hidden>Load more</button>
+          <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
+            Delete all
+          </button>
+        </div>
         <div class="session-library__actions">
           <button class="button" id="check-results" type="button" disabled>
             Check for results
@@ -50,9 +54,6 @@
           <button class="button" id="reset-session" type="button" disabled>Reset</button>
           <button class="button button--danger" id="delete-session" type="button" disabled>
             Delete
-          </button>
-          <button class="button button--danger" id="delete-all-sessions" type="button" disabled>
-            Delete all
           </button>
         </div>
       </aside>
@@ -65,7 +66,12 @@
         <div id="orb-host"></div>
         <div class="activity-label" id="activity-label" hidden>Ready</div>
         <p class="work-status" id="work-status" aria-live="polite" hidden></p>
-        <button class="button button--primary voice-toggle" id="start-session" type="button">
+        <button
+          class="button button--primary voice-toggle"
+          id="start-session"
+          data-glass-host="berry"
+          type="button"
+        >
           <svg
             class="voice-toggle__icon"
             viewBox="0 0 24 24"
@@ -82,6 +88,7 @@
         <button
           class="button report-problem"
           id="report-problem"
+          data-glass-host="clear"
           type="button"
           aria-haspopup="dialog"
         >
@@ -118,11 +125,12 @@
           <section class="settings-panel" aria-label="Voice settings">
             <div class="settings-heading">
               <div>
-                <span class="eyebrow">Voice settings</span>
-                <h2>Defaults for new sessions</h2>
+                <h2>Voice settings</h2>
               </div>
               <span class="settings-status" id="settings-status">Loading…</span>
-              <button class="panel-close" data-close-panel type="button">Close</button>
+              <button class="panel-close" data-close-panel type="button" aria-label="Close">
+                ×
+              </button>
             </div>
             <form id="defaults-settings-form" class="settings-form" hidden>
               <label
@@ -130,15 +138,22 @@
                 ><select id="settings-persona"></select
               ></label>
               <label
-                >Realtime model <span class="api-term">realtime.model</span
+                >Voice model <span class="api-term">realtime.model</span
                 ><select id="settings-model"></select
               ></label>
               <label
-                >Operator reasoning effort <span class="api-term">operator.options</span
+                >Reasoning effort <span class="api-term">operator.options</span
                 ><select id="settings-effort"></select
               ></label>
               <div class="settings-note">All defaults apply to newly created sessions only.</div>
-              <button class="button button--primary" type="submit">Save defaults</button>
+              <button
+                class="button button--primary"
+                id="save-defaults"
+                data-glass-host="rose"
+                type="submit"
+              >
+                Save defaults
+              </button>
             </form>
             <form id="operator-driver-form" class="settings-form" hidden>
               <label

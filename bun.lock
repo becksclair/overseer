@@ -129,6 +129,7 @@
     "packages/ui": {
       "name": "@overseer/ui",
       "dependencies": {
+        "@overseer/liquid-glass": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@radix-ui/react-alert-dialog": "1.2.1",
         "@radix-ui/react-dropdown-menu": "2.2.1",
@@ -156,6 +157,12 @@
     "vendor/electron-wayland-clickthrough": {
       "name": "electron-wayland-clickthrough",
       "version": "0.0.0-private+b3f34aa",
+    },
+    "vendor/liquid-glass": {
+      "name": "@overseer/liquid-glass",
+      "peerDependencies": {
+        "react": "19.3.1",
+      },
     },
   },
   "packages": {
@@ -272,6 +279,8 @@
     "@overseer/control": ["@overseer/control@workspace:apps/control"],
 
     "@overseer/desktop": ["@overseer/desktop@workspace:apps/desktop"],
+
+    "@overseer/liquid-glass": ["@overseer/liquid-glass@workspace:vendor/liquid-glass"],
 
     "@overseer/operator-contract": ["@overseer/operator-contract@workspace:packages/operator-contract"],
 

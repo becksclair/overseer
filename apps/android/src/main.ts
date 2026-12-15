@@ -83,6 +83,7 @@ import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events"
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
+import "@overseer/ui/glass.css";
 import {
   type ClientDelivery,
   type ClientDeliveryControlClientMessage,
@@ -3111,6 +3112,8 @@ async function displayApp(status: EnrollmentStatus) {
   androidDeviceId = status.deviceId;
   enrolled = status.enrolled;
   enrollment.hidden = status.enrolled;
+  $("#app-chrome-root").hidden = !status.enrolled;
+  if (!status.enrolled) delete document.documentElement.dataset.panel;
   voice.hidden = !status.enrolled;
   sessionsPanel.hidden = !status.enrolled;
   conversationPanel.hidden = !status.enrolled;
@@ -3153,7 +3156,7 @@ scanButton.addEventListener("click", () => {
   setResult("");
   void Native.scanEnrollment()
     .then(showApp, (error) => {
-      if (error?.code === "NO_SCAN_RESULT") scanButton.textContent = "Scan again";
+      if (error?.code === "NO_SCAN_RESULT") $("#scan-label").textContent = "Scan again";
       else if (error?.code !== "CANCELLED") showError(error);
     })
     .catch(showError);

@@ -1,0 +1,439 @@
+/*! Liquid Glass UI
+MIT License
+
+Copyright (c) 2026 Bilal Abdullah Gürşen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/* The drawer keeps the T3 palette. These materials belong to the voice surface. */
+:root {
+  --glass-ink: #281b32;
+  --glass-secondary: #46364e;
+  --glass-accent: #680632;
+  --glass-danger: #76112b;
+  --glass-edge: rgb(87 48 95 / 20%);
+  --glass-shine: rgb(255 255 255 / 84%);
+  --glass-clear: rgb(255 255 255 / 23%);
+  --glass-rose-tint: #ff96c6;
+  --glass-rose: rgb(242 111 169 / 32%);
+  --glass-berry: #851348;
+  --glass-sheet: rgb(255 250 253 / 50%);
+  --glass-field: rgb(255 255 255 / 55%);
+  --glass-canvas:
+    radial-gradient(ellipse at 86% 20%, #a28af491, transparent 56%),
+    radial-gradient(ellipse at 7% 50%, #fc87b477, transparent 55%),
+    radial-gradient(ellipse at 96% 78%, #95bdfa80, transparent 52%),
+    linear-gradient(#faf5fd, #fff9fc);
+  --glass-shadow:
+    inset 0 1px 0 var(--glass-shine), inset 0 -1px 2px rgb(75 21 65 / 10%),
+    0 2px 6px rgb(42 16 47 / 10%);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --glass-ink: #fffaff;
+    --glass-secondary: #e9e0f0;
+    --glass-accent: #ffdced;
+    --glass-danger: #ffd0d8;
+    --glass-edge: rgb(255 227 255 / 26%);
+    --glass-shine: rgb(255 255 255 / 46%);
+    --glass-clear: rgb(255 255 255 / 7%);
+    --glass-rose-tint: #782958;
+    --glass-rose: rgb(239 120 182 / 19%);
+    --glass-berry: #9c114e;
+    --glass-sheet: rgb(30 19 36 / 55%);
+    --glass-field: rgb(20 9 29 / 42%);
+    --glass-canvas:
+      radial-gradient(ellipse at 86% 20%, #8952ec73, transparent 56%),
+      radial-gradient(ellipse at 7% 50%, #cc296957, transparent 55%),
+      radial-gradient(ellipse at 96% 78%, #51329e57, transparent 52%),
+      linear-gradient(#211628, #161019);
+  }
+}
+
+.glass-titlebar,
+.glass-titlebar .brand strong,
+.glass-titlebar .eyebrow {
+  color: var(--glass-ink);
+  text-shadow: none;
+  text-transform: none;
+}
+.glass-titlebar :is(.status, .status-pill) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--glass-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+.glass-titlebar [data-online]::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.glass-titlebar [data-online="true"]::before {
+  background: light-dark(#11785b, #5fe9aa);
+}
+
+.app-chrome,
+.page-header #app-chrome-root > button,
+.voice-stage #report-problem,
+#call-audio .call-audio-button,
+:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+  :is(
+    .button,
+    .ui-button,
+    .ui-select-trigger,
+    .panel-close,
+    .session-actions button,
+    :where(#new-session, #delete-all-sessions, #revoke, #settings button)
+  ),
+.problem-report-dialog :is(header, .report-actions) > .ui-button {
+  min-height: 34px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 999px;
+  padding: 6px 13px;
+  color: var(--glass-ink);
+  background:
+    linear-gradient(165deg, rgb(255 255 255 / 15%), transparent 48%, rgb(90 34 85 / 5%)),
+    var(--glass-clear);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(14px) saturate(135%);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.glass-titlebar .app-chrome {
+  gap: 0;
+  padding: 0;
+}
+.glass-titlebar .app-chrome button {
+  width: 42px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+}
+.glass-titlebar .app-chrome button:hover {
+  background: var(--glass-clear);
+}
+.glass-titlebar #app-chrome-root button svg {
+  width: 17px;
+  height: 17px;
+}
+:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+  button:is(.panel-close, .ui-button--icon),
+.page-header #app-chrome-root > button,
+.problem-report-dialog :is(header, .report-actions) > .ui-button--icon {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  font: 400 21px/1 system-ui;
+  padding: 0;
+}
+:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+  button:is(.button--danger, .danger, .ui-button--destructive) {
+  color: var(--glass-danger);
+}
+
+:is(.session-library, #sessions-panel) #new-session,
+.settings-panel button#save-defaults,
+.problem-report-dialog .report-actions .report-send {
+  background: var(--glass-rose);
+  color: var(--glass-accent);
+  --glass-tint: var(--glass-rose-tint);
+}
+.voice-stage button.voice-toggle[data-glass-host],
+.enrollment button#scan {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 148px;
+  min-height: 46px;
+  margin-top: clamp(7px, 7vh - 26px, 36px);
+  padding: 9px 20px;
+  border: 1px solid rgb(255 255 255 / 32%);
+  border-radius: 999px;
+  color: white;
+  background: var(--glass-berry);
+  box-shadow: var(--glass-shadow);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.voice-toggle__icon {
+  width: 19px;
+  height: 19px;
+}
+.voice-stage #report-problem {
+  padding-inline: 17px;
+  margin-top: 6px;
+}
+button[data-glass-host]:focus-visible {
+  outline: 3px solid var(--glass-ink);
+  outline-offset: 4px;
+}
+:root[data-panel] .voice-stage {
+  visibility: hidden;
+}
+
+:is(
+  .session-library,
+  .settings-panel,
+  .devices-panel,
+  #sessions-panel,
+  #settings-panel,
+  .problem-report-dialog
+) {
+  border: 1px solid var(--glass-edge);
+  border-radius: 24px;
+  padding: 16px 20px 20px;
+  background: linear-gradient(150deg, var(--glass-clear), transparent 60%), var(--glass-sheet);
+  color: var(--glass-ink);
+  backdrop-filter: blur(30px) saturate(115%);
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    0 8px 24px rgb(42 19 47 / 12%);
+  scrollbar-width: thin;
+  --t3-foreground: var(--glass-ink);
+  --t3-foreground-secondary: var(--glass-secondary);
+  --t3-foreground-muted: var(--glass-secondary);
+  --t3-primary-text: var(--glass-accent);
+}
+:is(.session-library, .settings-panel, .devices-panel, #sessions-panel, .problem-report-dialog) h2,
+#settings-panel h2 {
+  margin: 0;
+  color: var(--glass-ink);
+  font-size: 21px;
+  font-weight: 620;
+  line-height: 34px;
+  letter-spacing: -0.03em;
+}
+.session-library .session-library__heading,
+.settings-panel .settings-heading {
+  align-items: center;
+}
+.settings-panel {
+  align-content: start;
+  gap: 10px;
+}
+.settings-panel .settings-form {
+  margin-top: 0;
+  gap: 8px;
+  padding: 12px;
+  background: var(--glass-clear);
+  border-radius: 16px;
+}
+.settings-panel .settings-form label {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, 58%);
+  gap: 12px;
+  min-height: 40px;
+  font-size: 14px;
+}
+.settings-panel .settings-form .button {
+  justify-self: end;
+}
+.settings-panel .settings-link {
+  margin: 0;
+  background: var(--glass-clear);
+}
+.session-library .session-card,
+#sessions-panel .session-item {
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom-color: var(--glass-edge);
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--glass-ink);
+  padding: 12px;
+}
+.session-library .session-card[aria-selected="true"],
+#sessions-panel .session-item[data-selected="true"] {
+  background: color-mix(in srgb, var(--glass-rose) 50%, transparent);
+  border-color: var(--glass-edge);
+  border-radius: 14px;
+}
+.session-library .session-card__title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.session-library :is(.session-card__meta, .session-card__state, .session-library__status),
+.settings-panel :is(.settings-status, .settings-note) {
+  font-size: 13px;
+}
+.problem-report-dialog .report-composer {
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  border-radius: 0;
+  padding: 0;
+  border: 0;
+}
+.problem-report-dialog .report-composer textarea {
+  border: 1px solid var(--glass-edge);
+  border-radius: 14px;
+  padding: 14px;
+  background: var(--glass-field);
+  margin-bottom: 12px;
+}
+.problem-report-dialog textarea:focus-visible {
+  outline: 2px solid var(--t3-focus);
+}
+.problem-report-dialog .report-composer textarea::placeholder {
+  color: var(--glass-secondary);
+}
+@media (min-width: 421px) {
+  .settings-panel .settings-form {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 16px;
+  }
+  .settings-panel .settings-form label {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 420px) {
+  .settings-panel .settings-form label {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+/* Expand the tap area without painting an oversized pill. */
+@media (pointer: coarse) {
+  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage) button {
+    position: relative;
+  }
+  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
+    button:not(:disabled, .session-row, .voice-toggle)::before {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header)
+    :is(.panel-close, .ui-button--icon)::before {
+    inset-inline: -5px;
+  }
+}
+
+:is(.session-library, .settings-panel) button[hidden] {
+  display: none;
+}
+.session-library .session-list {
+  padding: 5px;
+  margin: 0 -5px;
+}
+.session-library .session-card:focus-visible {
+  outline-offset: 1px;
+}
+.session-library .session-library__actions {
+  align-items: center;
+  border-top: 1px solid var(--glass-edge);
+  padding-top: 12px;
+}
+.session-library .session-library__paging {
+  display: flex;
+  align-items: center;
+}
+.session-library #delete-all-sessions {
+  margin-inline-start: auto;
+}
+.session-library #check-results {
+  margin-inline-end: auto;
+}
+:is(.session-library, .settings-panel, .devices-panel)
+  :is(.button, .ui-button, .panel-close):hover:not(:disabled) {
+  background-color: var(--glass-field);
+  transform: none;
+}
+:is(.settings-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting)
+  input[type="checkbox"] {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 42px;
+  height: 24px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: #716578;
+  box-shadow: var(--glass-shadow);
+}
+:is(.settings-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting)
+  input[type="checkbox"]::before {
+  content: "";
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-start: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px rgb(23 15 34 / 22%);
+}
+:is(.settings-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting)
+  input[type="checkbox"]:checked {
+  background: var(--glass-berry);
+}
+:is(.settings-panel, #settings-panel)
+  :is(.chat-preferences, .call-location-setting)
+  input[type="checkbox"]:checked::before {
+  inset-inline-start: 21px;
+  transform: none;
+}
+.problem-report-dialog .report-send {
+  flex: none;
+}
+@media (max-width: 380px) {
+  .problem-report-dialog .report-actions {
+    flex-wrap: wrap;
+  }
+}
+
+.ui-menu-content.glass-menu {
+  border: 1px solid var(--glass-edge);
+  border-radius: 18px;
+  color: var(--glass-ink);
+  background: color-mix(in srgb, var(--glass-sheet) 65%, var(--t3-screen));
+  backdrop-filter: blur(28px) saturate(135%);
+  box-shadow: var(--glass-shadow);
+}
+.glass-menu .ui-menu-item {
+  min-height: 40px;
+  border-radius: 13px;
+}
+.glass-menu .ui-menu-item[data-highlighted],
+#call-audio .call-audio-button[aria-pressed="true"] {
+  color: var(--glass-accent);
+  background: var(--glass-rose);
+}

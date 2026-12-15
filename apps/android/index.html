@@ -17,7 +17,7 @@
   </head>
   <body>
     <main id="app">
-      <header class="page-header nightly-titlebar">
+      <header class="page-header glass-titlebar">
         <div>
           <p class="eyebrow">Overseer</p>
           <h1><span class="voice-heading">Voice</span><span id="thread-title">New thread</span></h1>
@@ -36,7 +36,9 @@
       <section id="enrollment" class="panel enrollment" hidden>
         <h2>Connect this phone</h2>
         <p>Scan the one-time QR shown by Overseer on your computer.</p>
-        <button id="scan" class="button--primary" type="button">Scan enrollment QR</button>
+        <button id="scan" data-glass-host="berry" class="button--primary" type="button">
+          <span id="scan-label">Scan enrollment QR</span>
+        </button>
       </section>
 
       <section id="voice" class="voice-stage" hidden aria-label="Voice controls">
@@ -49,7 +51,12 @@
         </div>
         <p id="activity" aria-live="polite" hidden>Ready</p>
         <p id="work-status" class="work-status" aria-live="polite" hidden></p>
-        <button id="voice-toggle" class="button--primary voice-toggle" type="button">
+        <button
+          id="voice-toggle"
+          class="button--primary voice-toggle"
+          data-glass-host="berry"
+          type="button"
+        >
           <svg
             class="voice-toggle__icon"
             viewBox="0 0 24 24"
@@ -63,7 +70,9 @@
           </svg>
           <span class="voice-toggle__label">Start voice</span>
         </button>
-        <button id="report-problem" type="button" aria-haspopup="dialog">Report problem</button>
+        <button id="report-problem" data-glass-host="clear" type="button" aria-haspopup="dialog">
+          Report problem
+        </button>
         <div id="call-audio" hidden>
           <button
             id="mute-microphone"
@@ -104,22 +113,17 @@
         <div class="section-heading">
           <div>
             <h2>Sessions</h2>
-            <p>Open a thread to read or reply.</p>
           </div>
           <div class="section-actions">
+            <button id="new-session" data-glass-host="rose" type="button">New thread</button>
             <button class="panel-close" data-close-panel type="button" aria-label="Close sessions">
-              Close
+              ×
             </button>
-            <button id="delete-all-sessions" class="danger" type="button" disabled>
-              Delete all
-            </button>
-            <button id="new-session" type="button">New thread</button>
           </div>
         </div>
         <div id="sessions" class="session-list" role="list"></div>
-        <button id="load-more-sessions" class="button" type="button" hidden>
-          Load more sessions
-        </button>
+        <button id="load-more-sessions" class="button" type="button" hidden>Load more</button>
+        <button id="delete-all-sessions" class="danger" type="button" disabled>Delete all</button>
         <p id="session-lifecycle-status" class="session-lifecycle-status" aria-live="polite"></p>
       </section>
 
@@ -276,9 +280,11 @@
         <form id="question-form"></form>
       </section>
 
-      <details id="settings-panel" class="panel" hidden>
-        <summary>Settings</summary>
-        <button class="panel-close" data-close-panel type="button">Close</button>
+      <section id="settings-panel" class="panel" hidden>
+        <div class="section-heading">
+          <h2>Settings</h2>
+          <button class="panel-close" data-close-panel type="button" aria-label="Close">×</button>
+        </div>
         <div id="chat-preferences"></div>
         <label id="provider-choice" for="new-provider" hidden>
           New session provider
@@ -339,7 +345,7 @@
         <div id="settings"></div>
         <output id="settings-result"></output>
         <button id="revoke" class="danger" type="button">Revoke this phone</button>
-      </details>
+      </section>
       <div id="feedback" hidden>
         <span id="result" role="status" aria-live="polite"></span>
         <button id="dismiss-result" type="button" aria-label="Dismiss message">×</button>

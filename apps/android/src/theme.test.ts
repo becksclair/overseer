@@ -45,7 +45,7 @@ describe("Android T3 Chat theme", () => {
     expect(androidCss).toContain("env(safe-area-inset-top)");
     expect(ambientCss).toContain("--drawer-closed-height: 4.85rem");
     expect(ambientCss).toContain('.thread-feed[aria-hidden="true"]');
-    expect(ambientCss).toContain("var(--overseer-voice-cta-bg)");
+    expect(ambientCss).toContain("var(--glass-canvas)");
     expect(html).toContain('<div id="chat-drawer-content" class="chat-drawer__content">');
     expect(html).toContain('<div class="thread-feed" aria-hidden="true">');
     expect(html).toContain('class="resume-chip__title"');
@@ -55,7 +55,7 @@ describe("Android T3 Chat theme", () => {
   test("keeps the new-session provider picker in Settings", async () => {
     const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
     const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
-    expect(html.match(/<details id="settings-panel"[\s\S]*?<\/details>/)?.[0]).toContain(
+    expect(html.match(/<section id="settings-panel"[\s\S]*?<\/section>/)?.[0]).toContain(
       '<select id="new-provider">',
     );
     expect(html.match(/<section id="voice"[\s\S]*?<\/section>/)?.[0]).not.toContain("new-provider");
@@ -115,4 +115,12 @@ describe("Android T3 Chat theme", () => {
       }
     }
   });
+});
+
+test("scanner retries update only the label inside the glass button", async () => {
+  const html = await Bun.file(new URL("../index.html", import.meta.url)).text();
+  const source = await Bun.file(new URL("./main.ts", import.meta.url)).text();
+  expect(html).toMatch(/id="scan"[^>]*data-glass-host="berry"[^>]*>\s*<span id="scan-label">/);
+  expect(source).toContain('$("#scan-label").textContent = "Scan again"');
+  expect(source).not.toContain("scanButton.textContent");
 });

@@ -7,8 +7,7 @@
 :root {
   --titlebar-height: calc(3.4rem + env(safe-area-inset-top));
   --titlebar-sky-height: calc(var(--titlebar-height) * 1.85);
-  --titlebar-background: var(--t3-screen) var(--overseer-titlebar-sky) left top / 100%
-    var(--titlebar-sky-height) no-repeat;
+
   color: var(--t3-foreground);
   background: var(--t3-screen);
   overflow-x: clip;
@@ -30,11 +29,7 @@ body {
   min-height: 100vh;
   overflow-x: clip;
   color: var(--t3-foreground);
-  background:
-    var(--overseer-titlebar-sky) left top / 100% var(--titlebar-sky-height) no-repeat,
-    radial-gradient(92% 54% at 50% 42%, var(--overseer-stage-glow-primary) 0%, transparent 74%),
-    radial-gradient(110% 68% at 50% 20%, var(--overseer-stage-glow-secondary) 0%, transparent 80%),
-    var(--t3-screen);
+  background: var(--glass-canvas), var(--t3-screen);
   background-attachment: fixed;
 }
 
@@ -52,7 +47,10 @@ main {
   padding: env(safe-area-inset-top)
     max(0.8rem, env(safe-area-inset-right), calc((100% - 42rem) / 2)) 0
     max(0.8rem, env(safe-area-inset-left), calc((100% - 42rem) / 2));
-  background: var(--titlebar-background);
+  background:
+    linear-gradient(#291830 65%, transparent) top / 100% env(safe-area-inset-top) no-repeat,
+    var(--glass-canvas),
+    var(--t3-screen);
   background-attachment: fixed;
   display: flex;
   align-items: center;
@@ -126,38 +124,6 @@ h2 {
   margin: 0;
   font-size: 1rem;
 }
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.38rem;
-  border: 1px solid var(--overseer-glass-pill-border);
-  border-radius: 999px;
-  padding: 0.28rem 0.65rem;
-  color: var(--overseer-glass-pill-fg);
-  background: var(--overseer-glass-pill-bg);
-  backdrop-filter: blur(8px);
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-.status-pill::before {
-  content: "";
-  width: 0.38rem;
-  height: 0.38rem;
-  border-radius: 50%;
-  background: rgb(255 248 252 / 55%);
-}
-.status-pill[data-online="true"] {
-  border-color: rgb(255 255 255 / 26%);
-  color: var(--t3-primary-foreground);
-  background: var(--t3-primary);
-  box-shadow: 0 2px 12px rgb(219 39 119 / 34%);
-}
-.status-pill[data-online="true"]::before {
-  background: #fff4fa;
-  box-shadow: 0 0 8px rgb(255 244 250 / 85%);
-}
-
 .panel {
   margin-top: 0;
   border: 0;
@@ -182,7 +148,7 @@ h2 {
 .enrollment p {
   max-width: 24rem;
   margin: 0.55rem auto 1.4rem;
-  color: var(--t3-foreground-secondary);
+  color: var(--glass-secondary);
 }
 .enrollment button {
   min-height: 2.8rem;
@@ -380,58 +346,6 @@ h2 {
 .work-status[hidden] {
   display: none;
 }
-.voice-stage .voice-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  border: 1px solid var(--overseer-voice-cta-border);
-  color: var(--overseer-voice-cta-fg);
-  background: var(--overseer-voice-cta-bg);
-  backdrop-filter: blur(20px) saturate(165%);
-  box-shadow: var(--overseer-voice-cta-shadow);
-  min-width: 10.75rem;
-  min-height: 2.9rem;
-  margin-top: 0.4rem;
-  padding: 0.65rem 1.4rem;
-  border-radius: 999px;
-  font-size: 0.9rem;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  transition:
-    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 200ms ease,
-    border-color 200ms ease;
-}
-@media (hover: hover) {
-  .voice-stage .voice-toggle:hover:not(:disabled) {
-    border-color: var(--overseer-voice-cta-border-hover);
-    background: var(--overseer-voice-cta-bg-hover);
-    box-shadow: var(--overseer-voice-cta-shadow-hover);
-  }
-}
-.voice-stage .voice-toggle:active:not(:disabled) {
-  opacity: 0.94;
-  transform: scale(0.975);
-}
-.voice-toggle__icon {
-  width: 1.05rem;
-  height: 1.05rem;
-  flex: none;
-}
-#report-problem {
-  min-height: 2.75rem;
-  padding: 0.35rem 1rem;
-  border: 0;
-  border-radius: 999px;
-  color: var(--t3-foreground-secondary);
-  background: transparent;
-  box-shadow: none;
-  font-size: 0.85rem;
-}
-#report-problem:active {
-  background: var(--t3-row-hover);
-}
 #resume-last-thread {
   display: inline-flex;
   align-items: center;
@@ -505,12 +419,7 @@ h2 {
   block-size: 2.75rem;
   flex: none;
   padding: 0;
-  border: 1px solid var(--overseer-resume-glass-accent);
   border-radius: 50%;
-  color: var(--overseer-resume-glass-accent);
-  background: var(--overseer-resume-glass-bg);
-  backdrop-filter: blur(18px) saturate(155%);
-  box-shadow: var(--overseer-resume-glass-shadow);
 }
 #call-audio .call-audio-button > svg {
   display: block;
@@ -746,15 +655,11 @@ button:active:not(:disabled) {
 :root[data-panel="sessions"] #sessions-panel:not([hidden]),
 :root[data-panel="settings"] #settings-panel:not([hidden]) {
   position: fixed;
-  inset: max(0.7rem, env(safe-area-inset-top)) 0.7rem max(0.7rem, env(safe-area-inset-bottom));
+  inset: calc(var(--titlebar-height) + 0.75rem) 1rem
+    calc(min(6rem, 17dvh) + env(safe-area-inset-bottom));
   z-index: 70;
   display: block;
   overflow: auto;
-  border: 1px solid var(--t3-border);
-  border-radius: 1rem;
-  padding: 1rem;
-  background: var(--t3-sheet-solid);
-  box-shadow: 0 24px 80px var(--t3-drawer-shadow);
 }
 .section-heading,
 .section-actions {
@@ -802,9 +707,6 @@ button:active:not(:disabled) {
 }
 .panel-close {
   color: var(--t3-foreground-secondary);
-}
-#settings-panel summary {
-  font-weight: 500;
 }
 #settings {
   display: grid;
@@ -1100,4 +1002,65 @@ button:active:not(:disabled) {
   * {
     scroll-behavior: auto !important;
   }
+}
+
+#settings-panel .call-location-setting {
+  margin-top: 12px;
+  padding: 8px 14px;
+  border-radius: 16px;
+  background: var(--glass-clear);
+  font-size: 15px;
+}
+.call-location-setting :is(label, button) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+.call-location-setting button::after {
+  content: "›";
+  color: var(--glass-secondary);
+  font-size: 21px;
+}
+.call-location-setting small {
+  color: var(--glass-secondary);
+  padding-bottom: 6px;
+}
+.call-location-setting input {
+  order: 1;
+}
+#sessions-panel .session-item .session-row {
+  padding: 0;
+  color: var(--glass-ink);
+  font-size: 15px;
+}
+#sessions-panel .session-item .session-row span {
+  color: var(--glass-secondary);
+  font-size: 13px;
+}
+#sessions-panel .session-actions {
+  justify-content: start;
+  gap: 8px;
+}
+#sessions-panel .session-actions button {
+  padding-inline: 10px;
+}
+#sessions-panel #delete-all-sessions {
+  float: right;
+}
+#settings-panel #settings form {
+  gap: 10px;
+}
+#settings-panel #settings button[type="submit"] {
+  justify-self: end;
+  color: var(--glass-accent);
+  background: var(--glass-rose);
 }

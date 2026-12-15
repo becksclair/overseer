@@ -112,8 +112,7 @@ async function proveWindowSelection() {
   }, resolve("apps/desktop"));
   const page = await opened;
   await page.bringToFront();
-  await page.getByRole("button", { name: "Open navigation menu" }).click();
-  await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
+  await page.getByRole("button", { name: "Open session history" }).click();
   await selectQaSession(page, true);
   const submissions = () => app.evaluate(() => globalThis.lookSubmissions);
   const input = page.locator("#task-input");
@@ -221,8 +220,7 @@ async function proveCompleteAttachmentSend(page) {
     undefined,
     { timeout: 20000 },
   );
-  await page.getByRole("button", { name: "Open navigation menu" }).click();
-  await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
+  await page.getByRole("button", { name: "Open session history" }).click();
   await page.locator("#new-session").click();
   await page.waitForFunction(
     () => document.querySelectorAll('.attachment-chip[data-state="failed"]').length === 2,
@@ -334,12 +332,60 @@ try {
     if (!page) await delay(100);
   }
   assert(page, "Main renderer did not open");
-  const browse = page.getByRole("button", { name: "Open navigation menu" });
+  const browse = page.getByRole("button", { name: "Open session history" });
   await browse.waitFor({ state: "visible" });
   // Hold each verified state long enough to read in the recording.
   if (!interactive) await delay(800);
+  if (process.argv.includes("--glass")) {
+    await mkdir("test-results", { recursive: true });
+    const voice = page.locator("#start-session");
+    await voice.locator("canvas").waitFor({ state: "attached" });
+    const webgl = await page.evaluate(() =>
+      Boolean(document.createElement("canvas").getContext("webgl2")),
+    );
+    if (webgl) await page.locator("#start-session[data-glass-ready]").waitFor({ timeout: 10000 });
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await voice.hover();
+      await delay(500);
+      const bounds = await voice.boundingBox();
+      assert(
+        bounds && bounds.height >= 44 && bounds.height <= 50,
+        "Unexpected voice control height",
+      );
+      await page.screenshot({ path: `test-results/voice-${colorScheme}.png` });
+      await page.getByRole("button", { name: "Open voice settings" }).click();
+      await page.locator(".settings-panel .panel-close").waitFor();
+      assert(await voice.isHidden(), "Voice control is still accessible behind settings");
+      await delay(400);
+      await page.screenshot({ path: `test-results/settings-${colorScheme}.png` });
+      await page.locator(".settings-panel .panel-close").click();
+      await delay(300);
+    }
+    for (const panel of ["devices", "connection"]) {
+      await page.getByRole("button", { name: "Open voice settings" }).click();
+      await page.locator(`[data-open-${panel}]`).click();
+      const close = page.locator(".devices-panel:visible .panel-close");
+      await close.waitFor();
+      await delay(400);
+      const backIcon = await page
+        .locator(".devices-panel:visible .devices-panel__heading svg")
+        .boundingBox();
+      assert(backIcon && backIcon.width >= 14, "Back icon was compressed by button padding");
+      await page.screenshot({ path: `test-results/${panel}.png` });
+      await close.click();
+      await delay(300);
+    }
+    await page.locator("#report-problem").click();
+    await page.locator(".problem-report-dialog").waitFor();
+    await page.screenshot({ path: "test-results/report.png" });
+    await page.getByRole("button", { name: "Close report" }).click();
+    await writeFile(
+      "test-results/glass.json",
+      JSON.stringify({ webgl, ready: await voice.getAttribute("data-glass-ready") }),
+    );
+  }
   await browse.click();
-  await page.getByRole("menuitem", { name: "Sessions", exact: true }).click();
   const card = page.locator(`[role="option"][data-session-id="${marker}"]`);
   await card.waitFor({ state: "visible" });
   if (look) {

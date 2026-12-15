@@ -78,11 +78,6 @@ button {
   font-size: 12px;
 }
 
-.status[data-online="true"] {
-  color: var(--t3-primary-foreground);
-  background: var(--t3-primary);
-}
-
 .eyebrow {
   font-weight: 700;
   letter-spacing: 0.08em;

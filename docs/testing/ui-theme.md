@@ -2,7 +2,7 @@
 
 Overseer’s desktop and Android renderers use the T3 Chat pink palette and follow the system appearance. The light variant pairs a blush canvas with plum text. The dark variant pairs an aubergine canvas with pale text and pink actions. The blue-violet voice orb retains its identity on both.
 
-The current ambient layout is deliberately voice-first: the centered orb and one start/stop action are primary, secondary configuration lives behind Browse, and text chat occupies a draggable bottom drawer only when needed. The composer is bottom-pinned inside that drawer, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main and Android orbs are 260 px; the floating surface remains intentionally 240 px.
+The current ambient layout is deliberately voice-first: the centered orb and one start/stop action are primary, history and settings share a compact toolbar that collapses to a menu on narrow screens, and text chat occupies a draggable bottom drawer only when needed. The composer is bottom-pinned inside that drawer, and narrow desktop windows reflow controls without hiding or clipping them. The desktop main and Android orbs are 260 px; the floating surface remains intentionally 240 px.
 
 All three clients mount the same Codex-derived animated orb. Its contour is flush to the live shader/fallback geometry rather than a padded wrapper, and the shared lower shadow is a restrained 3–4 px blurred band rather than an elevated halo. Detailed visual evidence and resolved mismatches are recorded in [`design-qa.md`](../../design-qa.md).
 
