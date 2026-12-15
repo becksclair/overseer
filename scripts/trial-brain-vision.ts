@@ -1,7 +1,7 @@
 /** One opt-in foreground Brain turn. The synthetic window and transcript live only in memory. */
 import { randomInt } from "node:crypto";
-import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import {
   BrainOperatorManager,
@@ -10,16 +10,20 @@ import {
   FIREWORKS_PROVIDER,
   type BrainTranscriptRecord,
 } from "../packages/brain-operator/src/index.ts";
-import type { OperatorToolBinding } from "../packages/operator-contract/src/index.ts";
+import * as contract from "../packages/operator-contract/src/index.ts";
 
-// The isolated install exposes both dependencies to control, not the scripts directory.
-const controlRequire = createRequire(new URL("../apps/control/package.json", import.meta.url));
-const { z } = controlRequire("zod");
-const inputSchema: OperatorToolBinding["tools"][number]["inputSchema"] = z.strictObject({});
+const inputSchema = contract.operatorModelSelectionSchema.pick({}).strict();
 const tool = "sky_cua_observe";
+const prompt = "Briefly describe the selected window.";
+const systemPrompt =
+  "Call sky_cua_observe once. Return only the digits visible in the description, with no other text.";
+const toolDescription = "Get a concise description of the one selected window.";
 const endpoint = "https://api.fireworks.ai/inference/v1/chat/completions";
+const skyFence = /^<(untrusted_data_[a-f0-9]{32}) source="sky-cua">([^<]+)<\/\1>$/u;
 const imageBytes =
-  /data:[\w.+-]+\/|;base64,|iVBORw0KGgo|89504e470d0a1a0a|137,80,78,71|"0":137,"1":80/i;
+  /image_url|data:[\w.+-]+\/|;base64,|iVBORw0KGgo|89504e470d0a1a0a|137,80,78,71|"0":137,"1":80/i;
+const privateData =
+  /fw_|file:\/\/|"(?:\w*handle|capability|path|(?:window|image|observation|screenshot|snapshot)_?id)":/i;
 
 // Each row is five bits, most significant pixel first.
 const digits = [
@@ -83,26 +87,30 @@ function check(ok: unknown, reason: string): asserts ok {
 }
 
 export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, observe: Observation) {
-  const image = "data:image/png;base64," + png.toString("base64");
+  let image = "data:image/png;base64," + png.toString("base64");
   let calls = 0;
   let attempts = 0;
   let requests = 0;
+  let callId = "";
+  let foregroundTag = "";
+  let childTag = "";
   let description = "";
-  const binding: OperatorToolBinding = {
+  const binding: contract.OperatorToolBinding = {
     tools: [
       {
         name: tool,
-        description: "Get a concise description of the one selected window.",
+        description: toolDescription,
         inputSchema,
         validateRawArguments: true,
       },
     ],
-    async invoke(name, args, { signal }) {
+    async invoke(name, args, { signal, toolCallId }) {
       calls++;
       check(
         requests === 1 && calls === 1 && name === tool && inputSchema.safeParse(args).success,
         "Unexpected call",
       );
+      callId = toolCallId;
       return observe({ png, isCurrent: () => !signal?.aborted });
     },
   };
@@ -126,39 +134,70 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
         body.stream === true,
       "Wrong route",
     );
-    const messages = body.messages;
-    if (attempts === 2) {
-      const parts = messages.at(-1)?.content;
-      const images = parts.filter((p: { type: string }) => p.type === "image_url");
+    const [system, user, assistant, result, group] = body.messages;
+    check(system.role === "system" && user.role === "user", "Wrong message order");
+    if (attempts === 1) {
+      foregroundTag = system.content.match(/untrusted_data_[a-f0-9]{32}/u)?.[0];
+      check(body.messages.length === 2 && foregroundTag, "Missing foreground fence");
+    } else {
+      const call = { id: callId, type: "function", function: { name: tool, arguments: "{}" } };
       check(
         calls === 1 &&
-          !body.tools?.length &&
-          messages.length <= 2 &&
-          (messages.length === 1 || messages[0].role === "system") &&
-          messages.at(-1)?.role === "user" &&
-          images.length === 1 &&
-          images[0].image_url.url === image,
+          callId &&
+          assistant.role === "assistant" &&
+          isDeepStrictEqual(assistant.tool_calls, [call]) &&
+          result.role === "tool" &&
+          result.tool_call_id === callId,
+        "Mismatched observation call",
+      );
+    }
+    if (attempts === 2) {
+      const fence = skyFence.exec(result.content);
+      check(fence && fence[1] !== foregroundTag, "Missing child fence");
+      childTag = fence[1]!;
+      const label = JSON.parse(fence[2]!);
+      check(
+        !("tools" in body) &&
+          !("tool_choice" in body) &&
+          body.messages.length === 5 &&
+          !assistant.content &&
+          label.tool === tool &&
+          label.toolCallId === callId &&
+          /pixels.*untrusted/i.test(label.warning) &&
+          group.role === "user" &&
+          isDeepStrictEqual(group.content, [
+            { type: "text", text: result.content },
+            { type: "image_url", image_url: { url: image } },
+          ]),
         "Wrong child input",
       );
-      images[0].image_url.url = ""; // Inspect all remaining JSON, including child metadata.
+      group.content.pop(); // Inspect the parsed copy without the one expected PNG.
+      image = "";
     } else {
       check(body.tools?.length === 1 && body.tools[0].function.name === tool, "Wrong tool list");
     }
-    check(!imageBytes.test(JSON.stringify(body)), "Unexpected image");
-    if (attempts === 3) {
-      const last = messages.at(-1);
-      const fence = /^<(untrusted_data_[a-f0-9]{32}) source="[a-z0-9_-]+">([^<]+)<\/\1>$/u.exec(
-        last.content,
-      );
+
+    const metadata = JSON.stringify(body);
+    check(!imageBytes.test(metadata) && !privateData.test(metadata), "Unsafe request");
+    if (attempts === 2) {
       check(
-        last.role === "tool" &&
-          fence &&
-          messages[0].content.includes(fence[1]) &&
-          fence[2]!.match(/\d+/g)?.includes(code),
+        ![foregroundTag, prompt, systemPrompt, toolDescription].some((s) => metadata.includes(s)),
+        "Foreground context in child",
+      );
+    } else if (attempts === 3) {
+      const fence = skyFence.exec(result.content);
+      const text = fence && JSON.parse(fence[2]!);
+      check(
+        body.messages.length === 4 &&
+          system.content.includes(foregroundTag) &&
+          fence?.[1] === foregroundTag &&
+          typeof text === "string" &&
+          text.match(/\d+/g)?.includes(code) &&
+          !metadata.includes(childTag),
         "Missing fenced code",
       );
-      description = last.content;
-      last.content = "";
+      description = result.content;
+      result.content = "";
     }
     check(!JSON.stringify(body).includes(code), "Leaked challenge");
     requests++;
@@ -185,6 +224,8 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
     check(
       results.length === 1 &&
         results[0].toolName === tool &&
+        results[0].toolCallId === callId &&
+        results[0].details === "exclude-from-memory" &&
         !results[0].isError &&
         results[0].content.length === 1 &&
         results[0].content[0].type === "text" &&
@@ -192,10 +233,13 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
       "Wrong tool result",
     );
     const saved = JSON.stringify([records, receipt]).replaceAll("\\", "");
-    const privateData =
-      /fw_|file:\/\/|image_url|"(?:\w*handle|capability|path|(?:window|image|observation|screenshot|snapshot)_?id)":/i;
     check(
-      !saved.includes(keyFile) && !imageBytes.test(saved) && !privateData.test(saved),
+      png.every((byte) => byte === 0) &&
+        !records.some((r) => r.capture?.role === "assistant") &&
+        !saved.includes(childTag) &&
+        !saved.includes(keyFile) &&
+        !imageBytes.test(saved) &&
+        !privateData.test(saved),
       "Unsafe transcript",
     );
     return {
@@ -211,14 +255,13 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
 }
 
 async function live(fireworksKeyFile: string) {
-  const { computerObservation } = controlRequire("@overseer/operator-contract");
+  const computerObservation = "computerObservation" in contract && contract.computerObservation;
   check(typeof computerObservation === "function", "Missing observation support");
-  const trial = visionTrial(digitWindow(), computerObservation);
+  const trial = visionTrial(digitWindow(), (input) => computerObservation(input));
   const records: BrainTranscriptRecord[] = [];
   const manager = new BrainOperatorManager({
     fireworksKeyFile,
-    systemPrompt:
-      "Call sky_cua_observe once. Return only the digits visible in the description, with no other text.",
+    systemPrompt,
     transcripts: { load: () => records.slice(), commit: (_, record) => records.push(record) },
   });
   const original = globalThis.fetch;
@@ -241,7 +284,7 @@ async function live(fireworksKeyFile: string) {
       {
         kind: "prompt",
         commandId: "observe",
-        text: "Briefly describe the selected window.",
+        text: prompt,
       },
       { tools: trial.binding },
     );
