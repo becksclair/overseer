@@ -4664,7 +4664,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
   const directory = mkdtempSync(join(tmpdir(), "overseer-ledger-evidence-"));
   temporaryDirectories.push(directory);
   const path = join(directory, "ledger.sqlite");
-  let ledger = new Ledger(path);
+  let ledger = t3Ledger(path);
   const version = () => ledger.database.query("PRAGMA user_version").get();
   const schema = () =>
     ledger.database
