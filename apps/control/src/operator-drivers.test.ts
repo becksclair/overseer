@@ -280,15 +280,46 @@ describe("operator drivers", () => {
     ).toThrow("loopback");
   });
 
-  test("the selector is t3 by default, brain on request, and nothing else", () => {
-    expect(operatorDriverFromEnvironment({})).toBe("t3");
-    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "" })).toBe("t3");
-    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "t3" })).toBe("t3");
+  test("the selector is brain by default, t3 on request, and nothing else", () => {
+    expect(operatorDriverFromEnvironment({})).toBe("brain");
+    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "" })).toBe("brain");
     expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "brain" })).toBe("brain");
+    expect(operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: "t3" })).toBe("t3");
     for (const value of ["Brain", "pi", " t3"])
       expect(() => operatorDriverFromEnvironment({ OVERSEER_OPERATOR_DRIVER: value })).toThrow(
         "OVERSEER_OPERATOR_DRIVER must be t3 or brain",
       );
+  });
+
+  test("Fireworks High stays selected when OVERSEER_OPERATOR_DRIVER is unset", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "fireworks-default-"));
+    const key = join(directory, "api.key");
+    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+    await writeFile(key, "fw_test-only\n", { mode: 0o600 });
+    const env = { OVERSEER_BRAIN_MODEL: model, OVERSEER_FIREWORKS_KEY_FILE: key };
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = operatorDriverFromEnvironment(env);
+    const t3 = fakeT3();
+    const configured = brainFromEnvironment(env, ledger.brainTranscripts.transcripts);
+    const drivers = new OperatorDrivers(t3.manager, configured, (session, generation) =>
+      ledger.operatorGenerationDriver(session, generation),
+    );
+    try {
+      expect(ledger.operatorDriver).toBe("brain");
+      ledger.startSessionConnection("voice-fw", "openai", "desktop");
+      expect(ledger.operatorGeneration("voice-fw")?.driver).toBe("brain");
+      const thread = await drivers.create("voice-fw", 1, T3_MODEL, "full-access");
+      expect(thread.target.model).toEqual({
+        instanceId: FIREWORKS_PROVIDER,
+        model,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      expect(t3.calls).toEqual([]);
+    } finally {
+      await drivers.close();
+      ledger.close();
+      await rm(directory, { force: true, recursive: true });
+    }
   });
 });
 

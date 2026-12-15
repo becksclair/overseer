@@ -13,7 +13,7 @@ import {
   TASK_STEER_TRANSCRIPT_TAIL_LIMITS,
 } from "@overseer/protocol";
 import { Ledger, type EventDraft, type DelegationInput } from "./ledger.ts";
-import { resetBoundSession, startBoundSession } from "./test-support.ts";
+import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -76,7 +76,7 @@ function operatorBinding(
 }
 
 function createVoiceLedger() {
-  const ledger = new Ledger(":memory:");
+  const ledger = t3Ledger(":memory:");
   const epoch = startBoundSession(
     ledger,
     "voice-1",
@@ -187,6 +187,7 @@ function workerReport(reportCapability: string, overrides: Record<string, unknow
 }
 
 function startCoordinatorParent(ledger: Ledger): number {
+  ledger.operatorDriver = "t3";
   const epoch = startBoundSession(
     ledger,
     "session-1",
@@ -287,7 +288,7 @@ describe("SQLite ledger", () => {
   });
 
   test("captures an idempotent bounded same-epoch context snapshot", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -363,7 +364,7 @@ describe("SQLite ledger", () => {
 
   test("restores byte-identical snapshots after restart and fences stale connections", () => {
     const path = databasePath();
-    const ledger = new Ledger(path);
+    const ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -383,7 +384,7 @@ describe("SQLite ledger", () => {
     const serialized = JSON.stringify(captured);
     ledger.close();
 
-    const reopened = new Ledger(path);
+    const reopened = t3Ledger(path);
     expect(JSON.stringify(reopened.restoreContextSnapshot(snapshotRequest(epoch)))).toBe(
       serialized,
     );
@@ -395,7 +396,7 @@ describe("SQLite ledger", () => {
   });
 
   test("Reset creates a hard snapshot boundary and fences the prior epoch", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -442,7 +443,7 @@ describe("SQLite ledger", () => {
   });
 
   test("applies deterministic item and UTF-8 limits without leaking excluded events", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -485,7 +486,7 @@ describe("SQLite ledger", () => {
   });
 
   test("projects failed and cancelled tasks without their unsafe payload text", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -534,7 +535,7 @@ describe("SQLite ledger", () => {
 
   test("migrates an active Reset generation at a conservative snapshot cutover", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -562,7 +563,7 @@ describe("SQLite ledger", () => {
     `);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     ledger.appendEvent("session-1", epoch, {
       eventId: "after-v9-cutover",
       source: "desktop",
@@ -580,14 +581,14 @@ describe("SQLite ledger", () => {
     ]);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.restoreContextSnapshot(request)).toEqual(snapshot);
     ledger.close();
   });
 
   test("materializes a bounded immutable TaskSteer transcript tail at commit", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -664,13 +665,13 @@ describe("SQLite ledger", () => {
     expect(ledger.recoverTaskDispatches()[0]?.transcriptTail).toEqual(first.transcriptTail);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.recoverTaskDispatches()[0]?.transcriptTail).toEqual(first.transcriptTail);
     ledger.close();
   });
 
   test("fences requested TaskSteer tails to the active Reset context", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -708,7 +709,7 @@ describe("SQLite ledger", () => {
 
   test("distinguishes omitted, empty, and unavailable TaskSteer tails atomically", () => {
     const omittedPath = databasePath();
-    let omitted = new Ledger(omittedPath);
+    let omitted = t3Ledger(omittedPath);
     const omittedEpoch = startBoundSession(
       omitted,
       "session-1",
@@ -720,7 +721,7 @@ describe("SQLite ledger", () => {
     expect(omitted.recoverTaskDispatches()[0]?.transcriptTail).toBeUndefined();
     omitted.database.exec("PRAGMA user_version = 10");
     omitted.close();
-    omitted = new Ledger(omittedPath);
+    omitted = t3Ledger(omittedPath);
     expect(omitted.recoverTaskDispatches()[0]?.transcriptTail).toBeUndefined();
     expect(
       omitted.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
@@ -728,7 +729,7 @@ describe("SQLite ledger", () => {
     ).toBe(54);
     omitted.close();
 
-    const empty = new Ledger(":memory:");
+    const empty = t3Ledger(":memory:");
     const emptyEpoch = startBoundSession(
       empty,
       "session-1",
@@ -742,7 +743,7 @@ describe("SQLite ledger", () => {
     expect(empty.recoverTaskDispatches()[0]?.transcriptTail?.items).toEqual([]);
     empty.close();
 
-    const unavailable = new Ledger(":memory:");
+    const unavailable = t3Ledger(":memory:");
     const unavailableEpoch = startBoundSession(
       unavailable,
       "session-1",
@@ -767,7 +768,7 @@ describe("SQLite ledger", () => {
   });
 
   test("persists validated defaults and per-session settings with revision fencing", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     expect(ledger.defaultSettings()).toEqual({ revision: 1, settings: DEFAULT_VOICE_SETTINGS });
     const updatedDefaults = ledger.updateDefaultSettings(1, {
       ...DEFAULT_VOICE_SETTINGS,
@@ -812,7 +813,7 @@ describe("SQLite ledger", () => {
 
   test("migrates v7 sessions to explicit snapshots on the current voice model", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     startBoundSession(
       ledger,
       "legacy-voice",
@@ -827,7 +828,7 @@ describe("SQLite ledger", () => {
     `);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.defaultSettings().settings.realtime.model).toBe("gpt-live-1.1");
     expect(ledger.sessionSettings("legacy-voice")).toMatchObject({
       state: "applied",
@@ -841,7 +842,7 @@ describe("SQLite ledger", () => {
 
   test("moves stored Realtime voice models to GPT-Live", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     startBoundSession(
       ledger,
       "realtime-voice",
@@ -862,7 +863,7 @@ describe("SQLite ledger", () => {
     ledger.database.exec("PRAGMA user_version = 25");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.defaultSettings().settings).toEqual(DEFAULT_VOICE_SETTINGS);
     expect(ledger.sessionSettings("realtime-voice")).toMatchObject({
       desired: DEFAULT_VOICE_SETTINGS,
@@ -873,7 +874,7 @@ describe("SQLite ledger", () => {
 
   test("opens a v26 ledger whose stored settings carry the removed Realtime audio settings", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     startBoundSession(
       ledger,
       "v26-voice",
@@ -917,7 +918,7 @@ describe("SQLite ledger", () => {
     ledger.database.exec("PRAGMA user_version = 26");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     const expected = {
       schema_version: 3,
       persona_id: "sky",
@@ -953,7 +954,7 @@ describe("SQLite ledger", () => {
 
   test("migrates v2 OpenCode thinking-effort settings to the T3 operator selection", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     startBoundSession(
       ledger,
       "v2-voice",
@@ -985,7 +986,7 @@ describe("SQLite ledger", () => {
     ledger.database.exec("PRAGMA user_version = 24");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     const expected = {
       ...DEFAULT_VOICE_SETTINGS.operator,
       options: [
@@ -1214,7 +1215,7 @@ describe("SQLite ledger", () => {
   });
 
   test("blocks Reset separately for active coordinator child work and pending report delivery", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startCoordinatorParent(ledger);
     const issued = ledger.issueCoordinatorWorkerTask(coordinatorWorkerIssue());
     expect(() =>
@@ -1695,7 +1696,7 @@ describe("SQLite ledger", () => {
 
   test("recovers byte-equivalently, fences automatic re-entry after Reset, and permits exact retrieval", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startCoordinatorParent(ledger);
     const terminal = ledger.appendTaskEvent("command-1", {
       eventId: "restart-terminal",
@@ -1710,7 +1711,7 @@ describe("SQLite ledger", () => {
     const serialized = JSON.stringify(created);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(JSON.stringify(ledger.lateOutcomeCandidate("candidate-1"))).toBe(serialized);
     expect(
       resetBoundSession(
@@ -1748,7 +1749,7 @@ describe("SQLite ledger", () => {
     });
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.lateOutcomeCandidate("candidate-1")).toMatchObject({
       state: "explicitly_retrieved",
       claimedAt: expect.any(String),
@@ -1876,7 +1877,7 @@ describe("SQLite ledger", () => {
 
   test("durably records terminal delegation callbacks with exact tuple CAS", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -1953,13 +1954,13 @@ describe("SQLite ledger", () => {
         ?.callbackState,
     ).toBe("sent");
     ledger.close();
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.delegationForTask("session-1", "task-1")?.callbackState).toBe("sent");
     ledger.close();
   });
 
   test("rejects mismatched and duplicate delegation mappings atomically", () => {
-    const unbound = new Ledger(":memory:");
+    const unbound = t3Ledger(":memory:");
     const unboundEpoch = unbound.beginConnection("session-unbound", "openai", "desktop");
     expect(() =>
       unbound.commitCommand(
@@ -1994,7 +1995,7 @@ describe("SQLite ledger", () => {
     ).toBe(0);
     unbound.close();
 
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -2053,7 +2054,7 @@ describe("SQLite ledger", () => {
 
   test("durably coalesces a payload-free bounded voice update projection", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -2143,7 +2144,7 @@ describe("SQLite ledger", () => {
     expect(ledger.voiceUpdateProjection(request)).toEqual(first);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.voiceUpdateProjection(request)).toEqual(first);
     const nextEpoch = ledger.resumeSessionConnection("session-1", "openai", "desktop");
     expect(() => ledger.voiceUpdateProjection(request)).toThrow("Stale connection epoch");
@@ -2174,7 +2175,7 @@ describe("SQLite ledger", () => {
 
   test("does not infer voice projections for pre-cutover delegations", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -2197,7 +2198,7 @@ describe("SQLite ledger", () => {
     `);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(() =>
       ledger.voiceUpdateProjection({
         voiceSessionId: "session-1",
@@ -2218,7 +2219,7 @@ describe("SQLite ledger", () => {
   });
 
   test("creates exclusive operator bindings and resumes only recorded sessions", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const firstEpoch = startBoundSession(
       ledger,
       "voice-1",
@@ -2272,7 +2273,7 @@ describe("SQLite ledger", () => {
   });
 
   test("catalogs active generations and recoverable deletion state without backend identities", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const firstEpoch = startBoundSession(
       ledger,
       "voice-1",
@@ -2366,7 +2367,7 @@ describe("SQLite ledger", () => {
   });
 
   test("only the owning Android library includes the current generation's task title and state", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "phone",
@@ -2412,7 +2413,7 @@ describe("SQLite ledger", () => {
   });
 
   test("a new command reusing a cancelled task ID does not inherit its question", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     try {
       const epoch = startBoundSession(
         ledger,
@@ -2459,7 +2460,7 @@ describe("SQLite ledger", () => {
   test.each(["failed", "indeterminate", "restart"] as const)(
     "Android library matches the pending request after an approval reply marked %s",
     (outcome) => {
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger(":memory:");
       try {
         const epoch = startBoundSession(
           ledger,
@@ -2547,7 +2548,7 @@ describe("SQLite ledger", () => {
   });
 
   test("pages through a persisted session ID longer than the cursor boundary", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const oversizedSessionId = `session-${"x".repeat(1_500)}`;
     startBoundSession(
       ledger,
@@ -2578,7 +2579,7 @@ describe("SQLite ledger", () => {
 
   test("migrates v30 bindings to generations whose thread may be created later", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -2636,7 +2637,7 @@ describe("SQLite ledger", () => {
       .all();
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get()
         ?.user_version,
@@ -2678,7 +2679,7 @@ describe("SQLite ledger", () => {
   });
 
   test("a held claim that recovery quarantines is reported as started, so it no longer waits", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = ledger.startSessionConnection("session-1", "openai", "android");
     expect(ledger.bindOperatorThread(operatorBinding("session-1", "opencode-1"))).toBe(true);
     ledger.commitCommand(
@@ -2787,7 +2788,7 @@ describe("SQLite ledger", () => {
 
   test("Reset starts a generation with no thread, which its first use binds once", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -2797,7 +2798,7 @@ describe("SQLite ledger", () => {
     );
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.operatorBinding("voice-1")).toEqual(operatorBinding("voice-1", "opencode-1"));
     const reset = resetCommand(epoch, {
       sessionId: "voice-1",
@@ -2832,7 +2833,7 @@ describe("SQLite ledger", () => {
     expect(ledger.bindOperatorThread(operatorBinding("voice-1", "another", 2, 2))).toBe(false);
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.operatorBinding("voice-1")).toEqual(
       operatorBinding("voice-1", "opencode-2", 2, 2),
     );
@@ -2847,7 +2848,7 @@ describe("SQLite ledger", () => {
   });
 
   test("a session frozen for deletion binds no thread", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
     const preview = ledger.createDeletionPreview("actor-1", {
       scope: { kind: "session", sessionId: "voice-1" },
@@ -2869,7 +2870,7 @@ describe("SQLite ledger", () => {
   });
 
   test("a thread created after a deletion preview invalidates the preview", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = ledger.startSessionConnection("voice-1", "openai", "desktop");
     const preview = ledger.createDeletionPreview("actor-1", {
       scope: { kind: "session", sessionId: "voice-1" },
@@ -2960,7 +2961,7 @@ describe("SQLite ledger", () => {
   });
 
   test("blocks Reset through terminal callback delivery and operator settling", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -3327,7 +3328,7 @@ describe("SQLite ledger", () => {
 
   test("freezes every superseded binding and resumes verified finalization after restart", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -3371,7 +3372,7 @@ describe("SQLite ledger", () => {
     );
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     const finalized = ledger.finalizeDeletion(prepared.operation.deletionOperationId);
     expect(finalized.outcome.deletion).toMatchObject({
       state: "finalized",
@@ -3416,7 +3417,7 @@ describe("SQLite ledger", () => {
   });
 
   test("binds confirmation to actor, scope, snapshot, expiry, single use, and exact retries", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -3476,7 +3477,7 @@ describe("SQLite ledger", () => {
   });
 
   test("preserves failed and indeterminate operations until every target verifies absent", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "voice-1",
@@ -3515,7 +3516,7 @@ describe("SQLite ledger", () => {
   });
 
   test("scopes Android delete-all snapshots and retries to the owning device", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "android-a-1",
@@ -3643,7 +3644,7 @@ describe("SQLite ledger", () => {
   });
 
   test("exposes and enforces outstanding-work blocking for an owning Android device", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "android-owned",
@@ -3686,7 +3687,7 @@ describe("SQLite ledger", () => {
   });
 
   test("delete-all freezes new sessions and reports content-free partial progress", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "voice-a",
@@ -3976,7 +3977,7 @@ describe("SQLite ledger", () => {
   });
 
   test("persists one idempotent same-delegation steer without creating a task lifecycle", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4041,7 +4042,7 @@ describe("SQLite ledger", () => {
   });
 
   test("fails closed for stale, mismatched, duplicate-provider, and terminal steering", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4103,7 +4104,7 @@ describe("SQLite ledger", () => {
   });
 
   test("marks an in-flight steer indeterminate on recovery and refuses a second claim", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4144,7 +4145,7 @@ describe("SQLite ledger", () => {
 
   test("persists fenced owning-client deliveries and only local receipt state", () => {
     const path = databasePath();
-    const ledger = new Ledger(path);
+    const ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4181,7 +4182,7 @@ describe("SQLite ledger", () => {
     ).toMatchObject({ acknowledgedThroughCursor: 1, throughCursor: 1, deliveries: [] });
     ledger.close();
 
-    const recovered = new Ledger(path);
+    const recovered = t3Ledger(path);
     expect(recovered.enqueueClientDelivery(request)).toMatchObject({
       duplicate: true,
       delivery: { cursor: 1 },
@@ -4289,7 +4290,7 @@ describe("SQLite ledger", () => {
   });
 
   test("rejects cross-owner, stale generation, context, connection, and invalid receipt fences", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4332,7 +4333,7 @@ describe("SQLite ledger", () => {
   });
 
   test("bounds unacknowledged owning-client deliveries per connection", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "session-1",
@@ -4358,7 +4359,7 @@ describe("SQLite ledger", () => {
   });
 
   test("binds Android deliveries to the session's enrolled-device identity", () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger(":memory:");
     const epoch = startBoundSession(
       ledger,
       "android-session",
@@ -4441,7 +4442,7 @@ describe("SQLite ledger", () => {
 
   test("migrates schema 21 sessions and materialized V2 settings to Base", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     startBoundSession(ledger, "legacy-persona", "openai", "desktop", {
       voiceSessionId: "legacy-persona",
       threadGeneration: 1,
@@ -4469,7 +4470,7 @@ describe("SQLite ledger", () => {
     ledger.database.exec("DROP TABLE session_persona_snapshots; PRAGMA user_version = 21");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.defaultSettings()).toMatchObject({
       revision: 6,
       settings: { persona_id: "sky", schema_version: 3 },
@@ -4500,7 +4501,7 @@ describe("SQLite ledger", () => {
     const path = databasePath();
     const bundled = loadBundledPersonas();
     const baseSettings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
-    const ledger = new Ledger(path, baseSettings, bundled);
+    const ledger = t3Ledger(path, baseSettings, bundled);
     startBoundSession(
       ledger,
       "hash-conflict",
@@ -4523,15 +4524,13 @@ describe("SQLite ledger", () => {
     const base = bundled.get("base");
     const conflicting = { ...base, hashes: { ...base.hashes, package: "f".repeat(64) } };
     const registry = new PersonaRegistry([conflicting, bundled.get("sky")]);
-    expect(() => new Ledger(path, baseSettings, registry)).toThrow(
-      "changed without a revision bump",
-    );
+    expect(() => t3Ledger(path, baseSettings, registry)).toThrow("changed without a revision bump");
   });
 
   test("fails startup when the frozen Base revision 1 hash conflicts", () => {
     const path = databasePath();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
-    const ledger = new Ledger(path, settings);
+    const ledger = t3Ledger(path, settings);
     startBoundSession(
       ledger,
       "legacy-hash-conflict",
@@ -4546,14 +4545,14 @@ describe("SQLite ledger", () => {
       )
       .run("f".repeat(64), "legacy-hash-conflict");
     ledger.close();
-    expect(() => new Ledger(path, settings)).toThrow("changed without a revision bump");
+    expect(() => t3Ledger(path, settings)).toThrow("changed without a revision bump");
   });
 
   test("keeps frozen Base revision 1 snapshots while new sessions adopt revision 4", () => {
     const path = databasePath();
     const bundled = loadBundledPersonas();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
-    let ledger = new Ledger(
+    let ledger = t3Ledger(
       path,
       settings,
       new PersonaRegistry([legacyBaseV1Snapshot(), bundled.get("sky")]),
@@ -4579,7 +4578,7 @@ describe("SQLite ledger", () => {
     const oldSnapshot = ledger.personaSnapshot("persona-old");
     ledger.close();
 
-    ledger = new Ledger(path, settings, bundled);
+    ledger = t3Ledger(path, settings, bundled);
     startBoundSession(
       ledger,
       "persona-new",
@@ -4608,7 +4607,7 @@ describe("SQLite ledger", () => {
 
   test("resumes and Resets a stored Sky revision 2 snapshot byte-identically", () => {
     const path = databasePath();
-    let ledger = new Ledger(path);
+    let ledger = t3Ledger(path);
     const epoch = startBoundSession(
       ledger,
       "sky-r2",
@@ -4642,7 +4641,7 @@ describe("SQLite ledger", () => {
       .run(legacy.hashes.package, JSON.stringify(legacy), "sky-r2");
     ledger.close();
 
-    ledger = new Ledger(path);
+    ledger = t3Ledger(path);
     expect(ledger.personaSnapshot("sky-r2")).toEqual(legacy);
     const resumedEpoch = ledger.resumeSessionConnection("sky-r2", "openai", "desktop");
     resetBoundSession(

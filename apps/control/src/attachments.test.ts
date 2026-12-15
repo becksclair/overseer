@@ -31,6 +31,7 @@ function setup(threadId = "operator-1") {
   const root = mkdtempSync(join(tmpdir(), "overseer-attachments-test-"));
   roots.push(root);
   const ledger = new Ledger(join(root, "ledger.sqlite"));
+  ledger.operatorDriver = "t3";
   const epoch = startBoundSession(
     ledger,
     "session-1",

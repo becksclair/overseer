@@ -27,17 +27,24 @@ export type LearningPaths = {
  * and task paths. Returns its source ref.
  */
 export function seedEvidence(ledger: Ledger): string {
-  const epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", {
-    voiceSessionId: "voice-1",
-    threadGeneration: 1,
-    contextEpoch: 1,
-    opencodeSessionId: "t3-thread",
-    directory: "t3-project",
-    agent: "t3",
-    providerId: "codex",
-    modelId: "gpt-5.6-terra",
-    variant: "[]",
-  });
+  const previousDriver = ledger.operatorDriver;
+  ledger.operatorDriver = "t3";
+  let epoch: number;
+  try {
+    epoch = startBoundSession(ledger, "voice-1", "openai", "desktop", {
+      voiceSessionId: "voice-1",
+      threadGeneration: 1,
+      contextEpoch: 1,
+      opencodeSessionId: "t3-thread",
+      directory: "t3-project",
+      agent: "t3",
+      providerId: "codex",
+      modelId: "gpt-5.6-terra",
+      variant: "[]",
+    });
+  } finally {
+    ledger.operatorDriver = previousDriver;
+  }
   ledger.commitCommand({
     protocolVersion: 1,
     sessionId: "voice-1",

@@ -157,6 +157,7 @@ const rows = (ledger: Ledger, table: string) =>
 describe("schema 39", () => {
   test("a populated schema 38 ledger upgrades its T3 generations, bound or not, to T3", () => {
     const { ledger, path } = ledgerWithSession();
+    ledger.operatorDriver = "t3";
     // voice-1 has an unbound generation; voice-2 a bound one that was Reset to an unbound one.
     startBoundSession(ledger, "voice-2", "openai", "desktop", {
       voiceSessionId: "voice-2",
@@ -201,24 +202,45 @@ describe("schema 39", () => {
       threadGeneration: 2,
       driver: "t3",
     });
+    // New generations on the upgraded ledger default to brain while existing T3 generations stay pinned.
+    upgraded.startSessionConnection("voice-new", "openai", "desktop");
+    expect(upgraded.operatorGeneration("voice-new")?.driver).toBe("brain");
+    expect(upgraded.operatorGeneration("voice-1")?.driver).toBe("t3");
     expect(upgraded.database.query("PRAGMA integrity_check").get()).toEqual({
       integrity_check: "ok",
     });
     upgraded.close();
   });
 
-  test("the driver column admits only t3 and brain, and a brain binding needs a brain generation", () => {
+  test("the driver column admits only t3 and brain, and bindings must match the generation's driver", () => {
     const { ledger } = ledgerWithSession();
     expect(() => ledger.database.exec("UPDATE operator_thread_bindings SET driver = 'pi'")).toThrow(
       "CHECK constraint failed",
     );
-    // voice-1's generation is T3's, so a brain thread cannot bind to it.
+    // voice-1 defaults to brain, so a T3 thread cannot bind to it.
+    expect(ledger.operatorGeneration("voice-1")?.driver).toBe("brain");
     expect(
       ledger.bindOperatorThread({
         voiceSessionId: "voice-1",
         threadGeneration: 1,
         contextEpoch: 1,
-        opencodeSessionId: "voice-1/1",
+        opencodeSessionId: "t3-thread",
+        directory: "t3-project",
+        agent: "t3",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+      }),
+    ).toBe(false);
+    // voice-t3's generation is T3's, so a brain thread cannot bind to it.
+    ledger.operatorDriver = "t3";
+    ledger.startSessionConnection("voice-t3", "openai", "desktop");
+    expect(
+      ledger.bindOperatorThread({
+        voiceSessionId: "voice-t3",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "voice-t3/1",
         directory: "overseer:brain",
         agent: "brain",
         providerId: "openai-codex",

@@ -55,6 +55,7 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
 
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,
@@ -248,6 +249,7 @@ describe("Phase 2: Explicit Snapshot-to-T3 handoff and T3 thread co-presence", (
 
     const snapshots = new SnapshotStore({ maxPerSession: 3 });
     const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
     const runtime = await createOperatorRuntime({
       port: 0,
       ledger,

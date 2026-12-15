@@ -345,7 +345,7 @@ async function startDaemon(
     });
   if (codingWorkers) void codingWorkers.start();
   else releaseCodingWorkers(ledger);
-  // T3 stays the default. New generations are pinned to the selected driver; the brain runs only
+  // Brain is the default. New generations are pinned to the selected driver; the brain runs only
   // when the daemon also has its credential.
   ledger.operatorDriver = operatorDriver;
   const brain = brainFromEnvironment(

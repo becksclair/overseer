@@ -86,6 +86,7 @@ test("the session voice read is offered only through its own binding, for an act
     ).toEqual(unavailable);
 
     // A session from before persona snapshots keeps the Base voices its migration froze.
+    ledger.operatorDriver = "t3";
     const epoch = startBoundSession(ledger, "legacy", "gemini", "desktop", {
       voiceSessionId: "legacy",
       threadGeneration: 1,

@@ -8,6 +8,8 @@ const token = process.env.OVERSEER_CONTROL_TOKEN;
 if (!database || !marker || !token) throw new Error("Missing QA ledger, marker or fixture token");
 const ledger = new Ledger(database);
 const permissions = process.argv.includes("--permissions");
+// Chat attachments are supported only on T3 generations; other QA modes keep the Brain default.
+if (process.argv.includes("--attachments")) ledger.operatorDriver = "t3";
 let active: DaemonToolScope | undefined;
 const effects: string[] = [];
 const codingWorkers = permissions
@@ -33,10 +35,7 @@ const codingWorkers = permissions
       },
     })
   : undefined;
-if (codingWorkers) {
-  ledger.operatorDriver = "brain";
-  await codingWorkers.start();
-}
+if (codingWorkers) await codingWorkers.start();
 if (process.argv.includes("--glass")) {
   for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
 }

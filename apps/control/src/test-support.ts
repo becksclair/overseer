@@ -1,6 +1,16 @@
 import { expect, jest } from "bun:test";
 import type { Provider, SessionOwner, VoiceSettings } from "@overseer/protocol";
-import type { Ledger, OperatorBinding } from "./ledger.ts";
+import { Ledger, type OperatorBinding } from "./ledger.ts";
+
+/** Opens a ledger pinned to T3 for tests that exercise T3-specific bindings or flows. */
+export function t3Ledger(
+  path = ":memory:",
+  ...args: ConstructorParameters<typeof Ledger> extends [string, ...infer Rest] ? Rest : never
+): Ledger {
+  const ledger = new Ledger(path, ...args);
+  ledger.operatorDriver = "t3";
+  return ledger;
+}
 
 /** Start a session whose operator thread already exists, as it does after its first use. */
 export function startBoundSession(

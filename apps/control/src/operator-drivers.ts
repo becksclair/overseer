@@ -77,13 +77,13 @@ export function brainForegroundPrompt(persona: PersonaSnapshot, rule?: string): 
 }
 
 /**
- * `OVERSEER_OPERATOR_DRIVER` chooses the driver for generations created from now on: `t3` (the
- * default when unset) or `brain`. Existing generations keep the driver they were created on.
+ * `OVERSEER_OPERATOR_DRIVER` chooses the driver for generations created from now on: `brain` (the
+ * default when unset) or `t3`. Existing generations keep the driver they were created on.
  */
 export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): OperatorDriver {
   const value = environment.OVERSEER_OPERATOR_DRIVER;
-  if (value === undefined || value === "" || value === "t3") return "t3";
-  if (value === "brain") return "brain";
+  if (value === undefined || value === "" || value === "brain") return "brain";
+  if (value === "t3") return "t3";
   throw new Error(`OVERSEER_OPERATOR_DRIVER must be t3 or brain, not ${JSON.stringify(value)}`);
 }
 
@@ -237,8 +237,8 @@ export type GenerationDriver = (
 /**
  * Routes each generation to the driver it was pinned to when it was created; threads that belong
  * to no session generation, such as the background lane, run on T3. Once bound, a target's project
- * says which driver it is on. T3 remains the default: the brain is opt-in, and it sends nothing
- * unless the daemon was given a brain credential.
+ * says which driver it is on. Brain is the default for new generations and Reset, and it sends
+ * nothing unless the daemon was given a brain credential.
  */
 export class OperatorDrivers implements OperatorManagerContract {
   readonly #t3: OperatorManagerContract;

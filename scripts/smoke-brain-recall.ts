@@ -43,7 +43,6 @@ export async function startBrainRecall(home: string, cleanup: DisposableStack) {
   cleanup.defer(memory.stop);
   return {
     environment: {
-      OVERSEER_OPERATOR_DRIVER: "brain",
       OVERSEER_BRAIN_CREDENTIALS: credentials,
       OVERSEER_BRAIN_BASE_URL: codex.baseUrl,
       ...memory.environment,

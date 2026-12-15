@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { createControlService } from "./service.ts";
 import { Ledger } from "./ledger.ts";
-import { resetBoundSession, startBoundSession } from "./test-support.ts";
+import { resetBoundSession, startBoundSession, t3Ledger } from "./test-support.ts";
 import {
   DEFAULT_VOICE_SETTINGS,
   defaultSettingsRecordSchema,
@@ -306,7 +306,7 @@ describe("control service", () => {
   geminiTest(
     "issues Gemini tokens only to the owning device's current Gemini session",
     async () => {
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger();
       const deviceA = "5194aab1-84a4-4b2e-88e4-ff525df139dd";
       const deviceB = "2e3c936d-73b1-4f76-9570-6a807a0b983f";
       const credentialA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -397,7 +397,7 @@ describe("control service", () => {
   );
 
   test("keeps composer model changes on the device's own session", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const owner = crypto.randomUUID();
     enrollTestDevice(ledger, owner, "a".repeat(43), "Phone");
     startBoundSession(
@@ -441,7 +441,7 @@ describe("control service", () => {
   });
 
   test("serves one validated settings contract with revision and session fencing", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     startBoundSession(ledger, "settings-session", "openai", "desktop", {
       voiceSessionId: "settings-session",
       threadGeneration: 1,
@@ -501,12 +501,12 @@ describe("control service", () => {
         voiceSessionId: "driver-session",
         threadGeneration: 1,
         contextEpoch: 1,
-        opencodeSessionId: "opencode-driver",
-        directory: "/project",
-        agent: "overseer",
-        providerId: "openai",
-        modelId: "gpt-5.6-terra",
-        variant: "low",
+        opencodeSessionId: "driver-session/1",
+        directory: "overseer:brain",
+        agent: "brain",
+        providerId: "openai-codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
       });
       const service = createControlService({
         ledger,
@@ -536,8 +536,8 @@ describe("control service", () => {
         expect(await initial.json()).toEqual({
           revision: 1,
           override: null,
-          environment: "t3",
-          effective: "t3",
+          environment: "brain",
+          effective: "brain",
           brain_credentials_configured: brainCredentialsConfigured,
         });
 
@@ -598,7 +598,7 @@ describe("control service", () => {
         expect(await (await put({ expectedRevision: 2, driver: null })).json()).toMatchObject({
           revision: 3,
           override: null,
-          effective: "t3",
+          effective: "brain",
         });
       } finally {
         await service.close();
@@ -1140,7 +1140,7 @@ describe("control service", () => {
   test.each(["android", "desktop"] as const)(
     "delivers MCP actions only to the current capable %s owner",
     async (owner) => {
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger();
       const deviceId = crypto.randomUUID();
       const key = "test phone operator key";
       const sessionId = "phone-test";
@@ -1419,7 +1419,7 @@ describe("control service", () => {
   );
 
   test("a delayed resume does not cancel a newer connection’s pending action", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const sessionId = "delayed-resume";
     const binding = sessionBinding(sessionId);
     startBoundSession(ledger, sessionId, "openai", "desktop", binding);
@@ -1482,7 +1482,7 @@ describe("control service", () => {
   });
 
   test("allows an enrolled Android owner to upload and replay media while rejecting another device", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const owner = "0f6f2a8e-5d1c-4f3b-9a7e-2c4d6b8a1e3f";
     enrollTestDevice(ledger, owner, "c".repeat(43), "Phone");
     const service = createControlService({
@@ -1564,7 +1564,7 @@ describe("control service", () => {
   });
 
   test("binds deletion preview and execution to the authenticated websocket client", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
@@ -1665,7 +1665,7 @@ describe("control service", () => {
   });
 
   test("surfaces and resumes a recoverable deletion operation for the same actor", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const epoch = startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
@@ -1750,7 +1750,7 @@ describe("control service", () => {
   });
 
   test("keeps Android indeterminate deletion visible and retries only for its device", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const epoch = startBoundSession(
       ledger,
       "android-a",
@@ -1848,7 +1848,7 @@ describe("control service", () => {
   });
 
   test("delivers only to the authenticated owning client and records local receipts", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     startBoundSession(
       ledger,
       "delivery-session",
@@ -1961,7 +1961,7 @@ describe("control service", () => {
   });
 
   test("atomically retrieves and reconnects one late result for the same desktop owner", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const initialEpoch = startBoundSession(
       ledger,
       "session-1",
@@ -2106,7 +2106,7 @@ describe("control service", () => {
   });
 
   test("does not publish current raw events to a replaced connection epoch", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     startBoundSession(
       ledger,
       "epoch-fenced-events",
@@ -2178,7 +2178,7 @@ describe("control service", () => {
     ];
     // The Android/Gemini owner runs only with OVERSEER_ENABLE_GEMINI=1.
     for (const scenario of scenarios.filter((entry) => GEMINI || entry.provider !== "gemini")) {
-      const ledger = new Ledger(":memory:");
+      const ledger = t3Ledger();
       if (scenario.deviceId && scenario.credential)
         enrollTestDevice(ledger, scenario.deviceId, scenario.credential, "Status device");
       startBoundSession(
@@ -2524,7 +2524,7 @@ describe("control service", () => {
   });
 
   test("an invalid Android replay cursor leaves the current connection and call intact", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const deviceId = "phone";
     const sessionId = "gemini-session";
     const epoch = startBoundSession(
@@ -2585,7 +2585,7 @@ describe("control service", () => {
   });
 
   test("Android resume supplies only the still-actionable prompt even after its replay cursor", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const id = "session-1";
     const device = "prompt-device";
     let epoch = startBoundSession(
@@ -2786,7 +2786,7 @@ describe("control service", () => {
   });
 
   test("fences Android lifecycle mutations to the owning device", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     startBoundSession(
       ledger,
       "android-a",
@@ -2984,7 +2984,7 @@ describe("control service", () => {
   });
 
   test("keeps the durable Reset result authoritative if cache publication fails", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const resetJobs: string[] = [];
     startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
@@ -3053,7 +3053,7 @@ describe("control service", () => {
   });
 
   test("serves bounded keyset pages, strict cursor errors, status, and scoped exact lookup", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     for (const sessionId of ["tie-a", "tie-b", "tie-c"])
       startBoundSession(ledger, sessionId, "openai", "desktop", sessionBinding(sessionId));
     startBoundSession(
@@ -3167,7 +3167,7 @@ describe("control service", () => {
   });
 
   test("accepts canonical cursors for long persisted session IDs", async () => {
-    const ledger = new Ledger(":memory:");
+    const ledger = t3Ledger();
     const oversizedSessionId = `session-${"x".repeat(1_500)}`;
     startBoundSession(
       ledger,

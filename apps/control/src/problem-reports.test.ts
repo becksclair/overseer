@@ -7,6 +7,7 @@ import { startBoundSession } from "./test-support.ts";
 
 test("report retries send the original conversation once and return its receipt after restart", async () => {
   const ledger = new Ledger(":memory:");
+  ledger.operatorDriver = "t3";
   const epoch = startBoundSession(ledger, "session", "openai", "desktop", {
     voiceSessionId: "session",
     threadGeneration: 1,

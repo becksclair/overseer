@@ -5,8 +5,8 @@ import { type DriverView, ENVIRONMENT_DRIVER, operatorDriverForm } from "./opera
 const setting = (overrides: Partial<OperatorDriverSetting> = {}): OperatorDriverSetting => ({
   revision: 1,
   override: null,
-  environment: "t3",
-  effective: "t3",
+  environment: "brain",
+  effective: "brain",
   brain_credentials_configured: true,
   ...overrides,
 });
@@ -51,18 +51,32 @@ describe("operator driver form", () => {
     expect(notes.at(-1)).toContain("Brain · Fireworks");
   });
   test("shows the environment as a real choice and saves it as a clear", async () => {
-    const daemon = { current: setting({ revision: 3, override: "t3" }) };
-    const { form, puts, views } = harness(daemon);
+    const daemon = { current: setting({ revision: 3, override: "t3", effective: "t3" }) };
+    const { form, puts, views, notes } = harness(daemon);
     await form.load();
     expect(views.at(-1)?.selected).toBe("t3");
     expect(views.at(-1)?.choices[0]).toEqual({
       value: ENVIRONMENT_DRIVER,
-      label: "Environment (T3 Code)",
+      label: "Environment (Brain)",
       disabled: false,
     });
     await form.save(ENVIRONMENT_DRIVER);
     expect(puts).toEqual([{ expectedRevision: 3, driver: null }]);
     expect(views.at(-1)?.selected).toBe(ENVIRONMENT_DRIVER);
+    expect(notes.at(-1)).toContain("Brain");
+  });
+
+  test("shows an explicit T3 environment choice when configured", async () => {
+    const { form, views } = harness({
+      current: setting({ environment: "t3", effective: "t3" }),
+    });
+    await form.load();
+    expect(views.at(-1)?.selected).toBe(ENVIRONMENT_DRIVER);
+    expect(views.at(-1)?.choices[0]).toEqual({
+      value: ENVIRONMENT_DRIVER,
+      label: "Environment (T3 Code)",
+      disabled: false,
+    });
   });
 
   test("a conflict shows the newer choice once and the next save uses its revision", async () => {

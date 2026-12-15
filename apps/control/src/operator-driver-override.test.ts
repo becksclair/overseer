@@ -43,6 +43,35 @@ const rows = (ledger: Ledger, table: string) =>
   ledger.database.query(`SELECT * FROM ${table} ORDER BY 1`).all();
 
 describe("operator driver override", () => {
+  test("defaults to brain for new generations and Reset while honoring an explicit T3 override", () => {
+    const ledger = new Ledger(":memory:");
+    try {
+      expect(ledger.operatorDriver).toBe("brain");
+      expect(ledger.operatorDriverOverride()).toEqual({ revision: 1, driver: null });
+      const epoch = ledger.startSessionConnection("voice-default", "openai", "desktop");
+      expect(ledger.operatorGeneration("voice-default")?.driver).toBe("brain");
+
+      ledger.commitSessionReset(reset("voice-default", epoch, 1));
+      expect(ledger.operatorGeneration("voice-default")).toMatchObject({
+        threadGeneration: 2,
+        driver: "brain",
+      });
+
+      ledger.setOperatorDriverOverride(1, "t3");
+      ledger.startSessionConnection("voice-t3", "openai", "desktop");
+      expect(ledger.operatorGeneration("voice-t3")?.driver).toBe("t3");
+      expect(ledger.operatorGenerationDriver("voice-default", 2)).toBe("brain");
+
+      ledger.commitSessionReset(reset("voice-default", epoch, 2));
+      expect(ledger.operatorGeneration("voice-default")).toMatchObject({
+        threadGeneration: 3,
+        driver: "t3",
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   test("pins the override at session start and Reset, and leaves created generations alone", () => {
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";

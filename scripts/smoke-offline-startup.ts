@@ -1,8 +1,8 @@
 /**
  * Check that overseerd starts and serves with no T3 Code credential, both compiled the way the
  * Mac app ships it and from source: /health, and a voice session started and resumed over the
- * control socket. A second isolated start selects the Brain and checks a Hindsight recall over
- * loopback, cancelling the task after the result reaches the model fixture.
+ * control socket. A second isolated start uses the default Brain driver and checks a Hindsight
+ * recall over loopback, cancelling the task after the result reaches the model fixture.
  *
  * Each run uses an empty temporary directory as its working directory and HOME, so it never
  * reads the user's ~/.overseer, a T3 credential or the repository's .env. OpenAI gets a dummy
