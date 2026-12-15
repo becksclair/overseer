@@ -248,6 +248,34 @@ describe("OpenAiLiveGateway", () => {
     },
   );
 
+  test("a short watch goodbye arriving ahead of its audio waits for the session timeline", async () => {
+    const live = harness({ callDevice: { kind: "watch" } });
+    await live.start();
+    jest.useFakeTimers();
+    try {
+      // The input has already played, but the reply is scheduled two seconds later.
+      live.push({
+        type: "session.input_transcript.delta",
+        delta: "See ya.",
+        start_ms: 9600,
+        end_ms: 10000,
+      });
+      live.push({
+        type: "session.output_transcript.delta",
+        delta: "Bye!",
+        start_ms: 12000,
+        end_ms: 12400,
+      });
+      jest.advanceTimersByTime(2400);
+      expect(live.sent.some((event) => event.type === "session.close")).toBeFalse();
+      jest.advanceTimersByTime(1000);
+      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(1);
+    } finally {
+      live.gateway.closeAll();
+      jest.useRealTimers();
+    }
+  });
+
   test("losing the sideband disarms a pending watch farewell", async () => {
     const live = harness({ callDevice: { kind: "watch" } });
     await live.start();

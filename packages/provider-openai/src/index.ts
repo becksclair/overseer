@@ -345,6 +345,7 @@ type ActiveCall = {
   closed: boolean;
   providerEnded?: boolean;
   farewell?: SpokenFarewell;
+  inputClockOrigin?: number;
   outputPlayoutUntil?: number;
   reconnectAttempt: number;
   reconnectTimer?: Timer;
@@ -1094,11 +1095,24 @@ export class OpenAiLiveGateway {
       this.setStandby(call, false, event.event_id);
     call.lastTranscriptAt = Date.now();
     if (call.farewell && call.connected) {
-      // The gateway has no speaker meter. Queue each fragment behind any audio still playing.
-      if (role === "assistant" && Number.isFinite(event.start_ms) && Number.isFinite(event.end_ms))
-        call.outputPlayoutUntil =
+      // A caller's audio has already happened when its transcript arrives. Anchor the
+      // session clock there so a short reply scheduled after a gap cannot close early.
+      if (role === "user" && Number.isFinite(event.end_ms))
+        call.inputClockOrigin = call.lastTranscriptAt - event.end_ms;
+      if (
+        role === "assistant" &&
+        Number.isFinite(event.start_ms) &&
+        Number.isFinite(event.end_ms)
+      ) {
+        // Keep the queued duration too, for late or batched transcripts.
+        const queuedUntil =
           Math.max(call.outputPlayoutUntil ?? 0, call.lastTranscriptAt) +
           Math.max(0, event.end_ms - event.start_ms);
+        call.outputPlayoutUntil = Math.max(
+          queuedUntil,
+          (call.inputClockOrigin ?? 0) + event.end_ms,
+        );
+      }
       call.farewell.hear(role, event.delta, role === "user" ? event.start_ms : event.end_ms);
     }
     // She is speaking, so any acknowledgement owed has started.
