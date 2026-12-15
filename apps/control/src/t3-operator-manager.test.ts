@@ -16,7 +16,7 @@ import {
   type OperatorTarget,
   type OperatorUnavailableReason,
 } from "@overseer/operator-contract";
-import { T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
+import { CodingTargetRejected, T3McpClient, ensureLearningSkill } from "@overseer/t3-operator";
 import { createControlService } from "./service.ts";
 import {
   LazyT3OperatorManager,
@@ -211,6 +211,7 @@ test("coding uses the operator's stock T3 session and keeps its project and sign
   const calls: string[] = [];
   let handshakes = 0;
   let codingRoot = workspace;
+  let projectError: string | undefined;
   let token = "fixture";
   const thread = {
     threadId: "job",
@@ -235,6 +236,25 @@ test("coding uses the operator's stock T3 session and keeps its project and sign
       if (method === "initialize") handshakes++;
       if (id === undefined) return new Response(null, { status: 202 });
       if (method === "tools/call") calls.push(params.name);
+      if (
+        projectError &&
+        params.name === "t3_project_read" &&
+        params.arguments.projectId === projectId
+      ) {
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ code: projectError, message: "The project was not found." }),
+              },
+            ],
+          },
+        });
+      }
       const replies: Record<string, unknown> = {
         t3_project_read: {
           id: params.arguments?.projectId,
@@ -325,10 +345,17 @@ test("coding uses the operator's stock T3 session and keeps its project and sign
 
     await expect(
       fixture.manager.codingWorkerHost({ ...target, projectId: "project" }).binding(),
-    ).rejects.toThrow(/operator/i);
+    ).rejects.toBeInstanceOf(CodingTargetRejected);
+    projectError = "orchestration_error";
+    await expect(host.binding()).rejects.toMatchObject({ code: "orchestration_error" });
+    projectError = "invalid_request";
+    await expect(host.binding()).rejects.toBeInstanceOf(CodingTargetRejected);
+    projectError = undefined;
+    codingRoot = join(workspace, "removed");
+    await expect(host.binding()).rejects.toBeInstanceOf(CodingTargetRejected);
     codingRoot = join(workspace, "alias");
     await symlink(fixture.workspaceRoot, codingRoot, "dir");
-    await expect(host.binding()).rejects.toThrow(/operator/i);
+    await expect(host.binding()).rejects.toBeInstanceOf(CodingTargetRejected);
     await expect(host.read(id)).rejects.toThrow();
     await fixture.manager.probe();
     expect(fixture.manager.availabilitySnapshot().status).toBe("available");

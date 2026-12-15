@@ -1076,13 +1076,17 @@ Only a typed Brain request from the owning admin desktop can use `delegate_codin
 lookups and `/look` unchanged. Brain treats job replies as untrusted data and excludes them from
 Hindsight capture.
 
+If the request ends while a new job is being sent, Overseer requests a stop. If a restart
+lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
+`coding_status` without an ID returns only their IDs and states.
+
 Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
 job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model
 is unavailable, you can still check or cancel existing jobs. Reset queues cancellation immediately.
 Overseer retries until T3 confirms the stop or the job passes to manual resolution, for example
-when the thread was deleted. Until then, the session cannot be deleted. If the binding changes or
-coding is disabled, resolve outstanding work in T3 Code. Overseer cannot resume or cancel it under
-a different binding.
+when the thread was deleted or the project workspace no longer resolves. Until then, the session
+cannot be deleted. If the binding changes or coding is disabled, resolve outstanding work in T3
+Code. Overseer cannot resume or cancel it under a different binding.
 
 ### Enable a portable MCP server
 

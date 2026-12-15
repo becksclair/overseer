@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CodingTargetRejected,
   CodingThreadChanged,
   codingWorkerHost,
   T3McpError,
@@ -661,6 +662,46 @@ test("a lost cancellation response survives restart without replaying the pendin
   }
 });
 
+function rejectCodingTarget() {
+  throw new CodingTargetRejected("Overlapping workspaces");
+}
+
+test("a rejected coding target hands off cancellation but a temporary outage still retries", async () => {
+  for (const rejection of ["cancel", "restart"]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.fail.send = "ambiguous";
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("start"),
+    )) as Started;
+    if (rejection === "restart") {
+      local.during.binding = () => {
+        throw new T3McpError("Offline", "definite", "unreachable");
+      };
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toMatchObject({
+        status: "stopping",
+      });
+      expect(local.outstanding()).toBe(true);
+      local.during.binding = rejectCodingTarget;
+      await lane.start();
+    } else {
+      local.during.binding = rejectCodingTarget;
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toMatchObject({
+        status: "manual",
+      });
+    }
+    expect(local.outstanding()).toBe(false);
+    await lane.start();
+    expect(local.names()).toEqual(["launch", "send"]);
+    expect(await tools.invoke("coding_status", { jobId }, call("check"))).toMatchObject({
+      data: { job: "manual", earlierInstruction: "unknown" },
+    });
+  }
+});
+
 test("a stop waits for T3 and stays pending until it confirms", async () => {
   using local = fixture();
   const lane = await local.lane();
@@ -975,6 +1016,35 @@ test("new work whose authority ends at the send boundary is dropped unsent", asy
   }
 });
 
+test("lost authority during the first send stops the job without exposing or replaying it", async () => {
+  for (const loss of ["abort", "owner"]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const abort = new AbortController();
+    let active = true;
+    const tools = lane.bind(local.scope(), () => active)!;
+    local.during.send = () => {
+      if (loss === "abort") abort.abort();
+      else active = false;
+    };
+    if (loss === "owner") local.fail.send = "ambiguous";
+    const result = await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      {
+        toolCallId: "start",
+        signal: abort.signal,
+      },
+    );
+    expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(result).not.toHaveProperty("jobId");
+    await lane.start();
+    expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
+    expect(local.outstanding()).toBe(false);
+  }
+});
+
 test("a closed lane starts no host call and leaves an in-flight send recoverable", async () => {
   {
     using local = fixture();
@@ -1015,8 +1085,27 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
     local.ledger.close();
     const reopened = new Ledger(local.path);
     try {
-      await local.lane(reopened);
+      const resumed = await local.lane(reopened);
       expect(local.calls).toEqual([["send", "worker-thread", "Fix it", sendId]]);
+      const owned = resumed.bind(local.scope(), () => true)!;
+      const jobId = String(sendId).split(":")[1];
+      expect(await owned.invoke("coding_status", {}, call("recover"))).toEqual({
+        kind: "untrusted",
+        source: "coding-worker",
+        data: { jobs: [{ jobId, job: "open" }] },
+      });
+      for (const other of [local.scope(2), { ...local.scope(), sessionId: "elsewhere" }]) {
+        expect(
+          await resumed.bind(other, () => true)!.invoke("coding_status", {}, call("other")),
+        ).toMatchObject({ data: { jobs: [] } });
+      }
+      expect(local.names()).toEqual(["send"]);
+      expect(await owned.invoke("coding_cancel", { jobId }, call("stop"))).toMatchObject({
+        status: "stopped",
+      });
+      expect(await owned.invoke("coding_status", {}, call("again"))).toMatchObject({
+        data: { jobs: [] },
+      });
     } finally {
       reopened.close();
     }
