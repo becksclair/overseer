@@ -163,9 +163,9 @@ function watchRepetition() {
 }
 
 function requestDigest(name: string, args: unknown) {
-  // Native tool arguments are JSON. Ignore only the single-use observation handle.
+  // A fresh observation or reason for a repeat does not change the underlying input.
   const entries = Object.entries(args ?? {})
-    .filter(([key]) => key !== "observation")
+    .filter(([key]) => key !== "observation" && key !== "repeat_for")
     .toSorted(([a], [b]) => a.localeCompare(b));
   return createHash("sha256")
     .update(JSON.stringify([name, entries]))
@@ -939,6 +939,10 @@ function refusalNotice(code: string): string | undefined {
       return "The window changed before I could confirm the action.";
     case "ElementNotVisible":
       return "The control is out of view.";
+    case "ButtonDeliveryUncertain":
+      return "I couldn't confirm whether that press went through, so I didn't repeat it.";
+    case "ButtonAlreadyPressed":
+      return "I already pressed that button. I skipped another press while the result was unclear.";
     case "ActionRequiresPhysicalInput":
       return "The Mac refused that input. I couldn't confirm the change.";
     case "ServiceUnavailable":
@@ -966,7 +970,7 @@ const fileInstructions =
 export const desktopInstructions = [
   desktopScope,
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
-  "Check each requested outcome separately. A sent input or screen change alone proves no outcome. If a button stays visible, check for effects outside that window before trying it again. For a file, check its actual name and location. A downloaded copy and an editable original are separate outputs.",
+  "Check each requested outcome separately. A sent input or screen change alone proves no outcome. A visible button does not mean an input failed. Never press it again just to verify delivery. A browser download may be outside the original Finder tree. Check the browser’s download list or use Finder to locate the actual file. Verify its name and location. A downloaded copy and an editable original are separate outputs.",
   "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",
   desktopAnswer,
 ].join(" ");

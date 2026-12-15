@@ -98,6 +98,7 @@ const rejections = new Set<string>(
 const refusals = new Set(
   `InvalidArguments StaleObservation SnapshotStale AmbiguousApp WindowNotFound
    UnknownCursor UnknownElement ElementNotVisible PointOutsideImage ActionRequiresPhysicalInput
+   ButtonAlreadyPressed ButtonDeliveryUncertain
    ActionUnsupportedForEnvironment PermissionRequired MacosAppLaunchDisabled DesktopBusy
    ComputerUseInactive ServiceUnavailable InvalidRequest SKY_CUA_INVALID_REQUEST
    SKY_CUA_INVALID_CONTEXT SKY_CUA_INVALID_ARGUMENT SKY_CUA_TARGET_UNAVAILABLE

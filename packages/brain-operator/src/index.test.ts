@@ -5437,6 +5437,31 @@ describe("Fireworks foreground Brain", () => {
       ],
       ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
       [
+        "retargeted repeat intent",
+        "click",
+        { element: 4 },
+        { x: 52, y: 20, repeat_for: "verified_no_effect" },
+      ],
+      [
+        "click repeat intent",
+        "click",
+        { element: 4 },
+        { element: 4, repeat_for: "verified_no_effect" },
+      ],
+      [
+        "button activation intent",
+        "element",
+        { element: 1, operation: "activate" },
+        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+      ],
+      [
+        "intentional activation",
+        "element",
+        { element: 1, operation: "activate" },
+        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+        "deliberate",
+      ],
+      [
         "ignored action",
         "element",
         { element: 3, operation: "focus" },

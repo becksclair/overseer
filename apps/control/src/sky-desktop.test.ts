@@ -1232,6 +1232,153 @@ describe("input", () => {
     expect(result.note).toBeUndefined();
   });
 
+  test.each(["point", "element", "activation", "perform", "double"])(
+    "an animated button cannot be pressed again by %s to check the outcome",
+    async (kind) => {
+      service.elements[0]!.name = "private-action";
+      service.elements[1]!.value = "private-name";
+      service.act = () => {
+        service.screen = screens[1];
+      };
+      const sent = await attempt("desktop_click", { element: 0 });
+      expect(sent.buttonStillVisible).toBe(true);
+      await invoke("desktop_list_windows", {});
+      const { id: other } = await observe({ app: "Paint" });
+      expect(other).not.toEqual(sent.observation!.id);
+      service.elements[0]!.state_flags = ["enabled", "focused"];
+      service.screen = screens[0];
+      const { id } = await observe({ app: "Notes" });
+      const call =
+        kind === "activation" || kind === "perform" ? "desktop_element" : "desktop_click";
+      const args =
+        kind === "activation"
+          ? { element: 0, operation: "activate" }
+          : kind === "perform"
+            ? { element: 0, operation: "perform", action: "AXPress" }
+            : kind === "element"
+              ? { element: 0 }
+              : { x: 29, y: 14, clicks: kind === "double" ? 2 : 1 };
+      const blocked = await invoke(call, { observation: id, ...args });
+      expect(blocked).toMatchObject({ kind: "refused", code: "ButtonAlreadyPressed" });
+      expect(JSON.stringify(blocked)).not.toMatch(/private-|proof|success/iu);
+      expect(
+        service.requests.filter(({ type }) => type === "mac_action" || type === "execute_action"),
+      ).toHaveLength(1);
+      expect(desktop.isLatest(id)).toBe(true);
+      const stalePress = await invoke(call, {
+        observation: other,
+        ...args,
+        repeat_for: "requested_repeat",
+      });
+      expect(stalePress).toMatchObject({ kind: "refused", code: "StaleObservation" });
+      const denied = await invoke(
+        call,
+        { observation: id, ...args, repeat_for: "requested_repeat" },
+        undefined,
+        () => false,
+      );
+      expect(denied).toMatchObject({ kind: "cancelled", dispatched: false });
+      expect(
+        service.requests.filter(({ type }) => type === "mac_action" || type === "execute_action"),
+      ).toHaveLength(1);
+    },
+  );
+
+  test("button recognition survives renumbering and ignores changes to suppressed values", async () => {
+    service.act = () => {
+      service.screen = screens[1];
+    };
+    const sent = await attempt("desktop_click", { element: 0 });
+    expect(sent.buttonStillVisible).toBe(true);
+    service.elements[3]!.value = "do not trust this";
+    service.elements[3]!.semantic_actions = ["set_value"];
+    service.elements.unshift(tinyCell(0));
+    for (const [index, item] of service.elements.entries()) item.element_index = index;
+    const { id } = await observe();
+    const result = await invoke("desktop_element", {
+      element: 1,
+      operation: "activate",
+      observation: id,
+    });
+    expect(result).toMatchObject({ kind: "refused", code: "ButtonAlreadyPressed" });
+    expect(JSON.stringify(result)).not.toContain("do not trust");
+    expect(
+      service.requests.filter(({ type }) => type === "mac_action" || type === "execute_action"),
+    ).toHaveLength(1);
+  });
+
+  test("an uncertain button delivery stays uncertain after a new observation, with no silent retry", async () => {
+    service.act = () => "hang_up";
+    const uncertain = await attempt("desktop_click", { element: 0 });
+    expect(uncertain).toMatchObject({ completed: false, effect: "unknown" });
+    service.act = () => undefined;
+    const { id } = await observe();
+    const result = await invoke("desktop_click", { observation: id, x: 29, y: 14 });
+    expect(result).toMatchObject({ kind: "refused", code: "ButtonDeliveryUncertain" });
+    expect(JSON.stringify(result)).not.toContain("was already pressed");
+    for (const repeat_for of ["requested_repeat", "verified_no_effect"]) {
+      expect(
+        await invoke("desktop_element", {
+          observation: id,
+          element: 0,
+          operation: "activate",
+          repeat_for,
+        }),
+      ).toMatchObject({ kind: "refused", code: "ButtonDeliveryUncertain" });
+    }
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test("an intentional button repeat must be distinct from another attempt to see what happened", async () => {
+    const activated = await attempt("desktop_element", { element: 0, operation: "activate" });
+    expect(activated.buttonStillVisible).toBe(true);
+    const observation = activated.observation!.id;
+    const press = (repeat_for?: string) =>
+      invoke("desktop_click", { observation, element: 0, ...(repeat_for && { repeat_for }) });
+    expect(await press()).toMatchObject({ code: "ButtonAlreadyPressed" });
+    expect(await press("check_again")).toMatchObject({ code: "InvalidArguments" });
+    expect(await press("requested_repeat")).toMatchObject({ kind: "action", completed: true });
+    const id = (await observe()).id;
+    expect(
+      await invoke("desktop_element", {
+        observation: id,
+        element: 0,
+        operation: "activate",
+        repeat_for: "verified_no_effect",
+      }),
+    ).toMatchObject({ kind: "action", completed: true });
+    const requests = service.requests.filter(
+      ({ type }) => type === "mac_action" || type === "execute_action",
+    );
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests)).not.toContain("repeat_for");
+  });
+
+  test("a changed field, title or window identifies a different button operation, even with identical pixels", async () => {
+    await attempt("desktop_click", { element: 0 });
+    service.elements[1]!.value = "new-name";
+    await attempt("desktop_click", { element: 0 });
+    service.windows[0]!.title = "other form";
+    await attempt("desktop_click", { element: 0 });
+    const { id } = await observe({ app: "Paint" });
+    expectAction(await invoke("desktop_click", { observation: id, element: 0 }));
+    expect(service.actions()).toHaveLength(4);
+  });
+
+  test("a refusal before delivery does not spend the button, and a fresh run has no old presses", async () => {
+    const { id } = await observe();
+    service.act = () => ({ type: "error", code: "PermissionRequired", message: "private" });
+    expect(await invoke("desktop_click", { observation: id, element: 0 })).toMatchObject({
+      code: "PermissionRequired",
+    });
+    service.act = () => undefined;
+    expectAction(await invoke("desktop_click", { observation: id, element: 0 }));
+    desktop.dispose();
+    desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
+    await attempt("desktop_click", { element: 0 });
+    expect(service.actions()).toHaveLength(3);
+  });
+
   test("a window that changed its title is read again before its contents are offered", async () => {
     const { id } = await observe();
     let reads = 0;

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -185,6 +185,10 @@ const reasons: Record<string, string> = {
     "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
   UnknownElement: "The observation has no such element.",
+  ButtonDeliveryUncertain:
+    "The service did not confirm delivery. This press may already have taken effect. Do not repeat it or switch input methods. Check for the result and explain what remains uncertain.",
+  ButtonAlreadyPressed:
+    "That button was already pressed in this window. This repeat was not sent. Check the actual result instead, including the browser’s downloads or Finder for an export. A visible button or an empty destination does not show the first attempt failed.",
   ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
   PointOutsideImage: "The point lies outside the observed image.",
   ActionRequiresPhysicalInput:
@@ -245,6 +249,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let selected: SkyWindow | undefined;
   let refusedGesture: string | undefined;
+  // Only fingerprints of attempted inputs in this task, never the field contents.
+  const pressed = new Map<string, "confirmed" | "uncertain">();
   /** Windows in the last listing, to notice what an action opens or closes. */
   let known = new Set<number>();
 
@@ -322,6 +328,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
     if ("code" in plan) return refused(plan.code);
+    const button = buttonKey(call, before);
+    const previousPress = button && pressed.get(button);
+    if (previousPress === "uncertain") return refused("ButtonDeliveryUncertain");
+    if (previousPress === "confirmed" && !("repeat_for" in call.args && call.args.repeat_for))
+      return refused("ButtonAlreadyPressed");
 
     // From here the observation is spent, whatever happens to this action.
     keep(undefined);
@@ -399,6 +410,12 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       judged.observation?.png.fill(0);
       keep(undefined);
       return cancelled(true);
+    }
+    if (
+      button &&
+      (!completed || judged.buttonStillVisible || (!judged.observation && !judged.proof))
+    ) {
+      pressed.set(button, completed ? "confirmed" : "uncertain");
     }
     const quiet =
       call.name === "desktop_press_key" && judged.effect === "unchanged" && !judged.windows;
@@ -609,6 +626,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       selected = undefined;
     },
     dispose() {
+      pressed.clear();
       refusedGesture = undefined;
       ended.abort();
       keep(undefined);
@@ -904,27 +922,64 @@ function selectingAim(call: SkyDesktopCall, shot: Observed["shot"]): Aim | undef
   return point && { point };
 }
 
+// Match a physical click, the same control's element id, and an Accessibility
+// press. Never assume one button when more than one matches the point.
+function buttonAim(call: SkyDesktopCall, shot: Observed["shot"]) {
+  if (call.name === "desktop_click")
+    return selectingAim({ ...call, args: { ...call.args, clicks: 1 } }, shot);
+  if (
+    call.name === "desktop_element" &&
+    call.args.operation === "perform" &&
+    /^(?:ax)?(?:press|click|activate)$/iu.test(call.args.action ?? "")
+  ) {
+    const named = shot.elements[call.args.element];
+    return named && { named };
+  }
+  return selectingAim(call, shot);
+}
+
+function buttonAt(aim: Aim, shot: Observed["shot"]) {
+  const buttons = shot.elements.filter(
+    (item) =>
+      /^(?:AX)?(?:push_?)?button$/iu.test(item.role) &&
+      !!(item.name || item.description) &&
+      !item.state_flags.some((flag) => flag === "hidden" || flag === "invisible") &&
+      visibleCenter(item, shot) &&
+      ("point" in aim ? covers(item, aim.point) : identity(item) === identity(aim.named)),
+  );
+  return buttons.length === 1 ? identity(buttons[0]!) : undefined;
+}
+
 // A transient animation can change the pixels while an export sheet stays open.
 // The button's presence is a reason to check for results, never a success or failure signal.
 function buttonRemains(call: SkyDesktopCall, before: Observed["shot"], after: Observed["shot"]) {
-  const aim = selectingAim(call, before);
+  const aim = buttonAim(call, before);
   if (!aim || before.title !== after.title) return false;
-  const buttons = (shot: Observed["shot"]) =>
-    shot.elements.filter(
+  const button = buttonAt(aim, before);
+  return !!button && button === buttonAt(aim, after);
+}
+
+function buttonKey(call: ObservedAction, { window, shot }: Observed) {
+  const aim = buttonAim(call, shot);
+  const button = aim && buttonAt(aim, shot);
+  if (!button) return;
+  // Compare the editable settings as seen before the press. Browser chrome,
+  // focus, element renumbering and unrelated animations do not identify a new input.
+  const fields = shot.elements
+    .filter(
       (item) =>
-        /^(?:AX)?(?:push_?)?button$/iu.test(item.role) &&
-        !!(item.name || item.description) &&
-        !item.state_flags.some((flag) => flag === "hidden" || flag === "invisible") &&
-        visibleCenter(item, shot) &&
-        ("point" in aim ? covers(item, aim.point) : identity(item) === identity(aim.named)),
-    );
-  const previous = buttons(before);
-  const current = buttons(after);
-  return (
-    previous.length === 1 &&
-    current.length === 1 &&
-    identity(previous[0]!) === identity(current[0]!)
-  );
+        item.semantic_actions.includes("set_value") &&
+        !item.state_flags.some(
+          (flag) => flag === "hidden" || flag === "invisible" || flag === "password",
+        ) &&
+        !item.text?.content_suppressed &&
+        visibleCenter(item, shot),
+    )
+    .map(identity)
+    .toSorted();
+  return createHash("sha256")
+    .update(JSON.stringify([window.appId, window.pid, window.windowId, shot.title, button, fields]))
+    .digest("hex");
 }
 
 /**

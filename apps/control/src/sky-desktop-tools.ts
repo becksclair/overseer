@@ -42,6 +42,15 @@ const bundleId = z
   .max(255)
   .regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/);
 
+// Distinct intent for a control that stayed visible after a delivered input.
+// Local to the operator and host. Never forwarded to the input service.
+const repeat_for = z
+  .enum(["requested_repeat", "verified_no_effect"])
+  .optional()
+  .describe(
+    "Omit normally. After ButtonAlreadyPressed, use requested_repeat only for an additional requested press, or verified_no_effect only after independently establishing that nothing happened. A still-open button or an empty target folder cannot establish this.",
+  );
+
 const schemas = {
   desktop_list_windows: z.strictObject({
     // Not for desktop_observe, where dropping `app` would choose another window.
@@ -88,6 +97,7 @@ const schemas = {
       ...aim,
       button: z.enum(["left", "right"]).optional(),
       clicks: z.int().min(1).max(3).optional(),
+      repeat_for,
     })
     .refine(aimed, aimMessage),
   desktop_move: z.strictObject({ observation, ...aim }).refine(aimed, aimMessage),
@@ -132,6 +142,7 @@ const schemas = {
   desktop_element: z.strictObject({
     observation,
     element,
+    repeat_for,
     operation: z.enum(Object.keys(elementOperations) as [keyof typeof elementOperations]),
     action: z
       .string()

@@ -86,6 +86,8 @@ function actionKeys({ name, arguments: args }: ToolCall) {
 }
 
 function actionIdentity(name: string, input: Record<string, unknown>) {
+  // An intentional repeat must be a new proposal, never a preflight repair.
+  if (name === "desktop_click" || name === "desktop_element") delete input.repeat_for;
   if (name === "desktop_press_key") {
     if (typeof input.key === "string") input.key = chordIdentity(input.key);
     input.times ??= 1;
@@ -1324,7 +1326,14 @@ export class ObservationRun {
         }
         if (
           correction &&
-          calls.some((call) => actionKeys(call).some((key) => this.#attempted.has(key)))
+          calls.some(
+            (call) =>
+              // A correction must never assert a new reason to repeat an input,
+              // even by switching between coordinates and an element id.
+              ((call.name === "desktop_click" || call.name === "desktop_element") &&
+                call.arguments.repeat_for !== undefined) ||
+              actionKeys(call).some((key) => this.#attempted.has(key)),
+          )
         )
           throw this.#failure("call_binding");
       }
