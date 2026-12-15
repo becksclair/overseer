@@ -2467,6 +2467,28 @@ function selectedView(labels: string[], title = "Workspace") {
   return { observation: { ...observation, elements, omitted: 0, accessibility: "complete" } };
 }
 
+type Proposal = [string, string, string];
+const badId: Proposal = ["bad id", "desktop_list_windows", "{}"];
+const badTool: Proposal = ["private-x", "other", "{}"];
+const list = (id: string): Proposal => ["private-" + id, "desktop_list_windows", "{}"];
+const edit = (id: string, text = id): Proposal => [
+  "private-" + id,
+  "desktop_type_text",
+  JSON.stringify({ observation: "private-view-" + id, text: "private-" + text }),
+];
+const typed = (effect: string, completed = true) => ({
+  kind: "action",
+  action: "desktop_type_text",
+  completed,
+  effect,
+  ...(effect === "verified" && { proof: { kind: "text", observed: "private-proof" } }),
+});
+const windows = (title: string) => ({ kind: "windows", windows: [{ title }] });
+const sameView = (id: string) => ({
+  kind: "observation",
+  observation: { id, window: { title: "private-title" }, elements: [] },
+});
+
 describe("Fireworks foreground Brain", () => {
   const selection = {
     instanceId: FIREWORKS_PROVIDER,
@@ -5445,7 +5467,158 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test("desktop never executes a partial proposal or corrects a second malformed batch", async () => {
+  /** Plays one proposal per request, then an answer. Each call returns the next result. */
+  async function repairSetup(proposals: Proposal[], results: unknown[]) {
+    const harness = await desktopSetup();
+    const { fixture, tools, transcripts } = harness;
+    const calls: string[] = [];
+    tools.invoke = async (_, __, call) => {
+      calls.push(call.toolCallId);
+      return desktopObservation({ isCurrent: () => true, data: results[calls.length - 1] });
+    };
+    fixture.inspect(() => {
+      const proposal = proposals[fixture.requests.length - 1];
+      if (proposal) return desktopProposal(proposal);
+      fixture.answer(() => "Done.");
+    });
+    return {
+      ...harness,
+      calls,
+      leaked: (events: unknown) =>
+        /private-|proposalCorrection/u.test(JSON.stringify([events, transcripts.commits])),
+    };
+  }
+
+  test.each([
+    [
+      "changed and verified actions",
+      [badId, edit("1"), badId, edit("2"), badTool, edit("3")],
+      [typed("changed"), typed("verified"), typed("unknown")],
+    ],
+    [
+      "new reads",
+      [badId, list("1"), badTool, list("2")],
+      [windows("private-inbox"), windows("private-archive")],
+    ],
+    [
+      "a read of a window that changed",
+      [list("1"), badId, list("2"), badTool, list("3")],
+      [
+        { kind: "observation", observation: { id: "private-1", elements: [] } },
+        { kind: "observation", observation: { id: "private-2", elements: [{ id: 1 }] } },
+        { kind: "observation", observation: { id: "private-3", elements: [] } },
+      ],
+    ],
+  ] as [string, Proposal[], unknown[]][])(
+    "desktop corrects separate mistakes once each after %s",
+    async (_, proposals, results) => {
+      const { fixture, run, calls, rejections, leaked } = await repairSetup(proposals, results);
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(calls).toEqual(
+        proposals.filter((item) => item !== badId && item !== badTool).map(([id]) => id),
+      );
+      expect(fixture.requests).toHaveLength(proposals.length + 1);
+      expect(rejections).toEqual([]);
+      expect(leaked(events)).toBe(false);
+    },
+  );
+
+  test.each([
+    ["a refused action", { kind: "refused", code: "private-spent" }],
+    ["a refusal with a new view", { kind: "refused", observation: { id: "private-new" } }],
+    ["an unknown effect", typed("unknown")],
+    ["an unchanged window", typed("unchanged")],
+    ["an unfinished change", typed("changed", false)],
+    ["a claim without proof", { ...typed("verified"), proof: undefined }],
+    ["another action's result", { ...typed("changed"), action: "desktop_click" }],
+  ])("desktop does not correct again after %s", async (_, result) => {
+    const { fixture, run, calls, rejections, leaked } = await repairSetup(
+      [badId, edit("1"), badTool, edit("2")],
+      [result],
+    );
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(calls).toEqual(["private-1"]);
+    expect(fixture.requests).toHaveLength(3);
+    expect(rejections).toEqual([["unknown_tool"]]);
+    expect(leaked(events)).toBe(false);
+  });
+
+  test("desktop does not take the same view under a new id for progress", async () => {
+    const { fixture, run, calls, rejections } = await repairSetup(
+      [list("1"), badId, list("2"), badTool],
+      [sameView("private-a"), sameView("private-b")],
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(calls).toEqual(["private-1", "private-2"]);
+    expect(fixture.requests).toHaveLength(4);
+    expect(rejections).toEqual([["unknown_tool"]]);
+  });
+
+  test("desktop stops a mistake repeated between reads, even when each read is new", async () => {
+    const { fixture, run, calls, rejections } = await repairSetup(
+      [badId, list("1"), badId, list("2")],
+      [windows("private-9:41"), windows("private-9:42")],
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(calls).toEqual(["private-1"]);
+    expect(fixture.requests).toHaveLength(3);
+    expect(rejections).toEqual([["malformed_id"]]);
+  });
+
+  test("desktop earns one correction from a batch, not one for each failed reply to it", async () => {
+    const { fixture, run, calls, rejections } = await repairSetup(
+      [badId, edit("1"), badId, badTool, edit("2")],
+      [typed("changed")],
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(calls).toEqual(["private-1"]);
+    expect(fixture.requests).toHaveLength(4);
+    expect(rejections).toEqual([["unknown_tool"]]);
+  });
+
+  test("desktop cannot reissue an input from before the last progress in a later correction", async () => {
+    const { fixture, run, calls, rejections } = await repairSetup(
+      [badId, edit("1"), edit("2"), badId, edit("3", "1")],
+      [typed("unknown"), typed("changed")],
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(calls).toEqual(["private-1", "private-2"]);
+    expect(fixture.requests).toHaveLength(5);
+    expect(rejections).toEqual([["call_binding"]]);
+  });
+
+  test("desktop sends nothing more when stopped during a later correction", async () => {
+    const { fixture, desktop, operator, run, calls, rejections, leaked } = await repairSetup(
+      [badId, edit("1"), badId, edit("2")],
+      [typed("changed"), typed("changed")],
+    );
+    const waiting = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<boolean>();
+    desktop.beforeSend = async () => {
+      if (fixture.requests.length !== 3) return true;
+      waiting.resolve();
+      return gate.promise;
+    };
+    const pending = run();
+    await Promise.race([
+      waiting.promise,
+      pending.then(() => {
+        throw Error("Expected a second correction");
+      }),
+    ]);
+    await operator.dispatch({ kind: "abort", commandId: "stop-correction" });
+    gate.resolve(true);
+    const events = await pending;
+    expect(events.at(-1)?.kind).toBe("cancelled");
+    expect(fixture.requests).toHaveLength(3);
+    expect(calls).toEqual(["private-1"]);
+    expect(rejections).toEqual([["authority"]]);
+    expect(leaked(events)).toBe(false);
+  });
+
+  test("desktop never executes a partial proposal or corrects a second malformed batch in a row", async () => {
     const { fixture, run, calls, transcripts, rejections } = await desktopSetup();
     fixture.inspect(() =>
       desktopProposal(["private-a", "desktop_list_windows", "{}"], ["private-b", "other", "{}"]),

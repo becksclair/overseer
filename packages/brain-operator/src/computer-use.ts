@@ -61,8 +61,9 @@ type DesktopAdapterRecord = (update: {
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-// A malformed proposal may be corrected once. That one inference cannot reissue
-// a previous input, even with a new call ID, reordered fields or another snapshot.
+// A malformed proposal may be corrected once until the work moves on. No corrected
+// inference can reissue any earlier input, whatever came of it, even with a new call
+// ID, reordered fields or another snapshot.
 function actionKeys({ name, arguments: args }: ToolCall) {
   if (name === "desktop_list_windows" || name === "desktop_observe") return [];
   const { observation, ...input } = args;
@@ -255,6 +256,24 @@ function reportedEffect(name: string, data: unknown) {
     if (proofKind) return { effect, proofKind };
   }
   return { effect: "unknown" };
+}
+
+/** What a read showed, without the observation id that is new on every capture. Pixels alone
+ * do not count, so a blinking cursor is not news. A refused read shows nothing. */
+function readEvidence({ original, data }: Frame) {
+  if (original.name !== "desktop_list_windows" && original.name !== "desktop_observe") return;
+  if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
+  const shot = "observation" in data ? data.observation : undefined;
+  const view = shot && typeof shot === "object" ? { ...shot, id: undefined } : undefined;
+  return digest({ ...data, observation: view });
+}
+
+/** The same mistake again, whatever call IDs or snapshot it names. */
+function proposalDigest(reason: Rejection, calls: ToolCall[]) {
+  return digest([
+    reason,
+    calls.map(({ name, arguments: args }) => [name, { ...args, observation: undefined }]),
+  ]);
 }
 
 // Suppress an edit echoed back as a title or a file name without retaining the edit.
@@ -671,7 +690,11 @@ function desktopBudget(
 export class ObservationRun {
   #grants: Grant[] = [];
   #batch: Slot[] = [];
+  /** The one correction is spent. Only new progress restores it. */
   #corrected = false;
+  /** Proposals corrected since an action last took effect. */
+  readonly #invalid = new Set<string>();
+  readonly #evidence = new Set<string>();
   #wireStep = 0;
   readonly #task = {};
   #closed = false;
@@ -739,6 +762,8 @@ export class ObservationRun {
     this.#imageChunks.clear();
     this.#edits.clear();
     this.#attempted.clear();
+    this.#invalid.clear();
+    this.#evidence.clear();
     this.#steps = undefined;
     this.#closed = true;
     this.#batch = [];
@@ -855,6 +880,23 @@ export class ObservationRun {
       },
       this.#batch.length === 1,
     );
+  }
+
+  // Judge a delivered batch once, before its first reply. Its own correction sees the same
+  // frames again and must not earn another.
+  #creditProgress(frames: Frame[]) {
+    for (const frame of frames) {
+      const read = readEvidence(frame);
+      if (read !== undefined) {
+        if (this.#evidence.has(read)) continue;
+        this.#evidence.add(read);
+      } else {
+        const { effect } = reportedEffect(frame.original.name, frame.data);
+        if (effect !== "changed" && effect !== "verified") continue;
+        this.#invalid.clear();
+      }
+      this.#corrected = false;
+    }
   }
 
   async verify(localId?: string) {
@@ -1061,12 +1103,15 @@ export class ObservationRun {
       if (frames.length && !(await this.verify())) throw this.#failure("authority");
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
+      if (desktop && !correction) this.#creditProgress(frames);
       if (desktop && answer.stopReason === "toolUse") {
         const reason = conflict ?? this.#preflight(calls, ctx);
         if (reason) {
           this.#stage = reason;
-          if (!this.#corrected) {
+          const proposal = proposalDigest(reason, calls);
+          if (!this.#corrected && !this.#invalid.has(proposal)) {
             this.#corrected = true;
+            this.#invalid.add(proposal);
             attemptRecord?.({ rejection: reason });
             return this.stream(ctx, options, reason);
           }
