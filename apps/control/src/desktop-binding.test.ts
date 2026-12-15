@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
+import { OpenAiLiveGateway, type TurnIntent, type VisualQuestion } from "@overseer/provider-openai";
 import {
   consumeComputerObservation,
   FIREWORKS_BRAIN_MODEL,
@@ -263,6 +264,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
     latest: undefined as string | undefined,
     stopped: [] as string[],
     progress: [] as string[],
+    deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
   };
   const binding = bindDesktop(
     { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
@@ -271,7 +273,11 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
       admitted: Promise.resolve(true),
       current: () => true,
       readOnly,
-      progress: (text) => state.progress.push(text),
+      progress(text, silent) {
+        if (state.deliver?.(text, silent) === false) return false;
+        if (!silent) state.progress.push(text);
+        return true;
+      },
       stopped: (reason) => state.stopped.push(reason),
     },
   );
@@ -603,7 +609,9 @@ function acting(
       readOnly: false,
       admitted: Promise.resolve(true),
       current: () => state.authorized,
-      progress: (text) => said.push(text),
+      progress(text, silent) {
+        if (!silent) said.push(text);
+      },
     },
   );
   const call = new AbortController();
@@ -706,6 +714,166 @@ test("a dialog already reported does not hide what is proven inside it", async (
   await work.act({ x: 2 });
   await work.send();
   expect(work.said).toEqual(["A dialog is open.", "Text that was typed is in its field."]);
+});
+
+test("Live status follows the latest readback independently of spoken dialog transitions", async () => {
+  const sent: { type: string; content: string }[] = [];
+  const socket = {
+    readyState: 1,
+    onopen: null as (() => void) | null,
+    onmessage: null as ((event: { data: string }) => void) | null,
+    send(raw: string) {
+      sent.push(JSON.parse(raw));
+    },
+    close() {},
+  };
+  let action: VisualQuestion | undefined;
+  let intent: TurnIntent = "desktop";
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "dummy",
+    fetch: async () =>
+      Response.json({ session: { id: "live_test" }, transport: { sdp: "v=0\r\n" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+    timing: { userTurnGapMs: 8, missedDelegationMs: 8 },
+    desktopMode: () => "on",
+    snapshotConnectionEpoch: () => owner.connectionEpoch,
+    onDesktopRequest(request) {
+      action = request;
+    },
+    onDesktopSpeech({ phase }) {
+      if (action) p.access.speech(owner, phase);
+    },
+    onFunctionCall() {
+      throw new Error("Unexpected ordinary work");
+    },
+    classify: async () => intent,
+  });
+  cleanups.push(() => gateway.closeAll());
+  await gateway.createCall({
+    voiceSessionId: owner.sessionId,
+    sdp: "v=0\r\n",
+    callDevice: { kind: "desktop" },
+    persona: { effectiveLiveInstructions: "Test", voice: "marin" },
+  });
+  const speak = (delta: string) =>
+    socket.onmessage?.({ data: JSON.stringify({ type: "session.input_transcript.delta", delta }) });
+  speak("Open the export settings");
+  await Bun.sleep(30);
+  expect(action).toBeDefined();
+  intent = "status";
+  let elements = dialog.elements;
+  let index = 0;
+  let askDuringRead = false;
+  const p = proposalFixture(async (name) => {
+    const id = String(++index);
+    p.state.latest = id;
+    if (askDuringRead) speak("How is that going?");
+    const observation = {
+      id,
+      elements,
+      png: new Uint8Array([index]),
+      window: { window_id: 1 },
+    } as never;
+    return name === "desktop_observe"
+      ? { kind: "observation", observation }
+      : {
+          kind: "action",
+          action: "desktop_click",
+          completed: true,
+          effect: "changed",
+          observation,
+        };
+  });
+  p.state.deliver = (summary, silent) =>
+    gateway.deliverVisualAnswer({ ...action!, summary, partial: true, silent });
+  const step = async (name: string, visible: boolean, held = false, find?: string) => {
+    askDuringRead = held;
+    const before = sent.length;
+    elements = visible ? dialog.elements : [];
+    const [frame] = await Promise.all(p.batch([[name, { x: index, find }]]));
+    await inspectStep(frame);
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    const count = held ? before : sent.length;
+    if (!held) speak("Any progress?");
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(count + 1);
+    const status = sent.at(-1)!.content;
+    expect(status).toContain(visible ? "A dialog is open." : "no verified progress");
+    if (!visible) expect(status).not.toContain("A dialog is open.");
+  };
+  await step("desktop_click", true);
+  await step("desktop_click", false);
+  await step("desktop_click", true);
+  await step("desktop_observe", true);
+  // Filtering can hide a dialog. Retire the claim without announcing a fresh opening.
+  await step("desktop_observe", false, false, "button");
+  await step("desktop_click", true);
+  await step("desktop_observe", false, true);
+  await step("desktop_click", true);
+  await step("desktop_observe", false);
+  await step("desktop_observe", true);
+  expect(p.state.progress).toEqual(Array(3).fill("A dialog is open."));
+  expect(JSON.stringify(sent)).not.toContain("private-label");
+});
+
+test("a sibling observation cannot lend its freshness to an older pending status", async () => {
+  const next = Promise.withResolvers<void>();
+  const p = proposalFixture(async (_name, args) => {
+    const id = (args as { app: string }).app;
+    if (id === "second") await next.promise;
+    p.state.latest = id;
+    return {
+      kind: "observation",
+      observation: {
+        id,
+        elements: id === "first" ? dialog.elements : [],
+        png: new Uint8Array([1]),
+      } as never,
+    };
+  });
+  const updates: string[] = [];
+  p.state.deliver = (text) => {
+    updates.push(text);
+    return true;
+  };
+  const [first, second] = p.batch([
+    ["desktop_observe", { app: "first" }],
+    ["desktop_observe", { app: "second" }],
+  ]);
+  await inspectStep(await first);
+  next.resolve();
+  await inspectStep(await second);
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(updates).toEqual([]);
+});
+
+test("a failed announcement can be retried on fresh proof without narrating each window", async () => {
+  let count = 0;
+  const p = proposalFixture(async () => {
+    p.state.latest = String(++count);
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "verified",
+      proof: proof("app_window"),
+      observation: {
+        id: p.state.latest,
+        window: { window_id: count },
+        elements: [],
+        png: new Uint8Array([count]),
+      } as never,
+    };
+  });
+  p.state.deliver = () => count !== 1;
+  for (let i = 0; i < 6; i++) {
+    await Promise.all(p.batch([["desktop_launch_app", { app: String(i) }]]));
+    await p.binding.desktop!.beforeSend();
+  }
+  expect(p.state.progress).toEqual(["The app has a window open."]);
 });
 
 test("one refused operation does not imply the window is blocked", async () => {

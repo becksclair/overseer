@@ -357,6 +357,7 @@ type VisualTurnState = {
   turnId: string;
   connectionEpoch?: number;
   desktopMode?: DesktopMode;
+  desktopAction: boolean;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
   progress?: string;
@@ -673,6 +674,11 @@ const clip = (text: string, limit: number, more: string) =>
 
 function isDesktopAction(intent: TurnIntent): boolean {
   return intent === "desktop" || intent === "desktop_followup";
+}
+
+// Leave room for the evidence envelope and a pending clarification on status.
+function desktopData(summary: string) {
+  return clip(summary.replace(/>{3,}/gu, ">"), MAX_APPEND_CHARS - 320, "(cut short)");
 }
 
 function desktopReport(label: string, data: string) {
@@ -1866,7 +1872,7 @@ export class OpenAiLiveGateway {
             "This task's latest verified progress. The task is still open.",
             work.progress,
           )
-        : "The Mac task is still open. There is no verified progress to report yet. Do not infer a blocker or outcome.")
+        : "The Mac task is still open. There is no verified progress to report for the current state. Do not assume earlier observations still hold or infer a blocker or outcome.")
     );
   }
 
@@ -2406,6 +2412,7 @@ export class OpenAiLiveGateway {
       answered: false,
       androidScreen: turn.androidScreen,
       desktopMode,
+      desktopAction: route === "desktop",
       connectionEpoch,
       references,
       ...(snapshotGeneration !== undefined ? { snapshotGeneration } : {}),
@@ -2743,11 +2750,27 @@ export class OpenAiLiveGateway {
     turnId: string;
     summary: string;
     partial?: boolean;
+    /** A private action status update only. An empty summary retires the previous fact. */
+    silent?: boolean;
   }): boolean {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.closed || call.providerSessionId !== input.providerSessionId) return false;
     const state = call.visualTurnsById.get(input.turnId);
     if (!state || state.cleared || state.answered || state.failed) return false;
+    if (input.silent) {
+      // Speech holds gate effects and commentary, never the retirement of stale evidence.
+      if (
+        !input.partial ||
+        !state.desktopAction ||
+        state.desktopMode !== "on" ||
+        state.pendingSummary !== undefined ||
+        call.desktopWork !== state ||
+        !this.currentDesktopOwner(call, state)
+      )
+        return false;
+      state.progress = desktopData(input.summary) || undefined;
+      return true;
+    }
     if (input.partial) {
       if (!state.desktopMode || state.pendingSummary) return false;
       return this.sendVisualAnswer(call, state, input.summary, true);
@@ -2774,8 +2797,7 @@ export class OpenAiLiveGateway {
         return false;
       }
       if (call.desktopSpeech || state.detailTimer) return false;
-      // Leave room for the evidence envelope and a pending clarification on status.
-      data = clip(summary.replace(/>{3,}/gu, ">"), MAX_APPEND_CHARS - 320, "(cut short)");
+      data = desktopData(summary);
       summary = desktopReport(
         partial ? "Mac progress. The task is still open." : "Desktop result.",
         data,

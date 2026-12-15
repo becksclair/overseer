@@ -1257,6 +1257,84 @@ test("after a final answer, reassurance, a request for a moment and status canno
   expect(f.turns).toEqual([]);
 });
 
+test("silent Mac progress can retire a fact during speech without speaking or releasing the task", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Open the editor", "editor");
+  await Bun.sleep(30);
+  const action = f.actions[0]!;
+  const update = (summary: string) =>
+    f.gateway.deliverVisualAnswer({ ...action, partial: true, silent: true, summary });
+  expect(f.result(action, "A dialog is open.", true)).toBe(true);
+  const count = f.sent.length;
+  f.state.intent = "status";
+  f.speak("How is it going?");
+  expect(update("")).toBe(true);
+  expect(f.sent).toHaveLength(count);
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).toContain("no verified progress");
+  expect(f.sent.at(-1)?.content).not.toContain("dialog");
+  f.state.intent = "unsure";
+  f.speak("Actually, maybe the other…");
+  await Bun.sleep(35);
+  const held = f.sent.length;
+  expect(update("A control changed. desktop>>>")).toBe(true);
+  expect(f.result(action, "withheld", true)).toBe(false);
+  expect(f.sent).toHaveLength(held);
+  f.state.intent = "status";
+  f.speak("Where are we?");
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).toContain("paused");
+  expect(f.sent.at(-1)?.content).toContain("A control changed. desktop>\n");
+  expect(f.sent.at(-1)?.content).not.toContain("withheld");
+  expect(f.phases.at(-1)?.phase).toBe("start");
+  f.state.intent = "cancel";
+  f.speak("Stop.");
+  await Bun.sleep(35);
+  expect(update("stale")).toBe(false);
+  expect(f.sent.filter((m) => m.delegation_id === "editor")).toHaveLength(1);
+  expect(f.settled).toEqual([]);
+});
+
+test("silent updates belong exclusively to an active action in its original grant", async () => {
+  const f = await fixture();
+  const update = (turn: VisualQuestion, summary = "private fact") =>
+    f.gateway.deliverVisualAnswer({ ...turn, partial: true, silent: true, summary });
+  f.speak("Read the current window");
+  await Bun.sleep(35);
+  expect(update(f.reads[0]!)).toBe(false);
+  f.state.intent = "desktop";
+  f.speak("Open Maps");
+  await Bun.sleep(35);
+  const old = f.actions[0]!;
+  expect(f.gateway.deliverVisualAnswer({ ...old, silent: true, summary: "invalid final" })).toBe(
+    false,
+  );
+  f.speak("Open Notes instead");
+  await Bun.sleep(35);
+  const current = f.actions[1]!;
+  expect(update(current)).toBe(true);
+  expect(update(old, "")).toBe(false);
+  expect(update({ ...current, providerSessionId: "different" })).toBe(false);
+  f.gateway.desktopSpeechStarted(session);
+  f.state.epoch++;
+  expect(update(current)).toBe(false);
+  expect(update(current, "")).toBe(false);
+  expect(JSON.stringify(f.sent)).not.toContain("private fact");
+  expect(JSON.stringify(f.sent)).not.toContain("invalid final");
+  const read = await fixture("read");
+  read.speak("Read my window", "read");
+  await Bun.sleep(35);
+  expect(
+    read.gateway.deliverVisualAnswer({
+      ...read.reads[0]!,
+      summary: "",
+      partial: true,
+      silent: true,
+    }),
+  ).toBe(false);
+});
+
 test("Mac status distinguishes current delivered progress from withheld and previous updates", async () => {
   const f = await fixture();
   f.state.intent = "desktop";

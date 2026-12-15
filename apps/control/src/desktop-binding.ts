@@ -6,6 +6,7 @@ import type { SkyDesktop, SkyDesktopResult, SkyDesktopObservation } from "./sky-
 
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
+const DIALOG = "A dialog is open.";
 
 /** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
 const milestones = new Map([
@@ -22,18 +23,19 @@ const milestones = new Map([
  * What this readback proves about the task so far, if anything. The caller hears it, so it is
  * fixed text that never repeats the screen or the input. A changed window alone proves nothing.
  */
-function milestonesIn(result: SkyDesktopResult, repeating: boolean): string[] {
+function milestonesIn(result: SkyDesktopResult, repeating: boolean, dialog: boolean): string[] {
+  if (result.kind === "observation") return dialog ? [DIALOG] : [];
   // A refused operation can be followed by a successful one in the same window.
   if (result.kind !== "action") return [];
   if (!result.completed) return ["One input could not be confirmed."];
 
-  const { effect, proof, observation } = result;
+  const { effect, proof } = result;
   const holds = effect === "verified" || proof?.kind === "window_closed";
   const fact = proof?.kind === "state" ? `state:${proof.observed}` : proof?.kind;
   return [
     repeating && "The same steps led back to the same screen.",
     holds && fact && milestones.get(fact),
-    observation?.elements.some(({ role }) => role === "dialog") && "A dialog is open.",
+    dialog && DIALOG,
   ].filter((text) => typeof text === "string");
 }
 
@@ -195,7 +197,8 @@ export function bindDesktop(
     admitted: Promise<boolean>;
     current: () => boolean;
     references?: readonly string[];
-    progress: (text: string) => void;
+    /** Silent updates change status only. False leaves an announcement eligible on fresh proof. */
+    progress: (text: string, silent?: boolean) => boolean | void;
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
@@ -212,7 +215,8 @@ export function bindDesktop(
   let supported = false;
   let refusal: string | undefined;
   let retry: string | undefined;
-  let progress: { text: string; isCurrent: () => boolean } | undefined;
+  let status: string | undefined;
+  let progress: { text: string; silent: boolean; isCurrent: () => boolean } | undefined;
   const current = () => run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
   /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
@@ -220,9 +224,14 @@ export function bindDesktop(
     if (!(await ready()) || proposal?.remaining) return false;
     const next = progress;
     progress = undefined;
-    if (next && run.dispatchable() && next.isCurrent()) {
-      reported.add(next.text);
-      options.progress(next.text);
+    if (
+      next &&
+      run.dispatchable() &&
+      next.isCurrent() &&
+      options.progress(next.text, next.silent) !== false
+    ) {
+      status = next.text;
+      if (!next.silent) reported.add(next.text);
     }
     return true;
   };
@@ -238,6 +247,7 @@ export function bindDesktop(
     operation: string,
     durationMs: number,
     group?: Proposal,
+    filtered = false,
   ) {
     const view = "observation" in result ? result.observation : undefined;
     const { png, ...frame } = view ?? {};
@@ -315,8 +325,31 @@ export function bindDesktop(
         });
       }
       const { exact, replan } = repetition.record(request, result);
-      const text = milestonesIn(result, exact).find((fact) => !reported.has(fact));
-      if (text && !reading) progress = { text, isCurrent: () => !signal.aborted && isCurrent() };
+      // Older sibling frames are useful to the Brain, but only the latest can describe now.
+      const currentProgress = () =>
+        !signal.aborted && isCurrent() && (!group || !view || native.isLatest(view.id));
+      if (!reading && (view || result.kind === "action") && currentProgress()) {
+        const dialog = !!view?.elements.some(({ role }) => role === "dialog");
+        // A partial element list cannot establish that the same dialog went away.
+        if (
+          (view && !dialog && !filtered && !view.omitted && view.accessibility !== "unavailable") ||
+          (result.kind === "action" && result.proof?.kind === "window_closed")
+        )
+          reported.delete(DIALOG);
+        const facts = milestonesIn(result, exact, dialog);
+        const text = facts.find((fact) => !reported.has(fact)) ?? facts[0];
+        // A status question can itself hold the next send. Withdraw obsolete evidence
+        // now, but keep new claims behind the normal send checks.
+        if (status && status !== text && options.progress("", true) !== false) status = undefined;
+        progress =
+          text && text !== status
+            ? {
+                text,
+                silent: result.kind !== "action" || reported.has(text),
+                isCurrent: currentProgress,
+              }
+            : undefined;
+      }
       if (replan)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
       // Overwrite the entire nested member so there is no second route to the bytes.
@@ -473,7 +506,17 @@ export function bindDesktop(
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
     if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)
       observed = false;
-    return response(result, request, signal, stepId, operation, performance.now() - start, group);
+    const filtered = name === OBSERVE && !!(args as { find?: string } | null)?.find;
+    return response(
+      result,
+      request,
+      signal,
+      stepId,
+      operation,
+      performance.now() - start,
+      group,
+      filtered,
+    );
   }
 }
 
