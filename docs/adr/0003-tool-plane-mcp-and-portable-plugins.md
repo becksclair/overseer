@@ -17,6 +17,7 @@ Additionally, the late-2026 agent ecosystem has converged on portable plugin dir
 
 1. **Design and build the tool plane in parallel with the brain loop.**
    Open the first opt-in trial after a real read-only lookup, an approval-backed effect, Hindsight recall and a final voice callback pass. Complete the other Stage 3 tools during the trial. Changing the default requires a separate decision after real use. All tool and manifest contracts are validated with **Zod** (ADR 0001).
+   - **Stage 3 default switch update (2026-12-15):** Brain is now the global default driver for new generations and Reset; existing pinned T3/Brain generations keep their recorded driver, explicit T3 overrides remain honored, and on-demand stock T3 coding delegation continues unchanged on Brain generations.
 2. **Organize tools into five explicit classes:**
    - **Class A — Memory (Hindsight):** Native MCP client inside `overseerd` for recall and explicit retention, plus daemon-side conversation capture so autobiographical memory keeps growing independently of T3/Codex.
    - **Class B — Native Overseer, Self-Control & OS tools:**
