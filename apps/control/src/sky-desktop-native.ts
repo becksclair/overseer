@@ -226,6 +226,29 @@ export type SkyNative = ReturnType<typeof skyNative>;
 /** `wake` starts the installed service when nothing answers on its socket. */
 export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Promise<void>) {
   const sessionId = `overseer-${randomUUID()}`;
+  // Concurrent lookups share service startup, never their responses or cancellation.
+  let starting: { abort: AbortController; ready: Promise<void>; waiting: number } | undefined;
+  async function startService(signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!starting) {
+      const abort = new AbortController();
+      starting = { abort, ready: wake(abort.signal), waiting: 0 };
+    }
+    const active = starting;
+    active.waiting++;
+    const cancelled = Promise.withResolvers<void>();
+    const stop = () => cancelled.reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      await Promise.race([active.ready, cancelled.promise]);
+    } finally {
+      signal.removeEventListener("abort", stop);
+      if (--active.waiting === 0) {
+        starting = undefined;
+        active.abort.abort();
+      }
+    }
+  }
   const context = (appshotId?: string) => ({
     session_id: sessionId,
     turn_id: randomUUID(),
@@ -247,7 +270,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     };
     const response = await read().catch(async (error: unknown) => {
       if (signal.aborted || !isCurrent()) throw error;
-      await wake(signal);
+      await startService(signal);
+      if (signal.aborted || !isCurrent()) throw error;
       return read();
     });
     const code = refusal(response);

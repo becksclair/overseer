@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
-import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
+import type { SkyDesktop, SkyDesktopResult, SkyDesktopObservation } from "./sky-desktop.ts";
 
 const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
@@ -37,6 +37,38 @@ function milestonesIn(result: SkyDesktopResult, repeating: boolean): string[] {
   ].filter((text) => typeof text === "string");
 }
 
+// A clock, hover highlight or changed element number can make every frame different.
+// Compare the visible window and selected rows as a second, advisory signal. A
+// repeated route does not prove a lack of progress and cannot prohibit an input.
+function navigationState(view: SkyDesktopObservation) {
+  const { window, elements } = view;
+  if (!window?.title || window.hidden || window.title.endsWith("…") || !view.width || !view.height)
+    return;
+  const selection: string[] = [];
+  for (const item of elements) {
+    if (
+      !item.states?.includes("selected") ||
+      !/^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role)
+    )
+      continue;
+    if (
+      !item.label ||
+      item.label.endsWith("…") ||
+      !item.box ||
+      item.states.some((s) =>
+        /hidden|secure|offscreen|password|protected|suppressed|invisible/iu.test(s),
+      )
+    )
+      return;
+    const [x, y, w, h] = item.box;
+    if (w <= 0 || h <= 0 || x + w <= 0 || y + h <= 0 || x >= view.width || y >= view.height) return;
+    selection.push(item.label);
+  }
+  return createHash("sha256")
+    .update(JSON.stringify([window.pid, window.window_id, window.title, selection.toSorted()]))
+    .digest("hex");
+}
+
 /**
  * Compare inputs together with their readbacks. Three folders opened by the same shortcut
  * are progress. Cycling back through the same inputs and the same screens is different.
@@ -45,7 +77,26 @@ function milestonesIn(result: SkyDesktopResult, repeating: boolean): string[] {
 function watchRepetition() {
   const maxPeriod = 8;
   const recent: { request: string; result: string }[] = [];
+  const path: string[] = [];
   let repeated: string | undefined;
+
+  function returned(view: SkyDesktopObservation | undefined) {
+    const state = view && navigationState(view);
+    if (!state) {
+      path.length = 0;
+      return false;
+    }
+    if (path.at(-1) === state) return false;
+    path.push(state);
+    if (path.length > maxPeriod * 3) path.shift();
+    // Two traversals of the same route, allowing for any number of extra
+    // actions within each view, including copies and fresh observations.
+    for (let width = 2; width <= maxPeriod && width * 2 < path.length; width++) {
+      if (path.slice(-width - 1).every((item, i) => item === path.at(-width * 2 - 1 + i)))
+        return true;
+    }
+    return false;
+  }
 
   function cycle(copies: number) {
     for (let width = 1; width <= maxPeriod && copies * width <= recent.length; width++) {
@@ -76,7 +127,8 @@ function watchRepetition() {
       recent.push({ request, result: hash.digest("hex") });
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
-      return repeated !== undefined || cycle(2) !== undefined;
+      const revisited = result.kind === "windows" ? false : returned(view);
+      return repeated !== undefined || cycle(2) !== undefined || revisited;
     },
   };
 }
@@ -271,7 +323,7 @@ export function bindDesktop(
         ...result,
         ...(repeating && {
           repetition:
-            "The same steps returned to the same window state. Check whether the task is already complete. Otherwise change approach instead of repeating these inputs.",
+            "Recent steps revisited the same view. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
         }),
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),

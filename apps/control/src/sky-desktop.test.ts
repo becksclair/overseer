@@ -1055,6 +1055,35 @@ describe("app control", () => {
 });
 
 describe("installation", () => {
+  test("parallel discovery shares a cold start and keeps each caller's own cancellation", async () => {
+    let waking = 0;
+    const gate = Promise.withResolvers<void>();
+    const socketPath = join(root, "parallel.sock");
+    const cold = skyDesktop(
+      skyNative(socketPath, async () => {
+        waking++;
+        await gate.promise;
+        if (waking !== 1) throw new Error("duplicate service start");
+        service.stop();
+        service = await startService(socketPath);
+      }),
+    );
+    const cancel = new AbortController();
+    const steps = [cancel.signal, undefined, undefined].map((signal) =>
+      cold.invoke("desktop_list_windows", {}, { isCurrent: () => true, signal }),
+    );
+    await Bun.sleep(20);
+    cancel.abort();
+    gate.resolve();
+    expect((await Promise.all(steps)).map((result) => result.kind)).toEqual([
+      "cancelled",
+      "windows",
+      "windows",
+    ]);
+    expect(waking).toBe(1);
+    cold.dispose();
+  });
+
   test("is absent without the client, and starts an idle service through it once", async () => {
     expect(createSkyDesktop({ HOME: root })).toBeUndefined();
     let woken = 0;

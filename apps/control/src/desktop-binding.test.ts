@@ -911,3 +911,119 @@ test("an alternative after a repeated route stays available", async () => {
   expect(calls()).toBe(4);
   expect(stops()).toBe(0);
 });
+
+test("returning to the same selection signals a replan despite pixel changes and extra copies", async () => {
+  let title = "",
+    selected = "",
+    i = 0;
+  const p = proposalFixture(async (name) => {
+    p.state.latest = String(++i);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(i),
+        window: {
+          pid: 12,
+          window_id: 43,
+          bundle_id: "com.apple.finder",
+          app: "Finder",
+          title,
+          hidden: false,
+          focused: true,
+        },
+        elements: [
+          { id: i, role: "row", states: ["selected"], label: selected, box: [20, i, 40, 20] },
+          { id: i + 500, role: "text", label: "volatile-" + i },
+        ],
+        png: new Uint8Array([33, i]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  const act = async (folder: string, target: string, key?: string) => {
+    title = folder;
+    selected = target;
+    const [frame] = await Promise.all(
+      p.batch([
+        key
+          ? ["desktop_press_key", { observation: "n" + i, key }]
+          : ["desktop_click", { observation: "n" + i, element: i }],
+      ]),
+    );
+    const view = await inspectStep(frame);
+    await p.binding.desktop!.beforeSend();
+    return view?.data;
+  };
+  const home = "Summer",
+    child = "Planning",
+    file = "Run sheet";
+  await act(home, child);
+  await act(child, file);
+  await act(child, file, "Cmd+C");
+  await act(home, child, "Command+Up");
+  await act(child, file);
+  await act(child, file, "Cmd+C");
+  await act(child, file, "cmd+c");
+  await act(home, child, "Cmd+Up");
+  const again = await act(child, file);
+  expect(again).toHaveProperty("repetition");
+  expect(JSON.stringify((again as { repetition: string }).repetition)).not.toContain(file);
+  expect(p.state.progress.some((text) => text.includes("same"))).toBe(true);
+  expect(p.state.progress.join(" ")).not.toContain(file);
+  expect(await act(home, "Reports")).not.toHaveProperty("repetition");
+  expect(await act("Reports", file)).not.toHaveProperty("repetition");
+  expect(p.state.stopped).toEqual([]);
+});
+
+test("a new selection in each window and an identical looking view in another window are progress", async () => {
+  let visits = 0;
+  const p = proposalFixture(async (name) => {
+    const n = visits++;
+    p.state.latest = String(n);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(n),
+        window: {
+          pid: 12,
+          window_id: n < 12 ? 40 : n,
+          bundle_id: "com.example.editor",
+          app: "Editor",
+          title: n % 2 ? "Folder A" : "Folder B",
+          hidden: false,
+          focused: true,
+        },
+        elements: [
+          {
+            id: 2,
+            role: "row",
+            states: ["selected"],
+            label: n < 12 ? "Project " + Math.floor(n / 2) : "Same",
+            box: [20, 15, 40, 20],
+          },
+        ],
+        png: new Uint8Array([33, n]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  for (let i = 0; i < 20; i++) {
+    const [frame] = await Promise.all(
+      p.batch([["desktop_click", { observation: "n" + i, element: 2 }]]),
+    );
+    expect((await inspectStep(frame))?.data).not.toHaveProperty("repetition");
+  }
+  expect(p.state.stopped).toEqual([]);
+});
