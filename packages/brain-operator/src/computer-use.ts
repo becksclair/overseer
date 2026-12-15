@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import {
   createAssistantMessageEventStream,
+  getCurrentTools,
+  validateToolArguments,
   type AssistantMessage,
   type SimpleStreamOptions,
   type TranscriptContext,
@@ -31,13 +33,40 @@ type Frame = Call & {
   image?: string;
   data?: unknown;
 };
+type Slot = { call: Call; stub: Record<string, unknown>; frame?: Frame; started?: boolean };
 type Prefix = { digest: string; length: number };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
 type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
 type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
 
+type DesktopAdapterRecord = (update: {
+  taskOrdinal?: number;
+  wireStep?: number;
+  parsed?: readonly { name: string; id: string; argumentsError: boolean }[];
+  rejection?: Rejection;
+}) => void;
+
 const unavailable = () => new Error("Computer observation unavailable");
+const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// A malformed proposal may be corrected once. That one inference cannot reissue
+// a previous input, even with a new call ID, reordered fields or another snapshot.
+function actionKeys({ name, arguments: args }: ToolCall) {
+  if (name === "desktop_list_windows" || name === "desktop_observe") return [];
+  const { observation, ...input } = args;
+  if (name === "desktop_press_key") {
+    const key = shortcut(input.key);
+    if (key) input.key = key;
+    input.times ??= 1;
+  } else if (name === "desktop_click") {
+    input.clicks ??= 1;
+    input.button ??= "left";
+  }
+  const keys = [digest([name, Object.entries(input).toSorted(([a], [b]) => a.localeCompare(b))])];
+  if (typeof observation === "string") keys.push(digest(observation));
+  return keys;
+}
 
 // Committed before the next inference. Capture is known after decoding, delivery and
 // action success are not. Even a refused action can return a fresh screenshot.
@@ -141,7 +170,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
   return value;
 }
 
-function readback(frame: Frame, next: ToolCall, ids: Set<string>, edits: Set<string>) {
+function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<string>) {
   if (
     !frame.image ||
     !frame.data ||
@@ -156,7 +185,7 @@ function readback(frame: Frame, next: ToolCall, ids: Set<string>, edits: Set<str
     return;
   const windowTitle = "title" in window ? displayName(window.title, ids, edits) : undefined;
   const selected: string[] = [];
-  let control: string | undefined;
+
   if (
     Array.isArray(elements) &&
     typeof width === "number" &&
@@ -164,13 +193,13 @@ function readback(frame: Frame, next: ToolCall, ids: Set<string>, edits: Set<str
     typeof height === "number" &&
     height > 0
   ) {
-    const args = next.arguments;
-    const target =
-      typeof id === "string" &&
-      id &&
-      args.observation === id &&
-      Number.isSafeInteger(args.element) &&
-      elements.filter((e) => e?.id === args.element).length === 1;
+    const targets = next.filter(
+      ({ call }) =>
+        typeof id === "string" &&
+        !!id &&
+        call.original.arguments.observation === id &&
+        Number.isSafeInteger(call.original.arguments.element),
+    );
     for (const item of elements) {
       if (
         !item ||
@@ -197,8 +226,8 @@ function readback(frame: Frame, next: ToolCall, ids: Set<string>, edits: Set<str
       const row = /^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role);
       const selection = row && states.includes("selected") && selected.length < 2;
       const targeted =
-        target &&
-        item.id === args.element &&
+        targets.some(({ call }) => call.original.arguments.element === item.id) &&
+        elements.filter((e) => e?.id === item.id).length === 1 &&
         (row ||
           /^(?:AX)?(?:button|menu_?item|check_?box|radio_?button|tab|pop_?up_?button)$/iu.test(
             item.role,
@@ -206,11 +235,13 @@ function readback(frame: Frame, next: ToolCall, ids: Set<string>, edits: Set<str
       if (!selection && !targeted) continue;
       const label = displayName(item.label, ids, edits);
       if (!label) continue;
-      if (targeted) control = label;
+      if (targeted)
+        for (const { call } of targets)
+          if (call.original.arguments.element === item.id) call.control = label;
       if (selection) selected.push(label);
     }
   }
-  return { windowTitle, selected: selected.length ? selected : undefined, control };
+  return { windowTitle, selected: selected.length ? selected : undefined };
 }
 
 function pixel(value: unknown) {
@@ -287,11 +318,13 @@ type PriorStep = ReturnType<typeof actionAttempt> & {
 };
 
 /** One dispatch. The agent sees only sanitized calls and fixed receipts. Only the
- * provider sees the latest raw pair and a bounded projection of prior steps. */
+ * provider sees the latest raw batch and a bounded projection of prior steps. */
 export class ObservationRun {
-  #grant?: Grant;
-  #pending?: Call;
-  #next?: Frame;
+  #grants: Grant[] = [];
+  #batch: Slot[] = [];
+  #corrected = false;
+  #wireStep = 0;
+  #closed = false;
   #prefix?: Prefix;
   #stage: Rejection = "authority";
   #rejected = false;
@@ -300,6 +333,7 @@ export class ObservationRun {
   readonly #ids = new Set<string>();
   readonly #steps?: PriorStep[];
   readonly #edits = new Set<string>();
+  readonly #attempted = new Set<string>();
 
   constructor(
     readonly route: ReturnType<typeof fireworksRoute>,
@@ -319,7 +353,8 @@ export class ObservationRun {
     try {
       return (
         (!this.#desktop || this.#desktop.isCurrent() === true) &&
-        (!this.#grant || this.#grant.current())
+        !this.#closed &&
+        this.#grants.every((grant) => grant.current())
       );
     } catch {
       return false;
@@ -327,7 +362,7 @@ export class ObservationRun {
   }
 
   // Pi turns several different failures into the same error result. Track the boundary
-  // crossed by this serial call, without inspecting any exception or tool error text.
+  // crossed without inspecting any exception or tool error text.
   reportRejection(stage = this.#stage) {
     if (this.#rejected) return;
     this.#rejected = true;
@@ -346,36 +381,57 @@ export class ObservationRun {
   release() {
     this.#ids.clear();
     this.#edits.clear();
+    this.#attempted.clear();
     if (this.#steps) this.#steps.length = 0;
-    this.#releaseFrame();
+    this.#closed = true;
+    this.#batch = [];
+    this.#releaseGrants();
   }
 
-  #releaseFrame() {
-    this.#grant?.release();
-    this.#grant = undefined;
-    this.#pending = undefined;
-    this.#next = undefined;
+  #releaseGrants() {
+    for (const grant of this.#grants) grant.release();
+    this.#grants = [];
   }
 
-  /** Pi emits tool_execution_start before this hook. The event therefore carries only {}. */
-  arguments(name: string) {
-    if (this.#pending?.original.name !== name) throw this.#failure("call_binding");
+  /** Pi emits tool_execution_start before this hook. Only the identity of the
+   * empty placeholder connects it to the preflighted call, even for repeated names. */
+  arguments(name: string, stub: unknown) {
+    const slot = this.#batch.find((s) => s.stub === stub);
+    if (!slot || slot.call.original.name !== name) throw this.#failure("call_binding");
     if (!this.current()) throw this.#failure("authority");
-    return this.#pending.original.arguments;
+    return slot.call.original.arguments;
   }
 
   async invoke(name: string, args: unknown, call: HostCall) {
-    const pending = this.#pending;
+    const index = this.#batch.findIndex((slot) => slot.call.localId === call.toolCallId);
+    const slot = this.#batch[index];
     const run = call.signal;
-    if (!pending || pending.localId !== call.toolCallId || pending.original.name !== name)
+    if (!slot || slot.started || slot.call.original.name !== name)
       throw this.#failure("call_binding");
     if (!run || run.aborted || !this.current()) throw this.#failure("authority");
-    // The last observation has been used. Its expiry must not cancel the next capture.
-    this.#releaseFrame();
+    // All siblings were prepared before Pi starts the batch in proposal order.
+    if (index === 0) {
+      this.#releaseGrants();
+      this.#stage = "tool_result";
+    }
+    slot.started = true;
+    const pending = slot.call;
     call.toolCallId = pending.original.id;
-    this.#stage = "host_invoke";
-    const result = await this.binding.invoke(name, args, call);
-    this.#stage = "tool_result";
+    if (this.#desktop)
+      Object.defineProperty(call, "desktopBatch", { value: { index, size: this.#batch.length } });
+    let result: unknown;
+    try {
+      if (this.#desktop) {
+        for (const key of actionKeys(pending.original)) this.#attempted.add(key);
+        // Exclude edits from every sibling's projected labels, regardless of result order.
+        const { text, value } = pending.original.arguments;
+        for (const edit of [text, value])
+          if (typeof edit === "string" && edit.length <= 64) this.#edits.add(editDigest(edit));
+      }
+      result = await this.binding.invoke(name, args, call);
+    } catch {
+      throw this.#failure("host_invoke");
+    }
     // Always claim, even after cancellation, to erase late host results.
     const ready = Promise.withResolvers<string>();
     const use = async (input: {
@@ -389,11 +445,12 @@ export class ObservationRun {
       if (signal.aborted) throw this.#failure("authority");
       if (this.#desktop ? data === undefined : !png) throw unavailable();
       const released = Promise.withResolvers<void>();
-      this.#grant = {
+      if (!this.current()) throw this.#failure("authority");
+      this.#grants.push({
         signal,
         current: () => !signal.aborted && isCurrent(),
         release: released.resolve,
-      };
+      });
       if (!this.current()) throw this.#failure("authority");
       const image =
         png === undefined
@@ -411,9 +468,10 @@ export class ObservationRun {
       const snapshot: unknown = desktop ? JSON.parse(JSON.stringify(data)) : undefined;
       if (desktop) this.#rememberIds(snapshot);
       let text = desktop ? this.fence(snapshot) : label;
-      if (this.#steps?.length) text += "\n" + this.fence({ priorSteps: this.#steps });
+      if (slot === this.#batch.at(-1) && this.#steps?.length)
+        text += "\n" + this.fence({ priorSteps: this.#steps });
       const receipt = desktop ? this.fence(desktopReceipt(snapshot, !!image)) : label;
-      this.#next = { ...pending, label, text, image, receipt, data: snapshot };
+      slot.frame = { ...pending, label, text, image, receipt, data: snapshot };
       ready.resolve(receipt);
       await released.promise;
     };
@@ -427,11 +485,8 @@ export class ObservationRun {
 
   // A row becomes history only after delivery and a fresh tool choice. Associate
   // an element with its label now, before releasing the observation it refers to.
-  #rememberStep(frame: Frame, next: ToolCall) {
+  #rememberStep(frame: Frame, next: Slot[]) {
     if (!this.#steps) return;
-    const { text, value } = frame.original.arguments;
-    for (const edit of [text, value])
-      if (typeof edit === "string" && edit.length <= 64) this.#edits.add(editDigest(edit));
     const view = readback(frame, next, this.#ids, this.#edits);
     this.#steps.push({
       ...actionAttempt(frame.original, frame.data),
@@ -445,12 +500,17 @@ export class ObservationRun {
       Buffer.byteLength(JSON.stringify({ priorSteps: this.#steps })) > MAX_STEP_BYTES
     )
       this.#steps.shift();
-    return view?.control;
   }
 
-  async verify() {
-    const grant = this.#grant;
-    if (!grant || !this.current()) return false;
+  async verify(localId?: string) {
+    const grant = this.#grants[0];
+    // Pi commits each receipt in order. A later missing result cannot turn a
+    // valid earlier receipt into an authority failure. Sending requires all of them.
+    const ready =
+      localId === undefined
+        ? this.#batch.every((slot) => slot.frame)
+        : this.#batch.some((slot) => slot.call.localId === localId && slot.frame);
+    if (!grant || !ready || !this.current()) return false;
     try {
       const verify = this.binding.verifyObservation;
       return (!verify || (await abortable(verify, grant.signal))) && this.current();
@@ -459,15 +519,25 @@ export class ObservationRun {
     }
   }
 
-  async stream(ctx: TranscriptContext, options?: SimpleStreamOptions) {
+  async stream(
+    ctx: TranscriptContext,
+    options?: SimpleStreamOptions,
+    correction?: Rejection,
+  ): Promise<ReturnType<typeof createAssistantMessageEventStream>> {
     this.#stage = "authority";
-    const signal = this.#grant?.signal ?? options?.signal;
+    const signal = this.#grants.length
+      ? AbortSignal.any(this.#grants.map((grant) => grant.signal))
+      : options?.signal;
+    let attemptRecord: DesktopAdapterRecord | undefined;
     try {
       const { models, model } = this.route;
       const desktop = this.#desktop;
-      const frame = this.#next;
-      this.#next = undefined;
-      if (!signal || signal.aborted || !this.current() || !!this.#prefix !== !!frame)
+      const frames = this.#batch.map((slot) => {
+        if (!slot.frame) throw unavailable();
+        return slot.frame;
+      });
+      const images = frames.filter((frame) => frame.image);
+      if (!signal || signal.aborted || !this.current() || !!this.#prefix !== !!frames.length)
         throw unavailable();
       if (desktop && (await abortable(() => desktop.beforeSend(), signal)) !== true)
         throw unavailable();
@@ -476,25 +546,64 @@ export class ObservationRun {
         throw unavailable();
 
       let sent = false;
-      const response = models.streamSimple(model, frame ? continuation(ctx, frame) : ctx, {
+      let prefix: Prefix | undefined;
+      const wireStep = ++this.#wireStep;
+      const ids = new Map<string, number>();
+      let conflict: Rejection | undefined;
+      const transport = {
+        desktop: !!desktop,
+        image: !!images.length,
+        onAttempt: (record: DesktopAdapterRecord, _index: number) => {
+          attemptRecord = (update) => {
+            try {
+              record(update);
+            } catch {
+              // Synthetic capture cannot change dispatch or recovery.
+            }
+          };
+        },
+        validate: (body: Record<string, unknown>) => {
+          prefix = validateRequest(body, this.#names, this.#prefix, frames, !!this.#steps);
+          if (correction && Array.isArray(body.tools)) {
+            body.tools[0].function.description +=
+              " Adapter proposalCorrection (" +
+              correction +
+              "). None of the rejected proposal ran. Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.";
+          }
+        },
+        admit: () => {
+          if (sent || signal.aborted || !this.current()) return false;
+          sent = true;
+          return true;
+        },
+      };
+      const response = models.streamSimple(model, frames.length ? continuation(ctx, frames) : ctx, {
         ...options,
         signal,
-        fetch: this.route.fetchFor({
-          image: !!frame?.image,
-          desktop: !!desktop,
-          validate: (body) => {
-            this.#prefix = validateRequest(body, this.#names, this.#prefix, frame, !!this.#steps);
-          },
-          admit: () => {
-            if (sent || signal.aborted || !this.current()) return false;
-            sent = true;
-            return true;
-          },
-        }),
+        fetch: this.route.fetchFor(transport),
+        onProviderStreamEvent: (event) => {
+          // Pi can combine two distinct stream indexes that share an id.
+          if (
+            !desktop ||
+            !event ||
+            typeof event !== "object" ||
+            !("choices" in event) ||
+            !Array.isArray(event.choices)
+          )
+            return;
+          const deltas = event.choices[0]?.delta?.tool_calls;
+          if (!Array.isArray(deltas)) return;
+          for (const delta of deltas) {
+            if (typeof delta?.id !== "string" || !delta.id || typeof delta.index !== "number")
+              continue;
+            if (ids.has(delta.id) && ids.get(delta.id) !== delta.index) conflict = "duplicate_id";
+            ids.set(delta.id, delta.index);
+          }
+        },
         onPayload: (payload) => {
           if (!this.current() || completionsAmbientSettings().length) throw unavailable();
           const references = this.#steps && desktop?.references;
-          if (!frame?.image && !references?.length) return;
+          if (!images.length && !references?.length) return;
           if (
             !payload ||
             typeof payload !== "object" ||
@@ -519,17 +628,30 @@ export class ObservationRun {
               this.fence({ priorCallerRequests: references });
             messages[index] = { ...owner, content: [{ type: "text", text }, ...owner.content] };
           }
-          if (!frame?.image) return;
+          if (!images.length) return;
           // Pi groups tool images under a synthetic user role. Repeat provenance next to the pixels.
           const group = payload.messages.at(-1);
           if (group?.role !== "user" || group.content?.[0]?.type !== "text") throw unavailable();
-          group.content[0].text = frame.label;
+          if (group.content.length !== images.length + 1) throw unavailable();
+          group.content = images.flatMap((frame, index) => [
+            { type: "text", text: frame.label },
+            group.content[index + 1],
+          ]);
         },
       });
       // Pi Agent stores partial messages too. Never pass raw deltas, provider metadata,
       // thinking, tool arguments or error echoes through the agent stream.
       const answer = await abortable(() => response.result(), signal);
-      if (!sent || signal.aborted || !this.current()) throw unavailable();
+      if (!sent || !prefix || signal.aborted || !this.current()) throw unavailable();
+      const calls = answer.content.filter((block) => block.type === "toolCall");
+      attemptRecord?.({
+        wireStep,
+        parsed: calls.map(({ name, id, argumentsError }) => ({
+          name,
+          id,
+          argumentsError: !!argumentsError,
+        })),
+      });
       const { usage, timestamp, durationMs } = answer;
       if (
         Object.entries(usage).some(
@@ -542,10 +664,28 @@ export class ObservationRun {
         outputTokens: usage.output,
         cachedTokens: usage.cacheRead,
       });
-      if (frame && !(await this.verify())) throw this.#failure("authority");
+      if (frames.length && !(await this.verify())) throw this.#failure("authority");
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
-      const content = this.#content(answer, frame);
+      if (desktop && answer.stopReason === "toolUse") {
+        const reason = conflict ?? this.#preflight(calls, ctx);
+        if (reason) {
+          this.#stage = reason;
+          if (!this.#corrected) {
+            this.#corrected = true;
+            attemptRecord?.({ rejection: reason });
+            return this.stream(ctx, options, reason);
+          }
+          throw unavailable();
+        }
+        if (
+          correction &&
+          calls.some((call) => actionKeys(call).some((key) => this.#attempted.has(key)))
+        )
+          throw this.#failure("call_binding");
+      }
+      const content = this.#content(answer, calls, frames);
+      this.#prefix = prefix;
       const clean = createAssistantMessageEventStream();
       clean.end({
         role: "assistant",
@@ -560,41 +700,76 @@ export class ObservationRun {
       });
       return clean;
     } catch {
-      this.reportRejection(signal?.aborted || !this.current() ? "authority" : this.#stage);
+      const rejection = signal?.aborted || !this.current() ? "authority" : this.#stage;
+      attemptRecord?.({ rejection });
+      this.reportRejection(rejection);
       throw unavailable();
     }
   }
 
-  #content(answer: AssistantMessage, frame?: Frame): AssistantMessage["content"] {
+  #preflight(calls: ToolCall[], ctx: TranscriptContext): Rejection | undefined {
+    if (!calls.length) return "missing_tool";
+    const ids = new Set<string>();
+    const declarations = getCurrentTools(ctx.messages);
+    for (const call of calls) {
+      if (!call.name) return "missing_tool";
+      const tool = this.binding.tools.find((t) => t.name === call.name);
+      if (!tool) return "unknown_tool";
+      if (!call.id) return "missing_id";
+      if (typeof call.id !== "string" || !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(call.id))
+        return "malformed_id";
+      if (ids.has(call.id)) return "duplicate_id";
+      ids.add(call.id);
+      if (call.argumentsError || !tool.inputSchema.safeParse(call.arguments).success)
+        return "raw_arguments";
+      const declaration = declarations.find((t) => t.name === call.name);
+      if (!declaration) throw unavailable();
+      try {
+        validateToolArguments(declaration, call);
+      } catch {
+        return "pi_validation";
+      }
+    }
+  }
+
+  #content(
+    answer: AssistantMessage,
+    calls: ToolCall[],
+    frames: Frame[],
+  ): AssistantMessage["content"] {
     const desktop = this.#desktop;
-    if (answer.stopReason === "toolUse" && (desktop || !frame)) {
-      this.#stage = "invalid_tool";
-      const calls = answer.content.filter((part) => part.type === "toolCall");
-      const original = calls[0];
+    if (answer.stopReason === "toolUse" && (desktop || !frames.length)) {
       if (
-        calls.length !== 1 ||
-        !original ||
-        !this.#names.includes(original.name) ||
-        !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(original.id)
+        !desktop &&
+        (calls.length !== 1 ||
+          calls[0]?.name !== OBSERVE ||
+          !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(calls[0].id) ||
+          calls[0].argumentsError)
       )
-        throw unavailable();
-      if (original.argumentsError) throw this.#failure("raw_arguments");
-      const localId = desktop ? `call_${crypto.randomUUID().replaceAll("-", "")}` : original.id;
-      const { type, id, name, arguments: args } = original;
-      if (desktop) this.#ids.add(id);
-      const control = frame ? this.#rememberStep(frame, original) : undefined;
-      this.#pending = { localId, original: { type, id, name, arguments: args }, control };
+        throw this.#failure("invalid_tool");
+      const batch = calls.map(({ type, id, name, arguments: args }) => {
+        if (desktop) this.#ids.add(id);
+        const localId = desktop ? `call_${crypto.randomUUID().replaceAll("-", "")}` : id;
+        return { call: { localId, original: { type, id, name, arguments: args } }, stub: {} };
+      });
+      for (const frame of frames) this.#rememberStep(frame, batch);
+      this.#batch = batch;
       this.#stage = "pi_validation";
-      return [{ type: "toolCall", id: localId, name: original.name, arguments: {} }];
+      return batch.map(({ call, stub }) => ({
+        type: "toolCall",
+        id: call.localId,
+        name: call.original.name,
+        arguments: stub,
+      }));
     }
     if (answer.stopReason !== "stop") throw unavailable();
-    if (!frame || (desktop?.canReport && desktop.canReport() !== true))
+    if (!frames.length || (desktop?.canReport && desktop.canReport() !== true))
       throw this.#failure("missing_observation");
-    const text = observationText(answer, frame.image);
+    const text = observationText(answer, frames);
     if (desktop) {
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|priorSteps|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         /[a-z0-9+/_-]{64}/iu.test(text.replaceAll(/[\r\n]/gu, ""))
@@ -618,28 +793,38 @@ export class ObservationRun {
   }
 }
 
-/** Copy only the final pair. Older pairs keep their local ids, empty arguments and fixed receipts. */
-function continuation(ctx: TranscriptContext, frame: Frame): TranscriptContext {
-  const assistant = ctx.messages.at(-2);
-  const result = ctx.messages.at(-1);
-  if (
-    assistant?.role !== "assistant" ||
-    assistant.content[0]?.type !== "toolCall" ||
-    assistant.content[0].id !== frame.localId ||
-    result?.role !== "toolResult" ||
-    result.isError ||
-    result.toolName !== frame.original.name ||
-    result.toolCallId !== frame.localId
-  )
+/** Only the final matched batch gets private arguments and results. */
+function continuation(ctx: TranscriptContext, frames: Frame[]): TranscriptContext {
+  const start = ctx.messages.length - frames.length - 1;
+  const assistant = ctx.messages[start];
+  if (assistant?.role !== "assistant" || assistant.content.length !== frames.length)
     throw unavailable();
-  const content: typeof result.content = [{ type: "text", text: frame.text }];
-  if (frame.image) content.push({ type: "image", mimeType: "image/png", data: frame.image });
+  const results = frames.map((frame, i) => {
+    const call = assistant.content[i];
+    const result = ctx.messages[start + i + 1];
+    if (
+      call?.type !== "toolCall" ||
+      call.id !== frame.localId ||
+      call.name !== frame.original.name ||
+      result?.role !== "toolResult" ||
+      result.isError ||
+      result.toolName !== call.name ||
+      result.toolCallId !== frame.localId ||
+      result.content.length !== 1 ||
+      result.content[0]?.type !== "text" ||
+      result.content[0].text !== frame.receipt
+    )
+      throw unavailable();
+    const content: typeof result.content = [{ type: "text", text: frame.text }];
+    if (frame.image) content.push({ type: "image", mimeType: "image/png", data: frame.image });
+    return { ...result, toolCallId: frame.original.id, content };
+  });
   return {
     ...ctx,
     messages: [
-      ...ctx.messages.slice(0, -2),
-      { ...assistant, content: [frame.original] },
-      { ...result, toolCallId: frame.original.id, content },
+      ...ctx.messages.slice(0, start),
+      { ...assistant, content: frames.map((f) => f.original) },
+      ...results,
     ],
   };
 }
@@ -649,7 +834,7 @@ function validateRequest(
   body: Record<string, unknown>,
   names: string[],
   prefix: Prefix | undefined,
-  frame: Frame | undefined,
+  frames: Frame[],
   compact: boolean,
 ) {
   const { messages, tools } = body;
@@ -660,52 +845,65 @@ function validateRequest(
     tools.some((tool, i) => tool?.function?.name !== names[i])
   )
     throw unavailable();
-  const digest = (history: unknown[]) =>
-    createHash("sha256")
-      .update(JSON.stringify([history, tools]))
-      .digest("hex");
-  if (!frame) return { digest: digest(messages), length: messages.length };
-
-  const { original, image, text, label } = frame;
-  const end = messages.length - (image ? 3 : 2);
+  if (!frames.length) return { digest: digest([messages, tools]), length: messages.length };
+  const images = frames.filter((frame) => frame.image);
+  const end = messages.length - frames.length - 1 - (images.length ? 1 : 0);
   const history = messages.slice(0, end);
-  if (!prefix || digest(history) !== prefix.digest) throw unavailable();
-  const [call, tool, group] = messages.slice(end);
-  const fn = call?.tool_calls?.[0];
+  if (!prefix || digest([history, tools]) !== prefix.digest) throw unavailable();
+  const call = messages[end];
   if (
     call?.role !== "assistant" ||
-    call.tool_calls?.length !== 1 ||
-    fn?.id !== original.id ||
-    fn.type !== "function" ||
-    fn.function?.name !== original.name ||
-    fn.function.arguments !== JSON.stringify(original.arguments) ||
-    tool?.role !== "tool" ||
-    tool.tool_call_id !== original.id ||
-    tool.content !== text
+    !Array.isArray(call.tool_calls) ||
+    call.tool_calls.length !== frames.length
   )
     throw unavailable();
-  if (
-    image &&
-    (group?.role !== "user" ||
+  const safe = frames.map(({ original, text, localId }, i) => {
+    const fn = call.tool_calls[i];
+    const tool = messages[end + 1 + i];
+    if (
+      fn?.id !== original.id ||
+      fn.type !== "function" ||
+      fn.function?.name !== original.name ||
+      fn.function.arguments !== JSON.stringify(original.arguments) ||
+      tool?.role !== "tool" ||
+      tool.tool_call_id !== original.id ||
+      tool.content !== text
+    )
+      throw unavailable();
+    return { ...fn, id: localId, function: { ...fn.function, arguments: "{}" } };
+  });
+  if (images.length) {
+    const group = messages.at(-1);
+    if (
+      group?.role !== "user" ||
       !Array.isArray(group.content) ||
-      group.content.length !== 2 ||
-      group.content[0]?.type !== "text" ||
-      group.content[0].text !== label ||
-      group.content[1]?.type !== "image_url" ||
-      group.content[1].image_url?.url !== `data:image/png;base64,${image}`)
-  )
-    throw unavailable();
-
-  // Pi will render this pair again from sanitized history, without the grouped image.
-  const safe = { ...fn, id: frame.localId, function: { ...fn.function, arguments: "{}" } };
+      group.content.length !== images.length * 2
+    )
+      throw unavailable();
+    for (const [i, frame] of images.entries()) {
+      const label = group.content[i * 2],
+        image = group.content[i * 2 + 1];
+      if (
+        label?.type !== "text" ||
+        label.text !== frame.label ||
+        image?.type !== "image_url" ||
+        image.image_url?.url !== `data:image/png;base64,${frame.image}`
+      )
+        throw unavailable();
+    }
+  }
   history.push(
-    { ...call, tool_calls: [safe] },
-    { ...tool, tool_call_id: frame.localId, content: frame.receipt },
+    { ...call, tool_calls: safe },
+    ...frames.map((frame, i) => ({
+      ...messages[end + 1 + i],
+      tool_call_id: frame.localId,
+      content: frame.receipt,
+    })),
   );
   // Validate Pi's full history before shortening the provider copy. The initial
   // conversation and the exact latest call, result and grouped image stay intact.
   if (compact) messages.splice(prefix.length, end - prefix.length);
-  return { digest: digest(history), length: prefix.length };
+  return { digest: digest([history, tools]), length: prefix.length };
 }
 
 async function encode(png: Uint8Array, current: () => boolean) {
@@ -723,7 +921,7 @@ async function encode(png: Uint8Array, current: () => boolean) {
   return data;
 }
 
-function observationText(answer: AssistantMessage, data?: string) {
+function observationText(answer: AssistantMessage, frames: Frame[]) {
   if (answer.content.some((part) => part.type === "toolCall"))
     throw new Error("Incomplete observation");
   separateFireworksAnswer(answer);
@@ -742,7 +940,7 @@ function observationText(answer: AssistantMessage, data?: string) {
     !text ||
     text.length > MAX_VISUAL_ANSWER ||
     /data:image\/|;base64,|iVBORw0KGgo|89504e470d0a1a0a|137,80,78,71,13,10,26,10/iu.test(compact) ||
-    blocks?.some((part) => data?.includes(part))
+    blocks?.some((part) => frames.some((frame) => frame.image?.includes(part)))
   )
     throw new Error("Invalid observation description");
   return text;

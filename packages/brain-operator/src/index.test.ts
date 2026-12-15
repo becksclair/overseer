@@ -4184,35 +4184,448 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
-  test.each(["parallel", "unknown", "bad args", "invalid JSON"])(
-    "desktop rejects %s before invoking the host",
+  function desktopProposal(...proposals: [string, string, string][]) {
+    const tool_calls = proposals.map(([id, name, args], index) => ({
+      index,
+      id,
+      type: "function",
+      function: { name, arguments: args },
+    }));
+    const chunk = {
+      id: "private-response",
+      model: selection.model,
+      choices: [{ index: 0, delta: { tool_calls }, finish_reason: "tool_calls" }],
+      usage: { prompt_tokens: 12, completion_tokens: 5 },
+    };
+    return new Response("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+
+  test("desktop runs independent reads concurrently and links each result and image in proposal order", async () => {
+    const { fixture, tools, run, first, second, encoded, transcripts, usage, rejections } =
+      await desktopSetup();
+    const waiting = Promise.withResolvers<void>();
+    const started: unknown[] = [];
+    const finished: string[] = [];
+    const wire: string[] = [];
+    const proposals: [string, string, string][] = [
+      ["private-a", "desktop_observe", '{"app":"Red"}'],
+      ["private-b", "desktop_list_windows", "{}"],
+      ["private-c", "desktop_observe", '{"app":"Blue"}'],
+    ];
+    tools.invoke = async (name, args, call) => {
+      started.push([call.toolCallId, name, args, call.desktopBatch, call.untrustedSources]);
+      if (call.toolCallId === "private-a") await waiting.promise;
+      if (call.toolCallId === "private-c") waiting.resolve();
+      finished.push(call.toolCallId);
+      return desktopObservation({
+        isCurrent: () => true,
+        data: { value: call.toolCallId + "-result" },
+        png:
+          call.toolCallId === "private-a"
+            ? first
+            : call.toolCallId === "private-c"
+              ? second
+              : undefined,
+      });
+    };
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      if (wire.length === 1) return desktopProposal(...proposals);
+      fixture.answer(() => "Both reads completed.");
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(started).toEqual(
+      proposals.map(([id, name, args], index) => [
+        id,
+        name,
+        JSON.parse(args),
+        { index, size: 3 },
+        ["batch"],
+      ]),
+    );
+    expect(finished).toEqual(["private-b", "private-c", "private-a"]);
+    expect(fixture.requests.map((r) => r.parallelToolCalls)).toEqual([true, true]);
+    expect(wire).toHaveLength(2);
+    const messages = JSON.parse(wire[1]!);
+    expect(messages.slice(0, 2)).toEqual(JSON.parse(wire[0]!));
+    expect(messages[2].tool_calls).toEqual(
+      proposals.map(([id, name, args]) => ({
+        id,
+        type: "function",
+        function: { name, arguments: args },
+      })),
+    );
+    for (const [index, [id]] of proposals.entries()) {
+      expect(messages[index + 3].tool_call_id).toBe(id);
+      expect(messages[index + 3].content).toContain(id + "-result");
+    }
+    const group = messages.at(-1).content;
+    expect(group).toHaveLength(4);
+    for (const [i, id, bytes] of [
+      [0, "private-a", sample],
+      [2, "private-c", encoded],
+    ] as const) {
+      expect(group[i].text).toContain('source="sky-cua"');
+      expect(group[i].text).toContain(id);
+      expect(group[i + 1].image_url.url).toBe("data:image/png;base64," + bytes);
+    }
+    expect(usage).toHaveLength(2);
+    expect(rejections).toEqual([]);
+    expect(first.some(Boolean) || second.some(Boolean)).toBe(false);
+    expect(toolResults(transcripts)).toHaveLength(3);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /private-|image_url|iVBOR|Red|Blue/u,
+    );
+  });
+
+  test.each(["missing", "throw", "stale", "echo"])(
+    "desktop isolates a %s sibling result without resubmitting the batch",
     async (kind) => {
-      const { fixture, run, calls, transcripts, rejections } = await desktopSetup();
-      fixture.inspect(() => {});
-      fixture.end({
-        toolCall:
-          kind === "parallel"
-            ? ["desktop_list_windows", "desktop_list_windows"]
-            : kind === "unknown"
-              ? "other"
-              : "desktop_list_windows",
-        toolArguments:
-          kind === "bad args"
-            ? '{"extra":"private-input"}'
-            : kind === "invalid JSON"
-              ? '{"private-input"'
-              : "{}",
+      const { fixture, tools, run, first, second, encoded, transcripts, rejections } =
+        await desktopSetup();
+      const calls: string[] = [];
+      tools.invoke = async (_, __, call) => {
+        const { index } = call.desktopBatch!;
+        calls.push(call.toolCallId);
+        if (index === 1 && kind === "missing") return undefined;
+        if (index === 1 && kind === "throw") throw new Error("private-exception");
+        return desktopObservation({
+          png: index ? second : first,
+          data: { label: "private-raw" },
+          isCurrent: () => !index || kind !== "stale",
+        });
+      };
+      fixture.inspect(() => {
+        if (fixture.requests.length === 1)
+          return desktopProposal(
+            ["private-a", "desktop_observe", '{"app":"Red"}'],
+            ["private-b", "desktop_observe", '{"app":"Blue"}'],
+          );
+        fixture.answer(() => encoded.slice(38, 70));
       });
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
-      expect(fixture.requests).toHaveLength(1);
-      expect(calls).toEqual([]);
+      expect(calls).toEqual(["private-a", "private-b"]);
+      expect(fixture.requests).toHaveLength(kind === "echo" ? 2 : 1);
       expect(rejections).toEqual([
-        [kind === "parallel" || kind === "unknown" ? "invalid_tool" : "raw_arguments"],
+        [
+          kind === "echo"
+            ? "invalid_output"
+            : kind === "missing"
+              ? "tool_result"
+              : kind === "throw"
+                ? "host_invoke"
+                : "authority",
+        ],
       ]);
+      expect(first.some(Boolean)).toBe(false);
+      if (kind === "stale" || kind === "echo") expect(second.some(Boolean)).toBe(false);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+        /private-|image_url|iVBOR/u,
+      );
+    },
+  );
+
+  test.each([
+    ["missing_tool", "private-b", "", "{}"],
+    ["unknown_tool", "private-b", "other", "{}"],
+    ["missing_id", "", "desktop_list_windows", "{}"],
+    ["malformed_id", "bad id", "desktop_list_windows", "{}"],
+    ["duplicate_id", "private-a", "desktop_list_windows", "{}"],
+    ["raw_arguments", "private-b", "desktop_list_windows", '{"bad":"private-leak"}'],
+    ["raw_arguments", "private-b", "desktop_list_windows", '{"private-input"'],
+  ])("desktop corrects %s once before executing any sibling", async (reason, id, name, args) => {
+    const { fixture, run, calls, transcripts, rejections, usage } = await desktopSetup();
+    const wire: string[] = [];
+    fixture.inspect((messages, definitions) => {
+      wire.push(JSON.stringify([messages, definitions]));
+      if (wire.length === 1)
+        return desktopProposal(["private-a", "desktop_list_windows", "{}"], [id!, name!, args!]);
+      if (wire.length === 2)
+        return desktopProposal(["private-fixed", "desktop_list_windows", '{"app":"Selected"}']);
+      fixture.answer(() => "Done.");
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ toolCallId: "private-fixed", args: { app: "Selected" } });
+    expect(wire[1]).toContain(reason!);
+    expect(wire[1]).not.toMatch(/private-a|private-b|private-input|private-leak/u);
+    expect(wire[2]).not.toContain("proposalCorrection");
+    expect(usage).toHaveLength(3);
+    expect(rejections).toEqual([]);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /private-|proposalCorrection/u,
+    );
+  });
+
+  test("desktop gives the host ordered action siblings, carries partial proof once and never repeats a refused effect during correction", async () => {
+    const {
+      fixture,
+      tools,
+      run,
+      first,
+      second,
+      wire,
+      transcripts,
+      usage,
+      rejections,
+      manager,
+      operator,
+      open,
+    } = await desktopSetup();
+    const used = new Set<string>();
+    const effects: string[] = [];
+    const calls: string[] = [];
+    let tail = Promise.resolve();
+    tools.invoke = async (name, args, call) => {
+      const { index, size } = call.desktopBatch!;
+      calls.push(call.toolCallId);
+      if (name === "desktop_observe")
+        return desktopObservation({
+          isCurrent: () => true,
+          png: index ? second : first,
+          data: { kind: "observation", observation: { id: "private-view-" + index } },
+        });
+      if (name === "desktop_list_windows")
+        return desktopObservation({
+          isCurrent: () => true,
+          data: { kind: "windows", windows: [] },
+        });
+      const { observation, text } = args as { observation: string; text: string };
+      expect(size).toBe(3);
+      const turn = tail.then(() => {
+        if (used.has(observation))
+          return desktopObservation({
+            isCurrent: () => true,
+            data: { kind: "refused", code: "private-spent" },
+          });
+        used.add(observation);
+        effects.push(text);
+        return desktopObservation({
+          isCurrent: () => true,
+          png: pngBytes(),
+          data: {
+            kind: "action",
+            action: name,
+            completed: true,
+            effect: index ? "unknown" : "verified",
+            ...(!index && { proof: { kind: "text", observed: "private-proof" } }),
+          },
+        });
+      });
+      tail = turn.then(() => {});
+      return turn;
+    };
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      switch (wire.length) {
+        case 1:
+          return desktopProposal(
+            ["private-a", "desktop_observe", '{"app":"Red"}'],
+            ["private-b", "desktop_observe", '{"app":"Blue"}'],
+          );
+        case 2:
+          return desktopProposal(
+            [
+              "private-1",
+              "desktop_type_text",
+              '{"observation":"private-view-0","text":"private-first"}',
+            ],
+            [
+              "private-2",
+              "desktop_type_text",
+              '{"observation":"private-view-1","text":"private-second"}',
+            ],
+            [
+              "private-3",
+              "desktop_type_text",
+              '{"observation":"private-view-0","text":"private-spent-input"}',
+            ],
+          );
+        case 3:
+          return desktopProposal(
+            ["private-4", "desktop_list_windows", "{}"],
+            ["bad id", "desktop_list_windows", "{}"],
+          );
+        case 4:
+          return desktopProposal(["private-5", "desktop_list_windows", "{}"]);
+        default:
+          fixture.answer(() => "One change was confirmed. The other result is uncertain.");
+      }
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(effects).toEqual(["private-first", "private-second"]);
+    expect(calls).toEqual([
+      "private-a",
+      "private-b",
+      "private-1",
+      "private-2",
+      "private-3",
+      "private-5",
+    ]);
+    expect(usage).toHaveLength(5);
+    expect(rejections).toEqual([]);
+    expect(wire[2]).toBe(wire[3]);
+    expect(wire[2]).toContain("private-proof");
+    expect(wire[2]).toContain("private-spent");
+    expect(wire[2]!.match(/image_url":\{/gu)).toHaveLength(2);
+    expect(wire[4]).not.toMatch(
+      /image_url|private-view-|private-spent|private-proof|private-first|private-second/u,
+    );
+    const latest = JSON.parse(wire[4]!).at(-1).content;
+    expect(latest.match(/priorSteps/gu)).toHaveLength(1);
+    expect(latest).toMatch(
+      /"observe".*"observe".*"verified".*"proofKind":"text".*"unknown".*"refused"/u,
+    );
+    expect(toolResults(transcripts)).toHaveLength(6);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(5);
+    await runOnce(resumed, "ordinary");
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /private-|image_url|proposalCorrection|priorSteps/u,
+    );
+  });
+
+  test.each(["refused", "unknown", "launch", "activate"])(
+    "desktop repair cannot reissue an earlier %s input",
+    async (kind) => {
+      const { fixture, tools, run, transcripts, rejections } = await desktopSetup();
+      const name =
+        kind === "launch"
+          ? "desktop_launch_app"
+          : kind === "activate"
+            ? "desktop_activate_window"
+            : "desktop_type_text";
+      const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
+      const blank = operatorModelSelectionSchema.pick({}).strict();
+      const inputSchema =
+        kind === "launch"
+          ? blank.extend({ bundle_id: scalar })
+          : kind === "activate"
+            ? blank.extend({ pid: scalar, window_id: scalar })
+            : tools.tools[2]!.inputSchema;
+      tools.tools = [{ ...tools.tools[2]!, name, inputSchema }];
+      const calls: string[] = [];
+      tools.invoke = async (_, __, call) => {
+        calls.push(call.toolCallId);
+        return desktopObservation({
+          isCurrent: () => true,
+          data:
+            kind === "refused"
+              ? { kind: "refused" }
+              : { kind: "action", action: name, completed: false, effect: "unknown" },
+        });
+      };
+      fixture.inspect(() => {
+        const i = fixture.requests.length;
+        if (i === 2) return desktopProposal(["bad id", name, "{}"]);
+        if (i > 3) {
+          fixture.answer(() => "Done.");
+          return;
+        }
+        const args =
+          kind === "launch"
+            ? { bundle_id: "private-app" }
+            : kind === "activate"
+              ? i === 1
+                ? { pid: 8, window_id: 12 }
+                : { window_id: 12, pid: 8 }
+              : {
+                  text: i === 1 || kind === "unknown" ? "private-edit" : "private-other",
+                  observation: i === 1 || kind === "refused" ? "private-input" : "private-new",
+                };
+        return desktopProposal(["private-" + i, name, JSON.stringify(args)]);
+      });
+      expect((await run()).at(-1)?.kind).toBe("failed");
+      expect(fixture.requests).toHaveLength(3);
+      expect(calls).toEqual(["private-1"]);
+      expect(rejections).toEqual([["call_binding"]]);
+      expect(JSON.stringify(transcripts.commits)).not.toContain("private-");
+    },
+  );
+
+  test.each(["abort", "revoke", "stale"])(
+    "desktop stops a held multi-image correction on %s",
+    async (kind) => {
+      const {
+        fixture,
+        tools,
+        desktop,
+        operator,
+        state,
+        run,
+        first,
+        second,
+        transcripts,
+        rejections,
+      } = await desktopSetup();
+      const waiting = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<boolean>();
+      let fresh = true;
+      const calls: string[] = [];
+      tools.invoke = async (_, __, call) => {
+        const index = call.desktopBatch!.index;
+        calls.push(call.toolCallId);
+        return desktopObservation({
+          isCurrent: () => !!index || fresh,
+          png: index ? second : first,
+          data: { value: call.toolCallId },
+        });
+      };
+      desktop.beforeSend = async () => {
+        if (fixture.requests.length !== 2) return true;
+        waiting.resolve();
+        return gate.promise;
+      };
+      fixture.inspect(() =>
+        fixture.requests.length === 1
+          ? desktopProposal(
+              ["private-a", "desktop_observe", '{"app":"Red"}'],
+              ["private-b", "desktop_observe", '{"app":"Blue"}'],
+            )
+          : desktopProposal(["bad id", "desktop_list_windows", "{}"]),
+      );
+      const pending = run();
+      await Promise.race([
+        waiting.promise,
+        pending.then(() => {
+          throw Error("Expected held correction");
+        }),
+      ]);
+      if (kind === "abort")
+        await operator.dispatch({ kind: "abort", commandId: "stop-correction" });
+      if (kind === "revoke") state.current = false;
+      if (kind === "stale") fresh = false;
+      gate.resolve(true);
+      const events = await pending;
+      expect(events.at(-1)?.kind).toBe(kind === "abort" ? "cancelled" : "failed");
+      expect(fixture.requests).toHaveLength(2);
+      expect(calls).toEqual(["private-a", "private-b"]);
+      expect(rejections).toEqual([["authority"]]);
+      expect(first.some(Boolean) || second.some(Boolean)).toBe(false);
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
     },
   );
+
+  test("desktop never executes a partial proposal or corrects a second malformed batch", async () => {
+    const { fixture, run, calls, transcripts, rejections } = await desktopSetup();
+    fixture.inspect(() =>
+      desktopProposal(["private-a", "desktop_list_windows", "{}"], ["private-b", "other", "{}"]),
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(2);
+    expect(calls).toEqual([]);
+    expect(rejections).toEqual([["unknown_tool"]]);
+    expect(toolResults(transcripts)).toEqual([]);
+  });
 
   test.each([
     ["omitted", undefined, true],
@@ -4225,7 +4638,7 @@ describe("Fireworks foreground Brain", () => {
     const { tools, fixture, run, calls, transcripts, usage, rejections } = await desktopSetup();
     tools.tools = tools.tools.slice(0, 2);
     fixture.inspect(() => {
-      const first = fixture.requests.length === 1;
+      const first = !valid || fixture.requests.length === 1;
       fixture.end(
         first ? { toolCall: "desktop_list_windows", toolArguments: JSON.stringify({ app }) } : {},
       );
@@ -4233,10 +4646,10 @@ describe("Fireworks foreground Brain", () => {
     });
     const events = await run();
     expect(events.map((e) => e.kind)).toEqual(
-      valid ? ["progress", "assistant-text", "completed"] : ["progress", "failed"],
+      valid ? ["progress", "assistant-text", "completed"] : ["failed"],
     );
-    expect(fixture.requests).toHaveLength(valid ? 2 : 1);
-    expect(usage).toHaveLength(valid ? 2 : 1);
+    expect(fixture.requests).toHaveLength(2);
+    expect(usage).toHaveLength(2);
     expect(rejections).toEqual(valid ? [] : [["raw_arguments"]]);
     if (valid)
       expect(calls).toEqual([
@@ -4249,7 +4662,7 @@ describe("Fireworks foreground Brain", () => {
       ]);
     else {
       expect(calls).toEqual([]);
-      expect(toolResults(transcripts)[0].content[0].text).toBe("The tool failed");
+      expect(toolResults(transcripts)).toEqual([]);
     }
     expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
       /private-|call_fixture|raw_arguments/u,
@@ -4266,6 +4679,7 @@ describe("Fireworks foreground Brain", () => {
         const json = schema.toJSONSchema({ io: "input" });
         const spy = spyOn(schema, "toJSONSchema").mockReturnValue({ ...json, required: ["app"] });
         cleanup.push(() => spy.mockRestore());
+        fixture.inspect(() => desktopProposal(["private-list", "desktop_list_windows", "{}"]));
       } else if (stage === "call_binding") {
         const invoke = ObservationRun.prototype.invoke;
         const spy = spyOn(ObservationRun.prototype, "invoke").mockImplementation(function (
@@ -4293,7 +4707,7 @@ describe("Fireworks foreground Brain", () => {
       const events = await run();
       expect(events.at(-1)?.kind).toBe("failed");
       expect(rejections).toEqual([[stage]]);
-      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.requests).toHaveLength(stage === "pi_validation" ? 2 : 1);
       expect(calls).toHaveLength(0);
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
     },

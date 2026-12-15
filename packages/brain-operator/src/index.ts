@@ -1313,7 +1313,11 @@ class BrainOperator implements OperatorContract {
         if (observation && message.role === "toolResult") {
           const trustedAdapter =
             message.details === EXCLUDE_CAPTURE && FROM_ADAPTER.has(message.content);
-          if (message.isError || !trustedAdapter || !(await observation.verify())) {
+          if (
+            message.isError ||
+            !trustedAdapter ||
+            !(await observation.verify(message.toolCallId))
+          ) {
             observation.reportRejection(
               message.isError ? undefined : trustedAdapter ? "authority" : "tool_result",
             );
@@ -1852,7 +1856,7 @@ function agentTools(
       parameters,
       ...(validateRawArguments && {
         prepareArguments(args: unknown) {
-          if (observation) args = observation.arguments(name);
+          if (observation) args = observation.arguments(name, args);
           if (!inputSchema.safeParse(args).success) {
             observation?.reportRejection("raw_arguments");
             throw new Error("Invalid tool arguments");
