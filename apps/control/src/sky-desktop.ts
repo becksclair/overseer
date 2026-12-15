@@ -1,0 +1,783 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import {
+  skyNative,
+  SkyRefusal,
+  type AxOperation,
+  type Live,
+  type MacOperation,
+  type SkyElement,
+  type SkyNative,
+  type SkyOutcome,
+  type SkyShot,
+  type SkyWindow,
+} from "./sky-desktop-native.ts";
+import {
+  elementOperations,
+  parseSkyDesktopCall,
+  skyDesktopTools,
+  type SkyDesktopArguments,
+  type SkyDesktopCall,
+} from "./sky-desktop-tools.ts";
+
+export type SkyDesktopWindow = {
+  pid: number;
+  window_id: number;
+  app: string;
+  bundle_id: string;
+  title: string;
+  focused: boolean;
+  hidden: boolean;
+};
+export type SkyDesktopElement = {
+  id: number;
+  role: string;
+  label?: string;
+  value?: string;
+  states?: string[];
+  actions?: string[];
+  /** Left, top, width and height in image pixels. */
+  box?: [number, number, number, number];
+};
+export type SkyDesktopObservation = {
+  /** The only id the next action accepts. A later observation or action retires it. */
+  id: string;
+  window: SkyDesktopWindow;
+  /** Size of `png`. Points are in exactly these pixels, so never send the model a resized image. */
+  width: number;
+  height: number;
+  elements: SkyDesktopElement[];
+  /** Elements left out of the list. `desktop_observe` with `find` reaches them. */
+  omitted: number;
+  accessibility: SkyShot["accessibility"];
+  /** Owned by the caller, who erases it after use. */
+  png: Uint8Array;
+};
+/** `window_closed` states only that the window is gone, so its effect stays `changed` or `unknown`. */
+export type SkyDesktopProof = {
+  kind: "value" | "text" | "state" | "window_focused" | "window_closed" | "app_window";
+  /** What the fresh readback showed, at most 200 characters. Untrusted screen text. */
+  observed: string;
+};
+export type SkyDesktopResult =
+  | { kind: "windows"; windows: SkyDesktopWindow[]; omitted: number }
+  | { kind: "observation"; observation: SkyDesktopObservation }
+  | {
+      kind: "action";
+      action: SkyDesktopCall["name"];
+      /** The service confirmed every input. It never means the goal was reached. */
+      completed: boolean;
+      /**
+       * - `verified`: `proof` from a fresh readback shows the requested state.
+       * - `changed`: the window looks different. The model must judge whether as intended.
+       * - `unchanged`: the input was delivered and nothing visible changed.
+       * - `unknown`: input may have arrived in part, or no readback was possible.
+       */
+      effect: "verified" | "changed" | "unchanged" | "unknown";
+      proof?: SkyDesktopProof;
+      /** The service's code when `completed` is false. */
+      code?: string;
+      note?: string;
+      /** Missing when the window closed or could not be read back. */
+      observation?: SkyDesktopObservation;
+      /** Windows of the app, when the action opened or closed one. */
+      windows?: SkyDesktopWindow[];
+    }
+  /** No input was delivered. */
+  | {
+      kind: "refused";
+      code: string;
+      reason: string;
+      observation?: SkyDesktopObservation;
+      windows?: SkyDesktopWindow[];
+    }
+  /** The caller aborted or lost authority. With `dispatched`, input may have taken effect. */
+  | { kind: "cancelled"; dispatched: boolean };
+
+export type SkyDesktop = {
+  readonly tools: typeof skyDesktopTools;
+  /**
+   * Runs one tool at a time, in call order. It never throws, and its results hold no service
+   * message, path or native id. `isCurrent` is asked again as each request is about to be written.
+   */
+  invoke(
+    name: string,
+    args: unknown,
+    call: { signal?: AbortSignal; isCurrent: () => boolean },
+  ): Promise<SkyDesktopResult>;
+  /** Whether an observation can still be acted on, for example before showing its image. */
+  isLatest(observationId: string): boolean;
+  /** Withdraws running input and forgets the window. Later calls are cancelled. */
+  dispose(): void;
+};
+
+type Observed = { id: string; window: SkyWindow; shot: Omit<SkyShot, "png"> };
+type Step = { input: MacOperation } | { accessibility: AxOperation };
+type Plan = { steps: Step[] } | { code: string };
+type ImageSize = { width: number; height: number };
+type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
+type Judged = Pick<
+  Extract<SkyDesktopResult, { kind: "action" }>,
+  "effect" | "proof" | "observation" | "windows"
+>;
+
+/** A window left alone this long is observed again before input. */
+const OBSERVATION_LIFETIME_MS = 120_000;
+/** A second look for apps that had not drawn yet. */
+const SETTLE_AGAIN_MS = 250;
+const MAX_WINDOWS = 100;
+const MAX_ELEMENTS = 250;
+const MAX_ELEMENT_CHARS = 16_000;
+const MAX_LABEL_CHARS = 200;
+
+const reasons: Record<string, string> = {
+  InvalidArguments: "These arguments do not fit the tool.",
+  StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
+  SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
+  AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
+  WindowNotFound: "No open window matches.",
+  UnknownElement: "The observation has no such element.",
+  ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
+  PointOutsideImage: "The point lies outside the observed image.",
+  ActionRequiresPhysicalInput: "A dialog blocks this control. Observe and answer the dialog first.",
+  ActionUnsupportedForEnvironment: "This element does not offer that operation.",
+  PermissionRequired: "macOS has not granted the desktop service the permission this needs.",
+  MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
+  DesktopBusy: "Another desktop request is running.",
+  InvalidRequest: "The desktop service does not accept this input.",
+};
+const unavailable = "The desktop service could not do this.";
+
+/**
+ * Native desktop Computer Use through the installed sky-cua service, or nothing when it is not
+ * installed. It decides nothing about authority: offer `tools`, and call `invoke`, only while the
+ * owner's grant holds, and let `isCurrent` say so.
+ */
+export function createSkyDesktop(
+  env: NodeJS.ProcessEnv,
+  home = env.HOME ?? homedir(),
+): SkyDesktop | undefined {
+  const client = join(home, ".local/bin/sky-cua-client");
+  const socket = join(home, ".cache/sky-cua/service.sock");
+  if (!existsSync(client)) return;
+  return skyDesktop(
+    skyNative(socket, async (signal) => {
+      // The installed client starts the signed service. No permission prompt and no setup.
+      const { stdout } = await promisify(execFile)(client, ["health"], {
+        env: { HOME: home, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        cwd: "/",
+        signal,
+        timeout: 25_000,
+        maxBuffer: 256 * 1024,
+      });
+      z.object({ ok: z.literal(true), service_socket: z.literal(socket) }).parse(
+        JSON.parse(stdout),
+      );
+    }),
+  );
+}
+
+export function skyDesktop(native: SkyNative): SkyDesktop {
+  const session = randomUUID().slice(0, 8);
+  const ended = new AbortController();
+  let sequence = 0;
+  let queue: Promise<unknown> = Promise.resolve();
+  /** The one observation an action may use. Every action takes it before any input. */
+  let latest: Observed | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  let selected: SkyWindow | undefined;
+  /** Windows in the last listing, to notice what an action opens or closes. */
+  let known = new Set<number>();
+
+  async function list(live: Live) {
+    const windows = await native.listWindows(live);
+    known = new Set(windows.map(({ windowId }) => windowId));
+    return windows;
+  }
+
+  function publish(window: SkyWindow, { png, ...shot }: SkyShot) {
+    const observed = { id: `${session}-${++sequence}`, window, shot };
+    keep(observed);
+    return { observed, png };
+  }
+
+  function keep(observed: Observed | undefined) {
+    clearTimeout(expiry);
+    latest = observed;
+    if (!observed) return;
+    selected = observed.window;
+    expiry = setTimeout(() => (latest = undefined), OBSERVATION_LIFETIME_MS);
+    expiry.unref();
+  }
+
+  async function see(window: SkyWindow, live: Live) {
+    const shot = await native.capture(window, live);
+    if (isLive(live)) return publish(window, shot);
+    shot.png.fill(0);
+    throw new Error("cancelled");
+  }
+
+  async function observe(args: SkyDesktopArguments<"desktop_observe">, live: Live) {
+    const windows = await list(live);
+    const found = choose(windows, args, selected);
+    if ("code" in found)
+      return refused(found.code, { windows: found.windows.slice(0, MAX_WINDOWS).map(describe) });
+    const { observed, png } = await see(found.window, live);
+    return { kind: "observation" as const, observation: view(observed, png, args.find) };
+  }
+
+  async function act(call: Extract<SkyDesktopCall, { args: { observation: string } }>, live: Live) {
+    const before = latest;
+    if (!before || before.id !== call.args.observation) return refused("StaleObservation");
+    const plan = planned(call, before);
+    if ("code" in plan) return refused(plan.code);
+
+    // From here the observation is spent, whatever happens to this action.
+    keep(undefined);
+    let outcome: SkyOutcome = { kind: "not_sent" };
+    let base = before;
+    let delivered = 0;
+    let rebased = false;
+    for (let index = 0; index < plan.steps.length;) {
+      const step = plan.steps[index]!;
+      outcome =
+        "input" in step
+          ? await native.input(base.window, base.shot, step.input, live)
+          : await native.accessibility(base.shot, step.accessibility, live);
+      if (outcome.kind === "confirmed") {
+        delivered = ++index;
+        continue;
+      }
+      if (outcome.kind !== "stale" || delivered || rebased) break;
+      // Another client's capture also retires the snapshot. If the window is exactly as the model
+      // saw it, the same input still means the same thing.
+      rebased = true;
+      const fresh = await see(before.window, live);
+      if (!sameScreen(before.shot, fresh.observed.shot))
+        return refused("SnapshotStale", { observation: view(fresh.observed, fresh.png) });
+      fresh.png.fill(0);
+      base = fresh.observed;
+      keep(undefined);
+    }
+
+    const completed = outcome.kind === "confirmed";
+    if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
+    if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
+    if (!delivered && outcome.kind === "stale") return refused("StaleObservation");
+    if (!delivered && outcome.kind === "refused") {
+      // The service kept its snapshot, so the model may correct the action.
+      keep({ ...base, id: before.id });
+      return refused(outcome.code);
+    }
+
+    const judged = await judge(call, before, completed, live);
+    if (!isLive(live)) {
+      judged.observation?.png.fill(0);
+      keep(undefined);
+      return cancelled(true);
+    }
+    return {
+      kind: "action" as const,
+      action: call.name,
+      completed,
+      ...judged,
+      ...("code" in outcome && { code: outcome.code }),
+      ...("codes" in outcome &&
+        outcome.codes.includes("ScrollBoundaryReached") && {
+          note: "This area cannot scroll further in that direction.",
+        }),
+    };
+  }
+
+  /** Reads the window back until it shows an effect, at most twice. */
+  async function judge(
+    call: SkyDesktopCall,
+    before: Observed,
+    completed: boolean,
+    live: Live,
+  ): Promise<Judged> {
+    const knownBefore = known;
+    let last = await readBack(before.window, live);
+    let proof = last.observed && prove(call, before.shot, last.observed.shot);
+    if (
+      last.observed &&
+      !proof &&
+      (wantsProof(call) || sameScreen(before.shot, last.observed.shot))
+    ) {
+      await Bun.sleep(SETTLE_AGAIN_MS);
+      if (isLive(live)) {
+        const again = await readBack(before.window, live);
+        last.png?.fill(0);
+        last = again;
+        proof = last.observed && prove(call, before.shot, last.observed.shot);
+      }
+    }
+
+    const siblings = last.windows?.filter(({ pid }) => pid === before.window.pid);
+    const open = last.windows?.some((window) => sameWindow(window, before.window));
+    const observation = last.observed && last.png ? view(last.observed, last.png) : undefined;
+    const listed =
+      siblings && (!open || siblings.some(({ windowId }) => !knownBefore.has(windowId)));
+    const extra = {
+      ...(observation && { observation }),
+      ...(listed && { windows: siblings.slice(0, MAX_WINDOWS).map(describe) }),
+    };
+    if (open === false)
+      return {
+        ...extra,
+        effect: completed ? "changed" : "unknown",
+        proof: { kind: "window_closed", observed: "The window is no longer open." },
+      };
+    if (proof) return { ...extra, effect: "verified", proof };
+    if (!completed || !last.observed) return { ...extra, effect: "unknown" };
+    return {
+      ...extra,
+      effect: sameScreen(before.shot, last.observed.shot) ? "unchanged" : "changed",
+    };
+  }
+
+  async function readBack(target: SkyWindow, live: Live): Promise<Readback> {
+    const windows = await list(live).catch(() => undefined);
+    const window = windows?.find((candidate) => sameWindow(candidate, target));
+    if (windows && !window) return { windows };
+    const seen = await see(window ?? target, live).catch(() => undefined);
+    return { ...(windows && { windows }), ...seen };
+  }
+
+  /** Activation and launch act on an app rather than on an observation. */
+  async function bring(
+    call: Extract<SkyDesktopCall, { name: "desktop_activate_window" | "desktop_launch_app" }>,
+    live: Live,
+  ) {
+    const launch = call.name === "desktop_launch_app";
+    const target = launch
+      ? undefined
+      : (await list(live)).find(
+          ({ pid, windowId }) => pid === call.args.pid && windowId === call.args.window_id,
+        );
+    if (!launch && !target) return refused("WindowNotFound");
+
+    keep(undefined);
+    const outcome = launch
+      ? await native.launch(call.args.bundle_id, live)
+      : await native.activate(target!, live);
+    if (!isLive(live)) return cancelled(outcome.kind === "confirmed" || outcome.kind === "unknown");
+    if (outcome.kind === "not_sent") return refused("ServiceUnavailable");
+    if (outcome.kind === "refused" || outcome.kind === "stale") return refused(outcome.code);
+
+    const completed = outcome.kind === "confirmed";
+    const pid = target?.pid ?? (completed ? outcome.pid : undefined);
+    const windows = await list(live).catch(() => []);
+    const owned = windows.filter((window) =>
+      launch
+        ? window.pid === pid && window.appId.toLowerCase() === call.args.bundle_id.toLowerCase()
+        : sameWindow(window, target!),
+    );
+    const window =
+      owned.find(({ focused }) => focused) ?? (owned.length === 1 ? owned[0] : undefined);
+    const seen = window && (await see(window, live).catch(() => undefined));
+    if (!isLive(live)) {
+      seen?.png.fill(0);
+      keep(undefined);
+      return cancelled(true);
+    }
+    const proven = launch ? owned.length > 0 : window?.focused;
+    return {
+      kind: "action" as const,
+      action: call.name,
+      completed,
+      effect: proven ? ("verified" as const) : ("unknown" as const),
+      ...(proven && {
+        proof: {
+          kind: launch ? ("app_window" as const) : ("window_focused" as const),
+          observed: clip((window ?? owned[0]!).title),
+        },
+      }),
+      ...("code" in outcome && { code: outcome.code }),
+      ...(seen && { observation: view(seen.observed, seen.png) }),
+      ...(launch && !window && { windows: owned.slice(0, MAX_WINDOWS).map(describe) }),
+    };
+  }
+
+  async function run(call: SkyDesktopCall, live: Live): Promise<SkyDesktopResult> {
+    if (!isLive(live)) return cancelled(false);
+    try {
+      switch (call.name) {
+        case "desktop_list_windows": {
+          const windows = matching(await list(live), call.args.app);
+          return {
+            kind: "windows",
+            windows: windows.slice(0, MAX_WINDOWS).map(describe),
+            omitted: Math.max(0, windows.length - MAX_WINDOWS),
+          };
+        }
+        case "desktop_observe":
+          return await observe(call.args, live);
+        case "desktop_activate_window":
+        case "desktop_launch_app":
+          return await bring(call, live);
+        default:
+          return await act(call, live);
+      }
+    } catch (error) {
+      // Every request after input handles its own failure, so nothing was delivered here.
+      if (!isLive(live)) return cancelled(false);
+      return refused(error instanceof SkyRefusal ? error.code : "ServiceUnavailable");
+    }
+  }
+
+  return {
+    tools: skyDesktopTools,
+    invoke(name, args, { signal, isCurrent }) {
+      const call = parseSkyDesktopCall(name, args);
+      if (!call) return Promise.resolve(refused("InvalidArguments"));
+      const live = {
+        signal: signal ? AbortSignal.any([signal, ended.signal]) : ended.signal,
+        isCurrent,
+      };
+      const result = queue.then(() => run(call, live));
+      queue = result;
+      return result;
+    },
+    isLatest: (id) => latest?.id === id,
+    dispose() {
+      ended.abort();
+      keep(undefined);
+      selected = undefined;
+    },
+  };
+}
+
+function isLive({ signal, isCurrent }: Live) {
+  if (signal.aborted) return false;
+  try {
+    return isCurrent() === true;
+  } catch {
+    return false;
+  }
+}
+
+function cancelled(dispatched: boolean) {
+  return { kind: "cancelled" as const, dispatched };
+}
+
+function refused(
+  code: string,
+  extra: Pick<Extract<SkyDesktopResult, { kind: "refused" }>, "observation" | "windows"> = {},
+) {
+  return { kind: "refused" as const, code, reason: reasons[code] ?? unavailable, ...extra };
+}
+
+function sameWindow(a: SkyWindow, b: SkyWindow) {
+  return a.pid === b.pid && a.windowId === b.windowId && a.appId === b.appId;
+}
+
+function matching(windows: SkyWindow[], app: string | undefined) {
+  if (!app) return windows;
+  const wanted = app.toLowerCase();
+  const exact = windows.filter((window) =>
+    [window.app, window.appId].some((name) => name.toLowerCase() === wanted),
+  );
+  if (exact.length) return exact;
+  return windows.filter((window) =>
+    `${window.app}\n${window.appId}`.toLowerCase().includes(wanted),
+  );
+}
+
+function choose(
+  windows: SkyWindow[],
+  { pid, window_id, app }: SkyDesktopArguments<"desktop_observe">,
+  selected: SkyWindow | undefined,
+): { window: SkyWindow } | { code: string; windows: SkyWindow[] } {
+  const focused = windows.find((window) => window.focused);
+  let candidates: SkyWindow[];
+  if (pid !== undefined)
+    candidates = windows.filter(
+      (window) =>
+        window.pid === pid &&
+        window.windowId === window_id &&
+        (!app || matching([window], app).length > 0),
+    );
+  else if (app) candidates = matching(windows, app);
+  else {
+    const again = selected && windows.find((window) => sameWindow(window, selected));
+    candidates = [again ?? (selected ? undefined : focused)].filter((window) => !!window);
+  }
+
+  const visible = candidates.filter(({ hidden }) => !hidden);
+  const window =
+    candidates.find((candidate) => candidate.focused) ??
+    (visible.length === 1 ? visible[0] : candidates.length === 1 ? candidates[0] : undefined);
+  if (window) return { window };
+  return candidates.length
+    ? { code: "AmbiguousApp", windows: candidates }
+    : { code: "WindowNotFound", windows };
+}
+
+const input = (operation: MacOperation): Step => ({ input: operation });
+
+/** Resolves a call against the observation the model chose from, before any input. */
+function planned(
+  call: Extract<SkyDesktopCall, { args: { observation: string } }>,
+  { shot }: Observed,
+): Plan {
+  const inside = ({ x, y }: { x: number; y: number }) => x < shot.width && y < shot.height;
+  const aimed = (
+    { x, y, element }: { x?: number; y?: number; element?: number },
+    operations: (point: { x: number; y: number }) => MacOperation[],
+  ): Plan => {
+    let point = { x: x ?? 0, y: y ?? 0 };
+    if (element !== undefined) {
+      const found = shot.elements[element];
+      if (!found) return { code: "UnknownElement" };
+      const center = visibleCenter(found, shot);
+      if (!center) return { code: "ElementNotVisible" };
+      point = center;
+    }
+    return inside(point) ? { steps: operations(point).map(input) } : { code: "PointOutsideImage" };
+  };
+
+  switch (call.name) {
+    case "desktop_click":
+      return aimed(call.args, (point) => [
+        {
+          kind: "click",
+          ...point,
+          mouse_button: call.args.button ?? "left",
+          click_count: call.args.clicks ?? 1,
+        },
+      ]);
+    case "desktop_move":
+      return aimed(call.args, (point) => [{ kind: "move", ...point }]);
+    case "desktop_scroll":
+      return aimed(call.args, (point) =>
+        Array.from({ length: call.args.notches ?? 3 }, () => ({
+          kind: "scroll",
+          ...point,
+          direction: call.args.direction,
+        })),
+      );
+    case "desktop_drag": {
+      const { from_x, from_y, to_x, to_y } = call.args;
+      if (!inside({ x: from_x, y: from_y }) || !inside({ x: to_x, y: to_y }))
+        return { code: "PointOutsideImage" };
+      return { steps: [input({ kind: "drag", from_x, from_y, to_x, to_y })] };
+    }
+    case "desktop_draw": {
+      const { points } = call.args;
+      if (!points.every(inside)) return { code: "PointOutsideImage" };
+      const steps = points.slice(1).map((to, index) => {
+        const from = points[index]!;
+        return input({ kind: "drag", from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y });
+      });
+      return { steps };
+    }
+    case "desktop_press_key":
+      return {
+        steps: Array.from({ length: call.args.times ?? 1 }, () =>
+          input({ kind: "press_key", key: call.args.key }),
+        ),
+      };
+    case "desktop_type_text":
+      return { steps: [input({ kind: "type_text", text: call.args.text })] };
+    case "desktop_set_value": {
+      const { element, value } = call.args;
+      if (!shot.elements[element]) return { code: "UnknownElement" };
+      return { steps: [input({ kind: "set_value", element_index: element, value })] };
+    }
+    case "desktop_element": {
+      const { element, operation, action } = call.args;
+      if (!shot.elements[element]) return { code: "UnknownElement" };
+      return {
+        steps: [
+          {
+            accessibility: {
+              action: elementOperations[operation],
+              elementIndex: element,
+              arguments: operation === "perform" && action ? { action_name: action } : {},
+            },
+          },
+        ],
+      };
+    }
+  }
+}
+
+/** The middle of the part of the element that lies in the image. */
+function visibleCenter({ bounds, state_flags }: SkyElement, { width, height }: ImageSize) {
+  if (!bounds || bounds.space !== "stream_pixels" || state_flags.includes("offscreen")) return;
+  const left = Math.max(0, bounds.x);
+  const top = Math.max(0, bounds.y);
+  const right = Math.min(width, bounds.x + bounds.width);
+  const bottom = Math.min(height, bounds.y + bounds.height);
+  if (right > left && bottom > top) return { x: (left + right) / 2, y: (top + bottom) / 2 };
+}
+
+/** Pixels, labels and window all match, so the model's choice still names the same thing. */
+function sameScreen(a: Observed["shot"], b: Observed["shot"]) {
+  return (
+    a.digest === b.digest &&
+    a.title === b.title &&
+    a.bounds === b.bounds &&
+    a.elements.length === b.elements.length &&
+    a.elements.every((element, index) => face(element) === face(b.elements[index]!))
+  );
+}
+
+function face(element: SkyElement) {
+  const { role, name, bounds, state_flags } = element;
+  return JSON.stringify([role, name, valueOf(element), bounds, state_flags]);
+}
+
+/** The service withholds secure text. A password field shows no value either way. */
+function valueOf({ value, text, numeric_value, state_flags }: SkyElement) {
+  if (text?.content_suppressed || state_flags.includes("password")) return;
+  return text?.content ?? value ?? numeric_value?.current.toString();
+}
+
+/** The state each element operation must leave behind. */
+const expectedStates: Partial<Record<keyof typeof elementOperations, string>> = {
+  focus: "focused",
+  select: "selected",
+  expand: "expanded",
+  collapse: "collapsed",
+};
+
+function wantsProof(call: SkyDesktopCall) {
+  if (call.name === "desktop_element")
+    return call.args.operation === "toggle" || call.args.operation in expectedStates;
+  return call.name === "desktop_set_value" || call.name === "desktop_type_text";
+}
+
+/** Evidence in the fresh readback that exactly what was asked for holds now. */
+function prove(
+  call: SkyDesktopCall,
+  before: Observed["shot"],
+  after: Observed["shot"],
+): SkyDesktopProof | undefined {
+  if (call.name === "desktop_type_text") {
+    const typed = plain(call.args.text);
+    const field = after.elements.find((element, index) => {
+      const previous = before.elements[index];
+      if (!element.state_flags.includes("focused") || !previous || !sameElement(previous, element))
+        return false;
+      const [was, now] = [plain(valueOf(previous) ?? ""), plain(valueOf(element) ?? "")];
+      return now.split(typed).length > was.split(typed).length;
+    });
+    return field && { kind: "text", observed: clip(valueOf(field) ?? "") };
+  }
+  if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
+
+  const previous = before.elements[call.args.element]!;
+  const element = after.elements[call.args.element];
+  if (!element || !sameElement(previous, element)) return;
+  if (call.name === "desktop_set_value") {
+    const value = valueOf(element);
+    const wanted = call.args.value;
+    if (value === undefined) return;
+    const number = wanted.trim() ? Number(wanted) : Number.NaN;
+    const same = plain(value) === plain(wanted) || element.numeric_value?.current === number;
+    return same ? { kind: "value", observed: clip(value) } : undefined;
+  }
+  if (call.args.operation === "toggle") {
+    const [was, now] = [previous, element].map(({ state_flags }) =>
+      state_flags.find((flag) => flag.startsWith("toggle_")),
+    );
+    return now && was && was !== now ? { kind: "state", observed: now } : undefined;
+  }
+  const expected = expectedStates[call.args.operation];
+  if (expected && element.state_flags.includes(expected))
+    return { kind: "state", observed: expected };
+}
+
+/** Element ids belong to one observation, so a later one must also look like the same control. */
+function sameElement(a: SkyElement, b: SkyElement) {
+  // Some controls take their label from their value.
+  const named = a.name === b.name || a.name === valueOf(a);
+  return a.role === b.role && named && a.bounds?.x === b.bounds?.x && a.bounds?.y === b.bounds?.y;
+}
+
+const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");
+
+function clip(text: string) {
+  return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS)}…` : text;
+}
+
+function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWindow) {
+  return {
+    pid,
+    window_id: windowId,
+    app: clip(app),
+    bundle_id: clip(appId),
+    title: clip(title),
+    focused,
+    hidden,
+  };
+}
+
+function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
+  const { width, height, accessibility } = shot;
+  const listed = listElements(shot, find);
+  return {
+    id,
+    window: describe({ ...window, title: shot.title }),
+    width,
+    height,
+    ...listed,
+    accessibility,
+    png,
+  };
+}
+
+/** Labelled or operable elements within a fixed budget, visible ones first, in window order. */
+function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
+  const wanted = find?.toLowerCase();
+  const useful = elements.flatMap((element) => {
+    const value = valueOf(element);
+    const label = element.name || element.description;
+    const actions = element.semantic_actions;
+    if (!label && !value && !actions.length) return [];
+    if (
+      wanted &&
+      ![element.role, label, value].some((text) => text?.toLowerCase().includes(wanted))
+    )
+      return [];
+    const states = element.state_flags.filter(
+      (flag) => !["ax", "enabled", "focusable"].includes(flag),
+    );
+    const { bounds } = element;
+    const listed: SkyDesktopElement = {
+      id: element.element_index,
+      role: clip(element.role),
+      ...(label && { label: clip(label) }),
+      ...(value && value !== label && { value: clip(value) }),
+      ...(states.length && { states }),
+      ...(actions.length && { actions }),
+      ...(bounds?.space === "stream_pixels" && {
+        box: [bounds.x, bounds.y, bounds.width, bounds.height].map(Math.round) as [
+          number,
+          number,
+          number,
+          number,
+        ],
+      }),
+    };
+    return [{ listed, visible: !!visibleCenter(element, { width, height }) }];
+  });
+
+  let budget = MAX_ELEMENT_CHARS;
+  const chosen = [
+    ...useful.filter((item) => item.visible),
+    ...useful.filter((item) => !item.visible),
+  ]
+    .slice(0, MAX_ELEMENTS)
+    .filter(({ listed }) => (budget -= JSON.stringify(listed).length) >= 0)
+    .map(({ listed }) => listed)
+    .toSorted((a, b) => a.id - b.id);
+  return { elements: chosen, omitted: useful.length - chosen.length };
+}

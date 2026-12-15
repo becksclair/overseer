@@ -1,0 +1,789 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { skyNative } from "./sky-desktop-native.ts";
+import {
+  createSkyDesktop,
+  skyDesktop,
+  type SkyDesktop,
+  type SkyDesktopResult,
+} from "./sky-desktop.ts";
+
+const pixel = new Bun.Image(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+/** Two distinct synthetic screens of one size. */
+const screens = [
+  Buffer.from(await pixel.resize(200, 100).webp({ quality: 80 }).bytes()),
+  Buffer.from(await pixel.resize(200, 100).webp({ quality: 10 }).bytes()),
+] as const;
+
+type Json = Record<string, any>;
+type Answer = Json | "hang_up" | undefined;
+type Action = { kind: string; [key: string]: any };
+
+const stale = {
+  type: "error",
+  code: "SnapshotStale",
+  message: "obtain a current macOS AppShot for this session and exact window",
+};
+const completed = { success: true, message: "Private message", code: "Completed", diagnostics: [] };
+
+const element = (index: number, role: string, name: string, extra: Json = {}) => ({
+  element_index: index,
+  parent_index: null,
+  role,
+  name,
+  description: null,
+  value: null,
+  state_flags: ["ax", "enabled"],
+  semantic_actions: [],
+  bounds: { x: 10, y: 10 + index * 20, width: 40, height: 10, space: "stream_pixels" },
+  backend_ref: `ax:pid=42;gen=1;idx=${index}`,
+  ...extra,
+});
+
+let root: string;
+let copies: string;
+let service: Awaited<ReturnType<typeof startService>>;
+let desktop: SkyDesktop;
+let previousTmpdir: string | undefined;
+
+beforeEach(async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "overseer-sky-desktop-")));
+  previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = root;
+  copies = join(root, `sky-cua-uid-${process.geteuid?.()}`, "appshots");
+  mkdirSync(copies, { recursive: true, mode: 0o700 });
+  service = await startService(join(root, "service.sock"));
+  desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
+});
+
+afterEach(() => {
+  desktop.dispose();
+  service.stop();
+  if (previousTmpdir === undefined) delete process.env.TMPDIR;
+  else process.env.TMPDIR = previousTmpdir;
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** The parts of the sky-cua 0.12.11 service that the driver relies on, over synthetic windows. */
+async function startService(socketPath: string) {
+  const fake = {
+    socketPath,
+    requests: [] as Json[],
+    windows: [
+      { window_id: "7", pid: 42, app_id: "com.example.Notes", wm_class: "Notes", title: "Draft" },
+      { window_id: "8", pid: 43, app_id: "com.example.Paint", wm_class: "Paint", title: "Canvas" },
+    ].map((window, index) =>
+      Object.assign(window, { focused: index === 0, hidden: false }),
+    ) as Json[],
+    screen: screens[0] as Buffer,
+    elements: [
+      element(0, "button", "Send", { semantic_actions: ["click", "activate"] }),
+      element(1, "text", "Subject", {
+        value: "Hello",
+        state_flags: ["ax", "enabled", "focused"],
+        semantic_actions: ["set_value", "focus"],
+      }),
+      element(2, "check_box", "Urgent", {
+        state_flags: ["ax", "toggle_off"],
+        semantic_actions: ["toggle"],
+      }),
+      element(3, "text", "Passphrase", { state_flags: ["ax", "password"], value: "hunter2" }),
+      element(4, "button", "Below", { bounds: null }),
+    ] as Json[],
+    /** The service's one newest snapshot, whoever captured it. */
+    newest: "",
+    capture: (_request: Json): Answer | Promise<Answer> => undefined,
+    /** Applies an action. Returning an answer replaces the successful one. */
+    act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
+    copy(prefix: string) {
+      const filename = `${prefix}-${randomUUID()}.webp`;
+      writeFileSync(join(copies, filename), fake.screen, { mode: 0o600 });
+      return filename;
+    },
+    actions: () =>
+      fake.requests.filter(({ type }) => type === "mac_action").map(({ operation }) => operation),
+    stop: () => void server.close(),
+  };
+
+  async function answer(request: Json, peer: Socket): Promise<Answer> {
+    switch (request.type) {
+      case "health":
+        return {
+          type: "health",
+          ok: true,
+          service_socket: socketPath,
+          protocol_version: 1,
+          capabilities: ["appshot_capture.v1"],
+          desktop_env: {},
+          browser_env: {
+            SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(root, "sky-cua/codex-browser.sock"),
+          },
+        };
+      case "list_windows":
+        return { type: "list_windows", environment: {}, windows: fake.windows, diagnostics: [] };
+      case "mac_appshot":
+        return (await fake.capture(request)) ?? appshot(request);
+      case "mac_action":
+        if (request.snapshot_id !== fake.newest) return stale;
+        return (
+          (await fake.act(request.operation, peer)) ?? {
+            type: "mac_action",
+            session_id: request.context.session_id,
+            turn_id: request.context.turn_id,
+            snapshot_id: request.snapshot_id,
+            outcome: completed,
+          }
+        );
+      case "execute_action": {
+        const { action, element_index, arguments: args, snapshot_id } = request.request;
+        if (snapshot_id !== fake.newest) {
+          const filename = fake.copy(`recovery-${randomUUID()}`);
+          return {
+            type: "app_shot_required",
+            rejection: { code: "AppShotRequired", fresh_appshot: { image: { filename } } },
+          };
+        }
+        const done = await fake.act({ kind: action, element_index, ...args }, peer);
+        return done ?? { type: "execute_action", outcome: completed };
+      }
+      case "activate_window": {
+        for (const window of fake.windows)
+          window.focused = window.window_id === request.target.window_id;
+        const filename = fake.copy(`destination-${randomUUID()}`);
+        return {
+          type: "activate_window",
+          outcome: completed,
+          destination_appshot: { image: { filename } },
+        };
+      }
+      case "launch_installed_application":
+        return (await fake.act({ kind: "launch", ...request }, peer)) ?? undefined;
+    }
+  }
+
+  function appshot(request: Json): Json {
+    const window = fake.windows.find(({ window_id }) => window_id === request.target.window_id);
+    if (!window || window.pid !== request.target.pid)
+      return { type: "error", code: "InvalidRequest", message: "Private title" };
+    fake.newest = randomUUID();
+    const filename = fake.copy(request.request_id);
+    const image = { mime_type: "image/webp", size_bytes: fake.screen.length };
+    return {
+      type: "appshot_capture",
+      result: {
+        request_id: request.request_id,
+        application: { name: "Fixture", ...window },
+        image: { ...image, path: join(copies, filename), dimensions: { width: 200, height: 100 } },
+        ax_status: "available",
+        capture_scope: "window",
+        capture_backend: "screen_capture_kit",
+        appshot: {
+          appshot_id: randomUUID(),
+          surface: "desktop",
+          consistency: "partial",
+          window_id: window.window_id,
+          title: window.title,
+          bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
+          semantic_projection: { elements: fake.elements, accessibility: "available" },
+          action_snapshot: {
+            snapshot_id: fake.newest,
+            session_id: request.context.session_id,
+          },
+          coverage: { semantics_complete: true },
+          image: {
+            ...image,
+            filename,
+            sha256: createHash("sha256").update(fake.screen).digest("hex"),
+          },
+        },
+      },
+    };
+  }
+
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    createInterface({ input: socket }).on("line", async (line) => {
+      const request = JSON.parse(line) as Json;
+      fake.requests.push(request);
+      const response = await answer(request, socket);
+      if (!response || response === "hang_up") socket.destroy();
+      else socket.write(`${JSON.stringify(response)}\n`);
+    });
+  });
+  await once(server.listen(socketPath), "listening");
+  chmodSync(socketPath, 0o600);
+  return fake;
+}
+
+const invoke = (name: string, args: object, signal?: AbortSignal, isCurrent = () => true) =>
+  desktop.invoke(name, args, { ...(signal && { signal }), isCurrent });
+
+async function observe(args: object = {}) {
+  const result = await invoke("desktop_observe", args);
+  if (result.kind !== "observation") throw new Error(JSON.stringify(result));
+  return result.observation;
+}
+
+function expectAction(result: SkyDesktopResult) {
+  if (result.kind !== "action") throw new Error(JSON.stringify(result));
+  return result;
+}
+
+const click = (observation: string) => invoke("desktop_click", { observation, x: 1, y: 1 });
+
+async function until(condition: () => boolean) {
+  for (let i = 0; i < 400; i++) {
+    if (condition()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("Timed out");
+}
+
+describe("tools", () => {
+  test("every tool has a closed object schema and reaches the driver", async () => {
+    for (const { name, inputSchema } of desktop.tools) {
+      const schema = inputSchema.toJSONSchema({ io: "input" });
+      expect(schema).toMatchObject({ type: "object", additionalProperties: false });
+      expect(await invoke(name, { command: "ls" })).toMatchObject({ code: "InvalidArguments" });
+    }
+    expect(await invoke("toString", {})).toMatchObject({ code: "InvalidArguments" });
+    expect(service.requests).toEqual([]);
+  });
+
+  test("refuses an aim that is missing, partial or doubled", async () => {
+    const { id } = await observe();
+    for (const aim of [{}, { x: 1 }, { x: 1, y: 1, element: 0 }])
+      expect(await invoke("desktop_click", { observation: id, ...aim })).toMatchObject({
+        kind: "refused",
+        code: "InvalidArguments",
+      });
+    expect(desktop.isLatest(id)).toBe(true);
+  });
+});
+
+describe("selection", () => {
+  test("lists every window without exclusions", async () => {
+    const result = await invoke("desktop_list_windows", {});
+    expect(result).toMatchObject({
+      kind: "windows",
+      omitted: 0,
+      windows: [
+        { pid: 42, window_id: 7, app: "Notes", bundle_id: "com.example.Notes", focused: true },
+        { pid: 43, window_id: 8, app: "Paint" },
+      ],
+    });
+    expect(await invoke("desktop_list_windows", { app: "paint" })).toMatchObject({
+      windows: [{ window_id: 8 }],
+    });
+  });
+
+  test("observes the focused window, then keeps the selected one", async () => {
+    expect((await observe()).window.window_id).toBe(7);
+    expect((await observe({ app: "Paint" })).window.window_id).toBe(8);
+    expect((await observe()).window.window_id).toBe(8);
+  });
+
+  test("never substitutes another window for a wrong or reused identity", async () => {
+    expect(await invoke("desktop_observe", { pid: 43, window_id: 7 })).toMatchObject({
+      kind: "refused",
+      code: "WindowNotFound",
+    });
+    await observe({ pid: 42, window_id: 7 });
+    service.windows[0]!.pid = 99;
+    expect(await invoke("desktop_observe", {})).toMatchObject({ code: "WindowNotFound" });
+  });
+
+  test("asks which window when an app has several", async () => {
+    service.windows.push({ ...service.windows[1], window_id: "9", title: "Second" });
+    expect(await invoke("desktop_observe", { app: "Paint" })).toMatchObject({
+      kind: "refused",
+      code: "AmbiguousApp",
+      windows: [{ window_id: 8 }, { window_id: 9 }],
+    });
+  });
+
+  test("returns a transient image and bounded labels, without secure text", async () => {
+    const observation = await observe();
+    expect(Buffer.from(observation.png.subarray(1, 4)).toString()).toBe("PNG");
+    expect(observation).toMatchObject({ width: 200, height: 100, accessibility: "complete" });
+    expect(observation.elements.map(({ id }) => id)).toEqual([0, 1, 2, 3, 4]);
+    expect(observation.elements[0]).toEqual({
+      id: 0,
+      role: "button",
+      label: "Send",
+      actions: ["click", "activate"],
+      box: [10, 10, 40, 10],
+    });
+    expect(JSON.stringify(observation.elements)).not.toContain("hunter2");
+    expect(readdirSync(copies)).toEqual([]);
+
+    service.elements = Array.from({ length: 900 }, (_, i) =>
+      element(i, "text", `${i} ${"x".repeat(i === 899 ? 5000 : 5)}`),
+    );
+    const dense = await observe();
+    expect(dense.elements.length).toBeLessThanOrEqual(250);
+    expect(dense.elements.length + dense.omitted).toBe(900);
+    const found = await observe({ find: "899 " });
+    expect(found.elements).toHaveLength(1);
+    expect(found.elements[0]!.label!.length).toBeLessThan(210);
+  });
+
+  test("refuses an image of another window", async () => {
+    service.capture = async () => {
+      service.capture = () => undefined;
+      const { pid, window_id } = service.windows[1]!;
+      service.windows[0]!.window_id = window_id;
+      service.windows[0]!.pid = pid;
+      return undefined;
+    };
+    const result = await invoke("desktop_observe", {});
+    expect(result).toMatchObject({ kind: "refused" });
+    expect(JSON.stringify(result)).not.toContain("Private");
+  });
+});
+
+describe("input", () => {
+  test("sends each native operation to the exact observed window", async () => {
+    service.elements[0]!.bounds = { x: -20, y: 80, width: 60, height: 60, space: "stream_pixels" };
+    const calls: [string, object, Action[]][] = [
+      [
+        "desktop_click",
+        { x: 5, y: 6, button: "right" },
+        [{ kind: "click", x: 5, y: 6, mouse_button: "right", click_count: 1 }],
+      ],
+      [
+        "desktop_click",
+        { element: 0, clicks: 2 },
+        [{ kind: "click", x: 20, y: 90, mouse_button: "left", click_count: 2 }],
+      ],
+      ["desktop_move", { x: 1, y: 2 }, [{ kind: "move", x: 1, y: 2 }]],
+      [
+        "desktop_drag",
+        { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
+        [{ kind: "drag", from_x: 1, from_y: 2, to_x: 3, to_y: 4 }],
+      ],
+      [
+        "desktop_draw",
+        {
+          points: [
+            { x: 1, y: 1 },
+            { x: 9, y: 1 },
+            { x: 9, y: 9 },
+          ],
+        },
+        [
+          { kind: "drag", from_x: 1, from_y: 1, to_x: 9, to_y: 1 },
+          { kind: "drag", from_x: 9, from_y: 1, to_x: 9, to_y: 9 },
+        ],
+      ],
+      [
+        "desktop_scroll",
+        { x: 4, y: 4, direction: "down", notches: 2 },
+        Array.from({ length: 2 }, () => ({ kind: "scroll", x: 4, y: 4, direction: "down" })),
+      ],
+      ["desktop_press_key", { key: "Cmd+S" }, [{ kind: "press_key", key: "Cmd+S" }]],
+      ["desktop_type_text", { text: "hi" }, [{ kind: "type_text", text: "hi" }]],
+      [
+        "desktop_set_value",
+        { element: 1, value: "x" },
+        [{ kind: "set_value", element_index: 1, value: "x" }],
+      ],
+    ];
+    let { id } = await observe();
+    for (const [name, args, operations] of calls) {
+      const before = service.actions().length;
+      const result = expectAction(await invoke(name, { observation: id, ...args }));
+      expect(service.actions().slice(before)).toEqual(operations);
+      expect(result).toMatchObject({ action: name, completed: true, effect: "unchanged" });
+      id = result.observation!.id;
+    }
+    const sent = service.requests.filter(({ type }) => type === "mac_action");
+    expect(sent.every(({ window }) => window.window_id === "7" && window.pid === 42)).toBe(true);
+    expect(new Set(sent.map(({ context }) => context.session_id)).size).toBe(1);
+    expect(new Set(sent.map(({ context }) => context.turn_id)).size).toBe(sent.length);
+  }, 30_000);
+
+  test("tells an attempt from a visible change and from a verified result", async () => {
+    const first = await observe();
+    const unchanged = expectAction(
+      await invoke("desktop_click", { observation: first.id, x: 1, y: 1 }),
+    );
+    expect(unchanged).toMatchObject({ completed: true, effect: "unchanged" });
+    expect(unchanged.proof).toBeUndefined();
+
+    service.act = () => void (service.screen = screens[1]);
+    const changed = expectAction(
+      await invoke("desktop_click", { observation: unchanged.observation!.id, x: 1, y: 1 }),
+    );
+    expect(changed).toMatchObject({ completed: true, effect: "changed" });
+    expect(changed.proof).toBeUndefined();
+
+    service.act = ({ value }) => void (service.elements[1]!.value = value);
+    const verified = expectAction(
+      await invoke("desktop_set_value", {
+        observation: changed.observation!.id,
+        element: 1,
+        value: "Bye",
+      }),
+    );
+    expect(verified).toMatchObject({
+      effect: "verified",
+      proof: { kind: "value", observed: "Bye" },
+    });
+    expect(JSON.stringify({ ...verified, observation: undefined })).not.toContain("Private");
+  });
+
+  test("a value that differs from the requested one is not verified", async () => {
+    service.act = () => void (service.elements[1]!.value = "Other");
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_set_value", { observation: id, element: 1, value: "Bye" }),
+    ).toMatchObject({ completed: true, effect: "changed" });
+  });
+
+  test("compares numeric values as numbers", async () => {
+    const slider: Json = element(0, "slider", "Volume", { numeric_value: { current: 20 } });
+    service.elements = [slider];
+    service.act = () => void (slider.numeric_value.current = 35);
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_set_value", { observation: id, element: 0, value: "35.0" }),
+    ).toMatchObject({ effect: "verified", proof: { kind: "value", observed: "35" } });
+  });
+
+  test("verifies typed text only in the focused field that gained it", async () => {
+    service.act = ({ text }) => void (service.elements[1]!.value += text);
+    const { id } = await observe();
+    const typed = expectAction(
+      await invoke("desktop_type_text", { observation: id, text: " there" }),
+    );
+    expect(typed.proof).toEqual({ kind: "text", observed: "Hello there" });
+
+    service.act = () => void (service.elements[0]!.name = "Sent there");
+    expect(
+      await invoke("desktop_type_text", { observation: typed.observation!.id, text: " there" }),
+    ).toMatchObject({ effect: "changed" });
+  });
+
+  test("operates controls through Accessibility and verifies their state", async () => {
+    service.act = ({ kind }) =>
+      void (kind === "toggle_element" && (service.elements[2]!.state_flags = ["ax", "toggle_on"]));
+    const { id } = await observe();
+    const toggled = expectAction(
+      await invoke("desktop_element", { observation: id, element: 2, operation: "toggle" }),
+    );
+    expect(toggled).toMatchObject({
+      effect: "verified",
+      proof: { kind: "state", observed: "toggle_on" },
+    });
+    await invoke("desktop_element", {
+      observation: toggled.observation!.id,
+      element: 0,
+      operation: "perform",
+      action: "increment",
+    });
+    const sent = service.requests.filter(({ type }) => type === "execute_action");
+    expect(sent.map(({ request }) => request)).toMatchObject([
+      { action: "toggle_element", element_index: 2, arguments: {} },
+      { action: "perform_action", element_index: 0, arguments: { action_name: "increment" } },
+    ]);
+  });
+
+  test("reports a window the action closed", async () => {
+    service.act = () => void service.windows.shift();
+    const { id } = await observe();
+    const result = expectAction(
+      await invoke("desktop_press_key", { observation: id, key: "Cmd+W" }),
+    );
+    expect(result).toMatchObject({
+      effect: "changed",
+      proof: { kind: "window_closed" },
+      windows: [],
+    });
+    expect(result.observation).toBeUndefined();
+  });
+
+  test("reports a window the action opened", async () => {
+    service.act = () =>
+      void service.windows.push({ ...service.windows[0], window_id: "11", title: "Save" });
+    const { id } = await observe();
+    expect(await invoke("desktop_press_key", { observation: id, key: "Cmd+S" })).toMatchObject({
+      effect: "unchanged",
+      windows: [{ window_id: 7 }, { window_id: 11 }],
+    });
+  });
+
+  test("keeps the observation when the choice or the service refuses before input", async () => {
+    const { id } = await observe();
+    for (const [args, code] of [
+      [{ x: 200, y: 1 }, "PointOutsideImage"],
+      [{ element: 4 }, "ElementNotVisible"],
+      [{ element: 5 }, "UnknownElement"],
+    ] as const)
+      expect(await invoke("desktop_click", { observation: id, ...args })).toMatchObject({ code });
+    expect(service.actions()).toEqual([]);
+
+    service.act = () => ({ type: "error", code: "InvalidRequest", message: "Private" });
+    const refusal = await invoke("desktop_press_key", { observation: id, key: "Nope" });
+    expect(refusal).toMatchObject({ kind: "refused", code: "InvalidRequest" });
+    expect(JSON.stringify(refusal)).not.toContain("Private");
+    service.act = () => undefined;
+    expectAction(await invoke("desktop_press_key", { observation: id, key: "Tab" }));
+  });
+});
+
+describe("stale observations", () => {
+  test("only the newest observation acts, once", async () => {
+    const old = await observe();
+    const { id } = await observe();
+    expect(desktop.isLatest(old.id)).toBe(false);
+    expect(await click(old.id)).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    // Parallel calls from one model turn are ordered, so the second finds its observation spent.
+    const [first, second] = await Promise.all([click(id), click(id)]);
+    expectAction(first);
+    expect(second).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  for (const [name, args] of [
+    ["desktop_click", { x: 1, y: 1 }],
+    ["desktop_set_value", { element: 1, value: "x" }],
+    ["desktop_element", { element: 0, operation: "activate" }],
+  ] as const)
+    test(`${name} survives another client's capture of an identical screen`, async () => {
+      const acted: Action[] = [];
+      service.act = (action) => void acted.push(action);
+      const { id } = await observe();
+      service.newest = "someone-else";
+      expect(await invoke(name, { observation: id, ...args })).toMatchObject({ completed: true });
+      expect(acted).toHaveLength(1);
+      expect(readdirSync(copies)).toEqual([]);
+    });
+
+  test("returns a fresh observation instead of acting on a changed screen", async () => {
+    const { id } = await observe();
+    service.newest = "someone-else";
+    service.elements[0]!.name = "Delete";
+    const result = await invoke("desktop_click", { observation: id, element: 0 });
+    if (result.kind !== "refused") throw new Error(JSON.stringify(result));
+    expect(result.code).toBe("SnapshotStale");
+    expect(result.observation!.elements[0]!.label).toBe("Delete");
+    expect(desktop.isLatest(result.observation!.id)).toBe(true);
+    // The first attempt was refused natively. Nothing followed it.
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test("gives up when captures keep replacing the snapshot", async () => {
+    const { id } = await observe();
+    service.newest = "someone-else";
+    service.act = () => stale;
+    expect(await invoke("desktop_click", { observation: id, x: 1, y: 1 })).toMatchObject({
+      kind: "refused",
+      code: "StaleObservation",
+    });
+    expect(service.actions()).toHaveLength(2);
+  });
+});
+
+describe("uncertain outcomes and cancellation", () => {
+  test.each(["hang_up", "SKY_CUA_ACTION_OUTCOME_UNKNOWN", "AccessibilityUnavailable"])(
+    "%s after dispatch is unknown and never repeated",
+    async (failure) => {
+      service.act = () =>
+        failure === "hang_up" ? "hang_up" : { type: "error", code: failure, message: "Private" };
+      const { id } = await observe();
+      const result = expectAction(await invoke("desktop_click", { observation: id, x: 1, y: 1 }));
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.observation).toBeDefined();
+      expect(service.actions()).toHaveLength(1);
+    },
+  );
+
+  test("a partial sequence is not completed", async () => {
+    let strokes = 0;
+    service.act = () => (++strokes === 2 ? stale : undefined);
+    const { id } = await observe();
+    const points = [1, 2, 3, 4].map((x) => ({ x, y: x }));
+    expect(await invoke("desktop_draw", { observation: id, points })).toMatchObject({
+      kind: "action",
+      completed: false,
+      effect: "unknown",
+    });
+    expect(strokes).toBe(2);
+  });
+
+  test("a lost grant at dispatch sends nothing", async () => {
+    const { id } = await observe();
+    const listed = service.requests.length;
+    // Current when the call starts, withdrawn as the request would be written.
+    let asked = 0;
+    const result = await invoke(
+      "desktop_click",
+      { observation: id, x: 1, y: 1 },
+      undefined,
+      () => ++asked === 1,
+    );
+    expect(result).toEqual({ kind: "cancelled", dispatched: false });
+    expect(asked).toBeGreaterThan(1);
+    expect(service.requests).toHaveLength(listed);
+    expect(await invoke("desktop_click", { observation: id, x: 1, y: 1 })).toMatchObject({
+      code: "StaleObservation",
+    });
+  });
+
+  test.each(["abort", "dispose"])("%s during input closes the native request", async (how) => {
+    const stop = new AbortController();
+    const withdrawn = Promise.withResolvers<void>();
+    service.act = async (_, peer) => {
+      peer.once("close", () => withdrawn.resolve());
+      if (how === "abort") stop.abort();
+      else desktop.dispose();
+      await withdrawn.promise;
+      return "hang_up";
+    };
+    const { id } = await observe();
+    const captures = service.requests.filter(({ type }) => type === "mac_appshot").length;
+    const points = [1, 2, 3].map((x) => ({ x, y: x }));
+    expect(await invoke("desktop_draw", { observation: id, points }, stop.signal)).toEqual({
+      kind: "cancelled",
+      dispatched: true,
+    });
+    await withdrawn.promise;
+    expect(service.actions()).toHaveLength(1);
+    expect(service.requests.filter(({ type }) => type === "mac_appshot")).toHaveLength(captures);
+    if (how === "dispose")
+      expect(await invoke("desktop_list_windows", {})).toEqual({
+        kind: "cancelled",
+        dispatched: false,
+      });
+  });
+
+  test("aborting an Accessibility operation returns at once and reports it as dispatched", async () => {
+    const stop = new AbortController();
+    const release = Promise.withResolvers<void>();
+    service.act = async () => {
+      stop.abort();
+      await release.promise;
+      return undefined;
+    };
+    const { id } = await observe();
+    const args = { observation: id, element: 0, operation: "activate" };
+    expect(await invoke("desktop_element", args, stop.signal)).toEqual({
+      kind: "cancelled",
+      dispatched: true,
+    });
+    release.resolve();
+  });
+
+  test("a copy published after an aborted observation is removed and never current", async () => {
+    const stop = new AbortController();
+    const release = Promise.withResolvers<void>();
+    service.capture = async () => {
+      stop.abort();
+      await release.promise;
+      return undefined;
+    };
+    expect(await invoke("desktop_observe", {}, stop.signal)).toEqual({
+      kind: "cancelled",
+      dispatched: false,
+    });
+    release.resolve();
+    await until(() => service.newest !== "" && readdirSync(copies).length === 0);
+    service.capture = () => undefined;
+    expect((await observe()).id).toEndWith("-1");
+  });
+
+  test("a refused capture keeps the code and drops the message", async () => {
+    service.capture = () => ({
+      type: "error",
+      code: "PermissionRequired",
+      message: "Private title",
+    });
+    const result = await invoke("desktop_observe", {});
+    expect(result).toMatchObject({ kind: "refused", code: "PermissionRequired" });
+    expect(JSON.stringify(result)).not.toContain("Private");
+  });
+});
+
+describe("app control", () => {
+  test("activation is verified by the window list and leaves no copy", async () => {
+    const result = expectAction(await invoke("desktop_activate_window", { pid: 43, window_id: 8 }));
+    expect(result).toMatchObject({
+      effect: "verified",
+      proof: { kind: "window_focused", observed: "Canvas" },
+      observation: { window: { window_id: 8 } },
+    });
+    expect(readdirSync(copies)).toEqual([]);
+    expect(await invoke("desktop_activate_window", { pid: 42, window_id: 8 })).toMatchObject({
+      code: "WindowNotFound",
+    });
+  });
+
+  test("launches by bundle ID and observes the app's window", async () => {
+    service.act = () => {
+      service.windows.unshift({
+        window_id: "20",
+        pid: 50,
+        app_id: "com.example.Clock",
+        wm_class: "Clock",
+        title: "World",
+        focused: false,
+        hidden: false,
+      });
+      return { type: "launch_application", pid: 50, diagnostics: [] };
+    };
+    expect(await invoke("desktop_launch_app", { bundle_id: "com.example.Clock" })).toMatchObject({
+      effect: "verified",
+      proof: { kind: "app_window" },
+      observation: { window: { pid: 50 } },
+    });
+    service.act = () => ({ type: "error", code: "MacosAppLaunchDisabled", message: "Private" });
+    expect(await invoke("desktop_launch_app", { bundle_id: "com.example.Clock" })).toMatchObject({
+      kind: "refused",
+      code: "MacosAppLaunchDisabled",
+    });
+    expect(await invoke("desktop_launch_app", { bundle_id: "/bin/ls" })).toMatchObject({
+      code: "InvalidArguments",
+    });
+  });
+});
+
+describe("installation", () => {
+  test("is absent without the client, and starts an idle service through it once", async () => {
+    expect(createSkyDesktop({ HOME: root })).toBeUndefined();
+    let woken = 0;
+    const socketPath = join(root, "later.sock");
+    const idle = skyDesktop(
+      skyNative(socketPath, async () => {
+        woken++;
+        service.stop();
+        service = await startService(socketPath);
+      }),
+    );
+    const listed = await idle.invoke("desktop_list_windows", {}, { isCurrent: () => true });
+    expect(listed.kind).toBe("windows");
+    expect(woken).toBe(1);
+    expect(existsSync(socketPath)).toBe(true);
+    idle.dispose();
+  });
+});
