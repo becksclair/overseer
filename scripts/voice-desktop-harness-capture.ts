@@ -34,8 +34,8 @@ const SHIFT_MS = 5;
 const SETTLE_MS = 500;
 /** More pause than this in ten seconds is a slow audio clock, even with every sample there. */
 const SLOW_MS = 200;
-/** The reported list stops here; the totals do not. */
-const MAX_LISTED = 500;
+/** Pauses on the two sides this close together are one stall of the audio clock they share. */
+const SHARED_MS = 25;
 /** Pauses shorter than this do not split a segment. A longer one is heard as a break in speech. */
 const SEGMENT_GAP_MS = 250;
 /** The browser hands audio over in buffers this long, and dates them as a whole. */
@@ -124,7 +124,10 @@ export const START_CAPTURE = `(() => {
         ms(stats.concealedSamples - stats.silentConcealedSamples),
         ms(stats.removedSamplesForAcceleration),
         ms(stats.insertedSamplesForDeceleration),
-        (stats.packetsLost ?? 0) + (stats.packetsDiscarded ?? 0),
+        // Apart, since one can make up for the other, and null when the browser does not say.
+        stats.packetsLost ?? null,
+        stats.packetsDiscarded ?? null,
+        stats.packetsReceived ?? null,
       ]);
     } catch {
       // Without readings a pause stays unproven.
@@ -173,7 +176,8 @@ type DrainedSide = {
 };
 /**
  * What WebRTC says it has played of the assistant so far, in milliseconds: in all, made up for
- * audio that never came, cut to catch up, and added to wait. Then the packets lost or thrown away.
+ * audio that never came, cut to catch up, and added to wait. Then the packets the network lost, those
+ * that came and were thrown away (too late, for one), and those that came. Null is not known.
  */
 type Playout = [
   wall: number,
@@ -181,8 +185,20 @@ type Playout = [
   concealed: number,
   removed: number,
   inserted: number,
-  badPackets: number,
+  packetsLost: number | null,
+  packetsDiscarded: number | null,
+  packetsReceived: number | null,
 ];
+const PLAYOUT_FIELDS = [
+  "wall",
+  "played",
+  "concealed",
+  "removed",
+  "inserted",
+  "packetsLost",
+  "packetsDiscarded",
+  "packetsReceived",
+] as const;
 /** Times are on the page's `performance.now()` clock; `clock` pairs it with `Date.now()`. */
 export type Drained = {
   caller: DrainedSide;
@@ -409,7 +425,7 @@ export function clientCapture() {
       buffers,
       clockFields: ["wall", "page"],
       clock,
-      playoutFields: ["wall", "played", "concealed", "removed", "inserted", "badPackets"],
+      playoutFields: [...PLAYOUT_FIELDS],
       playout,
     }),
     /** `callEndedAt`, in epoch milliseconds, is when both sides may stop. */
@@ -431,7 +447,7 @@ export function clientCapture() {
       const callEndMs =
         callEndedAt === undefined ? undefined : callEndedAt - toEpoch - startAt - HANG_UP_MS;
 
-      const onPage = playout.map(([wall, ...rest]): Playout => [wall - toEpoch, ...rest]);
+      const onPage = playout.map((reading) => reading.with(0, reading[0] - toEpoch) as Playout);
       const put = (name: SideName, judge: Judge) =>
         place(Buffer.concat(pcm[name]), buffers[name], startAt, length, judge, callEndMs);
       const placed: Record<SideName, ReturnType<typeof place>> = {
@@ -451,16 +467,15 @@ export function clientCapture() {
           largestErrorMs: clockErrorMs,
           // How late the page's own timer ran: a stalled page or guest, unlike a slow audio clock.
           longestPageStallMs: Math.round(Math.max(0, most(ticks) - 250)),
-          pageStalls: ticks
-            .flatMap((tick, index) =>
-              tick >= 300
-                ? [{ atMs: since(clock[index]![1], startAt), ms: Math.round(tick - 250) }]
-                : [],
-            )
-            .slice(0, MAX_LISTED),
+          pageStalls: ticks.flatMap((tick, index) =>
+            tick >= 300
+              ? [{ atMs: since(clock[index]![1], startAt), ms: Math.round(tick - 250) }]
+              : [],
+          ),
         },
         // Already in what she sounded like in the app, so it is not missing from the recording.
-        playout: playoutTotals(playout),
+        playout: playoutTotals(onPage, startAt),
+        sharedPauses: sharedPauses(placed.caller.pauses, placed.assistant.pauses),
         sides: Object.fromEntries(
           SIDES.map((name) => [
             name,
@@ -663,10 +678,25 @@ function place(
     pause.startMs = Math.round(pause.startMs);
     pause.ms = Math.round(pause.ms);
   }
-  return { samples, segments, pauses: pauses.slice(0, MAX_LISTED), diagnostics };
+  return { samples, segments, pauses, diagnostics };
 }
 
 const total = (pauses: readonly Pause[]) => pauses.reduce((sum, { ms }) => sum + ms, 0);
+
+/** The caller's pauses that the assistant's side had too: one track or the network is not to blame. */
+function sharedPauses(caller: readonly Pause[], assistant: readonly Pause[]) {
+  let next = 0;
+  const shared = caller.filter(({ startMs, ms }) => {
+    while (next < assistant.length) {
+      const other = assistant[next]!;
+      if (other.startMs + other.ms + SHARED_MS >= startMs)
+        return other.startMs <= startMs + ms + SHARED_MS;
+      next += 1;
+    }
+    return false;
+  });
+  return { pauses: shared.length, ms: total(shared) };
+}
 
 /** The most pause in any ten seconds. */
 function slowest(pauses: readonly Pause[]) {
@@ -767,10 +797,25 @@ function alike(source: Int16Array, one: number, other: number) {
   return first && second ? both / Math.sqrt(first * second) : 0;
 }
 
-/** The count and the track are read up to a buffer apart, but not in every one of this many. */
+/** Fewer readings than this, about a second of them, do not tell what a pause did. */
 const READINGS = 10;
-/** About three seconds of them: longer than a stall upsets the count. */
+/**
+ * WebRTC may count a buffer just before or just after the track dates it, so a reading that close to
+ * one can be a whole buffer out. In sixteen recordings most such readings lay this near a buffer, in
+ * runs long enough to outvote the others. The few that remain do not outvote them. Three
+ * milliseconds gained nothing and left more pauses unproven.
+ */
+const EDGE_MS = 2;
+/**
+ * About three seconds of readings. A stall upsets the count for up to half a second, so most of
+ * these are sound. With half as many, a few buffers taken out of those recordings went unnoticed.
+ */
 const SETTLED_READINGS = 32;
+/**
+ * The fewest clear readings with a middle to trust. With this many, no buffer taken out of those
+ * recordings passed as present, at some 6,800 places. Asking for more only left more unproven.
+ */
+const CLEAR_READINGS = 5;
 
 /**
  * The assistant's pauses, judged by WebRTC's own count of what it played. Where the track delivered
@@ -785,51 +830,102 @@ function judgeByPlayout(
 ): Verdict[] {
   let delivered = 0;
   let next = 0;
-  const readings = playout.map(([at, played, , , , badPackets]) => {
+  const readings = playout.map(([at, played, , , , packetsLost, packetsDiscarded]) => {
     for (; next < buffers.length && buffers[next]![0] <= at; next += 1)
       delivered += buffers[next]![1];
-    return { shortMs: played - delivered / 16, delivered, badPackets };
+    const sinceMs = at - (buffers[next - 1]?.[0] ?? -Infinity);
+    const untilMs = (buffers[next]?.[0] ?? Infinity) - at;
+    const clear = Math.min(sinceMs, untilMs) >= EDGE_MS;
+    return { shortMs: played - delivered / 16, delivered, clear, packetsLost, packetsDiscarded };
   });
-  /** The least that is missing at any time in these readings. */
-  const missing = (some: typeof readings) =>
-    least(
-      some
-        .slice(READINGS - 1)
-        .map((_, from) =>
-          Math.max(...some.slice(from, from + READINGS).map((each) => each.shortMs)),
-        ),
-    );
+  const clear = readings.filter((each) => each.clear);
+  /** How much longer WebRTC played than was delivered, or undefined with too little to tell. */
+  const short = (some: typeof readings) =>
+    some.length < CLEAR_READINGS ? undefined : median(some.map(({ shortMs }) => shortMs));
+  const lostMs = (before: typeof readings, after: typeof readings) => {
+    const [was, is] = [short(before), short(after)];
+    return was === undefined || is === undefined ? undefined : is - was;
+  };
+  const unchanged = (some: typeof readings, count: "packetsLost" | "packetsDiscarded") =>
+    some.every((each) => each[count] !== null && each[count] === some[0]![count]);
+
   let split = 0;
+  let clearSplit = 0;
   const verdicts = shifts.map(({ index }): Verdict => {
     while (split < readings.length && readings[split]!.delivered <= index) split += 1;
+    while (clearSplit < clear.length && clear[clearSplit]!.delivered <= index) clearSplit += 1;
     if (split < READINGS || readings.length - split < READINGS) return "unproven";
-    const before = readings.slice(Math.max(0, split - SETTLED_READINGS), split);
-    const after = readings.slice(split, split + SETTLED_READINGS);
-    const lostMs = missing(after) - missing(before);
-    if (lostMs >= SHIFT_MS) return "lost";
-    return lostMs > -SHIFT_MS &&
-      after[READINGS - 1]!.badPackets === before.at(-READINGS)!.badPackets
+    const lost = lostMs(
+      clear.slice(Math.max(0, clearSplit - SETTLED_READINGS), clearSplit),
+      clear.slice(clearSplit, clearSplit + SETTLED_READINGS),
+    );
+    if (lost === undefined) return "unproven";
+    if (lost >= SHIFT_MS) return "lost";
+    const around = readings.slice(split - READINGS, split + READINGS);
+    return lost > -SHIFT_MS &&
+      unchanged(around, "packetsLost") &&
+      unchanged(around, "packetsDiscarded")
       ? "present"
       : "unproven";
   });
   // The whole call has the last word: if it is short and no pause is to blame, none is cleared.
-  const inAll =
-    missing(readings.slice(-SETTLED_READINGS)) - missing(readings.slice(0, SETTLED_READINGS));
-  return inAll < SHIFT_MS || verdicts.includes("lost") ? verdicts : verdicts.map(() => "unproven");
+  const inAll = lostMs(clear.slice(0, SETTLED_READINGS), clear.slice(-SETTLED_READINGS));
+  return (inAll !== undefined && inAll < SHIFT_MS) || verdicts.includes("lost")
+    ? verdicts
+    : verdicts.map(() => "unproven");
 }
 
-function playoutTotals(playout: readonly Playout[]) {
+const change = (now: number | null, was: number | null) =>
+  now === null || was === null ? null : now - was;
+
+/** WebRTC's totals, and when packets went missing. `playout` is on the page's clock. */
+function playoutTotals(playout: readonly Playout[], startAt: number) {
   const last = playout.at(-1);
   if (!last) return null;
-  const [, playedMs, concealedMs, removedMs, insertedMs] = last.map(Math.round);
+  const [playedMs, concealedMs, removedMs, insertedMs] = last
+    .slice(1, 5)
+    .map((ms) => Math.round(ms!));
+  const [packetsLost, packetsDiscarded, packetsReceived] = last.slice(5);
+  const packetChanges = playout.slice(1).flatMap(([at, , , , , nowLost, nowDiscarded], index) => {
+    const [, , , , , wasLost, wasDiscarded] = playout[index]!;
+    if (nowLost === wasLost && nowDiscarded === wasDiscarded) return [];
+    return [
+      {
+        atMs: since(at, startAt),
+        // Below zero when packets counted as lost came after all.
+        lost: change(nowLost, wasLost),
+        discarded: change(nowDiscarded, wasDiscarded),
+      },
+    ];
+  });
   return {
     readings: playout.length,
     playedMs,
     concealedMs,
     removedMs,
     insertedMs,
-    badPackets: last[5],
+    packetsLost,
+    packetsDiscarded,
+    packetsReceived,
+    packetChanges,
   };
+}
+
+/**
+ * The playout readings of a saved `capture-timing.json`, by name. Before the counts were kept apart
+ * only their sum was saved, as `badPackets`. It stays that: what it was made of is not known.
+ */
+export function savedPlayout(timing: {
+  playoutFields: readonly string[];
+  playout: ReadonlyArray<ReadonlyArray<number | null>>;
+}) {
+  const names = [...PLAYOUT_FIELDS, "badPackets"] as const;
+  return timing.playout.map(
+    (reading) =>
+      Object.fromEntries(
+        names.map((name) => [name, reading[timing.playoutFields.indexOf(name)] ?? null]),
+      ) as Record<(typeof names)[number], number | null>,
+  );
 }
 
 /** How soon after it was taken the page got a buffer at best, and how much that best case moved. */

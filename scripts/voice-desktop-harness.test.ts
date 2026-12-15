@@ -37,6 +37,8 @@ import {
   checkTones,
   clientCapture,
   partialRecording,
+  savedPlayout,
+  START_CAPTURE,
   type Drained,
   type Tone,
 } from "./voice-desktop-harness-capture.ts";
@@ -331,6 +333,11 @@ const samplesOf = ({ pcm }: Drained["caller"]) => [
   ...new Int16Array(new Uint8Array(Buffer.from(pcm, "base64")).buffer),
 ];
 
+/** Readings clear of any buffer, but for every third one in a stretch, which is on an edge. */
+const edgesIn = (from: number, to: number) => (index: number) => {
+  const at = index * 90;
+  return at + (index % 3 === 0 && at >= from && at < to ? 9.5 : 4.5);
+};
 describe("the recording made in the page", () => {
   const wall = 1_800_000_000_000;
   type Side = Drained["caller"];
@@ -361,14 +368,19 @@ describe("the recording made in the page", () => {
   };
   /**
    * WebRTC's count of what it played, read every 93 ms: the buffers `taken` dates, and those that
-   * were played but never `delivered`.
+   * were played but never `delivered`. `packets` says how many were lost and thrown away by then.
    */
-  const playoutOf = (taken: Taken = (at) => at, badPackets = (_at: number) => 0) => {
+  type Packets = [lost: number | null, discarded: number | null];
+  const playoutOf = (
+    taken: Taken = (at) => at,
+    packets = (_at: number): Packets => [0, 0],
+    readingAt = (index: number) => index * 93,
+  ) => {
     const ends = Array.from({ length: 600 }, (_, index) => taken(index * 10));
     return Array.from({ length: 64 }, (_, index): Drained["playout"][number] => {
-      const at = index * 93;
+      const at = readingAt(index);
       const played = ends.filter((end) => end !== undefined && end <= at).length * 10;
-      return [wall + at, played, 0, 0, 0, badPackets(at)];
+      return [wall + at, played, 0, 0, 0, ...packets(at), index * 5];
     });
   };
   const drained = (change: Partial<Drained> = {}): Drained => ({
@@ -515,11 +527,167 @@ describe("the recording made in the page", () => {
     expect(short.pauses!.assistant).toEqual([{ startMs: 2_700, ms: 10, samples: "lost" }]);
   });
 
+  /** The count, which on an edge already has the buffer that the track is about to date. */
+  const countedEarly = (taken: Taken, readingAt: (index: number) => number) => {
+    const playout = playoutOf(taken, undefined, readingAt);
+    for (const reading of playout) if ((reading[0] - wall) % 10 > 9) reading[1] += 10;
+    return playout;
+  };
+
+  test("a reading on the edge of a buffer neither makes a loss nor hides one", () => {
+    // Joe 10: some readings fell just before a buffer that the count already had, in long runs.
+    const taken = heldUp([2_500, 20]);
+    const whole = finish([
+      drained({
+        assistant: side(2_500, 4_000, taken),
+        playout: countedEarly(taken, edgesIn(2_500, 6_000)),
+      }),
+    ]);
+    expect(whole.pauses!.assistant).toEqual([{ startMs: 2_500, ms: 20, samples: "present" }]);
+
+    // The other way round, the edge makes up for the buffer that is gone.
+    const without = finish([
+      drained({
+        assistant: side(2_500, 4_000, dropped(2_500, 2_510)),
+        playout: countedEarly((at) => at, edgesIn(0, 2_500)),
+      }),
+    ]);
+    expect(without.pauses!.assistant).toEqual([{ startMs: 2_500, ms: 10, samples: "lost" }]);
+
+    // With every reading on an edge there is nothing to go by.
+    const unclear = finish([
+      drained({
+        assistant: side(2_500, 4_000, taken),
+        playout: playoutOf(taken, undefined, (index) => index * 90 + 9.5),
+      }),
+    ]);
+    expect(unclear.pauses!.assistant).toEqual([{ startMs: 2_500, ms: 20, samples: "unproven" }]);
+  });
+
+  test("says what held the sides up and when packets went missing", () => {
+    const both = heldUp([2_300, 20], [4_200, 30]);
+    const { diagnostics } = finish([
+      drained({
+        caller: side(1_000, 2_000, heldUp([2_300, 20], [3_000, 10], [4_190, 30])),
+        assistant: side(2_500, 4_000, both),
+        playout: playoutOf(both, (at) => [at >= 1_000 ? 2 : 0, at >= 2_000 ? 1 : 0]),
+      }),
+    ]);
+    // The same stall on both sides is their shared audio clock, not one track or the network.
+    expect(diagnostics.sharedPauses).toEqual({ pauses: 2, ms: 50 });
+    expect(diagnostics.playout).toMatchObject({
+      packetsLost: 2,
+      packetsDiscarded: 1,
+      packetChanges: [
+        { atMs: 1_023, lost: 2, discarded: 0 },
+        { atMs: 2_046, lost: 0, discarded: 1 },
+      ],
+    });
+  });
+
+  test("a saved sum of lost and discarded packets is read as the sum it is", () => {
+    const fields = ["wall", "played", "concealed", "removed", "inserted"];
+    const [old] = savedPlayout({
+      playoutFields: [...fields, "badPackets"],
+      playout: [[wall, 100, 1, 2, 3, 4]],
+    });
+    expect(old).toMatchObject({ wall, played: 100, inserted: 3, badPackets: 4 });
+    expect(old).toMatchObject({ packetsLost: null, packetsDiscarded: null });
+    const capture = clientCapture();
+    capture.add(drained());
+    expect(savedPlayout(capture.timing())[1]).toMatchObject({
+      played: 100,
+      packetsLost: 0,
+      packetsDiscarded: 0,
+      packetsReceived: 5,
+      badPackets: null,
+    });
+  });
+
+  test("one missing buffer is found wherever it was, and never where none is", () => {
+    for (let at = 1_500; at <= 4_500; at += 170) {
+      const lost = side(2_500, 4_000, dropped(at, at + 10));
+      expect(finish([drained({ assistant: lost })]).pauses!.assistant).toEqual([
+        { startMs: at, ms: 10, samples: "lost" },
+      ]);
+      const taken = heldUp([at, 10]);
+      const whole = drained({ assistant: side(2_500, 4_000, taken), playout: playoutOf(taken) });
+      expect(finish([whole]).pauses!.assistant).toEqual([
+        { startMs: at, ms: 10, samples: "present" },
+      ]);
+      // The same buffer gone in the middle of a pause that held the track up as well.
+      const both: Taken = (due) => (due === at ? undefined : heldUp([at, 20])(due));
+      const played = playoutOf(heldUp([at, 20]));
+      const held = drained({ assistant: side(2_500, 4_000, both), playout: played });
+      expect(finish([held]).pauses!.assistant).toEqual([{ startMs: at, ms: 30, samples: "lost" }]);
+    }
+  });
+
+  test("lists every pause, however many", () => {
+    const pieces = [0, 1].map((part) => {
+      const buffers = Array.from({ length: 600 }, (_, index): [number, number, number] => {
+        const at = (part * 600 + index) * 20;
+        return [500 + at, 160, 503 + at];
+      });
+      const each: Side = { ...side(0, 6_000), buffers };
+      return drained({ caller: each, assistant: each, playout: [], endAt: 24_500 });
+    });
+    const result = finish(pieces);
+    expect(result.pauses!.caller.length).toBeGreaterThan(1_100);
+    expect(result.pauses!.caller).toHaveLength(sides(result).caller.pauses as number);
+  });
+
+  test("reads lost and discarded packets apart in the page", async () => {
+    const timers: Array<() => unknown> = [];
+    const track = {};
+    const report = { type: "inbound-rtp", timestamp: 7, totalSamplesReceived: 480, packetsLost: 3 };
+    const rest = { totalSamplesDuration: 0.01, concealedSamples: 0, silentConcealedSamples: 0 };
+    class Connection {
+      getReceivers = () => [{ track, getStats: async () => new Map([["a", this.stats]]) }];
+      stats = { ...report, ...rest, packetsReceived: 90 };
+      async setRemoteDescription() {}
+    }
+    class Processor {
+      readable = { getReader: () => ({ read: async () => ({ done: true }) }) };
+    }
+    const page: Record<string, any> = {
+      overseerSyntheticMic: { heard: { getAudioTracks: () => [track] } },
+    };
+    const names = ["window", "MediaStreamTrackProcessor", "RTCPeerConnection", "setInterval"];
+    new Function(...names, START_CAPTURE)(page, Processor, Connection, (run: () => unknown) =>
+      timers.push(run),
+    );
+    const connection = new Connection();
+    await connection.setRemoteDescription();
+    await timers.at(-1)!();
+    Object.assign(connection.stats, { packetsDiscarded: 4 });
+    await timers.at(-1)!();
+    const packets = (Object.values(page).at(-1) as { playout: unknown[][] }).playout.map(
+      (reading) => reading.slice(5),
+    );
+    expect(packets).toEqual([
+      [3, null, 90],
+      [3, 4, 90],
+    ]);
+  });
+
+  /** One buffer gone, and a count that hides it until some time after. */
+  const gone = (at: number, until: number) =>
+    finish([
+      drained({
+        assistant: side(2_500, 4_000, dropped(at, at + 10)),
+        playout: counting(playoutOf(), at, until, -10),
+      }),
+    ]);
+
   test("a loss that the readings around it hide still shows over the whole call", () => {
-    const assistant = side(2_500, 4_000, dropped(2_000, 2_010));
-    const behind = counting(playoutOf(), 2_000, 3_500, -10);
-    const result = finish([drained({ assistant, playout: behind })]);
-    expect(result.pauses!.assistant).toEqual([{ startMs: 2_000, ms: 10, samples: "unproven" }]);
+    // Wrong for a second and a half, the count still comes back to the loss.
+    expect(gone(2_000, 3_500).pauses!.assistant).toEqual([
+      { startMs: 2_000, ms: 10, samples: "lost" },
+    ]);
+    // Wrong for most of what follows the pause, it does not.
+    const result = gone(1_100, 3_500);
+    expect(result.pauses!.assistant).toEqual([{ startMs: 1_100, ms: 10, samples: "unproven" }]);
     expect(result.interruption).toContain("no proof that nothing was lost");
   });
 
@@ -531,8 +699,24 @@ describe("the recording made in the page", () => {
     expect(judged([]).pauses!.assistant).toEqual(unproven);
     expect(judged([]).interruption).toContain("no proof that nothing was lost");
     // Packets that never came were never played, so the count alone cannot clear it.
-    const lossy = playoutOf(taken, (at) => (at >= 3_000 ? 2 : 0));
-    expect(judged(lossy).pauses!.assistant).toEqual(unproven);
+    const changes: Array<(at: number) => Packets> = [
+      (at) => [at >= 3_000 ? 2 : 0, 0],
+      (at) => [0, at >= 3_000 ? 2 : 0],
+      // One came late after all and was thrown away: the sum of the two never moves.
+      (at) => (at >= 3_000 ? [1, 1] : [2, 0]),
+      // Lost for a moment, then made good.
+      (at) => [at >= 3_000 && at < 3_200 ? 1 : 0, 0],
+      // A count the browser does not give says nothing.
+      () => [null, 0],
+      () => [0, null],
+    ];
+    for (const packets of changes)
+      expect(judged(playoutOf(taken, packets)).pauses!.assistant).toEqual(unproven);
+    // Long before the pause they have nothing to do with it.
+    const earlier = playoutOf(taken, (at) => (at >= 500 ? [3, 1] : [0, 0]));
+    expect(judged(earlier).pauses!.assistant).toEqual([
+      { startMs: 3_000, ms: 20, samples: "present" },
+    ]);
 
     // No quiet moment after the pause, and then noise that does not repeat.
     const speaking = side(1_000, 6_000, taken);
@@ -626,7 +810,12 @@ describe("the recording made in the page", () => {
     expect(kept.buffers.caller[1]).toEqual([510, 160, 513]);
     expect(kept.buffers.assistant).toHaveLength(600);
     expect(kept.clock[1]).toEqual([wall + 250, 750]);
-    expect(kept.playout[1]).toEqual([wall + 93, 100, 0, 0, 0, 0]);
+    expect(kept.playout[1]).toEqual([wall + 93, 100, 0, 0, 0, 0, 0, 5]);
+    expect(kept.playoutFields.slice(5)).toEqual([
+      "packetsLost",
+      "packetsDiscarded",
+      "packetsReceived",
+    ]);
     expect(JSON.stringify(kept)).not.toContain(drained().caller.pcm.slice(0, 40));
   });
 
@@ -696,7 +885,7 @@ describe("the recording made in the page", () => {
     stalled.clock.splice(10, 3);
     expect(finish([stalled]).diagnostics).toMatchObject({
       clock: { longestPageStallMs: 750, pageStalls: [{ atMs: 2_250, ms: 750 }] },
-      playout: { playedMs: 5_860, concealedMs: 0, badPackets: 0 },
+      playout: { playedMs: 5_860, concealedMs: 0, packetsLost: 0, packetChanges: [] },
     });
   });
 
