@@ -34,6 +34,7 @@ type Frame = Call & {
   data?: unknown;
 };
 type Slot = { call: Call; stub: Record<string, unknown>; frame?: Frame; started?: boolean };
+type Fragment = { id?: string; index?: number; name?: string };
 type Prefix = { digest: string; length: number };
 type Grant = { current: () => boolean; signal: AbortSignal; release: () => void };
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
@@ -55,17 +56,38 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 function actionKeys({ name, arguments: args }: ToolCall) {
   if (name === "desktop_list_windows" || name === "desktop_observe") return [];
   const { observation, ...input } = args;
+  const keys = [digest(actionIdentity(name, input))];
+  if (typeof observation === "string") keys.push(digest(observation));
+  return keys;
+}
+
+function actionIdentity(name: string, input: Record<string, unknown>) {
   if (name === "desktop_press_key") {
-    const key = shortcut(input.key);
-    if (key) input.key = key;
+    if (typeof input.key === "string") input.key = chordIdentity(input.key);
     input.times ??= 1;
   } else if (name === "desktop_click") {
     input.clicks ??= 1;
     input.button ??= "left";
+  } else if (name === "desktop_scroll") {
+    input.notches ??= 3;
+  } else if (name === "desktop_launch_app" && typeof input.bundle_id === "string") {
+    input.bundle_id = input.bundle_id.toLowerCase();
+  } else if (name === "desktop_element" && input.operation !== "perform") {
+    delete input.action;
+  } else if (name === "desktop_draw" && Array.isArray(input.points)) {
+    // The host implements each consecutive pair as one drag.
+    return [name, input.points.map(({ x, y }) => [x, y])];
+  } else if (name === "desktop_drag") {
+    const { from_x, from_y, to_x, to_y } = input;
+    return [
+      "desktop_draw",
+      [
+        [from_x, from_y],
+        [to_x, to_y],
+      ],
+    ];
   }
-  const keys = [digest([name, Object.entries(input).toSorted(([a], [b]) => a.localeCompare(b))])];
-  if (typeof observation === "string") keys.push(digest(observation));
-  return keys;
+  return [name, Object.entries(input).toSorted(([a], [b]) => a.localeCompare(b))];
 }
 
 // Committed before the next inference. Capture is known after decoding, delivery and
@@ -127,6 +149,85 @@ function shortcut(value: unknown) {
   });
   const chord = [...modifiers.toSorted(), aliases.get(name) ?? name].join("+");
   return shortcuts.find((candidate) => candidate === chord);
+}
+
+// Sky's macOS keymap accepts more spellings than we retain in priorSteps.
+// Only hash this identity. Never send it to the host, recall, or transcript.
+const modifiers = new Map([
+  ["cmd", "cmd"],
+  ["command", "cmd"],
+  ["meta", "cmd"],
+  ["super", "cmd"],
+  ["option", "option"],
+  ["alt", "option"],
+  ["opt", "option"],
+  ["ctrl", "ctrl"],
+  ["control", "ctrl"],
+  ["shift", "shift"],
+  ["fn", "fn"],
+  ["function", "fn"],
+]);
+const keyNames = new Map([
+  ...aliases,
+  ["plus", "+"],
+  ["minus", "-"],
+  ["hyphen", "-"],
+  ["equal", "="],
+  ["equals", "="],
+  ["backslash", "\\"],
+  ["semicolon", ";"],
+  ["quote", "'"],
+  ["apostrophe", "'"],
+  ["comma", ","],
+  ["period", "."],
+  ["dot", "."],
+  ["slash", "/"],
+  ["grave", "`"],
+  ["backtick", "`"],
+  ["backquote", "`"],
+]);
+const keypadNames = new Map([
+  ["return", "enter"],
+  ["period", "decimal"],
+  ["dot", "decimal"],
+  [".", "decimal"],
+  ["add", "plus"],
+  ["subtract", "minus"],
+  ["asterisk", "multiply"],
+  ["*", "multiply"],
+  ["slash", "divide"],
+  ["/", "divide"],
+  ["equal", "equals"],
+  ["=", "equals"],
+]);
+
+function chordIdentity(value: string) {
+  const text = value.trim();
+  const plus = text === "+" || text.endsWith("++");
+  const body = plus ? text.slice(0, -2).trim() : text;
+  const parts = body ? body.split("+").map((part) => part.trim()) : [];
+  if (plus) parts.push("+");
+  const flags = new Set<string>();
+  let target: string | undefined;
+  for (const part of parts) {
+    if (!part) return value;
+    // Literal Unicode characters stay distinct. Only ASCII letters share a
+    // physical key regardless of case, and upper case does not imply Shift.
+    const literal = [...part].length === 1;
+    const name = literal
+      ? part.replace(/[A-Z]/u, (c) => c.toLowerCase())
+      : part.toLowerCase().replaceAll(/[_ -]/gu, "");
+    const modifier =
+      modifiers.get(name) ?? modifiers.get(name.replace(/^(?:left|right)|[lr]$/u, ""));
+    if (modifier) {
+      flags.add(modifier);
+      continue;
+    }
+    if (target !== undefined) return value;
+    const pad = name.match(/^(?:keypad|numpad|kp)(.+)$/u)?.[1];
+    target = pad ? ["kp", keypadNames.get(pad) ?? pad].join(":") : (keyNames.get(name) ?? name);
+  }
+  return [[...flags].toSorted(), target];
 }
 
 function reportedEffect(name: string, data: unknown) {
@@ -549,7 +650,8 @@ export class ObservationRun {
       let sent = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
-      const ids = new Map<string, number>();
+      const byId = new Map<string, Fragment>();
+      const byIndex = new Map<number, Fragment>();
       let conflict: Rejection | undefined;
       const transport = {
         desktop: !!desktop,
@@ -585,7 +687,8 @@ export class ObservationRun {
         signal,
         fetch: this.route.fetchFor(transport),
         onProviderStreamEvent: (event) => {
-          // Pi can combine two distinct stream indexes that share an id.
+          // Pi coalesces by index or ID and keeps the first nonempty name and ID.
+          // Fragments may omit or repeat metadata, but never contradict it.
           if (
             !desktop ||
             !event ||
@@ -597,10 +700,23 @@ export class ObservationRun {
           const deltas = event.choices[0]?.delta?.tool_calls;
           if (!Array.isArray(deltas)) return;
           for (const delta of deltas) {
-            if (typeof delta?.id !== "string" || !delta.id || typeof delta.index !== "number")
-              continue;
-            if (ids.has(delta.id) && ids.get(delta.id) !== delta.index) conflict = "duplicate_id";
-            ids.set(delta.id, delta.index);
+            const index = typeof delta?.index === "number" ? delta.index : undefined;
+            const id = delta?.id;
+            const name = delta?.function?.name ?? delta?.custom?.name;
+            const indexed = index === undefined ? undefined : byIndex.get(index);
+            const identified = byId.get(id);
+            const call = indexed ?? identified ?? {};
+            if (indexed && identified && indexed !== identified) conflict = "duplicate_id";
+            if (index !== undefined && call.index !== undefined && index !== call.index)
+              conflict = "duplicate_id";
+            if (id && call.id && id !== call.id) conflict ??= "malformed_id";
+            if (name && call.name && name !== call.name) conflict ??= "invalid_tool";
+            if (conflict) return;
+            call.name ||= name;
+            call.id ||= id;
+            call.index ??= index;
+            if (id) byId.set(id, call);
+            if (index !== undefined) byIndex.set(index, call);
           }
         },
         onPayload: (payload) => {

@@ -4191,16 +4191,77 @@ describe("Fireworks foreground Brain", () => {
       type: "function",
       function: { name, arguments: args },
     }));
-    const chunk = {
-      id: "private-response",
-      model: selection.model,
-      choices: [{ index: 0, delta: { tool_calls }, finish_reason: "tool_calls" }],
-      usage: { prompt_tokens: 12, completion_tokens: 5 },
-    };
-    return new Response("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n", {
+    return desktopChunks(tool_calls);
+  }
+
+  function desktopChunks(...chunks: unknown[][]) {
+    const stream = chunks.map((tool_calls, i) => {
+      const last = i === chunks.length - 1;
+      const chunk = {
+        id: "private-response",
+        model: selection.model,
+        choices: [{ index: 0, delta: { tool_calls }, finish_reason: last ? "tool_calls" : null }],
+        ...(last && { usage: { prompt_tokens: 12, completion_tokens: 5 } }),
+      };
+      return "data: " + JSON.stringify(chunk) + "\n\n";
+    });
+    return new Response(stream.join("") + "data: [DONE]\n\n", {
       headers: { "content-type": "text/event-stream" },
     });
   }
+
+  test.each([
+    ["repeated", 0, "private-first", "desktop_list_windows", undefined],
+    ["index only", 0, undefined, undefined, undefined],
+    ["ID only", undefined, "private-first", undefined, undefined],
+    ["conflicting ID", 0, "private-different", undefined, "malformed_id"],
+    ["conflicting name", 0, "private-first", "desktop_observe", "invalid_tool"],
+    ["conflicting name by ID", undefined, "private-first", "desktop_observe", "invalid_tool"],
+  ] as const)(
+    "desktop correlates tool fragments with %s metadata",
+    async (_kind, index, id, secondName, reason) => {
+      const { fixture, run, calls, rejections, transcripts } = await desktopSetup();
+      let repair: string | undefined;
+      fixture.inspect((_, definitions) => {
+        const name = "desktop_list_windows";
+        if (fixture.requests.length === 1)
+          return desktopChunks(
+            [
+              {
+                index: 0,
+                id: "private-first",
+                type: "function",
+                function: { name, arguments: '{"app":' },
+              },
+            ],
+            [
+              {
+                index,
+                id,
+                function: { name: secondName, arguments: '"private-filter"}' },
+              },
+            ],
+          );
+        if (definitions[0]?.function.description.includes("proposalCorrection")) {
+          repair = definitions[0].function.description;
+          return desktopProposal(["private-fixed", name, "{}"]);
+        }
+        fixture.answer(() => "Done.");
+      });
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject(
+        reason
+          ? { toolCallId: "private-fixed", args: {} }
+          : { toolCallId: "private-first", args: { app: "private-filter" } },
+      );
+      if (reason) expect(repair).toContain(reason);
+      expect(fixture.requests).toHaveLength(reason ? 3 : 2);
+      expect(rejections).toEqual([]);
+      expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
+    },
+  );
 
   test("desktop runs independent reads concurrently and links each result and image in proposal order", async () => {
     const { fixture, tools, run, first, second, encoded, transcripts, usage, rejections } =
@@ -4494,6 +4555,139 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  type RepairArgs = Record<string, string | number | { x: number; y: number }[]>;
+  const repairs: [string, string, RepairArgs, RepairArgs, ("distinct" | "deliberate" | "drag")?][] =
+    [
+      ["save", "press_key", { key: "Cmd+S" }, { key: "Command+S" }],
+      [
+        "shift and repeats",
+        "press_key",
+        { key: "Shift+Cmd+S", times: 2 },
+        { key: "s+ShiftL+RIGHT_COMMAND+Super+Shift", times: 2 },
+      ],
+      [
+        "sided modifiers",
+        "press_key",
+        { key: "Ctrl+Fn+Opt+F12" },
+        { key: "F_12 + Alt + Control_R + Left Function", times: 1 },
+      ],
+      ["modifiers alone", "press_key", { key: "Ctrl+Cmd" }, { key: "META+control+Control" }],
+      ["plus", "press_key", { key: "Cmd++" }, { key: "Command+Plus" }],
+      ["punctuation", "press_key", { key: "Shift+;" }, { key: "Semi_colon+Shift_R" }],
+      ["hyphen", "press_key", { key: "-" }, { key: "Hyphen" }],
+      ["keypad", "press_key", { key: "KP_Add" }, { key: "NumPad-Plus" }],
+      ["keypad decimal", "press_key", { key: "Keypad_Decimal" }, { key: "KP." }],
+      [
+        "scroll",
+        "scroll",
+        { x: 5, y: 7, direction: "down" },
+        { x: 5, y: 7, direction: "down", notches: 3 },
+      ],
+      ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
+      [
+        "ignored action",
+        "element",
+        { element: 3, operation: "focus" },
+        { element: 3, operation: "focus", action: "private-ignored" },
+      ],
+      [
+        "reordered points",
+        "draw",
+        {
+          points: [
+            { x: 1, y: 2 },
+            { x: 3, y: 4 },
+          ],
+        },
+        {
+          points: [
+            { y: 2, x: 1 },
+            { y: 4, x: 3 },
+          ],
+        },
+      ],
+      [
+        "single stroke",
+        "draw",
+        {
+          points: [
+            { x: 1, y: 2 },
+            { x: 3, y: 4 },
+          ],
+        },
+        { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
+        "drag",
+      ],
+      ["changed modifier", "press_key", { key: "Cmd+S" }, { key: "Shift+Command+S" }, "distinct"],
+      ["different keypad", "press_key", { key: "Enter" }, { key: "KP_Enter" }, "distinct"],
+      ["Unicode case", "press_key", { key: "É" }, { key: "é" }, "distinct"],
+      ["literal punctuation", "press_key", { key: "!" }, { key: "Shift+1" }, "distinct"],
+      [
+        "different action",
+        "element",
+        { element: 3, operation: "perform", action: "private-a" },
+        { element: 3, operation: "perform", action: "private-b" },
+        "distinct",
+      ],
+      ["explicit repeat", "press_key", { key: "Cmd+S" }, { key: "Command+S" }, "deliberate"],
+    ];
+  test.each(repairs)(
+    "desktop repair checks native equivalence for %s",
+    async (_, tool, before, after, mode = undefined) => {
+      const { fixture, tools, run, transcripts, rejections } = await desktopSetup();
+      const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
+      const blank = operatorModelSelectionSchema.pick({}).strict();
+      const points = blank.extend({ x: scalar, y: scalar }).array();
+      const fields = Object.keys({ ...before, ...after });
+      const schema = blank.extend({
+        observation: scalar,
+        ...Object.fromEntries(
+          fields.map((field) => [field, (field === "points" ? points : scalar).optional()]),
+        ),
+      });
+      const first = "desktop_" + tool;
+      const second = mode === "drag" ? "desktop_drag" : first;
+      tools.tools = [...new Set([first, second])].map((name) => ({
+        name,
+        description: name,
+        inputSchema: schema,
+        validateRawArguments: true,
+      }));
+      const calls: unknown[] = [];
+      tools.invoke = async (name, args) => {
+        calls.push(args);
+        return desktopObservation({
+          isCurrent: () => true,
+          data: {
+            kind: "action",
+            action: name,
+            completed: false,
+            effect: "unknown",
+            observation: { id: "private-fresh" },
+          },
+        });
+      };
+      const original = { ...before, observation: "private-old" };
+      const next = { ...after, observation: "private-fresh" };
+      fixture.inspect(() => {
+        const step = fixture.requests.length;
+        if (step === 1) return desktopProposal(["private-first", first, JSON.stringify(original)]);
+        if (step === 2 && mode !== "deliberate") return desktopProposal(["bad id", second, "{}"]);
+        if (step === (mode === "deliberate" ? 2 : 3))
+          return desktopProposal(["private-new", second, JSON.stringify(next)]);
+        fixture.answer(() => "Done.");
+      });
+      const events = await run();
+      const allow = mode === "deliberate" || mode === "distinct";
+      expect(calls).toEqual(allow ? [original, next] : [original]);
+      expect(events.at(-1)?.kind).toBe(allow ? "completed" : "failed");
+      expect(rejections).toEqual(allow ? [] : [["call_binding"]]);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+        /private-|cmd\+s|command\+s/iu,
+      );
+    },
+  );
+
   test.each(["refused", "unknown", "launch", "activate"])(
     "desktop repair cannot reissue an earlier %s input",
     async (kind) => {
@@ -4533,7 +4727,7 @@ describe("Fireworks foreground Brain", () => {
         }
         const args =
           kind === "launch"
-            ? { bundle_id: "private-app" }
+            ? { bundle_id: i === 1 ? "test.private-app" : "TEST.Private-App" }
             : kind === "activate"
               ? i === 1
                 ? { pid: 8, window_id: 12 }
