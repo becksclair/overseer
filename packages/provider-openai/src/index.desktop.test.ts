@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   createDecisionsClassifier,
-  MAX_STEER_INSTRUCTION_CHARS,
   type DesktopHostLabel,
   OpenAiLiveGateway,
   type DesktopRouteReason,
@@ -1819,23 +1818,210 @@ test("a revoked clarification cannot retain a pending final or target", async ()
   expect(f.work).toEqual([]);
 });
 
-test("a dependent request holds if its referent cannot fit, but a fresh goal can replace it", async () => {
+test("a short correction keeps a long original intact until a fresh goal replaces it", async () => {
   const f = await fixture();
+  const original = "Type this into a new document: ".padEnd(1999, "a") + "🧭";
   f.state.intent = "desktop";
-  f.speak("Type this into a new document: " + "x".repeat(MAX_STEER_INSTRUCTION_CHARS));
+  f.speak(original);
   await Bun.sleep(30);
   f.state.intent = "desktop_followup";
   f.speak("Set that in italics.");
   await Bun.sleep(30);
-  expect(f.routes.at(-1)).toBe("uncertain");
-  expect(f.actions).toHaveLength(1);
+  expect(f.routes.at(-1)).toBe("action");
+  expect(f.actions[1]?.desktopReferences).toEqual([original]);
   f.state.intent = "desktop";
   f.speak("Tile the observatory windows side by side.");
   await Bun.sleep(30);
-  expect(f.judged.at(-1)?.desktopHeld).toBe(true);
-  expect(f.actions).toHaveLength(2);
-  expect(f.actions[1]?.desktopReferences).toBeUndefined();
+  expect(f.judged.at(-1)?.desktopHeld).toBe(false);
+  expect(f.actions).toHaveLength(3);
+  expect(f.actions[2]?.desktopReferences).toBeUndefined();
 });
+
+test("the full correction chain reaches Decisions and the action, and an input refusal holds", async () => {
+  const f = await fixture();
+  const words = [
+    "Move Project Atlas.txt from Inbox into Archive without changing any other file.",
+    "Use the staging folder instead.",
+    "Make the tag red.",
+    "Make that purple.",
+    "Also give the file a star.",
+    "Use the design folder instead.",
+    "And label that one urgent.",
+  ];
+  const requests: string[][] = [];
+  const errors: unknown[] = [];
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    onError: (error) => errors.push(error),
+    fetch: (async (_input, init) => {
+      const { input } = JSON.parse(String(init?.body));
+      requests.push(
+        input
+          .filter((entry: { role: string }) => entry.role === "user")
+          .map((entry: { content: { text: string }[] }) => entry.content[0]!.text),
+      );
+      if (requests.length === words.length) return new Response("private error", { status: 413 });
+      return Response.json({
+        answers: [
+          { choice: requests.length === 1 ? "desktop" : "desktop_followup", confidence: 1 },
+        ],
+      });
+    }) as typeof fetch,
+  });
+  for (const [i, text] of words.entries()) {
+    f.speak(text, "id_" + i);
+    await Bun.sleep(30);
+    const prior = words.slice(0, i);
+    expect(requests[i]).toEqual(
+      i ? ["Prior requests for reference only: " + JSON.stringify(prior), text] : [text],
+    );
+    if (i === words.length - 1) break;
+    expect(f.actions[i]?.desktopReferences ?? []).toEqual(prior);
+    expect(f.actions[i]?.question).toBe(text);
+    expect(f.result(f.actions[i]!, "private progress", true)).toBe(true);
+  }
+  expect(errors.map(String)).toEqual(["Error: Decisions API responded with HTTP 413"]);
+  expect(f.routes.at(-1)).toBe("uncertain");
+  expect(f.sent.at(-1)?.content).toContain("only the missing detail");
+  expect(f.actions).toHaveLength(words.length - 1);
+  expect(f.turns).toEqual([]);
+  expect(f.settled).toEqual([]);
+  expect(f.work).toEqual([]);
+});
+
+test.each(["desktop_followup", "desktop", "cancel"] as const)(
+  "an overtaken correction is reference only for the next %s turn",
+  async (intent) => {
+    const f = await fixture();
+    const original = "Move the brief from Inbox to Archive";
+    const change = "No, use Ready instead.";
+    const next = {
+      desktop_followup: "And give it a blue tag.",
+      desktop: "Open the forecast app.",
+      cancel: "Stop.",
+    }[intent];
+    f.state.intent = "desktop";
+    f.speak(original, "original");
+    await Bun.sleep(30);
+    if (intent !== "cancel") f.state.activeTask = original;
+    const pending = Promise.withResolvers<TurnIntent>();
+    f.state.intent = pending.promise;
+    f.speak(change, "change");
+    await Bun.sleep(30);
+    f.state.intent = intent;
+    f.speak(next, "latest");
+    await Bun.sleep(30);
+    expect(f.actions).toHaveLength(1);
+    pending.resolve("desktop_followup");
+    await Bun.sleep(35);
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([original, change, next]);
+    expect(f.actions.map((a) => a.question)).toEqual(
+      intent === "cancel" ? [original] : [original, next],
+    );
+    expect(f.actions[1]?.desktopReferences).toEqual(
+      intent === "desktop_followup" ? [original, change] : undefined,
+    );
+    expect(f.sent.filter((m) => m.delegation_id === "change")).toHaveLength(1);
+    expect(f.sent.some((m) => m.content.includes("which change"))).toBe(false);
+    expect(f.result(f.actions[0]!, "old result")).toBe(false);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+    if (intent === "cancel") {
+      f.state.intent = "desktop_followup";
+      f.speak("Use gold.");
+      await Bun.sleep(35);
+      expect(f.judged.at(-1)?.desktopReference).toBe(false);
+      expect(f.actions).toHaveLength(1);
+    }
+  },
+);
+
+test.each(["desktop_followup", "cancel"] as const)(
+  "overlapping corrections stay ordered when an intervening %s is itself overtaken",
+  async (middle) => {
+    const f = await fixture();
+    const words = [
+      "File Project Atlas.txt in Archive.",
+      "Put that in Ready instead.",
+      middle === "cancel" ? "Stop the task." : "Add a blue tag.",
+      "And pin it.",
+    ];
+    const pending = Promise.withResolvers<TurnIntent>();
+    f.state.classify = async ({ dialogue }) => {
+      const position = words.indexOf(dialogue.at(-1)!.text);
+      if (position === 0) return "desktop";
+      if (position === 1) return pending.promise;
+      return position === 2 ? middle : "desktop_followup";
+    };
+    for (const word of words) {
+      f.speak(word);
+      await Bun.sleep(30);
+    }
+    expect(f.actions).toHaveLength(1);
+    pending.resolve("desktop_followup");
+    await Bun.sleep(40);
+    expect(f.judged[2]?.dialogue.map((m) => m.text)).toEqual(words.slice(0, 3));
+    if (middle === "cancel") {
+      expect(f.actions).toHaveLength(1);
+      expect(f.phases.at(-1)?.phase).toBe("cancel");
+    } else {
+      expect(f.judged[3]?.dialogue.map((m) => m.text)).toEqual(words);
+      expect(f.actions.map((a) => a.question)).toEqual([words[0]!, words[3]!]);
+      expect(f.actions[1]?.desktopReferences).toEqual(words.slice(0, 3));
+    }
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+  },
+);
+
+test.each(["resume", "revoke"] as const)(
+  "an overtaken correction cannot leak past %s without a handoff",
+  async (end) => {
+    const f = await fixture();
+    const original = "Move the diagram into Archive.";
+    const change = "Use Planning instead.";
+    f.state.intent = "desktop";
+    f.speak(original);
+    await Bun.sleep(30);
+    const pending = Promise.withResolvers<TurnIntent>();
+    f.state.intent = pending.promise;
+    f.speak(change);
+    await Bun.sleep(30);
+    f.state.intent = "none";
+    f.speak("Thanks very much.");
+    await Bun.sleep(30);
+    if (end === "revoke") {
+      f.state.epoch++;
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    }
+    pending.resolve("desktop_followup");
+    await Bun.sleep(30);
+    expect(f.actions).toHaveLength(1);
+    if (end === "resume") {
+      f.state.intent = "resume";
+      f.speak("Continue the original move into Archive as planned.");
+      await Bun.sleep(30);
+      expect(
+        f.judged
+          .at(-1)
+          ?.dialogue.map((m) => m.text)
+          .slice(0, -1),
+      ).toEqual([original, change]);
+      expect(f.phases.at(-1)?.phase).toBe("resume");
+    }
+    const next = end === "resume" ? "Also color that red." : "Open Notes.";
+    f.state.intent = end === "resume" ? "desktop_followup" : "desktop";
+    f.speak(next);
+    await Bun.sleep(30);
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual(
+      end === "resume" ? [original, next] : [next],
+    );
+    expect(f.actions.map((a) => a.question)).toEqual([original, next]);
+    expect(f.actions[1]?.desktopReferences).toEqual(end === "resume" ? [original] : undefined);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+  },
+);
 
 test.each(["with", "without"])(
   "an independent drawing excludes the active file move and its correction %s a native ID",

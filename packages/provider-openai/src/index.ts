@@ -71,7 +71,6 @@ export {
 
 export const OPENAI_LIVE_MODEL = "gpt-live-1.1";
 export const MAX_OPENAI_SDP_CHARS = 1_000_000;
-export const MAX_STEER_INSTRUCTION_CHARS = 2_000;
 /** Commentary and context appends take up to 500 tokens; stay well inside that. */
 const MAX_APPEND_CHARS = 1_600;
 /** What one full append can cost. */
@@ -328,6 +327,11 @@ export type LiveGatewayOptions = {
 };
 
 type Timer = ReturnType<typeof setTimeout>;
+type DesktopJudgment = {
+  workId: string;
+  text: string;
+  verdict: ReturnType<typeof Promise.withResolvers<TurnIntent>>;
+};
 type DesktopSpeech = {
   turnId: string;
   mode: DesktopMode;
@@ -337,8 +341,8 @@ type DesktopSpeech = {
   early?: string[];
   finished?: boolean;
   /** A second onset cannot release effects before the first interruption is understood. */
-  judgment?: Promise<TurnIntent>;
-  predecessor?: Promise<TurnIntent>;
+  judgment?: DesktopJudgment;
+  predecessor?: DesktopJudgment;
   /** Screen authority is retired. A cut-off turn requires positive ordinary intent. */
   ordinaryOnly?: "superseded" | "disconnected" | "cutOff";
   noTranscript?: Timer;
@@ -367,6 +371,8 @@ type VisualTurnState = {
   desktopAction: boolean;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
+  /** Accepted changes overtaken before dispatch. Resuming the original discards them. */
+  pendingCorrections?: string[];
   progress?: DesktopReport;
   detailTimer?: Timer;
   /** Pending until Live has accepted the question, independently of the deadline. */
@@ -1857,19 +1863,22 @@ export class OpenAiLiveGateway {
     call.orphan = orphan;
   }
 
+  private desktopReferences(call: ActiveCall) {
+    const work = call.desktopWork;
+    if (!call.desktopRequest) return;
+    return [
+      ...(work?.references ?? []),
+      call.desktopRequest.text,
+      ...(work?.pendingCorrections ?? []),
+    ];
+  }
+
   private inspection(call: ActiveCall, turn: DialogueTurn, dialogue: Dialogue) {
     const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
-    const prior = desktop?.mode === "on" && call.desktopRequest?.text;
+    const prior = desktop?.mode === "on" && this.desktopReferences(call);
     return {
       dialogue: prior
-        ? [
-            ...(call.desktopWork?.references ?? []).map((text) => ({
-              role: "user" as const,
-              text,
-            })),
-            { role: "user" as const, text: prior },
-            { role: "user" as const, text: turn.text },
-          ]
+        ? [...prior, turn.text].map((text) => ({ role: "user" as const, text }))
         : dialogue,
       allowVisual: turn.provisionalVisual === true,
       ...(turn.androidScreen ? { screenOffered: true } : {}),
@@ -1894,14 +1903,13 @@ export class OpenAiLiveGateway {
     folded: string[],
   ) {
     const speech = turn.desktopSpeech;
-    if (!speech || call.desktopSpeech !== speech)
+    if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return { intent: await this.classify(input), delegationId };
     const ids: string[] = [];
     speech.handoff = ids;
     try {
-      const judgment = this.classify(input);
-      if (call.desktopWork) speech.judgment = judgment;
-      const intent = await judgment;
+      const intent = await this.classify(input);
+      speech.judgment?.verdict.resolve(intent);
       delegationId ??= ids.shift();
       folded.push(...ids);
       return { intent, delegationId };
@@ -2012,17 +2020,32 @@ export class OpenAiLiveGateway {
       const text = request.turn.text;
       const dialogue = [...request.context, { role: "user" as const, text }];
       const speech = request.turn.desktopSpeech;
+      // Register before awaiting an older interruption. A third turn can arrive
+      // while the second is waiting and must still see its correction or Stop.
+      if (speech?.mode === "on" && speech === call.desktopSpeech && call.desktopWork)
+        speech.judgment = {
+          workId: call.desktopWork.turnId,
+          text,
+          verdict: Promise.withResolvers<TurnIntent>(),
+        };
       if (speech?.predecessor) {
         // Keep handoffs with their own utterance while the earlier judgment settles.
         const ids: string[] = [];
         speech.handoff = ids;
-        const previous = await speech.predecessor;
+        const { workId, text: prior, verdict } = speech.predecessor;
+        const previous = await verdict.promise;
         speech.handoff = undefined;
         speech.predecessor = undefined;
         if (!delegationId) delegationId = ids.shift();
         folded.push(...ids);
         if (call.closed) return;
-        if (speech !== call.desktopSpeech || previous === "cancel") {
+        const work = call.desktopWork;
+        if (
+          work?.turnId !== workId ||
+          !this.currentDesktopOwner(call, speech) ||
+          previous === "cancel"
+        ) {
+          speech.judgment?.verdict.resolve("cancel");
           if (speech === call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
           this.desktopReply(
             call,
@@ -2033,11 +2056,13 @@ export class OpenAiLiveGateway {
           );
           return;
         }
-        // Preserve the effect hold. Only the current utterance can ask a question.
-        if (call.desktopWork && previous !== "none" && previous !== "status")
+        // Only a judged correction on this same held task supplies context.
+        // A superseded turn can never dispatch or ask the caller a question.
+        if (previous === "desktop_followup") (work.pendingCorrections ??= []).push(prior);
+        if (previous !== "none" && previous !== "status")
           this.holdDesktop(
             call,
-            call.desktopWork,
+            work,
             isDesktopAction(previous) || previous === "visual"
               ? "The Mac task is paused. Ask which change the caller wants to keep."
               : DESKTOP_HELD,
@@ -2105,12 +2130,7 @@ export class OpenAiLiveGateway {
             // Work acts on these words, so they are part of the conversation, not screen Q&A.
             this.promoteNonVisualTurn(call, request.turn);
             if (delegationId !== undefined) call.work?.folded.push(delegationId);
-            await this.emit(
-              call,
-              "steer_operator",
-              delegationId,
-              text.slice(0, MAX_STEER_INSTRUCTION_CHARS),
-            );
+            await this.emit(call, "steer_operator", delegationId, text);
           }
           return;
         }
@@ -2163,12 +2183,7 @@ export class OpenAiLiveGateway {
         if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
           for (const id of folded) this.fold(call, id);
           call.work?.folded.push(delegationId);
-          return await this.emit(
-            call,
-            "steer_operator",
-            delegationId,
-            text.slice(0, MAX_STEER_INSTRUCTION_CHARS),
-          );
+          return await this.emit(call, "steer_operator", delegationId, text);
         }
         return await this.emit(call, "delegate_to_operator", delegationId, text, folded);
       }
@@ -2196,6 +2211,12 @@ export class OpenAiLiveGateway {
     } catch (error) {
       this.opts.onError?.(error);
     } finally {
+      const speech = request.turn.desktopSpeech;
+      if (speech?.judgment) {
+        // A turn that bypassed judgment cannot authorize a change or release the hold.
+        speech.judgment.verdict.resolve("unsure");
+        speech.judgment = undefined;
+      }
       // This also waits for asynchronous recovery. Retire turns that bypassed it
       // (for example a listening sound after a finished desktop request).
       call.ordinary?.routed(request.turn.startMs, false);
@@ -2389,10 +2410,11 @@ export class OpenAiLiveGateway {
         return reply("disabled", "Computer Use is off. Ask her to turn it on to operate her Mac.");
       }
       // Only a dependent operation may carry caller words across a replacement.
-      const prior = intent === "desktop_followup" && work && call.desktopRequest?.text;
+      const references =
+        intent === "desktop_followup" && work ? this.desktopReferences(call) : undefined;
       if (
         (effect && !this.opts.onDesktopRequest) ||
-        (intent === "desktop_followup" && (!prior || prior.length > MAX_STEER_INSTRUCTION_CHARS)) ||
+        (intent === "desktop_followup" && !references) ||
         (intent === "resume" && !work?.detailTimer) ||
         intent === "desktop_unclear" ||
         (intent === "unsure" && !idleRead)
@@ -2405,7 +2427,6 @@ export class OpenAiLiveGateway {
         );
       }
       if (intent === "visual" || action) {
-        const references = prior ? [...(work.references ?? []), prior].slice(-4) : undefined;
         this.endDesktopSpeech(call, "replace");
         if (action)
           call.desktopRequest = { text: turn.text, connectionEpoch: speech.connectionEpoch };
@@ -2431,6 +2452,7 @@ export class OpenAiLiveGateway {
         if (call.desktopRequest && (intent !== "status" || !desktopContext))
           call.desktopRequest.result = undefined;
         if (intent === "resume" && work) {
+          work.pendingCorrections = undefined;
           clearTimeout(work.detailTimer);
           work.detailTimer = undefined;
           work.detailQuestion = undefined;
@@ -2676,12 +2698,7 @@ export class OpenAiLiveGateway {
       .map(({ role, text }) => `${role === "user" ? "Her" : "Assistant"}: ${text}`)
       .join("\n");
     if (!conversation) return;
-    void this.emit(
-      call,
-      "prepare_context",
-      undefined,
-      conversation.slice(-MAX_STEER_INSTRUCTION_CHARS),
-    );
+    void this.emit(call, "prepare_context", undefined, conversation);
   }
 
   /** Bind a voice-triggered visual turn to the capture generation once its snapshot upload arrives. */
@@ -2842,6 +2859,7 @@ export class OpenAiLiveGateway {
     state.pendingSummary = undefined;
     state.pendingHostLabel = undefined;
     state.references = undefined;
+    state.pendingCorrections = undefined;
     state.progress = undefined;
     clearTimeout(state.detailTimer);
     state.detailTimer = undefined;

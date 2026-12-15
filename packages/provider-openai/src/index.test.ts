@@ -866,6 +866,40 @@ describe("OpenAiLiveGateway", () => {
     expect(live.calls).toHaveLength(1);
   });
 
+  test.each(["before", "during"] as const)(
+    "a long steer retains the entire spoken restriction when work starts %s classification",
+    async (when) => {
+      const live = harness({ intent: "steer" });
+      await live.start();
+      const gate = Promise.withResolvers<void>();
+      live.state.classifyGate = gate.promise;
+      if (when === "before") live.state.activeTask = "Prepare the note";
+      const instruction =
+        "Include these project details. ".padEnd(1999, "a") +
+        "🌍 Include the totals and all of the notes. Keep this as a draft until I review it.";
+      live.say(instruction);
+      live.delegate("steer");
+      await Bun.sleep(35);
+      expect(live.classified.map((q) => q.last)).toEqual([instruction]);
+      live.state.activeTask = "Prepare the note";
+      gate.resolve();
+      await Bun.sleep(20);
+      expect(live.calls).toMatchObject([
+        { name: "steer_operator", providerCallId: "steer", instruction },
+      ]);
+    },
+  );
+
+  test("background preparation preserves the beginning and end of an eligible long turn", async () => {
+    const live = harness({ intent: "none", background: true });
+    await live.start();
+    const words =
+      "In the northern district, " + "lots of snow. ".repeat(160) + "Roads are reopening.";
+    live.say(words);
+    await Bun.sleep(105);
+    expect(live.calls).toMatchObject([{ name: "prepare_context", instruction: "Her: " + words }]);
+  });
+
   test.each([
     { status: "cancelled" },
     { status: "completed", earlierPartsTold: true, summary: "" },
