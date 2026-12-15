@@ -37,14 +37,14 @@ type Sample =
   | { outcome: "incomplete" | "ambiguous" | "mismatch" | "timeout" };
 
 export function measureVoicePair(pair: { t3: Trial; brain: Trial; timeoutMs: number }) {
-  const t3 = sample(pair.t3, "t3", pair.timeoutMs);
-  const brain = sample(pair.brain, "brain", pair.timeoutMs);
+  const t3 = measureVoiceTurn(pair.t3, "t3", pair.timeoutMs);
+  const brain = measureVoiceTurn(pair.brain, "brain", pair.timeoutMs);
   if (t3.outcome === "matched" && brain.outcome === "matched")
     return { t3, brain, brainMinusT3Ms: brain.callbackMs - t3.callbackMs };
   return { t3, brain };
 }
 
-function sample(trial: Trial, driver: "brain" | "t3", timeoutMs: number): Sample {
+export function measureVoiceTurn(trial: Trial, driver: "brain" | "t3", timeoutMs: number): Sample {
   const {
     database,
     sessionId,
