@@ -658,6 +658,44 @@ describe("stale observations", () => {
     expect(service.actions()).toHaveLength(1);
   });
 
+  test.each(["same", "changed", "description", "actions"])(
+    "after speech the last target is checked again even when its native snapshot is still current (%s)",
+    async (scene) => {
+      if (scene === "description")
+        Object.assign(service.elements[0]!, { name: null, description: "Send" });
+      const { id } = await observe();
+      const last = service.newest;
+      if (scene === "changed") service.elements[0]!.name = "Delete";
+      if (scene === "description") Object.assign(service.elements[0]!, { description: "Delete" });
+      if (scene === "actions") service.elements[0]!.semantic_actions = [];
+      const result = await desktop.invoke(
+        "desktop_click",
+        { observation: id, element: 0 },
+        {
+          signal: new AbortController().signal,
+          isCurrent: () => true,
+          input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 1 },
+        },
+      );
+      if (scene !== "same") {
+        expect(service.actions()).toHaveLength(0);
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+        if (result.kind !== "refused") throw new Error("Missing observation");
+        expect(result.observation!.elements[0]!.label).toBe(
+          scene === "actions" ? "Send" : "Delete",
+        );
+        expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      } else {
+        expect(service.actions()).toHaveLength(1);
+        const sent = service.requests.find((r) => r.type === "mac_action")!;
+        expect(sent.snapshot_id).toBeString();
+        expect(sent.snapshot_id).not.toBe(last);
+        expect(result).toMatchObject({ kind: "action", completed: true });
+      }
+      expect(readdirSync(copies)).toEqual([]);
+    },
+  );
+
   test("gives up when captures keep replacing the snapshot", async () => {
     const { id } = await observe();
     service.newest = "someone-else";
@@ -684,7 +722,7 @@ describe("uncertain outcomes and cancellation", () => {
     },
   );
 
-  test.each(["resume", "stop"])(
+  test.each(["resume", "stop", "changed", "failed refresh"])(
     "speech pauses a multi-stroke input at the next stroke (%s)",
     async (choice) => {
       const { id } = await observe();
@@ -708,6 +746,7 @@ describe("uncertain outcomes and cancellation", () => {
               return heard.promise;
             },
             dispatchable: () => !holding,
+            speechEpoch: () => (service.actions().length > 0 ? 1 : 0),
           },
         },
       );
@@ -718,13 +757,22 @@ describe("uncertain outcomes and cancellation", () => {
         expect(service.actions()).toHaveLength(1);
         if (choice === "stop") abort.abort();
         holding = false;
-        heard.resolve(choice === "resume");
+        if (choice === "changed") service.elements[0]!.name = "Delete";
+        if (choice === "failed refresh")
+          service.capture = () => ({
+            type: "error",
+            code: "PermissionRequired",
+            message: "private",
+          });
+        heard.resolve(choice !== "stop");
         expect(await pending).toMatchObject(
           choice === "stop"
             ? { kind: "cancelled", dispatched: true }
-            : { kind: "action", completed: true },
+            : choice !== "resume"
+              ? { kind: "action", completed: false, effect: "unknown" }
+              : { kind: "action", completed: true },
         );
-        expect(service.actions()).toHaveLength(choice === "stop" ? 1 : 3);
+        expect(service.actions()).toHaveLength(choice === "resume" ? 3 : 1);
       } finally {
         abort.abort();
         heard.resolve(false);

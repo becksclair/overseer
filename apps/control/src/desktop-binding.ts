@@ -270,7 +270,7 @@ export function bindDesktop(
       const result = await native.invoke(name, args, {
         signal,
         isCurrent: current,
-        input: { ready, dispatchable: run.dispatchable },
+        input: { ready, dispatchable: run.dispatchable, speechEpoch: run.speechEpoch },
       });
       return response(result, request, signal, stepId, operation, performance.now() - start);
     },

@@ -17,7 +17,7 @@ import {
 export type Live = {
   signal: AbortSignal;
   isCurrent: () => boolean;
-  input?: { ready: () => Promise<boolean>; dispatchable: () => boolean };
+  input?: { ready: () => Promise<boolean>; dispatchable: () => boolean; speechEpoch: () => number };
 };
 export type SkyWindow = {
   pid: number;

@@ -14,6 +14,7 @@ type Connection = {
   current: () => boolean;
   state: (state: ComputerUseState) => void;
   enabled: boolean;
+  speechEpoch: number;
   hold?: ReturnType<typeof Promise.withResolvers<void>>;
   run?: DesktopRun;
 };
@@ -24,6 +25,7 @@ export type DesktopRun = {
   current: () => boolean;
   ready: () => Promise<boolean>;
   dispatchable: () => boolean;
+  speechEpoch: () => number;
   preview: () => DesktopPreviewWindow | undefined;
   finish: () => void;
   cancel: () => void;
@@ -53,7 +55,7 @@ export class DesktopAccess {
 
   attach(owner: DesktopOwner, current: () => boolean, state: Connection["state"]) {
     this.close();
-    const connection = { owner, current, state, enabled: false };
+    const connection = { owner, current, state, enabled: false, speechEpoch: 0 };
     this.#connection = connection;
     this.#publish(connection);
   }
@@ -129,6 +131,7 @@ export class DesktopAccess {
       return;
     }
     if (phase !== "resume") c.run?.cancel();
+    else if (c.hold) c.speechEpoch++;
     c.hold?.resolve();
     c.hold = undefined;
   }
@@ -155,6 +158,7 @@ export class DesktopAccess {
       signal: abort.signal,
       current,
       dispatchable: () => current() && !c.hold,
+      speechEpoch: () => c.speechEpoch,
       async ready() {
         while (c.hold && current()) await c.hold.promise;
         return current();

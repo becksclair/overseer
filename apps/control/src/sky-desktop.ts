@@ -116,7 +116,7 @@ export type SkyDesktop = {
   dispose(): void;
 };
 
-type Observed = { id: string; window: SkyWindow; shot: Omit<SkyShot, "png"> };
+type Observed = { id: string; window: SkyWindow; shot: Omit<SkyShot, "png">; speechEpoch: number };
 type Step = { input: MacOperation } | { accessibility: AxOperation };
 type Plan = { steps: Step[] } | { code: string };
 type ImageSize = { width: number; height: number };
@@ -208,8 +208,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return windows;
   }
 
-  function publish(window: SkyWindow, { png, ...shot }: SkyShot) {
-    const observed = { id: `${session}-${++sequence}`, window, shot };
+  function publish(window: SkyWindow, { png, ...shot }: SkyShot, speechEpoch: number) {
+    const observed = { id: `${session}-${++sequence}`, window, shot, speechEpoch };
     keep(observed);
     return { observed, png };
   }
@@ -224,8 +224,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   }
 
   async function see(window: SkyWindow, live: Live) {
+    const speechEpoch = live.input?.speechEpoch() ?? 0;
     const shot = await native.capture(window, live);
-    if (isLive(live)) return publish(window, shot);
+    if (isLive(live)) return publish(window, shot, speechEpoch);
     shot.png.fill(0);
     throw new Error("cancelled");
   }
@@ -239,7 +240,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return { kind: "observation" as const, observation: view(observed, png, args.find) };
   }
 
-  async function act(call: Extract<SkyDesktopCall, { args: { observation: string } }>, live: Live) {
+  async function act(
+    call: Extract<SkyDesktopCall, { args: { observation: string } }>,
+    live: Live,
+  ): Promise<SkyDesktopResult> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
@@ -255,21 +259,41 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       const step = plan.steps[index]!;
       const issued = await inputGrant(live);
       if (!issued) return cancelled(delivered > 0);
-      outcome =
-        "input" in step
-          ? await native.input(base.window, base.shot, step.input, issued)
-          : await native.accessibility(base.shot, step.accessibility, issued);
-      if (outcome.kind === "confirmed") {
-        delivered = ++index;
-        continue;
+      // Another client can retire the snapshot. A speech hold can leave it current
+      // in the service even though the window changed while the caller was talking.
+      if (base.speechEpoch === (live.input?.speechEpoch() ?? 0)) {
+        outcome =
+          "input" in step
+            ? await native.input(base.window, base.shot, step.input, issued)
+            : await native.accessibility(base.shot, step.accessibility, issued);
+        if (outcome.kind === "confirmed") {
+          delivered = ++index;
+          continue;
+        }
+        if (outcome.kind !== "stale" || delivered || rebased) break;
+        rebased = true;
       }
-      if (outcome.kind !== "stale" || delivered || rebased) break;
-      // Another client's capture also retires the snapshot. If the window is exactly as the model
-      // saw it, the same input still means the same thing.
-      rebased = true;
-      const fresh = await see(before.window, live);
-      if (!sameScreen(before.shot, fresh.observed.shot))
-        return refused("SnapshotStale", { observation: view(fresh.observed, fresh.png) });
+      // After a partial delivery even losing the window is not a refusal.
+      const fresh = await see(before.window, live).catch((error) => {
+        if (!delivered) throw error;
+        return undefined;
+      });
+      if (!fresh) {
+        if (!isLive(live)) return cancelled(true);
+        return { kind: "action", action: call.name, completed: false, effect: "unknown" };
+      }
+      if (!sameScreen(before.shot, fresh.observed.shot)) {
+        const observation = view(fresh.observed, fresh.png);
+        if (delivered)
+          return {
+            kind: "action",
+            action: call.name,
+            completed: false,
+            effect: "unknown",
+            observation,
+          };
+        return refused("SnapshotStale", { observation });
+      }
       fresh.png.fill(0);
       base = fresh.observed;
       keep(undefined);
@@ -371,16 +395,16 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     call: Extract<SkyDesktopCall, { name: "desktop_activate_window" | "desktop_launch_app" }>,
     live: Live,
   ) {
+    const issued = await inputGrant(live);
+    if (!issued) return cancelled(false);
     const launch = call.name === "desktop_launch_app";
     const target = launch
       ? undefined
-      : (await list(live)).find(
+      : (await list(issued)).find(
           ({ pid, windowId }) => pid === call.args.pid && windowId === call.args.window_id,
         );
     if (!launch && !target) return refused("WindowNotFound");
 
-    const issued = await inputGrant(live);
-    if (!issued) return cancelled(false);
     keep(undefined);
     const outcome = launch
       ? await native.launch(call.args.bundle_id, issued)
@@ -479,7 +503,11 @@ async function inputGrant(live: Live): Promise<Live | undefined> {
   const { input } = live;
   if (!input) return live;
   if (!(await input.ready()) || !isLive(live)) return;
-  return { signal: live.signal, isCurrent: () => live.isCurrent() && input.dispatchable() };
+  const epoch = input.speechEpoch();
+  return {
+    signal: live.signal,
+    isCurrent: () => live.isCurrent() && input.dispatchable() && input.speechEpoch() === epoch,
+  };
 }
 
 function isLive({ signal, isCurrent }: Live) {
@@ -661,8 +689,16 @@ function sameScreen(a: Observed["shot"], b: Observed["shot"]) {
 }
 
 function face(element: SkyElement) {
-  const { role, name, bounds, state_flags } = element;
-  return JSON.stringify([role, name, valueOf(element), bounds, state_flags]);
+  const { role, name, description, bounds, state_flags, semantic_actions } = element;
+  return JSON.stringify([
+    role,
+    name,
+    description,
+    valueOf(element),
+    bounds,
+    state_flags,
+    semantic_actions,
+  ]);
 }
 
 /** The service withholds secure text. A password field shows no value either way. */

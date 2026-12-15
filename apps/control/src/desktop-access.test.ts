@@ -75,6 +75,7 @@ test("the first local speech edge holds the next proposal, unrelated speech rele
   const { access } = fixture();
   access.set(owner, true);
   const run = access.begin(owner, "act", "on")!;
+  const before = run.speechEpoch();
   access.speech(owner, "start");
   let sent = false;
   const proposal = run.ready().then((ok) => (sent = ok));
@@ -87,6 +88,7 @@ test("the first local speech edge holds the next proposal, unrelated speech rele
   access.speech(owner, "resume");
   expect(await proposal).toBe(true);
   expect(run.dispatchable()).toBe(true);
+  expect(run.speechEpoch()).toBeGreaterThan(before);
   run.finish();
 });
 for (const event of ["cancel", "replace", "off", "disconnect", "reset", "hangup"] as const) {
