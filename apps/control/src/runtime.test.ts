@@ -6942,6 +6942,40 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("a task ending while a steer resolves reports that the addition never reached it", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+    try {
+      operatorReply(operator, "reply", "Two hundred files, on main.");
+      await until(() =>
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.some((e) => e.type === "AssistantTurnFinal" || e.type === "TaskProgress"),
+      );
+      operatorFinish(operator, "finished");
+      const addition = {
+        ...voiceCall,
+        providerCallId: "arrived-after-reply",
+        name: "steer_operator" as const,
+        instruction: "Save the count as a note.",
+      };
+      await runtime.handleOpenAiFunctionCall(addition);
+      await until(() =>
+        openAiRealtime.outputs.some(
+          (e) => (e.output as { status?: string }).status === "completed",
+        ),
+      );
+      expect(operator.actions).toHaveLength(1);
+      expect(
+        openAiRealtime.outputs.filter((o) => o.providerCallId === addition.providerCallId),
+      ).toMatchObject([{ output: { status: "steer_refused" } }]);
+      await runtime.handleOpenAiFunctionCall(addition).catch(() => {});
+      expect(operator.actions).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
   test("an unconfirmed answer is never acknowledged or sent twice", async () => {
     class UnknownAnswer extends FakeOperator {
       override async dispatch(action: OperatorAction): Promise<OperatorResult> {
@@ -8027,10 +8061,13 @@ describe("sending work back to the operator", () => {
         await until(() =>
           openAiRealtime.outputs.some((sent) => sent.providerCallId === "delegate-call"),
         );
-        expect(openAiRealtime.outputs.at(-1)).toMatchObject({
-          providerCallId: "delegate-call",
-          output: { status: "completed", summary: "Two hundred files" },
-        });
+        expect(openAiRealtime.outputs.slice(-2)).toMatchObject([
+          { providerCallId: "steer-call", output: { status: "steer_refused" } },
+          {
+            providerCallId: "delegate-call",
+            output: { status: "completed", summary: "Two hundred files" },
+          },
+        ]);
       } finally {
         await close();
       }

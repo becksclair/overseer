@@ -447,7 +447,7 @@ type ActiveCall = {
   /** A delegation whose words have not arrived yet. */
   orphan?: { delegationId: string; timer: Timer };
   /** Delegation ids the Live session issued; only these may be named in an append. */
-  delegations: Set<string>;
+  delegations: Map<string, "open" | "released">;
   /** User turns already acted on, so a late delegation does not act on them again. */
   claimed: WeakSet<DialogueTurn>;
   /** Claimed user turns that were held back, with what their delegation was told. */
@@ -505,10 +505,9 @@ type ActiveCall = {
 };
 
 const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
-// Not "its result is included": the operator may have answered only part, and the voice model
-// fills a gap it believes was answered.
+// Closing a handoff for a related turn proves neither delivery nor completion.
 const FOLDED =
-  "This was passed to the same work as the earlier request. Its answer is known only if that result states it. No separate reply.";
+  "This handoff concerned the same work as the earlier request. Do not assume it reached the operator or was completed without a receipt. No separate reply.";
 const VISUAL_ARMED_NOTE =
   "A screen capture is armed for her next question. Acknowledge briefly and wait for the visual result; do not answer blind or claim you cannot see her screen.";
 const ANDROID_SCREEN_OFFER_NOTE =
@@ -994,7 +993,7 @@ export class OpenAiLiveGateway {
         seen: new Set(),
         open: {},
         dialogue,
-        delegations: new Set(),
+        delegations: new Map(),
         claimed: new WeakSet(),
         heldBack: new WeakMap(),
         untold: [],
@@ -1787,7 +1786,7 @@ export class OpenAiLiveGateway {
   private delegated(call: ActiveCall, delegationId: unknown, eventId: unknown): void {
     if (typeof delegationId !== "string" || !idPattern.test(delegationId)) return;
     if (call.delegations.has(delegationId)) return;
-    call.delegations.add(delegationId);
+    call.delegations.set(delegationId, "open");
     if (this.awaitingDesktopOnset(call)) return this.tell(call, delegationId, DESKTOP_RETIRED);
     if (call.standby) this.setStandby(call, false, eventId);
     call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
@@ -3326,7 +3325,10 @@ export class OpenAiLiveGateway {
     // A native delegation holds Live awake until its own commentary, even for
     // cancelled or folded work. A local action has no hold to release. Keep
     // those bookkeeping notes silent when there is no native id.
-    const nativeId = delegationId && call.delegations.has(delegationId) ? delegationId : null;
+    // A task can finish while its addition is being resolved. A later receipt can
+    // still be spoken, but must never close the same native handoff twice.
+    const nativeId =
+      delegationId && call.delegations.get(delegationId) === "open" ? delegationId : null;
     // endWork releases the id for the final commentary. Questions and partial
     // results leave it open, just like the scheduled nudges.
     const pending =
@@ -3344,6 +3346,7 @@ export class OpenAiLiveGateway {
         }),
       );
       call.unmeteredTokens += (byteLength(text) / MAX_APPEND_CHARS) * APPEND_TOKENS;
+      if (kind === "commentary" && nativeId && !pending) call.delegations.set(nativeId, "released");
       call.ordinary?.sent(kind, id);
       if (kind === "commentary") call.lastTranscriptAt = Date.now();
       return true;

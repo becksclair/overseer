@@ -2619,23 +2619,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           currentDelegation?.delegationId !== claimed.delegationId ||
           currentDelegation.callbackState !== "waiting_terminal"
         ) {
-          ledger.transitionDelegationSteer(
-            claimed.steerId,
-            "dispatching",
-            "failed",
-            "Delegation ended before steer dispatch",
-          );
-          return;
+          // Resolution raced with a completion or an interrupt. Settle the
+          // pending addition just like any other request that was never sent.
+          result = { ...NOT_SENT, commandId: claimed.steerId };
+        } else {
+          // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
+          result = await dispatchFollowup(operator, currentTask, {
+            kind: "prompt",
+            text: claimed.instruction,
+            deviceContext: deviceContext(claimed.sessionId, operator),
+            commandId: claimed.steerId,
+            ingestionPolicy: currentTask.ingestionPolicy,
+            delivery: "steer",
+          });
         }
-        // A steer can start a turn too, so nothing interrupts the thread before T3 answers it.
-        result = await dispatchFollowup(operator, currentTask, {
-          kind: "prompt",
-          text: claimed.instruction,
-          deviceContext: deviceContext(claimed.sessionId, operator),
-          commandId: claimed.steerId,
-          ingestionPolicy: currentTask.ingestionPolicy,
-          delivery: "steer",
-        });
       } catch {
         result = {
           kind: "indeterminate",
@@ -2660,7 +2657,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         "failed",
         safeFailure(result),
       );
-      // The operator never got it: it neither counts as sent nor ends the task with a reply.
+      // Start the receipt before releasing any held completion, so Live knows
+      // which part was refused. Never block settlement on a reconnect.
+      const notice = task.cancelledBy ? undefined : notify("steer_refused");
       if (slot.task === task) {
         task.round = (task.round ?? 1) - 1;
         task.additions?.splice(task.additions.lastIndexOf(claimed.instruction), 1);
@@ -2670,7 +2669,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           completeIfWhole(task, held.base).catch((error) => options.onError?.(error));
         }
       }
-      await notify("steer_refused");
+      await notice;
       return;
     }
     ledger.transitionDelegationSteer(claimed.steerId, "dispatching", "completed");

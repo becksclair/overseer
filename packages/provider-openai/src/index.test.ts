@@ -919,6 +919,40 @@ describe("OpenAiLiveGateway", () => {
     expect(live.appends("commentary")).toMatchObject([{ delegation_id: "item_1" }]);
   });
 
+  test("closing a task does not claim delivery of a still pending addition", async () => {
+    const live = harness({ intent: "steer" });
+    await live.start();
+    try {
+      live.say("Count the replies.");
+      live.delegate("first");
+      await Bun.sleep(35);
+      live.state.activeTask = "Count the replies";
+      const sent = Promise.withResolvers<void>();
+      live.state.callGate = sent.promise;
+      live.say("Save that in a note.");
+      live.delegate("extra");
+      await Bun.sleep(35);
+      expect(live.calls.at(-1)).toMatchObject({ name: "steer_operator" });
+      const report = (providerCallId: string, output: unknown) =>
+        live.gateway.sendFunctionOutput({
+          voiceSessionId: "voice-1",
+          providerSessionId: "live_1",
+          providerCallId,
+          output,
+        });
+      await report("first", { status: "completed", summary: "There are two replies." });
+      await report("extra", { status: "steer_refused" });
+      sent.resolve();
+      const notes = live.appends("commentary");
+      expect(JSON.stringify(notes)).not.toContain("was passed to the same work");
+      expect(notes.filter((n) => n.delegation_id === "extra")).toHaveLength(1);
+      expect(notes.at(-1)?.content).toContain("did not reach");
+      expect(live.calls).toHaveLength(2);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
   test("speaks results as commentary on the delegation and closes delegations folded into it", async () => {
     const live = harness({ intent: "steer" });
     await live.start();
