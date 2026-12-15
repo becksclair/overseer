@@ -20,8 +20,9 @@
  *   --max-s     longest call, up to 1200 seconds. The run also stops when nobody speaks for three
  *               minutes, or when the partner never asks for Computer Use.
  *
- * Writes report.json, recording.wav (partner left, Kate right), recording.m4a (both mixed),
- * desktop-trace.jsonl and a filtered daemon.log to the evidence folder.
+ * Writes report.json, recording.wav (partner left, Kate right, as sent and received in the app,
+ * from report.audioStartMs on), recording.m4a (both mixed), recording-provider.wav (the provider's
+ * copy), desktop-trace.jsonl and a filtered daemon.log to the evidence folder.
  *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -47,7 +48,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import {
-  alignRecording,
+  clientCapture,
+  DRAIN_CAPTURE,
+  START_CAPTURE,
+  STOP_CAPTURE,
+  type Drained,
+} from "./voice-desktop-harness-capture.ts";
+import {
   assertGuest,
   cueListener,
   CUES,
@@ -64,7 +71,6 @@ import {
   usageNumbers,
   utterances,
   type Keys,
-  type Level,
   type PageEvent,
 } from "./voice-desktop-harness-evidence.ts";
 import {
@@ -83,33 +89,28 @@ const SILENCE_MS = 180_000;
 /** The partner asks for one look first, so this leaves time for that. */
 const TURN_ON_MS = 180_000;
 
-/** Samples both voices with their times, to place the provider's recording on this clock. */
-const SAMPLE_LEVELS = `(() => {
-  const mic = window.overseerSyntheticMic;
-  const context = new AudioContext();
-  const probe = (stream) => {
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 1024;
-    context.createMediaStreamSource(stream).connect(analyser);
-    const samples = new Float32Array(analyser.fftSize);
-    return () => {
-      analyser.getFloatTimeDomainData(samples);
-      return Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
-    };
-  };
-  const caller = probe(mic.stream);
-  const assistant = probe(mic.heard);
-  window.__levels = [];
-  setInterval(() => window.__levels.push({ at: Date.now(), caller: caller(), assistant: assistant() }), 50);
-  return context.resume();
-})()`;
-
 /** Takes what happened since the last poll, so the app's bounded trace never drops any of it. */
 const POLL = `(() => ({
   events: window.overseerSyntheticMic?.trace.splice(0) ?? [],
-  levels: window.__levels?.splice(0) ?? [],
+  capture: ${DRAIN_CAPTURE},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
 }))()`;
+
+/**
+ * Ends the call if it is still up, and says whether it was. The same button starts a call, and she
+ * hangs up by herself after a goodbye, so this reads the button's label and presses it in one step:
+ * the app relabels it as it starts to hang up.
+ */
+const HANG_UP = `(() => {
+  const button = document.querySelector("#start-session");
+  const up = button.querySelector(".voice-toggle__label").textContent === "End voice";
+  if (up) button.click();
+  return up;
+})()`;
+
+/** The app is done hanging up and has not begun another call. */
+const CALL_OVER = `document.querySelector("#activity-label")?.textContent === "Ready" &&
+  document.querySelector("#start-session .voice-toggle__label").textContent === "Start voice"`;
 
 /**
  * The composer's Computer Use button, found the way a screen reader would: by its name and its
@@ -218,7 +219,7 @@ async function main() {
   const markers: Array<{ at: number; name: string }> = [];
   const mark = (name: string, at = Date.now()) => void markers.push({ at, name });
   const events: PageEvent[] = [];
-  const levels: Level[] = [];
+  const capture = clientCapture();
   const partnerUsage: Array<Record<string, number>> = [];
   let phase = "preflight";
   let page: Page | undefined;
@@ -345,6 +346,11 @@ async function main() {
         );
         await current.click(point.x, point.y);
       };
+      // Before the call, so a page that cannot record stops the run while it is still free.
+      await until("the start button", 30_000, async () =>
+        (await current.evaluate<unknown>(centreOf("#start-session"))) ? true : undefined,
+      );
+      await current.evaluate(START_CAPTURE);
       await clickOn("#start-session");
 
       phase = "connect";
@@ -362,7 +368,7 @@ async function main() {
       const poll = async () => {
         const now = await current.evaluate<{
           events: PageEvent[];
-          levels: Level[];
+          capture: Drained | null;
           activity: string;
         }>(POLL);
         for (const event of now.events) {
@@ -374,7 +380,7 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
-        levels.push(...now.levels);
+        capture.add(now.capture);
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -400,7 +406,6 @@ async function main() {
       };
 
       try {
-        await current.evaluate(SAMPLE_LEVELS);
         if (
           await current.evaluate<boolean>(
             `document.querySelector("#chat-drawer")?.dataset.open !== "true"`,
@@ -448,14 +453,19 @@ async function main() {
       await Bun.sleep(2_000);
       await poll();
       await current.evaluate(`window.__partner?.close()`);
-      // The same control ends the call, and the drawer may cover it.
-      await current.evaluate(
-        `document.querySelector("#activity-label")?.textContent !== "Ready" && document.querySelector("#start-session").click()`,
-      );
-      mark("call.ended");
-      await until("the call to end", 20_000, async () =>
-        (await poll()).activity === "Ready" ? true : undefined,
-      );
+      const hungUp = await current.evaluate<boolean>(HANG_UP);
+      const farewell = events.findLast(({ type }) => type === "overseer.farewell.ended");
+      mark("call.ended", hungUp ? undefined : farewell?.at);
+      report.endedBy = hungUp ? "driver" : farewell ? "farewell" : "app";
+      try {
+        await until("the call to end", 20_000, async () => {
+          await poll();
+          return (await current.evaluate<boolean>(CALL_OVER)) ? true : undefined;
+        });
+      } finally {
+        await current.evaluate(STOP_CAPTURE);
+        await poll();
+      }
       if (failure === undefined) phase = "collect";
     }
   } catch (error) {
@@ -475,8 +485,9 @@ async function main() {
     }
   };
   if (app) {
+    let providerCopy: Buffer | undefined;
     if (markers.some(({ name }) => name === "call.connected") && app.exitCode === null)
-      await collect("recording", async () => {
+      await collect("provider-recording", async () => {
         const path = await until("the call recording", 90_000, async () => {
           const name = (await readdir(recordings)).find((file) => file.endsWith(".wav"));
           if (!name) return undefined;
@@ -486,29 +497,35 @@ async function main() {
           const settled = size > 44 && (await stat(join(recordings, name))).size === size;
           return settled ? join(recordings, name) : undefined;
         }).catch(() => undefined);
-        if (!path) {
-          report.recordingError = "No recording arrived within 90 seconds";
-          return;
-        }
-        const stereo = await readFile(path);
-        const recording = join(selected.evidence, "recording.wav");
-        await writeFile(recording, stereo, { mode: 0o600 });
-        report.recordingStereo = recording;
-        const analysis = analyzeRecording(stereo);
-        report.recordingAnalysis = analysis;
-        const aligned = alignRecording(levels, analysis);
-        if (aligned) {
-          report.audioStartMs = aligned.audioStartMs;
-          report.alignmentScore = aligned.score;
-          // Half a step either way, plus the network between this page and the provider.
-          report.clockUncertaintyMs = 150;
-        } else report.audioClockError = "The recording did not clearly match what the page heard";
-        const mono = join(home, "recording-mono.wav");
-        const mixed = join(selected.evidence, "recording.m4a");
-        await writeFile(mono, mixToMono(stereo));
-        output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed]);
-        report.recording = mixed;
+        if (path) providerCopy = await readFile(path);
       });
+    await collect("recording", async () => {
+      const heard = capture.finish();
+      report.capture = heard.diagnostics;
+      report.audioStartMs = heard.audioStartMs;
+      report.clockUncertaintyMs = heard.clockUncertaintyMs;
+      if (heard.problem) report.audioClockError = heard.problem;
+      // The provider's copy has the voices but not when they were heard, so it has no start time.
+      const stereo = heard.wav ?? providerCopy;
+      if (heard.wav && providerCopy)
+        await writeFile(join(selected.evidence, "recording-provider.wav"), providerCopy, {
+          mode: 0o600,
+        });
+      if (!stereo) {
+        report.recordingError = "No recording was captured, and none arrived within 90 seconds";
+        return;
+      }
+      report.recordingSource = heard.wav ? "client" : "provider";
+      const recording = join(selected.evidence, "recording.wav");
+      await writeFile(recording, stereo, { mode: 0o600 });
+      report.recordingStereo = recording;
+      report.recordingAnalysis = analyzeRecording(stereo);
+      const mono = join(home, "recording-mono.wav");
+      const mixed = join(selected.evidence, "recording.m4a");
+      await writeFile(mono, mixToMono(stereo));
+      output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed]);
+      report.recording = mixed;
+    });
     page?.close();
     await stopApp();
     // Ends once the daemon, which shares the app's output, has exited too.

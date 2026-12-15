@@ -1,16 +1,12 @@
 /**
  * The parts of the packaged desktop voice run (voice-desktop-harness.ts) that need no app and no
- * call: its options and guest check, the fixture manifest, spoken cues, outcome checks, aligning the
- * recording to the clock, and reducing what is kept to what is safe to keep.
+ * call: its options and guest check, the fixture manifest, spoken cues, outcome checks, and reducing what is kept to what is safe to keep.
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { analyzeRecording } from "./voice-selftest.ts";
 import { PAUSE_MS, type VoiceEvent } from "./voice-transcript.ts";
-
-type Recording = ReturnType<typeof analyzeRecording>;
 
 /** The longest call a run may hold, whatever it is asked for. */
 export const MAX_CALL_SECONDS = 1_200;
@@ -263,96 +259,6 @@ function isExport(
     Array.isArray(drawing.elements) &&
     drawing.elements.some((element) => isRecord(element) && element.isDeleted !== true)
   );
-}
-
-/** How loud each side of the call was at a moment, sampled in the app page. */
-export type Level = { at: number; caller: number; assistant: number };
-
-const STEP_MS = 50;
-const SEARCH_MS = 30_000;
-
-/** Speech in fixed steps as +1 or -1, with pauses under 400 ms filled as `analyzeRecording` does. */
-function steps(spans: Array<[number, number]>, count: number): Int8Array {
-  const grid = new Int8Array(count).fill(-1);
-  for (const [start, end] of spans)
-    grid.fill(1, Math.max(0, Math.round(start / STEP_MS)), Math.max(0, Math.round(end / STEP_MS)));
-  return grid;
-}
-
-function spokenSpans(levels: readonly Level[], side: "caller" | "assistant", origin: number) {
-  const spans: Array<[number, number]> = [];
-  for (const level of levels) {
-    if (level[side] < 0.01) continue; // the recording's threshold, about -40 dBFS
-    const at = level.at - origin;
-    const last = spans.at(-1);
-    if (last && at - last[1] < 400) last[1] = at + STEP_MS;
-    else spans.push([at, at + STEP_MS]);
-  }
-  return spans.filter(([start, end]) => end - start >= 120);
-}
-
-/**
- * Finds when the recording started, in epoch milliseconds, by sliding its speech over the speech
- * the page heard with known times. Undefined when the two do not clearly match: too little speech,
- * two equally good places, or a recording that does not run in real time throughout.
- */
-export function alignRecording(
-  levels: readonly Level[],
-  recording: Pick<Recording, "durationMs" | "user" | "assistant">,
-): { audioStartMs: number; score: number } | undefined {
-  const origin = levels[0]?.at;
-  if (origin === undefined || recording.durationMs < 2_000) return undefined;
-  const length = Math.ceil((levels.at(-1)!.at - origin) / STEP_MS) + 1;
-  const count = Math.ceil(recording.durationMs / STEP_MS);
-  const sides = (["caller", "assistant"] as const).map((side) => ({
-    heard: steps(spokenSpans(levels, side, origin), length),
-    recorded: steps(
-      (side === "caller" ? recording.user : recording.assistant).map((span) => [
-        span.startMs,
-        span.endMs,
-      ]),
-      count,
-    ),
-  }));
-  const reach = SEARCH_MS / STEP_MS;
-  /** The best place for recorded steps `from` to `to`, by correlation over both sides. */
-  const fit = (from: number, to: number) => {
-    const scores: number[] = [];
-    for (let lag = -reach; lag <= reach; lag += 1) {
-      const start = Math.max(from, -lag);
-      const end = Math.min(to, length - lag);
-      let score = 0;
-      // Less than half overlapping proves nothing.
-      if ((end - start) * 2 >= to - from)
-        for (const { heard, recorded } of sides) {
-          let [both, left, right] = [0, 0, 0];
-          for (let index = start; index < end; index += 1) {
-            const a = recorded[index]!;
-            const b = heard[index + lag]!;
-            both += a * b;
-            left += a;
-            right += b;
-          }
-          const size = end - start;
-          const spread = Math.sqrt((size - left ** 2 / size) * (size - right ** 2 / size));
-          if (spread > 0) score += (both - (left * right) / size) / spread / 2;
-        }
-      scores.push(score);
-    }
-    const best = scores.reduce((top, score, index) => (score > scores[top]! ? index : top), 0);
-    const rival = Math.max(...scores.filter((_, index) => Math.abs(index - best) > 20));
-    return { lag: best - reach, score: scores[best]!, rival };
-  };
-  const whole = fit(0, count);
-  if (whole.score < 0.7 || whole.score - whole.rival < 0.1) return undefined;
-  const middle = Math.floor(count / 2);
-  for (const half of [fit(0, middle), fit(middle, count)])
-    // A half with little speech can land anywhere, so only a confident one can object.
-    if (half.score >= 0.7 && Math.abs(half.lag - whole.lag) * STEP_MS > 250) return undefined;
-  return {
-    audioStartMs: origin + whole.lag * STEP_MS,
-    score: Math.round(whole.score * 1_000) / 1_000,
-  };
 }
 
 export type PageEvent = { at: number; type: string; transcript?: string; usage?: unknown };

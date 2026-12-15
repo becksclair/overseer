@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  alignRecording,
   assertGuest,
   cueListener,
   CUES,
@@ -20,9 +19,9 @@ import {
   safeLogLine,
   usageNumbers,
   utterances,
-  type Level,
 } from "./voice-desktop-harness-evidence.ts";
-import { attach } from "./voice-selftest.ts";
+import { clientCapture, type Drained } from "./voice-desktop-harness-capture.ts";
+import { analyzeRecording, attach } from "./voice-selftest.ts";
 import { conversation } from "./voice-transcript.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "overseer-joe-test-"));
@@ -181,51 +180,93 @@ test("outcomes come from the files, not from what was said", () => {
   );
 });
 
-describe("placing the recording on the clock", () => {
-  const origin = 1_800_000_000_000;
-  const caller = [
-    { startMs: 3_000, endMs: 5_000 },
-    { startMs: 14_000, endMs: 17_500 },
-    { startMs: 31_000, endMs: 32_000 },
-  ];
-  const assistant = [
-    { startMs: 600, endMs: 2_200 },
-    { startMs: 6_100, endMs: 12_400 },
-    { startMs: 19_000, endMs: 26_300 },
-    { startMs: 34_000, endMs: 38_000 },
-  ];
-  /** What the page would have sampled, had the recording started `offset` ms after it did. */
-  const sampled = (offset: number, stretch = 1): Level[] =>
-    Array.from({ length: 900 }, (_, index) => {
-      const at = index * 50;
-      const loud = (spans: typeof caller) =>
-        spans.some(
-          (span) => at >= span.startMs * stretch + offset && at < span.endMs * stretch + offset,
-        );
-      return {
-        at: origin + at,
-        caller: loud(caller) ? 0.1 : 0.001,
-        assistant: loud(assistant) ? 0.1 : 0,
-      };
-    });
-  const recording = { durationMs: 40_000, user: caller, assistant };
+const finish = (...pieces: Array<Drained | null>) => {
+  const capture = clientCapture();
+  for (const piece of pieces) capture.add(piece);
+  return capture.finish();
+};
 
-  test("finds the start whichever of the two began first", () => {
-    for (const offset of [2_350, 0, -450]) {
-      const found = alignRecording(sampled(offset), recording);
-      expect(Math.abs(found!.audioStartMs - (origin + offset))).toBeLessThanOrEqual(50);
-      expect(found!.score).toBeGreaterThan(0.95);
-    }
+describe("the recording made in the page", () => {
+  const rate = 16_000;
+  const wall = 1_800_000_000_000;
+  /** What the page hands over for a 6 s capture that began at 2.2 s on its audio clock. */
+  const drained = (change: Partial<Drained> = {}, alter?: (side: Int16Array) => Int16Array) => {
+    const side = (from: number, to: number, lead: number) => {
+      const samples = new Int16Array(lead + 6.5 * rate);
+      const tone = (start: number, end: number, level: number) => {
+        for (let at = lead + start * rate; at < lead + end * rate; at += 1)
+          samples[at] = at % 2 ? level : -level;
+      };
+      tone(0, 0.005, 29_000);
+      tone(from, to, 8_000);
+      tone(6, 6.005, 29_000);
+      return Buffer.from((alter?.(samples) ?? samples).buffer).toString("base64");
+    };
+    return {
+      // Each side's own marker places it, so a later first block on one side does not matter.
+      caller: side(1, 2, 3_200),
+      assistant: side(2.5, 4, 3_328),
+      anchors: Array.from({ length: 30 }, (_, index) => ({
+        wall: wall + index * 250 + (index % 3) * 8,
+        context: 2 + index * 0.25,
+        latency: 0.02,
+      })),
+      startAt: 2.2,
+      endAt: 8.2,
+      attached: ["caller", "assistant"],
+      errors: 0,
+      contextRate: 48_000,
+      contextState: "running",
+      ...change,
+    };
+  };
+  test("dates both voices from the marker, without leaving it in the audio", () => {
+    const result = finish(null, drained());
+    expect(result.problem).toBeUndefined();
+    expect(result.audioStartMs).toBe(wall + 208);
+    // The worst clock reading plus the output latency, not a fixed claim.
+    expect(result.clockUncertaintyMs).toBe(28);
+    expect(analyzeRecording(result.wav!)).toEqual({
+      durationMs: 6_000,
+      user: [{ startMs: 1_000, endMs: 2_000 }],
+      assistant: [{ startMs: 2_500, endMs: 4_000 }],
+      responseDelaysMs: [500],
+    });
+    const samples = new Int16Array(Uint8Array.from(result.wav!.subarray(44)).buffer);
+    expect(samples.every((sample) => Math.abs(sample) <= 8_000)).toBeTrue();
   });
 
-  test("gives no start when it cannot tell", () => {
-    expect(alignRecording([], recording)).toBeUndefined();
-    const silence = sampled(0).map(({ at }) => ({ at, caller: 0, assistant: 0 }));
-    expect(alignRecording(silence, recording)).toBeUndefined();
-    // Paused or cut audio does not keep time with the call.
-    expect(alignRecording(sampled(0, 1.1), recording)).toBeUndefined();
-    const other = { ...recording, user: assistant, assistant: caller };
-    expect(alignRecording(sampled(0), other)).toBeUndefined();
+  test("gives no time when audio was lost or the clocks disagree", () => {
+    const lost = finish(
+      drained({}, (side) => Int16Array.from(side.filter((_, at) => at < 40_000 || at > 41_000))),
+    );
+    expect(lost).toMatchObject({ audioStartMs: null, clockUncertaintyMs: null });
+    expect(lost.problem).toContain("does not span");
+    expect(lost.wav).toBeUndefined();
+
+    const { anchors } = drained();
+    anchors.at(-1)!.wall += 900;
+    const disagreeing = finish(drained({ anchors }));
+    expect(disagreeing.problem).toContain("disagree");
+    expect(disagreeing).toMatchObject({
+      audioStartMs: null,
+      diagnostics: { clock: { largestErrorMs: 908 } },
+    });
+    // The audio itself is whole.
+    expect(disagreeing.wav?.byteLength).toBeGreaterThan(44);
+    expect(finish(drained({ anchors: [] })).problem).toBe("Too few clock readings");
+  });
+
+  test("says what went missing", () => {
+    expect(finish().problem).toContain("Nothing was captured");
+    expect(finish(drained({ attached: ["caller"] })).problem).toContain("assistant's voice never");
+    const quiet = finish(drained({}, (side) => side.map((s) => (Math.abs(s) === 8_000 ? 20 : s))));
+    expect(quiet.problem).toBe("The caller's side was captured silent");
+    expect(quiet.diagnostics).toMatchObject({ sides: { caller: { peak: 20 } } });
+    const cut = finish(drained({ endAt: null }));
+    expect(cut).toMatchObject({ audioStartMs: null, diagnostics: { endMarker: false } });
+    expect(cut.wav?.byteLength).toBeGreaterThan(44);
+    expect(finish(drained({}, (side) => side.fill(0))).problem).toContain("start marker");
   });
 });
 
