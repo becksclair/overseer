@@ -103,6 +103,7 @@ function desktopProposal(size: number) {
     latest: undefined as string | undefined,
     spent: new Set<string>(),
     blocked: false,
+    remaining: size,
     start(
       step: NonNullable<HostStep["desktopBatch"]>,
       read: boolean,
@@ -113,9 +114,12 @@ function desktopProposal(size: number) {
       index++;
       const result = (read ? written : idle).then(perform);
       const done = result.then(
-        () => {},
+        () => {
+          group.remaining--;
+        },
         () => {
           group.blocked = true;
+          group.remaining--;
         },
       );
       if (read) idle = Promise.all([idle, done]).then(() => {});
@@ -158,7 +162,7 @@ export function bindDesktop(
   const ready = async () => (await run.ready()) && current();
   /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
   const beforeSend = async () => {
-    if (!(await ready())) return false;
+    if (!(await ready()) || proposal?.remaining) return false;
     const next = progress;
     progress = undefined;
     if (next && run.dispatchable() && next.isCurrent()) {
@@ -188,7 +192,9 @@ export function bindDesktop(
     const isCurrent = () =>
       current() &&
       (!group || proposal === group) &&
-      (!view || native.isLatest(group?.latest ?? view.id));
+      // During a sibling's native input the single service snapshot is temporarily
+      // absent. Only local encoding can proceed. Before send the final snapshot must match.
+      (!view || !!group?.remaining || native.isLatest(group?.latest ?? view.id));
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
@@ -282,6 +288,7 @@ export function bindDesktop(
       ...(!reading && options.references?.length && { references: options.references }),
       isCurrent: current,
       canReport: () => {
+        if (proposal?.remaining) return false;
         if (!supported || proposal?.blocked) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
           if (refusal && current()) options.stopped?.(refusal);
@@ -289,8 +296,23 @@ export function bindDesktop(
         return supported && !proposal?.blocked && current();
       },
       beforeSend,
-      onRejected: (stage) =>
-        desktopTelemetry({ kind: "failure", id, status: "failed", operation: stage }),
+      onRejected(stage) {
+        desktopTelemetry({ kind: "failure", id, status: "failed", operation: stage });
+        // Only terminal preflight failures reach here. Earlier steps may have run.
+        if (
+          current() &&
+          [
+            "raw_arguments",
+            "pi_validation",
+            "missing_tool",
+            "unknown_tool",
+            "missing_id",
+            "malformed_id",
+            "duplicate_id",
+          ].includes(stage)
+        )
+          options.stopped?.("I couldn't prepare a valid Mac step, so I stopped before sending it.");
+      },
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
     },
     async invoke(name, args, call) {

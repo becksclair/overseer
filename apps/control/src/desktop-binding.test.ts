@@ -68,6 +68,7 @@ async function setup(
   };
   const stop = new AbortController();
   cleanups.push(() => stop.abort());
+  const failures: string[] = [];
   const listing = bindDesktop(
     native,
     {
@@ -82,7 +83,15 @@ async function setup(
       finish() {},
       cancel() {},
     },
-    { readOnly: true, admitted: Promise.resolve(true), current: () => true, progress() {} },
+    {
+      readOnly: true,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+      stopped(message) {
+        failures.push(message);
+      },
+    },
   );
 
   const events: OperatorEvent[] = [];
@@ -101,7 +110,7 @@ async function setup(
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-  return { calls, events, rows, text, fixture };
+  return { calls, events, rows, text, fixture, notices: failures };
 }
 
 test.each([
@@ -130,7 +139,8 @@ test.each([
   ["desktop_observe", { app: null }],
   ["desktop_observe", { app: "" }],
 ])("the Brain records only the stage when %s rejects %j", async (name, args) => {
-  const { calls, events, rows, text, fixture } = await setup(name, args, undefined, true);
+  const { calls, events, rows, text, fixture, notices } = await setup(name, args, undefined, true);
+  expect(notices).toEqual(["I couldn't prepare a valid Mac step, so I stopped before sending it."]);
   expect(calls).toEqual([]);
   expect(events.at(-1)?.kind).toBe("failed");
   // The rejected proposal gets one private correction. Neither attempt reaches the Mac.
@@ -320,6 +330,45 @@ test("independent calls overlap and conflicting effects run in the proposed orde
   const views = await Promise.all(results.map(inspectStep));
   expect(views.map((r) => r?.current)).toEqual([true, true, true, true]);
   expect(p.binding.desktop!.canReport!()).toBe(true);
+});
+
+test("one proposal can finish encoding a frame while a later sibling replaces the native snapshot", async () => {
+  const second = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const p = proposalFixture(async (_name, args) => {
+    const app = (args as { app: string }).app;
+    if (app === "second") {
+      p.state.latest = "";
+      second.resolve();
+      await gate.promise;
+    }
+    p.state.latest = app;
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "changed",
+      observation: { id: app, window: {}, elements: [], png: new Uint8Array([0, 2, 4]) },
+    } as unknown as Action;
+  });
+  const [first, other] = p.batch([
+    ["desktop_launch_app", { app: "first" }],
+    ["desktop_launch_app", { app: "second" }],
+  ]);
+  const valid = await consumeComputerObservation(
+    await first,
+    async (view) => {
+      await second.promise;
+      const during = view.isCurrent();
+      gate.resolve();
+      const last = await inspectStep(await other);
+      const after = view.isCurrent();
+      p.state.latest = "external";
+      return [during, after, last?.current, view.isCurrent()];
+    },
+    "desktop",
+  );
+  expect(valid).toEqual([true, true, true, false]);
 });
 
 test("preflighted siblings never issue an effect after uncertain input, a refusal, or Stop", async () => {
