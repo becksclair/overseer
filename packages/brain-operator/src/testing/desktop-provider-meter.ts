@@ -1,5 +1,12 @@
 import { linkSync, lstatSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  syntheticToolLog,
+  type DesktopAdapterRecord,
+  type ToolCapture,
+} from "./desktop-provider-tools.ts";
+
+export type { DesktopAdapterRecord };
 
 type Provider = "openai" | "fireworks";
 type Fields = { model: string | null; serviceTier: string | null; reasoningEffort: string | null };
@@ -30,24 +37,24 @@ const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
 
 // One private writer per fresh take. Synchronous snapshots serialize overlapping sends and
 // leave an unavailable row on disk if the process dies between dispatch and the terminal event.
-function snapshots(path: string) {
+function snapshots(path: string, name: "provider-requests.jsonl" | "provider-tools.jsonl") {
   const dir = dirname(path);
   const checkDir = () => {
     const stat = lstatSync(dir);
-    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700)
       throw unavailable();
     return stat;
   };
   if (
     resolve(path) !== path ||
-    basename(path) !== "provider-requests.jsonl" ||
+    basename(path) !== name ||
     lstatSync(path, { throwIfNoEntry: false })
   )
     throw unavailable();
   const original = checkDir();
   let published: Stats | undefined;
   let broken = false;
-  return (rows: Receipt[]) => {
+  return (rows: readonly unknown[]) => {
     try {
       if (broken || !same(original, checkDir())) throw unavailable();
       const current = lstatSync(path, { throwIfNoEntry: false });
@@ -114,9 +121,10 @@ function fields(data: Json): Fields {
 }
 
 // The transport already serialized and validated this JSON. Skip nested strings in place,
-// especially image data. Decode just the three bounded top-level strings, never the messages.
+// especially image data. Read just the three bounded strings and the top-level parallel flag.
 function outgoing(body: string) {
   const data: Json = {};
+  let parallelToolCalls: boolean | null = null;
   let depth = 0;
   let key = "";
   for (let i = 0; i < body.length; i++) {
@@ -124,7 +132,15 @@ function outgoing(body: string) {
     if (c === "{" || c === "[") depth++;
     else if (c === "}" || c === "]") depth--;
     else if (c === "," && depth === 1) key = "";
-    else if (c === '"') {
+    else if (c === ":" && depth === 1 && key === "parallel_tool_calls") {
+      let start = i + 1;
+      while (start < body.length && /\s/u.test(body[start]!)) start++;
+      parallelToolCalls = body.startsWith("true", start)
+        ? true
+        : body.startsWith("false", start)
+          ? false
+          : null;
+    } else if (c === '"') {
       const start = i;
       for (;;) {
         i = body.indexOf('"', i + 1);
@@ -141,7 +157,7 @@ function outgoing(body: string) {
     }
   }
   if (depth !== 0 || typeof data.model !== "string") throw unavailable();
-  return fields(data);
+  return { requested: fields(data), parallelToolCalls };
 }
 
 const text = (v: unknown) => typeof v === "string" && v.length > 0;
@@ -184,7 +200,7 @@ function usage(row: Receipt, data: Json) {
 
 // A bounded incremental SSE observer. Dispatch at the blank line, even when the SDK
 // cancels the HTTP body immediately after reading [DONE]. No stream clone or read-ahead.
-function observer(row: Receipt) {
+function observer(row: Receipt, tools?: ToolCapture) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let pending = "";
   let data = "";
@@ -194,6 +210,7 @@ function observer(row: Receipt) {
   function consume(payload: string, elapsed: number) {
     const event = object(JSON.parse(payload));
     if (event.error != null) error = true;
+    else tools?.observe(event.choices);
     const native = fields(event);
     for (const key of ["model", "serviceTier", "reasoningEffort"] as const) {
       const value = native[key];
@@ -230,9 +247,15 @@ function observer(row: Receipt) {
             }
           }
         }
-        if (data.length > 1024 * 1024) return "unavailable";
+        if (data.length > 1024 * 1024) {
+          tools?.overflow();
+          return "unavailable";
+        }
       }
-      if (pending.length > 1024 * 1024) return "unavailable";
+      if (pending.length > 1024 * 1024) {
+        tools?.overflow();
+        return "unavailable";
+      }
     } catch {
       return "unavailable";
     }
@@ -244,6 +267,7 @@ async function observe(
   save: () => void,
   send: () => Promise<Response>,
   signal?: AbortSignal,
+  tools?: ToolCapture,
 ): Promise<Response> {
   const start = performance.now();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -256,6 +280,7 @@ async function observe(
     signal?.removeEventListener("abort", abort);
     row.status = status;
     row.durationMs = elapsed;
+    tools?.finish(status);
     save();
   };
   const cancelSource = () => reader?.cancel().catch(() => {});
@@ -294,7 +319,7 @@ async function observe(
     throw failed();
   }
   const input = reader;
-  const inspect = observer(row);
+  const inspect = observer(row, tools);
   const stream = new ReadableStream<Uint8Array>(
     {
       start(controller) {
@@ -347,12 +372,17 @@ async function observe(
 }
 
 /** Test build only. Construct once, then wrap the final admitted HTTP fetch, after compaction. */
-export function desktopMeter(provider: Provider, path: string) {
+export function desktopMeter(provider: Provider, path: string, options?: { syntheticTools: true }) {
   const rows: Receipt[] = [];
   let publish: ReturnType<typeof snapshots>;
+  let tools: ReturnType<typeof syntheticToolLog> | undefined;
   try {
     if (provider !== "fireworks" && provider !== "openai") throw unavailable();
-    publish = snapshots(path);
+    publish = snapshots(path, "provider-requests.jsonl");
+    if (options?.syntheticTools === true) {
+      const name = "provider-tools.jsonl";
+      tools = syntheticToolLog(snapshots(join(dirname(path), name), name));
+    }
   } catch {
     throw unavailable();
   }
@@ -361,18 +391,21 @@ export function desktopMeter(provider: Provider, path: string) {
     body: string,
     send: () => Promise<Response>,
     signal?: AbortSignal,
+    onAttempt?: (record: DesktopAdapterRecord, index: number) => void,
   ): Promise<Response> => {
     if (signal?.aborted) throw cancelled();
-    let requested: Fields;
+    let projected: ReturnType<typeof outgoing>;
+    let capture: ToolCapture | undefined;
     try {
-      requested = outgoing(body);
+      projected = outgoing(body);
+      capture = tools?.(rows.length + 1, projected.parallelToolCalls, onAttempt);
     } catch {
       throw unavailable();
     }
     const row: Receipt = {
       index: rows.length + 1,
       provider,
-      requested,
+      requested: projected.requested,
       served: fields({}),
       status: "unavailable",
       durationMs: null,
@@ -383,6 +416,6 @@ export function desktopMeter(provider: Provider, path: string) {
     };
     rows.push(row);
     save();
-    return observe(row, save, send, signal);
+    return observe(row, save, send, signal, capture);
   };
 }
