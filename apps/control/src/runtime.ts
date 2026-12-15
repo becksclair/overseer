@@ -3535,6 +3535,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const current = () =>
       !closing && !native.signal.aborted && service.ownsDesktopBrain(owner, true);
     // Never hold the operator slot or the voice callback on learning I/O.
+    const failed = () => options.onError?.(new Error("Automatic procedure review failed"));
     const review = async () => {
       if (!current()) return;
       const stamps = ledger.database.query(
@@ -3552,14 +3553,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         current,
       );
-      if (status === "failed") throw new Error("Automatic procedure review failed");
+      if (status === "failed") failed();
     };
-    setImmediate(
-      () =>
-        void review().catch(() =>
-          options.onError?.(new Error("Automatic procedure review failed")),
-        ),
-    );
+    setImmediate(() => void review().catch(failed));
   }
 
   function completeTask(task: ActiveTask, base: OperatorEventBase) {

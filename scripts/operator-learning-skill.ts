@@ -5,7 +5,6 @@ import {
   LearningProfileError,
   PRODUCTION_LEARNING_PROFILE,
   resolveLearningLibrary,
-  type LearningLibrary,
 } from "../apps/control/src/learning/library.ts";
 import {
   archiveSkill,
@@ -224,7 +223,6 @@ export async function assertNoWorkspaceSymlinkAlias(workspace: string): Promise<
 export type ResolvedCliScope = {
   profile: string;
   isolated: boolean;
-  installed: boolean;
   allowT3: boolean;
   workspace: string;
   ledgerPath: string;
@@ -279,7 +277,6 @@ export function resolveCliScope(
       return {
         profile: baked.profile,
         isolated: true,
-        installed: true,
         allowT3: false,
         workspace: baked.workspace,
         ledgerPath,
@@ -295,7 +292,6 @@ export function resolveCliScope(
     return {
       profile: PRODUCTION_LEARNING_PROFILE,
       isolated: false,
-      installed: true,
       allowT3: true,
       workspace: resolve(env.OVERSEER_T3_WORKSPACE || baked.workspace),
       ledgerPath: resolve(runtimeLedgerPath ?? (env.OVERSEER_DATABASE || baked.ledgerPath)),
@@ -303,7 +299,6 @@ export function resolveCliScope(
     };
   }
 
-  let library: LearningLibrary;
   if (scope.productionOwner) {
     if (scope.profile !== undefined && scope.profile !== PRODUCTION_LEARNING_PROFILE) {
       throw new LearningProfileError(
@@ -317,23 +312,16 @@ export function resolveCliScope(
         "invalid_profile",
       );
     }
-    library = resolveLearningLibrary({
-      env,
-      productionOwner: true,
-      profile: PRODUCTION_LEARNING_PROFILE,
-      ...(runtimeLedgerPath !== undefined ? { runtimeLedgerPath } : {}),
-      homeDirectory,
-    });
-  } else {
-    library = resolveLearningLibrary({
-      env,
-      productionOwner: false,
-      ...(scope.profile !== undefined ? { profile: scope.profile } : {}),
-      ...(scope.profileRoot !== undefined ? { profileRoot: scope.profileRoot } : {}),
-      ...(runtimeLedgerPath !== undefined ? { runtimeLedgerPath } : {}),
-      homeDirectory,
-    });
   }
+  const profile = scope.productionOwner ? PRODUCTION_LEARNING_PROFILE : scope.profile;
+  const library = resolveLearningLibrary({
+    env,
+    productionOwner: scope.productionOwner,
+    ...(profile !== undefined && { profile }),
+    ...(scope.profileRoot !== undefined && { profileRoot: scope.profileRoot }),
+    ...(runtimeLedgerPath !== undefined && { runtimeLedgerPath }),
+    homeDirectory,
+  });
 
   if (!library.enabled) {
     throw new LearningProfileError(library.disabledReason, "isolation_violation");
@@ -342,7 +330,6 @@ export function resolveCliScope(
   return {
     profile: library.profile,
     isolated: library.isolated,
-    installed: false,
     allowT3: !library.isolated && scope.productionOwner,
     workspace: library.workspace,
     ledgerPath: library.ledgerPath,
