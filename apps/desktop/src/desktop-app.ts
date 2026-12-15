@@ -89,6 +89,7 @@ import {
 } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
+import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
@@ -358,6 +359,7 @@ let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
+let desktopSpeech: DesktopSpeechMonitor | undefined;
 let outputAnalyser: AnalyserNode | undefined;
 let geminiCapture: AudioWorkletNode | undefined;
 let voiceProvider: "openai" | "gemini" = "openai";
@@ -2378,6 +2380,22 @@ async function startGeminiMedia(
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
+function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: string) {
+  const call = callGeneration;
+  const workletUrl =
+    location.protocol === "http:"
+      ? "/src/desktop-speech-worklet.ts"
+      : "./dist/desktop-speech-worklet.js";
+  desktopSpeech = monitorDesktopSpeech(source, sink, workletUrl, {
+    identity: () =>
+      running && call === callGeneration && !controlLost && identity?.sessionId === sessionId
+        ? identity
+        : undefined,
+    send: (edge) => window.overseer.control.send(edge),
+  });
+  desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
+}
+
 async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   if (!identity) throw new Error("Control session is not ready");
   microphone = await openMicrophone();
@@ -2387,9 +2405,13 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   micAnalyser.fftSize = 512;
   const mutedMonitor = audioContext.createGain();
   mutedMonitor.gain.value = 0;
-  audioContext.createMediaStreamSource(microphone).connect(micAnalyser);
+  const microphoneSource = audioContext.createMediaStreamSource(microphone);
+  microphoneSource.connect(micAnalyser);
   micAnalyser.connect(mutedMonitor);
   mutedMonitor.connect(audioContext.destination);
+  // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
+  if (window.overseer.localCommands)
+    watchDesktopSpeech(microphoneSource, mutedMonitor, identity.sessionId);
 
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
@@ -2447,6 +2469,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  desktopSpeech?.close();
+  desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";
   closeFarewell();
   liveSpeaking?.close();
