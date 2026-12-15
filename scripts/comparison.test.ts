@@ -111,14 +111,57 @@ test("only an isolated, recognized count after the callback earns an audio timin
   const sound = Buffer.alloc(1024, 23).toString("base64");
   const blocks = Array.from({ length: 100 }, (_, i) => ({
     at: i * 32,
-    pcm: i < 5 || (i >= 30 && i < 40) ? sound : silence,
+    pcm: i >= 30 && i < 40 ? sound : silence,
   }));
-  expect(scoreAudio(blocks, 0, 1, () => "One.")).toEqual({ outcome: "matched", heardMs: 960 });
+  expect(scoreAudio(blocks, 0, 1, () => "One.")).toMatchObject({
+    outcome: "matched",
+    heardMs: 960,
+  });
   expect(scoreAudio(blocks, 0, 1, () => "One. One.").outcome).toBe("mismatch");
   expect(scoreAudio(blocks, 0, 1, () => "Three.").outcome).toBe("mismatch");
   expect(scoreAudio(blocks.slice(0, 55), 0, 1, () => "One.").outcome).toBe("unverified");
   expect(scoreAudio(blocks, 960, 1, () => "One.").outcome).toBe("unverified");
   expect(scoreAudio(blocks, 1600, 1, () => "One.").outcome).toBe("unverified");
+});
+
+test("a correct final zero cannot hide a prior answer or a wait cue", () => {
+  const silence = Buffer.alloc(1024).toString("base64");
+  const sound = Buffer.alloc(1024, 23).toString("base64");
+  const blocks = Array.from({ length: 100 }, (_, i) => ({
+    at: i * 32,
+    pcm: i < 5 || (i >= 30 && i < 40) ? sound : silence,
+  }));
+  for (const whole of ["One. Zero.", "Zero. Zero.", "Hmm. Zero."]) {
+    const result = scoreAudio(blocks, 0, 0, (pcm) =>
+      pcm.length === blocks.length * 1024 ? whole : "Zero.",
+    );
+    expect(result).toEqual({
+      outcome: "mismatch",
+      earlierAudio: true,
+      wholeExact: false,
+      finalCountMs: 960,
+    });
+  }
+  // Even when the whole-window recognizer misses the first utterance.
+  expect(scoreAudio(blocks, 0, 0, () => "0")).toEqual({
+    outcome: "unverified",
+    earlierAudio: true,
+    wholeExact: true,
+    finalCountMs: 960,
+  });
+  // A shorter gap joins the two sounds under the 300 ms segmentation rule.
+  const joined = blocks.map((b, i) => ({ at: b.at, pcm: i >= 19 && i < 24 ? sound : b.pcm }));
+  expect(scoreAudio(joined, 0, 0, () => "Zero.")).toEqual({
+    outcome: "unverified",
+    earlierAudio: true,
+    internalPause: true,
+  });
+  expect(scoreAudio(blocks, 320, 0, () => "zero")).toMatchObject({
+    outcome: "matched",
+    heardMs: 960,
+  });
+  expect(scoreAudio(blocks, 320, 0, () => "one").outcome).toBe("mismatch");
+  expect(scoreAudio(blocks, 1600, 0, () => "0").outcome).toBe("unverified");
 });
 
 test("an inherited memory setting blocks even a disposable trial before sign-in", () => {

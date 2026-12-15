@@ -53,9 +53,13 @@ stay null. Check final correctness, reply count, route, reads and fixture integr
 separately.
 
 Voice times start at the end of the same synthetic clip in each arm. The callback
-duration starts at delegation. An audio match requires a matched callback, a separated
-final utterance and local recognition of the expected count alone. The onset uses 10 ms
-energy windows in 32 ms decoded blocks. This estimates arrival in the browser, excluding
-speaker and room delay. An earlier wait cue or repeated answer can precede the final
-segment. Check the separate transcript and operator scores before claiming count-only
-speech. An ASR mismatch alone cannot establish what a human would hear.
+duration starts at delegation. An audio match requires a matched callback and recognition
+of the expected count alone in both the final segment and the whole post-callback window.
+Earlier sustained audio blocks a clean match even if recognition misses it. A separated
+count can still have a diagnostic `finalCountMs`. A pause of 150–290 ms within the final
+segment makes its onset ambiguous, so the scorer withholds timing. Only clean matches
+receive `heardMs`.
+
+The onset uses 10 ms energy windows in 32 ms decoded blocks. This estimates arrival in
+the browser, excluding speaker and room delay. Check transcript and operator scores
+separately. An ASR mismatch alone cannot establish what a human would hear.

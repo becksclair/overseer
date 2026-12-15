@@ -34,6 +34,15 @@ export function syntheticClip(dir: string) {
 }
 
 type Block = { at: number; pcm: string };
+type AudioScore = {
+  outcome: "matched" | "mismatch" | "unverified";
+  heardMs?: number;
+  finalCountMs?: number;
+  earlierAudio?: boolean;
+  internalPause?: boolean;
+  wholeExact?: boolean;
+};
+
 export function numberOnly(text: string, n: number) {
   const normalized = text
     .trim()
@@ -49,7 +58,7 @@ export function scoreAudio(
   sent: number,
   n: number,
   recognize: (pcm: Buffer) => string,
-) {
+): AudioScore {
   const data = blocks.filter((b) => b.at >= sent);
   if (
     !Number.isFinite(sent) ||
@@ -60,15 +69,21 @@ export function scoreAudio(
   const decoded = data.map((b) => Buffer.from(b.pcm, "base64"));
   if (decoded.some((b) => b.length !== 1024)) return { outcome: "unverified" };
   const pcm = Buffer.concat(decoded);
-  // Score only a separated final utterance. Activity already in progress at
-  // callback time could be a waiting cue. Never date a count to that cue.
+  // Time the separated final utterance. A waiting cue can overlap the
+  // callback and disappear entirely from whole-window recognition.
+  let earlierAudio = false;
+  let internalPause = false;
   let start = 0,
     last = -Infinity;
   for (let i = 0; i + 320 <= pcm.length; i += 320) {
     let energy = 0;
     for (let j = i; j < i + 320; j += 2) energy += pcm.readInt16LE(j) ** 2;
     if (energy / 160 < 150 ** 2) continue;
-    if (i - last >= 320 * 30) start = i;
+    if (i - last >= 320 * 30) {
+      if (last - start >= 320 * 8) earlierAudio = true;
+      start = i;
+      internalPause = false;
+    } else if (i - last >= 320 * 15) internalPause = true;
     last = i;
   }
   if (
@@ -78,11 +93,22 @@ export function scoreAudio(
     last - start < 320 * 8
   )
     return { outcome: "unverified" };
-  const heard = recognize(pcm.subarray(Math.max(0, start - 320 * 20)));
-  if (!heard.trim()) return { outcome: "unverified" };
-  if (!numberOnly(heard, n)) return { outcome: "mismatch" };
+  const offset = Math.max(0, start - 320 * 20);
+  const heard = recognize(pcm.subarray(offset));
+  if (!heard.trim()) return { outcome: "unverified", earlierAudio };
+  if (!numberOnly(heard, n)) return { outcome: "mismatch", earlierAudio };
+  // A 150–290 ms gap can join a vocal cue and a number into one segment.
+  // Even if ASR drops the cue, its onset cannot be assigned to the number.
+  if (internalPause) return { outcome: "unverified", earlierAudio, internalPause };
   const onset = data[Math.floor(start / 1024)]!.at + (start % 1024) / 32;
-  return { outcome: "matched", heardMs: Math.round(onset) };
+  // A correct last word does not establish that it was the only answer.
+  // Preserve its timing even when the complete answer cannot be verified.
+  const whole = offset ? recognize(pcm) : heard;
+  const wholeExact = numberOnly(whole, n);
+  const timing = { finalCountMs: Math.round(onset), earlierAudio, wholeExact };
+  if (whole.trim() && !wholeExact) return { outcome: "mismatch", ...timing };
+  if (!wholeExact || earlierAudio) return { outcome: "unverified", ...timing };
+  return { outcome: "matched", heardMs: timing.finalCountMs, ...timing };
 }
 
 // Optional offline recognizer. Use an existing local installation and cached
