@@ -471,18 +471,81 @@ func matchAxWindow(pid: Int32, target: WindowMeta) -> AXUIElement? {
 }
 
 // An open Finder directory is the scope, never a path supplied by a tool call.
-// Finder can omit AXDocument. In that case its file rows must agree on one parent.
-func finderFolder(_ window: AXUIElement, title: String) -> URL? {
-    func local(_ url: URL) -> Bool {
-        guard url.isFileURL, (url.host ?? "").isEmpty,
-              url.user == nil, url.query == nil, url.fragment == nil else { return false }
-        let components = url.pathComponents
-        return !components.contains("..") && !components.contains(".")
+func localFinderURL(_ url: URL) -> Bool {
+    guard url.isFileURL, (url.host ?? "").isEmpty,
+          url.user == nil, url.password == nil, url.port == nil,
+          url.query == nil, url.fragment == nil, !url.path.contains("\0") else { return false }
+    let components = url.pathComponents
+    return !components.contains("..") && !components.contains(".")
+}
+
+// Finder's path bar consists of static text elements with file URLs.
+// A selected child can appear after the folder, so never use the last URL
+// alone. Require a single unambiguous directory on a continuous path.
+func finderPathFolder(_ urls: [URL], title: String) -> URL? {
+    guard !urls.isEmpty, urls.first?.path == "/" else { return nil }
+    var previous: URL?
+    var folder: URL?
+    for url in urls {
+        guard localFinderURL(url), url.path.hasPrefix("/") else { return nil }
+        if let parent = previous {
+            guard parent.hasDirectoryPath, parent.path != url.path,
+                  parent.path == url.deletingLastPathComponent().path else { return nil }
+        }
+        if url.lastPathComponent == title && url.hasDirectoryPath {
+            guard folder == nil else { return nil }
+            folder = url
+        }
+        previous = url
     }
+    guard let folder, let last = urls.last,
+          folder.path == last.path || folder.path == last.deletingLastPathComponent().path
+    else { return nil }
+    return folder
+}
+
+func finderPathBar(_ window: AXUIElement) -> [URL]? {
+    // Stay in the window's layout. A file row, sidebar link, search result
+    // or text field is not a breadcrumb, even when it also carries AXURL.
+    var bars = [[URL]]()
+    var stack = [window]
+    var visited = Set<AXUIElement>()
+    while let layout = stack.popLast() {
+        guard visited.insert(layout).inserted else { return [] }
+        let children = axAttribute(layout, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        for child in children {
+            switch axAttribute(child, kAXRoleAttribute) as? String {
+            case kAXSplitGroupRole, kAXGroupRole:
+                stack.append(child)
+            case kAXListRole:
+                guard let items = axAttribute(child, kAXChildrenAttribute) as? [AXUIElement],
+                      !items.isEmpty,
+                      items.allSatisfy({ axAttribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole })
+                else { continue }
+                let urls = items.compactMap { axAttribute($0, kAXURLAttribute) as? URL }
+                if !urls.isEmpty {
+                    guard urls.count == items.count else { return [] }
+                    bars.append(urls)
+                }
+            default:
+                break
+            }
+        }
+    }
+    return bars.count > 1 ? [] : bars.first
+}
+
+func finderFolder(_ window: AXUIElement, title: String) -> URL? {
     let document = axAttribute(window, kAXDocumentAttribute)
     if let url = (document as? URL) ?? (document as? String).flatMap(URL.init(string:)) {
-        return local(url) && url.lastPathComponent == title ? url : nil
+        return localFinderURL(url) && url.lastPathComponent == title ? url : nil
     }
+    // Read the path directly, including in an empty or very large folder.
+    // Malformed or conflicting bars are not a reason to guess from a row.
+    if let path = finderPathBar(window) {
+        return finderPathFolder(path, title: title)
+    }
+    // With no path bar, require file rows in the current viewport to agree on the parent.
     var folder: URL?
     var remaining = maxAxNodes
     func visit(_ node: AXUIElement, depth: Int, listing: Bool) -> Bool {
@@ -492,7 +555,7 @@ func finderFolder(_ window: AXUIElement, title: String) -> URL? {
         let subrole = axAttribute(node, kAXSubroleAttribute) as? String
         if role == kAXToolbarRole || subrole == "AXSourceList" { return true }
         if listing, let name = axAttribute(node, "AXFilename") as? String {
-            guard let url = axAttribute(node, kAXURLAttribute) as? URL, local(url),
+            guard let url = axAttribute(node, kAXURLAttribute) as? URL, localFinderURL(url),
                   url.lastPathComponent == name else { return false }
             let parent = url.deletingLastPathComponent()
             guard parent.lastPathComponent == title,
@@ -501,7 +564,10 @@ func finderFolder(_ window: AXUIElement, title: String) -> URL? {
             return true
         }
         let rows = listing || role == kAXListRole || role == kAXOutlineRole || role == kAXTableRole
-        let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let visible = (role == kAXOutlineRole || role == kAXTableRole)
+            ? axAttribute(node, kAXVisibleRowsAttribute) as? [AXUIElement]
+            : axAttribute(node, kAXVisibleChildrenAttribute) as? [AXUIElement]
+        let children = visible ?? axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
         return children.allSatisfy { visit($0, depth: depth + 1, listing: rows) }
     }
     return visit(window, depth: 0, listing: false) ? folder : nil
