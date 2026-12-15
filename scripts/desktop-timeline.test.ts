@@ -293,3 +293,258 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
     });
   },
 );
+
+const id = "0123456789abcdef0123";
+const annotation = { id, segment: 0, startMs: 600, endMs: 740, outcome: "verified" } as const;
+const live = {
+  ...report,
+  mode: "live",
+  ok: true,
+  recordingSource: "client",
+  recordingSegments: {
+    assistant: [{ startMs: 150, endMs: 900, breaks: 0, missingMs: 0, uncertaintyMs: 5 }],
+  },
+};
+const control = [
+  line(1250, "request", "start", { id }),
+  line(1300, "delivery", "progress", { id }),
+  line(1400, "action", "ok", { id }),
+  line(1470, "readback", "verified", { id }),
+  line(1600, "delivery", "final", { id }),
+].join("\n");
+const trial = { report: live, trace: control, videoStartMs: 900, videoDurationMs: 2000 };
+
+test("only explicit listening review supplies the spoken result and its exact timing", () => {
+  const ordinary = buildDesktopTimeline(trial);
+  expect(ordinary.missing).toEqual(["claim", "playback"]);
+  expect(ordinary.timeline.find((e) => e.kind === "assistant")).toMatchObject({ segment: 0 });
+  const result = buildDesktopTimeline({ ...trial, annotations: [annotation] });
+  expect(result.failures).toEqual([]);
+  expect(result.missing).toEqual([]);
+  expect(result.timeline.find((e) => e.source === "review")).toEqual({
+    ...annotation,
+    source: "review",
+    kind: "spoken-claim",
+    atMs: 1700,
+    videoMs: 800,
+    durationMs: 140,
+    deliveryAtMs: 1600,
+  });
+  expect(result.work[0]).toMatchObject({
+    reviewedReadbackAtMs: 1470,
+    claimMs: 450,
+    playbackMs: 450,
+    verifiedMs: 220,
+    deliveryToNextSpeechMs: 50,
+  });
+  expect(result.work[0]?.evidence).toEqual([]);
+  expect(JSON.stringify(result)).not.toContain(privateText);
+});
+
+test("review cannot supply a missing readback, erase failed control or fix a failed run", () => {
+  for (const outcome of ["inaccurate", "unsupported", "verified"]) {
+    const result = buildDesktopTimeline({
+      ...trial,
+      report: { ...live, ok: false, collectionErrors: [privateText] },
+      trace: control.replace('"verified"', '"mismatch"').replace('"ok"', '"failed"'),
+      annotations: [{ ...annotation, outcome }],
+    });
+    expect(result.failures).toContain("action-failed");
+    expect(result.failures).toContain("readback-mismatch");
+    expect(result.failures).toContain("harness-failed");
+    expect(result.missing).toContain("verified-readback");
+    expect(result.work[0]?.verifiedMs).toBeNull();
+    if (outcome !== "verified") expect(result.failures).toContain("review-" + outcome);
+    expect(JSON.stringify(result)).not.toContain(privateText);
+  }
+  for (const inconsistent of [
+    control.replace("1470", "1950"),
+    control
+      .replace(line(1400, "action", "ok", { id }), line(1400, "action", "ok", { id, stepId: "a" }))
+      .replace(
+        line(1470, "readback", "verified", { id }),
+        line(1470, "readback", "verified", { id, stepId: "b" }),
+      ),
+  ]) {
+    const result = buildDesktopTimeline({
+      ...trial,
+      trace: inconsistent,
+      annotations: [annotation],
+    });
+    expect(result.failures).toEqual([]);
+    expect(result.missing).toContain("verified-readback");
+    expect(result.work[0]?.reviewedReadbackAtMs).toBeNull();
+  }
+  const clipped = buildDesktopTimeline({
+    ...trial,
+    annotations: [annotation],
+    videoDurationMs: 900,
+  });
+  expect(clipped.failures).toContain("review-outside-video");
+});
+
+test("rejects foreign, overlapping, narrative and out-of-speech annotations", () => {
+  for (const patch of [
+    { id: "11111111111111111111" },
+    { id: privateText },
+    { segment: 1 },
+    { startMs: 549 },
+    { endMs: 851 },
+    { startMs: 600.1 },
+    { endMs: 600 },
+    { outcome: privateText },
+    { claim: privateText },
+  ])
+    expect(() =>
+      buildDesktopTimeline({ ...trial, annotations: [{ ...annotation, ...patch }] }),
+    ).toThrow();
+  expect(() => buildDesktopTimeline({ ...trial, annotations: [annotation, annotation] })).toThrow();
+  for (const change of [
+    { mode: "rehearsal" },
+    { audioStartMs: null },
+    { clockUncertaintyMs: null },
+    { audioClockError: privateText },
+    { recordingError: privateText },
+    { recordingSource: "provider" },
+    { recordingSegments: null },
+    { recordingSegments: { assistant: [{ startMs: 0, endMs: 650, breaks: 0, missingMs: 0 }] } },
+    { recordingAnalysis: { ...live.recordingAnalysis, durationMs: 710 } },
+    { recordingAnalysis: { ...live.recordingAnalysis, user: [{ startMs: 570, endMs: 650 }] } },
+    { markers: [{ name: "call.ended", at: 1750 }] },
+  ])
+    expect(() =>
+      buildDesktopTimeline({
+        ...trial,
+        report: { ...live, ...change },
+        annotations: [annotation],
+      }),
+    ).toThrow();
+});
+
+test("requires a final delivery and excludes progress, interruptions and superseding work", () => {
+  for (const interrupted of [
+    control.replace('"final"', '"progress"'),
+    control.replace("1600", "1700"),
+    control + "\n" + line(1700, "request", "start", { id: "11111111111111111111" }),
+    control + "\n" + line(1700, "delivery", "progress", { id }),
+    control + "\n" + line(1700, "cancellation", "start", { id }),
+    control + "\n" + line(1800, "correction", "start", { id }),
+  ])
+    expect(() =>
+      buildDesktopTimeline({ ...trial, trace: interrupted, annotations: [annotation] }),
+    ).toThrow();
+});
+
+test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+  "CLI binds the listening review to a private mix and never overwrites either timeline",
+  () => {
+    fixture((dir) => {
+      const take = join(dir, "take.json");
+      const notes = join(dir, "annotations.json");
+      const original = join(dir, "desktop-timeline.json");
+      const reviewed = join(dir, "desktop-timeline-reviewed.json");
+      const mixed = join(dir, "recording.m4a");
+      writeFileSync(
+        take,
+        JSON.stringify({ started_at: 0.9, duration_s: 2, quality: { status: "pass" } }),
+      );
+      writeFileSync(join(dir, "report.json"), JSON.stringify(live));
+      writeFileSync(join(dir, "desktop-trace.jsonl"), control);
+      writeFileSync(notes, JSON.stringify([annotation]));
+      const run = (...args: string[]) =>
+        Bun.spawnSync([
+          process.execPath,
+          "--no-env-file",
+          join(import.meta.dir, "desktop-timeline.ts"),
+          dir,
+          "--take",
+          take,
+          "--guest-minus-host-ms",
+          "0",
+          "--clock-uncertainty-ms",
+          "10",
+          ...args,
+        ]);
+      expect(run().exitCode).toBe(2);
+      const before = readFileSync(original, "utf8");
+      expect(run("--annotations", notes).exitCode).toBe(1);
+      ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-c:a", "aac", mixed);
+      expect(run("--annotations", notes).exitCode).toBe(1);
+      ffmpeg("-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.9", "-c:a", "aac", mixed);
+      const originalMix = readFileSync(mixed);
+      expect(run("--annotations", notes, "--mux").exitCode).toBe(1);
+      expect(run("--annotations", notes).exitCode).toBe(0);
+      const after = readFileSync(reviewed, "utf8");
+      expect(JSON.parse(after).mixSha256).toBe(Bun.SHA256.hash(originalMix, "hex"));
+      expect(after).not.toContain(privateText);
+      expect(run("--annotations", notes).exitCode).toBe(1);
+      expect(readFileSync(reviewed, "utf8")).toBe(after);
+      expect(readFileSync(original, "utf8")).toBe(before);
+      expect(readFileSync(mixed)).toEqual(originalMix);
+    });
+  },
+);
+
+test("rehearsal reports only clock diagnostics, never a successful desktop QA verdict", () => {
+  const rehearsal = {
+    mode: "rehearsal",
+    ok: true,
+    audioStartMs: 1000,
+    clockUncertaintyMs: 5,
+    recordingAnalysis: {
+      durationMs: 5000,
+      user: [{ startMs: 120, endMs: 1120 }],
+      assistant: [{ startMs: 2090, endMs: 3090 }],
+    },
+    tones: [
+      { side: "caller", at: 1100, lateMs: 20, lengthMs: 1000, ok: true, other: privateText },
+      { side: "assistant", at: 3100, lateMs: -10, lengthMs: 1000, ok: true },
+    ],
+  };
+  const clean = buildDesktopTimeline({
+    ...trial,
+    report: rehearsal,
+    trace: "",
+    videoDurationMs: 6000,
+  });
+  expect(clean.rehearsal?.desktopQA).toBe("not-evaluated");
+  expect(clean.rehearsal?.tones[1]?.lateMs).toBe(-10);
+  expect(clean.missing).toEqual([]);
+  expect(JSON.stringify(clean)).not.toContain(privateText);
+  const failed = buildDesktopTimeline({
+    ...trial,
+    trace: "",
+    report: {
+      ...rehearsal,
+      ok: false,
+      audioStartMs: null,
+      audioClockError: privateText,
+      tones: [],
+    },
+  });
+  expect(failed.failures).toContain("rehearsal-tones");
+  expect(failed.failures).toContain("audioClockError");
+  expect(failed.missing).toContain("audio-start");
+  fixture((dir) => {
+    const take = join(dir, "take.json");
+    writeFileSync(
+      take,
+      JSON.stringify({ started_at: 0.9, duration_s: 6, quality: { status: "pass" } }),
+    );
+    writeFileSync(join(dir, "report.json"), JSON.stringify(rehearsal));
+    const run = Bun.spawnSync([
+      process.execPath,
+      "--no-env-file",
+      join(import.meta.dir, "desktop-timeline.ts"),
+      dir,
+      "--take",
+      take,
+      "--guest-minus-host-ms",
+      "0",
+      "--clock-uncertainty-ms",
+      "1",
+    ]);
+    expect(run.exitCode).toBe(2);
+    expect(JSON.parse(run.stdout.toString()).rehearsal.desktopQA).toBe("not-evaluated");
+  });
+});
