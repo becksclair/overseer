@@ -10,6 +10,8 @@ import { PAUSE_MS, type VoiceEvent } from "./voice-transcript.ts";
 
 /** The longest call a run may hold, whatever it is asked for. */
 export const MAX_CALL_SECONDS = 1_200;
+/** The most Brain requests a call may make. The option can only lower it. */
+const MAX_REQUESTS = 140;
 
 export function parseOptions(argv: string[]) {
   const values = new Map<string, string>();
@@ -23,6 +25,8 @@ export function parseOptions(argv: string[]) {
     "--evidence",
     "--sky-cua-client",
     "--max-s",
+    "--max-requests",
+    "--max-usd",
   ]);
   let live = false;
   for (let index = 0; index < argv.length; index += 1) {
@@ -45,6 +49,12 @@ export function parseOptions(argv: string[]) {
   const maxSeconds = Number(values.get("--max-s") ?? 720);
   if (!Number.isFinite(maxSeconds) || maxSeconds < 60 || maxSeconds > MAX_CALL_SECONDS)
     throw new Error(`--max-s must be between 60 and ${MAX_CALL_SECONDS}`);
+  const maxRequests = Number(values.get("--max-requests") ?? MAX_REQUESTS);
+  if (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > MAX_REQUESTS)
+    throw new Error(`--max-requests must be between 1 and ${MAX_REQUESTS}`);
+  const maxUsd = values.has("--max-usd") ? Number(values.get("--max-usd")) : undefined;
+  if (maxUsd !== undefined && !(Number.isFinite(maxUsd) && maxUsd > 0))
+    throw new Error("--max-usd must be a number above 0");
   const keys = values.get("--keys");
   if (keys !== "-") path("--keys");
   return {
@@ -58,6 +68,7 @@ export function parseOptions(argv: string[]) {
     evidence: path("--evidence"),
     skyCuaClient: values.has("--sky-cua-client") ? path("--sky-cua-client") : undefined,
     maxSeconds,
+    limits: { maxRequests, maxUsd },
   };
 }
 
@@ -336,7 +347,8 @@ export function usageNumbers(usage: unknown): Record<string, number> {
 export function redact(text: string, keys: Partial<Keys>): string {
   return Object.values(keys)
     .reduce((safe, key) => safe.replaceAll(key, "[key]"), text)
-    .replaceAll(/\b(?:sk|fw)[-_][\w-]{8,}/gu, "[key]");
+    .replaceAll(/\b(?:sk|fw)[-_][\w-]{8,}/gu, "[key]")
+    .replaceAll(/\b(?:sess|live|rtc|call|resp|item|event)_(?=\w*\d)[\w-]{10,}/gu, "[id]");
 }
 
 /** Whole lines the app prints that never carry what was said, seen or typed. */
@@ -414,6 +426,31 @@ export function ledgerEvidence(path: string) {
         )
         .all(),
     };
+  } finally {
+    ledger.close();
+  }
+}
+
+/** Finished requests and their tokens. `unpriced` ones came with no usage. */
+export type Spend = { requests: number; unpriced: number; input: number; output: number };
+
+/** What the Brain has used so far, from the ledger of a run still going. Cached input counts too. */
+export function ledgerSpend(path: string): Spend {
+  const ledger = new Database(path, { readonly: true });
+  try {
+    return ledger
+      .query<Spend, []>(
+        `WITH answers AS (
+           SELECT coalesce(json_extract(payload, '$.message.usage.input'), 0)
+               + coalesce(json_extract(payload, '$.message.usage.cacheRead'), 0)
+               + coalesce(json_extract(payload, '$.message.usage.cacheWrite'), 0) AS input,
+             coalesce(json_extract(payload, '$.message.usage.output'), 0) AS output
+           FROM brain_transcript_entries
+           WHERE kind = 'message' AND json_extract(payload, '$.message.role') = 'assistant')
+         SELECT count(*) AS requests, coalesce(sum(input + output = 0), 0) AS unpriced,
+           coalesce(sum(input), 0) AS input, coalesce(sum(output), 0) AS output FROM answers`,
+      )
+      .get()!;
   } finally {
     ledger.close();
   }

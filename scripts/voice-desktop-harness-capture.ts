@@ -14,6 +14,16 @@
  *
  * The times are of audio in the app. What a speaker adds after that is not measured.
  */
+import {
+  closeSync,
+  openSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { join } from "node:path";
 
 const RATE = 16_000;
 /** A side that stops this much before the call does has stopped early. */
@@ -852,23 +862,122 @@ function windows(buffers: readonly BufferTimes[]): BufferTimes[][] {
   return groups.filter(Boolean);
 }
 
+function wavHeader(frames: number): Buffer {
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + frames * 4, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(2, 22);
+  header.writeUInt32LE(RATE, 24);
+  header.writeUInt32LE(RATE * 4, 28);
+  header.writeUInt16LE(4, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(frames * 4, 40);
+  return header;
+}
+
 function stereoWav(left: Int16Array, right: Int16Array): Uint8Array {
   const wav = Buffer.alloc(44 + left.length * 4);
-  wav.write("RIFF", 0);
-  wav.writeUInt32LE(36 + left.length * 4, 4);
-  wav.write("WAVEfmt ", 8);
-  wav.writeUInt32LE(16, 16);
-  wav.writeUInt16LE(1, 20);
-  wav.writeUInt16LE(2, 22);
-  wav.writeUInt32LE(RATE, 24);
-  wav.writeUInt32LE(RATE * 4, 28);
-  wav.writeUInt16LE(4, 32);
-  wav.writeUInt16LE(16, 34);
-  wav.write("data", 36);
-  wav.writeUInt32LE(left.length * 4, 40);
+  wavHeader(left.length).copy(wav);
   for (let frame = 0; frame < left.length; frame += 1) {
     wav.writeInt16LE(left[frame]!, 44 + frame * 4);
     wav.writeInt16LE(right[frame]!, 46 + frame * 4);
   }
   return wav;
+}
+
+/** A later time than this is a broken clock, and would make a file of nothing but silence. */
+const MAX_PARTIAL_MS = 3_600_000;
+
+/**
+ * The recording so far, on disk after every drain, for a run that is killed before it can save
+ * `recording.wav`. It holds every sample in order. A side is moved to its own time only once it is
+ * more than JITTER_MS behind, so this is coarser than `finish`, and nothing in it has been judged.
+ * The file beside it has those moves and the approximate start, and no words, events or names.
+ */
+export function partialRecording(folder: string) {
+  const wav = join(folder, "recording-partial.wav");
+  const sidecar = join(folder, "recording-partial.json");
+  // Never over an earlier run's.
+  const file = openSync(wav, "wx+", 0o600);
+  writeSync(file, wavHeader(0), 0, 44, 0);
+  const ends: Record<SideName, number> = { caller: 0, assistant: 0 };
+  const samples: Record<SideName, number> = { caller: 0, assistant: 0 };
+  /** `[sample, frame]`: from this sample of a side on, where it lies in the file. */
+  const moves: Record<SideName, Array<[sample: number, frame: number]>> = {
+    caller: [],
+    assistant: [],
+  };
+  let audioStartMs: number | undefined;
+  let failed = false;
+
+  const write = (drained: Drained) => {
+    const [reading] = drained.clock;
+    if (reading) audioStartMs ??= Math.round(reading[0] - reading[1] + drained.startAt);
+    for (const [channel, name] of SIDES.entries()) {
+      const pcm = Buffer.from(drained[name].pcm, "base64");
+      const placed: Array<[at: number, from: number, size: number]> = [];
+      let from = 0;
+      for (const [taken, size] of drained[name].buffers) {
+        const due = Math.round((taken - drained.startAt) * 16);
+        if (due > MAX_PARTIAL_MS * 16) throw new Error("The buffers are not dated");
+        if (due - ends[name] > JITTER_MS * 16) {
+          ends[name] = due;
+          moves[name].push([samples[name], due]);
+        }
+        placed.push([ends[name], from, size]);
+        ends[name] += size;
+        samples[name] += size;
+        from += size;
+      }
+      if (!placed.length) continue;
+      // The other side may already be there.
+      const start = placed[0]![0];
+      const frames = Buffer.alloc((ends[name] - start) * 4);
+      readSync(file, frames, 0, frames.length, 44 + start * 4);
+      for (const [at, first, size] of placed)
+        for (let index = 0; index < size; index += 1)
+          frames.writeInt16LE(
+            pcm.readInt16LE((first + index) * 2),
+            (at - start + index) * 4 + channel * 2,
+          );
+      writeSync(file, frames, 0, frames.length, 44 + start * 4);
+    }
+    const length = Math.max(ends.caller, ends.assistant);
+    writeSync(file, wavHeader(length), 0, 44, 0);
+    const text = JSON.stringify({
+      partial: true,
+      sampleRate: RATE,
+      channels: SIDES,
+      approximateAudioStartMs: audioStartMs ?? null,
+      placedWithinMs: JITTER_MS,
+      frames: ends,
+      offsetFields: ["sample", "frame"],
+      offsets: moves,
+    });
+    writeFileSync(`${sidecar}.new`, `${text}\n`, { mode: 0o600 });
+    renameSync(`${sidecar}.new`, sidecar);
+  };
+  return {
+    /** Losing this copy must not cost the call, so it only stops. */
+    add(drained: Drained | null) {
+      if (!drained || failed) return;
+      try {
+        write(drained);
+      } catch {
+        failed = true;
+      }
+    },
+    get failed() {
+      return failed;
+    },
+    /** Once the whole recording is saved. */
+    remove() {
+      closeSync(file);
+      for (const path of [wav, sidecar]) rmSync(path, { force: true });
+    },
+  };
 }

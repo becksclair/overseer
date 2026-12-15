@@ -11,7 +11,7 @@
  * Usage: voice-desktop-harness --app </abs/Overseer.app> --partner </abs/scene.md>
  *          --fixture </abs/manifest.json> --keys <-|/abs/keys.json> --evidence </abs/new-folder>
  *          [--partner-name Joe] [--partner-voice vesper] [--max-s 720] [--sky-cua-client </abs/path>]
- *          [--live]
+ *          [--max-requests 140] [--max-usd <n>] [--live]
  *
  *        voice-desktop-harness --rehearse --app </abs/Overseer.app> --evidence </abs/new-folder>
  *          [--max-s 90]
@@ -25,21 +25,29 @@
  *   --keys      {"openai": "...", "fireworks": "fw_..."}, on stdin (-) or in an owner-only file.
  *   --max-s     longest call, up to 1200 seconds. The run also stops when nobody speaks for three
  *               minutes, or when the partner never asks for Computer Use.
+ *   --max-requests  stop at this many Brain requests, 140 at most.
+ *   --max-usd   stop at this upper estimate of the cost. Without it, cost never stops the run; the
+ *               estimate is in the report either way.
  *
  * Writes report.json, recording.wav (partner left, Kate right, as sent and received in the app,
  * from report.audioStartMs on, silent where nothing came), recording.m4a (both mixed),
  * recording-provider.wav (the provider's copy), capture-timing.json (when each buffer arrived),
- * desktop-trace.jsonl and a filtered daemon.log to the evidence folder.
+ * desktop-trace.jsonl, run.json (process IDs) and a filtered daemon.log to the evidence folder.
+ *
+ * SIGTERM, a limit or an error stops a live run: Computer Use off, both sessions closed, evidence
+ * saved, app ended, all within 60 seconds. Signal this process and not its group, wait 75 seconds,
+ * and only then kill it and the app. recording-partial.wav is kept up to date during the call and
+ * stays if recording.wav could not be saved. Exit 3 is a run stopped early with its recording and
+ * report saved, and 1 any other failure.
  *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
  *     scripts/voice-desktop-harness.ts --outfile dist/voice-desktop-harness
  */
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
-import { existsSync } from "node:fs";
+import { copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import {
   appendFile,
-  copyFile,
   mkdir,
   mkdtemp,
   readdir,
@@ -60,6 +68,7 @@ import {
   checkTones,
   clientCapture,
   DRAIN_CAPTURE,
+  partialRecording,
   START_CAPTURE,
   START_REHEARSAL,
   STOP_CAPTURE,
@@ -90,6 +99,16 @@ import {
   type PageEvent,
 } from "./voice-desktop-harness-evidence.ts";
 import {
+  budget,
+  endCall,
+  receiptsOf,
+  STOP_MS,
+  stopControl,
+  unconfirmed,
+  untilStopped,
+  WATCH_SESSIONS,
+} from "./voice-desktop-harness-stop.ts";
+import {
   analyzeRecording,
   attach,
   freePort,
@@ -104,6 +123,9 @@ const STARTUP_MS = 90_000;
 const SILENCE_MS = 180_000;
 /** The partner asks for one look first, so this leaves time for that. */
 const TURN_ON_MS = 180_000;
+/** A stopped run waits this long for the provider's recording, and leaves this much to finish in. */
+const PROVIDER_STOPPED_MS = 10_000;
+const PROVIDER_LEFT_MS = 28_000;
 
 /** Takes what happened since the last poll, so the app's bounded trace never drops any of it. */
 const POLL = `(() => ({
@@ -155,8 +177,8 @@ const centreOf = (selector: string) => `(() => {
   return target.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
 })()`;
 
-function output(command: string[], env?: Record<string, string>): string {
-  const result = Bun.spawnSync(command, { env, stderr: "ignore", timeout: 30_000 });
+function output(command: string[], env?: Record<string, string>, timeout = 30_000): string {
+  const result = Bun.spawnSync(command, { env, stderr: "ignore", timeout });
   // The command's own words can name windows or paths.
   if (!result.success) throw new Error(`${command[0]!.split("/").at(-1)} failed`);
   return result.stdout.toString().trim();
@@ -172,7 +194,10 @@ async function readKeys(source: string): Promise<Keys> {
   return parseKeys(await readFile(source, "utf8"));
 }
 
-async function pressComputerUse(page: Page, on: boolean): Promise<number> {
+async function pressComputerUse(
+  page: Pick<Page, "evaluate" | "click">,
+  on: boolean,
+): Promise<number> {
   type Button = { on: boolean; ready: boolean; x: number; y: number } | null;
   const button = await until("the Computer Use button", 10_000, async () => {
     const found = await page.evaluate<Button>(COMPUTER_USE);
@@ -240,22 +265,27 @@ const saveTiming = (capture: ReturnType<typeof clientCapture>, evidence: string)
     mode: 0o600,
   });
 
-/** Keeps the stereo recording and a mix of it, and returns when each side was heard. */
-async function saveRecording(
+/** Keeps the stereo recording before anything else is done with it. */
+async function saveStereo(report: Record<string, unknown>, stereo: Uint8Array, evidence: string) {
+  const recording = join(evidence, "recording.wav");
+  await writeFile(recording, stereo, { mode: 0o600 });
+  report.recordingStereo = recording;
+}
+
+/** Mixes the recording for listening, and returns when each side was heard. */
+async function analyzeStereo(
   report: Record<string, unknown>,
   stereo: Uint8Array,
   evidence: string,
   home: string,
+  mixMs?: number,
 ) {
-  const recording = join(evidence, "recording.wav");
-  await writeFile(recording, stereo, { mode: 0o600 });
-  report.recordingStereo = recording;
   const analysis = analyzeRecording(stereo);
   report.recordingAnalysis = analysis;
   const mono = join(home, "recording-mono.wav");
   const mixed = join(evidence, "recording.m4a");
   await writeFile(mono, mixToMono(stereo));
-  output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed]);
+  output(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac", mono, mixed], undefined, mixMs);
   report.recording = mixed;
   return analysis;
 }
@@ -282,6 +312,7 @@ async function rehearse() {
     audioStartMs: null,
     clockUncertaintyMs: null,
   };
+  const partial = partialRecording(evidence);
   const debugPort = await freePort();
   const app = Bun.spawn(appCommand(bundle, home, debugPort), {
     cwd: home,
@@ -300,7 +331,11 @@ async function rehearse() {
         : undefined,
     );
     const capture = clientCapture();
-    const drain = async () => capture.add(await page.evaluate<Drained | null>(DRAIN_CAPTURE));
+    const drain = async () => {
+      const drained = await page.evaluate<Drained | null>(DRAIN_CAPTURE);
+      capture.add(drained);
+      partial.add(drained);
+    };
     await page.evaluate(START_CAPTURE);
     await page.evaluate(START_REHEARSAL);
     const connectedAt = Date.now();
@@ -323,7 +358,8 @@ async function rehearse() {
     const heard = capture.finish(endedAt);
     reportCapture(report, heard);
     if (!heard.wav) throw new Error(heard.problem);
-    const analysis = await saveRecording(report, heard.wav, evidence, home);
+    await saveStereo(report, heard.wav, evidence);
+    const analysis = await analyzeStereo(report, heard.wav, evidence, home);
     if (heard.audioStartMs === null) throw new Error(heard.problem);
     const checked = checkTones(tones, heard.audioStartMs, analysis);
     report.tones = checked.tones;
@@ -339,10 +375,12 @@ async function rehearse() {
     if (app.exitCode === null) app.kill("SIGKILL");
     await app.exited;
   }
+  report.partialRecordingFailed = partial.failed;
   report.finishedAt = new Date().toISOString();
   await writeFile(join(evidence, "report.json"), `${JSON.stringify(report, null, 2)}\n`, {
     mode: 0o600,
   });
+  if (report.recordingStereo) partial.remove();
   await rm(home, { recursive: true, force: true });
   console.log(
     `REHEARSAL ${report.ok ? "PASSED" : "FAILED"}${report.error ? `: ${report.error}` : ""}`,
@@ -387,13 +425,21 @@ async function main() {
   const mark = (name: string, at = Date.now()) => void markers.push({ at, name });
   const events: PageEvent[] = [];
   const capture = clientCapture();
+  const partial = selected.live ? partialRecording(selected.evidence) : undefined;
   const partnerUsage: Array<Record<string, number>> = [];
   let phase = "preflight";
   let page: Page | undefined;
   let app: ReturnType<typeof Bun.spawn> | undefined;
   let logging: Promise<unknown> | undefined;
   let droppedLogLines = 0;
+  let decisions = 0;
   let failure: unknown;
+  let clientSaved = false;
+  let trace: string | undefined;
+  let spending: ReturnType<typeof budget> | undefined;
+  const started = { kate: false, partner: false };
+  let closed = receiptsOf(started);
+  const collectionErrors: string[] = [];
 
   const stopApp = async () => {
     if (!app) return;
@@ -403,26 +449,88 @@ async function main() {
     if (app.exitCode === null) app.kill("SIGKILL");
     await app.exited;
   };
-  const abandon = () => {
-    void stopApp()
-      .then(() => rm(home, { recursive: true, force: true }))
-      .finally(() => process.exit(1));
+  const keepTrace = () => {
+    report.desktopTrace = trace !== undefined && existsSync(trace);
+    if (report.desktopTrace) copyFileSync(trace!, join(selected.evidence, "desktop-trace.jsonl"));
   };
-  process.once("SIGINT", abandon);
-  process.once("SIGTERM", abandon);
-  // Whatever hangs, the call ends: killing the app fails every pending step below.
+  /** Written as soon as there is audio to go with it, and again with everything in it. */
+  const writeReport = (finished: boolean) => {
+    const results = outcomes.map(({ name, optional, check }) => ({
+      name,
+      optional,
+      firstSeenAt: firstSeen.get(name) ?? null,
+      ok: check(),
+    }));
+    const missed = results.filter(({ ok, optional }) => !ok && !optional);
+    if (finished && selected.live && failure === undefined && missed.length)
+      failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
+    Object.assign(report, {
+      markers,
+      voiceStartMs: events[0]?.at ?? null,
+      partnerCues: partner.receipts(),
+      voiceEvents: utterances(events),
+      deltaTimes: deltaTimes(events),
+      outcomes: results,
+      phase,
+      droppedLogLines,
+      finished,
+      ok: finished && failure === undefined && collectionErrors.length === 0,
+      finishedAt: new Date().toISOString(),
+    });
+    if (selected.live) {
+      report.sessions = closed;
+      report.budget = spending?.report(unconfirmed(closed).length) ?? null;
+      report.shutdown = stop.steps;
+      report.partialRecordingFailed = partial!.failed;
+    }
+    if (stop.reason) report.stop = { reason: stop.reason, at: stop.at };
+    if (collectionErrors.length) report.collectionErrors = collectionErrors;
+    if (failure !== undefined)
+      report.error = redact(
+        failure instanceof Error ? failure.message : "The run failed",
+        keys,
+      ).slice(0, 500);
+    const path = join(selected.evidence, "report.json");
+    const text = redact(JSON.stringify(report, null, 2), keys);
+    writeFileSync(`${path}.new`, `${text}\n`, { mode: 0o600 });
+    renameSync(`${path}.new`, path);
+  };
+  const exitCode = () =>
+    report.ok ? 0 : stop.reason && stop.reason !== "error" && clientSaved ? 3 : 1;
+
+  const stop = stopControl(() => {
+    // Out of time. The daemon hangs up by itself once the app is gone.
+    app?.kill("SIGKILL");
+    failure ??= new Error("The run was stopped");
+    collectionErrors.push("deadline");
+    let code = 1;
+    for (const last of [
+      keepTrace,
+      () => {
+        writeReport(false);
+        code = exitCode();
+      },
+      () => rmSync(home, { recursive: true, force: true }),
+    ])
+      try {
+        last();
+      } catch {
+        // Whatever else can be kept still is.
+      }
+    process.exit(code);
+  });
+  const signalled = () => stop.request("signal");
+  process.on("SIGINT", signalled);
+  process.on("SIGTERM", signalled);
   const wall = setTimeout(
-    () => {
-      failure ??= new Error("The run reached its wall limit");
-      app?.kill("SIGKILL");
-    },
+    () => stop.request("wall-limit"),
     STARTUP_MS + (selected.maxSeconds + 30) * 1_000,
   );
 
   try {
     for (const path of [daemonDirectory, recordings, temporary]) await mkdir(path, { mode: 0o700 });
     const traceDirectory = await mkdtemp(join(temporary, "overseer-desktop-eval-"));
-    const trace = join(traceDirectory, "trace.jsonl");
+    trace = join(traceDirectory, "trace.jsonl");
 
     // The app finds sky-cua in its home, and this home is new.
     const client = join(home, ".local/bin/sky-cua-client");
@@ -452,6 +560,8 @@ async function main() {
 
     if (selected.live) {
       phase = "launch";
+      stop.check();
+      spending = budget({ trace, ledger: database }, selected.limits);
       await writeFile(keyFile, keys.fireworks, { mode: 0o600 });
       const [controlPort, debugPort] = [await freePort(), await freePort()];
       app = Bun.spawn(appCommand(selected.app, home, debugPort), {
@@ -477,6 +587,8 @@ async function main() {
       });
       const keepLog = async (stream: ReadableStream<Uint8Array>) => {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
+          // One such line for each turn judged: the only Decisions requests that can be counted.
+          if (line.startsWith("Register after user turn ")) decisions += 1;
           const safe = safeLogLine(line, keys);
           if (safe === undefined) droppedLogLines += 1;
           else await appendFile(logPath, `${safe}\n`, { mode: 0o600 });
@@ -487,43 +599,26 @@ async function main() {
         keepLog(app.stderr as ReadableStream<Uint8Array>),
       ]);
 
-      page = await attach(debugPort);
-      const current = page;
-      const clickOn = async (selector: string) => {
-        const point = await until(
-          `${selector} to be clickable`,
-          30_000,
-          async () =>
-            (await current.evaluate<{ x: number; y: number } | null>(centreOf(selector))) ??
-            undefined,
-        );
-        await current.click(point.x, point.y);
-      };
-      // Before the call, so a page that cannot record stops the run while it is still free.
-      await until("the start button", 30_000, async () =>
-        (await current.evaluate<unknown>(centreOf("#start-session"))) ? true : undefined,
+      await writeFile(
+        join(selected.evidence, "run.json"),
+        `${JSON.stringify({ harnessPid: process.pid, appPid: app.pid, limits: selected.limits })}\n`,
+        { mode: 0o600 },
       );
-      await current.evaluate(START_CAPTURE);
-      await clickOn("#start-session");
 
-      phase = "connect";
-      await until("the call to connect", 30_000, async () =>
-        (await current.evaluate<boolean>(
-          `["listening", "speaking"].includes(document.querySelector("#activity-label")?.textContent) && Boolean(window.overseerSyntheticMic?.heard)`,
-        ))
-          ? true
-          : undefined,
-      );
-      mark("call.connected");
       const cues = cueListener();
+      let connectedAt: number | undefined;
+      let joinedAt: number | undefined;
       let startedAt = Date.now();
       let lastWordAt = startedAt;
+      /** Reads the page whatever the run is doing: what it takes from there is nowhere else. */
       const poll = async () => {
-        const now = await current.evaluate<{
+        const now = await page!.evaluate<{
           events: PageEvent[];
           capture: Drained | null;
           activity: string;
         }>(POLL);
+        capture.add(now.capture);
+        partial!.add(now.capture);
         for (const event of now.events) {
           const usage = usageNumbers(event.usage);
           if (event.type.startsWith("partner.") && Object.keys(usage).length)
@@ -533,7 +628,6 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
-        capture.add(now.capture);
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -541,43 +635,82 @@ async function main() {
           }
         return now;
       };
-      /** Polls until the partner says `cue`, within the call's limits. */
-      const heard = async (cue: string, limitMs = Infinity) => {
-        for (;;) {
-          const { activity, events: drained } = await poll();
-          const now = Date.now();
-          // Only the synthetic caller sees these prompts. Kate gets the caller's voice.
-          const prompt = partner.advance(
-            now - startedAt,
-            drained.flatMap((event) =>
-              event.type === "partner.session.output_transcript.delta" && event.transcript
-                ? [{ atMs: Math.max(0, event.at - startedAt), text: event.transcript }]
-                : [],
-            ),
-          );
-          if (cues.said(cue)) return;
-          if (events.some((event) => event.type === "overseer.farewell.ended"))
-            throw new Error(`She ended the call before the partner said "${cue}"`);
-          if (activity === "Ready") throw new Error("The call dropped");
-          if (now - startedAt > selected.maxSeconds * 1_000)
-            throw new Error(`The call reached --max-s before the partner said "${cue}"`);
-          if (now - startedAt > limitMs) throw new Error(`The partner never said "${cue}"`);
-          if (now - lastWordAt > SILENCE_MS) throw new Error("Nobody spoke for three minutes");
-          if (prompt) {
-            const message = JSON.stringify(partnerCueEvent(prompt));
-            const sent = await current.evaluate<boolean>(`(() => {
-              const caller = window.__partnerEvents;
-              if (caller?.readyState !== "open") return false;
-              caller.send(${JSON.stringify(message)});
-              return true;
-            })()`);
-            if (!sent) throw new Error("The partner's voice channel is not open");
-          }
-          await Bun.sleep(250);
-        }
-      };
+      let turnedOn = false;
+      let turningOff: Promise<void> | undefined;
+      /** Pressed once only: a second press would turn it on again. */
+      const turnOff = () =>
+        (turningOff ??= pressComputerUse(page!, false).then((at) => mark("computer-use.off", at)));
+      let joining: Promise<void> | undefined;
 
-      try {
+      const converse = async () => {
+        page = await attach(debugPort);
+        const current = untilStopped(page, stop);
+        const clickOn = async (selector: string) => {
+          const point = await until(
+            `${selector} to be clickable`,
+            30_000,
+            async () =>
+              (await current.evaluate<{ x: number; y: number } | null>(centreOf(selector))) ??
+              undefined,
+          );
+          await current.click(point.x, point.y);
+        };
+        // Before the call, so a page that cannot record stops the run while it is still free.
+        await until("the start button", 30_000, async () =>
+          (await current.evaluate<unknown>(centreOf("#start-session"))) ? true : undefined,
+        );
+        await current.evaluate(START_CAPTURE);
+        await current.evaluate(WATCH_SESSIONS);
+        started.kate = true;
+        await clickOn("#start-session");
+
+        phase = "connect";
+        await until("the call to connect", 30_000, async () =>
+          (await current.evaluate<boolean>(
+            `["listening", "speaking"].includes(document.querySelector("#activity-label")?.textContent) && Boolean(window.overseerSyntheticMic?.heard)`,
+          ))
+            ? true
+            : undefined,
+        );
+        connectedAt = Date.now();
+        mark("call.connected", connectedAt);
+        /** Polls until the partner says `cue`, within the call's limits. */
+        const heard = async (cue: string, limitMs = Infinity) => {
+          for (;;) {
+            stop.check();
+            const { activity, events: drained } = await poll();
+            const now = Date.now();
+            // Only the synthetic caller sees these prompts. Kate gets the caller's voice.
+            const prompt = partner.advance(
+              now - startedAt,
+              drained.flatMap((event) =>
+                event.type === "partner.session.output_transcript.delta" && event.transcript
+                  ? [{ atMs: Math.max(0, event.at - startedAt), text: event.transcript }]
+                  : [],
+              ),
+            );
+            if (cues.said(cue)) return;
+            if (events.some((event) => event.type === "overseer.farewell.ended"))
+              throw new Error(`She ended the call before the partner said "${cue}"`);
+            if (activity === "Ready") throw new Error("The call dropped");
+            if (now - startedAt > selected.maxSeconds * 1_000)
+              throw new Error(`The call reached --max-s before the partner said "${cue}"`);
+            if (now - startedAt > limitMs) throw new Error(`The partner never said "${cue}"`);
+            if (now - lastWordAt > SILENCE_MS) throw new Error("Nobody spoke for three minutes");
+            if (prompt) {
+              const message = JSON.stringify(partnerCueEvent(prompt));
+              const sent = await current.evaluate<boolean>(`(() => {
+                const caller = window.__partnerEvents;
+                if (caller?.readyState !== "open") return false;
+                caller.send(${JSON.stringify(message)});
+                return true;
+              })()`);
+              if (!sent) throw new Error("The partner's voice channel is not open");
+            }
+            await Bun.sleep(250);
+          }
+        };
+
         if (
           await current.evaluate<boolean>(
             `document.querySelector("#chat-drawer")?.dataset.open !== "true"`,
@@ -590,65 +723,116 @@ async function main() {
             ? true
             : undefined,
         );
-        await startPartner(
-          current,
+        stop.check();
+        started.partner = true;
+        joinedAt = Date.now();
+        // On the plain page: a session already asked for has to be joined before it can be closed.
+        joining = startPartner(
+          page,
           { brief, voice: selected.partnerVoice, name: selected.partnerName },
           keys.openai,
-        );
+        ).catch((error: unknown) => {
+          // The provider's answer can name the session.
+          const status = /HTTP \d{3}/u.exec(error instanceof Error ? error.message : "")?.[0];
+          throw new Error(`The partner could not join${status ? `: ${status}` : ""}`);
+        });
+        await joining;
+        stop.check();
         mark("partner.joined");
         startedAt = lastWordAt = Date.now();
 
         phase = "computer-use.off.read";
         await heard(CUES.on, TURN_ON_MS);
+        turnedOn = true;
         mark("computer-use.on", await pressComputerUse(current, true));
         phase = "computer-use.on";
         await heard(CUES.off);
-        mark("computer-use.off", await pressComputerUse(current, false));
+        await turnOff();
         phase = "goodbye";
         await heard(CUES.end);
         // Give the final phrase time to finish and keep the call open for Kate’s goodbye.
         await Bun.sleep(6_000);
         partner.advance(Date.now() - startedAt);
+      };
+
+      // On its own timer, so a page that hangs cannot hold up the limits.
+      const watching = setInterval(() => {
+        const now = Date.now();
+        const since = (at: number | undefined) => (at === undefined ? 0 : now - at);
+        const over = spending!.check(now, {
+          voiceMs: since(connectedAt) + since(joinedAt),
+          decisions,
+          working: turnedOn,
+        });
+        if (over) stop.request(over);
+      }, 250);
+      const talking = converse();
+      talking.catch(() => undefined);
+      try {
+        await Promise.race([talking, stop.stopped]);
+        phase = "hang-up";
       } catch (error) {
         failure ??= error;
-        // Stop any desktop work first. This throws when the button is already off; a hang-up and
-        // the app's exit follow either way.
-        await pressComputerUse(current, false)
-          .then((at) => mark("computer-use.off", at))
-          .catch(() => undefined);
+        stop.request("error");
       }
 
-      if (failure === undefined) phase = "hang-up";
-      // The partner's final bill arrives as its session closes.
-      await current.evaluate(
-        `window.__partnerEvents?.readyState === "open" && window.__partnerEvents.send('{"type":"session.close"}')`,
-      );
-      await Bun.sleep(2_000);
-      await poll();
-      await current.evaluate(`window.__partner?.close()`);
-      const hungUp = await current.evaluate<boolean>(HANG_UP);
-      const farewell = events.findLast(({ type }) => type === "overseer.farewell.ended");
-      mark("call.ended", hungUp ? undefined : farewell?.at);
-      report.endedBy = hungUp ? "driver" : farewell ? "farewell" : "app";
-      try {
-        await until("the call to end", 20_000, async () => {
-          await poll();
-          return (await current.evaluate<boolean>(CALL_OVER)) ? true : undefined;
+      if (page && started.kate) {
+        const current = page;
+        if (joining) await stop.step("partner-joined", 5_000, () => joining!);
+        let hungUpAt: number | undefined;
+        let over = false;
+        closed = await endCall(stop, current, started, {
+          off: turnedOn
+            ? async () => {
+                if (!turningOff)
+                  await until("Computer Use to be on", 2_000, async () =>
+                    (await current.evaluate<{ on: boolean } | null>(COMPUTER_USE))?.on
+                      ? true
+                      : undefined,
+                  );
+                await turnOff();
+              }
+            : undefined,
+          hangUp: async () => {
+            // Whatever the provider made of the close, the partner is heard no more.
+            await current.evaluate(`window.__partner?.close()`);
+            const up = await current.evaluate<boolean>(HANG_UP);
+            if (up) hungUpAt = Date.now();
+            await until("the call to end", 20_000, async () => {
+              await poll();
+              return (await current.evaluate<boolean>(CALL_OVER)) ? true : undefined;
+            });
+            over = true;
+          },
+          finishCapture: async () => {
+            await current.evaluate(STOP_CAPTURE);
+            await poll();
+          },
         });
-      } finally {
-        await current.evaluate(STOP_CAPTURE);
-        await poll();
+        const farewell = events.findLast(({ type }) => type === "overseer.farewell.ended");
+        // A session that closed when asked went quiet before the app hung up.
+        const closedAt = closed.kate.closedAt === null ? null : closed.kate.sentAt;
+        mark("call.ended", closedAt ?? hungUpAt ?? farewell?.at);
+        report.endedBy =
+          closedAt !== null || hungUpAt !== undefined
+            ? "driver"
+            : farewell
+              ? "farewell"
+              : over
+                ? "app"
+                : "unknown";
       }
+      clearInterval(watching);
       if (failure === undefined) phase = "collect";
     }
   } catch (error) {
     failure ??= error;
+    stop.request("error");
   }
 
-  // Every step from here has its own limit, and the recording needs the app for a little longer.
+  // Every step from here has its own limit, and a stop has one for them all.
   clearTimeout(wall);
 
-  const collectionErrors: string[] = [];
   const collect = async (what: string, work: () => Promise<void> | void) => {
     try {
       await work();
@@ -658,10 +842,31 @@ async function main() {
     }
   };
   if (app) {
-    let providerCopy: Buffer | undefined;
+    let stereo: Uint8Array | undefined;
+    await collect("recording", async () => {
+      await saveTiming(capture, selected.evidence);
+      const heard = capture.finish(markers.find(({ name }) => name === "call.ended")?.at);
+      reportCapture(report, heard);
+      if (!heard.wav) return;
+      stereo = heard.wav;
+      await saveStereo(report, stereo, selected.evidence);
+      report.recordingSource = "client";
+      clientSaved = true;
+    });
+    await collect("trace", keepTrace);
+    // All that cannot be had again is on disk after this.
+    await collect("report", () => writeReport(false));
+
     if (markers.some(({ name }) => name === "call.connected") && app.exitCode === null)
       await collect("provider-recording", async () => {
+        const from = Date.now();
         const path = await until("the call recording", 90_000, async () => {
+          // The daemon is fetching it anyway. A stopped run waits for it only a little.
+          if (
+            stop.at !== undefined &&
+            (Date.now() - from > PROVIDER_STOPPED_MS || stop.within(0, STOP_MS) < PROVIDER_LEFT_MS)
+          )
+            return null;
           const name = (await readdir(recordings)).find((file) => file.endsWith(".wav"));
           if (!name) return undefined;
           // The daemon writes it in one go, so a size that holds still is a whole file.
@@ -669,39 +874,25 @@ async function main() {
           await Bun.sleep(500);
           const settled = size > 44 && (await stat(join(recordings, name))).size === size;
           return settled ? join(recordings, name) : undefined;
-        }).catch(() => undefined);
-        if (path) providerCopy = await readFile(path);
+        }).catch(() => null);
+        if (!path) return;
+        const copy = await readFile(path);
+        if (stereo) {
+          await writeFile(join(selected.evidence, "recording-provider.wav"), copy, { mode: 0o600 });
+          return;
+        }
+        // It has the voices but not when they were heard, so it has no start time.
+        stereo = copy;
+        await saveStereo(report, copy, selected.evidence);
+        report.recordingSource = "provider";
       });
-    await collect("recording", async () => {
-      await saveTiming(capture, selected.evidence);
-      const heard = capture.finish(markers.find(({ name }) => name === "call.ended")?.at);
-      reportCapture(report, heard);
-      // The provider's copy has the voices but not when they were heard, so it has no start time.
-      const stereo = heard.wav ?? providerCopy;
-      if (heard.wav && providerCopy)
-        await writeFile(join(selected.evidence, "recording-provider.wav"), providerCopy, {
-          mode: 0o600,
-        });
-      if (!stereo) {
-        report.recordingError = "No recording was captured, and none arrived within 90 seconds";
-        return;
-      }
-      report.recordingSource = heard.wav ? "client" : "provider";
-      await saveRecording(report, stereo, selected.evidence, home);
-    });
+    if (!stereo)
+      report.recordingError = "No recording was captured, and none arrived from the provider";
     page?.close();
     await stopApp();
     // Ends once the daemon, which shares the app's output, has exited too.
-    await Promise.race([logging, Bun.sleep(8_000)]);
-    await collect("trace", async () => {
-      const directory = (await readdir(temporary)).find((name) =>
-        name.startsWith("overseer-desktop-eval-"),
-      );
-      const trace = join(temporary, directory!, "trace.jsonl");
-      report.desktopTrace = existsSync(trace);
-      if (report.desktopTrace)
-        await copyFile(trace, join(selected.evidence, "desktop-trace.jsonl"));
-    });
+    await Promise.race([logging, Bun.sleep(stop.within(8_000, 3_000))]);
+    await collect("trace", keepTrace);
     let brainUsage: ReturnType<typeof ledgerEvidence>["brainUsage"] = null;
     await collect("ledger", () => {
       const { operators, events: taskEvents, ...used } = ledgerEvidence(database);
@@ -725,49 +916,34 @@ async function main() {
     await collect("usage", async () => {
       const log = existsSync(logPath) ? await readFile(logPath, "utf8") : "";
       report.usage = {
-        kate: liveUsage(log),
-        partner: partnerUsage.at(-1) ?? null,
+        kate: closed.kate.usage ?? liveUsage(log),
+        partner: closed.partner.usage ?? partnerUsage.at(-1) ?? null,
         brain: brainUsage,
         // Billed, but nothing the app exposes reports it.
         notMetered: ["OpenAI Decisions requests"],
       };
     });
+    if (stereo)
+      await collect("recording-analysis", async () => {
+        // It blocks, so it must leave the deadline enough time to be kept.
+        const mixMs = Math.max(1, stop.within(30_000, 10_000));
+        await analyzeStereo(report, stereo!, selected.evidence, home, mixMs);
+      });
   }
 
-  report.markers = markers;
-  report.voiceStartMs = events[0]?.at ?? null;
-  report.partnerCues = partner.receipts();
-  report.voiceEvents = utterances(events);
-  report.deltaTimes = deltaTimes(events);
-  const results = outcomes.map(({ name, optional, check }) => ({
-    name,
-    optional,
-    firstSeenAt: firstSeen.get(name) ?? null,
-    ok: check(),
-  }));
-  report.outcomes = results;
-  const missed = results.filter(({ ok, optional }) => !ok && !optional);
-  if (selected.live && failure === undefined && missed.length)
-    failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
-  report.phase = phase;
-  report.droppedLogLines = droppedLogLines;
-  if (collectionErrors.length) report.collectionErrors = collectionErrors;
-  if (failure !== undefined)
-    report.error = redact(
-      failure instanceof Error ? failure.message : "The run failed",
-      keys,
-    ).slice(0, 500);
-  report.ok = failure === undefined && collectionErrors.length === 0;
-  report.finishedAt = new Date().toISOString();
-  const text = redact(JSON.stringify(report, null, 2), keys);
-  await writeFile(join(selected.evidence, "report.json"), `${text}\n`, { mode: 0o600 });
+  if (stop.reason) failure ??= new Error(`The run was stopped: ${stop.reason}`);
+  if (partial && !clientSaved) report.recordingPartial = "recording-partial.wav";
+  writeReport(true);
+  if (clientSaved) partial?.remove();
   await rm(home, { recursive: true, force: true });
 
   console.log(
     `${report.ok ? "PASSED" : "FAILED"} (${phase})${report.error ? `: ${report.error}` : ""}`,
   );
+  for (const name of unconfirmed(closed))
+    console.log(`The provider did not confirm that the ${name} session closed`);
   console.log(`Evidence: ${selected.evidence}`);
-  process.exit(report.ok ? 0 : 1);
+  process.exit(exitCode());
 }
 
 if (import.meta.main)

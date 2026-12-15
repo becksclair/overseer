@@ -1,6 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +20,7 @@ import {
   fillScene,
   holdsImage,
   ledgerEvidence,
+  ledgerSpend,
   liveUsage,
   outcomeChecks,
   parseFixture,
@@ -25,6 +35,7 @@ import {
 import {
   checkTones,
   clientCapture,
+  partialRecording,
   type Drained,
   type Tone,
 } from "./voice-desktop-harness-capture.ts";
@@ -228,6 +239,10 @@ const dropped =
 
 const sides = (result: ReturnType<typeof finish>) =>
   result.diagnostics.sides as Record<"caller" | "assistant", Record<string, unknown>>;
+
+const samplesOf = ({ pcm }: Drained["caller"]) => [
+  ...new Int16Array(new Uint8Array(Buffer.from(pcm, "base64")).buffer),
+];
 
 describe("the recording made in the page", () => {
   const wall = 1_800_000_000_000;
@@ -528,6 +543,67 @@ describe("the recording made in the page", () => {
     expect(JSON.stringify(kept)).not.toContain(drained().caller.pcm.slice(0, 40));
   });
 
+  test("is on disk after every drain, with each voice in its place and nothing dropped", () => {
+    const folder = mkdtempSync(join(directory, "partial-"));
+    const partial = partialRecording(folder);
+    const whole = drained({
+      // Late by less than a move, then held up for 200 ms.
+      assistant: side(2_500, 4_000, (at) => at + (at >= 3_000 ? 200 : at % 50 ? 0 : 20)),
+    });
+    const piece = (from: number, to: number): Drained => {
+      const cut = (each: Side): Side => ({
+        ...each,
+        buffers: each.buffers.slice(from, to),
+        pcm: Buffer.from(each.pcm, "base64")
+          .subarray(from * 320, to * 320)
+          .toString("base64"),
+      });
+      return { ...whole, caller: cut(whole.caller), assistant: cut(whole.assistant), endAt: null };
+    };
+    const read = () => {
+      const wav = readFileSync(join(folder, "recording-partial.wav"));
+      const offsets = JSON.parse(readFileSync(join(folder, "recording-partial.json"), "utf8"));
+      expect(wav.length).toBe(44 + wav.readUInt32LE(40));
+      return { wav, offsets };
+    };
+    partial.add(piece(0, 200));
+    expect(read().wav.length).toBe(44 + 2_000 * 16 * 4);
+    partial.add(null);
+    partial.add(piece(200, 600));
+    const { wav, offsets } = read();
+    expect(partial.failed).toBeFalse();
+    const { user, assistant } = analyzeRecording(wav);
+    expect(Math.abs(user[0]!.startMs - 1_000)).toBeLessThanOrEqual(60);
+    expect(Math.abs(assistant[0]!.startMs - 2_500)).toBeLessThanOrEqual(60);
+    expect(Math.abs(assistant.at(-1)!.endMs - 4_200)).toBeLessThanOrEqual(60);
+    expect(offsets).toMatchObject({
+      partial: true,
+      approximateAudioStartMs: wall,
+      offsets: { caller: [], assistant: [[48_000, 51_200]] },
+    });
+    // Every sample, in order, on both sides.
+    const channel = (at: number, from: number, size: number) =>
+      Array.from({ length: size }, (_, index) => wav.readInt16LE(44 + (from + index) * 4 + at * 2));
+    expect(channel(0, 0, 96_000)).toEqual(samplesOf(whole.caller));
+    expect([...channel(1, 0, 48_000), ...channel(1, 51_200, 48_000)]).toEqual(
+      samplesOf(whole.assistant),
+    );
+    for (const name of ["recording-partial.wav", "recording-partial.json"])
+      expect(statSync(join(folder, name)).mode & 0o777).toBe(0o600);
+    expect(() => partialRecording(folder)).toThrow();
+    partial.remove();
+    expect(readdirSync(folder)).toEqual([]);
+  });
+
+  test("a partial copy that cannot be written costs nothing else", () => {
+    const partial = partialRecording(mkdtempSync(join(directory, "partial-")));
+    const far = side(1_000, 2_000);
+    far.buffers[300]![0] = 1e12;
+    partial.add(drained({ caller: far }));
+    expect(partial.failed).toBeTrue();
+    partial.add(drained());
+  });
+
   test("says when the page itself stalled", () => {
     const stalled = drained();
     stalled.clock.splice(10, 3);
@@ -648,6 +724,9 @@ describe("what is kept", () => {
     expect(redact(`a ${keys.openai} b ${keys.fireworks} c fw_another-key-here`, keys)).toBe(
       "a [key] b [key] c [key]",
     );
+    expect(redact("HTTP 400 for sess_68f0a1b2c3d4e5 in voice_session_events", keys)).toBe(
+      "HTTP 400 for [id] in voice_session_events",
+    );
     expect(usageNumbers({ seconds: 4, note: "words", bad: Number.NaN })).toEqual({ seconds: 4 });
   });
 
@@ -680,6 +759,7 @@ describe("what is kept", () => {
       { driver: "brain", provider: "fireworks", model: "model", variant: "high" },
     ]);
     expect(evidence.brainUsage).toEqual({ requests: 2, input: 200, output: 40, cacheRead: 10 });
+    expect(ledgerSpend(path)).toEqual({ requests: 2, unpriced: 0, input: 210, output: 40 });
     expect(evidence.events).toEqual([
       { sequence: 1, type: "TaskAccepted", createdAt: "2026-12-15", taskId: "task" },
     ]);
