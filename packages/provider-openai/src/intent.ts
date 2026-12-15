@@ -11,8 +11,10 @@ export type TurnIntent =
   | "delegate"
   /** Asks the assistant to inspect or read what is visible or highlighted on her screen. */
   | "visual"
-  /** Direct request to operate the Mac UI, including a correction to that work. */
+  /** Direct request to operate the Mac UI independently of any running goal. */
   | "desktop"
+  /** Corrects the current Mac goal or requests an action that depends on it. */
+  | "desktop_followup"
   /** A progress question requires no new action or inspection. */
   | "status"
   /** Explicitly keep the same held task unchanged. Never a new request. */
@@ -260,6 +262,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       !desktopActive &&
       (activeTask !== undefined || waitingTask?.state === "offered");
     const unclearTarget = ordinaryContext ? "desktop_unclear" : "unsure";
+    const canFollowUp = desktopMode === "on" && desktopActive && desktopReference;
     if (desktopMode) {
       // The same scope decision applies whether or not Live supplied a commentary ID.
       choices = choices.filter(
@@ -281,8 +284,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         },
         {
           value: "desktop",
-          description:
-            desktopActive && desktopHeld
+          description: canFollowUp
+            ? "An independent Mac operation with its own goal. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. No correction or dependence on the previous work."
+            : desktopActive && desktopHeld
               ? "A different Mac operation or a change to the goal, destination or target. Includes changing what to open or navigate to before inspection. Excludes continuing the original goal unchanged."
               : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. If interaction is requested before inspection, the request as a whole is desktop.",
         },
@@ -298,6 +302,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
             "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, local file management, drawing and screen inspection.",
         },
       );
+      if (canFollowUp)
+        choices.push({
+          value: "desktop_followup",
+          description:
+            "Corrects a detail of the current Mac task, such as a target, destination, color or quantity, or requests a further operation on its object or result. Includes a replacement detail alone. Excludes progress questions and continuing unchanged.",
+        });
       if (ordinaryContext)
         choices.push({
           value: "desktop_unclear",
@@ -372,7 +382,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     desktopReference
                       ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
                       : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
-                    "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
+                    canFollowUp
+                      ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
+                      : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
                     ordinaryContext
                       ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
@@ -391,7 +403,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
                 {
                   role: "developer" as const,
-                  text: "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
+                  text: canFollowUp
+                    ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
+                    : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
                 },
                 ...dialogue.slice(-1),
               ]

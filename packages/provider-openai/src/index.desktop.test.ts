@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   createDecisionsClassifier,
+  MAX_STEER_INSTRUCTION_CHARS,
   OpenAiLiveGateway,
   type DesktopRouteReason,
   type TurnClassifier,
@@ -256,8 +257,22 @@ test("voice scope follows the selected route across scores, without changing its
   for (const [words, choice, confidence, expected, goal] of [
     ["Count the visible items on my desktop.", "visual", 0.6, "visual"],
     ["See if my PR went green, will you?", "other_work", 0.5, "delegate"],
-    ["No, make those the purple cards instead.", "desktop", 0.65, "desktop", board],
-    ["Use the drafts directory this time around.", "desktop", 0.7, "desktop", prior],
+    [
+      "No, make those the purple cards instead.",
+      "desktop_followup",
+      0.65,
+      "desktop_followup",
+      board,
+    ],
+    [
+      "Use the drafts directory this time around.",
+      "desktop_followup",
+      0.7,
+      "desktop_followup",
+      prior,
+    ],
+    ["Open a new score in MuseScore.", "desktop", 0.2, "desktop", prior],
+    ["Use the other one.", "desktop_followup", 1, "unsure"],
     [
       "Complete the original orchard.txt move as planned with no changes at all.",
       "resume",
@@ -379,7 +394,7 @@ test("onset holds before words, unrelated speech resumes, correction supersedes 
   f.gateway.desktopSpeechEnded(session);
   await Bun.sleep(45);
   expect(f.phases.at(-1)?.phase).toBe("resume");
-  f.state.intent = "desktop";
+  f.state.intent = "desktop_followup";
   f.speak("No, the other one", "b");
   await Bun.sleep(30);
   expect(f.actions).toHaveLength(2);
@@ -669,6 +684,7 @@ test("a correction starts once without waiting for a late Live ID", async () => 
   await Bun.sleep(30);
   f.state.activeTask = finderMove;
   const correction = "Actually, I meant Ready, not Archive. Leave everything else alone.";
+  f.state.intent = "desktop_followup";
   f.speak(correction);
   await Bun.sleep(30);
   expect(f.actions).toHaveLength(2);
@@ -755,11 +771,27 @@ test("revocation during a correction verdict fences the action and late ID", asy
   await Bun.sleep(30);
   f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
   f.delegate("revoked");
-  verdict.resolve("desktop");
+  verdict.resolve("desktop_followup");
   await Bun.sleep(50);
   expect(f.actions.map((a) => a.question)).toEqual([finderMove]);
   expect(f.work).toEqual([]);
   expect(f.phases.at(-1)?.phase).toBe("cancel");
+
+  f.state.epoch++;
+  f.state.activeTask = undefined;
+  f.state.intent = "desktop_followup";
+  f.speak("Give it a blue tag.", "orphan");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.desktopReference).toBe(false);
+  expect(f.routes.at(-1)).toBe("uncertain");
+  expect(f.actions).toHaveLength(1);
+  f.state.intent = "desktop";
+  f.speak(drawing, "renewed");
+  await Bun.sleep(30);
+  expect(f.actions[1]?.question).toBe(drawing);
+  expect(f.actions[1]?.desktopReferences).toBeUndefined();
+  expect(f.actions[1]?.connectionEpoch).toBe(f.state.epoch);
+  expect(f.work).toEqual([]);
 });
 
 test("a withdrawal in the same spoken turn never starts the move or dispatches ordinary work", async () => {
@@ -787,7 +819,7 @@ test("Joe's two acknowledgments keep the move available for a delegated correcti
   }
   expect(f.result(f.actions[0]!, "Still in Inbox", true)).toBe(true);
   const correction = "Okay. Actually move it to Ready, not Archive, leave everything else alone";
-  f.state.intent = "desktop";
+  f.state.intent = "desktop_followup";
   f.speak(correction, "correction");
   await Bun.sleep(30);
   expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([finderMove, correction]);
@@ -963,10 +995,13 @@ test("the desktop judge distinguishes corrections and reopen requests from unres
   expect(prompts[0]).toContain(reopenDrawing);
   expect(prompts[0]).toContain("earlier requests only to resolve references");
   expect(prompts[0]).toContain("the caller only supplies the replacement");
+  expect(prompts[0]).toContain("desktop_followup");
+  expect(prompts[0]).toContain("independent Mac operation");
   // Classify the actual requests. The instructions must not contain lines from the test script.
   expect(prompts[0]).not.toContain("leave everything else alone");
   await judge(f.judged[0]!);
   expect(prompts[1]).toContain("no earlier desktop request");
+  expect(prompts[1]).not.toContain("desktop_followup");
   expect(prompts[1]).not.toContain(reopenDrawing);
 });
 
@@ -1428,12 +1463,13 @@ test("an unresolved change holds the same goal through conversation, status and 
   expect(f.sent.at(-1)?.content).toContain("paused");
   expect(f.phases.some((e) => e.phase === "resume" || e.phase === "cancel")).toBe(false);
   expect(f.result(old, "Must stay held")).toBe(false);
-  f.state.intent = "desktop";
+  f.state.intent = "desktop_followup";
   const change = "Use the Receipts folder instead of Projects.";
   f.speak(change, "change");
   await Bun.sleep(30);
   expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([goal, change]);
   expect(f.actions.map((a) => a.question)).toEqual([goal, change]);
+  expect(f.actions[1]?.desktopReferences).toEqual([goal]);
   expect(f.work).toEqual([]);
   expect(f.turns).toEqual([]);
   expect(JSON.stringify(f.sent)).not.toContain("Must stay held");
@@ -1492,15 +1528,93 @@ test("a revoked clarification cannot retain a pending final or target", async ()
   expect(f.work).toEqual([]);
 });
 
-test("only same-run owner words survive multiple corrections and no terminal chain is forwarded", async () => {
+test("a dependent request holds if its referent cannot fit, but a fresh goal can replace it", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
+  f.speak("Type this into a new document: " + "x".repeat(MAX_STEER_INSTRUCTION_CHARS));
+  await Bun.sleep(30);
+  f.state.intent = "desktop_followup";
+  f.speak("Set that in italics.");
+  await Bun.sleep(30);
+  expect(f.routes.at(-1)).toBe("uncertain");
+  expect(f.actions).toHaveLength(1);
+  f.state.intent = "desktop";
+  f.speak("Tile the observatory windows side by side.");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.desktopHeld).toBe(true);
+  expect(f.actions).toHaveLength(2);
+  expect(f.actions[1]?.desktopReferences).toBeUndefined();
+});
+
+test.each(["with", "without"])(
+  "an independent drawing excludes the active file move and its correction %s a native ID",
+  async (native) => {
+    const f = await fixture();
+    const move = "Move sample.txt from Inbox to Archive";
+    const correction = "Use Ready instead";
+    const sketch = "Next, draw two boxes and an arrow in Excalidraw";
+    const exportIt = "Give me a vector copy of that in the proofs directory.";
+
+    let choice: string;
+    let votes = 0;
+    f.state.classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_input, _init) => {
+        votes++;
+        return Response.json({ answers: [{ choice, confidence: 0.1 }] });
+      }) as typeof fetch,
+    });
+    const say = async (text: string, verdict: string) => {
+      choice = verdict;
+      f.speak(text, native === "with" ? "turn_" + votes : undefined);
+      await Bun.sleep(35);
+    };
+
+    await say(move, "desktop");
+    f.state.activeTask = move;
+    await say(correction, "desktop_followup");
+    expect(f.actions[1]?.desktopReferences).toEqual([move]);
+    expect(f.result(f.actions[1]!, "Private file progress", true)).toBe(true);
+
+    await say(sketch, "desktop");
+    expect(f.actions.map((q) => q.question)).toEqual([move, correction, sketch]);
+    expect(f.actions[2]?.delegationId).toBe(native === "with" ? "turn_2" : undefined);
+    expect(f.actions[2]?.desktopReferences).toBeUndefined();
+    expect(f.result(f.actions[1]!, "Late file result")).toBe(false);
+
+    f.state.activeTask = sketch;
+    const boundary = f.sent.length;
+    await say("How much is left?", "status");
+    expect(f.routes.at(-1)).toBe("status");
+    await say("Nico, make those diamonds.", "ambient");
+    expect(f.routes.at(-1)).toBe("conversation");
+    await say(exportIt, "desktop_followup");
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([sketch, exportIt]);
+    expect(f.actions[3]?.question).toBe(exportIt);
+    expect(f.actions[3]?.desktopReferences).toEqual([sketch]);
+
+    await say("Scrap the whole thing.", "cancel");
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(f.result(f.actions[3]!, "Late export")).toBe(false);
+    expect(JSON.stringify(f.sent.slice(boundary))).not.toContain("Private file progress");
+    expect(JSON.stringify(f.judged)).not.toContain("Private file progress");
+    expect(votes).toBe(7);
+    expect(f.actions).toHaveLength(4);
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+  },
+);
+
+test("only same-run owner words survive multiple corrections and no terminal chain is forwarded", async () => {
+  const f = await fixture();
   const goals = [
     "Move the recipe from Drafts to Kitchen",
     "Use Savory instead",
     "Actually Desserts, please.",
   ];
   for (const [i, text] of goals.entries()) {
+    f.state.intent = i === 0 ? "desktop" : "desktop_followup";
     f.speak(text, "act_" + i);
     await Bun.sleep(25);
     expect(f.actions[i]?.question).toBe(text);
@@ -1511,6 +1625,7 @@ test("only same-run owner words survive multiple corrections and no terminal cha
     await Bun.sleep(20);
   }
   expect(f.result(f.actions[2]!, "done")).toBe(true);
+  f.state.intent = "desktop";
   f.speak("Launch Mail", "new");
   await Bun.sleep(25);
   expect(f.actions.at(-1)?.desktopReferences).toBeUndefined();
@@ -1727,7 +1842,7 @@ test("an uncertain predecessor keeps the hold but does not ask over a valid chan
   f.state.intent = old.promise;
   f.speak("Change that to…");
   await Bun.sleep(30);
-  f.state.intent = "desktop";
+  f.state.intent = "desktop_followup";
   const change = "Instead open the expense report in Pages.";
   f.speak(change);
   await Bun.sleep(30);
@@ -2152,7 +2267,7 @@ test("an idle read-mode ambiguity stays private and asks a neutral question", as
   expect(f.turns).toEqual([]);
 });
 
-test.each(["desktop", "unsure"] as const)(
+test.each(["desktop", "desktop_followup", "unsure"] as const)(
   "a late %s intervention asks once after a newer listening turn, then expires once",
   async (prior) => {
     const f = await fixture("on", "desktop", 15, 12, 190);
@@ -2163,7 +2278,7 @@ test.each(["desktop", "unsure"] as const)(
     f.state.activeTask = original.question;
     const late = Promise.withResolvers<TurnIntent>();
     f.state.intent = late.promise;
-    f.speak(prior === "desktop" ? "Actually, put it in the green folder." : "Use the other…");
+    f.speak(prior === "unsure" ? "Use the other…" : "Actually, put it in the green folder.");
     await Bun.sleep(30);
     const newer = Promise.withResolvers<TurnIntent>();
     f.state.intent = newer.promise;
@@ -2177,7 +2292,7 @@ test.each(["desktop", "unsure"] as const)(
     await Bun.sleep(20);
     const question = f.sent.at(-1)?.content;
     expect(question).toContain("paused");
-    expect(question).toContain(prior === "desktop" ? "change" : "missing detail");
+    expect(question).toContain(prior === "unsure" ? "missing detail" : "change");
     f.state.intent = "none";
     f.speak("Okay.");
     await Bun.sleep(30);
