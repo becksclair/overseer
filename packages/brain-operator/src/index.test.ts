@@ -2455,6 +2455,18 @@ function observedView(title: string, selected?: string, window_id = 729414) {
   };
 }
 
+function selectedView(labels: string[], title = "Workspace") {
+  const { observation } = observedView(title);
+  const elements = labels.map((label, index) => ({
+    role: "AXRow",
+    id: index + 1,
+    states: ["selected"],
+    label,
+    box: [3, 4, 50, 15],
+  }));
+  return { observation: { ...observation, elements, omitted: 0, accessibility: "complete" } };
+}
+
 describe("Fireworks foreground Brain", () => {
   const selection = {
     instanceId: FIREWORKS_PROVIDER,
@@ -3726,7 +3738,8 @@ describe("Fireworks foreground Brain", () => {
   test.each(["resume", "abort", "revoke"])(
     "desktop disposes of a long history after held %s",
     async (mode) => {
-      const steps: Attempt[] = [["click", { x: 1, y: 2 }, observedView("Earlier", "Selected.pdf")]];
+      const selected = ["Selected.pdf", "Design.swift", "signal-flow.excalidraw"];
+      const steps: Attempt[] = [["click", { x: 1, y: 2 }, selectedView(selected, "Earlier")]];
       for (let i = 0; i < 18; i++) steps.push(["observe", {}, observedView("Later")]);
       const { desktop, fixture, operator, run, state, tools, wire, summaries, transcripts } =
         await prepareSequence(steps);
@@ -3749,14 +3762,16 @@ describe("Fireworks foreground Brain", () => {
       );
       expect(wire).toHaveLength(mode === "resume" ? 20 : 19);
       if (mode === "resume")
-        expect(summaries.at(-1)).toMatchObject({ firstSelection: { selected: ["Selected.pdf"] } });
+        expect(summaries.at(-1)).toMatchObject({
+          firstSelection: { selected, observedSelectedCount: 3 },
+        });
       state.current = true;
       steps.push(["observe", {}, observedView("Fresh")]);
       const next = await subscribe(operator);
       await operator.dispatch({ ...prompt, commandId: "fresh-history" }, { tools });
       expect((await untilTerminal(next)).at(-1)?.kind).toBe("completed");
       expect(JSON.stringify([events, transcripts.commits, wire.slice(-2)])).not.toMatch(
-        /Earlier|Selected\.pdf|historyThroughPriorSteps/u,
+        /Earlier|Selected\.pdf|Design\.swift|signal-flow|observedSelectedCount|historyThroughPriorSteps/u,
       );
     },
   );
@@ -3877,7 +3892,13 @@ describe("Fireworks foreground Brain", () => {
     expect(history[1]).toEqual([]);
     expect(history[5]).not.toContainEqual(expect.objectContaining({ control: "Open Folder" }));
     expect(history[7]).toEqual([
-      { input: "observe", captured: true, windowTitle: "North", selected: ["Report.pdf"] },
+      {
+        input: "observe",
+        captured: true,
+        windowTitle: "North",
+        selected: ["Report.pdf"],
+        observedSelectedCount: 1,
+      },
       {
         input: "press_key",
         captured: true,
@@ -3886,6 +3907,7 @@ describe("Fireworks foreground Brain", () => {
         effect: "unchanged",
         windowTitle: "North",
         selected: ["Report.pdf"],
+        observedSelectedCount: 1,
       },
       {
         input: "press_key",
@@ -3895,6 +3917,7 @@ describe("Fireworks foreground Brain", () => {
         effect: "changed",
         windowTitle: "Projects",
         selected: ["North"],
+        observedSelectedCount: 1,
       },
       { input: "observe", captured: true, windowTitle: "Projects" },
       {
@@ -3913,6 +3936,7 @@ describe("Fireworks foreground Brain", () => {
         captured: true,
         windowTitle: "South",
         selected: ["Report.pdf"],
+        observedSelectedCount: 1,
       },
     ]);
     expect(JSON.stringify(history)).not.toMatch(/private-|729414|720153|clipboard|success|88/iu);
@@ -3953,6 +3977,125 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify(history)).not.toMatch(/private-|453105|success/iu);
   });
 
+  test("desktop retains all visible selected filenames in order, including safe long and source names", async () => {
+    const selected = [
+      "A quiet evening at the railway station.pdf",
+      "Design.swift",
+      "signal-flow.excalidraw",
+      "Changes to the proposed colour palette for the winter collection and catalogue.pdf",
+      "Design.swift",
+    ];
+    const view = selectedView(selected);
+    const { history, summaries, events, transcripts, wire, operator } = await actionSequence([
+      ["observe", {}, view],
+      ["click", { observation: view.observation.id, element: 3 }, { ...view, effect: "unchanged" }],
+      ["observe", {}, observedView("Later")],
+    ]);
+    const expected = { selected, observedSelectedCount: selected.length };
+    const last = history.at(-1)!;
+    expect(last).toMatchObject([
+      { input: "observe", ...expected },
+      { input: "click", control: selected[2], ...expected },
+    ]);
+    expect(last[0]).not.toHaveProperty("selectionPartial");
+    expect(summaries.at(-1)).toMatchObject({
+      firstSelection: expected,
+      attemptsByInput: [expect.objectContaining(expected)],
+    });
+    await runOnce(operator, "ordinary-after-selection");
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /Design\.swift|signal-flow|railway|catalogue|observedSelectedCount|priorSteps/u,
+    );
+  });
+
+  test("desktop keeps selection counts honest for partial observations and filtered names", async () => {
+    const { observation } = selectedView(["One", "Two", "Three"]);
+    const { history } = await actionSequence([
+      ["observe", {}, { observation: { ...observation, omitted: 9 } }],
+      ["observe", {}, { observation: { ...observation, accessibility: "partial" } }],
+      ["observe", { find: "private-query" }, { observation }],
+      ["observe", {}, selectedView(["password", "private-handle"])],
+      ["click", { x: 3, y: 1 }, observedView("Now")],
+    ]);
+    const rows = history.at(-1)!;
+    for (const step of rows.slice(0, 3))
+      expect(step).toMatchObject({
+        selected: ["One", "Two", "Three"],
+        observedSelectedCount: 3,
+        selectionPartial: true,
+      });
+    expect(rows[3]).toMatchObject({ observedSelectedCount: 2, selectionPartial: true });
+    expect(rows[3]).not.toHaveProperty("selected");
+    expect(JSON.stringify(rows)).not.toMatch(/password|private-/u);
+  });
+
+  test("desktop removes later edit and ID collisions without dropping other historical selections", async () => {
+    const edit = "Changes to the proposed colour palette for the winter collection and catalogue";
+    const labels = ["First", edit + ".pdf", "LaterHandle.swift", "Last"];
+    const view = selectedView(labels);
+    const { observation } = observedView("Now");
+    const { history, summaries } = await actionSequence([
+      ["press_key", { key: "Cmd+A" }, { ...view, effect: "unchanged" }],
+      ["observe", {}, observedView("Between")],
+      [
+        "type_text",
+        { text: edit.toUpperCase() },
+        { observation: { ...observation, id: "LaterHandle" } },
+      ],
+      ["observe", {}, observedView("Now")],
+    ]);
+    expect(history[2]![0]).toMatchObject({ selected: labels });
+    const partial = {
+      observedSelectedCount: 4,
+      selectionPartial: true,
+      selected: ["First", "Last"],
+    };
+    expect(history.at(-1)![0]).toMatchObject(partial);
+    expect(summaries.at(-1)).toMatchObject({
+      firstSelection: partial,
+      attemptsByInput: [expect.objectContaining(partial)],
+    });
+    expect(JSON.stringify([history.at(-1), summaries.at(-1)])).not.toMatch(
+      /catalogue|LaterHandle/iu,
+    );
+  });
+
+  test("desktop fits selection labels to this request without losing proof order or later references", async () => {
+    const labels = Array.from({ length: 800 }, (_, index) => "Document " + index + ".pdf");
+    const { history, wire, fixture } = await actionSequence([
+      [
+        "press_key",
+        { key: "Cmd+A" },
+        { ...selectedView(labels), effect: "verified", proof: { kind: "state" } },
+      ],
+      ["press_key", { key: "Cmd+C" }, { ...observedView("Workspace"), effect: "unchanged" }],
+      ["observe", {}, { ...observedView("Current"), padding: "q".repeat(392000) }],
+      ["observe", {}, observedView("Later")],
+    ]);
+    const pressed = history.at(-2)!;
+    expect(pressed).toMatchObject([
+      {
+        key: "cmd+a",
+        effect: "verified",
+        proofKind: "state",
+        observedSelectedCount: labels.length,
+        selectionPartial: true,
+      },
+      { key: "cmd+c", effect: "unchanged" },
+    ]);
+    const shown = (pressed[0] as { selected: string[] }).selected;
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThan(labels.length);
+    expect(shown).toEqual(labels.slice(0, shown.length));
+    expect(history.at(-1)![0]).toMatchObject({
+      selected: labels,
+      observedSelectedCount: labels.length,
+    });
+    expect(history.at(-1)![0]).not.toHaveProperty("selectionPartial");
+    expect(wire.at(-1)).not.toContain("padding");
+    expect(fixture.requests.every((request) => request.maxTokens === 8192)).toBe(true);
+  });
+
   test("desktop omits unsafe, stale, hidden and ambiguous labels even if the latest observation included them", async () => {
     const row = { role: "row", states: ["selected"], box: [3, 4, 50, 15] };
     const unsafe = [
@@ -3969,6 +4112,13 @@ describe("Fireworks foreground Brain", () => {
       "call_fixture",
       "Edited",
       "edited.pdf",
+      "edited.swift",
+      "secret.excalidraw",
+      "https://example.test/Design.swift",
+      "Private arbitrary paragraph with unrelated personal details and no filename",
+      "untrusted_data_after.pdf",
+      "private-handle.swift",
+      "call_fixture.excalidraw",
     ];
     const { observation } = observedView("Edited");
     const control = { id: 7, role: "button", label: "Unmatched", box: row.box };
@@ -4035,7 +4185,9 @@ describe("Fireworks foreground Brain", () => {
       input: "type_text",
       captured: true,
       effect: "changed",
-      selected: ["First", "Second"],
+      selected: ["First", "Second", "Third"],
+      observedSelectedCount: unsafe.length + 3,
+      selectionPartial: true,
     });
     for (const attempt of history[6]!.slice(1))
       expect(attempt).toEqual({

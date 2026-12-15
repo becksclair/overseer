@@ -252,16 +252,18 @@ function editDigest(value: string) {
   return createHash("sha256").update(value.trim().normalize().toLowerCase()).digest("hex");
 }
 
-// Only small display names from the exact observation already sent. Labels are
-// untrusted evidence. Never promote arbitrary text, AX values or hidden controls.
+// Recognized file names can be descriptive. Keep the short-label privacy
+// boundary for unstructured text. Never accept arbitrary dotted hosts or paths.
+const fileSuffix =
+  /\.(?:png|jpe?g|gif|webp|svg|pdf|txt|csv|docx?|xlsx?|pptx?|md|rtf|excalidraw|drawio|swift|jsx?|tsx?|cpp|h|c|rb|go|kt)$/iu;
+
 function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
   if (
     typeof value !== "string" ||
-    value.length > 64 ||
-    !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _'’()-]*(?:\.(?:png|jpe?g|gif|webp|pdf|txt|csv|docx?|xlsx?|pptx?|md))?$/iu.test(
-      value,
-    ) ||
-    value.split(/\s+/u).length > 6 ||
+    !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _'’()-]*(?:\.[a-z]+)?$/iu.test(value) ||
+    (value.includes(".")
+      ? !fileSuffix.test(value)
+      : value.length > 64 || value.split(/\s+/u).length > 6) ||
     /\d{5}|[a-z0-9_-]{24}|pass(?:word|phrase|code)|secret|bearer|token|api[ _-]?key|credential|ignore|instruction|untrusted_data/iu.test(
       value,
     ) ||
@@ -283,11 +285,15 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
     return;
   const shot = frame.data.observation;
   if (!shot || typeof shot !== "object") return;
-  const { window, elements, width, height, id } = shot as Record<string, unknown>;
+  const { window, elements, width, height, id, omitted, accessibility } = shot as Record<
+    string,
+    unknown
+  >;
   if (!window || typeof window !== "object" || !("hidden" in window) || window.hidden !== false)
     return;
   const windowTitle = "title" in window ? displayName(window.title, ids, edits) : undefined;
   const selected: string[] = [];
+  let observedSelectedCount = 0;
 
   if (
     Array.isArray(elements) &&
@@ -327,7 +333,8 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
       )
         continue;
       const row = /^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role);
-      const selection = row && states.includes("selected") && selected.length < 2;
+      const selection = row && states.includes("selected");
+      if (selection) observedSelectedCount++;
       const targeted =
         targets.some(({ call }) => call.original.arguments.element === item.id) &&
         elements.filter((e) => e?.id === item.id).length === 1 &&
@@ -344,7 +351,20 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
       if (selection) selected.push(label);
     }
   }
-  return { windowTitle, selected: selected.length ? selected : undefined };
+  // Count visible, nonsecure rows only. A filtered AX list cannot establish
+  // the total number selected, even when every supplied row had a safe name.
+  const partial =
+    observedSelectedCount !== selected.length ||
+    !!omitted ||
+    accessibility === "partial" ||
+    accessibility === "unavailable" ||
+    !!frame.original.arguments.find;
+  return {
+    windowTitle,
+    selected: selected.length ? selected : undefined,
+    observedSelectedCount: observedSelectedCount || undefined,
+    selectionPartial: partial || undefined,
+  };
 }
 
 function pixel(value: unknown) {
@@ -417,12 +437,12 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
   }
 }
 
-type PriorStep = NonNullable<ReturnType<typeof actionAttempt>> & {
-  captured: boolean;
-  control?: string;
-  windowTitle?: string;
-  selected?: string[];
-};
+type Readback = Partial<NonNullable<ReturnType<typeof readback>>>;
+type PriorStep = NonNullable<ReturnType<typeof actionAttempt>> &
+  Readback & {
+    captured: boolean;
+    control?: string;
+  };
 type VerifiedInput = {
   input: string;
   key?: string;
@@ -438,16 +458,17 @@ type VerifiedInput = {
 class StepHistory {
   readonly #steps: PriorStep[] = [];
   #firstWindowTitle?: string;
-  #firstSelection?: Pick<PriorStep, "windowTitle" | "selected">;
+  #firstSelection?: Readback;
   #previousTitle?: string;
   readonly #titles = new Map<string, number>();
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
   add(step: PriorStep, single: boolean) {
-    const { windowTitle, selected, effect } = step;
+    const { windowTitle, selected, observedSelectedCount, selectionPartial, effect } = step;
     this.#firstWindowTitle ??= windowTitle;
-    if (selected) this.#firstSelection ??= { windowTitle, selected };
+    if (observedSelectedCount)
+      this.#firstSelection ??= { windowTitle, selected, observedSelectedCount, selectionPartial };
     // Independent siblings have proposal order, not a navigation order.
     if (single && windowTitle && windowTitle !== this.#previousTitle) {
       this.#previousTitle = windowTitle;
@@ -496,17 +517,20 @@ class StepHistory {
       if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
       return labels.get(s)!;
     };
-    const safe = ({ windowTitle, control, selected }: Partial<PriorStep>) =>
-      allowed(windowTitle) && allowed(control) && (!selected || selected.every(allowed));
-    const steps = this.#steps.map((step) => {
-      if (safe(step)) return step;
-      const attempt = { ...step };
-      if (!allowed(step.windowTitle)) delete attempt.windowTitle;
-      if (!allowed(step.control)) delete attempt.control;
-      if (step.selected && !step.selected.every(allowed)) delete attempt.selected;
-      return attempt;
-    });
-    const verifiedInputs = [...this.#proofs.values()].toReversed().filter(safe);
+    const scrub = <T extends Readback & { control?: string }>(step: T) => {
+      const clean = { ...step };
+      if (!allowed(clean.windowTitle)) delete clean.windowTitle;
+      if (!allowed(clean.control)) delete clean.control;
+      if (step.selected && !step.selected.every(allowed)) {
+        const selected = step.selected.filter(allowed);
+        clean.selected = selected.length ? selected : undefined;
+        clean.selectionPartial = true;
+      }
+      return clean;
+    };
+    const steps = this.#steps.map(scrub);
+    const firstSelection = this.#firstSelection && scrub(this.#firstSelection);
+    const verifiedInputs = [...this.#proofs.values()].toReversed().map(scrub);
     const titleRevisits = [...this.#titles]
       .toReversed()
       .filter(([title, n]) => n > 1 && allowed(title))
@@ -516,8 +540,9 @@ class StepHistory {
       .filter(
         (step) =>
           (step.effect !== "changed" || ("key" in step && step.key) || (step.count ?? 0) > 1) &&
-          safe(step),
-      );
+          allowed(step.control),
+      )
+      .map(scrub);
     // Keep the most repeated approach beside the latest attempts.
     const frequent = attempts.reduce(
       (best, step) => ((step.count ?? 0) > (best?.count ?? 0) ? step : best),
@@ -528,18 +553,29 @@ class StepHistory {
       : [];
     const history = (depth: number) => ({
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
-      firstSelection:
-        this.#firstSelection && safe(this.#firstSelection) ? this.#firstSelection : undefined,
+      firstSelection,
       verifiedInputs: verifiedInputs.length ? verifiedInputs.slice(0, depth) : undefined,
       titleRevisits: titleRevisits.length ? titleRevisits.slice(0, depth) : undefined,
       attemptsByInput: attemptsByInput.length ? attemptsByInput.slice(0, depth) : undefined,
     });
-    const render = (depth: number, summarize = true) => {
+    const render = (depth: number, summarize = true, labelLimit?: number) => {
       const summary = summarize && history(depth);
+      const priorSteps = steps.slice(-depth);
+      if (labelLimit !== undefined) {
+        for (const [index, step] of priorSteps.entries()) {
+          if (!step.selected || step.selected.length <= labelLimit) continue;
+          priorSteps[index] = {
+            ...step,
+            selected: labelLimit ? step.selected.slice(0, labelLimit) : undefined,
+            selectionPartial: true,
+          };
+        }
+      }
       return (
         "\n" +
         fence({
-          priorSteps: steps.slice(-depth),
+          priorSteps,
+          omittedStepCount: steps.length - depth || undefined,
           historyThroughPriorSteps:
             summary && Object.values(summary).some(Boolean) ? summary : undefined,
         })
@@ -551,20 +587,34 @@ class StepHistory {
     if (fits(full)) return full;
     const ordered = render(steps.length, false);
     if (fits(ordered)) return ordered;
+    // Keep every proof and observed count when just the label lists are too
+    // large. Select whole names in observation order, only on this wire copy.
+    const mostLabels = steps.reduce((n, step) => Math.max(n, step.selected?.length ?? 0), 0);
+    const partial = (depth: number) =>
+      largestFit(0, mostLabels, (n) => render(depth, false, n), fits);
+    if (mostLabels && fits(render(steps.length, false, 0))) return partial(steps.length);
     const summarize = fits(render(1));
-    let best = "";
-    let low = 1,
-      high = steps.length - 1;
-    while (low <= high) {
-      const depth = Math.floor((low + high) / 2);
-      const candidate = render(depth, summarize);
-      if (fits(candidate)) {
-        best = candidate;
-        low = depth + 1;
-      } else high = depth - 1;
-    }
-    return best;
+    const best = largestFit(1, steps.length - 1, (n) => render(n, summarize), fits);
+    return best || (mostLabels ? partial(1) : "");
   }
+}
+
+function largestFit(
+  low: number,
+  high: number,
+  render: (n: number) => string,
+  fits: (suffix: string) => boolean,
+) {
+  let best = "";
+  while (low <= high) {
+    const n = Math.floor((low + high) / 2);
+    const candidate = render(n);
+    if (fits(candidate)) {
+      best = candidate;
+      low = n + 1;
+    } else high = n - 1;
+  }
+  return best;
 }
 
 function remember<T>(map: Map<string, T>, key: string, value: T) {
@@ -716,7 +766,7 @@ export class ObservationRun {
         // Exclude edits from every sibling's projected labels, regardless of result order.
         const { text, value } = pending.original.arguments;
         for (const edit of [text, value])
-          if (typeof edit === "string" && edit.length <= 64) this.#edits.add(editDigest(edit));
+          if (typeof edit === "string") this.#edits.add(editDigest(edit));
       }
       result = await this.binding.invoke(name, args, call);
     } catch {
@@ -783,8 +833,7 @@ export class ObservationRun {
         ...attempt,
         control: frame.control,
         captured: !!frame.image,
-        windowTitle: view?.windowTitle,
-        selected: view?.selected,
+        ...view,
       },
       this.#batch.length === 1,
     );
