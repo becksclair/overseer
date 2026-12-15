@@ -51,8 +51,8 @@ import {
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
-import { FIREWORKS_PROVIDER, fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
-export { FIREWORKS_PROVIDER } from "./fireworks.ts";
+import { FOREGROUND_PROVIDER, fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
+export { FIREWORKS_PROVIDER, FOREGROUND_MODEL, FOREGROUND_PROVIDER } from "./fireworks.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
@@ -351,7 +351,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
-    const fireworks = model.instanceId === FIREWORKS_PROVIDER ? this.#fireworksRoute() : undefined;
+    const fireworks = model.instanceId === FOREGROUND_PROVIDER ? this.#fireworksRoute() : undefined;
     if (
       fireworks &&
       (policy.budget ||
@@ -480,7 +480,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
     signal: AbortSignal | undefined,
     provider: string,
   ): Promise<OperatorUnavailableReason | undefined> {
-    const fireworks = provider === FIREWORKS_PROVIDER;
+    const fireworks = provider === FOREGROUND_PROVIDER;
     const reason =
       fireworks && completionsAmbientSettings().length > 0
         ? "credential-invalid"
@@ -1332,7 +1332,7 @@ class BrainOperator implements OperatorContract {
             message.errorMessage = "Computer observation unavailable";
           }
         }
-        if (message.role === "assistant" && this.#deps.model.provider === FIREWORKS_PROVIDER)
+        if (message.role === "assistant" && this.#deps.model.provider === FOREGROUND_PROVIDER)
           separateFireworksAnswer(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
           // Pi's own results (an unknown tool, invalid arguments, an abort) can echo what the model
@@ -1390,7 +1390,7 @@ class BrainOperator implements OperatorContract {
           throw new Error("Expected a complete answer without tools");
         // Fireworks narration before a tool can't stand in for a missing final answer.
         this.#hasReply =
-          this.#deps.model.provider === FIREWORKS_PROVIDER
+          this.#deps.model.provider === FOREGROUND_PROVIDER
             ? message.stopReason === "stop" && !!text
             : this.#hasReply || !!text;
         if (!text) return;

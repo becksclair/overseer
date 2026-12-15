@@ -74,6 +74,21 @@ const used = (inputTokens: number, outputTokens: number) => ({
 
 describe("the budget", () => {
   const idle = { voiceMs: 0, decisions: 0, working: false };
+  test("only explicit synthetic comparison arms adjust the estimate, never the default", () => {
+    const args = "--app /a --partner /b --fixture /c --keys - --evidence /d".split(" ");
+    expect(parseOptions(args).arm).toBeUndefined();
+    expect(() => parseOptions([...args, "--compare", "automatic"])).toThrow();
+    for (const arm of ["terra", "deepseek"] as const) {
+      const o = parseOptions([...args, "--compare", arm]);
+      expect(o.arm).toBe(arm);
+      const b = budget(files([used(100_000, 5_000)]), o.limits, o.arm);
+      expect(b.check(0, idle)).toBeUndefined();
+      expect(b.report(0)).toMatchObject({
+        maxUsd: null,
+        estimatedUsd: arm === "terra" ? 0.25 : 0.15,
+      });
+    }
+  });
 
   test("a longer scene still stops a single task at 140, including unattributed calls", () => {
     const limits = { maxRequests: 240 };

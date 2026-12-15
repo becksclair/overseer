@@ -27,6 +27,7 @@ export function parseOptions(argv: string[]) {
     "--sky-cua-client",
     "--max-s",
     "--max-requests",
+    "--compare",
     "--max-usd",
   ]);
   let live = false;
@@ -56,10 +57,14 @@ export function parseOptions(argv: string[]) {
   const maxUsd = values.has("--max-usd") ? Number(values.get("--max-usd")) : undefined;
   if (maxUsd !== undefined && !(Number.isFinite(maxUsd) && maxUsd > 0))
     throw new Error("--max-usd must be a number above 0");
+  const arm = values.get("--compare");
+  if (arm !== undefined && arm !== "terra" && arm !== "deepseek")
+    throw new Error("--compare must be terra or deepseek");
   const keys = values.get("--keys");
   if (keys !== "-") path("--keys");
   return {
     live,
+    ...(arm && ({ arm } as const)),
     app: path("--app"),
     scene: path("--partner"),
     partnerName: values.get("--partner-name") ?? "Joe",

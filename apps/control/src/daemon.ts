@@ -629,7 +629,7 @@ async function startDaemon(
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
     brainCredentialsConfigured: Boolean(brain.foreground || process.env.OVERSEER_BRAIN_CREDENTIALS),
-    brainProvider: brain.foreground,
+    brainProvider: brain.foreground === "fireworks" ? brain.foreground : undefined,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,

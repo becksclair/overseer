@@ -56,6 +56,11 @@ export function pinnedCompletionsFetch(
   route: {
     label: string;
     fields: ReadonlySet<string>;
+    measure?: (
+      body: string,
+      send: () => Promise<Response>,
+      signal?: AbortSignal,
+    ) => Promise<Response>;
     validate?: (body: Record<string, unknown>) => void;
   },
   /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
@@ -91,17 +96,19 @@ export function pinnedCompletionsFetch(
       accept: "text/event-stream",
       "content-type": "application/json",
     });
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: signal ?? null,
-      redirect: "error",
-      // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
-      proxy: false,
-      verbose: false,
-      tls: { rejectUnauthorized: true },
-    } as RequestInit);
+    const send = () =>
+      fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: signal ?? null,
+        redirect: "error",
+        // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
+        proxy: false,
+        verbose: false,
+        tls: { rejectUnauthorized: true },
+      } as RequestInit);
+    const response = await (route.measure ? route.measure(body, send, signal) : send());
     // An error body can echo the request; the SDK logs it, so only the status passes through.
     if (!response.ok) {
       await response.body?.cancel();

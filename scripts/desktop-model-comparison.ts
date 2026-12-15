@@ -89,7 +89,11 @@ function native(value: unknown) {
     return v === null ? null : allowed.includes(v) ? v : "other";
   }
   return {
-    model: field("model", [routes.terra.model, routes.deepseek.model]),
+    model: field("model", [
+      routes.terra.model,
+      routes.deepseek.model,
+      "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+    ]),
     serviceTier: field("serviceTier", [
       "priority",
       "fast",

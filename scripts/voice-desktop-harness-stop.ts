@@ -30,8 +30,9 @@ const PRICE = {
   unconfirmedSession: 2_500_000,
 };
 
-const priceOf = ({ input, output, unpriced }: Spend) =>
-  input * PRICE.input + output * PRICE.output + unpriced * PRICE.unpricedRequest;
+// Published Priority rates on 2026-12-15. Count all input uncached and price an
+// unmetered request at the route's 128K input and 8192 output ceilings, rounded up.
+const TERRA_PRICE = { input: 2, output: 10, unpricedRequest: 340_000 };
 
 /** Only completed lines speak for the newest request. A partial write waits for the next poll. */
 export function readPartnerWork(path: string | undefined, joinedAtMs: number) {
@@ -101,7 +102,14 @@ const attempt = <T>(read: () => T) => {
 export type Limits = { maxRequests: number; maxUsd?: number };
 
 /** Counts finished Brain requests and an upper estimate of the cost, from the run's own files. */
-export function budget(paths: { trace: string; ledger: string }, limits: Limits) {
+export function budget(
+  paths: { trace: string; ledger: string },
+  limits: Limits,
+  arm?: "terra" | "deepseek",
+) {
+  const price = arm === "terra" ? TERRA_PRICE : PRICE;
+  const priceOf = ({ input, output, unpriced }: Spend) =>
+    input * price.input + output * price.output + unpriced * price.unpricedRequest;
   let known: Spend[] = [];
   let unreadSince: number | undefined;
   let micros = 0;
@@ -127,7 +135,7 @@ export function budget(paths: { trace: string; ledger: string }, limits: Limits)
       // The request being made now has no usage yet.
       if (
         limits.maxUsd !== undefined &&
-        micros + PRICE.unpricedRequest >= limits.maxUsd * 1_000_000
+        micros + price.unpricedRequest >= limits.maxUsd * 1_000_000
       )
         return "cost-limit";
       unreadSince = readings.length || !use.working ? undefined : (unreadSince ?? now);

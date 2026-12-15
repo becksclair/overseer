@@ -44,7 +44,6 @@ import type {
   OperatorTarget,
 } from "@overseer/operator-contract";
 import {
-  FIREWORKS_BRAIN_MODEL,
   operatorTargetSchema,
   idleAbortEventId,
   modelChoice,
@@ -57,7 +56,7 @@ import {
   spokenRichReply,
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
-import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { FOREGROUND_PROVIDER, FOREGROUND_MODEL } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -691,8 +690,8 @@ function desktopLookup(
 function allowsWindowObservation(target: OperatorTarget) {
   return (
     driverOf(target) === "brain" &&
-    target.model.instanceId === FIREWORKS_PROVIDER &&
-    target.model.model === FIREWORKS_BRAIN_MODEL &&
+    target.model.instanceId === FOREGROUND_PROVIDER &&
+    target.model.model === FOREGROUND_MODEL &&
     target.model.options.length === 1 &&
     target.model.options[0]?.id === "reasoningEffort" &&
     target.model.options[0].value === "high"

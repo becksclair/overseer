@@ -324,6 +324,7 @@ export class ObservationRun {
   #batch: Slot[] = [];
   #corrected = false;
   #wireStep = 0;
+  readonly #task = {};
   #closed = false;
   #prefix?: Prefix;
   #stage: Rejection = "authority";
@@ -552,6 +553,8 @@ export class ObservationRun {
       let conflict: Rejection | undefined;
       const transport = {
         desktop: !!desktop,
+        task: this.#task,
+        wireStep,
         image: !!images.length,
         onAttempt: (record: DesktopAdapterRecord, _index: number) => {
           attemptRecord = (update) => {

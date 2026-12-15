@@ -22,6 +22,7 @@
  *   --live      place the call. Without it the run checks the guest, app, fixture and sky-cua, and
  *               stops before anything is sent or billed.
  *   --fixture   the manifest `desktop-fixture.ts setup` wrote.
+ *   --compare   deepseek or terra, only with a non-publishable --desktop-eval build
  *   --keys      {"openai": "...", "fireworks": "fw_..."}, on stdin (-) or in an owner-only file.
  *   --max-s     longest call, up to 1200 seconds. The run also stops when nobody speaks for three
  *               minutes, or when the partner never asks for Computer Use.
@@ -60,7 +61,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
@@ -414,13 +415,25 @@ async function main() {
   const recordings = join(home, "recordings");
   const temporary = join(home, "tmp");
   const database = join(daemonDirectory, "eval.sqlite");
-  const keyFile = join(daemonDirectory, "fireworks.key");
+  const terra = selected.arm === "terra";
+  const modelId = terra ? "gpt-6.1-terra" : FIREWORKS_BRAIN_MODEL;
+  const providerId = terra ? "openai" : "fireworks";
+  const keyFile = join(daemonDirectory, (selected.arm ?? "fireworks") + ".key");
   const logPath = join(selected.evidence, "daemon.log");
   const environment = appEnvironment(home, temporary);
 
   const report: Record<string, unknown> = {
     startedAt: new Date().toISOString(),
     mode: selected.live ? "live" : "check",
+    ...(selected.arm && {
+      experiment: {
+        arm: selected.arm,
+        model: modelId,
+        provider: providerId,
+        reasoningEffort: "high",
+        serviceTier: terra ? "priority" : null,
+      },
+    }),
     // `--partner` runs have no scripted turns; read the conversation with voice:transcript.
     turns: [],
     voiceStartMs: null,
@@ -458,6 +471,12 @@ async function main() {
   const keepTrace = () => {
     report.desktopTrace = trace !== undefined && existsSync(trace);
     if (report.desktopTrace) copyFileSync(trace!, join(selected.evidence, "desktop-trace.jsonl"));
+    if (trace && selected.arm) {
+      for (const name of ["provider-requests.jsonl", "provider-tools.jsonl"]) {
+        const source = join(dirname(trace), name);
+        if (existsSync(source)) copyFileSync(source, join(selected.evidence, name));
+      }
+    }
   };
   /** Written as soon as there is audio to go with it, and again with everything in it. */
   const writeReport = (finished: boolean) => {
@@ -562,6 +581,11 @@ async function main() {
       throw new Error("sky-cua cannot capture this guest's screen; grant it Screen Recording");
 
     const helper = join(selected.app, "Contents/Helpers/overseerd");
+    if (
+      Boolean(selected.arm) !==
+      existsSync(join(selected.app, "Contents/Resources/overseerd/desktop-eval"))
+    )
+      throw new Error("The --compare option and isolated desktop build must match");
     output(["/usr/bin/codesign", "--verify", "--deep", "--strict", selected.app]);
     report.app = {
       version: output([helper, "--version"], environment),
@@ -571,8 +595,8 @@ async function main() {
     if (selected.live) {
       phase = "launch";
       stop.check();
-      spending = budget({ trace, ledger: database }, selected.limits);
-      await writeFile(keyFile, keys.fireworks, { mode: 0o600 });
+      spending = budget({ trace, ledger: database }, selected.limits, selected.arm);
+      await writeFile(keyFile, terra ? keys.openai : keys.fireworks, { mode: 0o600, flag: "wx" });
       const [controlPort, debugPort] = [await freePort(), await freePort()];
       app = Bun.spawn(appCommand(selected.app, home, debugPort), {
         cwd: home,
@@ -580,7 +604,8 @@ async function main() {
           ...environment,
           OPENAI_API_KEY: keys.openai,
           OVERSEER_OPERATOR_DRIVER: "brain",
-          OVERSEER_BRAIN_MODEL: FIREWORKS_BRAIN_MODEL,
+          OVERSEER_BRAIN_MODEL: modelId,
+          ...(selected.arm && { OVERSEER_DESKTOP_EVAL_ARM: selected.arm }),
           OVERSEER_FIREWORKS_KEY_FILE: keyFile,
           OVERSEER_PORT: String(controlPort),
           OVERSEER_DATABASE: database,
@@ -915,12 +940,12 @@ async function main() {
       report.operators = operators;
       report.events = taskEvents;
       brainUsage = used.brainUsage;
-      const onFireworks = operators.every(
+      const onRoute = operators.every(
         ({ driver, provider, model }) =>
-          driver === "brain" && provider === "fireworks" && model === FIREWORKS_BRAIN_MODEL,
+          driver === "brain" && provider === providerId && model === modelId,
       );
-      if (failure === undefined && !(operators.length && onFireworks))
-        failure = new Error("The operator did not run on the Fireworks Brain");
+      if (failure === undefined && !(operators.length && onRoute))
+        failure = new Error("The operator did not run on the selected foreground Brain");
     });
     await collect("privacy", async () => {
       const stored: string[] = [];

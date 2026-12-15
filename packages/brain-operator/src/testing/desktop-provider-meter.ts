@@ -98,6 +98,7 @@ function fields(data: Json): Fields {
     model: safe(data.model, [
       "gpt-6.1-terra",
       "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      "accounts/fireworks/models/deepseek-v4p1-flash-1017",
     ]),
     serviceTier: safe(data.service_tier, [
       "priority",
