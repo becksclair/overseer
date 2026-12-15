@@ -165,12 +165,15 @@ test("the lane needs the full owner opt-in and T3's worker binding", async () =>
   expect(lane.bind(local.scope(), () => true)).toBeUndefined();
   local.state.binding = workerBinding;
   await lane.start();
-  expect(lane.bind(local.scope(), () => true)?.tools.map((t) => t.name)).toEqual([
+  const tools = lane.bind(local.scope(), () => true)!.tools;
+  expect(tools.map((t) => t.name)).toEqual([
     "delegate_coding",
     "coding_status",
     "coding_steer",
     "coding_cancel",
   ]);
+  expect(tools[0]!.description).toContain("full-access");
+  expect(tools[1]!.description).toContain("untrusted");
 });
 
 test("a job runs under its own ids and only its session generation can reach it", async () => {
@@ -208,7 +211,9 @@ test("a job runs under its own ids and only its session generation can reach it"
   // The model cannot widen the request, and another generation or a stale run reaches nothing.
   for (const args of [
     { task: "x", projectId: "other" },
+    { task: "x", instanceId: "other" },
     { task: "x", model: "other" },
+    { task: "x", runtimeMode: "approval-required" },
     { task: " " },
   ])
     expect(await tools.invoke("delegate_coding", args, call("call-4"))).toMatchObject({
@@ -266,10 +271,11 @@ test("a failed launch sends nothing, and a refused task stops the new worker", a
   expect(local.outstanding()).toBe(false);
 });
 
-test("an unconfirmed send is replayed under its id after a restart with the same binding", async () => {
+test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {
   using local = fixture();
   local.fail.send = "ambiguous";
-  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
   const { jobId, status } = (await tools.invoke(
     "delegate_coding",
     { task: "Fix it" },
@@ -283,11 +289,28 @@ test("an unconfirmed send is replayed under its id after a restart with the same
   expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
   expect(local.outstanding()).toBe(true);
 
+  // An older writer can still insert a restricted job after the marker was added.
+  lane[Symbol.dispose]();
+  local.ledger.database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+       instance_id, model, thread_id, state, send_id, send_text, created_at)
+     SELECT 'legacy', session_id, thread_generation, namespace, project_id, instance_id, model,
+       'restricted-thread', state, 'legacy:task', 'Do not replay', created_at FROM coding_worker_jobs`,
+  );
+  local.ledger.close();
   local.fail.send = undefined;
   local.calls.length = 0;
   const reopened = new Ledger(local.path);
   try {
     await local.lane(reopened);
+    expect(
+      reopened.database
+        .query("SELECT state, stock_full_access FROM coding_worker_jobs ORDER BY stock_full_access")
+        .values(),
+    ).toEqual([
+      ["manual", 0],
+      ["open", 1],
+    ]);
     expect(local.calls).toEqual([
       ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
     ]);
@@ -296,10 +319,106 @@ test("an unconfirmed send is replayed under its id after a restart with the same
   }
 });
 
+test("schema 52 restricted jobs stay local even when the stock binding matches exactly", async () => {
+  using local = fixture();
+  const { database } = local.ledger;
+  expect(database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
+  expect(database.query("PRAGMA table_info(coding_worker_jobs)").all()).not.toContainEqual(
+    expect.objectContaining({ name: "stock_full_access" }),
+  );
+  const legacy = [
+    ["launching", null, null, 0, "stopped"],
+    ["launching", "idle", null, 0, "manual"],
+    ["open", "pending", "task", 0, "manual"],
+    ["open", "running", null, 0, "manual"],
+    ["cancelling", "stopping", null, 0, "manual"],
+    ["manual", "unreachable", null, 1, "manual"],
+    ["stopped", "settled", null, 0, "stopped"],
+  ] as const;
+  const jobs = legacy.map(([state, thread, pending, unknown, expected], index) => {
+    const jobId = crypto.randomUUID();
+    database
+      .query(
+        `INSERT INTO coding_worker_jobs
+          (job_id, session_id, thread_generation, namespace, project_id, instance_id, model,
+           thread_id, state, send_id, send_text, delivery_unknown, created_at)
+         VALUES (?, 'voice-1', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        jobId,
+        workerBinding.namespace,
+        workerBinding.projectId,
+        workerBinding.instanceId,
+        workerBinding.model,
+        thread,
+        state,
+        pending,
+        pending && "Restricted task",
+        unknown,
+        index,
+      );
+    return { jobId, thread, expected, uncertain: pending ? 1 : unknown };
+  });
+  local.ledger.close();
+
+  for (const offline of [true, false]) {
+    const reopened = new Ledger(local.path);
+    try {
+      local.state.binding = offline ? undefined : workerBinding;
+      using lane = await local.lane(reopened);
+      expect(local.outstanding(reopened)).toBe(false);
+      expect(reopened.operatorGeneration("voice-1")?.threadGeneration).toBe(1);
+      expect(
+        reopened.database
+          .query(
+            `SELECT job_id, thread_id, state, send_id, send_text, delivery_unknown, stock_full_access
+           FROM coding_worker_jobs ORDER BY created_at`,
+          )
+          .values(),
+      ).toEqual(
+        jobs.map(({ jobId, thread, expected, uncertain }) => [
+          jobId,
+          thread,
+          expected,
+          null,
+          null,
+          uncertain,
+          0,
+        ]),
+      );
+      if (offline) continue;
+
+      const tools = lane.bind(local.scope(), () => true)!;
+      for (const { jobId, thread, expected, uncertain } of jobs) {
+        expect(await tools.invoke("coding_status", { jobId }, call("status"))).toEqual(
+          thread
+            ? {
+                kind: "untrusted",
+                source: "coding-worker",
+                data: { job: expected, ...(uncertain ? { earlierInstruction: "unknown" } : {}) },
+              }
+            : { kind: "denied", reason: "No such coding job" },
+        );
+        expect(
+          await tools.invoke("coding_steer", { jobId, message: "Continue" }, call("steer")),
+        ).toMatchObject({ kind: "denied" });
+        expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+          kind: "result",
+          status: expected,
+        });
+      }
+      expect(local.calls).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+  }
+});
+
 test("a changed worker binding never replays and leaves the job for the owner in T3", async () => {
   for (const changed of [
     { namespace: "namespace-b" },
     { model: "other-model" },
+    { instanceId: "other-instance" },
     { projectId: "other-project" },
   ]) {
     using local = fixture();
@@ -366,6 +485,74 @@ test("status reads a job only under its own binding, even with nothing pending",
   expect(reads()).toBe(before);
   expect(local.names().filter((name) => name === "interrupt")).toHaveLength(interrupts);
   expect(local.names().filter((name) => name === "send")).toHaveLength(2);
+});
+
+test("status checks the request owner before reading and before returning a worker reply", async () => {
+  for (const stage of ["binding", "read"] as const) {
+    using local = fixture();
+    let owner = true;
+    const tools = (await local.lane()).bind(local.scope(), () => owner)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    // The second binding check is the last await before the read.
+    local.during.binding = () => {
+      local.during[stage] = () => {
+        owner = false;
+      };
+    };
+    expect(await tools.invoke("coding_status", { jobId }, call("status"))).toMatchObject({
+      kind: "denied",
+    });
+    expect(local.names()).toEqual(
+      stage === "binding" ? ["launch", "send"] : ["launch", "send", "read"],
+    );
+  }
+});
+
+test("a lost cancellation response survives restart without replaying the pending instruction", async () => {
+  for (const changed of [false, true]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.fail.send = "ambiguous";
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    local.fail.interrupt = "ambiguous";
+    expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+      kind: "result",
+      status: "stopping",
+    });
+    const cancel = ["interrupt", "worker-thread", `overseer-worker:${jobId}:cancel`];
+    expect(local.calls.at(-1)).toEqual(cancel);
+    lane[Symbol.dispose]();
+    local.ledger.close();
+    local.calls.length = 0;
+    local.fail.interrupt = undefined;
+    if (changed) local.state.binding = { ...workerBinding, namespace: "namespace-b" };
+    const reopened = new Ledger(local.path);
+    try {
+      await local.lane(reopened);
+      expect(local.calls).toEqual(changed ? [] : [cancel, ["read", "worker-thread"]]);
+      expect(
+        reopened.database
+          .query("SELECT state, send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+          .get(),
+      ).toEqual({
+        state: changed ? "manual" : "stopped",
+        send_id: null,
+        send_text: null,
+        delivery_unknown: 1,
+      });
+    } finally {
+      reopened.close();
+    }
+  }
 });
 
 test("a stop waits for T3 and stays pending until it confirms", async () => {
@@ -594,13 +781,14 @@ test("a reset racing a launch or a steer sends nothing to the old generation's w
 
 test("a launch lost before its receipt is closed with its task unsent after a restart", async () => {
   using local = fixture();
+  (await local.lane())[Symbol.dispose]();
   local.ledger.database
     .query(
       `INSERT INTO coding_worker_jobs
         (job_id, session_id, thread_generation, namespace, project_id, instance_id, model,
-         state, send_id, send_text, created_at)
+         state, send_id, send_text, created_at, stock_full_access)
        VALUES ('00000000-0000-4000-8000-000000000001', 'voice-1', 1, 'namespace-a',
-         'project-synthetic', 'claude', 'claude-model', 'launching', 'launch:task', 'Fix it', 0)`,
+         'project-synthetic', 'claude', 'claude-model', 'launching', 'launch:task', 'Fix it', 0, 1)`,
     )
     .run();
   expect(local.outstanding()).toBe(true);
