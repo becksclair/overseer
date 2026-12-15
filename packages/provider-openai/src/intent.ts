@@ -282,7 +282,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "visual",
           description:
-            "Asks what can be seen now on the computer, desktop, in an app or window or in a selection. Look, describe, read, count or compare without interacting. No need to specify a window.",
+            "Asks the assistant to read something to the caller, look, describe, count or compare what is visible on the computer without interacting. No need to specify a window. A caller describing what they are looking at is not asking for an inspection.",
         },
         {
           value: "desktop",
@@ -389,7 +389,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     assistantName
                       ? `The voice assistant on this call is named ${JSON.stringify(assistantName)}. A command addressed to another name is for someone else: choose ambient. A name inside a requested filename or message is not an addressee.`
                       : "The voice assistant has no known personal name. Choose ambient for requests addressed to a named person.",
-                    "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts. Stop overrides any earlier request. Questions about how to do something yourself are conversation.",
+                    "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts.",
+                    desktopActive
+                      ? "A request to stop or leave something as it is cancels the work. Classify a separate goal independently, even if requested in parallel."
+                      : "Filler alone means none. Stop overrides any earlier request.",
+                    "Questions about how to do something yourself are conversation.",
                     desktopReference
                       ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
                       : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,

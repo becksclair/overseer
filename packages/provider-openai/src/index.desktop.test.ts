@@ -666,7 +666,7 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
   expect(await classify({ dialogue, allowVisual: true })).toBe("unsure");
   const choices = bodies.map((b) => b.questions[0]!.choices);
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
-    "window or in a selection",
+    "Asks the assistant to read",
   );
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
     "without interacting",
@@ -674,6 +674,14 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
   expect(choices[0]!.find((c) => c.value === "desktop")?.description).toContain(
     "interaction is requested before inspection",
   );
+  // Keep the addressee and boundary rules in the same judgment, including with a task running.
+  for (const body of bodies.slice(0, 2)) {
+    expect(body.questions).toHaveLength(1);
+    expect(JSON.stringify(body)).toContain("describing what they are looking at");
+  }
+  expect(JSON.stringify(bodies[0])).toContain("Filler alone means none");
+  expect(JSON.stringify(bodies[1])).toContain("leave something as it is cancels");
+  expect(JSON.stringify(bodies[1])).toContain("separate goal independently");
   expect(choices[1]!.map((c) => c.value)).toContain("cancel");
   expect(choices[2]!.map((c) => c.value)).not.toContain("desktop");
 });
