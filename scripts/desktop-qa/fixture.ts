@@ -1,15 +1,88 @@
 import { Ledger } from "../../apps/control/src/ledger";
 import { createControlService } from "../../apps/control/src/service";
+import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
+import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
 
 const [database, marker] = process.argv.slice(2);
 const token = process.env.OVERSEER_CONTROL_TOKEN;
 if (!database || !marker || !token) throw new Error("Missing QA ledger, marker or fixture token");
 const ledger = new Ledger(database);
+const permissions = process.argv.includes("--permissions");
+let active: DaemonToolScope | undefined;
+const effects: string[] = [];
+const codingWorkers = permissions
+  ? createCodingWorkerLane({
+      ledger,
+      host: {
+        binding: async () => ({
+          canSend: true,
+          namespace: "fixture",
+          projectId: "synthetic-editor",
+          instanceId: "claudeAgent",
+          model: "claude-haiku-5-5",
+        }),
+        launch: async () => "synthetic-thread",
+        send: async (_, text, __, commit) => {
+          commit?.();
+          effects.push(text);
+        },
+        read: async () => ({ status: "idle", running: false }),
+        interrupt: async () => {
+          effects.push("stopped");
+        },
+      },
+    })
+  : undefined;
+if (codingWorkers) {
+  ledger.operatorDriver = "brain";
+  await codingWorkers.start();
+}
 ledger.startSessionConnection(marker, "openai", "desktop");
 const service = createControlService({
   hostname: "127.0.0.1",
   port: 0,
   ledger,
+  codingWorkers,
+  activeToolDispatch: () => active,
+  draftTransport: permissions
+    ? {
+        channel: "Local fixture",
+        async send(delivery) {
+          effects.push(delivery.body);
+          return { status: "sent", messageRef: "local" };
+        },
+      }
+    : undefined,
+  async afterCommit(command, result, scope) {
+    if (!permissions || !scope || result.duplicate || command.type !== "TaskSteer") return;
+    active = scope;
+    const tools = service.bindOperatorTools(
+      scope,
+      "user",
+      Promise.resolve(true),
+      () => active === scope,
+    )!;
+    const invoke = (name: string, args: unknown) =>
+      tools.invoke(name, args, { toolCallId: crypto.randomUUID(), untrustedSources: ["fastmail"] });
+    const { jobId } = (await invoke("delegate_coding", {
+      task: "Fix the date formatter.\nKeep the existing timezone.",
+    })) as { jobId: string };
+    await invoke("coding_steer", {
+      jobId,
+      message:
+        "Review changes to the following files.\n" +
+        "fixture.ts\n".repeat(90) +
+        "End of follow-up.",
+    });
+    await invoke("coding_cancel", { jobId });
+    await invoke("draft_message", {
+      recipient: { name: "Élise Tan", address: "editor@example.invalid" },
+      subject: "Release notes",
+      body: "First line.\n  Indented line.",
+    });
+    console.log(JSON.stringify({ effects }));
+    active = undefined;
+  },
   // Accept typed tasks as the runtime would, so the ledger binds their attachments.
   decide: (command) =>
     command.type === "TaskSteer"
@@ -28,6 +101,7 @@ const service = createControlService({
 });
 console.log(JSON.stringify({ port: service.port }));
 process.once("SIGTERM", async () => {
+  codingWorkers?.[Symbol.dispose]();
   await service.close();
   ledger.close();
   process.exit(0);
