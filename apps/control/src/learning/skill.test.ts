@@ -1,9 +1,26 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listSkills, readSkill, writeSkill } from "./skill.ts";
+import {
+  checkSkillProtection,
+  DISCOVERY_SKILL_MAX_BYTES,
+  listSkills,
+  readSkill,
+  writeSkill,
+} from "./skill.ts";
 
 const directories: string[] = [];
 
@@ -24,7 +41,15 @@ const skill = (name: string, step: string, author = "kate-learning") =>
 test("creates a learned skill only while absent and replaces it only at the digest it was read", async () => {
   const root = workspace();
   expect(await readSkill(root, "queue-music")).toMatchObject({ sha256: null, content: null });
-  const created = await writeSkill(root, "queue-music", skill("queue-music", "First"), "absent");
+  // Reading an absent skill does not create .agents/skills on disk.
+  expect(existsSync(join(root, ".agents"))).toBe(false);
+  const created = await writeSkill(root, "queue-music", skill("queue-music", "First"), "absent", {
+    publish(place) {
+      place();
+      // A restart after publication must not mistake our temporary link for an external alias.
+      expect(lstatSync(join(root, ".agents/skills/queue-music/SKILL.md")).nlink).toBe(1);
+    },
+  });
   await expect(
     writeSkill(root, "queue-music", skill("queue-music", "Again"), "absent"),
   ).rejects.toMatchObject({ code: "conflict" });
@@ -46,6 +71,17 @@ test("creates a learned skill only while absent and replaces it only at the dige
 
 test("leaves bundled, hand-authored and linked skills to their owners", async () => {
   const root = workspace();
+  // Bundled names are protected even before T3 seeds them into the workspace.
+  for (const bundledName of ["kate-learn", "music-playback"]) {
+    expect(await checkSkillProtection(root, bundledName)).toMatchObject({
+      protected: true,
+      kind: "bundled",
+    });
+    await expect(
+      writeSkill(root, bundledName, skill(bundledName, "Shadow"), "absent"),
+    ).rejects.toMatchObject({ code: "protected" });
+  }
+
   const skills = join(root, ".agents/skills");
   mkdirSync(join(skills, "kate-learn"), { recursive: true });
   const bundled = "---\nname: kate-learn\ndescription: bundled\n---\n";
@@ -65,26 +101,115 @@ test("leaves bundled, hand-authored and linked skills to their owners", async ()
     writeSkill(root, "music-playback", skill("music-playback", "Replace"), "absent"),
   ).rejects.toMatchObject({ code: "protected" });
   expect(readFileSync(join(shared, "SKILL.md"), "utf8")).toBe(linked);
-  // Shared and bundled skills stay readable for matching.
+
+  // A non-bundled symlinked skill carrying the learned author marker is still protected.
+  const sharedOther = workspace();
+  writeFileSync(join(sharedOther, "SKILL.md"), skill("shared-helper", "Shared"));
+  symlinkSync(sharedOther, join(skills, "shared-helper"), "dir");
+  expect(await checkSkillProtection(root, "shared-helper")).toMatchObject({
+    protected: true,
+    kind: "symlink",
+  });
+  expect(await readSkill(root, "shared-helper")).toMatchObject({
+    name: "shared-helper",
+    learned: false,
+  });
+  await expect(
+    writeSkill(root, "shared-helper", skill("shared-helper", "Replace"), "absent"),
+  ).rejects.toMatchObject({ code: "protected" });
+
+  // Shared and bundled skills stay readable for discovery, marked learned: false.
   expect(await listSkills(root)).toEqual([
     { name: "kate-learn", description: "bundled", learned: false },
-    { name: "music-playback", description: "Use when testing.", learned: true },
+    { name: "music-playback", description: "Use when testing.", learned: false },
+    { name: "shared-helper", description: "Use when testing.", learned: false },
   ]);
 });
 
-test("accepts only a confined name whose content declares itself as that learned skill", async () => {
+test("rejects symlinked SKILL.md, hardlinked SKILL.md, and case aliases", async () => {
   const root = workspace();
+  const skills = join(root, ".agents/skills");
+  mkdirSync(join(skills, "linked-file"), { recursive: true });
+  const outside = join(workspace(), "outside.md");
+  writeFileSync(outside, skill("linked-file", "Outside"));
+  symlinkSync(outside, join(skills, "linked-file/SKILL.md"));
+
+  expect(await checkSkillProtection(root, "linked-file")).toMatchObject({
+    protected: true,
+    kind: "non_regular",
+  });
+  await expect(readSkill(root, "linked-file")).rejects.toMatchObject({ code: "protected" });
+  expect(await listSkills(root)).toEqual([]);
+
+  // Hardlinked SKILL.md cannot be mutated as a learned skill.
+  mkdirSync(join(skills, "hardlinked"), { recursive: true });
+  const twin = join(root, "twin.md");
+  writeFileSync(twin, skill("hardlinked", "Twin"));
+  linkSync(twin, join(skills, "hardlinked/SKILL.md"));
+  expect(await checkSkillProtection(root, "hardlinked")).toMatchObject({
+    protected: true,
+    kind: "non_regular",
+  });
+  const hardRead = await readSkill(root, "hardlinked");
+  expect(hardRead.learned).toBe(false);
+  await expect(
+    writeSkill(root, "hardlinked", skill("hardlinked", "Edit"), hardRead.sha256!),
+  ).rejects.toMatchObject({ code: "protected" });
+
+  // Case-mismatched skill directory or SKILL.md filename is flagged as an alias.
+  mkdirSync(join(skills, "case-skill"), { recursive: true });
+  writeFileSync(join(skills, "case-skill/SKILL.md"), skill("case-skill", "Step"));
+  renameSync(join(skills, "case-skill/SKILL.md"), join(skills, "case-skill/skill.md"));
+  expect(await checkSkillProtection(root, "case-skill")).toMatchObject({
+    protected: true,
+    kind: "alias",
+  });
+  expect(await readSkill(root, "case-skill")).toMatchObject({ sha256: null, content: null });
+  await expect(
+    writeSkill(root, "case-skill", skill("case-skill", "Step 2"), "absent"),
+  ).rejects.toMatchObject({ code: "protected" });
+});
+
+test("accepts only a confined name whose content declares valid learned skill metadata", async () => {
+  const root = workspace();
+  const missingDescription =
+    "---\nname: queue-music\nmetadata:\n  author: kate-learning\n---\n\n1. Step\n";
+  const blankDescription =
+    "---\nname: queue-music\ndescription: '   '\nmetadata:\n  author: kate-learning\n---\n\n1. Step\n";
+  const nonObjectFrontmatter = "---\n- not-an-object\n---\n\n1. Step\n";
   for (const [name, content] of [
     ["../escape", skill("../escape", "Out")],
     ["Queue", skill("Queue", "Caps")],
+    ["a".repeat(65), skill("a".repeat(65), "Too long")],
     ["queue-music", skill("other-name", "Mismatch")],
     ["queue-music", skill("queue-music", "Unmarked", "someone")],
     ["queue-music", "1. No frontmatter\n"],
+    ["queue-music", missingDescription],
+    ["queue-music", blankDescription],
+    ["queue-music", nonObjectFrontmatter],
+    ["queue-music", skill("queue-music", "NUL\0byte")],
   ] as const)
     await expect(writeSkill(root, name, content, "absent")).rejects.toMatchObject({
       code: "invalid",
     });
   expect(await readSkill(root, "queue-music")).toMatchObject({ sha256: null });
+});
+
+test("readSkill enforces optional 16KiB discovery limit without rejecting larger existing learned skills", async () => {
+  const root = workspace();
+  const body = "a".repeat(DISCOVERY_SKILL_MAX_BYTES + 1024);
+  const large = skill("large-workflow", body);
+  const created = await writeSkill(root, "large-workflow", large, "absent");
+
+  // Full read succeeds for legitimate existing learned skills up to 64 KiB.
+  const full = await readSkill(root, "large-workflow");
+  expect(full).toMatchObject({ name: "large-workflow", sha256: created.sha256, learned: true });
+  expect(full.content).toBe(large);
+
+  // Untrusted discovery read opt-in enforces the 16 KiB limit cleanly.
+  await expect(
+    readSkill(root, "large-workflow", { maxBytes: DISCOVERY_SKILL_MAX_BYTES }),
+  ).rejects.toMatchObject({ code: "invalid" });
 });
 
 test("a writer waits out another write, and a writer that died holding the lock blocks nothing", async () => {
@@ -129,7 +254,9 @@ test("a writer waits out another write, and a writer that died holding the lock 
 });
 
 test("two writer processes that read the same digest produce exactly one write", async () => {
-  const root = workspace();
+  const profileRoot = workspace();
+  const root = join(profileRoot, "concurrent-test", "workspace");
+  mkdirSync(root, { recursive: true });
   const { sha256 } = await writeSkill(root, "queue-music", skill("queue-music", "Base"), "absent");
   for (const expected of [sha256, "absent"]) {
     const name = expected === "absent" ? "new-skill" : "queue-music";
@@ -149,8 +276,12 @@ test("two writer processes that read the same digest produce exactly one write",
             file,
             "--expect",
             expected,
+            "--profile",
+            "concurrent-test",
+            "--profile-root",
+            profileRoot,
           ],
-          { env: { ...process.env, OVERSEER_T3_WORKSPACE: root }, stdout: "pipe", stderr: "pipe" },
+          { env: { ...process.env }, stdout: "pipe", stderr: "pipe" },
         );
         return { file, code: await child.exited, stderr: await new Response(child.stderr).text() };
       }),

@@ -1,0 +1,223 @@
+import type { Database } from "bun:sqlite";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { type BrainEvidence, findBrainEvidence } from "./brain-evidence.ts";
+import { markReviewed, openHistory, recoverSkillWrites, writeLearnedSkill } from "./history.ts";
+import { listArchivedSkills } from "./maintenance.ts";
+import {
+  checkSkillProtection,
+  DISCOVERY_SKILL_MAX_BYTES,
+  ensureProjectSubdirectory,
+  LEARNED_AUTHOR,
+  listSkills,
+  parseSkillFrontmatter,
+  readSkill,
+  type SkillSummary,
+  SkillWriteError,
+} from "./skill.ts";
+
+export type NativeReviewPaths = { workspace: string; ledgerPath: string; statePath: string };
+const id = z.string().min(1);
+const scope = { sessionId: id, ownerId: id, threadGeneration: z.int().positive() };
+const triggerSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("explicit"), ...scope, beforeDispatchId: id.optional() }),
+  z.strictObject({ kind: z.literal("proactive"), ...scope, dispatchId: id }),
+  z.strictObject({ kind: z.literal("scheduled") }),
+]);
+
+export type BrainReviewTrigger = z.infer<typeof triggerSchema>;
+export type BrainReviewResult = {
+  status: "no-eligible" | "unchanged" | "saved" | "updated" | "invalidated" | "failed";
+};
+
+export { isLearnThatRequest } from "./brain-evidence.ts";
+
+function select(db: Database, trigger: BrainReviewTrigger) {
+  switch (trigger.kind) {
+    case "scheduled":
+      return findBrainEvidence(db, { skipRoutineReads: true }, true);
+    case "explicit":
+      return findBrainEvidence(db, { ...trigger, latestOnly: true });
+    case "proactive":
+      return findBrainEvidence(db, { ...trigger, recoveryOnly: true });
+  }
+}
+
+type Tool = BrainEvidence["requestedTools"][number];
+
+// Only constants may become procedure text. The evidence chooses the checks and
+// their order. A successful but irrelevant earlier call never becomes a step.
+const checks = {
+  get_current_model: {
+    slug: "current-model",
+    subject: "the requested model and effort",
+    match: /\b(?:(?:current|requested|brain) model|model (?:and )?effort)\b/,
+    step: "Use `get_current_model` for the model and effort requested for this turn. Leave the actual serving model unknown.",
+  },
+  get_session_voice: {
+    slug: "session-voice",
+    subject: "the saved session voice",
+    match: /\b(?:session voice|saved voice|voice (?:for (?:the |this )?)?session)\b/,
+    step: "Use `get_session_voice` for the saved provider and voice. A saved setting does not establish a live call.",
+  },
+  get_daemon_health: {
+    slug: "daemon-health",
+    subject: "daemon health",
+    match: /\bdaemon health\b/,
+    step: "Use `get_daemon_health` for local health. Report operator availability only when returned.",
+  },
+} satisfies Record<Tool, { slug: string; subject: string; match: RegExp; step: string }>;
+
+function match(skill: SkillSummary, wanted: Tool[]) {
+  const words = skill.description.toLowerCase().replace(/[-_\s]+/g, " ");
+  if (!wanted.every((tool) => checks[tool].match.test(words))) return;
+  // A procedure for changing a setting can mention exactly the same subjects.
+  if (
+    !/\b(check|identify|inspect|read|report|look up|show|find|verify|asked about|get)\b/.test(words)
+  )
+    return;
+  const subjects = Object.values(checks).filter((check) => check.match.test(words));
+  return subjects.length === wanted.length ? "exact" : "broader";
+}
+
+async function proposal(workspace: string, proof: BrainEvidence, explicit: boolean) {
+  const wanted = proof.requestedTools;
+  if (!explicit && !proof.recovered && wanted.length === 1) return null;
+  const canonical = "check-" + wanted.map((tool) => checks[tool].slug).join("-and-");
+  const catalog = await listSkills(workspace, { localOnly: true });
+  const matches = catalog.filter((skill) => match(skill, wanted));
+  const learned = matches.filter((skill) => skill.learned && skill.name !== "kate-learn");
+  const exact = learned.filter((skill) => match(skill, wanted) === "exact");
+  const closest = exact.length ? exact : learned;
+  // Do not guess between equally close alternatives or recreate an archived procedure.
+  const target =
+    closest.find((skill) => skill.name === canonical) ??
+    (closest.length === 1 ? closest[0] : undefined);
+  const name = target?.name ?? canonical;
+  if (!target && (matches.length || catalog.some((skill) => skill.name === name))) return null;
+  if (
+    !target &&
+    (await listArchivedSkills(workspace)).some(
+      (skill) => skill.name === name || match(skill, wanted),
+    )
+  )
+    return null;
+  const protection = await checkSkillProtection(workspace, name);
+  if (protection.protected) return null;
+  if (!!target !== protection.exists) throw new Invalidated();
+
+  const existing = target ? await readSkill(workspace, name) : null;
+  if (existing) {
+    const fields = parseSkillFrontmatter(existing.content ?? "");
+    if (
+      !existing.learned ||
+      existing.sha256 !== protection.sha256 ||
+      fields?.description !== target?.description
+    )
+      throw new Invalidated();
+    if (fields?.hidden) return null;
+  }
+  const description = "Check " + wanted.map((tool) => checks[tool].subject).join(" and ") + ".";
+  const original =
+    existing?.content ??
+    `---
+name: ${canonical}
+description: ${description}
+metadata:
+  author: ${LEARNED_AUTHOR}
+---
+
+Use only the requested checks available in this conversation. If a check fails, leave its result unknown.
+`;
+  const steps: string[] = [];
+  const order = new Set(proof.actions.map((action) => action.tool));
+  for (const tool of order) {
+    if (wanted.includes(tool) && !original.includes(tool)) steps.push(checks[tool].step);
+  }
+  if (proof.correction) {
+    const { earlier, verified } = proof.correction;
+    const distinction = `A check of ${checks[earlier.tool].subject} cannot establish ${checks[verified.tool].subject}. Use \`${verified.tool}\` for that question.`;
+    if (!original.includes(distinction)) steps.push(distinction);
+  }
+  if (proof.retry) {
+    const recheck =
+      "If asked about operator availability and the last status is connecting, recheck `get_daemon_health` at most once. Do not poll or retry errors or denials. Only an available snapshot confirms that at least one operator was available.";
+    if (!original.includes(recheck)) steps.push(recheck);
+  }
+  if (!steps.length) return null;
+  const content = original + "\n" + steps.map((step) => "- " + step + "\n").join("");
+  if (Buffer.byteLength(content) > DISCOVERY_SKILL_MAX_BYTES) return null;
+  return { name, content, expected: existing?.sha256 ?? "absent" };
+}
+
+class Invalidated extends Error {}
+
+export async function openReviewHistory({ workspace, ledgerPath, statePath }: NativeReviewPaths) {
+  await mkdir(workspace, { recursive: true, mode: 0o700 });
+  if (dirname(statePath) === join(workspace, ".overseer-learning"))
+    await ensureProjectSubdirectory(workspace, [".overseer-learning"]);
+  else await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  return openHistory(ledgerPath, statePath);
+}
+
+/** One source per invocation. The host owns the run budget and the current owner/lease check. */
+export async function reviewBrainTask(
+  paths: NativeReviewPaths,
+  input: BrainReviewTrigger,
+  isCurrent: () => boolean,
+): Promise<BrainReviewResult> {
+  try {
+    const parsed = triggerSchema.safeParse(input);
+    if (!parsed.success || isCurrent() !== true) return { status: "invalidated" };
+    const trigger = parsed.data;
+    const { workspace } = paths;
+    using history = await openReviewHistory(paths);
+    await recoverSkillWrites(history);
+    const proof = history.transaction(() => select(history, trigger))();
+    if (!proof) {
+      // Auto-review can finish before the owner says "learn that". Check the very same
+      // eligible source, including its current owner and generation, without replaying it.
+      if (
+        trigger.kind === "explicit" &&
+        findBrainEvidence(history, { ...trigger, latestOnly: true, reviewedOnly: true })
+      )
+        return { status: "unchanged" };
+      return { status: "no-eligible" };
+    }
+
+    const verify = () => {
+      if (isCurrent() !== true || !isDeepStrictEqual(proof, select(history, trigger)))
+        throw new Invalidated();
+    };
+    const plan = await proposal(workspace, proof, trigger.kind === "explicit");
+    if (!plan) {
+      history.transaction(() => {
+        verify();
+        if (history.query("SELECT 1 FROM skill_writes WHERE source_ref = ?").get(proof.sourceRef))
+          throw new Invalidated();
+        markReviewed(history, proof.sourceRef);
+      })();
+      return { status: "unchanged" };
+    }
+    await writeLearnedSkill(
+      history,
+      workspace,
+      proof.sourceRef,
+      plan.name,
+      plan.content,
+      plan.expected,
+      undefined,
+      verify,
+    );
+    return { status: plan.expected === "absent" ? "saved" : "updated" };
+  } catch (error) {
+    if (
+      error instanceof Invalidated ||
+      (error instanceof SkillWriteError && error.code === "conflict")
+    )
+      return { status: "invalidated" };
+    return { status: "failed" };
+  }
+}

@@ -20,6 +20,7 @@ import {
   QuietPrepFailovers,
   type QuietPrepInvocation,
 } from "./quiet-prep-failover.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { type QuietPrepBrain, type QuietPrepFallback, runQuietPrepChild } from "./quiet-prep.ts";
 
@@ -126,7 +127,9 @@ describe("quietPrep failover receipts", () => {
       ledger.database.exec("DROP TABLE quiet_prep_failovers; PRAGMA user_version = 45");
       ledger.close();
       ledger = new Ledger(path);
-      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+      expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
       const claims = new QuietPrepFailovers(ledger.database);
       claims.claim(invocation(), "openai-codex");
       claims.claim({ ...invocation(), sessionId: "session-2" }, "openai-codex");

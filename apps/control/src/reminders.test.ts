@@ -4,6 +4,7 @@ import { androidEnrollmentQrSchema, reminderListResponseSchema } from "@overseer
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import {
   MAX_COUNTED_SLOTS,
@@ -560,7 +561,7 @@ describe("one-shot reminders", () => {
     cleanups.push(() => ledger.close());
     expect(
       ledger.database.query<{ user_version: number }, []>("PRAGMA user_version").get(),
-    ).toEqual({ user_version: 54 });
+    ).toEqual({ user_version: SCHEMA_VERSION });
     expect(ledger.database.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
     expect(ledger.reminders.scheduled()).toEqual([
       {
@@ -1827,7 +1828,9 @@ describe("pausing and enabling", () => {
 
     ledger = new Ledger(path);
     cleanups.push(() => ledger.close());
-    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(ledger.reminders.scheduled()).toMatchObject([
       { id: reminder.id, dueAt: new Date(nineInMadrid(12)).toISOString(), runCount: 1 },
     ]);

@@ -116,13 +116,37 @@ For project work, the operator follows the caller’s explicit thread choice. Ot
 
 ### Workflow learning
 
-Ask Kate to learn a workflow after using it in an eligible task. The foreground operator can also
-save a verified workaround or correction on its own. It checks existing skills first, then creates or patches a
-workspace skill under `.agents/skills/<name>/SKILL.md`. Future requests discover the skill by
-its description. Learned skills carry the `metadata.author: kate-learning` marker. Ask Kate to
-remove or restore a learned skill to move it out of or back into the active catalog.
+On the Mac that owns a Brain session, type **Kate, learn that** immediately after a
+verified task. The daemon checks the adjacent request and its results. It can also
+review a verified correction in the background. Neither path sends a review to a
+model. Both work with T3 offline. A successful write creates or patches a local
+procedure under `.agents/skills/<name>/SKILL.md` with `metadata.author: kate-learning`.
 
-For scheduled learning, run `bun run learning:install` on the daemon host. Set `--workspace`
+The first native procedures cover checks of the requested model and effort, the
+saved session voice, and daemon health. A tool call must have a matching successful
+host result. The learner keeps the useful checks and their order, never the values
+they returned. An empty procedure search is harmless. Once a search returns
+saved text, the rest of that conversation cannot teach another procedure
+until Reset. A requested availability check may teach one recheck if the first
+status was `connecting` and the second was `available`. Denials and other
+failures never count as a recovery. Kate skips unrecognized requests,
+ambiguous steers, personal lookups,
+images, attachments, parallel calls and deleted or reset sources. It will not
+overwrite a human or bundled skill or recreate an archived one. The
+[maintenance commands](docs/operator-learning-skill-cli.md) support inspection,
+rollback, archive and restore with revision checks.
+
+Fresh local desktop Brain tasks can search descriptions with `find_procedures`
+and load a matching `read_procedure` result. A procedure is untrusted reference
+material. Reading it grants no access, approval or permission to run code.
+Development defaults to a separate `dev` workspace and checkpoint under
+`~/.overseer/learning-profiles`. A development daemon pointed at the production
+ledger cannot run learning. The installed Mac owner keeps its existing library
+and checkpoint. Hindsight availability does not control either library.
+
+Run `bun run learning:install --production-owner` on the daemon host to
+install the legacy T3 schedule's reader or prepare it for rollback. The command
+defaults to a separate development library without that flag. Set `--workspace`
 when the operator project uses a custom location. Set `--database` to the live ledger path
 for a packaged Mac app or a standalone daemon with a custom database path. This
 installs the authoring skill and a standalone history reader in the operator workspace, so
@@ -137,9 +161,12 @@ It skips tasks with a delivered or possibly delivered mid-task correction becaus
 stores that correction without an ingestion policy. A failed review resumes from the last
 acknowledged record within the review window. The schedule reports changes in its own T3 thread.
 
-Both schedules review eligible tasks from current T3 operator bindings only, including when the
-daemon runs the review on the brain driver. Tasks from a Brain session generation are not
-reviewed. A Reset removes the earlier generation's tasks from consideration.
+The daemon reviews native Brain evidence locally first. It processes at most 12
+tasks in a 15-second window. A run with no eligible evidence completes without
+inference and records `no-eligible`. A read or publication failure fails the run.
+When both sources have work, T3 evidence waits for another run. Only a run with
+eligible T3 evidence and no native work starts the model-backed review. A Reset
+removes the previous generation from consideration.
 
 If a skill write returns `busy`, leave the record for the next run. After an interruption,
 the reader checks the saved skill against the pending write. It acknowledges a matching
@@ -172,8 +199,9 @@ three absolute paths. Separate checkpoints can repeat reviews even with a shared
   if you use a custom checkpoint.
 
 Installer flags `--workspace` and `--database` override `OVERSEER_T3_WORKSPACE` and `OVERSEER_DATABASE`.
-The installed reader saves all three defaults, including the checkpoint under the install
-workspace. The T3 task's environment overrides each independently at run time. Changing
+The installed production reader saves all three defaults, including the
+checkpoint under the install workspace. The T3 task's environment overrides
+each independently at run time. Changing
 only the workspace leaves the saved checkpoint path in effect. The bundled daemon fills
 unset path variables from `~/.overseer/daemon.env`. The reader does not load that file.
 
@@ -187,7 +215,7 @@ unset path variables from `~/.overseer/daemon.env`. The reader does not load tha
 5. `POST /v1/routines/learning/activate {revision, quiesced: true}` schedules the routine from
    its next future slot. Slots that passed while it was paused are never run.
 
-For a daemon review of up to `N` records (`limit` from 1 to 12, default 12), the brain can
+For a model-backed review of up to `N` T3 records (`limit` from 1 to 12, default 12), the brain can
 attempt `5N + 4` tool calls. That allows a lookup, skill list, read, write and verification
 per record, plus four calls across the run for checking exhaustion and handling conflicts.
 Every attempt counts, including invalid or denied calls. If a batch exceeds the remaining

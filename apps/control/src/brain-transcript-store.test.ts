@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { type BrainTurn, brainThreadId } from "./brain-transcript-store.ts";
 import { startBoundSession } from "./test-support.ts";
@@ -187,7 +188,9 @@ describe("schema 39", () => {
     ledger.close();
 
     const upgraded = new Ledger(path);
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
+      user_version: SCHEMA_VERSION,
+    });
     expect(tables(upgraded)).toEqual([...before.keys(), "brain_transcript_entries"].toSorted());
     for (const [table, contents] of before) {
       if (table === "operator_thread_bindings")

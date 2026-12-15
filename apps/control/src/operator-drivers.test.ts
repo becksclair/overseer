@@ -14,6 +14,7 @@ import { fixtureOllamaCredentials } from "@overseer/brain-operator/testing/compl
 import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
 import { OPENAI_LIVE_CALL_RULES, OPERATOR_RUNTIME_CONTRACT } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
+import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 import { Ledger } from "./ledger.ts";
 import {
   anthropicFromEnvironment,
@@ -394,6 +395,45 @@ describe("a brain generation's system prompt", () => {
     } finally {
       await off.manager.close();
       await selected.manager.close();
+      ledger.close();
+      fixture.stop();
+    }
+  });
+
+  test("tells only new session generations about saved procedures", async () => {
+    const fixture = startCodexSseFixture();
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const environment = {
+      OVERSEER_BRAIN_CREDENTIALS: await fixtureCredentials(),
+      OVERSEER_BRAIN_BASE_URL: fixture.baseUrl,
+    };
+    const open = (offersProcedures?: boolean) =>
+      brainFromEnvironment(
+        environment,
+        ledger.brainTranscripts.transcripts,
+        NO_TRANSCRIPTS,
+        (sessionId) => ledger.personaSnapshot(sessionId),
+        undefined,
+        offersProcedures,
+      ).manager;
+    const off = open();
+    const on = open(true);
+    try {
+      ledger.startSessionConnection("voice-1", "openai", "desktop", DEFAULT_VOICE_SETTINGS);
+      await runOnce(await off.bind(BRAIN_TARGET), "old");
+      await off.close();
+      await runOnce(await on.bind(BRAIN_TARGET), "resumed");
+      await runOnce(await on.bind({ ...BRAIN_TARGET, threadId: "voice-1/2" }), "fresh");
+      await runOnce(await on.createRoutine("run-1", BRAIN_MODEL), "scheduled");
+      expect(
+        fixture.requests.map(({ instructions }) =>
+          instructions.join("\n").includes(PROCEDURE_DISCOVERY_PROMPT),
+        ),
+      ).toEqual([false, false, true, false]);
+    } finally {
+      await off.close();
+      await on.close();
       ledger.close();
       fixture.stop();
     }

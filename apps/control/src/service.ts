@@ -96,6 +96,12 @@ import {
   type DaemonToolTrigger,
 } from "./daemon-tool-policy.ts";
 import type { callWeatherData } from "./local-weather.ts";
+import { bindBrainEvidence } from "./learning/brain-evidence.ts";
+import {
+  findProceduresToolName,
+  readProcedureToolName,
+  type procedureDiscovery,
+} from "./learning/discovery.ts";
 import { PlaceBookmarkStore, formatPlaceRecall } from "./place-bookmarks.ts";
 import type { DisplayAssetRoots } from "./display-assets.ts";
 import { tmpdir } from "node:os";
@@ -251,6 +257,11 @@ export type ControlServiceOptions = {
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
+  /**
+   * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
+   * Without it no procedure is offered, and no task is recorded as evidence to learn from.
+   */
+  procedureDiscovery?: ReturnType<typeof procedureDiscovery>;
   judgeToolIntent?: ToolIntentJudge;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
@@ -3123,8 +3134,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       return bindDaemonTools(sessionId, dispatchId, trigger);
     },
     /** The admin desktop owner on a brain generation still owns this dispatch. */
-    ownsDesktopBrain(expected: DaemonToolScope): boolean {
-      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId);
+    ownsDesktopBrain(expected: DaemonToolScope, localOnly = false): boolean {
+      return sameDispatchOwner(expected) && hasDesktopBrainOwner(expected.sessionId, localOnly);
     },
     bindOperatorTools(
       expected: DaemonToolScope,
@@ -3178,6 +3189,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           : undefined;
       const desktopBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId);
       const desktopBrain = trigger === "user" && hasDesktopBrainOwner(sessionId);
+      const localBrainCurrent = () => isCurrent() && hasDesktopBrainOwner(sessionId, true);
+      const procedures =
+        trigger === "user" && hasDesktopBrainOwner(sessionId, true)
+          ? options.procedureDiscovery
+          : undefined;
       const weather = desktopBrain && callWeather?.isCurrent() ? callWeather : undefined;
       // A pause must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderPauses = () =>
@@ -3210,6 +3226,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 ? options.googleContactsRead?.bind(expected, desktopBrainCurrent, lookup.prefix)
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
+            procedures?.bind(localBrainCurrent),
             options.codingWorkers?.bind(
               expected,
               desktopBrainCurrent,
@@ -3242,7 +3259,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === skyCuaObserveToolName ||
           name === gmailLabelReadToolName ||
           name === obsidianFindNotesToolName ||
-          name === obsidianReadNoteToolName,
+          name === obsidianReadNoteToolName ||
+          name === findProceduresToolName ||
+          name === readProcedureToolName,
       )
         ? undefined
         : offered;
@@ -3250,7 +3269,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
       }
-      return {
+      const registry: OperatorToolBinding = {
         tools: [
           ...binding.tools,
           ...(draftTool ? [draftTool] : []),
@@ -3423,6 +3442,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         },
       };
+      // A selected lookup is personal, so nothing from its turn is evidence for a procedure.
+      return procedures && !lookup
+        ? bindBrainEvidence(ledger.database, expected, registry, localBrainCurrent)
+        : registry;
     },
     hasDesktopSnapshotCapability(sessionId: string): boolean {
       const current = ledger.currentSessionConnection(sessionId);

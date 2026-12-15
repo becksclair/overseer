@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 
 let directories: string[] = [];
@@ -146,7 +147,9 @@ describe("operator driver override", () => {
 
     const upgraded = new Ledger(path);
     try {
-      expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+      expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({
+        user_version: SCHEMA_VERSION,
+      });
       expect(tables(upgraded)).toEqual([...before.keys(), "operator_driver_override"].toSorted());
       for (const [table, contents] of before) expect(rows(upgraded, table)).toEqual(contents);
       expect(upgraded.operatorDriverOverride()).toEqual({ revision: 1, driver: null });

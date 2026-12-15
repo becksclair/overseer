@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { DaemonApprovalCommand, DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { createReminderTool, DaemonReminderCreates } from "./daemon-reminder-creates.ts";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { createControlService } from "./service.ts";
 
@@ -382,7 +383,7 @@ test("schema 48 adds the create table to an existing ledger and keeps its remind
     const upgraded = open(path);
     try {
       expect(upgraded.ledger.database.query("PRAGMA user_version").get()).toEqual({
-        user_version: 54,
+        user_version: SCHEMA_VERSION,
       });
       expect(upgraded.routines().map(({ title }) => title)).toEqual(["Existing"]);
       const proposal = upgraded.proposed();

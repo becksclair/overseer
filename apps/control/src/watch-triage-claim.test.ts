@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SCHEMA_VERSION } from "./ledger-schema.ts";
 import { Ledger } from "./ledger.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { createControlService } from "./service.ts";
@@ -69,7 +70,9 @@ test("schema 50 upgrades in place and the first retry after process exit recover
   const ledger = new Ledger(path);
   cleanups.push(() => ledger.close());
   const store = new WatchRuleStore(ledger.database);
-  expect(ledger.database.query("PRAGMA user_version").get()).toEqual({ user_version: 54 });
+  expect(ledger.database.query("PRAGMA user_version").get()).toEqual({
+    user_version: SCHEMA_VERSION,
+  });
   expect(store.findRule(rule.id)).toEqual(rule);
   const claim = store.triageClaim(build.eventId);
   expect(claim?.digest).toHaveLength(64);

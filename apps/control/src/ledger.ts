@@ -136,6 +136,7 @@ import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
+import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 
 export { SCHEMA_VERSION };
@@ -1166,6 +1167,11 @@ export class Ledger {
       this.transaction(() => {
         migrateDaemonToolApprovals(this.database);
         this.database.exec("PRAGMA user_version = 54");
+      });
+    if (version < 55)
+      this.transaction(() => {
+        migrateBrainEvidence(this.database);
+        this.database.exec("PRAGMA user_version = 55");
       });
   }
 

@@ -1,6 +1,5 @@
 import { mkdir } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import {
   acknowledge,
   type Disposition,
@@ -15,13 +14,39 @@ import {
   T3McpClient,
   t3AccessToken,
 } from "../packages/t3-operator/src/index.ts";
+import {
+  assertNoWorkspaceSymlinkAlias,
+  extractScopeFlags,
+  formatCliError,
+  resolveCliScope,
+} from "./operator-learning-skill.ts";
 
-/** The scheduled review's command line: `history next [threadId] [--local] | done <sourceRef>`. */
-async function main() {
-  const args = process.argv.slice(2);
-  // --local reads actions from the ledger alone, with no T3 credential or connection.
-  const local = args.includes("--local");
-  const [command, value, ...rest] = args.filter((arg) => arg !== "--local");
+const USAGE =
+  "Usage: history next [threadId] [--local] [scope] | done <sourceRef> [--wrote <skill>@<sha256> | --skipped] [scope]";
+
+function parseHistoryArgs(argv: string[]) {
+  const { rest: afterScope, scope } = extractScopeFlags(argv, USAGE);
+  let database: string | undefined;
+  let local = false;
+  const positional: string[] = [];
+
+  for (let index = 0; index < afterScope.length; index++) {
+    const token = afterScope[index]!;
+    if (token === "--local") {
+      local = true;
+    } else if (token === "--database") {
+      if (database !== undefined) throw new Error("Duplicate --database flag");
+      const value = afterScope[index + 1];
+      if (value === undefined || value.startsWith("--"))
+        throw new Error(`Missing value for --database\n\n${USAGE}`);
+      database = value;
+      index++;
+    } else {
+      positional.push(token);
+    }
+  }
+
+  const [command, value, ...rest] = positional;
   // done may name its disposition: a skill write to verify, or a deliberate skip.
   const wrote =
     rest.length === 2 && rest[0] === "--wrote"
@@ -36,24 +61,36 @@ async function main() {
     command === "next"
       ? !rest.length
       : command === "done" && !!value && !local && (!rest.length || !!disposition);
-  if (!valid)
-    throw new Error(
-      "Usage: history next [threadId] [--local] | done <sourceRef> [--wrote <skill>@<sha256> | --skipped]",
-    );
-  const root = process.env.OVERSEER_PROJECT_DIR || join(homedir(), "projects", "overseer");
-  const ledgerPath = process.env.OVERSEER_DATABASE ?? join(root, ".overseer", "overseer.sqlite");
-  const workspace = process.env.OVERSEER_T3_WORKSPACE ?? join(homedir(), ".overseer", "operator");
-  const statePath =
-    process.env.OVERSEER_LEARNING_STATE ?? join(workspace, ".overseer-learning", "reviewed.sqlite");
-  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
-  const db = openHistory(ledgerPath, statePath);
+  if (!valid) throw new Error(USAGE);
+
+  return { command, value, local, disposition, database, scope };
+}
+
+/**
+ * The scheduled review's history command line. Owner-deployed bundles preserve baked paths and T3
+ * access; source invocations isolate to a non-production profile with local-only evidence reads
+ * unless `--production-owner` is passed explicitly.
+ */
+async function main() {
+  const { command, value, local, disposition, database, scope } = parseHistoryArgs(
+    process.argv.slice(2),
+  );
+  const resolved = resolveCliScope(scope, {
+    runtimeLedgerPath: database,
+    allowInstalled: true,
+  });
+  await assertNoWorkspaceSymlinkAlias(resolved.workspace);
+
+  await mkdir(dirname(resolved.statePath), { recursive: true, mode: 0o700 });
+  const db = openHistory(resolved.ledgerPath, resolved.statePath);
   try {
     if (command === "done") {
-      if (disposition) await acknowledge(db, workspace, value!, disposition);
+      if (disposition) await acknowledge(db, resolved.workspace, value!, disposition);
       else markReviewed(db, value!);
       return;
     }
-    if (local) {
+    // Isolated source/dev/test invocations never read T3 credentials or contact T3.
+    if (local || !resolved.allowT3) {
       console.log(JSON.stringify(await nextEvidence(db, "local", value ?? null)));
       return;
     }
@@ -86,4 +123,8 @@ async function main() {
   }
 }
 
-if (import.meta.main) await main();
+if (import.meta.main)
+  await main().catch((error: unknown) => {
+    console.error(formatCliError(error));
+    process.exit(1);
+  });
