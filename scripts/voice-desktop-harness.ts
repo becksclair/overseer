@@ -219,13 +219,21 @@ async function pressComputerUse(
   return at;
 }
 
+// The guest sound device runs at 48 kHz. At 256 frames its I/O budget was
+// about 6 ms. On two loaded calls the scheduler alone took 14–16 ms at p95
+// and client work typically took another 2 ms. 1024 frames give one real
+// output callback about 21 ms. This Chromium request applies only to the
+// isolated rehearsal and call. It does not change timestamps or samples.
+const GUEST_AUDIO_BUFFER_FRAMES = 1024;
+
 /** How both a call and its rehearsal start the app. */
-const appCommand = (app: string, home: string, debugPort: number) => [
+export const appCommand = (app: string, home: string, debugPort: number) => [
   join(app, "Contents/MacOS/Overseer"),
   `--user-data-dir=${join(home, "electron")}`,
   `--remote-debugging-port=${debugPort}`,
   "--synthetic-mic",
   "--mute-audio",
+  `--audio-buffer-size=${GUEST_AUDIO_BUFFER_FRAMES}`,
   "--use-mock-keychain",
   // Other windows cover this one while Kate works, and its timers must keep their pace.
   "--disable-background-timer-throttling",
@@ -256,6 +264,7 @@ function assertReady() {
 }
 
 function reportCapture(report: Record<string, unknown>, heard: ClientRecording) {
+  report.requestedAudioBufferFrames = GUEST_AUDIO_BUFFER_FRAMES;
   report.capture = heard.diagnostics;
   report.audioStartMs = heard.audioStartMs;
   report.clockUncertaintyMs = heard.clockUncertaintyMs;

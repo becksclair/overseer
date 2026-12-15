@@ -40,9 +40,20 @@ import {
   type Drained,
   type Tone,
 } from "./voice-desktop-harness-capture.ts";
+import { appCommand } from "./voice-desktop-harness.ts";
 import { interruptedBoth, readPartnerWork } from "./voice-desktop-harness-stop.ts";
 import { analyzeRecording, attach } from "./voice-selftest.ts";
 import { conversation } from "./voice-transcript.ts";
+
+test("the guest rehearsal and call ask Chromium for enough time to run the output callback", () => {
+  const cmd = appCommand("/tmp/Overseer.app", "/tmp/fixture", 4528);
+  expect(cmd.filter((arg) => arg.startsWith("--audio-buffer-size="))).toEqual([
+    "--audio-buffer-size=1024",
+  ]);
+  expect(cmd).toContain("--synthetic-mic");
+  expect(cmd).toContain("--mute-audio");
+  expect(cmd).not.toContain("--disable-audio-output");
+});
 
 const directory = mkdtempSync(join(tmpdir(), "overseer-joe-test-"));
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
