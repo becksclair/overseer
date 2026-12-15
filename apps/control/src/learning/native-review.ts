@@ -84,7 +84,7 @@ function match(skill: SkillSummary, wanted: Tool[]) {
 
 async function proposal(workspace: string, proof: BrainEvidence, explicit: boolean) {
   const wanted = proof.requestedTools;
-  if (!explicit && !proof.correction && wanted.length === 1) return null;
+  if (!explicit && !proof.recovered && wanted.length === 1) return null;
   const canonical = "check-" + wanted.map((tool) => checks[tool].slug).join("-and-");
   const catalog = await listSkills(workspace, { localOnly: true });
   const matches = catalog.filter((skill) => match(skill, wanted));
@@ -140,6 +140,11 @@ Use only the requested checks available in this conversation. If a check fails, 
     const { earlier, verified } = proof.correction;
     const distinction = `A check of ${checks[earlier.tool].subject} cannot establish ${checks[verified.tool].subject}. Use \`${verified.tool}\` for that question.`;
     if (!original.includes(distinction)) steps.push(distinction);
+  }
+  if (proof.retry) {
+    const recheck =
+      "If asked about operator availability and the last status is connecting, recheck `get_daemon_health` at most once. Do not poll or retry errors or denials. Only an available snapshot confirms that at least one operator was available.";
+    if (!original.includes(recheck)) steps.push(recheck);
   }
   if (!steps.length) return null;
   const content = original + "\n" + steps.map((step) => "- " + step + "\n").join("");

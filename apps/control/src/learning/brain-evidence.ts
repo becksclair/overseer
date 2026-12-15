@@ -44,13 +44,24 @@ const confirmedReads = {
 const emptySearch = z.strictObject({ kind: z.literal("unavailable"), reason: z.string() });
 const maxActions = 16;
 
-// A completed model turn, an accepted job or a tool call alone proves no outcome.
-// Admit only these host reads with their own positive result. Never store their values.
-function confirmed(tool: string, result: unknown) {
-  return (
-    Object.hasOwn(confirmedReads, tool) &&
-    confirmedReads[tool as ReadTool].safeParse(result).success
-  );
+// Schema 55 stores a closed set of stamps in the tool column. A successful health
+// read can still leave operator readiness pending. Never infer this from an error,
+// a missing snapshot or "unavailable" (which can mean missing credentials).
+const pending = "get_daemon_health:pending";
+const ready = "get_daemon_health:ready";
+function readStamp(
+  tool: string,
+  result: unknown,
+): ReadTool | typeof pending | typeof ready | undefined {
+  if (!Object.hasOwn(confirmedReads, tool)) return;
+  const name = tool as ReadTool;
+  const parsed = confirmedReads[name].safeParse(result);
+  if (!parsed.success) return;
+  if (parsed.data.kind === "result") {
+    if (parsed.data.operator?.status === "connecting") return pending;
+    if (parsed.data.operator?.status === "available") return ready;
+  }
+  return name;
 }
 
 /** An empty search proves nothing, but its stamp keeps it from looking like an unexplained step. */
@@ -87,12 +98,13 @@ export function bindBrainEvidence(
     async invoke(name, args, call) {
       const result = await binding.invoke(name, args, call);
       try {
+        const stamp = foundNothing(name, result) ? findProceduresToolName : readStamp(name, result);
         if (
           scope.ownerId &&
           call.toolCallId &&
           !call.signal?.aborted &&
           !call.untrustedSources?.length &&
-          (confirmed(name, result) || foundNothing(name, result)) &&
+          stamp &&
           isCurrent()
         ) {
           db.query(`INSERT OR IGNORE INTO brain_learning_actions
@@ -105,7 +117,7 @@ export function bindBrainEvidence(
             ownerId,
             ref,
             actionId(ref, call.toolCallId),
-            name,
+            stamp,
             scope.sessionId,
             scope.dispatchId,
             scope.taskId,
@@ -131,7 +143,13 @@ export type BrainFilter = {
   beforeDispatchId?: string;
 };
 
-type Action = { actionId: string; tool: ReadTool; kind: "dynamic_tool"; status: "completed" };
+type Action = {
+  actionId: string;
+  tool: ReadTool;
+  kind: "dynamic_tool";
+  status: "completed";
+  readiness?: "pending" | "ready";
+};
 export type BrainEvidence = {
   sourceRef: string;
   threadId: string;
@@ -142,6 +160,7 @@ export type BrainEvidence = {
   outcome: string;
   actions: Action[];
   recovered: boolean;
+  retry?: { basis: "operator readiness recheck"; earlier: Action; verified: Action };
   correction?: {
     basis: "owner correction" | "requested read after unrelated read";
     earlier: Action;
@@ -246,6 +265,12 @@ function intent(instruction: string) {
     .replace(/\bwhat['’]s\b/g, "what is")
     .replace(/[\s,.:?!—-]+/g, " ")
     .trim();
+  if (
+    /^(?:please )?(?:check|get|read|report|show) (?:the )?daemon health and (?:the )?operator availability$/.test(
+      text,
+    )
+  )
+    return { tools: ["get_daemon_health"] as ReadTool[], correction: false, readiness: true };
   const request = text.replace(/^(?:no|correction) /, "").replace(/^i (?:meant|asked for) /, "");
   const words = new Set(request.split(" "));
   if ([...words].some((word) => !requestWords.has(word))) return;
@@ -261,10 +286,16 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
   if (reference(task) !== task.sourceRef) return;
   const stamps = db
     .query<
-      { action_id: string; tool: ReadTool | typeof findProceduresToolName; source_ref: string },
+      {
+        action_id: string;
+        tool: string;
+        source_ref: string;
+        owner_hash: string;
+        session_id: string;
+      },
       [string]
     >(`
-    SELECT action_id, tool, source_ref FROM ledger.brain_learning_actions WHERE dispatch_id = ? LIMIT ${maxActions + 1}
+    SELECT action_id, tool, source_ref, owner_hash, session_id FROM ledger.brain_learning_actions WHERE dispatch_id = ? LIMIT ${maxActions + 1}
   `)
     .all(task.dispatchId);
   if (!stamps.length || stamps.length > maxActions) return;
@@ -298,11 +329,27 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
     if (!step.itemId || typeof step.itemId !== "string") return;
     const id = actionId(task.sourceRef, step.itemId);
     const stamp = remaining.get(id);
-    if (!stamp || stamp.source_ref !== task.sourceRef || stamp.tool !== step.tool) return;
+    if (
+      !stamp ||
+      stamp.source_ref !== task.sourceRef ||
+      stamp.owner_hash !== task.ownerId ||
+      stamp.session_id !== task.sessionId
+    )
+      return;
+    const readiness =
+      stamp.tool === pending ? "pending" : stamp.tool === ready ? "ready" : undefined;
+    const tool = readiness ? "get_daemon_health" : stamp.tool;
+    if (tool !== step.tool) return;
     remaining.delete(id);
-    if (stamp.tool === findProceduresToolName) continue;
-    if (!Object.hasOwn(reads, stamp.tool)) return;
-    actions.push({ actionId: id, tool: stamp.tool, kind: "dynamic_tool", status: "completed" });
+    if (tool === findProceduresToolName) continue;
+    if (!Object.hasOwn(reads, tool)) return;
+    actions.push({
+      actionId: id,
+      tool: tool as ReadTool,
+      kind: "dynamic_tool",
+      status: "completed",
+      ...(readiness && { readiness }),
+    });
   }
   return actions;
 }
@@ -316,8 +363,14 @@ function episode(db: Database, task: Task): BrainEvidence | null {
 
   const verified = actions.at(-1)!;
   if (!request.tools.includes(verified.tool)) return null;
+  let retry: BrainEvidence["retry"];
   let correction: BrainEvidence["correction"];
-  if (request.correction) {
+  if (request.readiness) {
+    if (verified.readiness !== "ready") return null;
+    if (actions.length === 2 && actions[0]!.readiness === "pending") {
+      retry = { basis: "operator readiness recheck", earlier: actions[0]!, verified };
+    } else if (actions.length !== 1) return null;
+  } else if (request.correction) {
     // Look up the immediately preceding admission before testing eligibility.
     // Filtering first could misattribute a correction to an older task.
     const previous = db
@@ -353,11 +406,16 @@ function episode(db: Database, task: Task): BrainEvidence | null {
     threadId: threadRef(task),
     completedAt: task.completedAt,
     status: "completed",
-    request: `Check ${request.tools.map((tool) => reads[tool]).join(" and ")}`,
+    request: request.readiness
+      ? "Check daemon health and operator availability"
+      : `Check ${request.tools.map((tool) => reads[tool]).join(" and ")}`,
     requestedTools: request.tools,
-    outcome: `Confirmed read of ${reads[verified.tool]}`,
+    outcome: request.readiness
+      ? "Confirmed aggregate operator availability"
+      : `Confirmed read of ${reads[verified.tool]}`,
     actions,
-    recovered: !!correction,
+    recovered: !!correction || !!retry,
+    ...(retry && { retry }),
     ...(correction && { correction }),
   };
 }

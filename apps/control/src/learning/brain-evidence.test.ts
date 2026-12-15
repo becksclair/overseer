@@ -270,3 +270,99 @@ test("recover a published Brain write once without replaying the source", async 
   expect(db.query("SELECT * FROM skill_writes").all()).toEqual([]);
   expect(db.query("SELECT * FROM reviewed").all()).toEqual([{ source_ref: source.sourceRef }]);
 });
+
+test("the daemon's passive connecting then available snapshots prove one requested recheck after restart", async () => {
+  const { run, reopen, ledger } = setup();
+  const dispatchId = await run("Check daemon health and operator availability.", [health, health], {
+    snapshots: [{ status: "connecting" }, { status: "available" }],
+  });
+  const db = reopen();
+  const evidence = await nextBrainEvidence(db, { ...latest, dispatchId, recoveryOnly: true });
+  expect(evidence?.recovered).toBe(true);
+  expect(evidence?.correction).toBeUndefined();
+  expect(evidence?.retry).toEqual({
+    basis: "operator readiness recheck",
+    earlier: evidence!.actions[0]!,
+    verified: evidence!.actions[1]!,
+  });
+  expect(evidence?.actions.map((action) => action.tool)).toEqual([health, health]);
+  expect(evidence?.actions[0]?.actionId === evidence?.actions[1]?.actionId).toBe(false);
+  expect(JSON.stringify(evidence).includes("synthetic")).toBe(false);
+  expect(await nextBrainEvidence(db, { ...latest, ownerId: "other" })).toBeNull();
+  ledger.database
+    .exec(`UPDATE session_events SET envelope_json=json_set(envelope_json, '$.payload.itemId', 'synthetic-call-0')
+    WHERE event_type='TaskProgress'`);
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+});
+
+const snapshot = (status: string) => ({ kind: "result", ok: true, operator: { status } });
+
+test("a repeat needs exactly one transitional snapshot and a positive follow-up for the requested read", async () => {
+  const { db, run } = setup();
+  const request = "Check daemon health and operator availability";
+  const pending = snapshot("connecting");
+  const ready = snapshot("available");
+  for (const sequence of [
+    [pending],
+    [ready, ready],
+    [ready, pending],
+    [pending, pending],
+    [pending, results[health]],
+    [pending, snapshot("failed")],
+    [pending, snapshot("unavailable")],
+    [snapshot("unavailable"), ready],
+    [snapshot("failed"), ready],
+    [{ kind: "denied", reason: "not allowed" }, ready],
+    [{ kind: "unavailable", reason: "timeout" }, ready],
+    [{ ...pending, detail: "synthetic" }, ready],
+    [pending, pending, ready],
+  ]) {
+    await run(
+      request,
+      sequence.map(() => health),
+      { sequence },
+    );
+    expect(await nextBrainEvidence(db, latest)).toBeNull();
+  }
+  for (const options of [
+    { current: false },
+    { excluded: true },
+    { sources: ["operator-skill"] },
+    { sources: ["batch"] },
+    { failed: true },
+  ]) {
+    await run(request, [health, health], { sequence: [pending, ready], ...options });
+    expect(await nextBrainEvidence(db, latest)).toBeNull();
+  }
+  await run("Check the current model", [health, health], { sequence: [pending, ready] });
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+  await run("Check daemon health", [health, health], { sequence: [pending, ready] });
+  expect(await nextBrainEvidence(db, { ...latest, recoveryOnly: true })).toBeNull();
+  await run(request, [health, model], { sequence: [pending, results[model]] });
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+  await run(request, [health], { sequence: [ready] });
+  expect((await nextBrainEvidence(db, latest))?.recovered).toBe(false);
+});
+
+test("a changed owner or unrecognized stamp on either call breaks the retry proof", async () => {
+  const { db, run, ledger } = setup();
+  for (const update of [
+    "owner_hash='different'",
+    "tool='get_daemon_health:unknown'",
+    "tool='get_daemon_health'",
+  ]) {
+    const dispatchId = await run(
+      "Kate, CHECK daemon health and operator availability!",
+      [health, health],
+      {
+        snapshots: [{ status: "connecting" }, { status: "available" }],
+      },
+    );
+    expect((await nextBrainEvidence(db, latest))?.recovered).toBe(true);
+    ledger.database
+      .query(`UPDATE brain_learning_actions SET ${update}
+      WHERE dispatch_id=? AND tool='get_daemon_health:pending'`)
+      .run(dispatchId);
+    expect(await nextBrainEvidence(db, latest)).toBeNull();
+  }
+});

@@ -1,6 +1,8 @@
 import { expect } from "bun:test";
 import { join } from "node:path";
+import type { OperatorAvailability } from "@overseer/operator-contract";
 import { task } from "../brain-driver-fixture.ts";
+import { DaemonToolPolicy } from "../daemon-tool-policy.ts";
 import { Ledger } from "../ledger.ts";
 import { startBoundSession } from "../test-support.ts";
 import { bindBrainEvidence, migrateBrainEvidence } from "./brain-evidence.ts";
@@ -49,6 +51,13 @@ export function setup() {
     modelId: "gpt-synthetic",
     variant: "[]",
   });
+  ledger.appendEvent(sessionId, connectionEpoch, {
+    type: "SessionReady",
+    eventId: "synthetic-ready",
+    source: "system",
+    ingestionPolicy: "exclude",
+    payload: { owner: "desktop", resumed: false },
+  });
   const reopen = () => {
     const db = openHistory(file, state);
     databases.push(db);
@@ -65,6 +74,8 @@ export function setup() {
       current?: boolean;
       result?: unknown;
       found?: unknown;
+      sequence?: unknown[];
+      snapshots?: OperatorAvailability[];
       failed?: boolean;
       acceptedOnly?: boolean;
       sources?: readonly string[];
@@ -97,13 +108,22 @@ export function setup() {
       ],
     );
     if (options.acceptedOnly) return dispatchId;
+    const snapshots = options.snapshots?.slice();
+    const policy =
+      snapshots &&
+      new DaemonToolPolicy(ledger, {
+        availabilitySnapshot: () => snapshots.shift(),
+      }).bind("user", () => scope);
+    let position = 0;
     const binding = bindBrainEvidence(
       ledger.database,
       scope,
       {
         tools: [],
         async invoke(name) {
-          return reply(name);
+          return policy
+            ? policy.invoke(name, {})
+            : (options.sequence?.[position++] ?? reply(name));
         },
       },
       () => options.current ?? true,
@@ -121,7 +141,8 @@ export function setup() {
         {},
         { toolCallId: itemId, untrustedSources: options.sources },
       );
-      expect(result).toBe(reply(name));
+      if (policy) expect(result).toMatchObject({ kind: "result", ok: true });
+      else expect(result).toBe(options.sequence?.[index] ?? reply(name));
     }
     const eventId = "terminal:" + dispatchId;
     ledger.appendTaskEvent(

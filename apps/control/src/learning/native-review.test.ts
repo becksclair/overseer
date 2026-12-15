@@ -327,3 +327,29 @@ test("a failed review exposes no diagnostics and leaves the task available", asy
   ).toEqual({ status: "failed" });
   expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "saved" });
 });
+
+test("a proven operator readiness recheck adds one conditional step without teaching polling", async () => {
+  const { paths, workspace, run } = setup();
+  await run("Check daemon health", [health]);
+  expect(await reviewBrainTask(paths, explicit, current)).toEqual({ status: "saved" });
+  const name = "check-daemon-health";
+  const original = await readSkill(workspace, name);
+  const retry = () =>
+    run("Check daemon health and operator availability", [health, health], {
+      snapshots: [{ status: "connecting" }, { status: "available" }],
+    });
+  const first = await retry();
+  expect(await reviewBrainTask(paths, proactive(first), current)).toEqual({ status: "updated" });
+  const updated = await readSkill(workspace, name);
+  expect(updated.content?.startsWith(original.content!)).toBe(true);
+  expect(updated.content).toContain("connecting");
+  expect(updated.content).toContain("at most once");
+  expect(updated.content).toContain("Do not poll");
+  expect(updated.content).not.toContain("synthetic");
+  expect(await reviewBrainTask(paths, proactive(first), current)).toEqual({
+    status: "no-eligible",
+  });
+  await retry();
+  expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
+  expect((await listSkillRevisions(workspace, name)).length).toBe(2);
+});
