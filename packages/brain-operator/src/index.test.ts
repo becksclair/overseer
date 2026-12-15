@@ -2894,54 +2894,76 @@ describe("Fireworks foreground Brain", () => {
     expect(wire).toHaveLength(2);
   });
 
-  test.each(["prefix", "call", "group", "extra image", "desktop history"])(
-    "observation refuses a changed %s at the wire",
-    async (kind) => {
-      const harness = kind === "desktop history" ? await desktopSetup() : await visionSetup();
-      const { run, wire } = harness;
-      const png = "png" in harness ? harness.png : harness.first;
-      const prototype = Object.getPrototypeOf(createModels()) as ReturnType<typeof createModels>;
-      const stream = prototype.streamSimple;
-      let changed = false;
-      const spy = spyOn(prototype, "streamSimple").mockImplementation(function (
-        this: typeof prototype,
-        model,
-        context,
-        options,
-      ) {
-        if (context.messages.at(-1)?.role !== "toolResult")
-          return stream.call(this, model, context, options);
-        return stream.call(this, model, context, {
-          ...options,
-          async onPayload(payload, selected) {
-            await options?.onPayload?.(payload, selected);
-            if (
-              !payload ||
-              typeof payload !== "object" ||
-              !("messages" in payload) ||
-              !Array.isArray(payload.messages)
-            )
-              throw new Error("Missing fixture messages");
-            const messages = payload.messages;
-            if (kind === "desktop history") {
-              if (messages.length < 6) return;
-              messages[2].tool_calls[0].function.arguments = '{"text":"private-history"}';
-            }
-            if (kind === "prefix") messages[0].content = "Changed system prompt";
-            if (kind === "call") messages.at(-2).tool_call_id = "different";
-            if (kind === "group") messages.at(-1).content[0].text = "Changed provenance";
-            if (kind === "extra image") messages.at(-1).content.push(messages.at(-1).content[1]);
-            changed = true;
-          },
-        });
+  test.each([
+    "prefix",
+    "call",
+    "group",
+    "extra image",
+    "desktop history",
+    "desktop duplicate",
+    "desktop missing",
+    "desktop extra",
+    "desktop unknown",
+    "desktop schema",
+  ])("observation refuses a changed %s at the wire", async (kind) => {
+    const desktop = kind.startsWith("desktop ");
+    const harness = desktop ? await desktopSetup() : await visionSetup();
+    const { run, wire } = harness;
+    const png = "png" in harness ? harness.png : harness.first;
+    const prototype = Object.getPrototypeOf(createModels()) as ReturnType<typeof createModels>;
+    const stream = prototype.streamSimple;
+    let changed = false;
+    const spy = spyOn(prototype, "streamSimple").mockImplementation(function (
+      this: typeof prototype,
+      model,
+      context,
+      options,
+    ) {
+      if (context.messages.at(-1)?.role !== "toolResult")
+        return stream.call(this, model, context, options);
+      return stream.call(this, model, context, {
+        ...options,
+        async onPayload(payload, selected) {
+          await options?.onPayload?.(payload, selected);
+          if (
+            !payload ||
+            typeof payload !== "object" ||
+            !("messages" in payload) ||
+            !Array.isArray(payload.messages)
+          )
+            throw new Error("Missing fixture messages");
+          const messages = payload.messages;
+          // First list the windows, then observe one. Apply the mutation to
+          // a continuation carrying an actual image in every test.
+          if (desktop && messages.length < 6) return;
+          if (desktop && kind !== "desktop history") {
+            if (!("tools" in payload) || !Array.isArray(payload.tools))
+              throw new Error("Missing fixture declarations");
+            const declarations = payload.tools;
+            if (kind === "desktop duplicate") declarations[1] = declarations[0];
+            if (kind === "desktop missing") declarations.pop();
+            if (kind === "desktop extra") declarations.push(declarations[0]);
+            if (kind === "desktop unknown") declarations[0].function.name = "desktop_unavailable";
+            if (kind === "desktop schema")
+              declarations[0].function.description = "Other instructions";
+          }
+          if (kind === "desktop history") {
+            messages[2].tool_calls[0].function.arguments = '{"text":"private-history"}';
+          }
+          if (kind === "prefix") messages[0].content = "Changed system prompt";
+          if (kind === "call") messages.at(-2).tool_call_id = "different";
+          if (kind === "group") messages.at(-1).content[0].text = "Changed provenance";
+          if (kind === "extra image") messages.at(-1).content.push(messages.at(-1).content[1]);
+          changed = true;
+        },
       });
-      cleanup.push(() => spy.mockRestore());
-      expect((await run()).at(-1)?.kind).toBe("failed");
-      expect(changed).toBe(true);
-      expect(wire).toHaveLength(kind === "desktop history" ? 2 : 1);
-      expect(png.some(Boolean)).toBe(false);
-    },
-  );
+    });
+    cleanup.push(() => spy.mockRestore());
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(changed).toBe(true);
+    expect(wire).toHaveLength(desktop ? 2 : 1);
+    expect(png.some(Boolean)).toBe(false);
+  });
 
   test.each(["look", "desktop"])(
     "the restored %s observation contributes only its source label to the next binding",
@@ -3263,6 +3285,49 @@ describe("Fireworks foreground Brain", () => {
       run,
     };
   }
+
+  test("desktop switches between one look and full controls on the same thread", async () => {
+    const { operator, tools, fixture, rejections } = await desktopSetup();
+    const [listWindows, observeWindow, typeText] = tools.tools;
+    const inspect = { ...listWindows!, name: "desktop_inspect_elements" };
+    const seen: string[][] = [];
+    const called: string[] = [];
+    fixture.inspect((_messages, offered) => {
+      seen.push(offered.map((tool) => tool.function.name));
+      const first = seen.length % 2 === 1;
+      fixture.end(first ? { toolCall: "desktop_list_windows", toolArguments: "{}" } : {});
+      fixture.answer(() => (first ? "" : "[observed] There are no matching windows."));
+    });
+    for (const [i, active] of [false, true, false, true].entries()) {
+      // The host changes the observation instructions when Computer Use changes.
+      // Pi retains inspect_elements and re-adds observe after it.
+      const offered = [
+        listWindows!,
+        { ...observeWindow!, description: active ? "Observe before input." : "One look only." },
+        inspect,
+        ...(active ? [typeText!] : []),
+      ];
+      const binding: OperatorToolBinding = {
+        ...tools,
+        tools: offered,
+        async invoke(name) {
+          called.push(name);
+          return desktopObservation({
+            data: { kind: "windows", windows: [], omitted: 0 },
+            isCurrent: () => true,
+          });
+        },
+      };
+      const stream = await subscribe(operator);
+      await operator.dispatch(modelPrompt("step-" + i, "List my windows."), { tools: binding });
+      const result = await untilTerminal(stream);
+      expect(result.at(-1)?.kind).toBe("completed");
+      const expected = offered.map((tool) => tool.name);
+      expect(seen.slice(i * 2)).toEqual([expected, expected]);
+    }
+    expect(rejections).toEqual([]);
+    expect(called).toEqual(Array(4).fill("desktop_list_windows"));
+  });
 
   test("desktop continues list, observe and action on the same Brain, each result once", async () => {
     const {

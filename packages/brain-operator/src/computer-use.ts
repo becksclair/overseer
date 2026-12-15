@@ -1544,14 +1544,21 @@ function validateRequest(
   frames: Frame[],
   compact: boolean,
 ) {
-  const { messages, tools } = body;
+  const { messages, tools: declarations } = body;
   if (
     !Array.isArray(messages) ||
-    !Array.isArray(tools) ||
-    tools.length !== names.length ||
-    tools.some((tool, i) => tool?.function?.name !== names[i])
+    !Array.isArray(declarations) ||
+    declarations.length !== names.length
   )
     throw unavailable();
+  // Pi removes and re-adds a tool when its instructions change, moving it behind
+  // unchanged tools. Match the exact current grant by name before pinning the
+  // order for this request and every subsequent prefix check.
+  const offered = new Map(declarations.map((tool) => [tool?.function?.name, tool]));
+  if (offered.size !== names.length || names.some((name) => !offered.has(name)))
+    throw unavailable();
+  const tools = names.map((name) => offered.get(name));
+  body.tools = tools;
   if (!frames.length) return { digest: digest([messages, tools]), length: messages.length };
   const images = frames.filter((frame) => frame.image);
   const end = messages.length - frames.length - 1 - (images.length ? 1 : 0);
