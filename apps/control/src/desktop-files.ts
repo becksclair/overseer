@@ -543,10 +543,9 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
     if (attempts.has(attemptKey)) return refused("DuplicateAction");
     const source = handles.get(call.args.source);
     if (!source?.parent || source.identity.type !== "file") return refused("StaleEntry");
-    const target =
-      call.name === "desktop_move_file" ? handles.get(call.args.folder) : source.parent;
+    const target = call.args.folder === undefined ? source.parent : handles.get(call.args.folder);
     if (!target || target.identity.type !== "folder") return refused("StaleEntry");
-    const name = call.args.new_name ?? source.identity.name;
+    const name = call.name === "desktop_rename_file" ? call.args.new_name : source.identity.name;
     const destination = child(target, name);
 
     if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
@@ -625,7 +624,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
             proof: {
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
-              ...(call.name === "desktop_move_file" && {
+              ...(call.args.folder !== undefined && {
                 sourceFolderName: source.parent.entry.name,
                 folderName: target.entry.name,
               }),

@@ -569,7 +569,7 @@ export function bindDesktop(
       result.kind === "action" && reportScope("effect") === "verified"
         ? {
             reportScope:
-              "The file change was independently verified at this step’s source and destination. If that completes the request, report it now. Do not infer the original location or that other files or folders were untouched.",
+              "This file change was independently verified at the source and destination. No further lookup is needed to verify this step. If it completes the request, answer now. Do not infer earlier changes or what stayed untouched.",
           }
         : observationOnly();
     let repeated = false;
@@ -591,8 +591,9 @@ export function bindDesktop(
         ...result,
         ...scope,
         ...(repeated && {
-          repetition:
-            "This folder check returned the same page again. Compare your findings across folders. Use a listed folder handle for a different check or inspect related folders together. If the requested source is missing, verify its current location before acting. Report what you can verify if blocked.",
+          repetition: verifiedFile
+            ? "This check returned the same page. Use the verified file changes in the history. They already include a source and destination check. Report completed steps now unless you have another distinct step to do. Report any conflict or blocker."
+            : "This folder check returned the same page. Use a listed folder handle to check another location, or inspect related folders together. A browser may have saved a download elsewhere. Check its actual location before exporting again. If blocked, report what you can verify.",
         }),
       },
       isCurrent,
@@ -960,7 +961,7 @@ const readInstructions = [
 ].join(" ");
 
 const fileInstructions =
-  "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Use the listed names to resolve spoken spelling and punctuation. Ask if more than one file fits. Use desktop_move_file or desktop_rename_file directly without clicking or copying.";
+  "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Match spoken spelling to the listed files. Ask if more than one file fits. Use desktop_move_file to keep the original filename. Use desktop_rename_file only for an explicitly requested name change. Do not click or copy first.";
 
 export const desktopInstructions = [
   desktopScope,

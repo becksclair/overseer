@@ -345,6 +345,8 @@ When you start speaking, Kate holds new input while she listens. Ask for progres
 the work to the front before asking. For example, with Workshop open, say
 “Move the project brief from Inbox to Ready.” Kate can list folders, look up
 names, check metadata and move or rename a file within that folder tree.
+A move preserves the exact filename, including punctuation and case.
+If you also want a new name, ask for a rename in the same request.
 The native tools use the folder Finder showed at the start of the task.
 A correction to an active task rechecks the same folder and starts with new
 handles. Changing windows during the task does not expand its scope. A new

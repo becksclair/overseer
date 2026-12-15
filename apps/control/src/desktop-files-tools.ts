@@ -44,9 +44,16 @@ const schemas = {
   desktop_move_file: z.strictObject({
     source,
     folder: handle.describe("Destination folder handle."),
-    new_name: new_name.optional(),
   }),
-  desktop_rename_file: z.strictObject({ source, new_name }),
+  desktop_rename_file: z.strictObject({
+    source,
+    new_name,
+    folder: handle
+      .describe(
+        "Destination folder handle only if also asked to move the file. Omit to rename in place.",
+      )
+      .optional(),
+  }),
 };
 
 type Tool = keyof typeof schemas;
@@ -62,9 +69,9 @@ const descriptions: Record<Tool, string> = {
   desktop_entry_metadata:
     "Check one listed file or folder by its exact handle. Returns metadata only.",
   desktop_move_file:
-    "Move one listed regular file to a listed folder, optionally renaming it. Never overwrites. A verified file_moved result already checks the same file at the named destination and its absence at the source. Report the result when that completes the request. Never repeat an uncertain move.",
+    "Move a listed file without changing its name or replacing another entry. Use its existing name even if the spoken words differ in spelling, punctuation or case. A verified file_moved result already checks the same file at the named destination and its absence at the source. Report the result when that completes the request. Never repeat an uncertain move.",
   desktop_rename_file:
-    "Rename one listed regular file in place without replacing an entry. A verified file_renamed result confirms the same file under the new name and the absence of the old one. Never repeat an uncertain rename.",
+    "Use only when the owner explicitly requests a new filename. Rename one listed file in place or move and rename it together without replacing another entry. A verified file_renamed result confirms the same file under the new name and the absence of the old one. Never repeat an uncertain rename.",
 };
 
 export const desktopFileTools = (Object.keys(schemas) as Tool[]).map((name) => ({

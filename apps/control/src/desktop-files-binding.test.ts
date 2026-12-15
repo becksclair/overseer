@@ -35,6 +35,7 @@ const owner = {
 };
 const list = "desktop_list_folder";
 const move = "desktop_move_file";
+const rename = "desktop_rename_file";
 const find = "desktop_find_entries";
 const windows = "desktop_list_windows";
 const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
@@ -306,7 +307,7 @@ test.skipIf(process.platform !== "darwin")(
     expect(first).toMatchObject({ effect: "verified" });
     expect(collision).toMatchObject({ code: "DestinationExists" });
     expect(skipped).toMatchObject({ code: "PriorStepIncomplete" });
-    const [repaired] = await p.batch([move, { source: b, folder, new_name: "another.txt" }]);
+    const [repaired] = await p.batch([rename, { source: b, folder, new_name: "another.txt" }]);
     expect(repaired).toMatchObject({
       effect: "verified",
       reportScope: expect.stringContaining("[observed]"),
@@ -372,7 +373,10 @@ test.skipIf(process.platform !== "darwin")(
     const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
     const folder = entry(root, "Ready");
     const change = (name: string, new_name?: string) =>
-      p.batch([move, { source: entry(input, name), folder, ...(new_name && { new_name }) }]);
+      p.batch([
+        new_name ? rename : move,
+        { source: entry(input, name), folder, ...(new_name && { new_name }) },
+      ]);
     expect((await change("sample.txt"))[0]).toMatchObject({ effect: "verified" });
     expect((await change("other.txt"))[0]).toMatchObject({ code: "DestinationExists" });
     await p.batch([list, {}]);
@@ -495,6 +499,13 @@ test.skipIf(process.platform !== "darwin")(
     expect(p.scopes.at(-1)).toBe("verified");
     const [lookedAgain] = await p.batch([list, { folder: dest }]);
     expect(lookedAgain).not.toHaveProperty("reportScope");
+    const [repeated] = await p.batch([list, { folder: dest }]);
+    expect(repeated).toMatchObject({
+      repetition: expect.stringContaining("verified file changes"),
+    });
+    expect(JSON.stringify((repeated as { repetition: string }).repetition)).not.toContain(
+      "sample.txt",
+    );
     expect(p.binding.desktop!.canReport!("observed")).toBe(true);
     expect(p.scopes.at(-1)).toBe("verified");
     expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);

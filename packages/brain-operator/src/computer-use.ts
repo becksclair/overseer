@@ -333,6 +333,7 @@ type FileStep = {
   proofKind?: "file_moved" | "file_renamed";
   fileName?: string;
   folderName?: string;
+  sourceFolderName?: string;
   entryType?: "file" | "folder";
   entryCount?: number;
   truncated?: boolean;
@@ -432,7 +433,7 @@ function fileResult(
     proof.sourceAbsent !== true ||
     typeof proof.folder !== "string" ||
     !proof.folder ||
-    (move && proof.folder !== args.folder) ||
+    ((move || args.folder !== undefined) && proof.folder !== args.folder) ||
     typeof proof.name !== "string" ||
     !proof.name.trim() ||
     /[/\\:\p{Cc}]/u.test(proof.name) ||
@@ -442,12 +443,16 @@ function fileResult(
     return unknown;
   // Keep the folder label alongside its proof. The handle is private and a
   // later listing may no longer include the destination.
-  const folderName =
-    move && typeof proof.folderName === "string"
-      ? displayName(proof.folderName, ids, edits)
-      : undefined;
+  const relocated = args.folder !== undefined;
   return {
-    step: { input, effect: "verified", proofKind, fileName: fileName(proof.name), folderName },
+    step: {
+      input,
+      effect: "verified",
+      proofKind,
+      fileName: fileName(proof.name),
+      sourceFolderName: relocated ? displayName(proof.sourceFolderName, ids, edits) : undefined,
+      folderName: relocated ? displayName(proof.folderName, ids, edits) : undefined,
+    },
   };
 }
 
@@ -624,6 +629,7 @@ type VerifiedInput = {
   input: string;
   fileName?: string;
   folderName?: string;
+  sourceFolderName?: string;
   key?: string;
   proofKind: string;
   windowTitle?: string;
@@ -658,6 +664,7 @@ class StepHistory {
         input: step.input,
         fileName: "fileName" in step ? step.fileName : undefined,
         folderName: "folderName" in step ? step.folderName : undefined,
+        sourceFolderName: "sourceFolderName" in step ? step.sourceFolderName : undefined,
         key: "key" in step ? step.key : undefined,
         proofKind: step.proofKind,
         windowTitle,
@@ -699,13 +706,19 @@ class StepHistory {
       return labels.get(s)!;
     };
     const scrub = <
-      T extends Readback & { control?: string; fileName?: string; folderName?: string },
+      T extends Readback & {
+        control?: string;
+        fileName?: string;
+        folderName?: string;
+        sourceFolderName?: string;
+      },
     >(
       step: T,
     ) => {
       const clean = { ...step };
       if (!allowed(clean.fileName)) delete clean.fileName;
       if (!allowed(clean.folderName)) delete clean.folderName;
+      if (!allowed(clean.sourceFolderName)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
       if (step.selected && !step.selected.every(allowed)) {

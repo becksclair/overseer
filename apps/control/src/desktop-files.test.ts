@@ -253,6 +253,60 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(page.entries.length).toBeLessThanOrEqual(64);
   });
 
+  test("ordinary moves cannot rewrite a spoken filename or accept a proposed spelling", async () => {
+    using f = fixture();
+    const before = join(f.root, "launch-brief.txt");
+    writeFileSync(before, "written by the owner");
+    const initial = await f.invoke(list);
+    const source = handle(initial, "launch-brief.txt");
+    const folder = handle(initial, "Archive");
+    const args = { source, folder, new_name: "Launch Brief.txt" };
+    expect(await f.invoke(move, args)).toMatchObject({ kind: "refused", code: "InvalidArguments" });
+    expect(readFileSync(before, "utf8")).toBe("written by the owner");
+    expect(readdirSync(join(f.root, "Archive"))).toEqual([]);
+    expect(
+      desktopFileTools.find((tool) => tool.name === move)!.inputSchema.safeParse(args).success,
+    ).toBe(false);
+    expect(await f.invoke(move, { source, folder })).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: { kind: "file_moved", name: "launch-brief.txt", sourceAbsent: true },
+    });
+    expect(readdirSync(join(f.root, "Archive"))).toEqual(["launch-brief.txt"]);
+  });
+
+  test("an explicit rename can change the folder in the same exclusive operation", async () => {
+    using f = fixture();
+    using foreign = fixture();
+    const original = f.identity(join(f.root, "alpha.txt"));
+    const root = await f.invoke(list);
+    const source = handle(root, "alpha.txt"),
+      folder = handle(root, "Ready");
+    const new_name = "Renamed.txt";
+    const mixed = await f.invoke(rename, {
+      source,
+      folder: handle(await foreign.invoke(list), "Ready"),
+      new_name,
+    });
+    expect(mixed).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(existsSync(join(f.root, new_name))).toBe(false);
+    const result = await f.invoke(rename, { source, folder, new_name });
+    expect(result).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: {
+        kind: "file_renamed",
+        name: new_name,
+        folder,
+        folderName: "Ready",
+        sourceAbsent: true,
+      },
+    });
+    expect(f.identity(join(f.root, "Ready", new_name))).toEqual(original);
+    expect(existsSync(join(f.root, new_name))).toBe(false);
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(false);
+  });
+
   test("move and rename verify a fresh destination identity and absence at the source", async () => {
     using f = fixture();
     const original = f.identity(join(f.root, "alpha.txt"));
@@ -298,7 +352,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     for (const new_name of ["Résumé", "Re\u0301sume\u0301", "résumé"]) {
       // On a case-sensitive volume the latter may really be a different name.
       if (existsSync(join(f.root, "Ready", new_name)))
-        expect(await f.invoke(move, { source, folder, new_name })).toMatchObject({
+        expect(await f.invoke(rename, { source, folder, new_name })).toMatchObject({
           kind: "refused",
           code: "DestinationExists",
         });
