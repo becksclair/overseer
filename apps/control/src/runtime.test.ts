@@ -536,7 +536,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }> = [];
   readonly outputs: Array<{
@@ -557,7 +557,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
@@ -635,7 +635,7 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }) {
     this.enteredCreate = true;
@@ -2054,6 +2054,7 @@ describe("operator runtime", () => {
             '"Studio Mac"',
           );
         expect(openAiRealtime.created[0]!.persona).toEqual({
+          assistantName: "Kate",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
             `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,

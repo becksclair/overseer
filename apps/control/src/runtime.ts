@@ -342,7 +342,7 @@ export type OperatorRuntimeOptions = Omit<
       sdp: string;
       dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
       settings?: VoiceSettings;
-      persona: { effectiveLiveInstructions: string; voice: string };
+      persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
       contextSnapshot: ContextSnapshot;
       priorDialogueAgeMs?: number;
       onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
@@ -3554,6 +3554,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // the voice API: a Live session has no tools, so it gets the Live rules, not the
                   // tool contract the persona snapshot carries for other providers.
                   effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}${desktopAccess?.mode(toolContext) ? `\n\n${OPENAI_LIVE_DESKTOP_RULES}` : ""}\n\n${SPOKEN_FAREWELL_RULE}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings)}`,
+                  assistantName: persona.id === "base" ? "Overseer" : persona.displayName,
                   voice: persona.voices.openai,
                 },
                 contextSnapshot: initialContext,
