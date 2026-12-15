@@ -261,7 +261,13 @@ function reportedEffect(name: string, data: unknown) {
   const { kind, action, completed, effect, proof } = data as Record<string, unknown>;
   if (kind === "refused") return { effect: "refused" };
   if (kind !== "action" || action !== name || completed !== true) return { effect: "unknown" };
-  if (effect === "changed" || effect === "unchanged") return { effect };
+  if (effect === "changed" || effect === "unchanged")
+    return {
+      effect,
+      ...((name === "desktop_click" || name === "desktop_element") &&
+        "buttonStillVisible" in data &&
+        data.buttonStillVisible === true && { buttonStillVisible: true }),
+    };
   if (effect === "verified" && proof && typeof proof === "object" && "kind" in proof) {
     const proofKind = ["text", "value", "state", "window_focused", "app_window"].find(
       (k) => k === proof.kind,

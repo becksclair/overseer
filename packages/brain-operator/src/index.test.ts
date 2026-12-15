@@ -4064,6 +4064,31 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify(history)).not.toMatch(/private-|453105|success/iu);
   });
 
+  test("desktop remembers a button still present after input without retaining its raw note", async () => {
+    const view = observedView("Preview");
+    const returned = { ...view, effect: "changed", buttonStillVisible: true, note: "private-note" };
+    const { history, events, transcripts, wire } = await actionSequence([
+      ["click", { x: 30, y: 15 }, returned],
+      ["element", { element: 0, operation: "activate" }, { ...returned, effect: "unchanged" }],
+      ["click", { x: 30, y: 15 }, { ...returned, buttonStillVisible: "private-flag-value" }],
+      ["press_key", { key: "Return" }, returned],
+      ["observe", {}, view],
+    ]);
+    const steps = history.at(-1)!;
+    expect(steps[0]).toMatchObject({ input: "click", effect: "changed", buttonStillVisible: true });
+    expect(steps[1]).toMatchObject({
+      input: "element",
+      effect: "unchanged",
+      buttonStillVisible: true,
+    });
+    expect(steps[2]).not.toHaveProperty("buttonStillVisible");
+    expect(steps[3]).not.toHaveProperty("buttonStillVisible");
+    expect(JSON.stringify([history, wire.at(-1)])).not.toMatch(/private-note|private-flag-value/u);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /buttonStillVisible|private-note|private-flag-value/u,
+    );
+  });
+
   test("desktop retains all visible selected filenames in order, including safe long and source names", async () => {
     const selected = [
       "A quiet evening at the railway station.pdf",

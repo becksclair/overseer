@@ -1164,6 +1164,74 @@ describe("input", () => {
     expect(changed.note).toBeUndefined();
   });
 
+  test.each<[string, object, boolean]>([
+    ["desktop_click", { element: 0 }, false],
+    ["desktop_click", { x: 30, y: 15 }, true],
+    ["desktop_element", { element: 0, operation: "activate" }, true],
+  ])(
+    "a button still present after %s can have an external effect (%j)",
+    async (name, args, animated) => {
+      const { id } = await observe();
+      if (animated)
+        service.act = () => {
+          service.screen = screens[1];
+          service.elements[0]!.state_flags = ["ax", "focused", "enabled"];
+        };
+      const sent = expectAction(await invoke(name, { observation: id, ...args }));
+      expect(sent.effect).toBe(animated ? "changed" : "unchanged");
+      expect(sent.proof).toBeUndefined();
+      expect(sent.buttonStillVisible).toBe(true);
+      expect(sent.note).toContain("download");
+      expect(sent.note).not.toContain("Send");
+      const sends = () =>
+        service.requests.filter(({ type }) => type === "mac_action" || type === "execute_action");
+      expect(sends()).toHaveLength(1);
+      expect(await invoke(name, { observation: id, ...args })).toMatchObject({
+        kind: "refused",
+        code: "StaleObservation",
+      });
+      expect(sends()).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    "different",
+    "menu",
+    "occluded",
+    "offscreen",
+    "hidden",
+    "removed",
+    "right",
+    "other title",
+  ])("no remaining-button hint with %s controls", async (change) => {
+    if (change === "menu") service.elements[0]!.role = "menu_item";
+    if (change === "occluded")
+      service.elements.push(
+        element(5, "button", "Other", {
+          bounds: service.elements[0]!.bounds,
+          semantic_actions: ["click"],
+        }),
+      );
+    const { id } = await observe();
+    service.act = () => {
+      service.screen = screens[1];
+      if (change === "different") service.elements[0]!.name = "Continue";
+      if (change === "offscreen" || change === "hidden")
+        service.elements[0]!.state_flags = [change];
+      if (change === "removed") service.elements = [];
+      if (change === "other title") service.windows[0]!.title = "Receipt";
+    };
+    const result = expectAction(
+      await invoke("desktop_click", {
+        observation: id,
+        element: 0,
+        ...(change === "right" && { button: "right" }),
+      }),
+    );
+    expect(result.buttonStillVisible).toBeUndefined();
+    expect(result.note).toBeUndefined();
+  });
+
   test("a window that changed its title is read again before its contents are offered", async () => {
     const { id } = await observe();
     let reads = 0;

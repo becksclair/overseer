@@ -948,7 +948,7 @@ const fileInstructions =
 export const desktopInstructions = [
   desktopScope,
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
-  "Check each requested outcome against what you observe. A sent input or a screen change alone proves no outcome.",
+  "Check each requested outcome separately. A sent input or screen change alone proves no outcome. If a button stays visible, check for effects outside that window before trying it again. For a file, check its actual name and location. A downloaded copy and an editable original are separate outputs.",
   "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",
   desktopAnswer,
 ].join(" ");

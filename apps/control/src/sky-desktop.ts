@@ -100,6 +100,8 @@ export type SkyDesktopResult =
       /** The service's code when `completed` is false. */
       code?: string;
       note?: string;
+      /** The same button is still visible. This says nothing about an external effect. */
+      buttonStillVisible?: true;
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
@@ -160,7 +162,7 @@ type ImageSize = { width: number; height: number };
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
   Extract<SkyDesktopResult, { kind: "action" }>,
-  "effect" | "proof" | "observation" | "windows" | "windowsOmitted"
+  "effect" | "proof" | "observation" | "windows" | "windowsOmitted" | "buttonStillVisible" | "note"
 >;
 
 /** A window left alone this long is observed again before input. */
@@ -447,6 +449,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return {
       ...extra,
       effect: sameScreen(before.shot, last.observed.shot) ? "unchanged" : "changed",
+      ...(!listed &&
+        buttonRemains(call, before.shot, last.observed.shot) && {
+          buttonStillVisible: true,
+          note: "The input was delivered. A button can stay visible even when a download, save or other action has already started. Check the actual result elsewhere before pressing it again. For a browser download, check the browser's downloads or Finder.",
+        }),
     };
   }
 
@@ -879,6 +886,29 @@ function selectingAim(call: SkyDesktopCall, shot: Observed["shot"]): Aim | undef
   const target = element === undefined ? undefined : shot.elements[element];
   const point = target && visibleCenter(target, shot);
   return point && { point };
+}
+
+// A transient animation can change the pixels while an export sheet stays open.
+// The button's presence is a reason to check for results, never a success or failure signal.
+function buttonRemains(call: SkyDesktopCall, before: Observed["shot"], after: Observed["shot"]) {
+  const aim = selectingAim(call, before);
+  if (!aim || before.title !== after.title) return false;
+  const buttons = (shot: Observed["shot"]) =>
+    shot.elements.filter(
+      (item) =>
+        /^(?:AX)?(?:push_?)?button$/iu.test(item.role) &&
+        !!(item.name || item.description) &&
+        !item.state_flags.some((flag) => flag === "hidden" || flag === "invisible") &&
+        visibleCenter(item, shot) &&
+        ("point" in aim ? covers(item, aim.point) : identity(item) === identity(aim.named)),
+    );
+  const previous = buttons(before);
+  const current = buttons(after);
+  return (
+    previous.length === 1 &&
+    current.length === 1 &&
+    identity(previous[0]!) === identity(current[0]!)
+  );
 }
 
 /**
