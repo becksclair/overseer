@@ -133,6 +133,8 @@ export function bindDesktop(
         return supported && current();
       },
       beforeSend: ready,
+      onRejected: (stage) =>
+        desktopTelemetry({ kind: "failure", id, status: "failed", operation: stage }),
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
     },
     async invoke(name, args, call) {

@@ -11,7 +11,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { desktopTelemetry, desktopTraceLimit, type DesktopEvent } from "./desktop-telemetry";
+import {
+  desktopTelemetry,
+  desktopTraceLimit,
+  projectDesktopEvent,
+  type DesktopEvent,
+} from "./desktop-telemetry";
 
 function withProfile(run: (path: string) => void) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
@@ -88,4 +93,19 @@ test("rejects links, ordinary profiles and full files without interrupting the c
     desktopTelemetry({ kind: "request" });
     expect(statSync(full).size).toBe(desktopTraceLimit - 1);
   });
+});
+
+test("names a rejection stage only on a failure, also on replay", () => {
+  for (const operation of ["raw_arguments", "host_invoke", "authority"]) {
+    expect(projectDesktopEvent({ kind: "failure", status: "failed", operation })).toEqual({
+      kind: "failure",
+      status: "failed",
+      operation,
+    });
+    expect(projectDesktopEvent({ kind: "action", operation }, true)).not.toHaveProperty(
+      "operation",
+    );
+  }
+  for (const operation of ["raw_arguments: private", "toString", "private"])
+    expect(projectDesktopEvent({ kind: "failure", operation })).not.toHaveProperty("operation");
 });

@@ -36,7 +36,14 @@ const bundleId = z
 
 const schemas = {
   desktop_list_windows: z.strictObject({
-    app: z.string().min(1).max(200).optional().describe("Part of an app name or bundle ID."),
+    // Models fill an unused filter with null or "". Only here does that safely mean no filter:
+    // in desktop_observe, dropping `app` would choose another window.
+    app: z
+      .string()
+      .max(200)
+      .nullish()
+      .transform((value) => (value?.trim() ? value : undefined))
+      .describe("Omit to list all windows. Otherwise use part of an app name or bundle ID."),
   }),
   desktop_observe: z
     .strictObject({

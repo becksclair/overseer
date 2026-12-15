@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute } from "node:path";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
 
 const kinds = [
   "request",
@@ -44,6 +45,24 @@ const operations = new Set(
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
    press paste hotkey press_key type_text element draw launch_app`.split(/\s+/),
 );
+type Rejection = Parameters<
+  NonNullable<NonNullable<OperatorToolBinding["desktop"]>["onRejected"]>
+>[0];
+/** Where a run first failed. Only a failure may name one, so no other event can pose as one. */
+const rejections = new Set<string>(
+  Object.keys({
+    transport: true,
+    invalid_tool: true,
+    missing_observation: true,
+    invalid_output: true,
+    raw_arguments: true,
+    pi_validation: true,
+    call_binding: true,
+    authority: true,
+    host_invoke: true,
+    tool_result: true,
+  } satisfies Record<Rejection, true>),
+);
 const metrics = [
   "durationMs",
   "attempt",
@@ -71,7 +90,9 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
   )
     return;
   const safe: DesktopEvent = { kind: event.kind, status: event.status };
-  if (operations.has(event.operation ?? "")) safe.operation = event.operation;
+  const operation = event.operation ?? "";
+  if (operations.has(operation) || (event.kind === "failure" && rejections.has(operation)))
+    safe.operation = operation;
   for (const key of ["id", "stepId"] as const) {
     const id = event[key];
     if (typeof id === "string" && id.length > 0 && id.length <= 256)
