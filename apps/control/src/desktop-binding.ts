@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
+import {
+  desktopFileRefusals,
+  isDesktopFileRead,
+  type DesktopFiles,
+  type DesktopFilesResult,
+} from "./desktop-files.ts";
+import type { Live } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
 import type {
@@ -15,6 +22,7 @@ const OBSERVE = "desktop_observe";
 const DIALOG = "A dialog is open.";
 const dialogKey = (window?: WindowId) =>
   window ? `dialog:${window.pid}:${window.window_id}` : DIALOG;
+const isRead = (name: string) => name === LIST || name === OBSERVE || isDesktopFileRead(name);
 
 /** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
 const milestones = new Map([
@@ -392,6 +400,7 @@ export function bindDesktop(
   run: DesktopRun,
   options: {
     readOnly: boolean;
+    files?: DesktopFiles;
     admitted: Promise<boolean>;
     current: () => boolean;
     references?: readonly string[];
@@ -402,9 +411,12 @@ export function bindDesktop(
   },
 ): OperatorToolBinding {
   const reading = options.readOnly || run.mode === "read";
+  const files = reading ? undefined : options.files;
   const tools = reading
     ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE)
-    : native.tools;
+    : files
+      ? [...native.tools, ...files.tools]
+      : native.tools;
   const repetition = watchRepetition();
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
   const reported = new Set<string>();
@@ -416,7 +428,12 @@ export function bindDesktop(
   let progress:
     | { text: string; key: string; silent: boolean; isCurrent: () => boolean }
     | undefined;
-  const current = () => run.current() && options.current();
+  // A dispatched file change without independent proof is terminal for both
+  // drivers, even if a later request offers to try the same change through Finder.
+  let uncertainFile = false;
+  let fileReport: "observed" | "effect" | "refused" | undefined;
+  let fileRefusal: string | undefined;
+  const current = () => !uncertainFile && run.current() && options.current();
   const ready = async () => (await run.ready()) && current();
   /** Progress waits out a speech hold with the readback it describes, and is lost with it. */
   const beforeSend = async () => {
@@ -435,8 +452,75 @@ export function bindDesktop(
     return true;
   };
   const id = run.id;
-  run.signal.addEventListener("abort", () => native.dispose(), { once: true });
-  if (run.signal.aborted) native.dispose();
+  function dispose() {
+    native.dispose();
+    files?.dispose();
+  }
+  if (run.signal.aborted) dispose();
+  else run.signal.addEventListener("abort", dispose, { once: true });
+
+  function fileResponse(
+    result: DesktopFilesResult,
+    signal: AbortSignal,
+    stepId: string,
+    operation: string,
+    durationMs: number,
+    group?: Proposal,
+  ) {
+    const isCurrent = () => !signal.aborted && current() && (!group || proposal === group);
+    const step = { id, stepId, operation, durationMs };
+    if (result.kind === "cancelled" || !isCurrent()) {
+      if (result.kind === "action" || (result.kind === "cancelled" && result.dispatched))
+        uncertainFile = true;
+      throw new Error("Desktop work is no longer current");
+    }
+
+    if (result.kind === "action") {
+      // Files and Finder share a world. An earlier screenshot cannot target
+      // anything after a rename, including a sibling from the same proposal.
+      native.invalidate?.();
+      if (group) group.latest = undefined;
+      const verified =
+        result.completed && result.effect === "verified" && result.proof?.sourceAbsent === true;
+      desktopTelemetry({ kind: "action", ...step, status: verified ? "ok" : "failed" });
+      desktopTelemetry({ kind: "readback", ...step, status: verified ? "verified" : "failed" });
+      if (!verified) {
+        uncertainFile = true;
+        if (group) group.blocked = true;
+        options.stopped?.("I couldn't verify the file change. I stopped without trying it again.");
+        throw new Error("Unconfirmed file change");
+      }
+      fileReport = "effect";
+      fileRefusal = undefined;
+      const text =
+        result.proof.kind === "file_moved"
+          ? "I verified that the file reached its destination and left the original folder."
+          : "I verified the new filename and that the old name is gone.";
+      if (status && status !== text && options.progress("", true) !== false) status = undefined;
+      progress = { text, key: text, silent: reported.has(text), isCurrent };
+    } else if (result.kind === "refused") {
+      fileReport = "refused";
+      fileRefusal = desktopFileRefusals[result.code];
+      if (group) {
+        group.blocked = true;
+        group.refusal ??= fileRefusal;
+      }
+      desktopTelemetry({ kind: "failure", ...step, status: "blocked" });
+    } else {
+      if (fileReport !== "effect") fileReport = "observed";
+      fileRefusal = undefined;
+      desktopTelemetry({ kind: "capture", ...step, status: "ok" });
+    }
+    const data =
+      fileReport === "observed"
+        ? {
+            ...result,
+            reportScope:
+              "Discovery only. Start a report of current state or a blocker with [observed].",
+          }
+        : result;
+    return desktopObservation({ data, isCurrent });
+  }
 
   function response(
     result: SkyDesktopResult,
@@ -583,14 +667,23 @@ export function bindDesktop(
         if (proposal?.remaining) return false;
         // A refusal blocks sibling effects. It cannot undo facts seen before it.
         const supported =
-          evidence.supports(claim) && (!proposal?.blocked || (!reading && claim === "observed"));
+          fileReport === undefined
+            ? evidence.supports(claim) && (!proposal?.blocked || (!reading && claim === "observed"))
+            : !proposal?.blocked &&
+              (fileReport === "effect" || (fileReport === "observed" && claim !== "effect"));
         if (!supported) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
-          const refusal = proposal?.refusal ?? evidence.refusal();
+          const refusal = proposal?.refusal ?? fileRefusal ?? evidence.refusal();
           if (refusal && current()) options.stopped?.(refusal);
         }
         if (!supported || !current()) return false;
-        options.reportScope?.(evidence.scope(claim));
+        options.reportScope?.(
+          fileReport === undefined
+            ? evidence.scope(claim)
+            : fileReport === "effect" && claim !== "observed"
+              ? "verified"
+              : "observed",
+        );
         return true;
       },
       beforeSend,
@@ -622,9 +715,7 @@ export function bindDesktop(
       if (step.index === 0) proposal = desktopProposal(step.size);
       const group = proposal;
       if (!group) throw new Error("Missing desktop proposal");
-      return group.start(step, name === LIST || name === OBSERVE, () =>
-        perform(name, args, call, group),
-      );
+      return group.start(step, isRead(name), () => perform(name, args, call, group));
     },
   };
 
@@ -641,7 +732,7 @@ export function bindDesktop(
     const signal = AbortSignal.any([call.signal, run.signal]);
     const stepId = call.toolCallId;
     const operation = name.slice("desktop_".length);
-    const kind = name === LIST || name === OBSERVE ? "capture" : "action";
+    const kind = isRead(name) ? "capture" : "action";
     // Give each skipped sibling its own result, without attributing another
     // attempt to the Mac or overwriting the reason the sequence stopped.
     const handle = (args as { observation?: unknown } | null)?.observation;
@@ -686,7 +777,7 @@ export function bindDesktop(
     const start = performance.now();
     if (name === OBSERVE) observed = true;
     if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
-    const result = await native.invoke(name, args, {
+    const live: Required<Live> = {
       signal,
       isCurrent: current,
       input: {
@@ -702,7 +793,16 @@ export function bindDesktop(
             status: allowed ? "ok" : "cancelled",
           }),
       },
-    });
+    };
+    if (files?.tools.some((tool) => tool.name === name)) {
+      const result = await files.invoke(name, args, { ...live, toolCallId: stepId });
+      return fileResponse(result, signal, stepId, operation, performance.now() - start, group);
+    }
+    const result = await native.invoke(name, args, live);
+    if (kind === "action") {
+      fileReport = undefined;
+      fileRefusal = undefined;
+    }
     // Reserve the read while the native capture is pending. A refusal with
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
     if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)

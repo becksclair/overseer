@@ -66,7 +66,9 @@ const operations = new Set(
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
-   press paste hotkey press_key type_text element draw launch_app`.split(/\s+/),
+   press paste hotkey press_key type_text element draw launch_app list_folder find_entries entry_metadata move_file rename_file`.split(
+    /\s+/,
+  ),
 );
 type Rejection = Parameters<
   NonNullable<NonNullable<OperatorToolBinding["desktop"]>["onRejected"]>

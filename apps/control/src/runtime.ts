@@ -7,6 +7,7 @@ import {
 } from "@overseer/personas";
 import { DesktopAccess, type DesktopRun } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
+import type { DesktopFiles } from "./desktop-files.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
@@ -328,6 +329,7 @@ export type OperatorRuntimeOptions = Omit<
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
+    files?: (run: DesktopRun) => Promise<DesktopFiles | undefined>;
     preview: DesktopAccess["options"]["preview"];
   };
   ledger?: Ledger;
@@ -3120,6 +3122,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         run.finish();
         return;
       }
+      // Resolve the folder before the first tool call. Neither a voice read nor
+      // navigation by the model can acquire additional file authority.
+      const files = !readOnly && slot.free ? await options.desktop?.files?.(run) : undefined;
+      if (!callCurrent() || !(await run.ready())) {
+        run.finish();
+        return;
+      }
       if (!slot.free) {
         answer("The previous task is still settling. I haven't started a new desktop action.");
         run.finish();
@@ -3162,6 +3171,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               return bindDesktop(native, run, {
                 readOnly,
                 references: q.desktopReferences,
+                files,
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),

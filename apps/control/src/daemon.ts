@@ -37,6 +37,7 @@ import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
+import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
@@ -565,6 +566,7 @@ async function startDaemon(
           installed: () =>
             !!brain.foreground && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
           open: () => createSkyDesktop(process.env),
+          files: (run) => openFinderFiles(process.env, run),
           preview: createDesktopPreview(),
         }
       : undefined,

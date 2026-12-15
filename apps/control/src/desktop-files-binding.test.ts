@@ -1,0 +1,345 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { consumeComputerObservation, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
+import { DesktopAccess } from "./desktop-access.ts";
+import { bindDesktop } from "./desktop-binding.ts";
+import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
+import { skyDesktopTools } from "./sky-desktop-tools.ts";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const end of cleanup.splice(0).toReversed()) await end();
+});
+const owner = {
+  sessionId: "mac",
+  ownerId: "operator",
+  connectionEpoch: 6,
+  threadGeneration: 4,
+  contextEpoch: 2,
+};
+const list = "desktop_list_folder";
+const move = "desktop_move_file";
+const find = "desktop_find_entries";
+const windows = "desktop_list_windows";
+const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
+
+function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
+  const events: string[] = [],
+    notices: string[] = [],
+    status: string[] = [];
+  const access = new DesktopAccess({
+    preview: {
+      start() {},
+      stop() {},
+      latest() {
+        return undefined;
+      },
+    },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  if (mode === "on") access.set(owner, true);
+  const run = access.begin(owner, "synthetic", mode)!;
+  cleanup.push(() => run.finish());
+  let held = "before";
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      invoke: async (name) => {
+        events.push(name);
+        return { kind: "windows", windows: [], omitted: 0 };
+      },
+      isLatest: (id) => id === held,
+      invalidate() {
+        events.push("invalidate");
+        held = "";
+      },
+      dispose() {
+        events.push("dispose");
+      },
+    },
+    run,
+    {
+      admitted: Promise.resolve(true),
+      current: () => true,
+      readOnly: onlyRead,
+      references: ["Move the brief to Archive."],
+      files: service,
+      progress: (text, silent) => {
+        if (!silent) status.push(text);
+      },
+      stopped: (text) => notices.push(text),
+    },
+  );
+  let id = 0;
+  function batch(...calls: [string, object][]) {
+    return Promise.all(
+      calls.map(async ([name, args], index) => {
+        const value = await binding.invoke(name, args, {
+          signal: run.signal,
+          toolCallId: "file-" + ++id,
+          desktopBatch: { index, size: calls.length },
+        });
+        return consumeComputerObservation(value, async (lease) => lease.data, "desktop");
+      }),
+    );
+  }
+  return { events, notices, status, binding, access, batch, run };
+}
+
+function directory() {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "overseer-private-folder-"));
+  cleanup.push(() => rmSync(root, { recursive: true }));
+  const path = (...parts: string[]) => join(root, ...parts);
+  for (const folder of ["Inbox", "Archive", "Ready", "Control"]) mkdirSync(path(folder));
+  writeFileSync(path("Inbox", "sample.txt"), "synthetic-source");
+  writeFileSync(path("Control", "sample.txt"), "control");
+  const { dev, ino } = statSync(root, { bigint: true });
+  const files = createDesktopFiles(root, { dev: String(dev), ino: String(ino) })!;
+  expect(files).toBeDefined();
+  cleanup.push(() => files.dispose());
+  return { path, files };
+}
+
+type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+function entry(result: unknown, name: string) {
+  const found = (result as Listings).entries.find((x) => x.name === name);
+  if (!found) throw new Error("Missing synthetic entry");
+  return found.handle;
+}
+
+test("a read or an unanchored action never acquires file tools", async () => {
+  const files: DesktopFiles = {
+    tools: [],
+    invoke: async () => {
+      throw Error("unexpected file access");
+    },
+    dispose() {},
+  };
+  for (const p of [fixture("read", files), fixture("on", files, true), fixture()]) {
+    expect(p.binding.tools.some((tool) => tool.name === list)).toBe(false);
+    await expect(p.batch([list, {}])).rejects.toThrow("outside the live grant");
+  }
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "file tools prove the move into Ready, discard stale screen evidence and protect other folders",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const dest = entry(root, "Ready");
+    const [inbox] = await p.batch([find, { folder: entry(root, "Inbox"), name: "sample" }]);
+    expect(JSON.stringify(inbox)).toContain(dest);
+    expect(JSON.stringify(inbox)).not.toContain(path());
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    const source = entry(inbox, "sample.txt");
+    const [proof] = await p.batch([move, { source, folder: dest }]);
+    expect(proof).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: { kind: "file_moved", sourceAbsent: true, folder: dest, name: "sample.txt" },
+    });
+    expect(p.events).toEqual(["invalidate"]);
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    const [stale] = await p.batch([move, { source, folder: dest }]);
+    expect(stale).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    p.access.set(owner, false);
+    await expect(p.batch([list, {}])).rejects.toThrow();
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a collision stops later siblings and cannot silently turn into a GUI move",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const source = entry(inbox, "sample.txt");
+    const [first, skipped] = await p.batch(
+      [move, { source, folder: entry(root, "Control") }],
+      apple,
+      [windows, {}],
+    );
+    expect(first).toMatchObject({ kind: "refused", code: "DestinationExists" });
+    expect(skipped).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+    expect(p.events).toEqual([windows]);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join("")).toContain("Nothing was replaced");
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Inbox", "sample.txt"), "utf8")).toBe("synthetic-source");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "file calls and window lookups overlap before a write, and a Stop withdraws it",
+  async () => {
+    const { files, path } = directory();
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const p = fixture("on", {
+      ...files,
+      async invoke(name, args, grant) {
+        if (name === find) {
+          started.resolve();
+          await gate.promise;
+        }
+        return files.invoke(name, args, grant);
+      },
+    });
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const source = entry(inbox, "sample.txt");
+    const work = p.batch(
+      [find, { name: "Ready" }],
+      [windows, {}],
+      [move, { source, folder: entry(root, "Archive") }],
+    );
+    await Promise.race([started.promise, work]);
+    await Bun.sleep(2);
+    expect(p.events).toEqual([windows]);
+    p.access.speech(owner, "start");
+    gate.resolve();
+    p.access.speech(owner, "cancel");
+    await expect(work).rejects.toThrow();
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "uncertain native change stops every driver and cannot be replayed",
+  async () => {
+    const { files } = directory();
+    let attempts = 0;
+    const p = fixture("on", {
+      ...files,
+      async invoke() {
+        attempts++;
+        return { kind: "action", action: "desktop_move_file", effect: "unknown", completed: false };
+      },
+    });
+    const args = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
+    await expect(p.batch([move, args], apple)).rejects.toThrow();
+    await expect(p.batch(apple)).rejects.toThrow();
+    expect(p.events.filter((x) => x === apple[0])).toEqual([]);
+    expect(attempts).toBe(1);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join("")).toContain("couldn't verify");
+  },
+);
+
+test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
+  "Brain file dispatch keeps references private, checks the corrected destination (%s)",
+  async (mode) => {
+    const { path, files } = directory();
+    const key = path(".test-key");
+    writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
+    const p = fixture("on", files);
+    const model = startCompletionsFixture();
+    cleanup.push(() => model.stop());
+    let target = "",
+      source = "",
+      from = "",
+      proof = false,
+      corrected = false;
+    model.inspect((messages, tools) => {
+      const wire = JSON.stringify(messages);
+      if (wire.includes("Move the brief to Archive.") && wire.includes("Use Ready instead"))
+        corrected = true;
+      const final = messages.at(-1)?.content;
+      const text = typeof final === "string" ? final : "";
+      // Use only arguments actually offered on the private wire. This fixture
+      // has no direct access to file handles or the tool adapter's state.
+      function get(name: string) {
+        const match = text.match(new RegExp('"handle":"([a-f0-9-]+)","name":"' + name + '"'));
+        if (!match?.[1]) throw new Error("Missing file reference");
+        return match[1];
+      }
+      const call = (toolCall: string, args: object) => {
+        if (!tools.some((t) => t.function.name === toolCall)) throw Error("Tool missing");
+        model.end({ toolCall, toolArguments: JSON.stringify(args) });
+        model.answer(() => "");
+      };
+      if (model.requests.length === 1) return call(list, {});
+      if (model.requests.length === 2) {
+        from = get("Inbox");
+        return call(find, { folder: from, name: "sample.txt" });
+      }
+      if (model.requests.length === 3) {
+        target = get("Ready");
+        source = get("sample.txt");
+        return call(move, { source, folder: target });
+      }
+      proof =
+        text.includes('"file_moved"') &&
+        text.includes('"sourceAbsent":true') &&
+        text.includes(target);
+      model.end({});
+      model.answer(() =>
+        mode === "report" ? "Moved the file into Ready." : "The source was " + source,
+      );
+    });
+    const manager = new BrainOperatorManager({
+      systemPrompt: "File fixture",
+      fireworksKeyFile: key,
+      fireworksTestBaseUrl: model.baseUrl,
+    });
+    cleanup.push(() => manager.close());
+    const operator = await manager.create("session", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const stream = await operator.events(AbortSignal.timeout(6000));
+    const result = await operator.dispatch(
+      { kind: "prompt", commandId: "replace", text: "Use Ready instead for sample.txt." },
+      { tools: p.binding },
+    );
+    expect(result.kind).toBe("accepted");
+    const events = [];
+    for await (const event of stream) {
+      events.push(event);
+      if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+    }
+    expect(corrected).toBe(true);
+    expect(model.requests).toHaveLength(4);
+    expect(proof).toBe(true);
+    expect(p.events).toEqual(["invalidate"]);
+    expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    for (const secret of [source, target, from, path(), "synthetic-source"])
+      expect(JSON.stringify(events)).not.toContain(secret);
+    expect(events.at(-1)?.kind).toBe(mode === "report" ? "completed" : "failed");
+  },
+);

@@ -41,6 +41,7 @@ export type DesktopFilesResult =
       root: Entry;
       folder: string;
       entries: Entry[];
+      knownFolders?: (Entry & { parent: string })[];
       truncated: boolean;
       cursor?: string;
     }
@@ -321,8 +322,17 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     const entries = found.map((item) => issue(item, folder).entry);
     const last = found[found.length - 1];
     const nextCursor = truncated && last ? issueCursor(folder, query, last.name) : undefined;
+    // The operator retains no raw old tool results. Reissue previously
+    // discovered directory references, never paths or file contents. A
+    // reference is historical, and must pass fresh checks when used.
+    const known = new Map<string, Entry & { parent: string }>();
+    for (const target of handles.values()) {
+      if (target.parent && target.identity.type === "folder" && target.parent !== folder)
+        known.set(target.relative, { ...target.entry, parent: target.parent.entry.handle });
+    }
     return {
       kind: "entries",
+      ...(known.size > 0 && { knownFolders: [...known.values()] }),
       root: root.entry,
       folder: folder.entry.handle,
       entries,

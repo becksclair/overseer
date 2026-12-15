@@ -117,6 +117,8 @@ export type SkyDesktop = {
   ): Promise<SkyDesktopResult>;
   /** Does the current handle match? Undefined checks that the service holds no snapshot. */
   isLatest(observationId: string | undefined): boolean;
+  /** Another native driver may have changed Finder. */
+  invalidate?: () => void;
   /** Withdraws running input and forgets the window. Later calls are cancelled. */
   dispose(): void;
 };
@@ -519,6 +521,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       return result;
     },
     isLatest: (id) => latest?.id === id,
+    invalidate: () => {
+      keep(undefined);
+      selected = undefined;
+    },
     dispose() {
       ended.abort();
       keep(undefined);

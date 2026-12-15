@@ -65,7 +65,14 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 // inference can reissue any earlier input, whatever came of it, even with a new call
 // ID, reordered fields or another snapshot.
 function actionKeys({ name, arguments: args }: ToolCall) {
-  if (name === "desktop_list_windows" || name === "desktop_observe") return [];
+  if (
+    name === "desktop_list_windows" ||
+    name === "desktop_observe" ||
+    name === "desktop_list_folder" ||
+    name === "desktop_find_entries" ||
+    name === "desktop_entry_metadata"
+  )
+    return [];
   const { observation, ...input } = args;
   const keys = [digest(actionIdentity(name, input))];
   if (typeof observation === "string") keys.push(digest(observation));
@@ -1261,6 +1268,32 @@ export class ObservationRun {
 
   #rememberIds(data: unknown) {
     if (!data || typeof data !== "object") return;
+    // File handles can be used only by the live task. Never copy a handle
+    // from a directory entry, earlier reference or readback into the answer.
+    if (
+      "kind" in data &&
+      (data.kind === "entries" ||
+        data.kind === "metadata" ||
+        (data.kind === "action" && "proof" in data))
+    ) {
+      const row = data as Record<string, unknown>;
+      for (const entry of [
+        row.root,
+        row.entry,
+        ...(Array.isArray(row.entries) ? row.entries : []),
+        ...(Array.isArray(row.knownFolders) ? row.knownFolders : []),
+      ]) {
+        if (!entry || typeof entry !== "object") continue;
+        for (const value of [entry.handle, entry.parent])
+          if (typeof value === "string" && value) this.#ids.add(value);
+      }
+      for (const value of [
+        row.folder,
+        row.cursor,
+        (row.proof as { folder?: unknown } | null)?.folder,
+      ])
+        if (typeof value === "string" && value) this.#ids.add(value);
+    }
     if ("observationId" in data && typeof data.observationId === "string" && data.observationId)
       this.#ids.add(data.observationId);
     const observation = "observation" in data ? data.observation : data;
