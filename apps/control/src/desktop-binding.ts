@@ -424,6 +424,8 @@ export function bindDesktop(
     /** Silent updates change status only. False leaves an announcement eligible on fresh proof. */
     progress: (text: string, silent?: boolean) => boolean | void;
     reportScope?: (scope: "observed" | "verified" | "partial") => void;
+    /** One event per checked native operation. No names or file handles. */
+    verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
@@ -548,6 +550,7 @@ export function bindDesktop(
       }
       fileReport = "effect";
       verifiedFile = true;
+      options.verifiedChange?.(result.proof.kind);
       if (source) refusedChanges.delete(source);
       const text =
         result.proof.kind === "file_moved"

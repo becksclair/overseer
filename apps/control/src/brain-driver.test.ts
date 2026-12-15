@@ -17,6 +17,7 @@ import {
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
+import { desktopFileTools } from "./desktop-files.ts";
 import {
   CONTACT_LOOKUP_INSTRUCTION,
   DRIVE_LOOKUP_INSTRUCTION,
@@ -2355,6 +2356,7 @@ describe("brain driver", () => {
     "replace",
     "independent",
     "fresh-status",
+    "move-receipt",
     "cycle",
     "no-window",
     "look",
@@ -2451,7 +2453,13 @@ describe("brain driver", () => {
       });
       const deliveries = spyOn(gateway, "deliverVisualAnswer");
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
-      const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
+      const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
+      const answer =
+        scenario === "move-receipt"
+          ? "No move needed. The file was already there."
+          : cannotConfirm
+            ? "The move is complete."
+            : "The label says 425.";
       const release = Promise.withResolvers<void>();
       let active = false,
         disposed = false;
@@ -2463,6 +2471,11 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
+        if (scenario === "move-receipt" && wire.length === 1) {
+          fixture.end({ toolCall: "desktop_move_file", toolArguments: JSON.stringify(file) });
+          fixture.answer(() => "");
+          return;
+        }
         if (scenario === "read" && wire.length === 2) {
           fixture.end({
             toolCall: "desktop_inspect_elements",
@@ -2506,6 +2519,27 @@ describe("brain driver", () => {
             installed: () => true,
             files: async (run) => {
               fileScopes.push(run.fileScope);
+              if (scenario === "move-receipt")
+                return {
+                  tools: desktopFileTools,
+                  sourceKey: (value) => value,
+                  async invoke(name) {
+                    calls.push(name);
+                    return {
+                      kind: "action",
+                      action: "desktop_move_file",
+                      completed: true,
+                      effect: "verified",
+                      proof: {
+                        kind: "file_moved",
+                        folder: file.folder,
+                        name: "private-name.txt",
+                        sourceAbsent: true,
+                      },
+                    };
+                  },
+                  dispose() {},
+                };
               return undefined;
             },
             preview: {
@@ -2638,7 +2672,7 @@ describe("brain driver", () => {
           expect(bank.records).toHaveLength(0);
         }
         const question =
-          isReplacement || scenario === "unseen"
+          isReplacement || scenario === "unseen" || scenario === "move-receipt"
             ? "Move the synthetic file in Finder to Archive."
             : "Read the label in the Synthetic window.";
         push!({
@@ -2690,6 +2724,16 @@ describe("brain driver", () => {
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
+        } else if (scenario === "move-receipt") {
+          await until(() => disposed, 3500);
+          expect(calls).toEqual(["desktop_move_file"]);
+          expect(sent.join("")).not.toContain("private-name.txt");
+          expect(sent.join("")).not.toContain(file.source);
+          const final = deliveries.mock.calls.map(([delivery]) => delivery).find((d) => !d.partial);
+          expect(final?.hostLabel).toEqual({ scope: "verified", moves: 1, renames: 0 });
+          const report = sent.find((e) => e.includes(answer));
+          expect(report).toContain("1 file move performed by this request");
+          expect(report!.indexOf("1 file move")).toBeLessThan(report!.indexOf(answer));
         } else if (scenario === "fresh-status") {
           await until(() => disposed, 3500);
           const progress = deliveries.mock.calls
@@ -2777,15 +2821,17 @@ describe("brain driver", () => {
             ? ["desktop_observe", "desktop_inspect_elements"]
             : scenario === "fresh-status"
               ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-              : scenario === "cycle"
-                ? Array(3).fill("desktop_activate_window")
-                : isReplacement
-                  ? ["desktop_observe", "desktop_activate_window"]
-                  : [
-                      scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                        ? "desktop_activate_window"
-                        : "desktop_observe",
-                    ],
+              : scenario === "move-receipt"
+                ? ["desktop_move_file"]
+                : scenario === "cycle"
+                  ? Array(3).fill("desktop_activate_window")
+                  : isReplacement
+                    ? ["desktop_observe", "desktop_activate_window"]
+                    : [
+                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                          ? "desktop_activate_window"
+                          : "desktop_observe",
+                      ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);

@@ -303,6 +303,28 @@ test.each(["observed", "verified", "partial", "uncertain"] as const)(
   },
 );
 
+test.each(["verified", "partial", "uncertain"] as const)(
+  "the %s scope preserves a checked move over a conflicting report on delivery and status",
+  async (scope) => {
+    const report = "No move needed. The file was already in Ready. " + moved(3000);
+    const { f, delivery, status } = await finished(report, { scope, moves: 2, renames: 1 });
+    for (const { data, spoken } of [delivery, status]) {
+      const host = spoken.slice(0, spoken.indexOf("<<<desktop"));
+      expect(data).toBe(report);
+      expect(host).toContain(`Host label: ${scope}.`);
+      expect(host).toContain("2 file moves and 1 rename");
+      expect(host).toContain("performed by this request");
+      expect(host).toContain("takes precedence");
+      expect(host).not.toContain("already in Ready");
+    }
+    f.state.intent = "desktop";
+    f.speak("Open Notes");
+    await Bun.sleep(35);
+    expect(f.result(f.actions[1]!, "Opened.")).toBe(true);
+    expect(lastReport(f.sent).spoken).not.toContain("file moves");
+  },
+);
+
 test("long progress is whole on status, and a later task never repeats it", async () => {
   const f = await fixture();
   f.state.intent = "desktop";

@@ -20,6 +20,7 @@ import type {
   OrdinaryDialogue,
   ReplyJudge,
   DesktopHostLabel,
+  DesktopHostScope,
   VisualQuestion,
   WaitingTask,
 } from "@overseer/provider-openai";
@@ -2974,8 +2975,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   type SpokenDesktop = {
     failure?: string;
     run: DesktopRun;
-    hostLabel?: DesktopHostLabel;
-    deliver: (summary: string, hostLabel?: DesktopHostLabel) => void;
+    hostLabel?: DesktopHostScope;
+    deliver: (summary: string, hostLabel?: DesktopHostScope) => void;
   };
   let spokenDesktop: SpokenDesktop | undefined;
   let waitForDesktopStop: Promise<void> | undefined;
@@ -3073,11 +3074,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
     const id = crypto.randomUUID();
+    // Dispatch-local receipts survive later reads and a failed final step.
+    // Send a snapshot, never a reference that can change after a speech hold.
+    let moves = 0;
+    let renames = 0;
     const deliver = (
       summary: string,
       partial = false,
       silent = false,
-      hostLabel?: DesktopHostLabel,
+      hostLabel?: DesktopHostScope,
     ) => {
       const sent = options.openAiRealtime?.deliverVisualAnswer?.({
         voiceSessionId: sessionId,
@@ -3085,7 +3090,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnId,
         summary,
         partial,
-        ...(!partial && { hostLabel: hostLabel ?? "uncertain" }),
+        ...(moves || renames
+          ? {
+              hostLabel: {
+                scope: hostLabel ?? (partial ? "verified" : "uncertain"),
+                moves,
+                renames,
+              },
+            }
+          : !partial && { hostLabel: hostLabel ?? "uncertain" }),
         ...(silent && { silent }),
       });
       if (!silent)
@@ -3189,6 +3202,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
+                verifiedChange(kind) {
+                  if (spokenDesktop?.run !== run) return;
+                  if (kind === "file_moved") moves++;
+                  else renames++;
+                },
                 reportScope(scope) {
                   if (spokenDesktop?.run === run) spokenDesktop.hostLabel = scope;
                 },

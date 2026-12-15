@@ -43,6 +43,7 @@ const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string
 function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
   const next: SkyDesktopResult[] = [];
   const scopes: string[] = [];
+  const receipts: string[] = [];
   const events: string[] = [],
     notices: string[] = [],
     status: string[] = [];
@@ -94,6 +95,7 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
         if (!silent) status.push(text);
       },
       reportScope: (scope) => scopes.push(scope),
+      verifiedChange: (kind) => receipts.push(kind),
       stopped: (text) => notices.push(text),
     },
   );
@@ -110,7 +112,7 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
       }),
     );
   }
-  return { events, notices, status, binding, access, batch, run, next, scopes };
+  return { events, notices, status, binding, access, batch, run, next, scopes, receipts };
 }
 
 function directory() {
@@ -191,6 +193,7 @@ test.skipIf(process.platform !== "darwin")(
       reportScope: expect.stringContaining("Do not infer"),
     });
     expect(JSON.stringify(last)).not.toContain("Inbox");
+    expect(p.receipts).toEqual(["file_moved", "file_moved"]);
     expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
     expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
   },
@@ -272,6 +275,7 @@ test.skipIf(process.platform !== "darwin")(
     const [remaining] = await p.batch([list, { folder }]);
     expect(remaining).toHaveProperty("repetition");
     expect(remaining).not.toHaveProperty("reviewVerifiedChange");
+    expect(p.receipts).toEqual(["file_moved"]);
     expect(p.binding.desktop!.canReport!("effect")).toBe(false);
   },
 );
@@ -666,6 +670,7 @@ test.skipIf(process.platform !== "darwin")(
     await expect(p.batch(apple)).rejects.toThrow();
     expect(p.events.filter((x) => x === apple[0])).toEqual([]);
     expect(attempts).toBe(1);
+    expect(p.receipts).toEqual([]);
     expect(p.binding.desktop!.canReport!("effect")).toBe(false);
     expect(p.notices.join("")).toContain("couldn't verify");
   },
