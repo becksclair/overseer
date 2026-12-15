@@ -1193,7 +1193,8 @@ function retryableDeletion(session: SessionCatalogItem | undefined) {
 function renderSessionCatalog(
   focusId = sessionList.querySelector<HTMLElement>(".session-card:focus")?.dataset.sessionId,
 ) {
-  sessionList.replaceChildren();
+  const rows = document.createDocumentFragment();
+  let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
   for (const item of sessionCatalog) {
     const button = document.createElement("button");
@@ -1234,8 +1235,8 @@ function renderSessionCatalog(
             await refreshSessionCatalog().catch(() => {});
           });
     });
-    sessionList.append(button);
-    if (item.sessionId === focusId) button.focus({ preventScroll: true });
+    rows.append(button);
+    if (item.sessionId === focusId) focusedRow = button;
   }
   if (sessionCatalog.length === 0) {
     const empty = document.createElement("div");
@@ -1243,8 +1244,11 @@ function renderSessionCatalog(
     empty.textContent = selectedCatalogRecord
       ? "The selected session is outside the loaded page."
       : "No saved voice sessions yet.";
-    sessionList.append(empty);
+    rows.append(empty);
   }
+  // Keep the full scroll range through focus restoration, even on a background refresh.
+  sessionList.replaceChildren(rows);
+  focusedRow?.focus({ preventScroll: true });
   const selectedRetry = retryableDeletion(selected);
   const loadedAllRetry = sessionCatalog
     .map((item) => retryableDeletion(item))

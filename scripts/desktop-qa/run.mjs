@@ -16,6 +16,7 @@ const interactive = process.argv.includes("--interactive");
 const attachments = process.argv.includes("--attachments");
 const look = process.argv.includes("--look");
 const permissions = process.argv.includes("--permissions");
+const glass = process.argv.includes("--glass");
 process.env.PLAYWRIGHT_BROWSERS_PATH = join(build, "media");
 const require = createRequire(import.meta.url);
 const { _electron } = require(join(build, "playwright-core"));
@@ -23,7 +24,12 @@ const home = await mkdtemp(join(tmpdir(), "overseer-guest-qa-"));
 const token = randomUUID();
 const fixture = spawn(
   join(build, "control-fixture"),
-  [join(home, "sessions.sqlite"), marker, ...(permissions ? ["--permissions"] : [])],
+  [
+    join(home, "sessions.sqlite"),
+    marker,
+    ...(permissions ? ["--permissions"] : []),
+    ...(glass ? ["--glass"] : []),
+  ],
   {
     cwd: home,
     env: { HOME: home, PATH: "/usr/bin:/bin", OVERSEER_CONTROL_TOKEN: token },
@@ -426,7 +432,7 @@ try {
   await browse.waitFor({ state: "visible" });
   // Hold each verified state long enough to read in the recording.
   if (!interactive) await delay(800);
-  if (process.argv.includes("--glass")) {
+  if (glass) {
     await mkdir("test-results", { recursive: true });
     const voice = page.locator("#start-session");
     await voice.locator("canvas").waitFor({ state: "attached" });
@@ -551,6 +557,21 @@ try {
       { timeout: 5000 },
     );
     await mkdir("test-results", { recursive: true });
+    await delay(350);
+    if (glass) {
+      const middle = page.locator(".session-card").nth(10);
+      const library = page.locator(".session-library");
+      await middle.evaluate((row) => row.scrollIntoView({ block: "start" }));
+      const before = await library.evaluate((pane) => pane.scrollTop);
+      assert(before > 0, "Session fixture needs to overflow");
+      await middle.click();
+      assert.equal(await middle.getAttribute("aria-selected"), "true");
+      assert.equal(
+        await library.evaluate((pane) => pane.scrollTop),
+        before,
+        "Session selection jumped",
+      );
+    }
     await page.screenshot({ path: "test-results/session-library.png" });
     await delay(1000);
     const video = page.video();

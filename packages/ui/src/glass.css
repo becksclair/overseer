@@ -341,7 +341,9 @@ button[data-glass-host]:focus-visible {
   }
 }
 @media (pointer: coarse) {
-  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage) button {
+  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
+    button:not(.voice-toggle),
+  .voice-stage button#report-problem {
     min-height: 34px;
     /* Expand the tap area without painting an oversized control. */
     position: relative;
