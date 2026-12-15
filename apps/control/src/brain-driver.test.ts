@@ -2368,6 +2368,22 @@ describe("brain driver", () => {
         start,
       } = await daemonParts(() => ({ kind: "admin", ownedDesktop: true }));
       const ledger = openLedger("brain");
+      // Exercise ordinary speech immediately before a real foreground read, correction
+      // or cancellation on the same connection. No account or real service is used.
+      const capture = ["read", "stop", "replace"].includes(scenario);
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const memory = capture
+        ? configureHindsight(
+            ledger.database,
+            bank.environment,
+            error,
+            "development",
+            bank.transport.bind(bank),
+          )!
+        : undefined;
+      const stopCapture = memory && startLedgerCapture(ledger, memory, error);
       const t3 = new RecordingT3();
       const fixture = startCompletionsFixture();
       cleanups.push(() => fixture.stop());
@@ -2404,10 +2420,21 @@ describe("brain driver", () => {
           send: (data) => void sent.push(data),
           close() {},
         }),
-        timing: { delegatedTurnGapMs: 5, userTurnGapMs: 40, ackWindowMs: 0, reconnectMinMs: 5 },
+        timing: {
+          delegatedTurnGapMs: 5,
+          userTurnGapMs: 40,
+          assistantTurnGapMs: 10,
+          missedDelegationMs: 10,
+          ackWindowMs: 0,
+          reconnectMinMs: 5,
+        },
         workingNudges: "off",
-        classify: async () =>
-          scenario === "read" || scenario === "no-window" ? "visual" : "desktop",
+        classify: async ({ dialogue }) =>
+          dialogue.at(-1)?.text === "My favourite fruit is a peach."
+            ? "none"
+            : scenario === "read" || scenario === "no-window"
+              ? "visual"
+              : "desktop",
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
@@ -2454,6 +2481,8 @@ describe("brain driver", () => {
       runtime = (
         await start(ledger, t3, true, undefined, undefined, {
           operators,
+          hindsight: memory,
+          backgroundChecksEnabled: false,
           openAiRealtime: gateway,
           desktop: {
             installed: () => true,
@@ -2536,7 +2565,11 @@ describe("brain driver", () => {
       const owner = await connect(
         runtime.port!,
         id,
-        { type: "start", owner: "desktop" },
+        {
+          type: "start",
+          owner: "desktop",
+          ...(capture && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
+        },
         "local-owner",
       );
       const identity = { sessionId: id, connectionEpoch: owner.epoch };
@@ -2555,6 +2588,22 @@ describe("brain driver", () => {
         expect(offer.status).toBe(200);
         await until(() => !!push);
         expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
+        if (capture) {
+          push!({
+            type: "session.input_transcript.delta",
+            delta: "My favourite fruit is a peach.",
+            start_ms: 10,
+            end_ms: 40,
+          });
+          push!({
+            type: "session.output_transcript.delta",
+            delta: "Synthetic private reply",
+            start_ms: 55,
+            end_ms: 85,
+          });
+          await until(() => ledger.hasEvent("voice:mac-live:user:10"));
+          expect(bank.records).toHaveLength(0);
+        }
         const question =
           scenario === "replace"
             ? "Move the synthetic file in Finder to Archive."
@@ -2562,8 +2611,8 @@ describe("brain driver", () => {
         push!({
           type: "session.input_transcript.delta",
           delta: question,
-          start_ms: 0,
-          end_ms: 130,
+          start_ms: 200,
+          end_ms: 330,
         });
         push!({
           type: "session.delegation.created",
@@ -2664,6 +2713,12 @@ describe("brain driver", () => {
                     : "desktop_observe",
                 ],
         );
+        if (capture) {
+          await until(() => bank.records.length > 0, 3500);
+          expect(bank.records.map((r) => r.text)).toEqual(["My favourite fruit is a peach."]);
+          expect(errors).toEqual([]);
+          expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
+        }
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);
         const durable = JSON.stringify([
@@ -2676,6 +2731,7 @@ describe("brain driver", () => {
       } finally {
         release.resolve();
         owner.close();
+        await stopCapture?.();
         await runtime.close();
         ledger.close();
       }
