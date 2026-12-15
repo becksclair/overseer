@@ -91,6 +91,42 @@ function requestDigest(name: string, args: unknown) {
     .digest("hex");
 }
 
+type HostStep = Parameters<OperatorToolBinding["invoke"]>[2];
+
+/** Pi starts siblings together in proposal order. The Mac has one focus and one input stream.
+ * Discovery can overlap, but effects must see all prior outcomes, including refusals. */
+function desktopProposal(size: number) {
+  let index = 0;
+  let written = Promise.resolve();
+  let idle = written;
+  const group = {
+    latest: undefined as string | undefined,
+    spent: new Set<string>(),
+    blocked: false,
+    start(
+      step: NonNullable<HostStep["desktopBatch"]>,
+      read: boolean,
+      perform: () => Promise<unknown>,
+    ) {
+      if (step.size !== size || step.index !== index || index >= size)
+        throw new Error("Unmatched desktop proposal");
+      index++;
+      const result = (read ? written : idle).then(perform);
+      const done = result.then(
+        () => {},
+        () => {
+          group.blocked = true;
+        },
+      );
+      if (read) idle = Promise.all([idle, done]).then(() => {});
+      else written = idle = done;
+      return result;
+    },
+  };
+  return group;
+}
+type Proposal = ReturnType<typeof desktopProposal>;
+
 /** Constrain the scope outside the model. A spoken question only gets one image, even while on. */
 export function bindDesktop(
   native: SkyDesktop,
@@ -111,6 +147,7 @@ export function bindDesktop(
   const repetition = watchRepetition();
   const reported = new Set<string>();
   let observed = false;
+  let proposal: Proposal | undefined;
   let count = 0;
   let applied = false;
   let supported = false;
@@ -141,15 +178,28 @@ export function bindDesktop(
     stepId: string,
     operation: string,
     durationMs: number,
+    group?: Proposal,
   ) {
     const view = "observation" in result ? result.observation : undefined;
     const { png, ...frame } = view ?? {};
-    const isCurrent = () => current() && (!view || native.isLatest(view.id));
+    // Older frames from this one response remain evidence, never authority for a new input.
+    // The entire group expires when the host advances beyond its last actual snapshot.
+    if (group && view) group.latest = view.id;
+    const isCurrent = () =>
+      current() &&
+      (!group || proposal === group) &&
+      (!view || native.isLatest(group?.latest ?? view.id));
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
       // Report from the last readback only. A refusal can itself carry a fresh image,
       // and a completed input alone says nothing about whether the task succeeded.
+      if (
+        group &&
+        (result.kind === "refused" ||
+          (result.kind === "action" && (!result.completed || result.effect === "unknown")))
+      )
+        group.blocked = true;
       refusal = result.kind === "refused" ? refusalNotice(result.code) : undefined;
       if (result.kind === "action") applied = result.completed;
       supported =
@@ -232,11 +282,11 @@ export function bindDesktop(
       ...(!reading && options.references?.length && { references: options.references }),
       isCurrent: current,
       canReport: () => {
-        if (!supported) {
+        if (!supported || proposal?.blocked) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
           if (refusal && current()) options.stopped?.(refusal);
         }
-        return supported && current();
+        return supported && !proposal?.blocked && current();
       },
       beforeSend,
       onRejected: (stage) =>
@@ -244,38 +294,78 @@ export function bindDesktop(
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
     },
     async invoke(name, args, call) {
-      if (
-        !call.signal ||
-        !tools.some((t) => t.name === name) ||
-        !(await options.admitted) ||
-        !(await ready()) ||
-        call.signal.aborted ||
-        (reading && observed)
-      )
-        throw new Error("Desktop request is outside the live grant");
-      if (name === OBSERVE) observed = true;
-      const signal = AbortSignal.any([call.signal, run.signal]);
-      const stepId = call.toolCallId;
-      const operation = name.slice("desktop_".length);
-      const kind = name === LIST || name === OBSERVE ? "capture" : "action";
-      const request = requestDigest(name, args);
-      if (repetition.blocks(request)) {
-        supported = false;
-        progress = undefined;
-        desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
-        options.stopped?.(
-          "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
-        );
-        throw new Error("Desktop inputs repeated without progress");
+      const step = call.desktopBatch;
+      if (!step || step.size === 1) {
+        proposal = undefined;
+        return perform(name, args, call);
       }
-      if (retry === operation)
-        desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
-      desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
-      desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
-      // A new step makes the previous readback old news.
+      if (step.index === 0) proposal = desktopProposal(step.size);
+      const group = proposal;
+      if (!group) throw new Error("Missing desktop proposal");
+      return group.start(step, name === LIST || name === OBSERVE, () =>
+        perform(name, args, call, group),
+      );
+    },
+  };
+
+  async function perform(name: string, args: unknown, call: HostStep, group?: Proposal) {
+    if (
+      !call.signal ||
+      !tools.some((t) => t.name === name) ||
+      !(await options.admitted) ||
+      !(await ready()) ||
+      call.signal.aborted ||
+      (reading && observed && !group)
+    )
+      throw new Error("Desktop request is outside the live grant");
+    const signal = AbortSignal.any([call.signal, run.signal]);
+    const stepId = call.toolCallId;
+    const operation = name.slice("desktop_".length);
+    const kind = name === LIST || name === OBSERVE ? "capture" : "action";
+    const request = requestDigest(name, args);
+    if (repetition.blocks(request)) {
+      supported = false;
       progress = undefined;
-      const start = performance.now();
-      const result = await native.invoke(name, args, {
+      desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
+      options.stopped?.(
+        "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+      );
+      throw new Error("Desktop inputs repeated without progress");
+    }
+    if (retry === operation)
+      desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
+    desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
+    desktopTelemetry({ kind, id, stepId, operation, attempt: ++count, status: "start" });
+    // A new step makes the previous readback old news.
+    progress = undefined;
+    const start = performance.now();
+    // Earlier siblings can invalidate the intended effect even if every call is well formed.
+    // Return one answer for every proposed operation, including any that could not run.
+    const handle = (args as { observation?: unknown } | null)?.observation;
+    let result: SkyDesktopResult;
+    if (kind === "action" && group?.blocked)
+      result = {
+        kind: "refused",
+        code: "PriorStepIncomplete",
+        reason:
+          "A previous step was refused or its effect is uncertain. Check the current state before continuing.",
+      };
+    else if (reading && name === OBSERVE && observed)
+      result = {
+        kind: "refused",
+        code: "ReadLimit",
+        reason: "This request permits only one window observation.",
+      };
+    else if (kind === "action" && typeof handle === "string" && group?.spent.has(handle))
+      result = {
+        kind: "refused",
+        code: "StaleObservation",
+        reason: "That observation was already used. Check the latest readback.",
+      };
+    else {
+      if (name === OBSERVE) observed = true;
+      if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
+      result = await native.invoke(name, args, {
         signal,
         isCurrent: current,
         input: {
@@ -296,9 +386,9 @@ export function bindDesktop(
       // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
       if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)
         observed = false;
-      return response(result, request, signal, stepId, operation, performance.now() - start);
-    },
-  };
+    }
+    return response(result, request, signal, stepId, operation, performance.now() - start, group);
+  }
 }
 
 // A service refusal can explain an incomplete task, never prove the model's answer.

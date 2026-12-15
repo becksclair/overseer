@@ -24,7 +24,12 @@ afterEach(async () => {
 });
 
 /** The real binding, tool schemas and Brain against a loopback model. Nothing native is reached. */
-async function setup(toolCall: string, args: object, bound?: OperatorToolBinding) {
+async function setup(
+  toolCall: string,
+  args: object,
+  bound?: OperatorToolBinding,
+  repeatMalformed = false,
+) {
   const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
   cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
   const trace = join(profile, "trace.jsonl");
@@ -35,7 +40,7 @@ async function setup(toolCall: string, args: object, bound?: OperatorToolBinding
   const fixture = startCompletionsFixture();
   cleanups.push(() => fixture.stop());
   fixture.inspect(() => {
-    const first = fixture.requests.length === 1;
+    const first = fixture.requests.length === 1 || repeatMalformed;
     fixture.end(first ? { toolCall, toolArguments: JSON.stringify(args) } : {});
     fixture.answer(() => (first ? "" : "The list is ready."));
   });
@@ -125,10 +130,12 @@ test.each([
   ["desktop_observe", { app: null }],
   ["desktop_observe", { app: "" }],
 ])("the Brain records only the stage when %s rejects %j", async (name, args) => {
-  const { calls, events, rows, text, fixture } = await setup(name, args);
+  const { calls, events, rows, text, fixture } = await setup(name, args, undefined, true);
   expect(calls).toEqual([]);
   expect(events.at(-1)?.kind).toBe("failed");
-  expect(fixture.requests).toHaveLength(1);
+  // The rejected proposal gets one private correction. Neither attempt reaches the Mac.
+  expect(fixture.requests).toHaveLength(2);
+  expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("private-extra");
   const failures = rows.filter(({ kind }) => kind === "failure");
   expect(failures).toEqual([
     {
@@ -227,6 +234,157 @@ const owner = {
   threadGeneration: 1,
   contextEpoch: 1,
 };
+
+function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
+  const access = new DesktopAccess({
+    preview: { start() {}, stop() {}, latest: () => undefined },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  if (!readOnly) access.set(owner, true);
+  const run = access.begin(owner, "private-run", readOnly ? "read" : "on")!;
+  const state = { latest: "" };
+  const binding = bindDesktop(
+    { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
+    run,
+    {
+      admitted: Promise.resolve(true),
+      current: () => true,
+      readOnly,
+      progress() {},
+    },
+  );
+  function batch(steps: [string, object][]) {
+    return steps.map(([name, args], index) =>
+      binding.invoke(name, args, {
+        signal: run.signal,
+        toolCallId: "step-" + index,
+        desktopBatch: { index, size: steps.length },
+      }),
+    );
+  }
+  return { binding, batch, access, state, run };
+}
+
+const inspectStep = async (token: unknown) =>
+  consumeComputerObservation(
+    token,
+    async (lease) => ({
+      current: lease.isCurrent(),
+      data: lease.data,
+    }),
+    "desktop",
+  );
+
+test("independent calls overlap and conflicting effects run in the proposed order", async () => {
+  const trace: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  let count = 0,
+    peak = 0;
+  const p = proposalFixture(async (name, args) => {
+    const app = (args as { app: string }).app;
+    trace.push(app);
+    peak = Math.max(peak, ++count);
+    if (app === "A" || app === "B") await gate.promise;
+    await Bun.sleep(4);
+    count--;
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+    p.state.latest = app;
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "changed",
+      observation: { id: app, window: {}, elements: [], png: new Uint8Array([1, 2, 3]) },
+    } as unknown as Action;
+  });
+  const calls = p.batch([
+    ["desktop_list_windows", { app: "A" }],
+    ["desktop_list_windows", { app: "B" }],
+    ["desktop_launch_app", { app: "C" }],
+    ["desktop_launch_app", { app: "D" }],
+  ]);
+  await Bun.sleep(12);
+  const started = trace.slice();
+  gate.resolve();
+  const results = await Promise.all(calls);
+  expect(started).toEqual(["A", "B"]);
+  expect(peak).toBe(2);
+  expect(trace).toEqual(["A", "B", "C", "D"]);
+  const views = await Promise.all(results.map(inspectStep));
+  expect(views.map((r) => r?.current)).toEqual([true, true, true, true]);
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+});
+
+test("preflighted siblings never issue an effect after uncertain input, a refusal, or Stop", async () => {
+  for (const first of ["unknown", "blocked", "stop"]) {
+    const trace: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const p = proposalFixture(async (name) => {
+      trace.push(name);
+      await gate.promise;
+      if (first === "blocked")
+        return { kind: "refused", code: "PermissionRequired", reason: "not allowed" };
+      return {
+        kind: "action",
+        action: "desktop_launch_app",
+        completed: false,
+        effect: "unchanged",
+      } as Action;
+    });
+    const results = Promise.allSettled(
+      p.batch([
+        ["desktop_launch_app", { bundle_id: "test.a" }],
+        ["desktop_activate_window", { pid: 35, window_id: 6 }],
+      ]),
+    );
+    await Bun.sleep(8);
+    if (first === "stop") p.access.speech(owner, "cancel");
+    gate.resolve();
+    const pair = await results;
+    expect(trace).toEqual(["desktop_launch_app"]);
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+    if (first !== "stop") {
+      expect(pair[1]!.status).toBe("fulfilled");
+      const last = await inspectStep((pair[1] as PromiseFulfilledResult<unknown>).value);
+      expect(last?.data).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+    }
+  }
+});
+
+test("preflighted siblings cannot spend the same token twice or grant a second private view", async () => {
+  for (const readOnly of [false, true]) {
+    const names: string[] = [];
+    const p = proposalFixture(async (name) => {
+      names.push(name);
+      p.state.latest = "new";
+      return {
+        kind: readOnly ? "observation" : "action",
+        action: "desktop_click",
+        completed: true,
+        effect: "changed",
+        observation: { id: "new", window: {}, elements: [], png: new Uint8Array([21]) },
+      } as unknown as Action;
+    }, readOnly);
+    const step: [string, object] = readOnly
+      ? ["desktop_observe", { app: "Notes" }]
+      : ["desktop_click", { observation: "old", x: 1, y: 2 }];
+    const results = await Promise.all(p.batch([step, step]));
+    const outcomes = await Promise.all(results.map(inspectStep));
+    expect(names).toEqual([step[0]]);
+    expect(outcomes[1]?.data).toMatchObject({
+      kind: "refused",
+      code: readOnly ? "ReadLimit" : "StaleObservation",
+    });
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+  }
+});
 
 /** The real binding and speech hold, with one synthetic action result. */
 function acting(
