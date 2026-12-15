@@ -1433,6 +1433,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     event: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
   ) => {
+    const desktopFailure =
+      event.type === "TaskFailed" && spokenDesktop?.run.id === task.commandId
+        ? spokenDesktop.failure
+        : undefined;
+    if (event.type === "TaskFailed" && desktopFailure)
+      event = {
+        ...event,
+        payload: { code: "desktop_incomplete", message: desktopFailure, retryable: false },
+      };
     const committed = ledger.appendTaskEvent(
       task.commandId,
       isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
@@ -1441,17 +1450,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     );
     if (terminalState) {
       if (spokenDesktop?.run.id === task.commandId) {
-        const { run, deliver, stalled } = spokenDesktop;
+        const { run, deliver } = spokenDesktop;
         spokenDesktop = undefined;
         try {
           if (committed.type === "TaskCompleted" && committed.payload.summary)
             deliver(committed.payload.summary);
           else if (committed.type !== "TaskCancelled")
-            deliver(
-              stalled
-                ? "I stopped repeating the same steps on your Mac. I couldn't confirm the result."
-                : "I couldn't confirm the result on your Mac.",
-            );
+            deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
           run.finish();
         }
@@ -2948,7 +2953,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     });
   };
   type SpokenDesktop = {
-    stalled?: boolean;
+    failure?: string;
     run: DesktopRun;
     deliver: (summary: string, partial?: boolean) => void;
   };
@@ -3131,8 +3136,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text) => answer(text, true),
-                stalled() {
-                  if (spokenDesktop?.run === run) spokenDesktop.stalled = true;
+                stopped(message) {
+                  if (spokenDesktop?.run === run) spokenDesktop.failure = message;
                 },
               });
             },

@@ -2348,6 +2348,7 @@ describe("brain driver", () => {
     "stop",
     "replace",
     "cycle",
+    "no-window",
     "unseen",
     "unconfirmed",
     "refused",
@@ -2399,7 +2400,8 @@ describe("brain driver", () => {
         }),
         timing: { delegatedTurnGapMs: 5, userTurnGapMs: 40, ackWindowMs: 0, reconnectMinMs: 5 },
         workingNudges: "off",
-        classify: async () => (scenario === "read" ? "visual" : "desktop"),
+        classify: async () =>
+          scenario === "read" || scenario === "no-window" ? "visual" : "desktop",
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
@@ -2407,7 +2409,7 @@ describe("brain driver", () => {
         onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
-      const cannotConfirm = ["unseen", "unconfirmed", "refused"].includes(scenario);
+      const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
       const release = Promise.withResolvers<void>();
       let active = false,
@@ -2472,6 +2474,12 @@ describe("brain driver", () => {
                   (scenario === "replace" && calls.length === 1)
                 )
                   await release.promise;
+                if (scenario === "no-window")
+                  return {
+                    kind: "refused",
+                    code: "WindowNotFound",
+                    reason: "Untrusted service detail",
+                  };
                 if (scenario === "refused")
                   return { kind: "refused", code: "stale", reason: "No such target." };
                 if (scenario === "unconfirmed")
@@ -2585,6 +2593,26 @@ describe("brain driver", () => {
           expect(wire[2]).toContain("repetition");
           expect(wire[3]).toContain("repetition");
           expect(sent.join("")).not.toContain(answer);
+          expect(
+            ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
+          ).toMatchObject({
+            ingestionPolicy: "exclude",
+            payload: {
+              message:
+                "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+            },
+          });
+        } else if (scenario === "no-window") {
+          await until(() => disposed, 3500);
+          expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
+          expect(sent.join("")).not.toContain("Untrusted service detail");
+          expect(sent.join("")).not.toContain(answer);
+          expect(
+            ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
+          ).toMatchObject({
+            ingestionPolicy: "exclude",
+            payload: { message: "I couldn't find that window on your Mac." },
+          });
         } else if (cannotConfirm) {
           await until(() => disposed, 3500);
           expect(wire.length).toBe(2);

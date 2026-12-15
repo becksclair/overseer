@@ -471,7 +471,7 @@ function repeatDesktop() {
       admitted: Promise.resolve(true),
       current: () => true,
       progress() {},
-      stalled() {
+      stopped() {
         stops++;
       },
     },

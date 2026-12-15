@@ -98,7 +98,7 @@ export function bindDesktop(
     admitted: Promise<boolean>;
     current: () => boolean;
     progress: (text: string) => void;
-    stalled?: () => void;
+    stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
   const reading = options.readOnly || run.mode === "read";
@@ -111,6 +111,7 @@ export function bindDesktop(
   let actions = 0;
   let applied = false;
   let supported = false;
+  let refusal: string | undefined;
   let retry: string | undefined;
   let progress: { text: string; isCurrent: () => boolean } | undefined;
   const current = () => run.current() && options.current();
@@ -144,6 +145,7 @@ export function bindDesktop(
         throw new Error("Desktop work is no longer current");
       // Report from the last readback only. A refusal can itself carry a fresh image,
       // and a completed input alone says nothing about whether the task succeeded.
+      refusal = result.kind === "refused" ? refusalNotice(result.code) : undefined;
       if (result.kind === "action") applied = result.completed;
       supported =
         result.kind === "action"
@@ -228,8 +230,10 @@ export function bindDesktop(
     desktop: {
       isCurrent: current,
       canReport: () => {
-        if (!supported)
+        if (!supported) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
+          if (refusal && current()) options.stopped?.(refusal);
+        }
         return supported && current();
       },
       beforeSend,
@@ -257,7 +261,9 @@ export function bindDesktop(
         supported = false;
         progress = undefined;
         desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
-        options.stalled?.();
+        options.stopped?.(
+          "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+        );
         throw new Error("Desktop inputs repeated without progress");
       }
       if (retry === operation)
@@ -279,6 +285,21 @@ export function bindDesktop(
       return response(result, request, signal, stepId, operation, performance.now() - start);
     },
   };
+}
+
+// A service refusal can explain an incomplete task, never prove the model's answer.
+// Only these local messages may leave the tool boundary.
+function refusalNotice(code: string): string | undefined {
+  switch (code) {
+    case "WindowNotFound":
+      return "I couldn't find that window on your Mac.";
+    case "MacosAppLaunchDisabled":
+      return "Opening apps is disabled in the Mac desktop service.";
+    case "PermissionRequired":
+      return "The Mac desktop service doesn't have the permission it needs.";
+    default:
+      return undefined;
+  }
 }
 
 export const desktopInstructions = [
