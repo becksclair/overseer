@@ -14,8 +14,15 @@ export { desktopFileTools, isDesktopFileRead };
 
 type Entry = { handle: string; name: string; type: "file" | "folder" };
 type Target = { entry: Entry; identity: FileIdentity; relative: string; parent?: Target };
+type Cursor = { folder: Target; query: string | undefined; afterName: string };
 type Action = Extract<DesktopFileCall, { args: { source: string } }>;
 type Grant = Required<Live> & { toolCallId: string };
+
+const PAGE_SIZE = 64;
+const WINDOW_SIZE = 128;
+const MAX_HANDLES = 1024;
+const MAX_CURSORS = 32;
+const MAX_SCANNED_NAMES = 262_144;
 
 export const desktopFileRefusals = {
   InvalidArguments: "These arguments do not fit the file tool.",
@@ -29,7 +36,14 @@ export const desktopFileRefusals = {
 };
 type Code = keyof typeof desktopFileRefusals;
 export type DesktopFilesResult =
-  | { kind: "entries"; root: Entry; folder: string; entries: Entry[]; truncated: boolean }
+  | {
+      kind: "entries";
+      root: Entry;
+      folder: string;
+      entries: Entry[];
+      truncated: boolean;
+      cursor?: string;
+    }
   | { kind: "metadata"; entry: Entry & { sizeBytes?: number; modifiedMs: number } }
   | {
       kind: "action";
@@ -75,6 +89,29 @@ const child = (folder: Target, name: string) =>
   folder.relative ? folder.relative + "/" + name : name;
 const fold = (text: string) => text.normalize("NFC").toLowerCase();
 
+function identityKey(identity: FileIdentity, parent?: Target) {
+  return `${parent?.entry.handle ?? ""}\0${identity.type}\0${identity.dev}:${identity.ino}:${identity.birth}\0${identity.name}`;
+}
+
+function insertWindow(window: string[], name: string, limit: number): boolean {
+  const tail = window[window.length - 1];
+  if (window.length >= limit && tail !== undefined && name >= tail) return name > tail;
+  let lo = 0;
+  let hi = window.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (window[mid]! < name) lo = mid + 1;
+    else hi = mid;
+  }
+  if (window[lo] === name) return false;
+  window.splice(lo, 0, name);
+  if (window.length > limit) {
+    window.pop();
+    return true;
+  }
+  return false;
+}
+
 /** One host-selected, physical Finder directory per live Computer Use run. */
 export function createDesktopFiles(
   root: string,
@@ -99,23 +136,115 @@ export function createDesktopFiles(
 function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
   const ended = new AbortController();
   const handles = new Map<string, Target>();
+  const byIdentity = new Map<string, Target>();
+  const cursors = new Map<string, Cursor>();
   const attempts = new Set<string>();
   let uncertain = false;
   let written = Promise.resolve();
   let idle = written;
 
+  function touch(target: Target) {
+    if (handles.get(target.entry.handle) !== target) return;
+    handles.delete(target.entry.handle);
+    handles.set(target.entry.handle, target);
+  }
+
+  function touchChain(target: Target) {
+    for (let current: Target | undefined = target; current; current = current.parent)
+      touch(current);
+  }
+
+  function drop(target: Target) {
+    handles.delete(target.entry.handle);
+    const key = identityKey(target.identity, target.parent);
+    if (byIdentity.get(key) === target) byIdentity.delete(key);
+  }
+
+  function lookup(identity: FileIdentity, parent?: Target): Target | undefined {
+    const existing = byIdentity.get(identityKey(identity, parent));
+    if (
+      existing &&
+      handles.get(existing.entry.handle) === existing &&
+      existing.parent === parent &&
+      matches(identity, existing.identity)
+    )
+      return existing;
+  }
+
   function issue(identity: FileIdentity, parent?: Target): Target {
+    const reused = lookup(identity, parent);
+    if (reused) {
+      touch(reused);
+      return reused;
+    }
+    const key = identityKey(identity, parent);
+    const superseded = byIdentity.get(key);
+    // Retire a modified file's old handle while leaving its immutable Target intact.
+    if (superseded && superseded.parent === parent && superseded.identity.type === "file") {
+      drop(superseded);
+    }
     const entry = Object.freeze({ handle: randomUUID(), name: identity.name, type: identity.type });
-    const target = {
+    const target: Target = {
       entry,
       identity,
       parent,
       relative: parent ? child(parent, identity.name) : "",
     };
     handles.set(entry.handle, target);
+    byIdentity.set(key, target);
     return target;
   }
   const root = issue(pinned);
+
+  function protectChain(target: Target, keep: Set<string>) {
+    for (let current: Target | undefined = target; current; current = current.parent)
+      keep.add(current.entry.handle);
+  }
+
+  function evict(needed: number, keep: Set<string>): boolean {
+    if (handles.size + needed <= MAX_HANDLES) return true;
+    for (const seen of handles.values()) {
+      if (handles.size + needed <= MAX_HANDLES) return true;
+      if (seen.identity.type === "file" && !keep.has(seen.entry.handle)) drop(seen);
+    }
+    if (handles.size + needed <= MAX_HANDLES) return true;
+    const parents = new Set<string>();
+    for (const seen of handles.values()) {
+      if (seen.parent) parents.add(seen.parent.entry.handle);
+    }
+    for (const seen of handles.values()) {
+      if (handles.size + needed <= MAX_HANDLES) return true;
+      if (!keep.has(seen.entry.handle) && !parents.has(seen.entry.handle)) drop(seen);
+    }
+    if (handles.size + needed <= MAX_HANDLES) return true;
+    for (const seen of handles.values()) {
+      if (handles.size + needed <= MAX_HANDLES) return true;
+      if (!keep.has(seen.entry.handle)) drop(seen);
+    }
+    return handles.size + needed <= MAX_HANDLES;
+  }
+
+  function issueCursor(folder: Target, query: string | undefined, afterName: string): string {
+    for (const [token, existing] of cursors) {
+      if (
+        existing.folder === folder &&
+        existing.query === query &&
+        existing.afterName === afterName
+      ) {
+        cursors.delete(token);
+        cursors.set(token, existing);
+        return token;
+      }
+    }
+    const token = randomUUID();
+    cursors.set(token, { folder, query, afterName });
+    while (cursors.size > MAX_CURSORS) {
+      const oldest = cursors.keys().next().value;
+      if (oldest === undefined) break;
+      cursors.delete(oldest);
+    }
+    return token;
+  }
 
   // Reopen every parent, including the host anchor. String-prefix and realpath checks
   // would accept a replacement directory or follow a link at the time of use.
@@ -128,37 +257,77 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
   async function discover(
     folder: Target,
     query: string | undefined,
+    afterName: string | undefined,
+    dispatchable: () => boolean,
     live: () => boolean,
   ): Promise<DesktopFilesResult> {
     if (folder.identity.type !== "folder" || !refresh(folder)) return refused("StaleEntry");
     const found: FileIdentity[] = [];
-    const wanted = query && fold(query);
-    let scanned = 0;
+    let floor = afterName;
+    let totalScanned = 0;
+    let inspected = 0;
     let truncated = false;
-    for (const name of directory.names(folder.relative, folder.identity)) {
-      if (++scanned > 256 || found.length >= 64) {
-        truncated = true;
-        break;
+
+    for (;;) {
+      const window: string[] = [];
+      let hasBeyondWindow = false;
+      for (const name of directory.names(folder.relative, folder.identity)) {
+        if (++totalScanned > MAX_SCANNED_NAMES) return refused("FileLimit");
+        if (totalScanned % 64 === 0) {
+          await setImmediate();
+          if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+          if (!refresh(folder)) return refused("StaleEntry");
+        }
+        if (!visibleName(name) || (query && !fold(name).includes(query))) continue;
+        if (floor !== undefined && name <= floor) continue;
+        if (insertWindow(window, name, WINDOW_SIZE)) hasBeyondWindow = true;
       }
-      if (scanned % 16 === 0) {
-        await setImmediate();
-        if (!live()) return cancelled();
-        if (!refresh(folder)) return refused("StaleEntry");
+      if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+      if (!refresh(folder)) return refused("StaleEntry");
+
+      for (const name of window) {
+        if (++inspected % 16 === 0) {
+          await setImmediate();
+          if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+          if (!refresh(folder)) return refused("StaleEntry");
+        }
+        const item = directory.inspect(child(folder, name));
+        if (item && item !== "absent" && item.dev === pinned.dev && item.name === name) {
+          if (found.length < PAGE_SIZE) found.push(item);
+          else {
+            truncated = true;
+            break;
+          }
+        }
       }
-      if (!visibleName(name) || (wanted && !fold(name).includes(wanted))) continue;
-      const item = directory.inspect(child(folder, name));
-      if (item && item !== "absent" && item.dev === pinned.dev && item.name === name)
-        found.push(item);
+      const lastWindow = window[window.length - 1];
+      if (truncated || !hasBeyondWindow || lastWindow === undefined) break;
+      floor = lastWindow;
     }
-    if (!live()) return cancelled();
+
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
     if (!refresh(folder)) return refused("StaleEntry");
-    if (handles.size + found.length > 1024) return refused("FileLimit");
+    const keep = new Set<string>([root.entry.handle]);
+    protectChain(folder, keep);
+    for (const saved of cursors.values()) protectChain(saved.folder, keep);
+    let needed = 0;
+    for (const item of found) {
+      const existing = lookup(item, folder);
+      if (existing) keep.add(existing.entry.handle);
+      else needed++;
+    }
+    if (!evict(needed, keep)) return refused("FileLimit");
+    touchChain(folder);
+    const entries = found.map((item) => issue(item, folder).entry);
+    const last = found[found.length - 1];
+    const nextCursor = truncated && last ? issueCursor(folder, query, last.name) : undefined;
     return {
       kind: "entries",
       root: root.entry,
       folder: folder.entry.handle,
-      entries: found.map((item) => issue(item, folder).entry),
+      entries,
       truncated,
+      ...(nextCursor && { cursor: nextCursor }),
     };
   }
 
@@ -197,7 +366,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       if (error === 18) return refused("FileUnavailable"); // EXDEV. No copy fallback.
       completed = error === 0;
       // Retire all aliases of the source handle, including parallel discovery results.
-      for (const [id, seen] of handles) if (sameObject(seen.identity, before)) handles.delete(id);
+      for (const seen of handles.values()) if (sameObject(seen.identity, before)) drop(seen);
 
       await setImmediate();
       if (completed && live() && refresh(source.parent) && refresh(target)) {
@@ -213,7 +382,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
           refresh(source.parent) &&
           refresh(target) &&
           live()
-        )
+        ) {
+          touchChain(target);
           return {
             kind: "action",
             action: call.name,
@@ -226,6 +396,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
               sourceAbsent: true,
             },
           };
+        }
       }
     } catch {
       // Once dispatched, an exception cannot establish that nothing changed.
@@ -260,6 +431,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
         const target = handles.get(call.args.entry);
         const info = target && refresh(target);
         if (!target || !info) return refused("StaleEntry");
+        touchChain(target);
         return {
           kind: "metadata",
           entry: {
@@ -269,9 +441,23 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
           },
         };
       }
-      const folder = call.args.folder ? handles.get(call.args.folder) : root;
+      const query = "name" in call.args ? fold(call.args.name) : undefined;
+      const cursorToken = call.args.cursor;
+      const savedCursor = cursorToken ? cursors.get(cursorToken) : undefined;
+      if (cursorToken && !savedCursor) return refused("StaleEntry");
+      const folder = call.args.folder
+        ? handles.get(call.args.folder)
+        : savedCursor
+          ? savedCursor.folder
+          : root;
       if (!folder) return refused("StaleEntry");
-      return await discover(folder, "name" in call.args ? call.args.name : undefined, dispatchable);
+      if (cursorToken && savedCursor) {
+        if (savedCursor.folder !== folder || savedCursor.query !== query)
+          return refused("StaleEntry");
+        cursors.delete(cursorToken);
+        cursors.set(cursorToken, savedCursor);
+      }
+      return await discover(folder, query, savedCursor?.afterName, dispatchable, live);
     } catch {
       return live() ? refused("FileUnavailable") : cancelled();
     }
@@ -301,6 +487,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       if (ended.signal.aborted) return;
       ended.abort();
       handles.clear();
+      byIdentity.clear();
+      cursors.clear();
       attempts.clear();
       directory.close();
     },

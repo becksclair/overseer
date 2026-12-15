@@ -103,6 +103,14 @@ test("all file tools require strict raw arguments and opaque handles", () => {
     expect(tool.validateRawArguments).toBe(true);
     expect(tool.inputSchema.safeParse({ path: "outside" }).success).toBe(false);
   }
+  const listSchema = desktopFileTools.find((t) => t.name === list)!.inputSchema;
+  const findSchema = desktopFileTools.find((t) => t.name === find)!.inputSchema;
+  for (const badCursor of ["", "0", "../outside", "offset:64", "entry-064.txt"]) {
+    expect(listSchema.safeParse({ cursor: badCursor }).success).toBe(false);
+    expect(findSchema.safeParse({ name: "entry", cursor: badCursor }).success).toBe(false);
+  }
+  expect(listSchema.safeParse({ cursor: crypto.randomUUID() }).success).toBe(true);
+  expect(findSchema.safeParse({ name: "entry", cursor: crypto.randomUUID() }).success).toBe(true);
   const schema = desktopFileTools.find((t) => t.name === rename)!.inputSchema;
   for (const name of [
     "",
@@ -508,4 +516,264 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       },
     );
   }
+
+  test("finds 257th and 300th entries and pages list and find via cursor", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 300; i++) {
+      writeFileSync(join(f.root, `entry-${String(i).padStart(3, "0")}.txt`), "");
+    }
+
+    const found257 = entries(await f.invoke(find, { name: "entry-257" }));
+    expect(found257.truncated).toBe(false);
+    expect(found257.cursor).toBeUndefined();
+    expect(found257.entries.map((e) => e.name)).toEqual(["entry-257.txt"]);
+
+    const found300 = entries(await f.invoke(find, { name: "entry-300" }));
+    expect(found300.truncated).toBe(false);
+    expect(found300.cursor).toBeUndefined();
+    expect(found300.entries.map((e) => e.name)).toEqual(["entry-300.txt"]);
+
+    const listedNames: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    let lastHandle = "";
+    for (;;) {
+      const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+      pages++;
+      expect(JSON.stringify(page)).not.toContain(f.root);
+      listedNames.push(...page.entries.map((e) => e.name));
+      if (page.entries.some((e) => e.name === "entry-300.txt")) {
+        lastHandle = handle(page, "entry-300.txt");
+      }
+      if (!page.truncated) {
+        expect(page.cursor).toBeUndefined();
+        break;
+      }
+      expect(page.entries).toHaveLength(64);
+      expect(page.cursor).toBeTruthy();
+      cursor = page.cursor;
+    }
+    expect(pages).toBe(5);
+    expect(new Set(listedNames).size).toBe(304);
+    expect(listedNames).toHaveLength(304);
+    expect(listedNames).toContain("entry-257.txt");
+    expect(listedNames).toContain("entry-300.txt");
+    expect(await f.invoke(metadata, { entry: lastHandle })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "entry-300.txt", type: "file" },
+    });
+
+    const searchedNames: string[] = [];
+    let findCursor: string | undefined;
+    for (;;) {
+      const page = entries(
+        await f.invoke(
+          find,
+          findCursor ? { name: "ENTRY-", cursor: findCursor } : { name: "ENTRY-" },
+        ),
+      );
+      searchedNames.push(...page.entries.map((e) => e.name));
+      if (!page.truncated) {
+        expect(page.cursor).toBeUndefined();
+        break;
+      }
+      expect(page.cursor).toBeTruthy();
+      findCursor = page.cursor;
+    }
+    expect(new Set(searchedNames).size).toBe(300);
+    expect(searchedNames).toHaveLength(300);
+  });
+
+  test("64 visible items with hidden entries and symlinks is not falsely truncated", async () => {
+    using f = fixture();
+    const ready = handle(await f.invoke(list), "Ready");
+    for (let i = 1; i <= 64; i++) {
+      writeFileSync(join(f.root, "Ready", `file-${String(i).padStart(2, "0")}.txt`), "");
+    }
+    writeFileSync(join(f.root, "Ready", ".DS_Store"), "hidden");
+    symlinkSync(f.outside, join(f.root, "Ready", "zzz-link"));
+
+    const page = entries(await f.invoke(list, { folder: ready }));
+    expect(page.entries).toHaveLength(64);
+    expect(page.truncated).toBe(false);
+    expect(page.cursor).toBeUndefined();
+  });
+
+  test("cursors enforce binding, stale-parent invalidation, and mid-scan cancel", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 80; i++) {
+      writeFileSync(join(f.root, "Ready", `sub-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    const rootPage = await f.invoke(list);
+    const ready = handle(rootPage, "Ready");
+    const archive = handle(rootPage, "Archive");
+
+    const first = entries(await f.invoke(list, { folder: ready }));
+    expect(first.truncated).toBe(true);
+    const readyCursor = first.cursor!;
+
+    // Unknown, wrong-folder, and cross-tool cursors are refused.
+    expect(await f.invoke(list, { cursor: crypto.randomUUID() })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(list, { folder: archive, cursor: readyCursor })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(find, { folder: ready, name: "sub", cursor: readyCursor })).toMatchObject(
+      {
+        kind: "refused",
+        code: "StaleEntry",
+      },
+    );
+
+    // Omitting folder continues the cursor's bound subfolder cleanly.
+    const second = entries(await f.invoke(list, { cursor: readyCursor }));
+    expect(second.folder).toBe(ready);
+    expect(second.entries).toHaveLength(16);
+    expect(second.truncated).toBe(false);
+
+    // Replacing Ready on disk invalidates the cursor on continuation.
+    renameSync(join(f.root, "Ready"), join(f.outside, "old-ready"));
+    mkdirSync(join(f.root, "Ready"));
+    expect(await f.invoke(list, { cursor: readyCursor })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    // Mid-scan Stop and speech-epoch changes cancel or refuse promptly on a large folder.
+    for (let i = 1; i <= 260; i++) {
+      writeFileSync(join(f.root, "Archive", `scan-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    let stopChecks = 0;
+    const stopGrant = f.grant();
+    stopGrant.input.dispatchable = () => {
+      if (++stopChecks >= 3) f.stop.abort();
+      return !f.stop.signal.aborted;
+    };
+    expect(await f.invoke(list, { folder: archive }, stopGrant)).toEqual({
+      kind: "cancelled",
+      dispatched: false,
+    });
+
+    let epochChecks = 0;
+    const speechController = new AbortController();
+    const speechGrant: Grant = {
+      signal: speechController.signal,
+      isCurrent: () => true,
+      toolCallId: "speech-mid-scan",
+      input: {
+        ready: async () => true,
+        dispatchable: () => true,
+        speechEpoch: () => (++epochChecks >= 4 ? 1 : 0),
+      },
+    };
+    expect(await f.invoke(list, { folder: archive }, speechGrant)).toMatchObject({
+      kind: "refused",
+      code: "SpeechChanged",
+    });
+  });
+
+  test("repeated listings reuse handles past 16x and preserve stale parents", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 64; i++) {
+      writeFileSync(join(f.root, "Ready", `item-${String(i).padStart(2, "0")}.txt`), "v1-" + i);
+    }
+    const initialRoot = await f.invoke(list);
+    const ready = handle(initialRoot, "Ready");
+
+    const first = entries(await f.invoke(list, { folder: ready }));
+    expect(first.entries).toHaveLength(64);
+    const firstHandles = first.entries.map((e) => e.handle);
+
+    // Listing the same 64 items 20 times reuses all handles without hitting FileLimit on 16th+.
+    for (let round = 0; round < 20; round++) {
+      const again = entries(await f.invoke(list, { folder: ready }));
+      expect(again.entries.map((e) => e.handle)).toEqual(firstHandles);
+    }
+
+    // Find reuses the exact handle issued by list for an unchanged entry.
+    const found = entries(await f.invoke(find, { folder: ready, name: "item-01" }));
+    expect(found.entries[0]!.handle).toBe(handle(first, "item-01.txt"));
+
+    // Modifying one file mints a new handle for it while reusing the other 63 unchanged handles.
+    const oldItem01 = handle(first, "item-01.txt");
+    const oldItem02 = handle(first, "item-02.txt");
+    writeFileSync(join(f.root, "Ready", "item-01.txt"), "modified-content");
+    const afterModify = entries(await f.invoke(list, { folder: ready }));
+    const newItem01 = handle(afterModify, "item-01.txt");
+    expect(newItem01).not.toBe(oldItem01);
+    expect(handle(afterModify, "item-02.txt")).toBe(oldItem02);
+    expect(await f.invoke(metadata, { entry: oldItem01 })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    // Replacing the parent folder preserves stale parent validation even if a child inode moves over.
+    renameSync(join(f.root, "Ready"), join(f.outside, "stale-ready"));
+    mkdirSync(join(f.root, "Ready"));
+    renameSync(join(f.outside, "stale-ready", "item-02.txt"), join(f.root, "Ready", "item-02.txt"));
+
+    const refreshedRoot = entries(await f.invoke(list));
+    const newReady = handle(refreshedRoot, "Ready");
+    expect(newReady).not.toBe(ready);
+    expect(await f.invoke(list, { folder: ready })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    const newReadyPage = entries(await f.invoke(list, { folder: newReady }));
+    const newItem02 = handle(newReadyPage, "item-02.txt");
+    expect(newItem02).not.toBe(oldItem02);
+    expect(await f.invoke(metadata, { entry: oldItem02 })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(metadata, { entry: newItem02 })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "item-02.txt", type: "file" },
+    });
+  });
+
+  test("bounded eviction handles >1024 files while keeping destination folders", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 1100; i++) {
+      writeFileSync(join(f.root, "Archive", `bulk-${String(i).padStart(4, "0")}.txt`), "payload");
+    }
+    const rootPage = await f.invoke(list);
+    const archive = handle(rootPage, "Archive");
+    const ready = handle(rootPage, "Ready");
+
+    const seen = new Set<string>();
+    let firstFileHandle = "";
+    let lastFileHandle = "";
+    let cursor: string | undefined;
+    for (;;) {
+      const page = entries(
+        await f.invoke(list, cursor ? { folder: archive, cursor } : { folder: archive }),
+      );
+      for (const item of page.entries) {
+        seen.add(item.name);
+        if (item.name === "bulk-0001.txt") firstFileHandle = item.handle;
+        if (item.name === "bulk-1100.txt") lastFileHandle = item.handle;
+      }
+      if (!page.truncated) break;
+      cursor = page.cursor;
+    }
+
+    expect(seen.size).toBe(1100);
+    // Oldest file handle was evicted to keep handle memory bounded.
+    expect(await f.invoke(metadata, { entry: firstFileHandle })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    // Destination folder handle survived file-handle eviction and completes a verified move.
+    expect(await f.invoke(move, { source: lastFileHandle, folder: ready })).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      proof: { kind: "file_moved", folder: ready, name: "bulk-1100.txt", sourceAbsent: true },
+    });
+  });
 });
