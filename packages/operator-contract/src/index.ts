@@ -340,3 +340,5 @@ export function modelChoice(selection: OperatorModelSelection): OperatorModelCho
 
 /** Identifies the terminal event for an interrupt that found its target already idle. */
 export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;
+
+export { computerObservation, consumeComputerObservation } from "./computer-observation.ts";

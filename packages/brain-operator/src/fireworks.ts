@@ -52,7 +52,7 @@ export function fireworksRoute(
     provider: FIREWORKS_PROVIDER,
     baseUrl,
     reasoning: true,
-    input: ["text"],
+    input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
     maxTokens: MAX_OUTPUT,
@@ -85,29 +85,42 @@ export function fireworksRoute(
       api: openAICompletionsApi(),
     }),
   );
-  const fetch = pinnedCompletionsFetch(
-    baseUrl,
-    async (signal) => (await models.getAuth(FIREWORKS_PROVIDER, signal && { signal }))?.auth.apiKey,
-    {
-      label: "Fireworks",
-      fields,
-      validate(body) {
-        if (
-          body.model !== FIREWORKS_BRAIN_MODEL ||
-          body.reasoning_effort !== "high" ||
-          body.stream !== true ||
-          !Array.isArray(body.messages) ||
-          !body.messages.length ||
-          body.max_tokens !== MAX_OUTPUT
-        )
-          throw new Error("Unexpected Fireworks Brain request");
+  const fetchFor = (admit?: () => boolean) =>
+    pinnedCompletionsFetch(
+      baseUrl,
+      async (signal) =>
+        (await models.getAuth(FIREWORKS_PROVIDER, signal && { signal }))?.auth.apiKey,
+      {
+        label: "Fireworks",
+        fields,
+        validate(body) {
+          if (
+            body.model !== FIREWORKS_BRAIN_MODEL ||
+            body.reasoning_effort !== "high" ||
+            body.stream !== true ||
+            !Array.isArray(body.messages) ||
+            !body.messages.length ||
+            body.max_tokens !== MAX_OUTPUT ||
+            // Only a child with a live admission check can send a native image. In particular,
+            // a restored foreground transcript cannot introduce one.
+            (admit
+              ? "tools" in body || "tool_choice" in body
+              : body.messages.some(
+                  (message) =>
+                    Array.isArray(message.content) &&
+                    message.content.some((part: { type?: string }) => part.type === "image_url"),
+                ))
+          )
+            throw new Error("Unexpected Fireworks Brain request");
+        },
       },
-    },
-  );
+      admit,
+    );
   return {
     models,
     model,
-    fetch,
+    fetch: fetchFor(),
+    fetchFor,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },
     efforts: new Set(["high"]),
   };

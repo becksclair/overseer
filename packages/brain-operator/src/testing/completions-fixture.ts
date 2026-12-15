@@ -35,6 +35,7 @@ export type CompletionsEnding = {
   usage?: false;
   finishReason?: "stop" | "length" | "tool_calls";
   toolCall?: string;
+  toolArguments?: string;
 };
 
 export function startCompletionsFixture() {
@@ -47,6 +48,7 @@ export function startCompletionsFixture() {
   let answerWith: ((lastUserText: string) => string | undefined) | undefined;
   let delayMs = 0;
   let ending: CompletionsEnding = {};
+  let inspect: ((messages: Message[]) => Response | void) | undefined;
   const started: Array<() => void> = [];
   let held: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 
@@ -88,6 +90,8 @@ export function startCompletionsFixture() {
         maxTokens: body.max_tokens,
       });
       // Recorded first, so a refused or redirected request still shows what it asked for.
+      const response = inspect?.(messages);
+      if (response) return response;
       if (redirectTo) return Response.redirect(redirectTo, 307);
       if (failure) return new Response(failure.body, { status: failure.status });
       started.shift()?.();
@@ -101,7 +105,7 @@ export function startCompletionsFixture() {
             index: 0,
             id: "call_fixture",
             type: "function",
-            function: { name: toolCall, arguments: "{}" },
+            function: { name: toolCall, arguments: ending.toolArguments ?? "{}" },
           },
         ],
       };
@@ -158,6 +162,9 @@ export function startCompletionsFixture() {
     /** Responses the client closed before `[DONE]`. */
     get cancelled() {
       return cancelled;
+    },
+    inspect(handler: (messages: Message[]) => Response | void) {
+      inspect = handler;
     },
     redirect(url: string) {
       redirectTo = url;
