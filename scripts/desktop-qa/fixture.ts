@@ -37,6 +37,9 @@ if (codingWorkers) {
   ledger.operatorDriver = "brain";
   await codingWorkers.start();
 }
+if (process.argv.includes("--glass")) {
+  for (let i = 0; i < 24; i++) ledger.startSessionConnection(`history-${i}`, "openai", "desktop");
+}
 ledger.startSessionConnection(marker, "openai", "desktop");
 const service = createControlService({
   hostname: "127.0.0.1",

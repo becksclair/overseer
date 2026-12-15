@@ -1190,8 +1190,11 @@ function retryableDeletion(session: SessionCatalogItem | undefined) {
     : undefined;
 }
 
-function renderSessionCatalog() {
-  sessionList.replaceChildren();
+function renderSessionCatalog(
+  focusId = sessionList.querySelector<HTMLElement>(".session-card:focus")?.dataset.sessionId,
+) {
+  const rows = document.createDocumentFragment();
+  let focusedRow: HTMLButtonElement | undefined;
   const selected = selectedCatalogItem();
   for (const item of sessionCatalog) {
     const button = document.createElement("button");
@@ -1221,12 +1224,7 @@ function renderSessionCatalog() {
     button.addEventListener("click", () => {
       setSessionSelection(resumeSessionSelection(item.sessionId));
       clearTimeline("Press Start voice to resume this session and replay its history.");
-      renderSessionCatalog();
-      for (const candidate of sessionList.querySelectorAll<HTMLButtonElement>(".session-card"))
-        if (candidate.dataset.sessionId === item.sessionId) {
-          candidate.focus();
-          break;
-        }
+      renderSessionCatalog(item.sessionId);
       if (!item.deletion)
         lifecycleTask = lifecycleTask
           .then(() => replaySelectedSession(item))
@@ -1237,7 +1235,8 @@ function renderSessionCatalog() {
             await refreshSessionCatalog().catch(() => {});
           });
     });
-    sessionList.append(button);
+    rows.append(button);
+    if (item.sessionId === focusId) focusedRow = button;
   }
   if (sessionCatalog.length === 0) {
     const empty = document.createElement("div");
@@ -1245,8 +1244,11 @@ function renderSessionCatalog() {
     empty.textContent = selectedCatalogRecord
       ? "The selected session is outside the loaded page."
       : "No saved voice sessions yet.";
-    sessionList.append(empty);
+    rows.append(empty);
   }
+  // Keep the full scroll range through focus restoration, even on a background refresh.
+  sessionList.replaceChildren(rows);
+  focusedRow?.focus({ preventScroll: true });
   const selectedRetry = retryableDeletion(selected);
   const loadedAllRetry = sessionCatalog
     .map((item) => retryableDeletion(item))

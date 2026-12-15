@@ -1,6 +1,6 @@
 export function mountComposerAttachments(
   form: HTMLFormElement,
-  drawer: HTMLElement,
+  app: HTMLElement,
   addFiles: (files: File[]) => void,
 ) {
   const get = <T extends HTMLElement>(id: string) => form.querySelector<T>(id)!;
@@ -13,12 +13,9 @@ export function mountComposerAttachments(
   let cameraGeneration = 0;
   let pendingPicker: HTMLInputElement | undefined;
 
-  // The collapsed drawer and the popovers both account for the full draft height.
+  // Share the measured draft height with the voice stage, collapsed drawer and popovers.
   new ResizeObserver(() => {
-    drawer.style.setProperty(
-      "--drawer-composer-height",
-      form.getBoundingClientRect().height + "px",
-    );
+    app.style.setProperty("--drawer-composer-height", form.getBoundingClientRect().height + "px");
   }).observe(form, { box: "border-box" });
 
   function close() {

@@ -12,7 +12,7 @@ export function GlassControls() {
         material={tinted ? "tinted" : "clear"}
         tint={0.24}
         except=".chat-drawer"
-        optics={{ rimWidth: 0.65, bevel: 0.65, reflection: 0.8 }}
+        optics={{ rimWidth: 0.45, bevel: 0.35, reflection: 0.55, shadow: 0.35 }}
         pull={false}
       />,
       host,

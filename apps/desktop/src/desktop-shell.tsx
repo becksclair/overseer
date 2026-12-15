@@ -30,6 +30,7 @@ import {
   type AndroidEnrollmentQr,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
+import { installPanelScrollbar } from "./panel-scrollbar.ts";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -552,6 +553,7 @@ function DesktopShell() {
 
 const root = document.querySelector("#app-chrome-root");
 if (!root) throw new Error("Desktop app chrome root is missing");
+installPanelScrollbar();
 createRoot(root).render(
   <>
     <GlassControls />

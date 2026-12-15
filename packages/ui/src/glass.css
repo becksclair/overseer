@@ -23,47 +23,24 @@ SOFTWARE.
 */
 /* The drawer keeps the T3 palette. These materials belong to the voice surface. */
 :root {
-  --glass-ink: #281b32;
-  --glass-secondary: #46364e;
-  --glass-accent: #680632;
-  --glass-danger: #76112b;
-  --glass-edge: rgb(87 48 95 / 20%);
-  --glass-shine: rgb(255 255 255 / 84%);
-  --glass-clear: rgb(255 255 255 / 23%);
-  --glass-rose-tint: #ff96c6;
-  --glass-rose: rgb(242 111 169 / 32%);
-  --glass-berry: #851348;
-  --glass-sheet: rgb(255 250 253 / 50%);
-  --glass-field: rgb(255 255 255 / 55%);
+  --glass-ink: light-dark(#202027, #f3f3f6);
+  --glass-secondary: light-dark(#565662, #c0c0cb);
+  --glass-accent: light-dark(#572442, #ffdbed);
+  --glass-danger: light-dark(#a02340, #ffabb7);
+  --glass-edge: light-dark(rgb(35 34 47 / 15%), rgb(255 255 255 / 15%));
+  --glass-shine: light-dark(rgb(255 255 255 / 78%), rgb(255 255 255 / 9%));
+  --glass-clear: light-dark(rgb(255 255 255 / 42%), rgb(255 255 255 / 6%));
+  --glass-focus: light-dark(#744660, #f8bdd8);
+  --glass-rose-tint: light-dark(#cf8eae, #8b4968);
+  --glass-rose: light-dark(rgb(165 69 114 / 12%), rgb(236 145 185 / 14%));
+  --glass-berry: light-dark(#692744, #85365b);
+  --glass-sheet: light-dark(rgb(255 255 255 / 70%), rgb(35 35 42 / 78%));
+  --glass-field: light-dark(rgb(255 255 255 / 65%), rgb(0 0 0 / 16%));
   --glass-canvas:
-    radial-gradient(ellipse at 86% 20%, #a28af491, transparent 56%),
-    radial-gradient(ellipse at 7% 50%, #fc87b477, transparent 55%),
-    radial-gradient(ellipse at 96% 78%, #95bdfa80, transparent 52%),
-    linear-gradient(#faf5fd, #fff9fc);
-  --glass-shadow:
-    inset 0 1px 0 var(--glass-shine), inset 0 -1px 2px rgb(75 21 65 / 10%),
-    0 2px 6px rgb(42 16 47 / 10%);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --glass-ink: #fffaff;
-    --glass-secondary: #e9e0f0;
-    --glass-accent: #ffdced;
-    --glass-danger: #ffd0d8;
-    --glass-edge: rgb(255 227 255 / 26%);
-    --glass-shine: rgb(255 255 255 / 46%);
-    --glass-clear: rgb(255 255 255 / 7%);
-    --glass-rose-tint: #782958;
-    --glass-rose: rgb(239 120 182 / 19%);
-    --glass-berry: #9c114e;
-    --glass-sheet: rgb(30 19 36 / 55%);
-    --glass-field: rgb(20 9 29 / 42%);
-    --glass-canvas:
-      radial-gradient(ellipse at 86% 20%, #8952ec73, transparent 56%),
-      radial-gradient(ellipse at 7% 50%, #cc296957, transparent 55%),
-      radial-gradient(ellipse at 96% 78%, #51329e57, transparent 52%),
-      linear-gradient(#211628, #161019);
-  }
+    radial-gradient(ellipse at 92% 8%, light-dark(#d5d7e9, #302e40), transparent 68%),
+    radial-gradient(ellipse at 0% 75%, light-dark(#f1dfe7, #33252e), transparent 58%),
+    linear-gradient(light-dark(#f6f6f8, #19191d), light-dark(#eff0f4, #161619));
+  --glass-shadow: inset 0 1px var(--glass-shine), 0 1px 2px rgb(23 21 32 / 6%);
 }
 
 .glass-titlebar,
@@ -110,35 +87,42 @@ SOFTWARE.
     :where(#new-session, #delete-all-sessions, #revoke, #settings button)
   ),
 .problem-report-dialog :is(header, .report-actions) > .ui-button {
-  min-height: 34px;
+  min-height: 32px;
   border: 1px solid var(--glass-edge);
-  border-radius: 999px;
-  padding: 6px 13px;
+  border-radius: 9px;
+  padding: 5px 11px;
   color: var(--glass-ink);
-  background:
-    linear-gradient(165deg, rgb(255 255 255 / 15%), transparent 48%, rgb(90 34 85 / 5%)),
-    var(--glass-clear);
+  background: var(--glass-clear);
   box-shadow: var(--glass-shadow);
   backdrop-filter: blur(14px) saturate(135%);
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 550;
   line-height: 1.3;
 }
 .glass-titlebar .app-chrome {
-  gap: 0;
-  padding: 0;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 11px;
 }
 .glass-titlebar .app-chrome button {
-  width: 42px;
-  min-height: 32px;
+  width: 36px;
+  min-height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 7px;
   background: transparent;
   color: inherit;
 }
-.glass-titlebar .app-chrome button:hover {
-  background: var(--glass-clear);
+.glass-titlebar .app-chrome button:hover,
+:root[data-panel="sessions"] .app-chrome button[aria-label="Open session history"],
+:root:is([data-panel="settings"], [data-panel="devices"], [data-panel="connection"])
+  .app-chrome
+  button[aria-label="Open voice settings"] {
+  background: color-mix(in srgb, var(--glass-ink) 9%, transparent);
+}
+.glass-titlebar #app-chrome-root button:focus-visible {
+  outline: 2px solid var(--glass-focus);
+  outline-offset: -2px;
 }
 .glass-titlebar #app-chrome-root button svg {
   width: 17px;
@@ -150,6 +134,7 @@ SOFTWARE.
 .problem-report-dialog :is(header, .report-actions) > .ui-button--icon {
   width: 34px;
   height: 34px;
+  border-radius: 50%;
   flex: none;
   font: 400 21px/1 system-ui;
   padding: 0;
@@ -190,7 +175,8 @@ SOFTWARE.
   height: 19px;
 }
 .voice-stage #report-problem {
-  padding-inline: 17px;
+  padding-inline: 14px;
+  border-radius: 999px;
   margin-top: 6px;
 }
 button[data-glass-host]:focus-visible {
@@ -210,15 +196,15 @@ button[data-glass-host]:focus-visible {
   .problem-report-dialog
 ) {
   border: 1px solid var(--glass-edge);
-  border-radius: 24px;
+  border-radius: 18px;
   padding: 16px 20px 20px;
   background: linear-gradient(150deg, var(--glass-clear), transparent 60%), var(--glass-sheet);
   color: var(--glass-ink);
-  backdrop-filter: blur(30px) saturate(115%);
+  backdrop-filter: blur(28px);
   box-shadow:
     inset 0 1px 0 var(--glass-shine),
-    0 8px 24px rgb(42 19 47 / 12%);
-  scrollbar-width: thin;
+    0 6px 22px rgb(26 24 33 / 7%);
+  --t3-focus: var(--glass-focus);
   --t3-foreground: var(--glass-ink);
   --t3-foreground-secondary: var(--glass-secondary);
   --t3-foreground-muted: var(--glass-secondary);
@@ -228,8 +214,8 @@ button[data-glass-host]:focus-visible {
 #settings-panel h2 {
   margin: 0;
   color: var(--glass-ink);
-  font-size: 21px;
-  font-weight: 620;
+  font-size: 19px;
+  font-weight: 600;
   line-height: 34px;
   letter-spacing: -0.03em;
 }
@@ -239,25 +225,55 @@ button[data-glass-host]:focus-visible {
 }
 .settings-panel {
   align-content: start;
-  gap: 10px;
+  gap: 14px;
+}
+:is(.settings-panel, .devices-panel, .session-library, #settings-panel, #sessions-panel)
+  button.panel-close {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--glass-secondary);
+}
+.settings-panel :is(.settings-form, .learning-status) {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--glass-edge);
+}
+.settings-panel :is(.learning-status h3, .chat-preferences legend) {
+  color: var(--glass-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+:is(.settings-panel, #settings-panel) .chat-preferences label {
+  font-size: 14px;
+}
+.settings-panel .chat-preferences {
+  margin: 0;
+  padding: 0;
+}
+.settings-panel .settings-form .ui-select-trigger {
+  background: var(--glass-field);
+  font-weight: 500;
+  height: 32px;
+}
+.settings-panel .settings-form .settings-note {
+  line-height: 1.45;
+  text-wrap: pretty;
 }
 .settings-panel .settings-form {
   margin-top: 0;
   gap: 8px;
-  padding: 12px;
-  background: var(--glass-clear);
-  border-radius: 16px;
 }
 .settings-panel .settings-form label {
   display: grid;
   align-items: center;
-  grid-template-columns: minmax(0, 1fr) minmax(140px, 58%);
+  grid-template-columns: minmax(0, 1fr) minmax(140px, 62%);
   gap: 12px;
-  min-height: 40px;
+  min-height: 34px;
   font-size: 14px;
 }
 .settings-panel .settings-form .button {
   justify-self: end;
+  min-width: 108px;
 }
 .settings-panel .settings-link {
   margin: 0;
@@ -277,7 +293,7 @@ button[data-glass-host]:focus-visible {
 #sessions-panel .session-item[data-selected="true"] {
   background: color-mix(in srgb, var(--glass-rose) 50%, transparent);
   border-color: var(--glass-edge);
-  border-radius: 14px;
+  border-radius: 10px;
 }
 .session-library .session-card__title {
   font-size: 15px;
@@ -297,7 +313,7 @@ button[data-glass-host]:focus-visible {
 }
 .problem-report-dialog .report-composer textarea {
   border: 1px solid var(--glass-edge);
-  border-radius: 14px;
+  border-radius: 10px;
   padding: 14px;
   background: var(--glass-field);
   margin-bottom: 12px;
@@ -324,9 +340,12 @@ button[data-glass-host]:focus-visible {
     gap: 6px;
   }
 }
-/* Expand the tap area without painting an oversized pill. */
 @media (pointer: coarse) {
-  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage) button {
+  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
+    button:not(.voice-toggle),
+  .voice-stage button#report-problem {
+    min-height: 34px;
+    /* Expand the tap area without painting an oversized control. */
     position: relative;
   }
   :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
@@ -377,9 +396,9 @@ button[data-glass-host]:focus-visible {
   appearance: none;
   flex: none;
   position: relative;
-  width: 42px;
-  height: 24px;
-  min-height: 24px;
+  width: 36px;
+  height: 21px;
+  min-height: 21px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -394,8 +413,8 @@ button[data-glass-host]:focus-visible {
   position: absolute;
   inset-block-start: 3px;
   inset-inline-start: 3px;
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
   background: white;
   box-shadow: 0 1px 3px rgb(23 15 34 / 22%);
@@ -408,7 +427,7 @@ button[data-glass-host]:focus-visible {
 :is(.settings-panel, #settings-panel)
   :is(.chat-preferences, .call-location-setting)
   input[type="checkbox"]:checked::before {
-  inset-inline-start: 21px;
+  inset-inline-start: 18px;
   transform: none;
 }
 .problem-report-dialog .report-send {
@@ -430,7 +449,7 @@ button[data-glass-host]:focus-visible {
 }
 .glass-menu .ui-menu-item {
   min-height: 40px;
-  border-radius: 13px;
+  border-radius: 8px;
 }
 .glass-menu .ui-menu-item[data-highlighted],
 #call-audio .call-audio-button[aria-pressed="true"] {

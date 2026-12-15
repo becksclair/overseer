@@ -127,7 +127,7 @@
   --overseer-aurora-primary-soft: rgb(219 39 119 / 10%);
   --overseer-aurora-secondary: rgb(168 85 247 / 34%);
   --overseer-aurora-secondary-soft: rgb(192 132 252 / 10%);
-  --overseer-aurora-opacity: 0.92;
+  --overseer-aurora-opacity: 0.38;
   --overseer-sheet-border: rgb(219 39 119 / 16%);
 }
 @media (prefers-color-scheme: dark) {

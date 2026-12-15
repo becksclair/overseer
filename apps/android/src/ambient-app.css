@@ -26,18 +26,30 @@
 }
 body {
   margin: 0;
-  min-height: 100vh;
-  overflow-x: clip;
+  min-height: 0;
+  height: 100dvh;
+  overflow: clip;
   color: var(--t3-foreground);
   background: var(--glass-canvas), var(--t3-screen);
   background-attachment: fixed;
 }
 
 main {
-  width: min(42rem, calc(100% - 1.5rem));
-  min-height: 100vh;
-  margin: 0 auto;
-  padding: var(--titlebar-height) 0 max(1.25rem, env(safe-area-inset-bottom));
+  --grip-height: 1.25rem;
+  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
+  --drawer-closed-height: max(
+    calc(4.85rem + env(safe-area-inset-bottom)),
+    calc(
+      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
+    )
+  );
+  width: 100%;
+  height: 100%;
+  padding: var(--titlebar-height) 0 env(safe-area-inset-bottom);
+  overflow: hidden auto;
+}
+main:has(.voice-stage:not([hidden])) {
+  padding-bottom: var(--drawer-closed-height);
 }
 
 .page-header {
@@ -137,7 +149,7 @@ h2 {
   display: grid;
   align-content: center;
   justify-items: center;
-  min-height: calc(100vh - 7rem);
+  min-height: 100%;
   padding: 2rem 1.25rem 5rem;
   text-align: center;
 }
@@ -164,15 +176,35 @@ h2 {
 .voice-stage {
   position: relative;
   isolation: isolate;
-  display: grid;
-  align-content: center;
-  justify-items: center;
-  gap: 0.55rem;
-  width: 100vw;
-  margin-inline: calc(50% - 50vw);
-  min-height: calc(100vh - 4.5rem);
-  padding: 1rem 0.75rem 7.75rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(4px, 1dvh, 9px);
+  height: 100%;
+  min-height: min-content;
+  padding: 0.75rem 0.75rem clamp(1rem, 5dvh, 3rem);
   overflow: clip;
+}
+/* Short landscape WebViews have space beside the orb instead of below it. */
+@media (min-width: 32rem) and (max-height: 30rem) {
+  .voice-stage {
+    flex-flow: row wrap;
+    align-content: center;
+    gap: 10px;
+    padding-block: 8px;
+  }
+  .voice-stage .orb {
+    flex: none;
+    width: 25dvh;
+    height: 25dvh;
+  }
+  .voice-stage .reminder-stack {
+    width: 100%;
+  }
+  .voice-stage .reminder-stack:not(:has(> :not([hidden]):not(:empty))) {
+    display: none;
+  }
 }
 .voice-stage::before,
 .voice-stage::after {
@@ -228,6 +260,7 @@ h2 {
 .voice-stage > :not(.orb) {
   position: relative;
   z-index: 1;
+  flex: none;
 }
 
 /* Fired and paused reminders share one bounded area, so neither can push the orb or controls
@@ -263,8 +296,12 @@ h2 {
   position: relative;
   display: grid;
   place-items: center;
-  width: 16.25rem;
-  height: 16.25rem;
+  /* Give controls their intrinsic height and let the orb take the remaining space. */
+  container-type: size;
+  flex: 1 1 0;
+  width: min(260px, 100%);
+  min-height: 76px;
+  max-height: 260px;
   overflow: visible;
   border: 0;
   padding: 0;
@@ -284,8 +321,8 @@ h2 {
   overflow: visible;
 }
 #android-orb-host:empty {
-  width: 260px;
-  height: 260px;
+  width: 100cqmin;
+  height: 100cqmin;
 }
 #android-orb-host:empty::before {
   content: "";
@@ -296,7 +333,7 @@ h2 {
   background: url("./orb-idle.webp") center / contain no-repeat;
 }
 #android-orb-host .voice-orb {
-  --voice-orb-size: 260px !important;
+  --voice-orb-size: 100cqmin !important;
 }
 #activity {
   margin: 0.45rem 0 0;
@@ -468,20 +505,12 @@ button:active:not(:disabled) {
 }
 
 .chat-drawer:not([hidden]) {
-  --grip-height: 1.25rem;
-  --drawer-closed-height: 4.85rem;
-  --drawer-content-bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
   position: fixed;
   inset: auto 0 0;
   z-index: 55;
   display: flex;
   flex-direction: column;
-  height: max(
-    calc(var(--drawer-closed-height) + env(safe-area-inset-bottom)),
-    calc(
-      var(--grip-height) + var(--drawer-composer-height, 0px) + var(--drawer-content-bottom) + 1px
-    )
-  );
+  height: var(--drawer-closed-height);
   max-height: calc(100dvh - var(--header-bottom));
   border: 1px solid color-mix(in srgb, var(--overseer-sheet-border), transparent var(--drawer-dock));
   border-bottom: 0;
@@ -1006,9 +1035,8 @@ button:active:not(:disabled) {
 
 #settings-panel .call-location-setting {
   margin-top: 12px;
-  padding: 8px 14px;
-  border-radius: 16px;
-  background: var(--glass-clear);
+  padding-top: 10px;
+  border-top: 1px solid var(--glass-edge);
   font-size: 15px;
 }
 .call-location-setting :is(label, button) {
