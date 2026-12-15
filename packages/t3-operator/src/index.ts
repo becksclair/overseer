@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, copyFile, mkdir, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import {
   type OperatorAction,
   type OperatorAttachment,
@@ -49,6 +49,9 @@ export * from "./credential.ts";
 export * from "./mcp-client.ts";
 export * from "./display.ts";
 export * from "./worker-host.ts";
+
+/** A known project or workspace conflict cannot be reconciled by retrying the same binding. */
+export class CodingTargetRejected extends Error {}
 
 export interface T3ReadOnlyInspector {
   listThreads(input?: { limit?: number; projectId?: string }): Promise<{
@@ -1138,11 +1141,45 @@ export class T3OperatorManager implements OperatorManagerContract {
     return (await this.#client.call<ThreadRead>("t3_thread_read", { threadId, limit: 1 })).thread;
   }
 
-  /** Workers in the owner-configured project, launched only under the enforced coding policy. */
-  codingWorkerHost(target: CodingWorkerTarget): CodingWorkerHost {
+  /** Resolve both workspaces under the same sign-in that will receive the job. */
+  async codingWorkerHost(target: CodingWorkerTarget): Promise<CodingWorkerHost> {
     if (target.projectId === this.projectId)
-      throw new Error("Coding workers cannot run in the operator project");
-    return codingWorkerHost(this.#client, target);
+      throw new CodingTargetRejected("Coding workers cannot run in the operator project");
+    const client = await this.#client.bindSignIn();
+    const workspace = async (projectId: string) => {
+      const project = await client
+        .call<{ id: string; workspaceRoot: string }>("t3_project_read", { projectId })
+        .catch((error: unknown) => {
+          // Stock rejects a missing project as invalid_request. An outage is still retryable.
+          if (
+            error instanceof T3McpError &&
+            error.kind === "definite" &&
+            error.code === "invalid_request"
+          )
+            throw new CodingTargetRejected("T3 rejected the configured project");
+          throw error;
+        });
+      if (project.id !== projectId || !isAbsolute(project.workspaceRoot))
+        throw new CodingTargetRejected("T3 returned an unexpected project");
+      const directory = await realpath(project.workspaceRoot).catch(
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT" || error.code === "ENOTDIR" || error.code === "ELOOP")
+            throw new CodingTargetRejected("The configured project workspace no longer resolves");
+          throw error;
+        },
+      );
+      return join(directory, sep);
+    };
+    const [operator, coding] = await Promise.all([
+      workspace(this.projectId),
+      workspace(target.projectId),
+    ]);
+    if (operator.startsWith(coding) || coding.startsWith(operator))
+      throw new CodingTargetRejected("Coding workers cannot share the operator workspace");
+    const identity = createHash("sha256")
+      .update(JSON.stringify([client.identity, coding]))
+      .digest("hex");
+    return codingWorkerHost(client, target, `stock:full-access:${identity}`);
   }
 
   /** Strict read-only inspection facade for T3 thread co-presence (cannot approve or mutate). */

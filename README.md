@@ -79,7 +79,7 @@ Clients send audio directly to the chosen realtime provider. The two providers s
 | Identity, ordering, replay, correlation, pairing, and history | `overseerd`                                                                   |
 | Durable autobiographical memory                               | Hindsight, reached directly by `overseerd`                                    |
 
-The driver is chosen when a session generation is created and never changes for that generation. On a T3 generation, `overseerd` transports and normalizes operator decisions, T3 approval prompts stay in T3 Code, and voice alone never constitutes approval. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Memory recall goes through Hindsight's MCP endpoint; automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). T3 Code is not yet a lazy coding lane for the brain, and the ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
+The driver is chosen when a session generation is created and never changes for that generation. On a T3 generation, `overseerd` transports and normalizes operator decisions, T3 approval prompts stay in T3 Code, and voice alone never constitutes approval. On a brain generation, `overseerd` runs the reasoning loop and owns approval: daemon-native approval cards confirm one exact effect (removing a watch rule, pausing or creating a reminder) before it runs. Memory recall goes through Hindsight's MCP endpoint; automatic capture is separately opt-in (see [Using Hindsight memory](#using-hindsight-memory)). Brain can [delegate coding to stock T3](#delegate-coding-to-stock-t3). The ADRs' full tool plane is still in progress—see the [roadmap](docs/architecture/harness-migration-roadmap.md) and [ADR 0001](docs/adr/0001-owned-brain-on-pi-and-bun.md) through [ADR 0004](docs/adr/0004-durable-routines-and-daemon-topology.md).
 
 ## Operator configuration
 
@@ -314,7 +314,7 @@ One confirmation allows one capture for up to 60 seconds. A separate high-effort
 
 For a paid, synthetic check of this exact route, set `OVERSEER_FIREWORKS_KEY_FILE` and run `bun run scripts/trial-brain-vision.ts --live`. It checks a random six-digit image through Brain and Pi without reading any windows. For the consent dialog with synthetic window metadata, run `~/.agents/skills/sky-box/scripts/sky-box test -- --look` from the Mac worktree.
 
-Bound threads keep their original provider across restart. To switch new work back to T3 while keeping existing Fireworks threads usable, select T3 in desktop settings or set `OVERSEER_OPERATOR_DRIVER=t3` with the desktop choice on Environment. Keep the model and key file configured until those Fireworks sessions are finished. Voice, scheduled learning, quiet checks and supervised coding workers keep their separate routes.
+Bound threads keep their original provider across restart. To switch new work back to T3 while keeping existing Fireworks threads usable, select T3 in desktop settings or set `OVERSEER_OPERATOR_DRIVER=t3` with the desktop choice on Environment. Keep the model and key file configured until those Fireworks sessions are finished. Voice, scheduled learning, quiet checks and delegated coding jobs keep their separate routes.
 
 The brain keeps its full transcript in the ledger (`brain_transcript_entries`), so a restart resumes the same context. Work interrupted mid-run is closed as failed and never re-sent. The runtime's usual recovery then asks for the work to be checked and finished. The brain does not appear in the Settings model catalog yet.
 
@@ -633,7 +633,7 @@ All directories shown above exist. Platform-specific media, lifecycle, and secur
 - Voice startup uses two context planes: stable behavior/policy in session instructions, plus a deterministic bounded `ContextSnapshot` tagged as background that may be stale. The snapshot contains only this voice session's recent finalized dialogue (newest first), a small authoritative task projection, and—only if explicitly enabled later—promoted Honcho memory with provenance. The implemented OpenAI path appends only the sanitized task projection to initial instructions, injects finalized dialogue chronologically as acknowledged native role history before releasing the SDP, never replays it on a ready same-call reconnect, and closes any unpublished call whose startup delivery becomes ambiguous. The implemented Gemini path silently reconstructs a fresh call from the snapshot's bounded finalized dialogue, reversed into chronological native `user`/`model` history; tasks are not sent through Gemini history. This deliberately has a weaker claim because the Developer API provides no history-consumed acknowledgement: it is never provider-confirmed exact resume. Same-call checkpoint reconnect remains exact and never replays the snapshot; ambiguous fresh-call history admission fails closed, and any later fresh call uses a newly delivered frozen snapshot rather than uncertain provider state.
 - A task that becomes terminal after its realtime call expires is hidden by default. Explicit retrieval may reveal it; otherwise a one-time same-session/current-epoch re-entry requires causal linkage to the originating delegation and direct relevance to the ongoing conversation. Late compile/search/research information may be integrated naturally when the user is still discussing that same work and conversation policy permits; internal execution/correlation stays invisible, while vague topical similarity, cross-session candidates, raw payloads, and repeated presentation fail closed.
 - Commentary coalescing, worker-report, and optional transcript-tail bounds are conservative versioned operational configuration. Overflow is deterministic, terminal outcomes are never dropped, metrics contain counts/sizes/truncation only, and tuning requires measured trace evidence.
-- T3 executes coding work and owns its permission decisions. Approve or deny T3 requests in T3 Code.
+- For the T3 operator, approve or deny permission requests in T3 Code. [Brain coding jobs](#delegate-coding-to-stock-t3) run with full access.
 - Every accepted handoff receives a persisted `delegationId` mapped to its `taskId` and, while the realtime session remains valid, its session-scoped provider `callId`. `delegationId` is the recovery/domain identity; `callId` is transport correlation only.
 - Voice updates are sanitized projections of durable task state: one accepted marker, the newest eight payload-free progress markers, the latest content-free waiting-for-question marker, and the first terminal marker. The daemon delivers this sequence-based, eleven-row-bounded projection to the sole authenticated desktop or Android owner for both OpenAI and Gemini sessions. Delivery is fenced by session/delegation/task/generation/context/current connection, remains separate from terminal callback authority, and is rendered silently as local work status by default.
 - Authenticated daemon-to-owning-client delivery uses a separate durable V1 ledger containing only strict `context_snapshot`, `voice_update_batch`, or `late_outcome` payloads. Each record and cumulative cursor receipt is fenced by recipient, owner, voice session, active thread generation, context epoch, and current connection epoch. At most 32 records may remain unacknowledged per connection and reads return at most 16. One shared protocol controller advances contiguous delivery, acknowledges only after successful local application, and preserves pending work for retry when acknowledgement fails; desktop and Android keep presentation and provider startup policy local. Gemini KDE/Android acknowledges its frozen snapshot and both clients acknowledge locally applied work status or an explicitly recovered result as `local_client`; none of those receipts claim provider admission, Gemini history consumption, semantic relevance, provider presentation, or speech. Reconnect regenerates the newest bounded work projection and rebinds only the same owner's unacknowledged late-result delivery under the replacement connection epoch; Reset and cross-session identities cannot restore either projection.
@@ -1053,43 +1053,40 @@ The configured model and the local brain transcript receive these results as unt
 stop automatic Hindsight capture of later replies until Reset, as described in [Using Hindsight
 memory](#using-hindsight-memory).
 
-### Delegate coding to a restricted T3 worker
+### Delegate coding to stock T3
 
-Set `OVERSEER_CODING_PROJECT_ID` to a T3 project other than the operator's project. Also set
-`OVERSEER_CODING_INSTANCE_ID` and `OVERSEER_CODING_MODEL` to the provider instance and model
-that should run workers. The option is off by default. A partial setting is ignored and logged.
+Enable this only for trusted coding work. Each job runs in an ordinary T3 thread with
+`full-access`, including the selected provider's harness, shell and configured connectors.
+The project sets the starting workspace. The thread can access files outside it and edit
+without per-edit approval. Existing authorization requirements for external actions still apply.
 
-Workers normally use the operator's T3 connection. To route just these jobs to a second local
-T3 server, add both settings below and use the project and model IDs from that server.
+Coding is off by default. Set all three variables for `overseerd` using the operator's existing
+T3 connection and sign-in. A partial configuration is ignored and logged.
 
-```sh
-OVERSEER_CODING_T3_ORIGIN=http://127.0.0.1:3774
-OVERSEER_CODING_T3_CREDENTIAL=/absolute/path/to/worker-t3-mcp-client.json
-```
+- `OVERSEER_CODING_PROJECT_ID` selects one T3 project with a workspace separate from the operator's.
+- `OVERSEER_CODING_INSTANCE_ID` selects the T3 provider instance.
+- `OVERSEER_CODING_MODEL` selects a model on that instance.
 
-Use the exact HTTP origin with a numeric loopback address and a separate sign-in for that
-origin. The worker and operator project directories must be disjoint. If either setting is
-present, a missing or expired grant, an unreachable server or an unsupported policy leaves
-coding unavailable. Overseer never falls back to the operator for these jobs. Ordinary tasks,
-thread inspection and watches continue to use the original T3 connection.
+No fork, second host or separate credential is needed. If migrating from the restricted worker,
+remove the old host and credential overrides and verify the three IDs on the operator's T3 server.
+Resolve unfinished restricted jobs manually in T3 Code. Overseer never replays them with full access.
 
-Overseer offers `delegate_coding`, `coding_status`, `coding_steer` and `coding_cancel` only
-during an admitted typed request from the owning admin desktop session on the brain driver. It
-offers them only while T3 advertises its enforced coding worker policy for that instance. That
-policy allows reading and editing files in the project, with no shell, delegation, MCP connectors
-or extensions. Overseer checks T3's launch receipt against the configured project, model and
-policy before sending the task. A launch whose receipt or thread differs gets no task and is left
-untouched.
+Only a typed Brain request from the owning admin desktop can use `delegate_coding`, `coding_status`,
+`coding_steer` and `coding_cancel`. These tools leave the default operator, voice, read-only
+lookups and `/look` unchanged. Brain treats job replies as untrusted data and excludes them from
+Hindsight capture.
 
-A job belongs to the conversation and Reset generation that started it, and to the worker binding T3
-issued for it: this client's T3 worker namespace and the configured project, instance and model.
-After Reset the daemon stops the job and keeps retrying until T3 confirms. Until the job is
-confirmed stopped or handed to T3 Code, its conversation history cannot be deleted. An unconfirmed
-message is resent under the same request ID before the job accepts another. Overseer never resends
-or stops a job under a different binding, such as after a new T3 sign-in or a configuration change.
-Its status then asks you to resolve the job in T3 Code. Starting the daemon without the opt-in hands
-any unfinished job to T3 Code the same way. Worker replies reach the model as untrusted data and are
-kept out of Hindsight capture.
+If the request ends while a new job is being sent, Overseer requests a stop. If a restart
+lost the job ID, ask for outstanding coding jobs in the same conversation. Calling
+`coding_status` without an ID returns only their IDs and states.
+
+Each job belongs to its session and Reset generation. After a restart, Overseer can recover the
+job under the same T3 sign-in, project, instance and model. While T3 is reachable but the model
+is unavailable, you can still check or cancel existing jobs. Reset queues cancellation immediately.
+Overseer retries until T3 confirms the stop or the job passes to manual resolution, for example
+when the thread was deleted or the project workspace no longer resolves. Until then, the session
+cannot be deleted. If the binding changes or coding is disabled, resolve outstanding work in T3
+Code. Overseer cannot resume or cancel it under a different binding.
 
 ### Enable a portable MCP server
 

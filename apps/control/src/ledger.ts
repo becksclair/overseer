@@ -115,7 +115,7 @@ import {
   writeOperatorDriverOverride,
 } from "./operator-driver-override.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
-import { migrateCodingWorkerJobs } from "./worker-jobs.ts";
+import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   isDaemonApprovalId,
@@ -1156,6 +1156,11 @@ export class Ledger {
       this.transaction(() => {
         migrateCodingWorkerJobs(this.database);
         this.database.exec("PRAGMA user_version = 52");
+      });
+    if (version < 53)
+      this.transaction(() => {
+        migrateStockCodingJobs(this.database);
+        this.database.exec("PRAGMA user_version = 53");
       });
   }
 

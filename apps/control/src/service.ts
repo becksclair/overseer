@@ -243,7 +243,7 @@ export type ControlServiceOptions = {
   googleContactsRead?: GoogleContactsReadBinding;
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
-  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind">;
+  codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
   handoffPush?: HandoffPush;
   decide?: CommandHandler;
   afterCommit?: (
@@ -2909,6 +2909,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = ledger.commitSessionReset(command);
             if (!result.duplicate) {
               try {
+                void options.codingWorkers?.afterReset(command.sessionId);
                 options.afterReset?.(command.sessionId);
               } catch (error) {
                 try {
@@ -3107,7 +3108,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         ownerShowsReminderCreates() &&
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
       const moveTool = desktopBrain && ownerShowsReminderMoves() ? moveReminderTool : undefined;
-      const desktopBrainReads = desktopBrain
+      // Some bindings can act, including a full-access T3 coding job. Keep them behind
+      // the typed owner gate and recheck admission before any invocation.
+      const desktopBrainTools = desktopBrain
         ? [
             daemonTools.bindRoutineRead(),
             daemonTools.bindCurrentModelRead(),
@@ -3158,7 +3161,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(moveTool ? [moveTool] : []),
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
-          ...desktopBrainReads.flatMap((read) => read?.tools ?? []),
+          ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -3292,12 +3295,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
               };
             return result.kind === "retain" ? denied : result;
           }
-          const desktopBrainRead = desktopBrainReads.find((read) =>
-            read?.tools.some((tool) => tool.name === name),
+          const desktopTool = desktopBrainTools.find((group) =>
+            group?.tools.some((tool) => tool.name === name),
           );
-          if (desktopBrainRead) {
+          if (desktopTool) {
             if (!desktopBrainCurrent()) return denied;
-            const result = await desktopBrainRead.invoke(name, args, call);
+            const result = await desktopTool.invoke(name, args, call);
             return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {

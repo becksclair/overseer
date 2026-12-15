@@ -7,6 +7,7 @@
  *   server error).
  */
 
+import { createHash } from "node:crypto";
 import { OperatorBackendError, type OperatorUnavailableReason } from "@overseer/operator-contract";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
@@ -35,8 +36,6 @@ export type T3McpClientOptions = {
   /** Bearer token of an approved MCP client session. */
   accessToken: () => string | Promise<string>;
   timeoutMs?: number;
-  redirect?: RequestRedirect;
-  signInHint?: string;
   fetch?: typeof fetch;
   clientName?: string;
 };
@@ -90,15 +89,34 @@ export class T3McpClient {
     this.#options = options;
   }
 
-  async #post(message: Record<string, unknown>): Promise<JsonRpcReply | undefined> {
+  /** T3 deduplicates sends per OAuth sign-in, across reconnects and daemon restarts. */
+  async bindSignIn() {
     const token = await this.#options.accessToken();
+    if (!token) throw new T3McpError("Missing T3 sign-in", "definite", "unauthorized");
+    const identity = createHash("sha256")
+      .update(JSON.stringify(["overseer-t3", this.origin, token]))
+      .digest("hex");
+    return {
+      identity,
+      call: <T = Record<string, unknown>>(tool: string, args: Record<string, unknown>) =>
+        this.#call<T>(tool, args, token),
+    };
+  }
+
+  async #post(
+    message: Record<string, unknown>,
+    signIn?: string,
+  ): Promise<JsonRpcReply | undefined> {
+    const token = await this.#options.accessToken();
+    if (signIn !== undefined && token !== signIn)
+      throw new T3McpError("The T3 Code sign-in changed", "definite", "unauthorized");
     const sentSession = this.#sessionId;
     const fetchImplementation = this.#options.fetch ?? fetch;
     let response: Response;
     try {
       response = await fetchImplementation(`${this.origin}/mcp`, {
         method: "POST",
-        redirect: this.#options.redirect,
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
@@ -126,10 +144,8 @@ export class T3McpClient {
       // A fresh sign-in must start a new MCP session, not reuse the revoked one.
       this.#sessionId = undefined;
       this.#initialized = false;
-      const hint =
-        this.#options.signInHint ?? "Run `bun run t3:sign-in` and approve Overseer in T3 Code.";
       throw new T3McpError(
-        `T3 Code at ${this.origin} rejected the Overseer credential (expired or revoked). ${hint}`,
+        `T3 Code at ${this.origin} rejected the Overseer credential (expired or revoked). Run \`bun run t3:sign-in\` and approve Overseer in T3 Code.`,
         "definite",
         "unauthorized",
       );
@@ -183,8 +199,11 @@ export class T3McpClient {
     return reply;
   }
 
-  async #request(method: string, params: Record<string, unknown>) {
-    const reply = (await this.#post({ jsonrpc: "2.0", id: ++this.#nextId, method, params }))!;
+  async #request(method: string, params: Record<string, unknown>, signIn?: string) {
+    const reply = (await this.#post(
+      { jsonrpc: "2.0", id: ++this.#nextId, method, params },
+      signIn,
+    ))!;
     if (reply.error)
       throw new T3McpError(`${method}: ${reply.error.message ?? "JSON-RPC error"}`, "definite");
     return reply.result ?? {};
@@ -208,14 +227,22 @@ export class T3McpClient {
   }
 
   /** Call a tool and return its structured content. Re-initializes once on an expired session. */
-  async call<T = Record<string, unknown>>(tool: string, args: Record<string, unknown>): Promise<T> {
+  call<T = Record<string, unknown>>(tool: string, args: Record<string, unknown>): Promise<T> {
+    return this.#call<T>(tool, args);
+  }
+
+  async #call<T>(tool: string, args: Record<string, unknown>, signIn?: string): Promise<T> {
     for (let attempt = 0; ; attempt += 1) {
       try {
         await this.#ensureInitialized();
-        const result = (await this.#request("tools/call", {
-          name: tool,
-          arguments: args,
-        })) as ToolResult;
+        const result = (await this.#request(
+          "tools/call",
+          {
+            name: tool,
+            arguments: args,
+          },
+          signIn,
+        )) as ToolResult;
         if (result.isError) throw toolFailure(result, tool);
         return (result.structuredContent ?? {}) as T;
       } catch (error) {

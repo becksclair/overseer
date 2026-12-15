@@ -1,221 +1,263 @@
-import { afterEach, expect, test } from "bun:test";
-import { T3McpClient, T3McpError } from "./mcp-client.ts";
-import { CODING_WORKER_POLICY, codingWorkerHost } from "./worker-host.ts";
+import { expect, test } from "bun:test";
+import { T3McpError } from "./mcp-client.ts";
+import { CodingThreadChanged, codingWorkerHost } from "./worker-host.ts";
 
 const target = { projectId: "project-synthetic", instanceId: "claude", model: "claude-model" };
+const namespace = "stock-full-access:connection-a";
+const modelSelection = { instanceId: target.instanceId, model: target.model };
+const modes = { runtimeMode: "full-access", interactionMode: "default" };
+const provider = {
+  providerInstanceId: target.instanceId,
+  canRunChildTask: true,
+  models: [{ id: target.model }],
+};
+const capabilities = { ...modes, providers: [provider] };
+const threadId = "worker-thread";
 const receipt = {
-  threadId: "worker-thread",
+  threadId,
   projectId: target.projectId,
-  modelSelection: { instanceId: target.instanceId, model: target.model },
-  runtimeMode: "approval-required",
-  interactionMode: "default",
-  workerPolicy: CODING_WORKER_POLICY,
-  resumed: false,
+  modelSelection,
+  runId: null,
+  status: null,
 };
-const lookupPolicy = { version: 1, kind: "lookup", tools: ["Read"] };
-
-let server: ReturnType<typeof Bun.serve> | undefined;
-afterEach(() => {
-  server?.stop(true);
-  server = undefined;
-});
-
-/** A synthetic T3 /mcp endpoint that answers each tool from `replies`. */
-function fakeT3(replies: Record<string, unknown>) {
-  const calls: { tool: string; args: Record<string, unknown> }[] = [];
-  server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      const message = (await request.json()) as {
-        id?: number;
-        method: string;
-        params?: { name: string; arguments: Record<string, unknown> };
-      };
-      const headers = { "content-type": "application/json", "mcp-session-id": "s1" };
-      if (message.id === undefined) return new Response(null, { status: 202, headers });
-      if (message.method !== "tools/call")
-        return Response.json({ jsonrpc: "2.0", id: message.id, result: {} }, { headers });
-      const { name, arguments: args } = message.params!;
-      calls.push({ tool: name, args });
-      const reply = replies[name] ?? {};
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          id: message.id,
-          result: {
-            structuredContent: reply,
-            content: [{ type: "text", text: JSON.stringify(reply) }],
-          },
-        },
-        { headers },
-      );
-    },
-  });
-  const client = new T3McpClient({
-    origin: `http://127.0.0.1:${server.port}`,
-    accessToken: () => "synthetic-token",
-  });
-  return { host: codingWorkerHost(client, target), calls };
-}
-
-const capabilities = (providers: unknown[], workerNamespace: unknown = "namespace-a") => ({
-  orchestrator_capabilities: { providers, workerNamespace },
-});
-const coding = [{ providerInstanceId: "claude", workerPolicies: [CODING_WORKER_POLICY] }];
-
-test("the binding needs the exact coding policy on the configured instance and a namespace", async () => {
-  {
-    const { host } = fakeT3(capabilities(coding));
-    expect(await host.binding()).toEqual({ ...target, namespace: "namespace-a" });
-    server!.stop(true);
-  }
-  for (const reply of [
-    { orchestrator_capabilities: { providers: coding } },
-    capabilities(coding, ""),
-    capabilities([{ providerInstanceId: "claude" }]),
-    capabilities([{ providerInstanceId: "claude", workerPolicies: [lookupPolicy] }]),
-    capabilities([{ providerInstanceId: "codex", workerPolicies: [CODING_WORKER_POLICY] }]),
-    capabilities([
-      {
-        providerInstanceId: "claude",
-        workerPolicies: [{ ...CODING_WORKER_POLICY, tools: ["Read", "Edit", "Write", "Bash"] }],
-      },
-    ]),
-  ]) {
-    const { host } = fakeT3(reply);
-    expect(await host.binding()).toBeUndefined();
-    server!.stop(true);
-  }
-});
-
-const shell = {
-  thread: { threadId: "worker-thread", projectId: target.projectId, archived: false, runCount: 0 },
+const thread = {
+  threadId,
+  projectId: target.projectId,
+  providerInstanceId: target.instanceId,
+  model: target.model,
+  ...modes,
+  archived: false,
+  status: "idle",
+  activeRunId: null,
+  latestRunId: null,
+  runCount: 0,
 };
-
-test("a matching receipt yields the thread without sending anything", async () => {
-  const { host, calls } = fakeT3({ t3_worker_launch: receipt, t3_thread_read: shell });
-  expect(await host.launch("overseer-worker:job", "Overseer coding job")).toBe("worker-thread");
-  expect(calls.map(({ tool }) => tool)).toEqual(["t3_worker_launch", "t3_thread_read"]);
-  expect(calls.slice(0, 1)).toEqual([
-    {
-      tool: "t3_worker_launch",
-      args: {
-        clientRequestId: "overseer-worker:job",
-        projectId: target.projectId,
-        title: "Overseer coding job",
-        modelSelection: { instanceId: "claude", model: "claude-model" },
-        workerPolicy: CODING_WORKER_POLICY,
-      },
-    },
-  ]);
-});
-
-test("any difference in the receipt or thread fails definitely and leaves the thread alone", async () => {
-  for (const change of [
-    { workerPolicy: lookupPolicy },
-    { workerPolicy: { ...CODING_WORKER_POLICY, tools: ["Read", "Edit", "Write", "Bash"] } },
-    { projectId: "other-project" },
-    { modelSelection: { instanceId: "codex", model: target.model } },
-    { runtimeMode: "full-access" },
-    { interactionMode: "plan" },
-    { resumed: undefined },
-  ]) {
-    const { host, calls } = fakeT3({ t3_worker_launch: { ...receipt, ...change } });
-    const error = await host.launch("overseer-worker:job", "Overseer coding job").catch((e) => e);
-    expect(error).toBeInstanceOf(T3McpError);
-    expect((error as T3McpError).kind).toBe("definite");
-    expect(calls.map(({ tool }) => tool)).toEqual(["t3_worker_launch"]);
-    server!.stop(true);
-  }
-  for (const thread of [
-    { ...shell.thread, threadId: "other-thread" },
-    { ...shell.thread, projectId: "other-project" },
-    { ...shell.thread, archived: true },
-    { ...shell.thread, archived: undefined },
-    { ...shell.thread, runCount: undefined },
-    { ...shell.thread, runCount: 1 },
-  ]) {
-    const { host, calls } = fakeT3({ t3_worker_launch: receipt, t3_thread_read: { thread } });
-    const error = await host.launch("overseer-worker:job", "Overseer coding job").catch((e) => e);
-    expect((error as T3McpError).kind).toBe("definite");
-    expect(calls.map(({ tool }) => tool)).toEqual(["t3_worker_launch", "t3_thread_read"]);
-    server!.stop(true);
-  }
-  // A resumed launch may already have run.
-  const { host } = fakeT3({
-    t3_worker_launch: { ...receipt, resumed: true },
-    t3_thread_read: { thread: { ...shell.thread, runCount: 1 } },
-  });
-  expect(await host.launch("overseer-worker:job", "Overseer coding job")).toBe("worker-thread");
-});
-
 const ack = {
-  threadId: "worker-thread",
+  threadId,
   messageId: "message-1",
   runId: "run-1",
+  status: "running",
   delivery: "started",
 };
+const stop = { threadId, runId: "run-1", status: "interrupt_requested" };
+const check = { tool: "t3_thread_read", args: { threadId, limit: 1 } };
 
-test("only a complete acknowledgement for this thread counts as sent", async () => {
-  for (const [reply, sent] of [
-    [ack, true],
-    [{ ...ack, runId: null, delivery: "queued" }, true],
-    [{}, false],
-    [{ ...ack, threadId: undefined }, false],
-    [{ ...ack, threadId: "other-thread" }, false],
-    [{ ...ack, messageId: "" }, false],
-    [{ ...ack, runId: undefined }, false],
-    [{ ...ack, delivery: undefined }, false],
-  ] as const) {
-    const { host } = fakeT3({ t3_thread_send: reply });
-    const error = await host.send("worker-thread", "Run lint", "send-id").catch((e) => e);
-    if (sent) expect(error).toBeUndefined();
-    else expect((error as T3McpError).kind).toBe("ambiguous");
-    server!.stop(true);
+/** Script stock MCP replies in call order, including lost responses. */
+function fakeT3(replies: unknown[], connection = namespace) {
+  const calls: { tool: string; args: Record<string, unknown> }[] = [];
+  const client = {
+    async call<T>(tool: string, args: Record<string, unknown>): Promise<T> {
+      calls.push({ tool, args });
+      const reply = replies.shift();
+      if (reply === undefined) throw new Error(`Unexpected call to ${tool}`);
+      if (reply instanceof Error) throw reply;
+      return reply as T;
+    },
+  };
+  return { host: codingWorkerHost(client, target, connection), calls };
+}
+
+test("binding uses the caller's connection identity and the advertised instance, model and modes", async () => {
+  const { host, calls } = fakeT3([capabilities]);
+  expect(await host.binding()).toEqual({ ...target, namespace, canSend: true });
+  expect(calls).toEqual([{ tool: "orchestrator_capabilities", args: {} }]);
+  expect(await fakeT3([], "").host.binding()).toBeUndefined();
+
+  for (const reply of [
+    {},
+    { ...capabilities, runtimeMode: "approval-required" },
+    { ...capabilities, interactionMode: "plan" },
+  ]) {
+    expect(await fakeT3([reply]).host.binding()).toBeUndefined();
   }
 });
 
-test("follow-ups use T3's ordinary thread tools with their own request ids", async () => {
-  // T3 returns items oldest first, even for the newest page.
-  const { host, calls } = fakeT3({
-    t3_thread_send: ack,
-    t3_thread_read: {
-      thread: { threadId: "worker-thread", projectId: target.projectId, status: "running" },
-      items: [
-        { type: "assistant_message", text: "Earlier reply" },
-        { type: "assistant_message", text: "Latest reply" },
-        { type: "user_message", text: "Run lint" },
-      ],
-    },
+test("a provider outage or hidden model keeps the binding for status and cancellation", async () => {
+  for (const reply of [
+    { ...modes, providers: [{ ...provider, providerInstanceId: "codex" }] },
+    { ...modes, providers: [{ ...provider, canRunChildTask: false }] },
+    { ...modes, providers: [{ ...provider, runtimeModes: ["auto"] }] },
+    { ...modes, providers: [{ ...provider, models: [{ id: "other", label: target.model }] }] },
+  ]) {
+    expect(await fakeT3([reply]).host.binding()).toEqual({ ...target, namespace, canSend: false });
+  }
+});
+
+test("a truncated catalog triggers one search, still requiring an exact match on the same instance", async () => {
+  const truncated = { ...modes, providers: [{ ...provider, models: [], omittedModels: 1 }] };
+  const { host, calls } = fakeT3([truncated, capabilities]);
+  expect(await host.binding()).toEqual({ ...target, namespace, canSend: true });
+  expect(calls).toEqual([
+    { tool: "orchestrator_capabilities", args: {} },
+    { tool: "orchestrator_capabilities", args: { search: target.model } },
+  ]);
+  for (const result of [
+    truncated,
+    { ...modes, providers: [{ ...provider, providerInstanceId: "other" }] },
+    { ...modes, providers: [{ ...provider, models: [{ id: target.model + "-other" }] }] },
+  ]) {
+    expect(await fakeT3([truncated, result]).host.binding()).toEqual({
+      ...target,
+      namespace,
+      canSend: false,
+    });
+  }
+  expect(
+    await fakeT3([truncated, { ...capabilities, runtimeMode: "auto" }]).host.binding(),
+  ).toBeUndefined();
+});
+
+test("launch requests an idle full-access thread and verifies the modes on the read", async () => {
+  for (const options of [undefined, null, [], [{ id: "fastMode", value: false }]]) {
+    const { host, calls } = fakeT3([
+      { ...receipt, modelSelection: { ...modelSelection, options } },
+      { thread },
+    ]);
+    expect(await host.launch("overseer-worker:job", "Overseer coding job")).toBe(threadId);
+    expect(calls).toEqual([
+      {
+        tool: "t3_thread_launch",
+        args: {
+          clientRequestId: "overseer-worker:job",
+          projectId: target.projectId,
+          title: "Overseer coding job",
+          modelSelection,
+          ...modes,
+        },
+      },
+      check,
+    ]);
+  }
+});
+
+test("an unidentified launch is ambiguous and a contradictory receipt is refused", async () => {
+  await expect(fakeT3([{}]).host.launch("launch-id", "Job")).rejects.toMatchObject({
+    kind: "ambiguous",
   });
-  await host.send("worker-thread", "Run lint", "send-id");
-  expect(await host.read("worker-thread")).toEqual({
+  for (const change of [
+    { projectId: "other-project" },
+    { modelSelection: undefined },
+    { modelSelection: { ...modelSelection, instanceId: "codex" } },
+    { modelSelection: { ...modelSelection, model: "other-model" } },
+    { runId: "run-1" },
+    { status: "running" },
+    { status: undefined },
+    { runId: undefined },
+  ]) {
+    const { host, calls } = fakeT3([{ ...receipt, ...change }]);
+    await expect(host.launch("launch-id", "Job")).rejects.toMatchObject({ kind: "definite" });
+    expect(calls.map(({ tool }) => tool)).toEqual(["t3_thread_launch"]);
+  }
+});
+
+test("launch refuses a used or unsettled thread, even on a replay", async () => {
+  for (const change of [
+    { runCount: 1 },
+    { runCount: undefined },
+    { status: "running" },
+    { status: "completed" },
+    { activeRunId: "run-1" },
+    { activeRunId: undefined },
+    { latestRunId: "run-1" },
+  ]) {
+    const { host, calls } = fakeT3([receipt, { thread: { ...thread, ...change } }]);
+    await expect(host.launch("launch-id", "Job")).rejects.toMatchObject({ kind: "definite" });
+    expect(calls.map(({ tool }) => tool)).toEqual(["t3_thread_launch", "t3_thread_read"]);
+  }
+});
+
+test("a mismatched read never yields a job, exposes a reply, sends or stops", async () => {
+  for (const change of [
+    { threadId: "other-thread" },
+    { projectId: "other-project" },
+    { providerInstanceId: "codex" },
+    { model: "other-model" },
+    { runtimeMode: "approval-required" },
+    { interactionMode: "plan" },
+    { runtimeMode: undefined },
+    { archived: true },
+    { archived: undefined },
+    { readOnly: true },
+    undefined,
+  ]) {
+    const wrong = {
+      thread: change ? { ...thread, ...change } : undefined,
+      items: [{ type: "assistant_message", text: "Not ours" }],
+    };
+    const { host, calls } = fakeT3([receipt, wrong, wrong, wrong, wrong]);
+    await expect(host.launch("launch-id", "Job")).rejects.toMatchObject({ kind: "definite" });
+    await expect(host.read(threadId)).rejects.toMatchObject({ kind: "definite" });
+    await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+      kind: "definite",
+    });
+    await expect(host.interrupt(threadId, "cancel-id")).rejects.toMatchObject({ kind: "definite" });
+    expect(calls.slice(1).map(({ tool }) => tool)).toEqual(Array(4).fill("t3_thread_read"));
+  }
+});
+
+test("a deleted thread is no longer a valid job for reads, sends or cancellation", async () => {
+  const missing = new T3McpError("Thread not found", "definite", "thread_not_found");
+  const { host, calls } = fakeT3([missing, missing, missing]);
+  await expect(host.read(threadId)).rejects.toBeInstanceOf(CodingThreadChanged);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toBeInstanceOf(
+    CodingThreadChanged,
+  );
+  await expect(host.interrupt(threadId, "stop-id")).rejects.toBeInstanceOf(CodingThreadChanged);
+  expect(calls.map(({ tool }) => tool)).toEqual(Array(3).fill("t3_thread_read"));
+});
+
+test("a caller can withdraw an instruction after the thread read and before the send", async () => {
+  const { host, calls } = fakeT3([{ thread }, ack]);
+  await expect(
+    host.send(threadId, "Run lint", "send-id", () => {
+      expect(calls).toEqual([check]);
+      throw new Error("Reset");
+    }),
+  ).rejects.toThrow("Reset");
+  expect(calls).toEqual([check]);
+});
+
+test("send and stop recheck the current thread and keep their own request ids", async () => {
+  const running = {
+    thread: {
+      ...thread,
+      status: "running",
+      activeRunId: "run-1",
+      latestRunId: "run-1",
+      runCount: 1,
+    },
+    items: [
+      { type: "assistant_message", text: "Earlier reply" },
+      { type: "assistant_message", text: "Latest reply" },
+      { type: "user_message", text: "Run lint" },
+    ],
+  };
+  const { host, calls } = fakeT3([
+    running,
+    { ...ack, delivery: "steered" },
+    running,
+    running,
+    stop,
+  ]);
+  await host.send(threadId, "Run lint", "send-id");
+  expect(await host.read(threadId)).toEqual({
     status: "running",
     running: true,
     latest: "Latest reply",
   });
-  await host.interrupt("worker-thread", "cancel-id");
-  expect(calls.map(({ tool }) => tool)).toEqual([
-    "t3_thread_send",
-    "t3_thread_read",
-    "t3_thread_interrupt",
-  ]);
+  await host.interrupt(threadId, "cancel-id");
   expect(calls).toEqual([
+    check,
     {
       tool: "t3_thread_send",
-      args: {
-        threadId: "worker-thread",
-        message: "Run lint",
-        clientRequestId: "send-id",
-        mode: "auto",
-      },
+      args: { threadId, message: "Run lint", clientRequestId: "send-id", mode: "auto" },
     },
-    { tool: "t3_thread_read", args: { threadId: "worker-thread", view: "activity", limit: 20 } },
+    { tool: "t3_thread_read", args: { threadId, view: "activity", limit: 20 } },
+    check,
     {
       tool: "t3_thread_interrupt",
       args: {
-        threadId: "worker-thread",
+        threadId,
         clientRequestId: "cancel-id",
         reason: "Cancelled from Overseer",
         stop: true,
@@ -224,39 +266,79 @@ test("follow-ups use T3's ordinary thread tools with their own request ids", asy
   ]);
 });
 
-test("a thread counts as stopped only once it is settled with no active run", async () => {
-  for (const [thread, running] of [
-    [{ status: "running" }, true],
-    [{ status: "idle", activeRunId: "run-1" }, true],
-    [{}, true],
-    [{ status: "interrupted", activeRunId: null }, false],
-    [{ status: "idle" }, false],
-  ] as const) {
-    const { host } = fakeT3({
-      t3_thread_read: {
-        thread: { threadId: "worker-thread", projectId: target.projectId, ...thread },
-        items: [],
-      },
+test("a lost preflight read is definitely unsent, a lost send reply is ambiguous", async () => {
+  const lost = new T3McpError("Timeout", "ambiguous");
+  const { host, calls } = fakeT3([lost, { thread }, lost]);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+    kind: "definite",
+    code: "unreachable",
+  });
+  expect(calls).toEqual([check]);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+    kind: "ambiguous",
+  });
+});
+
+test("a refused preflight read cannot settle an earlier unconfirmed send", async () => {
+  const failed = new T3McpError("Read failed", "definite", "orchestration_error");
+  const { host, calls } = fakeT3([failed]);
+  await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+    kind: "definite",
+    code: "unreachable",
+  });
+  expect(calls).toEqual([check]);
+});
+
+test("only complete stock send acknowledgements count as sent", async () => {
+  for (const reply of [ack, { ...ack, delivery: "queued", status: "queued" }]) {
+    await fakeT3([{ thread }, reply]).host.send(threadId, "Run lint", "send-id");
+  }
+  for (const reply of [
+    {},
+    { ...ack, threadId: "other-thread" },
+    { ...ack, messageId: "" },
+    { ...ack, runId: null, delivery: "queued" },
+    { ...ack, runId: undefined },
+    { ...ack, status: "unknown" },
+    { ...ack, delivery: "unknown" },
+    { ...ack, delivery: undefined },
+  ]) {
+    const { host } = fakeT3([{ thread }, reply]);
+    await expect(host.send(threadId, "Run lint", "send-id")).rejects.toMatchObject({
+      kind: "ambiguous",
     });
-    expect((await host.read("worker-thread")).running).toBe(running);
-    server!.stop(true);
   }
 });
 
-test("a read that names another thread or project is refused, even when it looks settled", async () => {
-  for (const thread of [
-    { threadId: "other-thread", projectId: target.projectId },
-    { threadId: "worker-thread", projectId: "other-project" },
+test("stop requires a matching stock acknowledgement", async () => {
+  await fakeT3([{ thread }, { threadId, runId: null, status: "no_active_run" }]).host.interrupt(
+    threadId,
+    "cancel-id",
+  );
+  for (const reply of [
     {},
-    undefined,
+    { ...stop, threadId: "other-thread" },
+    { ...stop, runId: null },
+    { ...stop, status: "unknown" },
+    { ...stop, status: "no_active_run" },
   ]) {
-    const { host } = fakeT3({
-      t3_thread_read: {
-        ...(thread ? { thread: { ...thread, status: "completed" } } : {}),
-        items: [{ type: "assistant_message", text: "Not ours" }],
-      },
+    const { host } = fakeT3([{ thread }, reply]);
+    await expect(host.interrupt(threadId, "cancel-id")).rejects.toMatchObject({
+      kind: "ambiguous",
     });
-    await expect(host.read("worker-thread")).rejects.toMatchObject({ kind: "definite" });
-    server!.stop(true);
+  }
+});
+
+test("only a settled read with explicitly no active run counts as stopped", async () => {
+  for (const [change, running] of [
+    [{ status: "running" }, true],
+    [{ status: "idle", activeRunId: "run-1" }, true],
+    [{ status: undefined }, true],
+    [{ status: "completed", activeRunId: undefined }, true],
+    [{ status: "interrupted" }, false],
+    [{ status: "idle" }, false],
+  ] as const) {
+    const { host } = fakeT3([{ thread: { ...thread, ...change } }]);
+    expect((await host.read(threadId)).running).toBe(running);
   }
 });

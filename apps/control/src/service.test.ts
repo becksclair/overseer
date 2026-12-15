@@ -2953,6 +2953,7 @@ describe("control service", () => {
 
   test("keeps the durable Reset result authoritative if cache publication fails", async () => {
     const ledger = new Ledger(":memory:");
+    const resetJobs: string[] = [];
     startBoundSession(ledger, "session-1", "openai", "desktop", {
       voiceSessionId: "session-1",
       threadGeneration: 1,
@@ -2967,6 +2968,12 @@ describe("control service", () => {
     const errors: unknown[] = [];
     const service = createControlService({
       ledger,
+      codingWorkers: {
+        bind: () => undefined,
+        async afterReset(sessionId) {
+          resetJobs.push(sessionId);
+        },
+      },
       onError: (error) => {
         errors.push(error);
         throw new Error("diagnostic reporter failed");
@@ -2996,6 +3003,7 @@ describe("control service", () => {
         outcome: { status: "succeeded", reset: { threadGeneration: 2, contextEpoch: 2 } },
       });
       expect(errors).toEqual([new Error("cache publication failed")]);
+      expect(resetJobs).toEqual(["session-1"]);
       expect(ledger.operatorGeneration("session-1")?.threadGeneration).toBe(2);
       inbox.socket.send(JSON.stringify(reset));
       expect(await inbox.next("command")).toMatchObject({
@@ -3004,6 +3012,7 @@ describe("control service", () => {
         outcome: { status: "succeeded", reset: { threadGeneration: 2, contextEpoch: 2 } },
       });
       expect(errors).toHaveLength(1);
+      expect(resetJobs).toEqual(["session-1"]);
       inbox.socket.close();
     } finally {
       await service.close();

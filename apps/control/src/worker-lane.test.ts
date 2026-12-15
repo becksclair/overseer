@@ -2,7 +2,14 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { T3McpError, type CodingWorkerBinding, type CodingWorkerHost } from "@overseer/t3-operator";
+import {
+  CodingTargetRejected,
+  CodingThreadChanged,
+  codingWorkerHost,
+  T3McpError,
+  type CodingWorkerBinding,
+  type CodingWorkerHost,
+} from "@overseer/t3-operator";
 import { z } from "zod";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
@@ -23,6 +30,7 @@ const operatorBinding = (threadGeneration: number) =>
     variant: "low",
   }) as const;
 const workerBinding: CodingWorkerBinding = {
+  canSend: true,
   projectId: "project-synthetic",
   instanceId: "claude",
   model: "claude-model",
@@ -68,7 +76,7 @@ function fixture() {
   const fail: Partial<Record<keyof CodingWorkerHost, "ambiguous" | "definite" | "unreachable">> =
     {};
   /** Runs once inside the named host call, after it is recorded: a racing event. */
-  const during: Partial<Record<keyof CodingWorkerHost, () => void>> = {};
+  const during: Partial<Record<keyof CodingWorkerHost | "preflight", () => void>> = {};
   const state = {
     binding: workerBinding as CodingWorkerBinding | undefined,
     running: true,
@@ -95,7 +103,11 @@ function fixture() {
       return state.binding;
     },
     launch: record("launch", () => "worker-thread"),
-    send: record("send", () => undefined),
+    async send(threadId: string, message: string, requestId: string, commit?: () => void) {
+      during.preflight?.();
+      commit?.();
+      await record("send", () => undefined)(threadId, message, requestId);
+    },
     read: record("read", () => ({
       status: state.running ? "running" : "interrupted",
       running: state.running,
@@ -106,8 +118,8 @@ function fixture() {
     }),
   } as CodingWorkerHost;
   const lanes: ReturnType<typeof createCodingWorkerLane>[] = [];
-  const lane = async (ledgerFor = ledger) => {
-    const created = createCodingWorkerLane({ ledger: ledgerFor, host });
+  const lane = async (ledgerFor = ledger, overrides: Partial<CodingWorkerHost> = {}) => {
+    const created = createCodingWorkerLane({ ledger: ledgerFor, host: { ...host, ...overrides } });
     lanes.push(created);
     await created.start();
     return created;
@@ -165,12 +177,46 @@ test("the lane needs the full owner opt-in and T3's worker binding", async () =>
   expect(lane.bind(local.scope(), () => true)).toBeUndefined();
   local.state.binding = workerBinding;
   await lane.start();
-  expect(lane.bind(local.scope(), () => true)?.tools.map((t) => t.name)).toEqual([
+  const tools = lane.bind(local.scope(), () => true)!.tools;
+  expect(tools.map((t) => t.name)).toEqual([
     "delegate_coding",
     "coding_status",
     "coding_steer",
     "coding_cancel",
   ]);
+  expect(tools[0]!.description).toContain("full-access");
+  expect(tools[1]!.description).toContain("untrusted");
+});
+
+test("when the model goes offline the owner can still inspect and stop an existing job", async () => {
+  using local = fixture();
+  const lane = await local.lane();
+  const original = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await original.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  local.state.binding = { ...workerBinding, canSend: false };
+  await lane.start();
+  const management = lane.bind(local.scope(), () => true)!;
+  expect(management.tools.map((t) => t.name)).toEqual(["coding_status", "coding_cancel"]);
+  expect(lane.bind(local.scope(2), () => true)).toBeUndefined();
+  expect(await original.invoke("delegate_coding", { task: "Later" }, call("new"))).toMatchObject({
+    kind: "denied",
+  });
+  expect(
+    await original.invoke("coding_steer", { jobId, message: "Later" }, call("steer")),
+  ).toMatchObject({ kind: "denied" });
+  expect(await management.invoke("coding_status", { jobId }, call("status"))).toMatchObject({
+    data: { running: true },
+  });
+  expect(await management.invoke("coding_cancel", { jobId }, call("stop"))).toEqual({
+    kind: "result",
+    status: "stopped",
+  });
+  expect(local.names()).toEqual(["launch", "send", "read", "interrupt", "read"]);
+  expect(local.outstanding()).toBe(false);
 });
 
 test("a job runs under its own ids and only its session generation can reach it", async () => {
@@ -208,7 +254,9 @@ test("a job runs under its own ids and only its session generation can reach it"
   // The model cannot widen the request, and another generation or a stale run reaches nothing.
   for (const args of [
     { task: "x", projectId: "other" },
+    { task: "x", instanceId: "other" },
     { task: "x", model: "other" },
+    { task: "x", runtimeMode: "approval-required" },
     { task: " " },
   ])
     expect(await tools.invoke("delegate_coding", args, call("call-4"))).toMatchObject({
@@ -266,10 +314,11 @@ test("a failed launch sends nothing, and a refused task stops the new worker", a
   expect(local.outstanding()).toBe(false);
 });
 
-test("an unconfirmed send is replayed under its id after a restart with the same binding", async () => {
+test("only the stock job replays its unconfirmed send after a restart with the same binding", async () => {
   using local = fixture();
   local.fail.send = "ambiguous";
-  const tools = (await local.lane()).bind(local.scope(), () => true)!;
+  const lane = await local.lane();
+  const tools = lane.bind(local.scope(), () => true)!;
   const { jobId, status } = (await tools.invoke(
     "delegate_coding",
     { task: "Fix it" },
@@ -283,11 +332,28 @@ test("an unconfirmed send is replayed under its id after a restart with the same
   expect(local.calls.filter(([, , text]) => text === "Then lint")).toEqual([]);
   expect(local.outstanding()).toBe(true);
 
+  // An unmarked job never inherits a matching stock job's authority.
+  lane[Symbol.dispose]();
+  local.ledger.database.run(
+    `INSERT INTO coding_worker_jobs (job_id, session_id, thread_generation, namespace, project_id,
+       instance_id, model, thread_id, state, send_id, send_text, created_at)
+     SELECT 'legacy', session_id, thread_generation, namespace, project_id, instance_id, model,
+       'restricted-thread', state, 'legacy:task', 'Do not replay', created_at FROM coding_worker_jobs`,
+  );
+  local.ledger.close();
   local.fail.send = undefined;
   local.calls.length = 0;
   const reopened = new Ledger(local.path);
   try {
     await local.lane(reopened);
+    expect(
+      reopened.database
+        .query("SELECT state, stock_full_access FROM coding_worker_jobs ORDER BY stock_full_access")
+        .values(),
+    ).toEqual([
+      ["manual", 0],
+      ["open", 1],
+    ]);
     expect(local.calls).toEqual([
       ["send", "worker-thread", "Fix it", `overseer-worker:${jobId}:task`],
     ]);
@@ -296,10 +362,110 @@ test("an unconfirmed send is replayed under its id after a restart with the same
   }
 });
 
+test("schema 52 restricted jobs stay local even when the stock binding matches exactly", async () => {
+  using local = fixture();
+  const { database } = local.ledger;
+  database.exec(
+    "ALTER TABLE coding_worker_jobs DROP COLUMN stock_full_access; PRAGMA user_version = 52",
+  );
+  expect(database.query("PRAGMA table_info(coding_worker_jobs)").all()).not.toContainEqual(
+    expect.objectContaining({ name: "stock_full_access" }),
+  );
+  const legacy = [
+    ["launching", null, null, 0, "stopped"],
+    ["launching", "idle", null, 0, "manual"],
+    ["open", "pending", "task", 0, "manual"],
+    ["open", "running", null, 0, "manual"],
+    ["cancelling", "stopping", null, 0, "manual"],
+    ["manual", "unreachable", null, 1, "manual"],
+    ["stopped", "settled", null, 0, "stopped"],
+  ] as const;
+  const jobs = legacy.map(([state, thread, pending, unknown, expected], index) => {
+    const jobId = crypto.randomUUID();
+    database
+      .query(
+        `INSERT INTO coding_worker_jobs
+          (job_id, session_id, thread_generation, namespace, project_id, instance_id, model,
+           thread_id, state, send_id, send_text, delivery_unknown, created_at)
+         VALUES (?, 'voice-1', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        jobId,
+        workerBinding.namespace,
+        workerBinding.projectId,
+        workerBinding.instanceId,
+        workerBinding.model,
+        thread,
+        state,
+        pending,
+        pending && "Restricted task",
+        unknown,
+        index,
+      );
+    return { jobId, thread, expected, uncertain: pending ? 1 : unknown };
+  });
+  local.ledger.close();
+
+  for (const offline of [true, false]) {
+    const reopened = new Ledger(local.path);
+    try {
+      expect(reopened.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
+      expect(local.outstanding(reopened)).toBe(false);
+      local.state.binding = offline ? undefined : workerBinding;
+      using lane = await local.lane(reopened);
+      expect(local.outstanding(reopened)).toBe(false);
+      expect(reopened.operatorGeneration("voice-1")?.threadGeneration).toBe(1);
+      expect(
+        reopened.database
+          .query(
+            `SELECT job_id, thread_id, state, send_id, send_text, delivery_unknown, stock_full_access
+           FROM coding_worker_jobs ORDER BY created_at`,
+          )
+          .values(),
+      ).toEqual(
+        jobs.map(({ jobId, thread, expected, uncertain }) => [
+          jobId,
+          thread,
+          expected,
+          null,
+          null,
+          uncertain,
+          0,
+        ]),
+      );
+      if (offline) continue;
+
+      const tools = lane.bind(local.scope(), () => true)!;
+      for (const { jobId, thread, expected, uncertain } of jobs) {
+        expect(await tools.invoke("coding_status", { jobId }, call("status"))).toEqual(
+          thread
+            ? {
+                kind: "untrusted",
+                source: "coding-worker",
+                data: { job: expected, ...(uncertain ? { earlierInstruction: "unknown" } : {}) },
+              }
+            : { kind: "denied", reason: "No such coding job" },
+        );
+        expect(
+          await tools.invoke("coding_steer", { jobId, message: "Continue" }, call("steer")),
+        ).toMatchObject({ kind: "denied" });
+        expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+          kind: "result",
+          status: expected,
+        });
+      }
+      expect(local.calls).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+  }
+});
+
 test("a changed worker binding never replays and leaves the job for the owner in T3", async () => {
   for (const changed of [
     { namespace: "namespace-b" },
     { model: "other-model" },
+    { instanceId: "other-instance" },
     { projectId: "other-project" },
   ]) {
     using local = fixture();
@@ -366,6 +532,174 @@ test("status reads a job only under its own binding, even with nothing pending",
   expect(reads()).toBe(before);
   expect(local.names().filter((name) => name === "interrupt")).toHaveLength(interrupts);
   expect(local.names().filter((name) => name === "send")).toHaveLength(2);
+});
+
+test("status checks the request owner before reading and before returning a worker reply", async () => {
+  for (const stage of ["binding", "read"] as const) {
+    using local = fixture();
+    let owner = true;
+    const tools = (await local.lane()).bind(local.scope(), () => owner)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    local.during[stage] = () => {
+      owner = false;
+    };
+    expect(await tools.invoke("coding_status", { jobId }, call("status"))).toMatchObject({
+      kind: "denied",
+    });
+    expect(local.names()).toEqual(
+      stage === "binding" ? ["launch", "send"] : ["launch", "send", "read"],
+    );
+  }
+});
+
+test("cancelling a deleted thread releases the history and stops retrying", async () => {
+  using local = fixture();
+  const checked: string[] = [];
+  const { interrupt } = codingWorkerHost(
+    {
+      async call(name) {
+        checked.push(name);
+        throw new T3McpError("Thread not found", "definite", "thread_not_found");
+      },
+    },
+    workerBinding,
+    workerBinding.namespace,
+  );
+  const lane = await local.lane(local.ledger, { interrupt });
+  const tools = lane.bind(local.scope(), () => true)!;
+  const { jobId } = (await tools.invoke(
+    "delegate_coding",
+    { task: "Fix it" },
+    call("task"),
+  )) as Started;
+  expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+    kind: "result",
+    status: "manual",
+  });
+  await lane.start();
+  expect(checked).toEqual(["t3_thread_read"]);
+  expect(local.outstanding()).toBe(false);
+});
+
+test("a thread changed in T3 passes to the owner without further sends or stops", async () => {
+  for (const action of ["read", "preflight", "interrupt"] as const) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    local.during[action] = () => {
+      throw new CodingThreadChanged();
+    };
+    if (action === "preflight")
+      expect(
+        await tools.invoke("coding_steer", { jobId, message: "Later" }, call("steer")),
+      ).toMatchObject({ kind: "denied" });
+    if (action === "interrupt")
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+        kind: "result",
+        status: "manual",
+      });
+    expect(await tools.invoke("coding_status", { jobId }, call("status"))).toEqual({
+      kind: "untrusted",
+      source: "coding-worker",
+      data: { job: "manual" },
+    });
+    const before = local.calls.length;
+    await lane.start();
+    expect(local.calls).toHaveLength(before);
+    expect(local.outstanding()).toBe(false);
+  }
+});
+
+test("a lost cancellation response survives restart without replaying the pending instruction", async () => {
+  for (const changed of [false, true]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.fail.send = "ambiguous";
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("task"),
+    )) as Started;
+    local.fail.interrupt = "ambiguous";
+    expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toEqual({
+      kind: "result",
+      status: "stopping",
+    });
+    const cancel = ["interrupt", "worker-thread", `overseer-worker:${jobId}:cancel`];
+    expect(local.calls.at(-1)).toEqual(cancel);
+    lane[Symbol.dispose]();
+    local.ledger.close();
+    local.calls.length = 0;
+    local.fail.interrupt = undefined;
+    if (changed) local.state.binding = { ...workerBinding, namespace: "namespace-b" };
+    const reopened = new Ledger(local.path);
+    try {
+      await local.lane(reopened);
+      expect(local.calls).toEqual(changed ? [] : [cancel, ["read", "worker-thread"]]);
+      expect(
+        reopened.database
+          .query("SELECT state, send_id, send_text, delivery_unknown FROM coding_worker_jobs")
+          .get(),
+      ).toEqual({
+        state: changed ? "manual" : "stopped",
+        send_id: null,
+        send_text: null,
+        delivery_unknown: 1,
+      });
+    } finally {
+      reopened.close();
+    }
+  }
+});
+
+function rejectCodingTarget() {
+  throw new CodingTargetRejected("Overlapping workspaces");
+}
+
+test("a rejected coding target hands off cancellation but a temporary outage still retries", async () => {
+  for (const rejection of ["cancel", "restart"]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => true)!;
+    local.fail.send = "ambiguous";
+    const { jobId } = (await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      call("start"),
+    )) as Started;
+    if (rejection === "restart") {
+      local.during.binding = () => {
+        throw new T3McpError("Offline", "definite", "unreachable");
+      };
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toMatchObject({
+        status: "stopping",
+      });
+      expect(local.outstanding()).toBe(true);
+      local.during.binding = rejectCodingTarget;
+      await lane.start();
+    } else {
+      local.during.binding = rejectCodingTarget;
+      expect(await tools.invoke("coding_cancel", { jobId }, call("cancel"))).toMatchObject({
+        status: "manual",
+      });
+    }
+    expect(local.outstanding()).toBe(false);
+    await lane.start();
+    expect(local.names()).toEqual(["launch", "send"]);
+    expect(await tools.invoke("coding_status", { jobId }, call("check"))).toMatchObject({
+      data: { job: "manual", earlierInstruction: "unknown" },
+    });
+  }
 });
 
 test("a stop waits for T3 and stays pending until it confirms", async () => {
@@ -468,11 +802,9 @@ test("a sign-in after a confirmed stop leaves the job stopped and unread", async
     status: "stopped",
   });
   const reads = local.names().filter((name) => name === "read").length;
-  // T3's binding changes after status has checked it, before the read.
+  // T3's binding changes before the read.
   local.during.binding = () => {
-    local.during.binding = () => {
-      local.state.binding = { ...workerBinding, namespace: "namespace-b" };
-    };
+    local.state.binding = { ...workerBinding, namespace: "namespace-b" };
   };
   expect(await tools.invoke("coding_status", { jobId }, call("call-3"))).toEqual({
     kind: "untrusted",
@@ -538,7 +870,9 @@ test("a reset stops the previous generation's jobs, retrying until T3 confirms",
   )) as Started;
   local.reset();
   local.fail.interrupt = "ambiguous";
-  await lane.start();
+  await lane.afterReset("different-session");
+  expect(local.names()).toEqual(["launch", "send"]);
+  await lane.afterReset("voice-1");
   expect(local.calls.at(-1)).toEqual([
     "interrupt",
     "worker-thread",
@@ -592,15 +926,37 @@ test("a reset racing a launch or a steer sends nothing to the old generation's w
   }
 });
 
+test("Reset or owner loss during the stock thread check leaves no instruction to replay", async () => {
+  for (const reset of [true, false]) {
+    using local = fixture();
+    let active = true;
+    const lane = await local.lane();
+    const tools = lane.bind(local.scope(), () => active)!;
+    local.during.preflight = () => {
+      if (reset) local.reset();
+      else active = false;
+    };
+    const result = await tools.invoke("delegate_coding", { task: "Fix it" }, call("task"));
+    expect(result).toMatchObject({ kind: "denied" });
+    await lane.start();
+    expect(local.names()).toEqual(["launch"]);
+    expect(local.outstanding()).toBe(false);
+    expect(
+      local.ledger.database.query("SELECT send_text FROM coding_worker_jobs").values(),
+    ).toEqual([[null]]);
+  }
+});
+
 test("a launch lost before its receipt is closed with its task unsent after a restart", async () => {
   using local = fixture();
+  (await local.lane())[Symbol.dispose]();
   local.ledger.database
     .query(
       `INSERT INTO coding_worker_jobs
         (job_id, session_id, thread_generation, namespace, project_id, instance_id, model,
-         state, send_id, send_text, created_at)
+         state, send_id, send_text, created_at, stock_full_access)
        VALUES ('00000000-0000-4000-8000-000000000001', 'voice-1', 1, 'namespace-a',
-         'project-synthetic', 'claude', 'claude-model', 'launching', 'launch:task', 'Fix it', 0)`,
+         'project-synthetic', 'claude', 'claude-model', 'launching', 'launch:task', 'Fix it', 0, 1)`,
     )
     .run();
   expect(local.outstanding()).toBe(true);
@@ -660,6 +1016,35 @@ test("new work whose authority ends at the send boundary is dropped unsent", asy
   }
 });
 
+test("lost authority during the first send stops the job without exposing or replaying it", async () => {
+  for (const loss of ["abort", "owner"]) {
+    using local = fixture();
+    const lane = await local.lane();
+    const abort = new AbortController();
+    let active = true;
+    const tools = lane.bind(local.scope(), () => active)!;
+    local.during.send = () => {
+      if (loss === "abort") abort.abort();
+      else active = false;
+    };
+    if (loss === "owner") local.fail.send = "ambiguous";
+    const result = await tools.invoke(
+      "delegate_coding",
+      { task: "Fix it" },
+      {
+        toolCallId: "start",
+        signal: abort.signal,
+      },
+    );
+    expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
+    expect(result).toMatchObject({ kind: "denied" });
+    expect(result).not.toHaveProperty("jobId");
+    await lane.start();
+    expect(local.names()).toEqual(["launch", "send", "interrupt", "read"]);
+    expect(local.outstanding()).toBe(false);
+  }
+});
+
 test("a closed lane starts no host call and leaves an in-flight send recoverable", async () => {
   {
     using local = fixture();
@@ -700,8 +1085,27 @@ test("a closed lane starts no host call and leaves an in-flight send recoverable
     local.ledger.close();
     const reopened = new Ledger(local.path);
     try {
-      await local.lane(reopened);
+      const resumed = await local.lane(reopened);
       expect(local.calls).toEqual([["send", "worker-thread", "Fix it", sendId]]);
+      const owned = resumed.bind(local.scope(), () => true)!;
+      const jobId = String(sendId).split(":")[1];
+      expect(await owned.invoke("coding_status", {}, call("recover"))).toEqual({
+        kind: "untrusted",
+        source: "coding-worker",
+        data: { jobs: [{ jobId, job: "open" }] },
+      });
+      for (const other of [local.scope(2), { ...local.scope(), sessionId: "elsewhere" }]) {
+        expect(
+          await resumed.bind(other, () => true)!.invoke("coding_status", {}, call("other")),
+        ).toMatchObject({ data: { jobs: [] } });
+      }
+      expect(local.names()).toEqual(["send"]);
+      expect(await owned.invoke("coding_cancel", { jobId }, call("stop"))).toMatchObject({
+        status: "stopped",
+      });
+      expect(await owned.invoke("coding_status", {}, call("again"))).toMatchObject({
+        data: { jobs: [] },
+      });
     } finally {
       reopened.close();
     }
@@ -847,11 +1251,9 @@ test("status settles a stopping job and reads only under the binding it ends wit
       { task: "Fix it" },
       call("call-1"),
     )) as Started;
-    // T3 goes away between status's own binding check and the replay's.
-    local.during.binding = () => {
-      local.during.binding = () => {
-        local.state.binding = undefined;
-      };
+    // T3 goes away after the replay and before the status read.
+    local.during.send = () => {
+      local.state.binding = undefined;
     };
     expect(await tools.invoke("coding_status", { jobId }, call("call-2"))).toEqual({
       kind: "untrusted",
@@ -888,6 +1290,7 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
     },
     activeToolDispatch: (sessionId) => scopes.get(sessionId),
     codingWorkers: {
+      async afterReset() {},
       bind: () => ({
         tools: [
           { name: "delegate_coding", description: "Fixture", inputSchema: z.strictObject({}) },
@@ -968,6 +1371,20 @@ test("Control offers coding workers only to the desktop owner's typed task on Br
     await connect("fixture-admin", "desktop");
     expect(laneTools("fixture-admin", "read-only")).toEqual([]);
     expect(laneTools("fixture-admin")).toEqual(["delegate_coding"]);
+    for (const admitted of [false, true]) {
+      const admission = Promise.withResolvers<boolean>();
+      let active = true;
+      const tools = service.bindOperatorTools(
+        scopes.get("fixture-admin")!,
+        "user",
+        admission.promise,
+        () => active,
+      )!;
+      const result = tools.invoke("delegate_coding", {}, call("start"));
+      if (admitted) active = false;
+      admission.resolve(admitted);
+      expect(await result).toMatchObject({ kind: "denied" });
+    }
   } finally {
     for (const socket of sockets) socket.close();
     await service.close();
@@ -983,7 +1400,7 @@ test("schema 52 adds coding worker jobs to an existing ledger", () => {
   local.ledger.close();
   const upgraded = new Ledger(local.path);
   try {
-    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 52 });
+    expect(upgraded.database.query("PRAGMA user_version").get()).toEqual({ user_version: 53 });
     expect(upgraded.sessionCatalogPage(undefined, { limit: 5 }).sessions[0]).toMatchObject({
       sessionId: "voice-1",
       hasOutstandingWork: false,
