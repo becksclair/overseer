@@ -2341,7 +2341,16 @@ describe("brain driver", () => {
     }
   }, 30_000);
 
-  test.each(["read", "act", "revoke", "stop", "replace"] as const)(
+  test.each([
+    "read",
+    "act",
+    "revoke",
+    "stop",
+    "replace",
+    "unseen",
+    "unconfirmed",
+    "refused",
+  ] as const)(
     "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
     async (scenario) => {
       const {
@@ -2397,7 +2406,8 @@ describe("brain driver", () => {
         onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
-      const answer = "The label says 425.";
+      const cannotConfirm = ["unseen", "unconfirmed", "refused"].includes(scenario);
+      const answer = cannotConfirm ? "The move is complete." : "The label says 425.";
       const release = Promise.withResolvers<void>();
       let active = false,
         disposed = false;
@@ -2410,7 +2420,17 @@ describe("brain driver", () => {
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
         if (wire.length === 1 || (scenario === "replace" && wire.length === 2)) {
-          fixture.end({ toolCall: "desktop_observe" });
+          fixture.end(
+            scenario === "act" ||
+              scenario === "refused" ||
+              scenario === "unconfirmed" ||
+              (scenario === "replace" && wire.length === 2)
+              ? {
+                  toolCall: "desktop_activate_window",
+                  toolArguments: JSON.stringify({ pid: 653, window_id: 876 }),
+                }
+              : { toolCall: "desktop_observe" },
+          );
           fixture.answer(() => "");
         } else {
           fixture.end({});
@@ -2446,8 +2466,25 @@ describe("brain driver", () => {
                   (scenario === "replace" && calls.length === 1)
                 )
                   await release.promise;
+                if (scenario === "refused")
+                  return { kind: "refused", code: "stale", reason: "No such target." };
+                if (scenario === "unconfirmed")
+                  return {
+                    kind: "action",
+                    action: "desktop_activate_window",
+                    completed: true,
+                    effect: "unknown",
+                  };
                 return {
-                  kind: "observation",
+                  ...(name === "desktop_activate_window"
+                    ? {
+                        kind: "action" as const,
+                        action: "desktop_activate_window" as const,
+                        completed: true,
+                        effect: "verified" as const,
+                        proof: { kind: "window_focused" as const, observed: "Synthetic" },
+                      }
+                    : { kind: "observation" as const }),
                   observation: {
                     id: "fixture-417",
                     png:
@@ -2536,6 +2573,16 @@ describe("brain driver", () => {
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
+        } else if (cannotConfirm) {
+          await until(() => disposed, 3500);
+          expect(wire.length).toBe(2);
+          expect(sent.join("")).not.toContain(answer);
+          expect(sent.join("")).toContain("couldn't confirm");
+          expect(
+            JSON.stringify(
+              ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+            ),
+          ).not.toContain(answer);
         } else if (scenario === "revoke" || scenario === "stop") {
           if (scenario === "revoke") toggle(false);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
@@ -2559,7 +2606,13 @@ describe("brain driver", () => {
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
         }
         expect(calls).toEqual(
-          scenario === "replace" ? ["desktop_observe", "desktop_observe"] : ["desktop_observe"],
+          scenario === "replace"
+            ? ["desktop_observe", "desktop_activate_window"]
+            : [
+                scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                  ? "desktop_activate_window"
+                  : "desktop_observe",
+              ],
         );
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);

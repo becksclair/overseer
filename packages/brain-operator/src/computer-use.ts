@@ -262,7 +262,7 @@ export class ObservationRun {
       this.#pending = { localId, original: { type, id, name, arguments: args } };
       return [{ type: "toolCall", id: localId, name: original.name, arguments: {} }];
     }
-    if (!frame) throw unavailable();
+    if (!frame || (desktop?.canReport && desktop.canReport() !== true)) throw unavailable();
     const text = observationText(answer, frame.image);
     if (desktop) {
       // Only a spoken answer can survive. Suppress links, protocol dumps and observation ids.

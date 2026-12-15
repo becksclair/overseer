@@ -206,6 +206,8 @@ export type OperatorToolBinding = {
   desktop?: {
     isCurrent: () => boolean;
     beforeSend: () => Promise<boolean>;
+    /** Require fresh evidence before an answer can enter the conversation. */
+    canReport?: () => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
   };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
