@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
@@ -34,6 +35,60 @@ function progressText({ action, completed, effect, proof }: Action) {
   return "The last input was sent, but its effect is unconfirmed.";
 }
 
+/**
+ * Compare inputs together with their readbacks. Three folders opened by the same shortcut
+ * are progress. Cycling back through the same inputs and the same screens is different.
+ * Keep only local digests. Neither the arguments nor a fingerprint belongs in a transcript.
+ */
+function watchRepetition() {
+  const maxPeriod = 8;
+  const recent: { request: string; result: string }[] = [];
+  let repeated: string | undefined;
+
+  function cycle(copies: number) {
+    for (let width = 1; width <= maxPeriod && copies * width <= recent.length; width++) {
+      const start = recent.length - width * copies;
+      if (
+        recent.slice(start + width).every((step, index) => {
+          const previous = recent[start + index]!;
+          return step.request === previous.request && step.result === previous.result;
+        })
+      )
+        return recent[start]!.request;
+    }
+  }
+
+  return {
+    blocks: (request: string) => repeated === request,
+    record(request: string, result: SkyDesktopResult) {
+      const view = "observation" in result ? result.observation : undefined;
+      // Handles are intentionally different in every frame. Include the window identity so
+      // identical-looking dialogs in two windows cannot be confused.
+      const hash = createHash("sha256");
+      if (view) {
+        hash.update(JSON.stringify([view.window, view.elements]));
+        hash.update(view.png);
+      } else {
+        hash.update(JSON.stringify(result));
+      }
+      recent.push({ request, result: hash.digest("hex") });
+      if (recent.length > maxPeriod * 3) recent.shift();
+      repeated = cycle(3);
+      return repeated !== undefined || cycle(2) !== undefined;
+    },
+  };
+}
+
+function requestDigest(name: string, args: unknown) {
+  // Native tool arguments are JSON. Ignore only the single-use observation handle.
+  const entries = Object.entries(args ?? {})
+    .filter(([key]) => key !== "observation")
+    .toSorted(([a], [b]) => a.localeCompare(b));
+  return createHash("sha256")
+    .update(JSON.stringify([name, entries]))
+    .digest("hex");
+}
+
 /** Constrain the scope outside the model. A spoken question only gets one image, even while on. */
 export function bindDesktop(
   native: SkyDesktop,
@@ -43,12 +98,14 @@ export function bindDesktop(
     admitted: Promise<boolean>;
     current: () => boolean;
     progress: (text: string) => void;
+    stalled?: () => void;
   },
 ): OperatorToolBinding {
   const reading = options.readOnly || run.mode === "read";
   const tools = reading
     ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE)
     : native.tools;
+  const repetition = watchRepetition();
   let observed = false;
   let count = 0;
   let actions = 0;
@@ -73,6 +130,7 @@ export function bindDesktop(
 
   function response(
     result: SkyDesktopResult,
+    request: string,
     signal: AbortSignal,
     stepId: string,
     operation: string,
@@ -132,9 +190,16 @@ export function bindDesktop(
           status: result.kind === "refused" ? "blocked" : "ok",
         });
       }
+      const repeating = repetition.record(request, result);
+      if (repeating)
+        desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
+        ...(repeating && {
+          repetition:
+            "The same steps returned to the same window state. Check whether the task is already complete. Otherwise change approach instead of repeating these inputs.",
+        }),
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),
       };
@@ -187,6 +252,14 @@ export function bindDesktop(
       const stepId = call.toolCallId;
       const operation = name.slice("desktop_".length);
       const kind = name === LIST || name === OBSERVE ? "capture" : "action";
+      const request = requestDigest(name, args);
+      if (repetition.blocks(request)) {
+        supported = false;
+        progress = undefined;
+        desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
+        options.stalled?.();
+        throw new Error("Desktop inputs repeated without progress");
+      }
       if (retry === operation)
         desktopTelemetry({ kind: "retry", id, stepId, operation, status: "start" });
       desktopTelemetry({ kind: "decision", id, stepId, operation, status: "start" });
@@ -199,7 +272,7 @@ export function bindDesktop(
         isCurrent: current,
         input: { ready, dispatchable: run.dispatchable },
       });
-      return response(result, signal, stepId, operation, performance.now() - start);
+      return response(result, request, signal, stepId, operation, performance.now() - start);
     },
   };
 }
@@ -214,6 +287,7 @@ export const desktopInstructions = [
   "Each observation can drive one action. Continue with the new observation in its readback.",
   "A completed input or changed screen does not prove success. Check the actual outcome against the user's goal.",
   "If an action is uncertain, observe again before deciding whether another input is needed.",
+  "Use priorActionAttempts as a record of steps, not proof of effects. A repetition warning means the same steps reached the same state. Do not retry that route. Verify completion or choose another approach.",
   "Keep working to the requested result. To report an effect, identify the specific evidence visible in the final readback.",
   "Report only what the latest readback shows. If proof is missing, say what remains unconfirmed.",
   "Reply briefly for speech. Never include a screenshot, access link or an observation identifier.",

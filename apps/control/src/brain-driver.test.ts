@@ -2347,6 +2347,7 @@ describe("brain driver", () => {
     "revoke",
     "stop",
     "replace",
+    "cycle",
     "unseen",
     "unconfirmed",
     "refused",
@@ -2419,9 +2420,14 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
-        if (wire.length === 1 || (scenario === "replace" && wire.length === 2)) {
+        if (
+          scenario === "cycle" ||
+          wire.length === 1 ||
+          (scenario === "replace" && wire.length === 2)
+        ) {
           fixture.end(
-            scenario === "act" ||
+            scenario === "cycle" ||
+              scenario === "act" ||
               scenario === "refused" ||
               scenario === "unconfirmed" ||
               (scenario === "replace" && wire.length === 2)
@@ -2488,7 +2494,7 @@ describe("brain driver", () => {
                   observation: {
                     id: "fixture-417",
                     png:
-                      scenario === "replace" && calls.length > 1
+                      (scenario === "replace" || scenario === "cycle") && calls.length > 1
                         ? Buffer.from(encoded, "base64")
                         : png,
                     width: 1,
@@ -2573,6 +2579,12 @@ describe("brain driver", () => {
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
+        } else if (scenario === "cycle") {
+          await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
+          expect(wire).toHaveLength(4);
+          expect(wire[2]).toContain("repetition");
+          expect(wire[3]).toContain("repetition");
+          expect(sent.join("")).not.toContain(answer);
         } else if (cannotConfirm) {
           await until(() => disposed, 3500);
           expect(wire.length).toBe(2);
@@ -2606,13 +2618,15 @@ describe("brain driver", () => {
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
         }
         expect(calls).toEqual(
-          scenario === "replace"
-            ? ["desktop_observe", "desktop_activate_window"]
-            : [
-                scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                  ? "desktop_activate_window"
-                  : "desktop_observe",
-              ],
+          scenario === "cycle"
+            ? Array(3).fill("desktop_activate_window")
+            : scenario === "replace"
+              ? ["desktop_observe", "desktop_activate_window"]
+              : [
+                  scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                    ? "desktop_activate_window"
+                    : "desktop_observe",
+                ],
         );
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);

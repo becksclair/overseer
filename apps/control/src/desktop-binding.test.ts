@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import {
+  consumeComputerObservation,
   FIREWORKS_BRAIN_MODEL,
   type OperatorEvent,
   type OperatorToolBinding,
@@ -214,8 +215,8 @@ function acting(
     },
   );
   const call = new AbortController();
-  const act = () =>
-    binding.invoke(action, {}, { signal: call.signal, toolCallId: "step" } as never);
+  const act = (args = {}) =>
+    binding.invoke(action, args, { signal: call.signal, toolCallId: "step" });
   const send = () => Promise.resolve(binding.desktop!.beforeSend());
   return { access, run, state, said, hooks, binding, call, act, send };
 }
@@ -364,9 +365,117 @@ test.each<[string, boolean, (held: ReturnType<typeof acting>) => void]>([
 test("progress keeps its cadence and never repeats", async () => {
   const { act, send, said } = acting(focused, "desktop_activate_window");
   for (let step = 1; step <= 6; step++) {
-    await act();
+    await act({ pid: 1, window_id: step });
     await send();
     await send();
     expect(said).toHaveLength(step < 6 ? 1 : 2);
   }
+});
+
+/** Each native call produces a fresh handle, even when it leaves an identical screen. */
+function repeatDesktop() {
+  const view = { pid: 1, window_id: 7 };
+  let frame = 11;
+  let calls = 0;
+  let stops = 0;
+  const abort = new AbortController();
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      async invoke(name) {
+        calls++;
+        return {
+          kind: "action",
+          action: name,
+          completed: true,
+          effect: "changed",
+          observation: { id: "after-" + calls, window: view, png: new Uint8Array([frame, 2, 3]) },
+        } as Action;
+      },
+      isLatest: () => true,
+      dispose() {},
+    },
+    {
+      id: "loop-test",
+      mode: "on",
+      signal: abort.signal,
+      current: () => true,
+      dispatchable: () => true,
+      ready: async () => true,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    {
+      readOnly: false,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+      stalled() {
+        stops++;
+      },
+    },
+  );
+  const step = async (pixel: number, key = false) => {
+    const observation = "before-" + calls;
+    const args = key ? { observation, key: "Cmd+Up" } : { observation, x: pixel, y: 20 };
+    const token = await binding.invoke(key ? "desktop_press_key" : "desktop_click", args, {
+      toolCallId: "step-" + calls,
+      signal: abort.signal,
+    });
+    return consumeComputerObservation(token, async ({ data }) => data, "desktop");
+  };
+  return {
+    step,
+    view,
+    change: () => {
+      frame++;
+    },
+    calls: () => calls,
+    stops: () => stops,
+    binding,
+  };
+}
+
+test("a repeating input sequence gets a warning, then stops before the fourth identical pass", async () => {
+  const { step, calls, stops, binding } = repeatDesktop();
+  const cycle = async () => {
+    await step(190);
+    await step(211);
+    await step(75);
+    return step(0, true);
+  };
+  expect(await cycle()).not.toHaveProperty("repetition");
+  expect(await cycle()).toHaveProperty("repetition");
+  expect(stops()).toBe(0);
+  await cycle();
+  await expect(step(190)).rejects.toThrow("repeated");
+  expect(calls()).toBe(12);
+  expect(stops()).toBe(1);
+  expect(binding.desktop!.canReport!()).toBe(false);
+});
+
+test("a changed screen, different input or new target can still advance", async () => {
+  const { step, change, view, calls, stops } = repeatDesktop();
+  for (let i = 0; i < 6; i++) {
+    await step(1);
+    change();
+  }
+  for (let i = 1; i <= 6; i++) await step(i);
+  for (let i = 0; i < 6; i++) {
+    view.window_id++;
+    await step(50);
+  }
+  expect(calls()).toBe(18);
+  expect(stops()).toBe(0);
+});
+
+test("an alternative after a repeated route stays available", async () => {
+  const { step, calls, stops } = repeatDesktop();
+  await step(1);
+  await step(1);
+  await step(1);
+  await step(2);
+  expect(calls()).toBe(4);
+  expect(stops()).toBe(0);
 });
