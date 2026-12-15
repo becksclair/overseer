@@ -3961,12 +3961,89 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("desktop keeps distinct document shortcuts after quiet readbacks and rolling eviction", async () => {
+    const view = observedView("Draft");
+    const keys = ["cmd+s", "cmd+o", "cmd+w", "cmd+f", "cmd+shift+s", "cmd+c"];
+    const steps: Attempt[] = ["Cmd+S", "Cmd+O", "Cmd+W", "Cmd+F", "Cmd+Shift+S", "Cmd+C"].map(
+      (key) => ["press_key", { key }, { ...view, effect: "unchanged" }],
+    );
+    for (let i = 0; i < 17; i++) steps.push(["observe", {}, view]);
+    const { history, summaries, events, transcripts } = await actionSequence(steps);
+    const attempts = keys.map((key) => ({
+      input: "press_key",
+      key,
+      effect: "unchanged",
+      windowTitle: "Draft",
+      times: 1,
+      captured: true,
+    }));
+    expect(summaries.at(-1)).toEqual({
+      firstWindowTitle: "Draft",
+      attemptsByInput: attempts.toReversed().map((row) => Object.assign({ count: 1 }, row)),
+    });
+    expect(history[7]).toEqual(attempts);
+    expect(history.at(-1)).toHaveLength(16);
+    expect(JSON.stringify(history.at(-1))).not.toContain("press_key");
+    expect(Buffer.byteLength(JSON.stringify(summaries.at(-1)))).toBeLessThanOrEqual(1536);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/cmd\+|Draft|priorSteps/iu);
+  });
+
+  test("desktop groups shortcut aliases without counting unrelated redacted inputs as repeats", async () => {
+    const view = observedView("Panel");
+    const quiet = { ...view, effect: "unchanged" };
+    const steps: Attempt[] = [
+      ["press_key", { key: "RightCommand+S" }, quiet],
+      ["press_key", { key: "Meta+S" }, quiet],
+      ["press_key", { key: "Shift_L + Super + S" }, view],
+      [
+        "press_key",
+        { key: "Cmd+Shift+S" },
+        { ...view, effect: "verified", proof: { kind: "state" } },
+      ],
+      ["press_key", { key: "private-key" }, quiet],
+      ["press_key", { key: "Ctrl+S" }, quiet],
+      ["press_key", { key: "Cmd+S+W" }, quiet],
+      ["type_text", { text: "private-first" }, quiet],
+      ["type_text", { text: "private-second" }, quiet],
+    ];
+    for (let i = 0; i < 17; i++) steps.push(["observe", {}, view]);
+    const { summaries, history, wire, events, transcripts } = await actionSequence(steps);
+    const summary = summaries.at(-1) as {
+      attemptsByInput: { input: string; key?: string; count?: number }[];
+      verifiedInputs: unknown[];
+    };
+    expect(summary.verifiedInputs).toEqual([
+      { input: "press_key", key: "cmd+shift+s", proofKind: "state", windowTitle: "Panel" },
+    ]);
+    expect(summary.attemptsByInput.map(({ input, key, count }) => [input, key, count])).toEqual([
+      ["press_key", "cmd+s", 2],
+      ["type_text", undefined, undefined],
+      ["press_key", undefined, undefined],
+      ["press_key", "cmd+shift+s", 1],
+    ]);
+    expect(
+      JSON.stringify([summaries, history, wire.at(-1), events, transcripts.commits]),
+    ).not.toMatch(
+      /private-key|private-first|private-second|ctrl\+s|cmd\+s\+w|RightCommand|Meta\+S|Super\s*\+/iu,
+    );
+  });
+
   test("desktop bounds recall and admits only whole, canonical shortcut spellings", async () => {
     const cases: [string, string?][] = [
       ["Alt+Command+V", "cmd+option+v"],
       ["Opt+Meta+V", "cmd+option+v"],
       ["Super+Alt+V", "cmd+option+v"],
       ["LeftCmd+Option_R+v", "cmd+option+v"],
+      ["Command+S", "cmd+s"],
+      ["CmdR+O", "cmd+o"],
+      ["META_L+W", "cmd+w"],
+      ["right Super+f", "cmd+f"],
+      ["ShiftL+Command_R+s", "cmd+shift+s"],
+      ["Cmd+Cmd+S"],
+      ["cmd+shift+s+o"],
+      ["Cmd+S-"],
+      ["cmd+s cmd+o"],
+      ["s"],
       ["Shift+CMD+G", "cmd+shift+g"],
       ["Command+Up Arrow", "cmd+up"],
       ["Arrow-Left", "left"],

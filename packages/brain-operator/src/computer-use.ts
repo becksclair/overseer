@@ -104,12 +104,13 @@ function desktopReceipt(data: unknown, captured: boolean) {
   return `${result} ${evidence} History excludes the raw result for privacy. Action outcomes require separate evidence.`;
 }
 
-// Exact navigation and editing keys only. Never retain a character sequence or a
-// caller-supplied chord. Sorting only the modifiers preserves duplicates for rejection.
+// Recall only fixed navigation, document and editing shortcuts. Sorting only
+// the modifiers preserves duplicates for rejection.
 const shortcuts = [
   "return escape tab shift+tab space backspace delete",
   "up down left right home end pageup pagedown",
   "cmd+up cmd+down cmd+left cmd+right cmd+[ cmd+] cmd+shift+g",
+  "cmd+s cmd+shift+s cmd+o cmd+w cmd+f",
   "cmd+a cmd+c cmd+v cmd+option+v cmd+x cmd+z cmd+shift+z",
 ].flatMap((group) => group.split(" "));
 const aliases = new Map([
@@ -144,11 +145,12 @@ function shortcut(value: unknown) {
     .map((part) => part.trim());
   const key = parts.pop()!;
   const name = key.replaceAll(/(?<=[a-z])[ _-]+(?=[a-z])/gu, "");
-  const modifiers = parts.map((part) => {
-    const modifier = part.replace(/^(?:left|right)[ _-]?|[ _-][lr]$/u, "");
-    return aliases.get(modifier) ?? modifier;
+  const flags = parts.map((part) => {
+    const unsided = part.replace(/^(?:left|right)[ _-]?|[ _-]?[lr]$/u, "");
+    return modifiers.get(part) ?? modifiers.get(unsided);
   });
-  const chord = [...modifiers.toSorted(), aliases.get(name) ?? name].join("+");
+  if (flags.includes(undefined)) return;
+  const chord = [...flags.toSorted(), aliases.get(name) ?? name].join("+");
   return shortcuts.find((candidate) => candidate === chord);
 }
 
@@ -424,6 +426,7 @@ type PriorStep = NonNullable<ReturnType<typeof actionAttempt>> & {
 };
 type VerifiedInput = {
   input: string;
+  key?: string;
   proofKind: string;
   windowTitle?: string;
   control?: string;
@@ -441,7 +444,7 @@ class StepHistory {
   #previousTitle?: string;
   readonly #titles = new Map<string, number>();
   readonly #proofs = new Map<string, VerifiedInput>();
-  readonly #attempts = new Map<string, PriorStep & { count: number }>();
+  readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
   add(step: PriorStep, single: boolean) {
     const { windowTitle, selected, effect } = step;
@@ -461,22 +464,28 @@ class StepHistory {
     if (effect === "verified" && "proofKind" in step && step.proofKind) {
       const proof = {
         input: step.input,
+        key: "key" in step ? step.key : undefined,
         proofKind: step.proofKind,
         windowTitle,
         control: step.control,
         operation: "operation" in step ? step.operation : undefined,
       };
       remember(this.#proofs, JSON.stringify(proof), proof);
-    } else if (
-      effect &&
-      (effect !== "changed" ||
+    } else if (effect) {
+      // Matching redacted rows do not establish that the same key, text or target
+      // was used. Keep a representative without inferring a repeat count.
+      const comparable =
         ("key" in step && step.key) ||
-        step.control ||
         "x" in step ||
-        "from_x" in step)
-    ) {
-      const key = JSON.stringify(step);
-      remember(this.#attempts, key, { ...step, count: (this.#attempts.get(key)?.count ?? 0) + 1 });
+        "from_x" in step ||
+        (step.control &&
+          ("target" in step || ("operation" in step && step.operation !== "perform")));
+      if (effect !== "changed" || comparable) {
+        const key = JSON.stringify(step);
+        const previous = this.#attempts.get(key);
+        const occurrences = previous && !comparable ? undefined : (previous?.count ?? 0) + 1;
+        remember(this.#attempts, key, { ...step, count: occurrences });
+      }
     }
     this.recent.push(step);
     while (
@@ -502,11 +511,15 @@ class StepHistory {
       .map(([windowTitle, visits]) => ({ windowTitle, count: visits - 1 }));
     const attempts = [...this.#attempts.values()]
       .toReversed()
-      .filter((step) => (step.effect !== "changed" || step.count > 1) && safe(step));
+      .filter(
+        (step) =>
+          (step.effect !== "changed" || ("key" in step && step.key) || (step.count ?? 0) > 1) &&
+          safe(step),
+      );
     // Keep the most repeated approach beside the latest attempts.
-    const frequent = attempts.toSorted((a, b) => b.count - a.count)[0];
+    const frequent = attempts.toSorted((a, b) => (b.count ?? 0) - (a.count ?? 0))[0];
     const attemptsByInput = frequent
-      ? [frequent, ...attempts.filter((step) => step !== frequent).slice(0, 3)]
+      ? [frequent, ...attempts.filter((step) => step !== frequent).slice(0, 7)]
       : [];
     const history = {
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
