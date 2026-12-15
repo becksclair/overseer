@@ -44,6 +44,18 @@ the composer switch and the delivery of the caller’s lines. It must not simula
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections
 and questions. Keep the driver passive until the scored interaction ends.
 
+Monitor both sessions and every Brain request. The default scene limit is 140
+requests. For multiple tasks, `--max-requests 240` allows up to 240 across the
+call while each task stays capped at 140. Calls without an identifiable task
+count against the busiest one. Leave out `--max-usd` to meter without a cost
+stop. The repetition, elapsed time and unreadable usage checks remain active.
+
+To interrupt a run, send SIGTERM to the harness PID in `run.json`. Leave the
+app alive so the harness can turn off Computer Use, close both voice sessions
+and save its audio. Allow 75 seconds before forcing either process to exit.
+Exit 3 means the run stopped early and saved the report and client recording.
+If only `recording-partial.wav` survives, use it for listening, never timing.
+
 Measure voice usage on each session separately. Count cumulative voice seconds
 once and sum per-inference Brain usage. Keep missing close receipts unconfirmed.
 Stop on a loop or timeout. Preserve the evidence from failed attempts. Never

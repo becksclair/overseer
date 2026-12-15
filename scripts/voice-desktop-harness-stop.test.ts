@@ -26,13 +26,14 @@ const options = (...more: string[]) =>
 
 test("requests are always limited, and cost only when asked", () => {
   expect(options()).toEqual({ maxRequests: 140, maxUsd: undefined });
+  expect(options("--max-requests", "240").maxRequests).toBe(240);
   expect(options("--max-usd", "25").maxUsd).toBe(25);
   expect(options("--max-requests", "20", "--max-usd", "0.5")).toEqual({
     maxRequests: 20,
     maxUsd: 0.5,
   });
   for (const [name, value] of [
-    ["--max-requests", "141"],
+    ["--max-requests", "241"],
     ["--max-requests", "0"],
     ["--max-requests", "1.5"],
     ["--max-usd", "Infinity"],
@@ -71,6 +72,23 @@ const used = (inputTokens: number, outputTokens: number) => ({
 
 describe("the budget", () => {
   const idle = { voiceMs: 0, decisions: 0, working: false };
+
+  test("a longer scene still stops a single task at 140, including unattributed calls", () => {
+    const limits = { maxRequests: 240 };
+    const rows = (id: string, count: number) =>
+      Array.from({ length: count }, () => ({
+        ...used(10, 1),
+        id,
+      }));
+    const run = (trace: object[], total = 0) =>
+      budget(files(trace, Array(total).fill(null)), limits).check(0, idle);
+    expect(run(rows("file", 140))).toBe("request-limit");
+    expect(run([], 140)).toBe("request-limit");
+    expect(run([...rows("file", 51), ...rows("draw", 102)], 157)).toBeUndefined();
+    expect(run([...rows("file", 51), ...rows("draw", 139)], 191)).toBe("request-limit");
+    expect(run([...rows("file", 51), ...rows("draw", 139), used(10, 1)])).toBe("request-limit");
+    expect(run([...rows("file", 101), ...rows("draw", 139)])).toBe("request-limit");
+  });
 
   test("stops at the request limit by whichever count is higher", () => {
     const limits = { maxRequests: 3, maxUsd: 4 };

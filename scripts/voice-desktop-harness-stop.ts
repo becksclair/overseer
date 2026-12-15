@@ -3,7 +3,12 @@
  * spend, one stop with a deadline, and closing both provider sessions with proof that they closed.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { ledgerSpend, usageNumbers, type Spend } from "./voice-desktop-harness-evidence.ts";
+import {
+  ledgerSpend,
+  MAX_TASK_REQUESTS,
+  usageNumbers,
+  type Spend,
+} from "./voice-desktop-harness-evidence.ts";
 
 /** A stopped run has this long to save its evidence. The host waits 75 seconds before it kills. */
 export const STOP_MS = 60_000;
@@ -28,9 +33,10 @@ const priceOf = ({ input, output, unpriced }: Spend) =>
   input * PRICE.input + output * PRICE.output + unpriced * PRICE.unpricedRequest;
 
 /** The desktop requests in the app's trace, or undefined if there is no trace yet. */
-function traceSpend(path: string): Spend | undefined {
+function traceSpend(path: string) {
   if (!existsSync(path)) return undefined;
   const spend: Spend = { requests: 0, unpriced: 0, input: 0, output: 0 };
+  const tasks = new Map<string, number>();
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.includes('"usage"')) continue;
     let row: Record<string, unknown>;
@@ -41,17 +47,22 @@ function traceSpend(path: string): Spend | undefined {
       continue;
     }
     if (row.kind !== "usage") continue;
+    if (typeof row.id === "string" && row.id) tasks.set(row.id, (tasks.get(row.id) ?? 0) + 1);
     const { inputTokens = 0, outputTokens = 0 } = usageNumbers(row);
     spend.requests += 1;
     spend.unpriced += inputTokens + outputTokens ? 0 : 1;
     spend.input += inputTokens;
     spend.output += outputTokens;
   }
-  return spend;
+  // Only calls positively attributed to *other* tasks may extend the default limit.
+  // Charge any missing trace records to the busiest task, including ledger-only calls.
+  const counts = [...tasks.values()];
+  const otherTasks = counts.reduce((sum, n) => sum + n, 0) - Math.max(0, ...counts);
+  return { ...spend, otherTasks };
 }
 
 /** A file that is being written, or is not there yet, says nothing this time. */
-const attempt = (read: () => Spend | undefined) => {
+const attempt = <T>(read: () => T) => {
   try {
     return read();
   } catch {
@@ -70,17 +81,21 @@ export function budget(paths: { trace: string; ledger: string }, limits: Limits)
   return {
     /** Why the run must stop now, if it must. `voiceMs` is the time of all sessions together. */
     check(now: number, use: { voiceMs: number; decisions: number; working: boolean }) {
-      const readings = [
-        attempt(() => ledgerSpend(paths.ledger)),
-        attempt(() => traceSpend(paths.trace)),
-      ].filter((each) => each !== undefined);
+      const trace = attempt(() => traceSpend(paths.trace));
+      const readings = [attempt(() => ledgerSpend(paths.ledger)), trace].filter(
+        (each) => each !== undefined,
+      );
       if (readings.length) known = readings;
       // Both hold the desktop requests, so they are never added up.
       micros =
         Math.max(0, ...known.map(priceOf)) +
         use.decisions * PRICE.decision +
         (use.voiceMs / 60_000) * PRICE.voiceMinute;
-      if (Math.max(0, ...known.map(({ requests }) => requests)) >= limits.maxRequests)
+      const requestLimit = Math.min(
+        limits.maxRequests,
+        MAX_TASK_REQUESTS + (trace?.otherTasks ?? 0),
+      );
+      if (Math.max(0, ...known.map(({ requests }) => requests)) >= requestLimit)
         return "request-limit";
       // The request being made now has no usage yet.
       if (

@@ -25,7 +25,8 @@
  *   --keys      {"openai": "...", "fireworks": "fw_..."}, on stdin (-) or in an owner-only file.
  *   --max-s     longest call, up to 1200 seconds. The run also stops when nobody speaks for three
  *               minutes, or when the partner never asks for Computer Use.
- *   --max-requests  stop at this many Brain requests, 140 at most.
+ *   --max-requests  default 140. Multi-task scenes can allow up to 240 in total, always at most
+ *                   140 per task. Unattributed requests count against the busiest task.
  *   --max-usd   stop at this upper estimate of the cost. Without it, cost never stops the run; the
  *               estimate is in the report either way.
  *

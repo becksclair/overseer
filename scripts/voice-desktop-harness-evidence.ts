@@ -10,8 +10,9 @@ import { PAUSE_MS, type VoiceEvent } from "./voice-transcript.ts";
 
 /** The longest call a run may hold, whatever it is asked for. */
 export const MAX_CALL_SECONDS = 1_200;
-/** The most Brain requests a call may make. The option can only lower it. */
-const MAX_REQUESTS = 140;
+/** One spoken task stays bounded even when a longer scene covers several tasks. */
+export const MAX_TASK_REQUESTS = 140;
+const MAX_REQUESTS = 240;
 
 export function parseOptions(argv: string[]) {
   const values = new Map<string, string>();
@@ -49,7 +50,7 @@ export function parseOptions(argv: string[]) {
   const maxSeconds = Number(values.get("--max-s") ?? 720);
   if (!Number.isFinite(maxSeconds) || maxSeconds < 60 || maxSeconds > MAX_CALL_SECONDS)
     throw new Error(`--max-s must be between 60 and ${MAX_CALL_SECONDS}`);
-  const maxRequests = Number(values.get("--max-requests") ?? MAX_REQUESTS);
+  const maxRequests = Number(values.get("--max-requests") ?? MAX_TASK_REQUESTS);
   if (!Number.isInteger(maxRequests) || maxRequests < 1 || maxRequests > MAX_REQUESTS)
     throw new Error(`--max-requests must be between 1 and ${MAX_REQUESTS}`);
   const maxUsd = values.has("--max-usd") ? Number(values.get("--max-usd")) : undefined;
