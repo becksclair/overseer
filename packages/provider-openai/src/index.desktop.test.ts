@@ -19,6 +19,7 @@ async function fixture(
   initial: "read" | "on" = "on",
   kind: "desktop" | "phone" = "desktop",
   orphanDelegationMs = 15,
+  missedDelegationMs = 12,
 ) {
   const sent: { type: string; delegation_id: string | null; content: string }[] = [];
   const socket = {
@@ -54,7 +55,7 @@ async function fixture(
       userTurnGapMs: 12,
       delegatedTurnGapMs: 10,
       assistantTurnGapMs: 10,
-      missedDelegationMs: 12,
+      missedDelegationMs,
       orphanDelegationMs,
     },
     onTurn(turn) {
@@ -531,4 +532,211 @@ test("a withdrawal in the same spoken turn never starts the move or dispatches o
   expect(f.actions).toEqual([]);
   expect(f.work).toEqual([]);
   expect(f.phases.at(-1)?.phase).toBe("cancel");
+});
+
+test("Joe's two acknowledgments keep the move available for a delegated correction", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(finderMove, "move");
+  await Bun.sleep(25);
+  f.state.activeTask = finderMove;
+  f.state.intent = "unsure";
+  for (const words of ["Yeah", "Yeah."]) {
+    f.speak(words);
+    await Bun.sleep(30);
+    expect(f.phases.at(-1)?.phase).toBe("resume");
+  }
+  expect(f.result(f.actions[0]!, "Still in Inbox", true)).toBe(true);
+  const correction = "Okay. Actually move it to Ready, not Archive, leave everything else alone";
+  f.state.intent = "desktop";
+  f.speak(correction, "correction");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([finderMove, correction]);
+  expect(f.actions.map((q) => q.question)).toEqual([finderMove, correction]);
+  expect(f.sent.filter((m) => m.delegation_id === "move")).toMatchObject([
+    { type: "session.commentary.append", content: "Mm." },
+  ]);
+  expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  expect(f.work).toEqual([]);
+});
+
+test("an acknowledgment after a result preserves one caller reference for reopening", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(saveDrawing, "save");
+  await Bun.sleep(25);
+  expect(f.result(f.actions[0]!, "Saved")).toBe(true);
+  f.state.intent = "none";
+  f.speak("Mm-hmm.");
+  await Bun.sleep(35);
+  f.state.intent = "desktop";
+  f.speak(reopenDrawing, "open");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([saveDrawing, reopenDrawing]);
+  expect(f.actions.at(-1)?.question).toBe(reopenDrawing);
+});
+
+for (const first of ["provider", "local"]) {
+  test(`a ${first} speech end cannot close the other source's live utterance`, async () => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.gateway.desktopSpeechStarted(session);
+    f.emit({ type: "session.input_audio.speech_started" });
+    f.speak("Open the saved", "open");
+    const end = (which: string) =>
+      which === "provider"
+        ? f.emit({ type: "session.input_audio.speech_stopped" })
+        : f.gateway.desktopSpeechEnded(session);
+    end(first);
+    end(first);
+    await Bun.sleep(25);
+    expect(f.judged).toHaveLength(0);
+    f.speak(" drawing again");
+    end(first === "provider" ? "local" : "provider");
+    await Bun.sleep(25);
+    expect(f.actions.map((q) => q.question)).toEqual(["Open the saved drawing again"]);
+    expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace"]);
+  });
+}
+
+test("late words after a local edge keep the hold and their early delegation", async () => {
+  const f = await fixture("on", "desktop", 90);
+  f.state.intent = "desktop";
+  f.speak(finderMove, "move");
+  await Bun.sleep(25);
+  f.state.activeTask = finderMove;
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  f.delegate("new");
+  await Bun.sleep(32);
+  expect(f.phases.at(-1)?.phase).toBe("start");
+  f.speak("Actually move it to Ready instead");
+  await Bun.sleep(30);
+  expect(f.actions[1]?.delegationId).toBe("new");
+  expect(f.judged.at(-1)?.dialogue[0]?.text).toBe(finderMove);
+  expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "replace"]);
+});
+
+test("a wordless edge times out closed and cannot donate a handoff to later speech", async () => {
+  const f = await fixture("on", "desktop", 40);
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.delegate("empty");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(65);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.sent.filter((m) => m.delegation_id === "empty")).toHaveLength(1);
+  f.speak(finderMove);
+  await Bun.sleep(85);
+  expect(f.actions).toEqual([]);
+  expect(f.work).toEqual([]);
+});
+
+test("a real stop clears the reference and an ambiguous fragment asks for the full request", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(finderMove, "move");
+  await Bun.sleep(25);
+  f.state.activeTask = finderMove;
+  f.state.intent = "cancel";
+  f.speak("Yeah. Stop, Kate. Leave it where it is.");
+  await Bun.sleep(30);
+  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  f.state.activeTask = undefined;
+  f.state.intent = "unsure";
+  f.speak("Ready.");
+  await Bun.sleep(40);
+  expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual(["Ready."]);
+  expect(f.sent.at(-1)?.content).toContain("full request");
+  expect(f.actions).toHaveLength(1);
+  expect(f.work).toEqual([]);
+});
+
+test("revoking a speaking turn cannot absorb the first words of the next grant", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open a stale window", "old");
+  f.state.mode = "read";
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  f.state.mode = "on";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open a new document", "new");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(35);
+  expect(f.sent.filter((m) => m.delegation_id === "old")).toHaveLength(1);
+  expect(f.actions.map((q) => [q.question, q.delegationId])).toEqual([
+    ["Open a new document", "new"],
+  ]);
+  expect(JSON.stringify(f.judged)).not.toContain("stale");
+});
+
+test("a superseded idle turn cannot steal the next finished turn's handoff", async () => {
+  const f = await fixture("on", "desktop", 100, 150);
+  f.state.intent = "desktop";
+  f.speak("Open Finder");
+  await Bun.sleep(30);
+  f.speak("Open Notes instead");
+  await Bun.sleep(30);
+  f.delegate("new");
+  await Bun.sleep(30);
+  expect(f.actions.map((q) => [q.question, q.delegationId])).toEqual([
+    ["Open Notes instead", "new"],
+  ]);
+  expect(f.judged).toHaveLength(1);
+});
+
+test("an orphan before onset cannot authorize the next Mac action", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.delegate("orphan");
+  f.speak(finderMove);
+  await Bun.sleep(55);
+  expect(f.actions).toEqual([]);
+  expect(f.work).toEqual([]);
+  expect(f.sent.filter((m) => m.delegation_id === "orphan")).toHaveLength(1);
+});
+
+test("the desktop judge distinguishes corrections and reopen requests from unresolved fragments", async () => {
+  const prompts: string[] = [];
+  const judge = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, init) => {
+      prompts.push(String(init?.body));
+      return Response.json({ answers: [{ choice: "unsure", confidence: 0.99 }] });
+    }) as typeof fetch,
+  });
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(saveDrawing, "save");
+  await Bun.sleep(25);
+  f.speak(reopenDrawing, "verify");
+  await Bun.sleep(25);
+  await judge(f.judged[1]!);
+  expect(prompts[0]).toContain("previous caller request");
+  expect(prompts[0]).toContain("reopen the saved drawing");
+  expect(prompts[0]).toContain("leave everything else alone");
+  await judge(f.judged[0]!);
+  expect(prompts[1]).toContain("no previous desktop request");
+});
+
+test("late words from revoked local speech cannot acquire a fresh grant", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open");
+  f.state.mode = "read";
+  f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  f.state.mode = "on";
+  f.gateway.desktopSpeechEnded(session);
+  f.speak(" the old window", "late");
+  await Bun.sleep(35);
+  expect(f.actions).toEqual([]);
+  expect(f.judged).toHaveLength(0);
+  expect(f.sent.filter((m) => m.delegation_id === "late")).toHaveLength(1);
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open Notes", "fresh");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(30);
+  expect(f.actions.map((q) => q.delegationId)).toEqual(["fresh"]);
 });
