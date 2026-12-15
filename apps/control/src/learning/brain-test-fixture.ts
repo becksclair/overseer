@@ -4,6 +4,7 @@ import { task } from "../brain-driver-fixture.ts";
 import { Ledger } from "../ledger.ts";
 import { startBoundSession } from "../test-support.ts";
 import { bindBrainEvidence, migrateBrainEvidence } from "./brain-evidence.ts";
+import { findProceduresToolName as search } from "./discovery.ts";
 import { openHistory } from "./history.ts";
 import { databases, project } from "./test-fixture.ts";
 
@@ -12,6 +13,7 @@ export const ownerId = "synthetic-owner";
 export const model = "get_current_model";
 export const voice = "get_session_voice";
 export const health = "get_daemon_health";
+export { search };
 export const latest = { sessionId, ownerId, threadGeneration: 1, latestOnly: true };
 export const results: Record<string, unknown> = {
   [model]: {
@@ -25,6 +27,7 @@ export const results: Record<string, unknown> = {
     data: { provider: "openai", voice: "synthetic-voice" },
   },
   [health]: { kind: "result", ok: true },
+  [search]: { kind: "unavailable", reason: "There are no saved procedures" },
 };
 
 export function setup() {
@@ -61,12 +64,15 @@ export function setup() {
       excluded?: boolean;
       current?: boolean;
       result?: unknown;
+      found?: unknown;
       failed?: boolean;
       acceptedOnly?: boolean;
       sources?: readonly string[];
     } = {},
   ) {
     const dispatchId = "synthetic-command-" + ++n;
+    const reply = (name: string) =>
+      options.result ?? (name === search ? options.found : undefined) ?? results[name];
     const command = task(sessionId, connectionEpoch, dispatchId, instruction);
     const scope = {
       sessionId,
@@ -97,7 +103,7 @@ export function setup() {
       {
         tools: [],
         async invoke(name) {
-          return options.result ?? results[name];
+          return reply(name);
         },
       },
       () => options.current ?? true,
@@ -115,7 +121,7 @@ export function setup() {
         {},
         { toolCallId: itemId, untrustedSources: options.sources },
       );
-      expect(result).toBe(options.result ?? results[name]);
+      expect(result).toBe(reply(name));
     }
     const eventId = "terminal:" + dispatchId;
     ledger.appendTaskEvent(

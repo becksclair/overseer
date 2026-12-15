@@ -9,7 +9,9 @@ import {
   health,
   latest,
   results,
+  search,
 } from "./brain-test-fixture.ts";
+import { procedureDiscovery } from "./discovery.ts";
 import {
   acknowledge,
   markReviewed,
@@ -117,6 +119,30 @@ test.each([
     expect(await nextBrainEvidence(db, { dispatchId: old })).not.toBeNull();
   },
 );
+
+test("a search that found nothing neither blocks a confirmed read nor counts as one", async () => {
+  const { db, run } = setup();
+  const discovery = procedureDiscovery(project()).bind(() => true);
+  expect(await discovery.invoke(search, { task: "session voice" }, { toolCallId: "call" })).toEqual(
+    results[search],
+  );
+
+  await run("Check the session voice", [search, voice]);
+  const first = await nextBrainEvidence(db, latest);
+  expect(first?.actions.map((action) => action.tool)).toEqual([voice]);
+  await run("No, I meant the current model", [search, model]);
+  expect((await nextBrainEvidence(db, latest))?.correction).toMatchObject({
+    earlier: first!.actions[0],
+    verified: { tool: model },
+  });
+  await run("Check daemon health", [search]);
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+
+  // Text from a saved procedure still rules out the whole task, whichever call came first.
+  const found = { kind: "untrusted", source: "operator-skill", data: { procedures: [] } };
+  await run("Check daemon health", [health, search], { found });
+  expect(await nextBrainEvidence(db, latest)).toBeNull();
+});
 
 test("owner corrections tolerate punctuation and case, but never borrow quoted or adjacent requests", async () => {
   const { db, run } = setup();

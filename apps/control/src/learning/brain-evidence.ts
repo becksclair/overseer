@@ -9,6 +9,7 @@ import { providerSchema } from "@overseer/protocol";
 import { z } from "zod";
 import { brainThreadId } from "../brain-transcript-store.ts";
 import { daemonToolScopeKey, type DaemonToolScope } from "../daemon-tool-approvals.ts";
+import { findProceduresToolName } from "./discovery.ts";
 import { sha256 } from "./skill.ts";
 
 const reads = {
@@ -39,6 +40,8 @@ const confirmedReads = {
       .refine((value) => PERSONA_VOICE_PATTERNS[value.provider].test(value.voice)),
   }),
 } satisfies Record<ReadTool, z.ZodType>;
+// The one search result that puts no saved text in the conversation.
+const emptySearch = z.strictObject({ kind: z.literal("unavailable"), reason: z.string() });
 const maxActions = 16;
 
 // A completed model turn, an accepted job or a tool call alone proves no outcome.
@@ -49,6 +52,10 @@ function confirmed(tool: string, result: unknown) {
     confirmedReads[tool as ReadTool].safeParse(result).success
   );
 }
+
+/** An empty search proves nothing, but its stamp keeps it from looking like an unexplained step. */
+const foundNothing = (tool: string, result: unknown) =>
+  tool === findProceduresToolName && emptySearch.safeParse(result).success;
 
 export function migrateBrainEvidence(db: Database) {
   db.exec(`
@@ -85,7 +92,7 @@ export function bindBrainEvidence(
           call.toolCallId &&
           !call.signal?.aborted &&
           !call.untrustedSources?.length &&
-          confirmed(name, result) &&
+          (confirmed(name, result) || foundNothing(name, result)) &&
           isCurrent()
         ) {
           db.query(`INSERT OR IGNORE INTO brain_learning_actions
@@ -253,7 +260,10 @@ function intent(instruction: string) {
 function actionsFor(db: Database, task: Task): Action[] | undefined {
   if (reference(task) !== task.sourceRef) return;
   const stamps = db
-    .query<{ action_id: string; tool: ReadTool; source_ref: string }, [string]>(`
+    .query<
+      { action_id: string; tool: ReadTool | typeof findProceduresToolName; source_ref: string },
+      [string]
+    >(`
     SELECT action_id, tool, source_ref FROM ledger.brain_learning_actions WHERE dispatch_id = ? LIMIT ${maxActions + 1}
   `)
     .all(task.dispatchId);
@@ -288,14 +298,10 @@ function actionsFor(db: Database, task: Task): Action[] | undefined {
     if (!step.itemId || typeof step.itemId !== "string") return;
     const id = actionId(task.sourceRef, step.itemId);
     const stamp = remaining.get(id);
-    if (
-      !stamp ||
-      stamp.source_ref !== task.sourceRef ||
-      stamp.tool !== step.tool ||
-      !Object.hasOwn(reads, stamp.tool)
-    )
-      return;
+    if (!stamp || stamp.source_ref !== task.sourceRef || stamp.tool !== step.tool) return;
     remaining.delete(id);
+    if (stamp.tool === findProceduresToolName) continue;
+    if (!Object.hasOwn(reads, stamp.tool)) return;
     actions.push({ actionId: id, tool: stamp.tool, kind: "dynamic_tool", status: "completed" });
   }
   return actions;
