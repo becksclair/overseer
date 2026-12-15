@@ -27,6 +27,7 @@ import {
 } from "@overseer/operator-contract";
 import type { PersonaSnapshot } from "@overseer/personas";
 import { parseThreadId } from "./brain-transcript-store.ts";
+import { PROCEDURE_DISCOVERY_PROMPT } from "./learning/discovery.ts";
 
 /** The driver a generation was created on, recorded as its binding's `agent`. */
 export type OperatorDriver = "t3" | "brain";
@@ -59,7 +60,11 @@ const BRAIN_OPERATOR_CONTRACT = [
  * operator's contract. A snapshot whose projection is missing or does not match its recorded hash
  * is refused; the hash sits in the same row, so this catches damage, not deliberate rewrites.
  */
-export function brainForegroundPrompt(persona: PersonaSnapshot, rule?: string): string {
+export function brainForegroundPrompt(
+  persona: PersonaSnapshot,
+  rule?: string,
+  offersProcedures = false,
+): string {
   const operator: unknown = persona?.raw?.operator;
   if (
     persona?.schemaVersion !== 1 ||
@@ -72,6 +77,7 @@ export function brainForegroundPrompt(persona: PersonaSnapshot, rule?: string): 
     BRAIN_SYSTEM_PROMPT,
     operator,
     ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
+    ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -132,6 +138,8 @@ export function brainFromEnvironment(
    */
   sessionPersona?: (voiceSessionId: string) => PersonaSnapshot,
   foregroundRule?: string,
+  /** Set when the service may offer saved procedures, so a new session generation looks for them. */
+  offersProcedures = false,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment);
   const manager = new BrainOperatorManager({
@@ -145,6 +153,7 @@ export function brainFromEnvironment(
         brainForegroundPrompt(
           sessionPersona(parseThreadId(threadId).voiceSessionId),
           foregroundRule,
+          offersProcedures,
         ),
     }),
     projectId: BRAIN_PROJECT_ID,
