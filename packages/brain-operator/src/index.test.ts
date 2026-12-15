@@ -5477,7 +5477,8 @@ describe("Fireworks foreground Brain", () => {
       calls.push(call.toolCallId);
       return desktopObservation({ isCurrent: () => true, data: results[calls.length - 1] });
     };
-    fixture.inspect(() => {
+    fixture.inspect((messages) => {
+      harness.wire.push(JSON.stringify(messages));
       const proposal = proposals[fixture.requests.length - 1];
       if (proposal) return desktopProposal(proposal);
       fixture.answer(() => "Done.");
@@ -5489,6 +5490,257 @@ describe("Fireworks foreground Brain", () => {
         /private-|proposalCorrection/u.test(JSON.stringify([events, transcripts.commits])),
     };
   }
+
+  const fileList: Proposal = ["private-list", "desktop_list_folder", "{}"];
+  const fileFind: Proposal = ["private-find", "desktop_find_entries", '{"name":"private-query"}'];
+  const fileStat: Proposal = [
+    "private-stat",
+    "desktop_entry_metadata",
+    '{"entry":"private-source"}',
+  ];
+  const fileMove: Proposal = [
+    "private-move",
+    "desktop_move_file",
+    '{"source":"private-source","folder":"private-destination"}',
+  ];
+  const fileRename: Proposal = [
+    "private-rename",
+    "desktop_rename_file",
+    '{"source":"private-next","new_name":"Edited.swift"}',
+  ];
+  const fileEntry = { handle: "private-source", type: "file", name: "Report.pdf" };
+  const entries = {
+    kind: "entries",
+    root: { handle: "private-root", type: "folder", name: "private-directory" },
+    folder: "private-root",
+    entries: [fileEntry, { handle: "private-destination", type: "folder", name: "private-folder" }],
+    truncated: false,
+  };
+  const metadata = {
+    kind: "metadata",
+    entry: { ...fileEntry, sizeBytes: 23154, modifiedMs: 10874 },
+  };
+  const moved = {
+    kind: "action",
+    action: fileMove[1],
+    completed: true,
+    effect: "verified",
+    proof: {
+      kind: "file_moved",
+      folder: "private-destination",
+      name: "Report.pdf",
+      sourceAbsent: true,
+    },
+  };
+  const renamed = {
+    ...moved,
+    action: fileRename[1],
+    proof: { ...moved.proof, kind: "file_renamed", name: "Edited.swift" },
+  };
+
+  async function fileSetup(proposals: Proposal[], results: unknown[]) {
+    const harness = await repairSetup(proposals, results);
+    const scalar = operatorModelSelectionSchema.shape.instanceId;
+    const blank = operatorModelSelectionSchema.pick({}).strict();
+    const schemas = [
+      blank.extend({ folder: scalar.optional() }),
+      blank.extend({ name: scalar }),
+      blank.extend({ entry: scalar }),
+      blank.extend({ source: scalar, folder: scalar, new_name: scalar.optional() }),
+      blank.extend({ source: scalar, new_name: scalar }),
+    ];
+    harness.tools.tools = [
+      ...harness.tools.tools,
+      ...[fileList, fileFind, fileStat, fileMove, fileRename].map(([, name], index) => ({
+        name,
+        description: name,
+        inputSchema: schemas[index]!,
+        validateRawArguments: true as const,
+      })),
+    ];
+    return harness;
+  }
+
+  test("desktop file history retains verified changes and discovery across listings without old capabilities", async () => {
+    const { wire, run, calls, transcripts, operator } = await fileSetup(
+      [fileList, fileMove, fileList, fileFind, fileStat, fileRename, fileList],
+      [
+        entries,
+        moved,
+        { ...entries, omitted: 3 },
+        { ...entries, truncated: true, omittedCount: 2, cursor: "private-page" },
+        metadata,
+        renamed,
+        { ...entries, entries: [] },
+      ],
+    );
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(calls).toHaveLength(7);
+    expect(wire[3]).toContain("file_moved");
+    const result = JSON.parse(wire.at(-1)!).at(-1).content as string;
+    const match = result.match(
+      /\n<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorSteps":.*\})<\/untrusted_data_[a-f0-9]{32}>$/u,
+    );
+    expect(match).toBeTruthy();
+    const history = JSON.parse(match![1]!);
+    expect(history.priorSteps).toEqual([
+      { input: "list_folder", captured: false, entryCount: 2, truncated: false },
+      {
+        input: "move_file",
+        captured: false,
+        effect: "verified",
+        proofKind: "file_moved",
+        fileName: "Report.pdf",
+      },
+      { input: "list_folder", captured: false, entryCount: 2, truncated: false, omittedCount: 3 },
+      { input: "find_entries", captured: false, entryCount: 2, truncated: true, omittedCount: 2 },
+      { input: "entry_metadata", captured: false, entryType: "file", fileName: "Report.pdf" },
+      { input: "rename_file", captured: false, effect: "verified", proofKind: "file_renamed" },
+    ]);
+    expect(history.historyThroughPriorSteps.verifiedInputs).toEqual([
+      { input: "rename_file", proofKind: "file_renamed" },
+      { input: "move_file", proofKind: "file_moved", fileName: "Report.pdf" },
+    ]);
+    expect(match![1]).not.toMatch(/private-|Edited|23154|10874|handle|cursor|sourceAbsent/u);
+    await runOnce(operator, "after-files");
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /private-|Edited|Report\.pdf|priorSteps|file_moved|file_renamed/u,
+    );
+  });
+
+  test.each([
+    ["move", fileMove, moved],
+    ["rename", fileRename, renamed],
+  ] as [string, Proposal, unknown][])(
+    "desktop file proof after %s earns a later correction without repeating the action",
+    async (_, action, proof) => {
+      const { run, fixture, calls, rejections } = await fileSetup(
+        [badId, action, badId, fileList],
+        [proof, entries],
+      );
+      expect((await run()).at(-1)?.kind).toBe("completed");
+      expect(calls).toEqual([action[0], fileList[0]]);
+      expect(fixture.requests).toHaveLength(5);
+      expect(rejections).toEqual([]);
+    },
+  );
+
+  test.each([
+    ["list", fileList, entries],
+    ["find", fileFind, entries],
+    ["metadata", fileStat, metadata],
+  ] as [string, Proposal, unknown][])(
+    "desktop file read %s credits new evidence once",
+    async (_, read, result) => {
+      const { run, calls } = await fileSetup([badId, read, badTool, fileList], [result, entries]);
+      expect((await run()).at(-1)?.kind).toBe("completed");
+      expect(calls).toEqual([read[0], fileList[0]]);
+    },
+  );
+
+  test("desktop file history omits unsafe names, folder names, and later edits while retaining proof", async () => {
+    const { wire, run } = await fileSetup(
+      [fileList, fileStat, fileStat, fileStat, fileStat, fileMove, fileRename, fileList],
+      [
+        { ...entries, omitted: true },
+        { ...metadata, entry: { ...fileEntry, name: "private-name", type: "folder" } },
+        { ...metadata, entry: { ...fileEntry, name: "private-source.pdf" } },
+        { ...metadata, entry: { ...fileEntry, name: "password.txt" } },
+        { ...metadata, entry: { ...fileEntry, name: "/private-directory/File.pdf" } },
+        { ...moved, proof: { ...moved.proof, name: "Edited.swift" } },
+        renamed,
+        entries,
+      ],
+    );
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    const prior = JSON.parse(wire.at(-1)!).at(-1).content.split("\n").at(-1);
+    expect(prior).toContain('"omitted":true');
+    expect(prior).toContain("file_moved");
+    expect(prior).toContain("file_renamed");
+    expect(prior).not.toMatch(/private-|password|File\.pdf|Edited|fileName|Report\.pdf/u);
+  });
+
+  test("desktop file correction respects Stop after a verified move", async () => {
+    const { run, fixture, calls, operator, desktop, transcripts } = await fileSetup(
+      [badId, fileMove, badId, fileList],
+      [moved, entries],
+    );
+    const held = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<boolean>();
+    desktop.beforeSend = async () => {
+      if (fixture.requests.length !== 3) return true;
+      held.resolve();
+      return gate.promise;
+    };
+    const pending = run();
+    await Promise.race([
+      held.promise,
+      pending.then(() => {
+        throw Error("Expected file repair");
+      }),
+    ]);
+    await operator.dispatch({ kind: "abort", commandId: "stop-file-repair" });
+    gate.resolve(true);
+    const events = await pending;
+    expect(events.at(-1)?.kind).toBe("cancelled");
+    expect(fixture.requests).toHaveLength(3);
+    expect(calls).toEqual([fileMove[0]]);
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /private-|Report\.pdf|file_moved/u,
+    );
+  });
+
+  test("desktop file results with fresh handles and cursors alone do not replenish repair", async () => {
+    const { run, calls, rejections } = await fileSetup(
+      [fileList, badId, fileList, badTool, fileMove],
+      [
+        { ...entries, truncated: true, cursor: "private-a" },
+        {
+          ...entries,
+          truncated: true,
+          cursor: "private-b",
+          entries: entries.entries.map((entry) => ({ ...entry, handle: entry.handle + "-new" })),
+        },
+        moved,
+      ],
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(rejections).toEqual([["unknown_tool"]]);
+    expect(calls).toEqual([fileList[0], fileList[0]]);
+  });
+
+  test.each([
+    ["refusal", { kind: "refused", code: "DestinationExists" }],
+    ["uncertain", { ...moved, effect: "unknown" }],
+    ["changed", { ...moved, effect: "changed" }],
+    ["incomplete", { ...moved, completed: false }],
+    ["missing absence", { ...moved, proof: { ...moved.proof, sourceAbsent: false } }],
+    ["mismatched destination", { ...moved, proof: { ...moved.proof, folder: "private-other" } }],
+    ["wrong proof", { ...moved, proof: { ...moved.proof, kind: "file_renamed" } }],
+    ["unrelated state", { ...moved, proof: { kind: "state" } }],
+  ])("desktop file %s cannot earn a repair or verified history", async (_, result) => {
+    const blocked = await fileSetup([fileMove, badId, fileList], [result, entries]);
+    expect((await blocked.run()).at(-1)?.kind).toBe("failed");
+    expect(blocked.calls).toEqual([fileMove[0]]);
+    expect(blocked.fixture.requests).toHaveLength(2);
+    const followup = await fileSetup([fileMove, fileList], [result, entries]);
+    await followup.run();
+    expect(followup.wire.at(-1)).toContain("move_file");
+    expect(followup.wire.at(-1)).not.toMatch(/proofKind|verifiedInputs|file_moved|file_renamed/u);
+  });
+
+  test("desktop file repair cannot reuse a spent source under an explicit destination name", async () => {
+    const again: Proposal = [
+      "private-alias",
+      fileMove[1],
+      JSON.stringify({ ...JSON.parse(fileMove[2]), new_name: "Report.pdf" }),
+    ];
+    const { run, calls, rejections } = await fileSetup([fileMove, badId, again], [moved, moved]);
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(rejections).toEqual([["call_binding"]]);
+    expect(calls).toEqual([fileMove[0]]);
+  });
 
   test.each([
     [

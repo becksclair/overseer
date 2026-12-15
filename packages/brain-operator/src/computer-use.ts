@@ -42,6 +42,7 @@ type Frame = Call & {
   receipt: string;
   image?: string;
   data?: unknown;
+  fileStep?: FileStep;
 };
 type Slot = { call: Call; stub: Record<string, unknown>; frame?: Frame; started?: boolean };
 type Fragment = { id?: string; index?: number; name?: string };
@@ -73,6 +74,10 @@ function actionKeys({ name, arguments: args }: ToolCall) {
     name === "desktop_entry_metadata"
   )
     return [];
+  // Both file operations spend the same source. A repaired proposal must not
+  // retry it by changing the operation or spelling out the original filename.
+  if (name === "desktop_move_file" || name === "desktop_rename_file")
+    return [digest(["file-source", args.source])];
   const { observation, ...input } = args;
   const keys = [digest(actionIdentity(name, input))];
   if (typeof observation === "string") keys.push(digest(observation));
@@ -311,6 +316,117 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
   return value;
 }
 
+type FileStep = {
+  input: string;
+  effect?: "verified" | "refused" | "unknown";
+  proofKind?: "file_moved" | "file_renamed";
+  fileName?: string;
+  entryType?: "file" | "folder";
+  entryCount?: number;
+  truncated?: boolean;
+  omittedCount?: number;
+  omitted?: boolean;
+};
+
+// Keep only the facts of this delivered result. A new handle, cursor or set of
+// earlier folder references is not new evidence. Never reissue capabilities here.
+function fileResult(
+  { original, data }: Frame,
+  ids: Set<string>,
+  edits: Set<string>,
+): { step: FileStep; evidence?: string } | undefined {
+  const { name, arguments: args } = original;
+  const input = name.slice("desktop_".length);
+  const move = name === "desktop_move_file";
+  const listing = name === "desktop_list_folder" || name === "desktop_find_entries";
+  if (!move && !listing && name !== "desktop_rename_file" && name !== "desktop_entry_metadata")
+    return;
+  const unknown = { step: { input, effect: "unknown" as const } };
+  if (!data || typeof data !== "object") return unknown;
+  const row = data as Record<string, unknown>;
+  if (row.kind === "refused") return { step: { input, effect: "refused" } };
+  const fileName = (value: string) =>
+    fileSuffix.test(value) ? displayName(value, ids, edits) : undefined;
+  if (listing) {
+    const { entries, truncated, omitted, omittedCount } = row;
+    if (
+      row.kind !== "entries" ||
+      !Array.isArray(entries) ||
+      (args.folder !== undefined && args.folder !== row.folder) ||
+      entries.some(
+        (entry) =>
+          !entry ||
+          (entry.type !== "folder" && entry.type !== "file") ||
+          typeof entry.name !== "string" ||
+          !entry.name,
+      )
+    )
+      return unknown;
+    const missing = omittedCount ?? omitted;
+    const step: FileStep = {
+      input,
+      entryCount: entries.length,
+      truncated: typeof truncated === "boolean" ? truncated : undefined,
+      omittedCount:
+        typeof missing === "number" && Number.isSafeInteger(missing) && missing >= 0
+          ? missing
+          : undefined,
+      omitted: typeof omitted === "boolean" ? omitted : undefined,
+    };
+    return {
+      step,
+      evidence: digest([
+        "entries",
+        entries.map(({ type, name: label }) => [type, label]),
+        step.truncated,
+        step.omittedCount,
+        step.omitted,
+      ]),
+    };
+  }
+  if (name === "desktop_entry_metadata") {
+    const entry = row.entry as Record<string, unknown> | undefined;
+    if (
+      row.kind !== "metadata" ||
+      !entry ||
+      typeof args.entry !== "string" ||
+      entry.handle !== args.entry ||
+      (entry.type !== "file" && entry.type !== "folder") ||
+      typeof entry.name !== "string" ||
+      !entry.name
+    )
+      return unknown;
+    return {
+      step: {
+        input,
+        entryType: entry.type,
+        fileName: entry.type === "file" ? fileName(entry.name) : undefined,
+      },
+      evidence: digest(["metadata", entry.type, entry.name, entry.sizeBytes, entry.modifiedMs]),
+    };
+  }
+  const proofKind = move ? "file_moved" : "file_renamed";
+  const proof = row.proof as Record<string, unknown> | undefined;
+  if (
+    row.kind !== "action" ||
+    row.action !== name ||
+    row.completed !== true ||
+    row.effect !== "verified" ||
+    proof?.kind !== proofKind ||
+    proof.sourceAbsent !== true ||
+    typeof proof.folder !== "string" ||
+    !proof.folder ||
+    (move && proof.folder !== args.folder) ||
+    typeof proof.name !== "string" ||
+    !proof.name.trim() ||
+    /[/\\:\p{Cc}]/u.test(proof.name) ||
+    ((!move || args.new_name !== undefined) &&
+      (typeof args.new_name !== "string" || proof.name.normalize() !== args.new_name.normalize()))
+  )
+    return unknown;
+  return { step: { input, effect: "verified", proofKind, fileName: fileName(proof.name) } };
+}
+
 function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<string>) {
   if (
     !frame.image ||
@@ -474,13 +590,14 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
 }
 
 type Readback = Partial<NonNullable<ReturnType<typeof readback>>>;
-type PriorStep = NonNullable<ReturnType<typeof actionAttempt>> &
+type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
   Readback & {
     captured: boolean;
     control?: string;
   };
 type VerifiedInput = {
   input: string;
+  fileName?: string;
   key?: string;
   proofKind: string;
   windowTitle?: string;
@@ -513,6 +630,7 @@ class StepHistory {
     if (effect === "verified" && "proofKind" in step && step.proofKind) {
       const proof = {
         input: step.input,
+        fileName: "fileName" in step ? step.fileName : undefined,
         key: "key" in step ? step.key : undefined,
         proofKind: step.proofKind,
         windowTitle,
@@ -553,8 +671,9 @@ class StepHistory {
       if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
       return labels.get(s)!;
     };
-    const scrub = <T extends Readback & { control?: string }>(step: T) => {
+    const scrub = <T extends Readback & { control?: string; fileName?: string }>(step: T) => {
       const clean = { ...step };
+      if (!allowed(clean.fileName)) delete clean.fileName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
       if (step.selected && !step.selected.every(allowed)) {
@@ -813,8 +932,8 @@ export class ObservationRun {
       if (this.#desktop) {
         for (const key of actionKeys(pending.original)) this.#attempted.add(key);
         // Exclude edits from every sibling's projected labels, regardless of result order.
-        const { text, value } = pending.original.arguments;
-        for (const edit of [text, value])
+        const { text, value, new_name } = pending.original.arguments;
+        for (const edit of [text, value, new_name])
           if (typeof edit === "string") this.#edits.add(editDigest(edit));
       }
       result = await this.binding.invoke(name, args, call);
@@ -875,6 +994,10 @@ export class ObservationRun {
   // an element with its label now, before releasing the observation it refers to.
   #rememberStep(frame: Frame, next: Slot[]) {
     if (!this.#steps) return;
+    if (frame.fileStep) {
+      this.#steps.add({ ...frame.fileStep, captured: false }, this.#batch.length === 1);
+      return;
+    }
     const attempt = actionAttempt(frame.original, frame.data);
     if (!attempt) return;
     const view = readback(frame, next, this.#ids, this.#edits);
@@ -892,18 +1015,29 @@ export class ObservationRun {
   // Judge a delivered batch once, before its first reply. Its own correction sees the same
   // frames again and must not earn another.
   #creditProgress(frames: Frame[]) {
+    let blocked = false;
     for (const frame of frames) {
-      const read = readEvidence(frame);
+      const file = fileResult(frame, this.#ids, this.#edits);
+      if (file) {
+        frame.fileStep = file.step;
+        if (file.step.effect === "refused" || file.step.effect === "unknown") {
+          blocked = true;
+          continue;
+        }
+      }
+      const read = file?.evidence ?? readEvidence(frame);
       if (read !== undefined) {
         if (this.#evidence.has(read)) continue;
         this.#evidence.add(read);
       } else {
-        const { effect } = reportedEffect(frame.original.name, frame.data);
+        const { effect } = file?.step ?? reportedEffect(frame.original.name, frame.data);
         if (effect !== "changed" && effect !== "verified") continue;
         this.#invalid.clear();
       }
       this.#corrected = false;
     }
+    // A sibling read cannot turn an uncertain or refused change into a repair.
+    if (blocked) this.#corrected = true;
   }
 
   async verify(localId?: string) {
