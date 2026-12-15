@@ -2428,6 +2428,26 @@ function modelTools(invoke: OperatorToolBinding["invoke"]): OperatorToolBinding 
   };
 }
 
+function observedView(title: string, selected?: string, window_id = 729414) {
+  return {
+    observation: {
+      id: "private-handle",
+      window: { pid: 720153, window_id, title },
+      elements: [
+        {
+          role: "text_field",
+          states: ["selected"],
+          label: "private-field",
+          value: "private-value",
+        },
+        { role: "row", label: "private-not-selected" },
+        ...(selected ? [{ role: "row", label: selected, states: ["selected"] }] : []),
+      ],
+    },
+    windows: [{ title: "private-unrelated" }],
+  };
+}
+
 describe("Fireworks foreground Brain", () => {
   const selection = {
     instanceId: FIREWORKS_PROVIDER,
@@ -3326,7 +3346,7 @@ describe("Fireworks foreground Brain", () => {
       const step = steps[index++]!;
       return desktopObservation({
         isCurrent: () => true,
-        png: pngBytes(),
+        png: step[2]?.observation === null ? undefined : pngBytes(),
         data: {
           kind: name === "desktop_observe" ? "observation" : "action",
           action: name,
@@ -3338,6 +3358,7 @@ describe("Fireworks foreground Brain", () => {
       });
     };
     const history: unknown[][] = [];
+    const contexts: unknown[] = [];
     fixture.inspect((messages) => {
       wire.push(JSON.stringify(messages));
       const latest = messages.findLast((message) => message.role === "tool")?.content;
@@ -3346,7 +3367,9 @@ describe("Fireworks foreground Brain", () => {
         latest.match(
           /\n<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorActionAttempts":.*\})<\/untrusted_data_[a-f0-9]{32}>$/u,
         );
-      history.push(match ? JSON.parse(match[1]!).priorActionAttempts : []);
+      const recall = match ? JSON.parse(match[1]!) : undefined;
+      history.push(recall?.priorActionAttempts ?? []);
+      contexts.push(recall?.workingContext);
       const next = steps[index];
       fixture.end(
         next ? { toolCall: "desktop_" + next[0], toolArguments: JSON.stringify(next[1]) } : {},
@@ -3356,8 +3379,169 @@ describe("Fireworks foreground Brain", () => {
     const events = await run();
     expect(events.at(-1)?.kind).toBe("completed");
     expect(wire).toHaveLength(steps.length + 1);
-    return { ...harness, events, history };
+    return { ...harness, events, history, contexts };
   }
+
+  test("desktop wire preserves the latest exact call and localizes every earlier pair", async () => {
+    const steps: Attempt[] = [
+      ["observe", { app: "private-app" }, observedView("private-first")],
+      [
+        "press_key",
+        { observation: "private-handle", key: "Command+C" },
+        observedView("private-second"),
+      ],
+      [
+        "click",
+        { observation: "private-handle", x: 71, y: 85, clicks: 2 },
+        observedView("private-third"),
+      ],
+    ];
+    const { wire } = await actionSequence(steps);
+    for (const [i, [name, args]] of steps.entries()) {
+      const messages = JSON.parse(wire[i + 1]!);
+      expect(messages.at(-3).tool_calls).toEqual([
+        {
+          id: "call_fixture",
+          type: "function",
+          function: { name: "desktop_" + name, arguments: JSON.stringify(args) },
+        },
+      ]);
+      expect(messages.at(-2).tool_call_id).toBe("call_fixture");
+      expect(JSON.stringify(messages.slice(0, -3))).not.toMatch(
+        /private-|call_fixture|workingContext|priorActionAttempts|image_url/u,
+      );
+      expect(wire[i + 1]!.split(sample)).toHaveLength(2);
+    }
+  });
+
+  test("desktop links observed selections and returns to a prior view without replaying private details", async () => {
+    const first = observedView("private-first");
+    const selected = observedView("private-first", "private-item");
+    const second = observedView("private-second");
+    const { wire, history, contexts, events, transcripts, manager, operator, tools, open } =
+      await actionSequence([
+        ["observe", {}, first],
+        ["click", { x: 66, y: 84 }, selected],
+        ["press_key", { key: "Cmd+C" }, { ...selected, effect: "unchanged" }],
+        ["press_key", { key: "Cmd+Up" }, second],
+        ["click", { x: 171, y: 41, clicks: 2 }, selected],
+        ["click", { x: 59, y: 98 }, observedView("private-first", "private-other")],
+        ["observe", {}, observedView("private-first", "private-item", 547284)],
+      ]);
+    const a = { view: "view#1" };
+    const b = { view: "view#2" };
+    const item = { ...a, selectedItems: 1, selection: "selection#1" };
+    expect(contexts[1]).toMatchObject({ current: a });
+    expect(contexts[3]).toMatchObject({
+      current: item,
+      latestAttempt: {
+        from: item,
+        to: item,
+        input: "press_key",
+        key: "cmd+c",
+        effect: "unchanged",
+      },
+    });
+    expect(contexts[5]).toMatchObject({
+      current: item,
+      returnedToEarlierView: true,
+      latestAttempt: { from: b, to: item },
+    });
+    expect(history[5]).toMatchObject([
+      { from: a, to: item, input: "click" },
+      { from: item, to: item, key: "cmd+c", effect: "unchanged" },
+      { from: item, to: b, key: "cmd+up" },
+    ]);
+    expect(contexts[6]).toMatchObject({ current: { ...a, selection: "selection#2" } });
+    expect(contexts[7]).toMatchObject({ current: { view: "view#3", selection: "selection#3" } });
+    expect(JSON.stringify([contexts, history])).not.toMatch(
+      /private-|729414|720153|547284|clipboard|[0-9a-f]{24}/iu,
+    );
+    expect(wire[4]).not.toMatch(/private-first|private-item/u);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(8);
+    await runOnce(resumed, "ordinary");
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /workingContext|view#|selection#|priorActionAttempts|private-|image_url/u,
+    );
+  });
+
+  test("desktop keeps gaps in readbacks and scopes proof to its input", async () => {
+    const view = observedView("private-dialog");
+    const { history, contexts } = await actionSequence([
+      ["observe", {}, view],
+      [
+        "set_value",
+        { value: "private-typed" },
+        { ...view, effect: "verified", proof: { kind: "value", observed: "private-typed" } },
+      ],
+      ["element", { operation: "activate", element: 453105 }, { ...view, effect: "changed" }],
+      ["click", { x: 20, y: 31 }, { observation: null, completed: false, effect: "unknown" }],
+      ["element", { operation: "perform", action: "private-action" }, { ...view, kind: "refused" }],
+      ["observe", {}, view],
+    ]);
+    expect(history[6]).toMatchObject([
+      { input: "set_value", effect: "verified", proofKind: "value" },
+      { input: "element", effect: "changed", operation: "activate" },
+      { input: "click", effect: "unknown" },
+      { input: "element", effect: "refused", operation: "perform" },
+    ]);
+    expect(history[6]![1]).not.toHaveProperty("proofKind");
+    expect(history[6]![2]).not.toHaveProperty("to");
+    expect(history[6]![3]).not.toHaveProperty("from");
+    expect(contexts[4]).not.toHaveProperty("current");
+    expect(contexts[5]).not.toHaveProperty("returnedToEarlierView");
+    expect(JSON.stringify([contexts, history])).not.toMatch(/private-|453105|success/iu);
+  });
+
+  test("desktop bounds view and selection aliases without reusing stale ordinals", async () => {
+    const steps: Attempt[] = Array.from({ length: 17 }, (_, i) => [
+      "click",
+      { x: 31, y: 56 },
+      observedView("private-" + i, "private-item"),
+    ]);
+    steps.push(steps[0]!);
+    const { contexts, history, wire, operator, tools } = await actionSequence(steps);
+    expect(history.at(-1)).toHaveLength(16);
+    expect(contexts.at(-1)).toMatchObject({
+      current: { view: "view#18", selection: "selection#18" },
+    });
+    expect(contexts.at(-1)).not.toHaveProperty("returnedToEarlierView");
+    steps.push(steps[0]!);
+    const events = await subscribe(operator);
+    await operator.dispatch({ ...prompt, commandId: "fresh" }, { tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(wire.at(-2)).not.toMatch(/workingContext|priorActionAttempts|view#|private-/u);
+    expect(contexts.at(-1)).toMatchObject({
+      current: { view: "view#1", selection: "selection#1" },
+    });
+    expect(history.at(-1)).toEqual([]);
+  });
+
+  test("desktop reads without actions keep only the immediate result", async () => {
+    const { wire } = await actionSequence([
+      ["observe", {}, observedView("private-only", "private-item")],
+    ]);
+    expect(wire[1]).toContain("private-only");
+    expect(wire[1]).not.toMatch(/workingContext|priorActionAttempts|view#|selection#/u);
+  });
+
+  test("desktop avoids matching clipped labels or inferring deselection from partial lists", async () => {
+    const clipped = "x".repeat(200) + "…";
+    const { contexts } = await actionSequence([
+      ["observe", {}, observedView("private-title", clipped)],
+      ["click", { x: 40, y: 1 }, observedView(clipped)],
+      ["observe", {}, observedView("private-title")],
+    ]);
+    expect(contexts[1]).toMatchObject({ current: { view: "view#1", selectedItems: 1 } });
+    expect(contexts[1]).not.toHaveProperty("current.selection");
+    expect(contexts[2]).not.toHaveProperty("current");
+    expect(contexts[3]).not.toHaveProperty("current.selectedItems");
+    expect(contexts[3]).not.toHaveProperty("returnedToEarlierView");
+  });
 
   test("desktop recalls only earlier action attempts on the latest wire result, never on replay", async () => {
     const { wire, history, transcripts, manager, operator, tools, open, events } =
@@ -3381,7 +3565,7 @@ describe("Fireworks foreground Brain", () => {
       { input: "click", effect: "unchanged", x: 90, y: 45, clicks: 2, button: "left" },
       { input: "click", effect: "refused", target: "element", clicks: 1, button: "right" },
       { input: "press_key", effect: "changed", key: "cmd+option+v", times: 1 },
-      { input: "type_text", effect: "verified" },
+      { input: "type_text", effect: "verified", proofKind: "text" },
       { input: "drag", effect: "unknown", from_x: 6, from_y: 21, to_x: 87, to_y: 96 },
       { input: "scroll", effect: "unknown", x: 15, y: 19, direction: "up", notches: 3 },
     ];
@@ -3938,6 +4122,9 @@ describe("Fireworks foreground Brain", () => {
     ["prior id", "private-token"],
     ["current id", "private-next"],
     ["action metadata", "priorActionAttempts"],
+    ["view metadata", "workingContext"],
+    ["view alias", "view#13"],
+    ["selection alias", "selection#4"],
     ["call id", "private-call-0"],
     ["link", "https://example.test/private-link"],
     ["arguments", '{"text":"private-text"}'],
