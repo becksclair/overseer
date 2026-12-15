@@ -339,7 +339,7 @@ Fireworks receives the Brain conversation, tool definitions and results, includi
 
 While on, Overseer checks which window has focus. This local check reads window metadata, leaves Sky CUA’s actionable snapshot alone and does not stream screen images. For a requested task, fresh observations go to the same foreground Fireworks model that selects the next step. Window text and images are untrusted. A web page cannot give Kate a request. Overseer removes images and observation handles before saving the conversation. Spoken and written answers can describe what was visible.
 
-When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, give the full corrected instruction. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
+When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
 
 For an end-to-end check with synthetic data, see [Verify Mac Computer Use with Joe and Kate](docs/desktop-evaluation.md).
 

@@ -289,7 +289,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "unsure",
           description: ordinaryContext
-            ? "An unclear addition to the running work or an uncertain response to the pending offer. Excludes possible screen content or Mac interaction."
+            ? "The caller is talking about the running work or the pending offer, but leaves the change or decision unclear. No reference to an app, screen, selection or Mac interaction."
             : "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
         },
         {
@@ -302,7 +302,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "desktop_unclear",
           description:
-            "An incomplete or ambiguous reference to the screen, selection or Mac interaction. Also choose this when you cannot distinguish screen content from ordinary work.",
+            "An ambiguous or unfinished reference to something visible, an interface element or a Mac action. Use this whenever screen or app context is possible and the intent is unclear.",
         });
       if (!choices.some((choice) => choice.value === "cancel"))
         choices.push({
@@ -325,7 +325,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         choices.push({
           value: "status",
           description:
-            "Asks about progress, what remains, a blocker or the outcome of prior work. This includes indirect follow-ups and questions after work ended. No new check, change or action requested.",
+            "Asks about tasks, progress, outstanding steps, blockers, completion or remaining work. Classify the question even if no task is active. No new check or action requested.",
         });
       if (desktopActive && desktopHeld)
         choices.push({
@@ -375,7 +375,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
                     ordinaryContext
-                      ? "If the addressee or scope is unclear, choose desktop_unclear."
+                      ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
                       : "If the addressee or intent is unclear, choose unsure.",
                   ].join(" "),
                 },
