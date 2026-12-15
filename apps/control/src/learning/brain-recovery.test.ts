@@ -284,24 +284,18 @@ test("a verified detour teaches a fresh Brain session which check answers the sa
   const paths = library();
   let checkpoint: () => boolean;
   {
-    await using cold = await session(paths, "cold", "discover");
-    const baseline = await cold.ask(question);
-    expect(JSON.stringify(cold.requests[0]).includes(PROCEDURE_DISCOVERY_PROMPT)).toBe(true);
-    expect(baseline.actions).toEqual([find, voice, model]);
-    expect(baseline.summary === reply).toBe(true);
+    // Even an empty library search must leave the following diagnostic reads eligible.
     expect((await listSkills(paths.workspace)).length).toBe(0);
-  }
-  {
-    // The verified recovery must contain only attributable, successful host reads.
-    await using training = await session(paths, "training", "direct");
+    await using training = await session(paths, "training", "discover");
     const corrected = await training.ask(question);
-    expect(corrected.actions).toEqual([voice, model]);
-    expect(corrected.stamped).toEqual([model, voice]);
+    expect(JSON.stringify(training.requests[0]).includes(PROCEDURE_DISCOVERY_PROMPT)).toBe(true);
+    expect(corrected.actions).toEqual([find, voice, model]);
+    expect(corrected.stamped).toEqual([find, model, voice]);
     expect(corrected.summary === reply).toBe(true);
     checkpoint = corrected.checkpoint;
     await until(checkpoint, "automatic recovery checkpoint");
     await corrected.replay();
-    expect(training.requests.length).toBe(3);
+    expect(training.requests.length).toBe(4);
   }
 
   const skills = await listSkills(paths.workspace);
