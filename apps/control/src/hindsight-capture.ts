@@ -23,7 +23,8 @@ export type ReadHindsightCapture = (
 
 const recallTool = {
   name: "memory_recall",
-  description: "Recall relevant memories from the configured Hindsight bank.",
+  description:
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;

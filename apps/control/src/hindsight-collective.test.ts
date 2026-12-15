@@ -663,7 +663,11 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
     truncated: false,
     omitted: [] as { count: number; code: string }[],
   };
-  const hooks = { verify: () => {}, bank };
+  const hooks = {
+    verify: () => {},
+    bank,
+    reply: (limit: number) => Response.json({ ...response, items: response.items.slice(0, limit) }),
+  };
   const memory = configureHindsight(
     source.ledger.database,
     development,
@@ -676,7 +680,7 @@ function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
       }
       const request = JSON.parse(String(init.body));
       calls.push(request);
-      return Response.json({ ...response, items: response.items.slice(0, request.limit) });
+      return hooks.reply(request.limit);
     },
   )!;
   return { memory, calls, response, hooks };
@@ -767,5 +771,143 @@ test("recall pages fit the escaped Brain fence, recheck access and remain local 
   active = false;
   expect(await read()).toMatchObject({ kind: "denied" });
   expect(calls).toEqual([{ query, limit: 40 }]);
+  await memory.close();
+});
+
+test("the recall tool explains how to continue a partial page", async () => {
+  using source = setup();
+  const { memory } = recallFixture(source, []);
+  const description = memory.bind(binding).tools[0]!.description;
+  expect(description).toMatch(/more.*true.*same query.*continuation/i);
+  await memory.close();
+});
+
+test("interleaved recall cursors advance independently and never replay", async () => {
+  using source = setup();
+  const { memory, calls, response } = recallFixture(source, []);
+  const bound = memory.bind(binding);
+  const read = async (term: string, continuation?: string) => {
+    const result = await bound.invoke("memory_recall", { query: term, continuation });
+    if (result.kind !== "recall") throw new Error("Missing independent page");
+    return result.value;
+  };
+  const begin = async (letter: string) => {
+    response.items = Array.from({ length: 3 }, (_, i) => ({
+      ...own,
+      text: letter.repeat(32767) + i,
+    }));
+    const first = await read(letter);
+    expect(first.page?.continuation).toBeString();
+    return first.page!.continuation!;
+  };
+  const a = await begin("A");
+  const b = await begin("B");
+  const second = await read("A", a);
+  expect(second.results[0]!.text.endsWith("A1")).toBe(true);
+  expect(await bound.invoke("memory_recall", { query: "A", continuation: a })).toMatchObject({
+    kind: "denied",
+  });
+  const other = await read("B", b);
+  expect(other.results[0]!.text.endsWith("B1")).toBe(true);
+  expect((await read("B", other.page!.continuation)).results[0]!.text.endsWith("B2")).toBe(true);
+  expect((await read("A", second.page!.continuation)).results[0]!.text.endsWith("A2")).toBe(true);
+  expect(calls).toHaveLength(2);
+  await memory.close();
+});
+
+test("a proven recall byte overflow permits one smaller scoped read with explicit truncation", async () => {
+  using source = setup();
+  const { memory, calls, hooks } = recallFixture(source, Array(40).fill('"'.repeat(32768)));
+  let identities = 0;
+  hooks.verify = () => {
+    identities++;
+  };
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  expect(calls).toEqual([
+    { query, limit: 40 },
+    { query, limit: expect.any(Number) },
+  ]);
+  expect((calls[1] as { limit: number }).limit).toBeLessThan(40);
+  expect(identities).toBe(2);
+  expect(result.kind).toBe("recall");
+  if (result.kind !== "recall") throw new Error("No smaller recall");
+  expect(result.value.page).toMatchObject({ partial: true, truncated: true, more: true });
+  await memory.close();
+});
+
+test.each(["stop", "changed grant", "second overflow", "malformed", "HTTP", "advertised size"])(
+  "bounded recall retry respects %s",
+  async (failure) => {
+    using source = setup();
+    const { memory, calls, hooks, response } = recallFixture(source, ["Synthetic"]);
+    const stop = new AbortController();
+    hooks.reply = () => {
+      if (failure === "malformed") return new Response("{");
+      if (failure === "HTTP") return new Response(null, { status: 413 });
+      if (failure === "advertised size")
+        return Response.json(response, { headers: { "content-length": String(3 * 1024 * 1024) } });
+      if (failure === "changed grant") hooks.bank = "other";
+      if (failure === "stop") stop.abort();
+      return new Response(new Uint8Array(2 * 1024 * 1024 + 1));
+    };
+    const result = await memory
+      .bind(binding)
+      .invoke("memory_recall", { query }, undefined, stop.signal);
+    expect(calls).toHaveLength(failure === "second overflow" ? 2 : 1);
+    expect(result.kind).toBe(
+      failure === "stop" ? "denied" : failure === "advertised size" ? "recall" : "unavailable",
+    );
+    await memory.close();
+  },
+);
+
+function envelope(body: string, metadata: Record<string, string>) {
+  const record = JSON.stringify({
+    system: "overseer",
+    original_id: "synthetic-internal",
+    session: "synthetic-session",
+    ...metadata,
+  });
+  return `SOURCE PROVENANCE\n${record}\nSynthetic byline.\nORIGINAL CONTENT\n${body}`;
+}
+
+test("a verbatim source part is still partial after the final local page and exposes no internal IDs", async () => {
+  using source = setup();
+  const body = "<".repeat(20_000) + " correction";
+  const { memory } = recallFixture(source, [
+    envelope(body, { turn_id: "synthetic-turn", part: "2", parts: "3", author: "bex" }),
+  ]);
+  const bound = memory.bind(binding);
+  let continuation: string | undefined;
+  let joined = "";
+  do {
+    const reply = await bound.invoke("memory_recall", { query, continuation });
+    if (reply.kind !== "recall") throw new Error("Missing page");
+    const result = reply.value.results[0]!;
+    expect(result).toMatchObject({ partial: true, part: 2, parts: 3, sourceRole: "user" });
+    expect(JSON.stringify(result).includes("synthetic-")).toBe(false);
+    expect(reply.value.page?.partial).toBe(true);
+    joined += result.text;
+    continuation = reply.value.page?.continuation;
+  } while (continuation);
+  expect(joined === body).toBe(true);
+  await memory.close();
+});
+
+test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
+  using source = setup();
+  const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";
+  const { memory, response } = recallFixture(source, [envelope(body, { owner: own.owner })]);
+  const bound = memory.bind(binding);
+  const result = await bound.invoke("memory_recall", { query });
+  expect(result).toMatchObject({ kind: "recall", value: { results: [{ text: body }] } });
+  response.items[0]!.text = envelope(body, { turn_id: "synthetic-turn", part: "9", parts: "2" });
+  const inconsistent = await bound.invoke("memory_recall", { query });
+  expect(inconsistent).toMatchObject({
+    kind: "recall",
+    value: { results: [{ text: body, partial: true }], page: { partial: true, more: false } },
+  });
+  response.items[0]!.owner = "kate";
+  expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
   await memory.close();
 });

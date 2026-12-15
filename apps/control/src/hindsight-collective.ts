@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { HindsightMemoryError, readBoundedText } from "./hindsight-memory-mcp.ts";
+import {
+  HindsightMemoryError,
+  HindsightReplyTooLarge,
+  readBoundedText,
+} from "./hindsight-memory-mcp.ts";
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
 
@@ -92,6 +96,43 @@ type Settings = NonNullable<ReturnType<typeof collectiveSettings>>;
 // retain operation so a partial acknowledgement cannot advance a second write.
 const captureBytes = 32_768;
 const recallLimit = 40; // Collective RecallBody.MAX_LIMIT. There is no upstream cursor.
+const recallBytes = 2 * 1024 * 1024;
+// JSON can expand a byte to a six-byte escape before evidence is added.
+const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
+
+// Verbatim claims can include Collective's store._envelope. Its byline and
+// record are untrusted presentation data, never evidence of authority.
+function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string) {
+  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return item;
+  const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
+  if (!header) throw unavailable();
+  let record: Record<string, unknown>;
+  try {
+    record = JSON.parse(header[1]!);
+  } catch {
+    throw unavailable();
+  }
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw unavailable();
+  const claim = { ...item, text: item.text.slice(header[0].length) };
+  const sourceRole =
+    record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
+  const attributed = sourceRole ? ({ ...claim, sourceRole } as const) : claim;
+  if (record.part === undefined && record.parts === undefined && record.turn_id === undefined)
+    return attributed;
+  const part = Number(record.part);
+  const parts = Number(record.parts);
+  // Ranking can omit sibling documents. Even the last part is not a whole turn.
+  return {
+    ...attributed,
+    partial: true,
+    ...(Number.isSafeInteger(part) &&
+      Number.isSafeInteger(parts) &&
+      part > 0 &&
+      part <= parts &&
+      String(part) === record.part &&
+      String(parts) === record.parts && { part, parts }),
+  };
+}
 
 function statements(content: string, turnBytes: number) {
   if (turnBytes <= captureBytes) return [{ text: content, offset: 0 }];
@@ -147,7 +188,7 @@ export class CollectiveMemory {
         throw unavailable();
       }
       // Native recalls include supporting evidence. Only claims and their validated scope reach Brain.
-      const limit = path === "/recall" ? 2 * 1024 * 1024 : 64 * 1024;
+      const limit = path === "/recall" ? recallBytes : 64 * 1024;
       return JSON.parse(await readBoundedText(response.body, limit)) as unknown;
     } catch (error) {
       if (error instanceof HindsightMemoryError) throw error;
@@ -194,19 +235,29 @@ export class CollectiveMemory {
       ...(cancelled ? [cancelled] : []),
     ]);
     const { private_only } = await this.#verify("companion", signal);
-    if (canDispatch && !canDispatch()) throw unavailable();
-    const result = recalled.safeParse(
-      await this.#request("companion", "/recall", signal, {
-        query: request.query,
-        limit: recallLimit,
-      }),
-    ).data;
+    const active = () => !signal.aborted && (!canDispatch || canDispatch());
+    const read = (limit: number) => {
+      if (!active()) throw unavailable();
+      return this.#request("companion", "/recall", signal, { query: request.query, limit });
+    };
+    let reply: unknown;
+    let reduced = false;
+    try {
+      reply = await read(recallLimit);
+    } catch (error) {
+      // Only a measured overflow on the read can retry, within the original deadline.
+      if (!(error instanceof HindsightReplyTooLarge) || !active()) throw error;
+      if ((await this.#verify("companion", signal)).private_only !== private_only)
+        throw unavailable();
+      reduced = true;
+      reply = await read(reducedRecallLimit);
+    }
+    const result = recalled.safeParse(reply).data;
     const { peer, bank } = this.settings;
     const allowed = new Set(["private:" + peer, "relationship:" + peer]);
     if (!private_only) allowed.add("shared");
     if (
-      signal.aborted ||
-      (canDispatch && !canDispatch()) ||
+      !active() ||
       !result ||
       result.bank_id !== bank ||
       result.viewer !== peer ||
@@ -221,8 +272,8 @@ export class CollectiveMemory {
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: result.items,
-      truncated: result.truncated ?? result.items.length >= recallLimit,
+      results: result.items.map((item) => displayClaim(item, peer)),
+      truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
       omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
       privateOnly: private_only,
     };

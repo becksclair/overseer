@@ -1,7 +1,16 @@
 import { CollectiveMemory } from "./hindsight-collective.ts";
 import type { HindsightMemory } from "./hindsight-memory.ts";
 
-type Claim = { text: string; context?: string; domain?: string; owner?: string | null };
+type Claim = {
+  text: string;
+  context?: string;
+  domain?: string;
+  owner?: string | null;
+  partial?: boolean;
+  part?: number;
+  parts?: number;
+  sourceRole?: "user" | "assistant";
+};
 type Snapshot = {
   results: Claim[];
   truncated?: boolean;
@@ -10,7 +19,6 @@ type Snapshot = {
 };
 type Cursor = {
   query: string;
-  continuation: string;
   snapshot: Snapshot;
   index: number;
   offset: number;
@@ -68,7 +76,7 @@ function fragment(claim: Claim, index: number, offset: number, budget: number) {
 /** A continuation is valid for one query on one live binding. Never persist its
  * response or re-run a ranked search to synthesize an unstable next page. */
 export class RecallPages {
-  #pending?: Cursor;
+  readonly #pending = new Map<string, Cursor>();
 
   constructor(private readonly memory: CollectiveMemory | HindsightMemory) {}
 
@@ -81,14 +89,15 @@ export class RecallPages {
     let index = 0;
     let offset = 0;
     if (continuation) {
-      const cursor = this.#pending;
-      if (cursor?.continuation !== continuation || cursor.query !== query) return;
+      const cursor = this.#pending.get(continuation);
+      if (!cursor || cursor.query !== query) return;
       if (
         this.memory instanceof CollectiveMemory &&
         (await this.memory.verifyContinuation(signal)) !== cursor.snapshot.privateOnly
       )
         return;
-      if (this.#pending !== cursor || !current()) return;
+      // Another call can consume this cursor while the grant check is in flight.
+      if (!current() || !this.#pending.delete(continuation)) return;
       ({ snapshot, index, offset } = cursor);
     } else {
       snapshot = await this.memory.recall({ query }, current, signal);
@@ -124,12 +133,11 @@ export class RecallPages {
     }
     const value: RecallPage = { source: "hindsight", trust: "untrusted", results };
     if (index < claims.length) {
-      this.#pending = { query, continuation: next, snapshot, index, offset };
+      this.#pending.set(next, { query, snapshot, index, offset });
       value.page = page;
     } else {
-      if (continuation) this.#pending = undefined;
-      if (continuation || truncated || omitted)
-        value.page = { partial: truncated || omitted > 0, more: false, truncated, omitted };
+      const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);
+      if (continuation || partial) value.page = { partial, more: false, truncated, omitted };
     }
     return value;
   }
