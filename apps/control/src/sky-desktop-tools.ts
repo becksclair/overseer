@@ -103,7 +103,11 @@ const schemas = {
       .min(1)
       .max(64)
       .regex(/\S/)
-      .describe('One key or chord, such as "Return", "Space", "Cmd+S" or "Shift+Tab".'),
+      .describe(
+        'One key, or a chord joined by +, such as "Return", "Space", "Cmd+S" or "Shift+Tab". ' +
+          "Modifiers are Cmd, Option, Ctrl and Shift. Arrows are Up, Down, Left and Right. " +
+          "Backspace is the key a Mac labels delete. Delete removes what follows the cursor.",
+      ),
     times: z.int().min(1).max(20).optional(),
   }),
   desktop_type_text: z.strictObject({ observation, text: z.string().min(1).max(4000) }),

@@ -144,7 +144,9 @@ const reasons: Record<string, string> = {
   UnknownElement: "The observation has no such element.",
   ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
   PointOutsideImage: "The point lies outside the observed image.",
-  ActionRequiresPhysicalInput: "A dialog blocks this control. Observe and answer the dialog first.",
+  ActionRequiresPhysicalInput:
+    "A dialog or another window is in the way, or this window could not come to the front. " +
+    "Observe it, and answer any dialog first.",
   ActionUnsupportedForEnvironment: "This element does not offer that operation.",
   PermissionRequired: "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
@@ -152,6 +154,12 @@ const reasons: Record<string, string> = {
   InvalidRequest: "The desktop service does not accept this input.",
 };
 const unavailable = "The desktop service could not do this.";
+const badKey =
+  "The desktop service does not know this key or chord. Join key names with +, with at most one " +
+  "key that is not a modifier.";
+const quietKey =
+  "Every key was delivered, and no visible change followed. Some shortcuts never show one, and " +
+  "others take longer. Observe again before repeating it.";
 
 /**
  * Native desktop Computer Use through the installed sky-cua service, or nothing when it is not
@@ -274,7 +282,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       keep({ ...base, id: before.id });
-      return refused(outcome.code);
+      const unknownKey = call.name === "desktop_press_key" && outcome.code === "InvalidRequest";
+      return refused(outcome.code, unknownKey ? { reason: badKey } : {});
     }
 
     const judged = await judge(call, before, completed, live);
@@ -283,12 +292,15 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       keep(undefined);
       return cancelled(true);
     }
+    const quiet =
+      call.name === "desktop_press_key" && judged.effect === "unchanged" && !judged.windows;
     return {
       kind: "action" as const,
       action: call.name,
       completed,
       ...judged,
       ...("code" in outcome && { code: outcome.code }),
+      ...(quiet && { note: quietKey }),
       ...("codes" in outcome &&
         outcome.codes.includes("ScrollBoundaryReached") && {
           note: "This area cannot scroll further in that direction.",
@@ -306,10 +318,13 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const knownBefore = known;
     let last = await readBack(before.window, live);
     let proof = last.observed && prove(call, before.shot, last.observed.shot);
+    // A new title means the window now shows something else, which may not have drawn yet.
     if (
       last.observed &&
       !proof &&
-      (wantsProof(call) || sameScreen(before.shot, last.observed.shot))
+      (wantsProof(call) ||
+        last.observed.shot.title !== before.shot.title ||
+        sameScreen(before.shot, last.observed.shot))
     ) {
       await Bun.sleep(SETTLE_AGAIN_MS);
       if (isLive(live)) {
@@ -482,7 +497,9 @@ function cancelled(dispatched: boolean) {
 
 function refused(
   code: string,
-  extra: Pick<Extract<SkyDesktopResult, { kind: "refused" }>, "observation" | "windows"> = {},
+  extra: Partial<
+    Pick<Extract<SkyDesktopResult, { kind: "refused" }>, "reason" | "observation" | "windows">
+  > = {},
 ) {
   return { kind: "refused" as const, code, reason: reasons[code] ?? unavailable, ...extra };
 }

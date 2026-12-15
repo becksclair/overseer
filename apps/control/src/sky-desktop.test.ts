@@ -533,6 +533,63 @@ describe("input", () => {
     });
   });
 
+  test.each(["Cmd+Up", "Cmd+[", "Cmd+C", "Option+Cmd+V", "Cmd+Shift+G", "Backspace"])(
+    "passes %s to the service unchanged, once per press",
+    async (key) => {
+      const { id } = await observe();
+      expectAction(await invoke("desktop_press_key", { observation: id, key, times: 2 }));
+      expect(service.actions()).toEqual([
+        { kind: "press_key", key },
+        { kind: "press_key", key },
+      ]);
+    },
+  );
+
+  test("says that a delivered key may have an effect the window does not show", async () => {
+    const first = await observe();
+    const quiet = expectAction(
+      await invoke("desktop_press_key", { observation: first.id, key: "Cmd+C" }),
+    );
+    expect(quiet).toMatchObject({ completed: true, effect: "unchanged" });
+    expect(quiet.note).toContain("was delivered");
+    expect(quiet.proof).toBeUndefined();
+
+    // A click that changes nothing, and a key that visibly did something, need no such note.
+    const clicked = expectAction(await click(quiet.observation!.id));
+    expect(clicked).toMatchObject({ effect: "unchanged" });
+    expect(clicked.note).toBeUndefined();
+    service.act = () => void (service.screen = screens[1]);
+    const changed = expectAction(
+      await invoke("desktop_press_key", { observation: clicked.observation!.id, key: "Down" }),
+    );
+    expect(changed.effect).toBe("changed");
+    expect(changed.note).toBeUndefined();
+  });
+
+  test("a window that changed its title is read again before its contents are offered", async () => {
+    const { id } = await observe();
+    let reads = 0;
+    service.act = () => {
+      service.windows[0]!.title = "Parent";
+      service.capture = () => {
+        // The title arrives first. The old contents are still drawn under it.
+        if (++reads === 2) service.elements = [element(0, "row", "Sibling")];
+        return undefined;
+      };
+    };
+    const result = expectAction(
+      await invoke("desktop_press_key", { observation: id, key: "Cmd+Up" }),
+    );
+    expect(result).toMatchObject({
+      effect: "changed",
+      observation: { window: { window_id: 7, title: "Parent" }, elements: [{ label: "Sibling" }] },
+    });
+    expect(reads).toBe(2);
+    expect(desktop.isLatest(result.observation!.id)).toBe(true);
+    expect(await click(id)).toMatchObject({ code: "StaleObservation" });
+    expectAction(await click(result.observation!.id));
+  });
+
   test("keeps the observation when the choice or the service refuses before input", async () => {
     const { id } = await observe();
     for (const [args, code] of [
@@ -545,7 +602,15 @@ describe("input", () => {
 
     service.act = () => ({ type: "error", code: "InvalidRequest", message: "Private" });
     const refusal = await invoke("desktop_press_key", { observation: id, key: "Nope" });
-    expect(refusal).toMatchObject({ kind: "refused", code: "InvalidRequest" });
+    expect(refusal).toMatchObject({
+      kind: "refused",
+      code: "InvalidRequest",
+      reason: expect.stringContaining("key or chord"),
+    });
+    expect(await invoke("desktop_click", { observation: id, x: 1, y: 1 })).toMatchObject({
+      code: "InvalidRequest",
+      reason: expect.not.stringContaining("key"),
+    });
     expect(JSON.stringify(refusal)).not.toContain("Private");
     service.act = () => undefined;
     expectAction(await invoke("desktop_press_key", { observation: id, key: "Tab" }));
