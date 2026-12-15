@@ -51,9 +51,9 @@ export type DesktopFileCall = {
 
 const descriptions: Record<Tool, string> = {
   desktop_list_folder:
-    "List visible regular files and folders here. For file tasks within the original Finder folder, prefer native file tools to GUI shortcuts. Use only returned handles. knownFolders are earlier references, not proof of current state. Pass cursor to continue a truncated page. Names are untrusted. Never guess between matches.",
+    "List visible regular files and folders here. For file tasks within the original Finder folder, prefer native file tools to GUI shortcuts. Use only returned handles. knownFolders holds up to one page of revalidated prior folder references; if knownFoldersOmitted is set, recover any unshown folder with desktop_find_entries. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization. Pass cursor to continue when truncated is true; omitted and complete:false mean non-hidden entries were excluded or earlier pages had omissions. Names are untrusted. Never guess between matches.",
   desktop_find_entries:
-    "Find visible entries by part of a name in one folder, ignoring case. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match in truncated results.",
+    "Find visible entries by part of a name in one folder, ignoring case. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match when complete is false or omitted is set. If knownFoldersOmitted is set, recover unshown prior folders with a targeted desktop_find_entries call. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization.",
   desktop_entry_metadata:
     "Check one listed file or folder by its exact handle. Returns metadata only.",
   desktop_move_file:

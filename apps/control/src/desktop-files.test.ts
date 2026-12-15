@@ -1089,26 +1089,116 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       expect(findNormal.omitted).toBeUndefined();
       expect(findNormal.complete).toBe(true);
 
-      // Pagination across omitted entries never double-counts or loses entries.
+      // Pagination carries cumulative omissions through cursor and never reports complete: true.
       for (let i = 1; i <= 80; i++) {
         writeFileSync(join(f.root, `z-item-${String(i).padStart(3, "0")}.txt`), "");
       }
       const allNames: string[] = [];
-      let totalOmitted = 0;
+      let lastPage: ReturnType<typeof entries> | undefined;
       let cursor: string | undefined;
       for (;;) {
         const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
         allNames.push(...page.entries.map((e) => e.name));
-        totalOmitted += page.omitted ?? 0;
+        lastPage = page;
         if (!page.truncated) break;
         cursor = page.cursor;
       }
       expect(new Set(allNames).size).toBe(84);
       expect(allNames).toHaveLength(84);
-      expect(totalOmitted).toBe(5);
+      expect(lastPage!.omitted).toBe(5);
+      expect(lastPage!.complete).toBe(false);
     } finally {
       libc.symbols.chflags(Buffer.from(hiddenByFlag + "\0"), 0);
       libc.close();
     }
+  });
+
+  test("one exact hit on the last page does not select a source from a broader search", async () => {
+    using f = fixture();
+    const folder = handle(await f.invoke(list), "Ready");
+    const name = "draft.txt";
+    const dir = join(f.root, "Ready");
+    writeFileSync(join(dir, name), "exact");
+    for (let i = 0; i < 64; i++) writeFileSync(join(dir, `copy-${i}-${name}`), "other");
+
+    const first = entries(await f.invoke(find, { folder, name }));
+    expect(first.truncated).toBe(true);
+    const last = entries(await f.invoke(find, { folder, name, cursor: first.cursor }));
+    expect(last.entries.map((entry) => entry.name)).toEqual([name]);
+    expect(last.truncated).toBe(false);
+    const destination = entries(await f.invoke(find, { name: "Archive" }));
+    expect(destination.knownSource).toBeUndefined();
+  });
+
+  test("page 1 omission stays carried onto a clean final page and never claims complete", async () => {
+    using f = fixture();
+    const ready = handle(await f.invoke(list), "Ready");
+    symlinkSync(f.outside, join(f.root, "Ready", "a-only-on-page-1"));
+    for (let i = 1; i <= 80; i++) {
+      writeFileSync(join(f.root, "Ready", `item-${String(i).padStart(3, "0")}.txt`), "");
+    }
+
+    const page1 = entries(await f.invoke(list, { folder: ready }));
+    expect(page1.entries).toHaveLength(64);
+    expect(page1.truncated).toBe(true);
+    expect(page1.omitted).toBe(1);
+    expect(page1.complete).toBe(false);
+    expect(page1.cursor).toBeTruthy();
+
+    // Page 2 has zero new omissions on disk, yet carries page 1's omission and stays incomplete.
+    const page2 = entries(await f.invoke(list, { folder: ready, cursor: page1.cursor }));
+    expect(page2.entries).toHaveLength(16);
+    expect(page2.truncated).toBe(false);
+    expect(page2.cursor).toBeUndefined();
+    expect(page2.omitted).toBe(1);
+    expect(page2.complete).toBe(false);
+
+    // Retrying page 2 with the same cursor is idempotent and does not double-count omissions.
+    const retry = entries(await f.invoke(list, { folder: ready, cursor: page1.cursor }));
+    expect(retry.omitted).toBe(1);
+    expect(retry.complete).toBe(false);
+  });
+
+  test("900 folder pages cap knownFolders, keep focused destination, and recover via find", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 900; i++) {
+      mkdirSync(join(f.root, `dir-${String(i).padStart(3, "0")}`));
+    }
+
+    // Explicitly search and focus Ready before paging through all 900 subfolders.
+    const readyFind = entries(await f.invoke(find, { name: "Ready" }));
+    const readyHandle = handle(readyFind, "Ready");
+
+    const seen = new Set<string>();
+    let lastPage: ReturnType<typeof entries> | undefined;
+    let cursor: string | undefined;
+    for (;;) {
+      const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+      expect(page.knownFolders?.length ?? 0).toBeLessThanOrEqual(64);
+      for (const item of page.entries) seen.add(item.name);
+      lastPage = page;
+      if (!page.truncated) break;
+      cursor = page.cursor;
+    }
+
+    expect(seen.size).toBe(904);
+    expect(lastPage!.truncated).toBe(false);
+    expect(lastPage!.complete).toBe(true);
+    expect(lastPage!.knownFolders).toHaveLength(64);
+    expect(lastPage!.knownFoldersOmitted).toBeGreaterThan(800);
+    // Earlier focused destination Ready survived all 15 pages inside capped knownFolders.
+    expect(lastPage!.knownFolders!.some((item) => item.handle === readyHandle)).toBe(true);
+    // An omitted earlier folder can be recovered directly via exact scoped lookup.
+    const recovered = entries(await f.invoke(find, { name: "dir-001" }));
+    expect(recovered.entries.map((e) => e.name)).toEqual(["dir-001"]);
+
+    // Later ambiguous file search clears prior knownSource so it is never offered as a choice.
+    const exactAlpha = entries(await f.invoke(find, { name: "alpha.txt" }));
+    expect(exactAlpha.entries.map((e) => e.name)).toEqual(["alpha.txt"]);
+    const ambiguous = entries(await f.invoke(find, { name: "alpha" }));
+    expect(ambiguous.entries).toHaveLength(2);
+    expect(ambiguous.knownSource).toBeUndefined();
+    const afterAmbiguous = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterAmbiguous.knownSource).toBeUndefined();
   });
 });

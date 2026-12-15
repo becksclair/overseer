@@ -13,7 +13,12 @@ export { desktopFileTools, isDesktopFileRead };
 
 type Entry = { handle: string; name: string; type: "file" | "folder" };
 type Target = { entry: Entry; identity: FileIdentity; relative: string; parent?: Target };
-type Cursor = { folder: Target; query: string | undefined; afterName: string };
+type Cursor = {
+  folder: Target;
+  query: string | undefined;
+  afterName: string;
+  priorOmitted: number;
+};
 type Action = Extract<DesktopFileCall, { args: { source: string } }>;
 type Grant = Required<Live> & { toolCallId: string };
 
@@ -41,6 +46,7 @@ export type DesktopFilesResult =
       folder: string;
       entries: Entry[];
       knownFolders?: (Entry & { parent: string })[];
+      knownFoldersOmitted?: number;
       knownSource?: Entry & { parent: string };
       truncated: boolean;
       cursor?: string;
@@ -140,6 +146,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
   const ended = new AbortController();
   const handles = new Map<string, Target>();
   const byIdentity = new Map<string, Target>();
+  const focusedFolders = new Set<string>();
   const cursors = new Map<string, Cursor>();
   const attempts = new Set<string>();
   let lastCheckedFile: Target | undefined;
@@ -158,8 +165,21 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       touch(current);
   }
 
+  function focusFolder(target: Target) {
+    if (!target.parent || target.identity.type !== "folder") return;
+    if (handles.get(target.entry.handle) !== target) return;
+    focusedFolders.delete(target.entry.handle);
+    focusedFolders.add(target.entry.handle);
+    while (focusedFolders.size > PAGE_SIZE) {
+      const oldest = focusedFolders.values().next().value;
+      if (oldest === undefined) break;
+      focusedFolders.delete(oldest);
+    }
+  }
+
   function drop(target: Target) {
     handles.delete(target.entry.handle);
+    focusedFolders.delete(target.entry.handle);
     const key = identityKey(target.identity, target.parent);
     if (byIdentity.get(key) === target) byIdentity.delete(key);
     if (lastCheckedFile === target) lastCheckedFile = undefined;
@@ -229,12 +249,18 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     return handles.size + needed <= MAX_HANDLES;
   }
 
-  function issueCursor(folder: Target, query: string | undefined, afterName: string): string {
+  function issueCursor(
+    folder: Target,
+    query: string | undefined,
+    afterName: string,
+    priorOmitted: number,
+  ): string {
     for (const [token, existing] of cursors) {
       if (
         existing.folder === folder &&
         existing.query === query &&
-        existing.afterName === afterName
+        existing.afterName === afterName &&
+        existing.priorOmitted === priorOmitted
       ) {
         cursors.delete(token);
         cursors.set(token, existing);
@@ -242,7 +268,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       }
     }
     const token = randomUUID();
-    cursors.set(token, { folder, query, afterName });
+    cursors.set(token, { folder, query, afterName, priorOmitted });
     while (cursors.size > MAX_CURSORS) {
       const oldest = cursors.keys().next().value;
       if (oldest === undefined) break;
@@ -263,6 +289,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     folder: Target,
     query: string | undefined,
     afterName: string | undefined,
+    priorOmitted: number,
     dispatchable: () => boolean,
     live: () => boolean,
   ): Promise<DesktopFilesResult> {
@@ -271,7 +298,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     let floor = afterName;
     let totalScanned = 0;
     let inspected = 0;
-    let omitted = 0;
+    let pageOmitted = 0;
     let lastVisitedName: string | undefined;
     let truncated = false;
 
@@ -311,7 +338,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
           continue;
         }
         if (item === "omitted" || item.dev !== pinned.dev || item.name !== name) {
-          omitted++;
+          pageOmitted++;
           lastVisitedName = name;
           continue;
         }
@@ -337,6 +364,11 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     const keep = new Set<string>([root.entry.handle]);
     protectChain(folder, keep);
     for (const saved of cursors.values()) protectChain(saved.folder, keep);
+    for (const focused of focusedFolders) {
+      const target = handles.get(focused);
+      if (target) protectChain(target, keep);
+      else focusedFolders.delete(focused);
+    }
     if (lastCheckedFile && handles.get(lastCheckedFile.entry.handle) === lastCheckedFile) {
       protectChain(lastCheckedFile, keep);
     }
@@ -348,41 +380,111 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
     }
     if (!evict(needed, keep)) return refused("FileLimit");
     touchChain(folder);
+    focusFolder(folder);
     const issuedTargets = found.map((item) => issue(item, folder));
     const entries = issuedTargets.map((target) => target.entry);
-    const complete = !truncated && omitted === 0;
+    const totalOmitted = priorOmitted + pageOmitted;
+    const complete = !truncated && totalOmitted === 0;
     const nextCursor =
       truncated && lastVisitedName !== undefined
-        ? issueCursor(folder, query, lastVisitedName)
+        ? issueCursor(folder, query, lastVisitedName, totalOmitted)
         : undefined;
 
     // Track an unambiguous exact-filename file match for inverse-order flows (file first,
-    // then directory search). Never infer a source from substring matches or partial results.
-    const singleTarget = issuedTargets.length === 1 ? issuedTargets[0] : undefined;
-    if (
-      query !== undefined &&
-      complete &&
-      singleTarget?.identity.type === "file" &&
-      fold(singleTarget.identity.name) === query
-    ) {
-      lastCheckedFile = singleTarget;
+    // then directory search). Never infer a source from substring, ambiguous, or partial lookups.
+    const fileTargets = issuedTargets.filter((target) => target.identity.type === "file");
+    const singleFile = issuedTargets.length === 1 ? fileTargets[0] : undefined;
+    if (query !== undefined) {
+      // Even a final page with one exact match can follow other matches on earlier pages.
+      if (
+        afterName === undefined &&
+        complete &&
+        singleFile &&
+        fold(singleFile.identity.name) === query
+      ) {
+        lastCheckedFile = singleFile;
+      } else if (fileTargets.length > 0 || totalOmitted > 0) {
+        lastCheckedFile = undefined;
+      }
+      const singleFolder =
+        issuedTargets.length === 1 && issuedTargets[0]?.identity.type === "folder"
+          ? issuedTargets[0]
+          : undefined;
+      if (singleFolder) {
+        focusFolder(singleFolder);
+      } else {
+        for (const target of issuedTargets) {
+          if (target.identity.type === "folder" && fold(target.identity.name) === query)
+            focusFolder(target);
+        }
+      }
     }
 
-    // The operator retains no raw old tool results. Reissue previously discovered directory
-    // references not already in current entries, never paths or file contents.
+    // Reissue up to one page of freshly revalidated prior folder references, ordered by utility:
+    // direct ancestors, explicitly used/searched folders (MRU), then remaining live folders (MRU).
     const currentHandles = new Set(entries.map((entry) => entry.handle));
     const currentRelatives = new Set(issuedTargets.map((target) => target.relative));
-    const known = new Map<string, Entry & { parent: string }>();
+    const latestByRelative = new Map<string, Target>();
     for (const target of handles.values()) {
+      if (target.parent && target.identity.type === "folder") {
+        latestByRelative.set(target.relative, target);
+      }
+    }
+
+    const candidates: Target[] = [];
+    const seenHandles = new Set<string>();
+    const consider = (target: Target | undefined) => {
       if (
-        target.parent &&
-        target.identity.type === "folder" &&
-        !currentHandles.has(target.entry.handle) &&
-        !currentRelatives.has(target.relative) &&
-        handles.get(target.parent.entry.handle) === target.parent &&
-        refresh(target)
-      ) {
-        known.set(target.relative, { ...target.entry, parent: target.parent.entry.handle });
+        !target ||
+        !target.parent ||
+        target.identity.type !== "folder" ||
+        handles.get(target.entry.handle) !== target ||
+        handles.get(target.parent.entry.handle) !== target.parent ||
+        latestByRelative.get(target.relative) !== target ||
+        currentHandles.has(target.entry.handle) ||
+        currentRelatives.has(target.relative) ||
+        seenHandles.has(target.entry.handle)
+      )
+        return;
+      seenHandles.add(target.entry.handle);
+      candidates.push(target);
+    };
+
+    for (let current: Target | undefined = folder; current; current = current.parent)
+      consider(current);
+    for (
+      let current: Target | undefined = lastCheckedFile?.parent;
+      current;
+      current = current.parent
+    )
+      consider(current);
+    const focusedList = [...focusedFolders];
+    for (let i = focusedList.length - 1; i >= 0; i--) {
+      consider(handles.get(focusedList[i]!));
+    }
+    const allTargets = [...handles.values()];
+    for (let i = allTargets.length - 1; i >= 0; i--) {
+      consider(allTargets[i]);
+    }
+
+    const known: (Entry & { parent: string })[] = [];
+    let knownChecked = 0;
+    let knownFoldersOmitted = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      if (known.length >= PAGE_SIZE) {
+        knownFoldersOmitted = candidates.length - i;
+        break;
+      }
+      if (++knownChecked % 16 === 0) {
+        await setImmediate();
+        if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+        if (!refresh(folder)) return refused("StaleEntry");
+      }
+      const candidate = candidates[i]!;
+      if (candidate.parent && refresh(candidate)) {
+        known.push({ ...candidate.entry, parent: candidate.parent.entry.handle });
+      } else {
+        focusedFolders.delete(candidate.entry.handle);
       }
     }
 
@@ -404,14 +506,15 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
 
     return {
       kind: "entries",
-      ...(known.size > 0 && { knownFolders: [...known.values()] }),
+      ...(known.length > 0 && { knownFolders: known }),
+      ...(knownFoldersOmitted > 0 && { knownFoldersOmitted }),
       ...(knownSource && { knownSource }),
       root: root.entry,
       folder: folder.entry.handle,
       entries,
       truncated,
       ...(nextCursor && { cursor: nextCursor }),
-      ...(omitted > 0 && { omitted }),
+      ...(totalOmitted > 0 && { omitted: totalOmitted }),
       complete,
     };
   }
@@ -495,6 +598,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
           live()
         ) {
           touchChain(target);
+          focusFolder(target);
           return {
             kind: "action",
             action: call.name,
@@ -545,6 +649,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
         if (!target || !info) return refused("StaleEntry");
         touchChain(target);
         if (target.identity.type === "file") lastCheckedFile = target;
+        else focusFolder(target);
         return {
           kind: "metadata",
           entry: {
@@ -570,7 +675,14 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
         cursors.delete(cursorToken);
         cursors.set(cursorToken, savedCursor);
       }
-      return await discover(folder, query, savedCursor?.afterName, dispatchable, live);
+      return await discover(
+        folder,
+        query,
+        savedCursor?.afterName,
+        savedCursor?.priorOmitted ?? 0,
+        dispatchable,
+        live,
+      );
     } catch {
       return live() ? refused("FileUnavailable") : cancelled();
     }
@@ -600,6 +712,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity): DesktopFiles {
       if (ended.signal.aborted) return;
       ended.abort();
       lastCheckedFile = undefined;
+      focusedFolders.clear();
       handles.clear();
       byIdentity.clear();
       cursors.clear();
