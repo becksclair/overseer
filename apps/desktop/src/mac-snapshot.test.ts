@@ -466,6 +466,14 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
 
     // Unavailable / malformed / non-darwin / missing-helper all fail closed.
     expect(
+      await listEligibleMacWindows({
+        bundleRoot: "/fake",
+        platform: "darwin",
+        resolveHelper: () => "/fake/overseer-snapshot",
+        execHelper: async () => ({ error: new Error("timed out"), stdout: helperJson }),
+      }),
+    ).toMatchObject({ status: "unavailable", reason: "helper_error" });
+    expect(
       parseMacWindowListOutput(
         JSON.stringify({
           status: "unavailable",

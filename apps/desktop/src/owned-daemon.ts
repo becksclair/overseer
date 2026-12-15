@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -6,6 +7,8 @@ import { DEFAULT_CONTROL_URL, resolveDesktopControlRoute } from "./control-routi
 
 export type OwnedDaemon = {
   ready: Promise<number>;
+  /** Shared with this child only. Never sent to a renderer, a remote service or a token file. */
+  desktopInstance: string;
   stop(): Promise<void>;
 };
 
@@ -28,7 +31,8 @@ export function startOwnedDaemon({
   environment: NodeJS.ProcessEnv;
   onUnexpectedExit(message: string): void;
 }): OwnedDaemon {
-  const env = { ...environment };
+  const desktopInstance = randomUUID();
+  const env: NodeJS.ProcessEnv = { ...environment, OVERSEER_DESKTOP_INSTANCE: desktopInstance };
   if (env.OVERSEER_CONTROL_URL) {
     const { url } = resolveDesktopControlRoute(env, () => undefined);
     env.OVERSEER_PORT = new URL(url).port || "80";
@@ -99,6 +103,7 @@ export function startOwnedDaemon({
   });
   return {
     ready,
+    desktopInstance,
     stop() {
       if (!stopping) {
         stopping = true;

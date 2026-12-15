@@ -513,19 +513,17 @@ test("a sweep leaves a capture in progress alone", async () => {
 });
 
 test("a sweep looks again for copies that were too recent", async () => {
+  const recent = leftBehind(`overseer-${randomUUID()}-${randomUUID()}.webp`, 210_000);
   jest.useFakeTimers();
   try {
-    const recent = leftBehind(`overseer-${randomUUID()}-${randomUUID()}.webp`, 0);
+    jest.setSystemTime(Date.now() - 210_000);
     await sweepSkyCuaObservations();
     expect(existsSync(recent)).toBe(true);
-
     jest.advanceTimersByTime(210_000);
-    for (let turn = 0; turn < 1_000 && existsSync(recent); turn++)
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(existsSync(recent)).toBe(false);
   } finally {
     jest.useRealTimers();
   }
+  await until(() => !existsSync(recent));
 });
 
 test("a sweep accepts a missing folder and refuses an unsafe one", async () => {

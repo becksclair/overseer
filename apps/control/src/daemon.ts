@@ -33,6 +33,8 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { macWindowObservation } from "./mac-window-observation.ts";
+import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
 import { createGeminiEphemeralTokenIssuer } from "./gemini-ephemeral-token.ts";
 import { controlListener, StartupError } from "./daemon-config.ts";
@@ -109,6 +111,8 @@ export async function runDaemon(args: string[]): Promise<void> {
     return;
   }
   const desktopOwned = args.length === 1 && args[0] === "--desktop-owned";
+  const desktopInstance = process.env.OVERSEER_DESKTOP_INSTANCE;
+  delete process.env.OVERSEER_DESKTOP_INSTANCE;
   const signIn = args.length === 1 && args[0] === "--t3-sign-in";
   let close: (() => Promise<void>) | undefined;
   let stopping = false;
@@ -155,6 +159,7 @@ export async function runDaemon(args: string[]): Promise<void> {
       listener,
       enrollmentQr,
       desktopOwned && process.platform === "darwin",
+      desktopInstance,
     );
   } catch (error) {
     listener.stop(true);
@@ -166,6 +171,7 @@ async function startDaemon(
   listener: ReturnType<typeof reserveControlListener>,
   enrollmentQr: ReturnType<typeof parseEnrollmentQrArgs>,
   macAppOwned: boolean,
+  desktopInstance?: string,
 ) {
   const selection = process.env.OVERSEER_BRAIN_RULE;
   let brainRule: string | undefined;
@@ -508,7 +514,13 @@ async function startDaemon(
     model: process.env.OVERSEER_VISION_MODEL,
     onError: (error) => console.error("Vision lane request failed", errorMessage(error)),
   });
+  const localDesktop = macAppOwned && desktopInstance && hostname === "127.0.0.1";
+  if (localDesktop)
+    void sweepSkyCuaObservations().catch(() => {
+      console.error("Could not clean up expired window observations");
+    });
   const runtime = await createOperatorRuntime({
+    captureWindow: localDesktop && brain.foreground ? macWindowObservation(process.env) : undefined,
     operators,
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
@@ -544,7 +556,11 @@ async function startDaemon(
       ? fcmHandoffPush(process.env.OVERSEER_FCM_PROJECT_ID)
       : undefined,
     authenticate: (request): boolean | AuthPrincipal => {
-      if (bearerMatches(request, token)) return { kind: "admin" };
+      if (bearerMatches(request, token)) {
+        if (localDesktop && request.headers.get("X-Overseer-Desktop-Instance") === desktopInstance)
+          return { kind: "admin", ownedDesktop: true };
+        return { kind: "admin" };
+      }
       const supplied = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
       const device = ledger.authenticateAndroidDevice(supplied);
       return device ? { kind: "device", deviceId: device.deviceId } : false;

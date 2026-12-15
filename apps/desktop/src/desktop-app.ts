@@ -2789,12 +2789,13 @@ lookDialog.addEventListener("cancel", (event) => {
   lookPicker.cancel();
 });
 lookDialog.addEventListener("close", () => {
-  if (lookPicker.isOpen()) lookPicker.cancel();
+  // A queued close event can outlive Escape and arrive after the next /look has opened.
+  if (!lookDialog.open) lookPicker.cancel();
 });
 lookCancel.addEventListener("click", lookPicker.cancel);
 lookRefresh.addEventListener("click", () => void lookPicker.refresh());
 lookConfirm.addEventListener("click", () => {
-  lookPicker.confirm();
+  void lookPicker.confirm();
 });
 
 async function submitComposer(instruction: string, attachmentIds: string[]) {

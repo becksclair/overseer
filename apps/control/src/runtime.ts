@@ -35,6 +35,7 @@ import type {
   OperatorTarget,
 } from "@overseer/operator-contract";
 import {
+  FIREWORKS_BRAIN_MODEL,
   operatorTargetSchema,
   idleAbortEventId,
   modelChoice,
@@ -47,6 +48,8 @@ import {
   spokenRichReply,
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
+import { FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
 import { latestSessionOwner, latestSessionOwnerEventId } from "./ledger-projections.ts";
@@ -485,7 +488,7 @@ function taskAccepted(
   return {
     eventId: `accepted:${command.commandId}`,
     source: "operator",
-    ingestionPolicy: "eligible",
+    ingestionPolicy: command.payload.windowLookup ? "exclude" : "eligible",
     taskId: taskId(command),
     type: "TaskAccepted",
     payload: {
@@ -619,8 +622,35 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
-const CONTACT_UNAVAILABLE = "Contact lookup is unavailable.";
-const DRIVE_UNAVAILABLE = "Drive lookup is unavailable.";
+const desktopLookups = {
+  contact: { name: googleContactsReadToolName, error: "Contact lookup is unavailable." },
+  drive: { name: googleDriveReadToolName, error: "Drive lookup is unavailable." },
+  window: {
+    name: skyCuaObserveToolName,
+    error: "Window observation requires Fireworks Brain on high and a fresh selection.",
+  },
+};
+
+function desktopLookup(
+  command: Extract<CommandEnvelope, { type: "TaskSteer" }>,
+  scope: DaemonToolScope,
+): DesktopLookup | undefined {
+  const { windowLookup, driveLookup, contactNamePrefix } = command.payload;
+  if (windowLookup) return selectWindow(scope, windowLookup, command.createdAt);
+  if (driveLookup) return { kind: "drive" };
+  if (contactNamePrefix !== undefined) return { kind: "contact", prefix: contactNamePrefix };
+}
+
+function allowsWindowObservation(target: OperatorTarget) {
+  return (
+    driverOf(target) === "brain" &&
+    target.model.instanceId === FIREWORKS_PROVIDER &&
+    target.model.model === FIREWORKS_BRAIN_MODEL &&
+    target.model.options.length === 1 &&
+    target.model.options[0]?.id === "reasoningEffort" &&
+    target.model.options[0].value === "high"
+  );
+}
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
 /** The suffixes of the IDs the runtime derives from a task's: its send-backs and their aborts. */
@@ -638,7 +668,7 @@ const closingError = () =>
 function safeFailure(result: Exclude<OperatorResult, { kind: "accepted" }>): string {
   if (result.kind === "indeterminate")
     return "Operator dispatch is indeterminate and requires reconciliation";
-  if (result.reason === CONTACT_UNAVAILABLE || result.reason === DRIVE_UNAVAILABLE)
+  if (Object.values(desktopLookups).some(({ error }) => result.reason === error))
     return result.reason;
   return result.reason === NOT_SENT.reason
     ? "The operator could not be reached, so nothing was sent"
@@ -1356,7 +1386,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     event: EventDraft,
     terminalState?: Extract<TaskDispatchState, "completed" | "failed" | "cancelled">,
   ) => {
-    const committed = ledger.appendTaskEvent(task.commandId, event, terminalState, service.publish);
+    const committed = ledger.appendTaskEvent(
+      task.commandId,
+      task.requiredLookup === "window" ? { ...event, ingestionPolicy: "exclude" } : event,
+      terminalState,
+      service.publish,
+    );
     if (terminalState) {
       void deliverTerminalCallback(committed);
       // The operator is free once the caller has let go of the task.
@@ -1925,9 +1960,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       result = { kind: "rejected", commandId: claimed.commandId, reason: SHARED_ID };
     // A restart loses the one-use selection. A stored prompt never authorizes another lookup.
     const lookup = claimed.requiredLookup;
-    const lookupFailure = lookup === "drive" ? DRIVE_UNAVAILABLE : CONTACT_UNAVAILABLE;
     if (!result && lookup && lookup !== foregroundTools?.lookup?.kind)
-      result = { kind: "rejected", commandId: claimed.commandId, reason: lookupFailure };
+      result = {
+        kind: "rejected",
+        commandId: claimed.commandId,
+        reason: desktopLookups[lookup].error,
+      };
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
       try {
@@ -1942,6 +1980,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let accepted = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
+      if (operator && lookup === "window" && !allowsWindowObservation(operator.target))
+        result = {
+          kind: "rejected",
+          commandId: claimed.commandId,
+          reason: desktopLookups.window.error,
+        };
       // Only her own typed words choose: not a held, recovered, voice or read-only send, and not
       // one carrying attachments, a transcript tail or text other than what she submitted.
       if (
@@ -1999,18 +2043,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 callWeather,
                 foregroundTools.lookup,
               );
-            if (
-              lookup &&
-              !tools?.tools.some(
-                (tool) =>
-                  tool.name ===
-                  (lookup === "drive" ? googleDriveReadToolName : googleContactsReadToolName),
-              )
-            ) {
+            if (lookup && !tools?.tools.some((tool) => tool.name === desktopLookups[lookup].name)) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
-                reason: lookupFailure,
+                reason: desktopLookups[lookup].error,
               };
             } else {
               const effort = taskEffort(claimed, operator);
@@ -3383,11 +3420,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             foregroundTools: foregroundToolScope && {
               scope: foregroundToolScope,
               trigger: "user",
-              lookup: command.payload.driveLookup
-                ? { kind: "drive" }
-                : command.payload.contactNamePrefix !== undefined
-                  ? { kind: "contact", prefix: command.payload.contactNamePrefix }
-                  : undefined,
+              lookup: desktopLookup(command, foregroundToolScope),
             },
           });
           return;
@@ -3795,7 +3828,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           task.missingDisplayResult = true;
           break;
         }
-        if (options.judgeNarration) {
+        if (task.requiredLookup !== "window" && options.judgeNarration) {
           // Judged one at a time, so the replies keep their order.
           const judge = options.judgeNarration;
           // A reply from an attempt that failed meanwhile is not part of the retry's result.
@@ -3867,7 +3900,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           };
           return;
         }
-        if (options.judgeReply && !task.askedForRest)
+        if (task.requiredLookup !== "window" && options.judgeReply && !task.askedForRest)
           completeIfWhole(task, base).catch((error) => options.onError?.(error));
         else completeTask(task, base);
         break;
@@ -3878,7 +3911,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         const reason = spokenFailureReason(event.message);
         // One quiet second attempt; a second failure is final.
-        if (task.retried) failTask(task, base, reason);
+        if (task.retried || task.requiredLookup === "window") failTask(task, base, reason);
         else {
           task.retried = true;
           sendBack(task, "retry", base)

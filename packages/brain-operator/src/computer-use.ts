@@ -1,7 +1,8 @@
+import { skyCuaObserveTool } from "@overseer/operator-contract";
 import { completionsAmbientSettings } from "./chat-completions.ts";
 import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
 
-export const OBSERVE = "sky_cua_observe";
+export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
 const MAX_PNG_BYTES = 8 * 1024 * 1024;
 const MAX_DESCRIPTION = 1200;

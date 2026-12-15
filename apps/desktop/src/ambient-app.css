@@ -1262,8 +1262,13 @@ select {
 }
 
 #look-dialog .lifecycle-dialog__content {
+  max-width: none;
   grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
+}
+#look-dialog #look-disclosure {
+  color: var(--t3-foreground);
+  font-size: 0.875rem;
 }
 .look-dialog__header {
   display: flex;
@@ -1323,7 +1328,7 @@ select {
 }
 .look-window-option__title {
   font-size: 0.8rem;
-  color: var(--t3-foreground-secondary);
+  color: inherit;
   overflow-wrap: anywhere;
 }
 .look-window-option__title[data-untitled="true"] {

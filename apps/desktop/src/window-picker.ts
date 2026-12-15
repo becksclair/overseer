@@ -13,6 +13,21 @@ export function windowKey(win: Pick<MacEligibleWindow, "pid" | "id">): string {
   return `${win.pid}:${win.id}`;
 }
 
+// Window titles can be unavailable without a separate macOS grant. Two identical rows would
+// make consent ambiguous, even though the OS can distinguish their window IDs.
+function distinguishable(windows: MacEligibleWindow[]) {
+  return windows.filter(
+    (item) =>
+      !windows.some(
+        (other) =>
+          other !== item &&
+          item.bundleId === other.bundleId &&
+          item.title === other.title &&
+          item.ownerName === other.ownerName,
+      ),
+  );
+}
+
 /**
  * Explicit one-window consent picker state machine for local Mac `/look`.
  * Never auto-selects a first window, requires fresh selection per open/refresh,
@@ -71,14 +86,16 @@ export function windowPicker(io: {
         });
         return;
       }
-      if (result.windows.length === 0) {
+      windows = distinguishable(result.windows);
+      if (windows.length === 0) {
         io.render({
-          status: "No eligible windows are available to share right now.",
+          status: result.windows.length
+            ? "Several windows look identical. Leave just one visible and refresh."
+            : "No eligible windows are available to share right now.",
           canConfirm: false,
         });
         return;
       }
-      windows = result.windows;
       selectedKey = undefined;
       io.render({ windows, selectedKey: undefined, canConfirm: false });
     } catch {
@@ -112,10 +129,29 @@ export function windowPicker(io: {
     io.render({ windows, selectedKey, canConfirm: true });
   }
 
-  function confirm(): WindowLookup | undefined {
+  async function confirm(): Promise<WindowLookup | undefined> {
     if (!current() || !selectedKey) return undefined;
     const chosen = windows.find((win) => windowKey(win) === selectedKey);
     if (!chosen) return undefined;
+    const seq = ++request;
+    windows = [];
+    selectedKey = undefined;
+    io.render({ status: "Checking the selected window…", canConfirm: false, busy: true });
+    const latest = await io.listWindows().catch(() => undefined);
+    if (seq !== request || !current()) return;
+    if (
+      latest?.status !== "ok" ||
+      !distinguishable(latest.windows).some(
+        (win) =>
+          windowKey(win) === windowKey(chosen) &&
+          win.bundleId === chosen.bundleId &&
+          win.ownerName === chosen.ownerName &&
+          win.title === chosen.title,
+      )
+    ) {
+      io.render({ status: "The window changed. Refresh and choose again.", canConfirm: false });
+      return;
+    }
     const target: WindowLookup = {
       pid: chosen.pid,
       windowId: chosen.id,

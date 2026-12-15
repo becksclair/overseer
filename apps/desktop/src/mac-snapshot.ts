@@ -598,7 +598,7 @@ export function listEligibleMacWindows(options: {
       }));
 
   return runHelper(helper, args, timeoutMs).then(({ stdout, error }) => {
-    if (error && !stdout.trim()) {
+    if (error) {
       return {
         status: "unavailable",
         reason: "helper_error",

@@ -955,6 +955,13 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       headers: {
         Authorization: `Bearer ${token}`,
         "X-Client-Id": bootstrap.clientId,
+        ...(ownsDaemon &&
+        daemon &&
+        ownedRoute &&
+        event.senderFrame === event.sender.mainFrame &&
+        snapshotUiByWindow.has(event.sender.id)
+          ? { "X-Overseer-Desktop-Instance": daemon.desktopInstance }
+          : {}),
         ...(bootstrap.provider === "openai"
           ? { "X-Overseer-OpenAI-Dcid": String(OPENAI_WEBRTC_DATA_CHANNEL_ID) }
           : {}),

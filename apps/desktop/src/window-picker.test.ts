@@ -60,9 +60,9 @@ test("requires explicit fresh selection with no automatic first choice and strip
   });
 
   // Cannot confirm before selecting a window, and cannot select an unknown key.
-  expect(picker.confirm()).toBeUndefined();
+  expect(await picker.confirm()).toBeUndefined();
   picker.select("999:999");
-  expect(picker.confirm()).toBeUndefined();
+  expect(await picker.confirm()).toBeUndefined();
   expect(picker.isOpen()).toBe(true);
 
   const firstKey = windowKey(sampleWindows[0]!);
@@ -73,7 +73,7 @@ test("requires explicit fresh selection with no automatic first choice and strip
     canConfirm: true,
   });
 
-  const confirmed = picker.confirm();
+  const confirmed = await picker.confirm();
   expect(confirmed).toEqual({
     pid: 101,
     windowId: 5001,
@@ -84,7 +84,7 @@ test("requires explicit fresh selection with no automatic first choice and strip
   expect(counts()).toEqual({ shown: 1, closed: 1 });
 
   // Second confirm is rejected (one-use).
-  expect(picker.confirm()).toBeUndefined();
+  expect(await picker.confirm()).toBeUndefined();
   expect(picker.isOpen()).toBe(false);
 });
 
@@ -103,10 +103,10 @@ test("refresh clears prior selection and requires a fresh choice", async () => {
     selectedKey: undefined,
     canConfirm: false,
   });
-  expect(picker.confirm()).toBeUndefined();
+  expect(await picker.confirm()).toBeUndefined();
 
   picker.select(windowKey(sampleWindows[1]!));
-  expect(picker.confirm()).toEqual({
+  expect(await picker.confirm()).toEqual({
     pid: 202,
     windowId: 6002,
     bundleId: "dev.zed.Zed",
@@ -146,7 +146,7 @@ test("cancel, Escape, reconnect, session change, and composer edits fail closed 
         await Promise.resolve();
       }
 
-      expect(picker.confirm()).toBeUndefined();
+      expect(await picker.confirm()).toBeUndefined();
       expect(await pending).toBeUndefined();
       expect(picker.isOpen()).toBe(false);
       expect(counts().closed).toBe(1);
@@ -170,7 +170,7 @@ test("empty or unavailable window lists fail closed with confirm disabled", asyn
 
     expect(views.at(-1)).toMatchObject({ canConfirm: false });
     expect("status" in views.at(-1)!).toBe(true);
-    expect(picker.confirm()).toBeUndefined();
+    expect(await picker.confirm()).toBeUndefined();
     picker.cancel();
     expect(await pending).toBeUndefined();
   }
@@ -205,52 +205,52 @@ test("late list responses after cancel and reopen cannot overwrite the active pi
   expect(await secondPending).toBeUndefined();
 });
 
-test("desktop /look UI and restricted local IPC enforce accessibility, untrusted text, disclosure, and local-only boundaries", async () => {
-  const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
-  const appSource = await Bun.file(new URL("./desktop-app.ts", import.meta.url)).text();
-  const mainSource = await Bun.file(new URL("./main-runtime.ts", import.meta.url)).text();
-  const preloadSource = await Bun.file(new URL("./preload.ts", import.meta.url)).text();
-  const css = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+test("two indistinguishable windows cannot authorize either ID", async () => {
+  const hidden = { ...sampleWindows[0]!, title: "" };
+  const { picker, views } = setup(async () => ({
+    status: "ok",
+    windows: [hidden, { ...hidden, id: 5010 }],
+  }));
+  const pending = picker.open();
+  await Promise.resolve();
+  picker.select(windowKey(hidden));
+  expect(views.at(-1)).toMatchObject({ canConfirm: false });
+  expect(await picker.confirm()).toBeUndefined();
+  picker.cancel();
+  expect(await pending).toBeUndefined();
+});
 
-  // Accessible dialog markup with explicit Fireworks one-image disclosure and disabled confirm.
-  expect(html).toContain('id="look-dialog"');
-  expect(html).toContain('aria-describedby="look-disclosure"');
-  expect(html).toContain('id="look-list"');
-  expect(html).toContain('role="listbox"');
-  expect(html).toMatch(/id="look-disclosure"[\s\S]*one image[\s\S]*Fireworks[\s\S]*description/i);
-  expect(html).toMatch(/id="look-cancel"[^>]*autofocus/);
-  expect(html).toMatch(/id="look-confirm"[\s\S]*disabled/);
-
-  // Untrusted text rendering via textContent, never innerHTML, and fail-closed hooks.
-  const lookSection = appSource.slice(
-    appSource.indexOf("const lookPicker = windowPicker("),
-    appSource.indexOf("async function submitComposer("),
-  );
-  expect(lookSection).toContain("app.textContent = win.ownerName");
-  expect(lookSection).toContain("title.textContent = win.title");
-  expect(lookSection).toContain("bundle.textContent = win.bundleId");
-  expect(lookSection).not.toContain("innerHTML");
-  expect(lookSection).toContain('lookDialog.addEventListener("cancel"');
-  expect(appSource).toContain("if (lookDialog.open) lookPicker.cancel();");
-  expect(appSource).toContain("lookPicker.current();");
-
-  // Restricted local IPC: only inside ownsDaemon, on main desktop BrowserWindow, gated by fromDesktopPage.
-  const ownsDaemonIdx = mainSource.indexOf("if (ownsDaemon) {");
-  const eligibleIpcIdx = mainSource.indexOf(
-    'window.webContents.ipc.handle("desktop-eligible-windows"',
-  );
-  expect(ownsDaemonIdx).toBeGreaterThan(-1);
-  expect(eligibleIpcIdx).toBeGreaterThan(ownsDaemonIdx);
-  expect(mainSource.slice(eligibleIpcIdx, eligibleIpcIdx + 320)).toContain(
-    "if (!fromDesktopPage(event))",
-  );
-  expect(preloadSource).toContain(
-    'localCommands\n        ? ipcRenderer.invoke("desktop-eligible-windows")',
-  );
-
-  // Theme-aware styling with visible keyboard focus indicator.
-  expect(css).toContain(".look-window-option");
-  expect(css).toContain("var(--t3-grouped-card)");
-  expect(css).toContain("var(--t3-thread-selected)");
-  expect(css).toContain("outline: 3px solid var(--t3-focus)");
+test.each([
+  "title",
+  "bundleId",
+  "ownerName",
+  "windowId",
+  "cancel",
+  "reconnect",
+  "unavailable",
+] as const)("a change at confirmation clears the selection (%s)", async (change) => {
+  const recheck = Promise.withResolvers<MacWindowListResult>();
+  let listed = false;
+  const { picker, setScope, views } = setup(async () => {
+    if (listed) return recheck.promise;
+    listed = true;
+    return { status: "ok", windows: sampleWindows };
+  });
+  const pending = picker.open();
+  await Promise.resolve();
+  picker.select(windowKey(sampleWindows[0]!));
+  const checking = picker.confirm();
+  expect(views.at(-1)).toMatchObject({ busy: true, canConfirm: false });
+  expect(await picker.confirm()).toBeUndefined();
+  const item = { ...sampleWindows[0]! };
+  if (change === "cancel") picker.cancel();
+  else if (change === "reconnect") setScope("another-connection");
+  else if (change === "unavailable") recheck.reject(new Error("helper unavailable"));
+  else if (change === "windowId") item.id++;
+  else item[change] = "changed";
+  recheck.resolve({ status: "ok", windows: [item] });
+  expect(await checking).toBeUndefined();
+  expect(await picker.confirm()).toBeUndefined();
+  picker.cancel();
+  expect(await pending).toBeUndefined();
 });

@@ -842,6 +842,7 @@ class BrainOperator implements OperatorContract {
   readonly #defaultEffort: ThinkingLevel;
   /** The current run's own effort, if its first prompt brought one. */
   #runEffort: OperatorDispatchContext["effort"];
+  #observation?: { verify: () => Promise<boolean>; described: boolean };
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
@@ -1205,6 +1206,9 @@ class BrainOperator implements OperatorContract {
    */
   #begin({ messages, tools, effort }: Batch) {
     this.#agent.state.tools = tools?.definitions ?? [];
+    this.#observation = tools?.verifyObservation
+      ? { verify: tools.verifyObservation, described: false }
+      : undefined;
     this.#agent.onPayload = tools?.onPayload;
     this.#runEffort = effort;
     this.#agent.state.thinkingLevel = effort ?? this.#defaultEffort;
@@ -1229,6 +1233,7 @@ class BrainOperator implements OperatorContract {
     this.#piRun = false;
     // A dispatch's tools and effort end with its run.
     this.#agent.state.tools = [];
+    this.#observation = undefined;
     this.#agent.onPayload = undefined;
     this.#agent.state.thinkingLevel = this.#defaultEffort;
     const effort = this.#runEffort;
@@ -1269,7 +1274,7 @@ class BrainOperator implements OperatorContract {
     this.#idle.splice(0).forEach((settle) => settle());
   }
 
-  #onAgentEvent(event: AgentEvent) {
+  async #onAgentEvent(event: AgentEvent) {
     switch (event.type) {
       case "agent_start":
         this.#runs++;
@@ -1285,6 +1290,31 @@ class BrainOperator implements OperatorContract {
         return;
       case "message_end": {
         const message = event.message;
+        // Pi awaits this listener before reusing a result. If the owner, epoch, or window
+        // changed during inference, discard it before it enters history or reaches the UI.
+        const observation = this.#observation;
+        if (observation && message.role === "toolResult") {
+          observation.described =
+            !message.isError &&
+            message.toolName === OBSERVE &&
+            message.details === EXCLUDE_CAPTURE &&
+            FROM_ADAPTER.has(message.content) &&
+            (await observation.verify().catch(() => false));
+          if (!observation.described) Object.assign(message, toolText(TOOL_FAILED, true));
+        }
+        if (observation && message.role === "assistant") {
+          // Narration written before the tool returns is never evidence of a successful read.
+          if (message.stopReason === "toolUse") {
+            message.content = message.content.filter((part) => part.type === "toolCall");
+          } else if (
+            message.stopReason === "stop" &&
+            (!observation.described || !(await observation.verify().catch(() => false)))
+          ) {
+            message.content = [];
+            message.stopReason = "error";
+            message.errorMessage = "Window observation is no longer available";
+          }
+        }
         if (message.role === "assistant" && this.#deps.model.provider === FIREWORKS_PROVIDER)
           separateFireworksAnswer(message);
         if (message.role === "toolResult" && !FROM_ADAPTER.has(message.content)) {
@@ -1322,6 +1352,8 @@ class BrainOperator implements OperatorContract {
         }
         if ((message.role === "user" && this.#shapesAnswers(message)) || personalRead(message))
           this.#excluded = true;
+        if (observation && message.role === "toolResult" && !observation.described)
+          throw new Error("Window observation is unavailable");
         // Pi awaits this listener before any tool starts. Throw outside the storage catch so
         // the recorded response survives and Pi ends the run without executing a partial batch.
         if (!final) return;
@@ -1654,6 +1686,7 @@ function agentTools(
     if (
       observe &&
       (!foreground ||
+        binding.tools.length !== 1 ||
         !computerRoute ||
         !validateRawArguments ||
         parameters.type !== "object" ||
@@ -1702,7 +1735,7 @@ function agentTools(
       },
     } satisfies AgentTool;
   });
-  return { definitions, onPayload };
+  return { definitions, onPayload, verifyObservation: binding.verifyObservation };
 }
 
 /**

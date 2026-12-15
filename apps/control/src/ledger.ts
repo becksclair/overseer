@@ -531,7 +531,7 @@ export type TaskDispatch = {
   connectionEpoch: number;
   instruction: string;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
-  requiredLookup?: "contact" | "drive";
+  requiredLookup?: "contact" | "drive" | "window";
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -3434,14 +3434,18 @@ export class Ledger {
     // The full request hash fences retries. Keep the one-use selection out of durable history.
     const stored =
       command.type === "TaskSteer" &&
-      (command.payload.contactNamePrefix !== undefined || command.payload.driveLookup)
+      (command.payload.contactNamePrefix !== undefined ||
+        command.payload.driveLookup ||
+        command.payload.windowLookup)
         ? {
             ...command,
             payload: { instruction: command.payload.instruction },
             // Private receipt marker. The generic instruction alone cannot authorize recovery.
-            ...(command.payload.driveLookup
-              ? { requiresDriveSelection: true }
-              : { requiresContactSelection: true }),
+            ...(command.payload.windowLookup
+              ? { requiresWindowSelection: true }
+              : command.payload.driveLookup
+                ? { requiresDriveSelection: true }
+                : { requiresContactSelection: true }),
           }
         : command;
     this.database
@@ -6717,6 +6721,7 @@ export class Ledger {
         SELECT json_extract(envelope_json, '$.ingestionPolicy') IS 'eligible' AS eligible,
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
+                    WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
                END AS lookup
         FROM command_receipts WHERE command_id = ?
       `)

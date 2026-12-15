@@ -10,14 +10,16 @@ import {
   FIREWORKS_PROVIDER,
   type BrainTranscriptRecord,
 } from "../packages/brain-operator/src/index.ts";
-import * as contract from "../packages/operator-contract/src/index.ts";
+import {
+  computerObservation,
+  skyCuaObserveTool,
+  type OperatorToolBinding,
+} from "../packages/operator-contract/src/index.ts";
 
-const inputSchema = contract.operatorModelSelectionSchema.pick({}).strict();
-const tool = "sky_cua_observe";
+const { name: tool, inputSchema, description: toolDescription } = skyCuaObserveTool;
 const prompt = "Briefly describe the selected window.";
 const systemPrompt =
   "Call sky_cua_observe once. Return only the digits visible in the description, with no other text.";
-const toolDescription = "Get a concise description of the one selected window.";
 const endpoint = "https://api.fireworks.ai/inference/v1/chat/completions";
 const skyFence = /^<(untrusted_data_[a-f0-9]{32}) source="sky-cua">([^<]+)<\/\1>$/u;
 const imageBytes =
@@ -95,15 +97,8 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
   let foregroundTag = "";
   let childTag = "";
   let description = "";
-  const binding: contract.OperatorToolBinding = {
-    tools: [
-      {
-        name: tool,
-        description: toolDescription,
-        inputSchema,
-        validateRawArguments: true,
-      },
-    ],
+  const binding: OperatorToolBinding = {
+    tools: [skyCuaObserveTool],
     async invoke(name, args, { signal, toolCallId }) {
       calls++;
       check(
@@ -255,9 +250,7 @@ export function visionTrial({ code, png }: ReturnType<typeof digitWindow>, obser
 }
 
 async function live(fireworksKeyFile: string) {
-  const computerObservation = "computerObservation" in contract && contract.computerObservation;
-  check(typeof computerObservation === "function", "Missing observation support");
-  const trial = visionTrial(digitWindow(), (input) => computerObservation(input));
+  const trial = visionTrial(digitWindow(), computerObservation);
   const records: BrainTranscriptRecord[] = [];
   const manager = new BrainOperatorManager({
     fireworksKeyFile,
