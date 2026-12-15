@@ -3126,6 +3126,79 @@ describe("operator runtime", () => {
     },
   );
 
+  test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
+    const delivered: string[] = [];
+    let inspections = 0;
+    const snapshots = new SnapshotStore({ maxPerSession: 1 });
+    const runtime = await createT3OperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime: Object.assign(new FakeOpenAiRealtime(), {
+        deliverVisualAnswer({ summary }: { summary: string }) {
+          delivered.push(summary);
+          return true;
+        },
+      }),
+      desktop: {
+        installed: () => false,
+        open: () => undefined,
+        preview: { start() {}, stop() {}, latest: () => undefined },
+      },
+      snapshots,
+      visionLane: {
+        model: "test",
+        inspect: async () => {
+          inspections++;
+          return { ok: true, summary: "Not the foreground model", model: "test", latencyMs: 0 };
+        },
+      },
+    });
+    try {
+      const sessionId = "voice-1";
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          desktopSnapshotActions: 1,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+      });
+      expect(offer.status).toBe(200);
+      const { snapshotId } = snapshots.put({
+        sessionId,
+        connectionEpoch,
+        ownerId: "desktop",
+        png: Buffer.from("89504e470d0a1a0a", "hex"),
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 1, title: "Fixture", ownerName: "Fixture", pid: 1 },
+        capturedAt: new Date().toISOString(),
+      });
+      const question = {
+        voiceSessionId: sessionId,
+        providerSessionId: "rtc_voice_1",
+        turnId: "visual-1",
+        question: "What's in this window?",
+      };
+      await runtime.handleVisualQuestion({ ...question, trigger: "armed", snapshotId });
+      expect(inspections).toBe(0);
+      expect(delivered).toEqual([expect.stringContaining("Fireworks Brain")]);
+      await runtime.handleVisualQuestion({ ...question, trigger: "voice", turnId: "visual-2" });
+      expect(delivered[1]).toContain("Fireworks Brain");
+      expect(inspections).toBe(0);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
+
   test("armed desktop vision stops its comparison at the named capture", async () => {
     const gateway = new FakeOpenAiRealtime();
     const snapshots = new SnapshotStore({ maxPerSession: 3 });

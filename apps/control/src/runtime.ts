@@ -5367,6 +5367,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           if (valid()) deliver(result.ok ? result.summary : result.message);
           return;
         }
+        if (voice.owner === "desktop" && options.desktop) {
+          // A scoped question would already have gone to spokenDesktopRequest. Missing
+          // scope is not permission to capture a selection or send a stored snapshot.
+          deliver("I need Sky CUA and the local Fireworks Brain on high to look at your Mac.");
+          return;
+        }
         const currentConn = ledger.currentSessionConnection(question.voiceSessionId);
         if (!currentConn || currentConn.owner !== "desktop") {
           deliver("There is no active desktop screen connection right now.");

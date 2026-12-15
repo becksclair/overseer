@@ -556,14 +556,16 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const runtime = await createOperatorRuntime({
-    desktop:
-      localDesktop && brain.foreground
-        ? {
-            installed: () => existsSync(join(homedir(), ".local/bin/sky-cua-client")),
-            open: () => createSkyDesktop(process.env),
-            preview: createDesktopPreview(),
-          }
-        : undefined,
+    // A packaged Mac never falls back to the separate snapshot model, even when
+    // this configuration or an existing generation cannot use the foreground route.
+    desktop: localDesktop
+      ? {
+          installed: () =>
+            !!brain.foreground && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+          open: () => createSkyDesktop(process.env),
+          preview: createDesktopPreview(),
+        }
+      : undefined,
     resolveWindowCapture:
       localDesktop && brain.foreground ? () => macWindowObservation(process.env) : undefined,
     operators,
