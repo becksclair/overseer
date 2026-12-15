@@ -204,7 +204,7 @@ export type VisualQuestion = {
   question: string;
   trigger: "armed" | "voice";
   desktopMode?: DesktopMode;
-  /** Earlier accepted caller instructions, for resolving references only. Never replay as work. */
+  /** Earlier scoped caller instructions and corrections, for reference only. Never replay as work. */
   desktopReferences?: readonly string[];
   androidScreen?: AndroidScreenOffer;
   delegationId?: string;
@@ -371,7 +371,7 @@ type VisualTurnState = {
   desktopAction: boolean;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
-  /** Accepted changes overtaken before dispatch. Resuming the original discards them. */
+  /** Scoped changes awaiting a value or overtaken before dispatch. Resume discards them. */
   pendingCorrections?: string[];
   progress?: DesktopReport;
   detailTimer?: Timer;
@@ -2056,9 +2056,13 @@ export class OpenAiLiveGateway {
           );
           return;
         }
-        // Only a judged correction on this same held task supplies context.
+        // Only a scoped correction on this same held task supplies context.
         // A superseded turn can never dispatch or ask the caller a question.
-        if (previous === "desktop_followup") (work.pendingCorrections ??= []).push(prior);
+        if (
+          work.desktopAction &&
+          (previous === "desktop_followup" || previous === "desktop_incomplete")
+        )
+          (work.pendingCorrections ??= []).push(prior);
         if (previous !== "none" && previous !== "status")
           this.holdDesktop(
             call,
@@ -2297,6 +2301,7 @@ export class OpenAiLiveGateway {
     if (waitingTask?.state !== "offered") return;
     if (
       intent === "unsure" ||
+      intent === "desktop_incomplete" ||
       intent === "desktop_unclear" ||
       intent === "queue" ||
       intent === "cancel"
@@ -2384,6 +2389,7 @@ export class OpenAiLiveGateway {
           speech.ordinaryOnly === "superseded"
             ? call.connected &&
               !action &&
+              intent !== "desktop_incomplete" &&
               intent !== "desktop_unclear" &&
               intent !== "desktop_comment" &&
               intent !== "visual" &&
@@ -2416,10 +2422,18 @@ export class OpenAiLiveGateway {
         (effect && !this.opts.onDesktopRequest) ||
         (intent === "desktop_followup" && !references) ||
         (intent === "resume" && !work?.detailTimer) ||
+        intent === "desktop_incomplete" ||
         intent === "desktop_unclear" ||
         (intent === "unsure" && !idleRead)
       ) {
         const hold = !!work && speech.mode === "on";
+        if (
+          intent === "desktop_incomplete" &&
+          hold &&
+          work.desktopAction &&
+          speech.judgment?.workId === work.turnId
+        )
+          (work.pendingCorrections ??= []).push(turn.text);
         this.endDesktopSpeech(call, hold ? "hold" : "cancel");
         return reply(
           "uncertain",

@@ -15,6 +15,8 @@ export type TurnIntent =
   | "desktop"
   /** Corrects the current Mac goal or requests an action that depends on it. */
   | "desktop_followup"
+  /** The caller identified what to change in the current Mac task, but omitted the new value. */
+  | "desktop_incomplete"
   /** A progress question requires no new action or inspection. */
   | "status"
   /** Explicitly keep the same held task unchanged. Never a new request. */
@@ -61,7 +63,7 @@ export type TurnIntentRequest = {
   assistantName?: string;
   desktopActive?: boolean;
   desktopHeld?: boolean;
-  /** Preceding user turns are accepted requests in this same desktop grant. */
+  /** Earlier scoped caller requests and corrections in this grant, for reference only. */
   desktopReference?: boolean;
 };
 
@@ -294,7 +296,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           value: "unsure",
           description: ordinaryContext
             ? "The caller is talking about the running work or the pending offer, but leaves the change or decision unclear. No reference to an app, screen, selection or Mac interaction."
-            : "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
+            : canFollowUp
+              ? "Unclear whether the caller is asking this assistant for a change or what they want to change. Includes a fragment or value with no clear referent."
+              : "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
         },
         {
           value: "other_work",
@@ -303,11 +307,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         },
       );
       if (canFollowUp)
-        choices.push({
-          value: "desktop_followup",
-          description:
-            "Corrects a detail of the current Mac task, such as a target, destination, color or quantity, or requests a further operation on its object or result. Includes a replacement detail alone. Excludes progress questions and continuing unchanged.",
-        });
+        choices.push(
+          {
+            value: "desktop_followup",
+            description:
+              "Gives a complete correction to the current Mac task or requests a further operation on its object or result. A replacement value alone can complete an earlier correction when it is clear which detail it replaces. Excludes missing values, progress questions and continuing unchanged.",
+          },
+          {
+            value: "desktop_incomplete",
+            description:
+              "The caller directly asks this assistant to change a specific detail of the current Mac task and identifies that detail, but leaves its replacement missing. Excludes unclear targets, speech to others, quotes, dictation and background speech.",
+          },
+        );
       if (ordinaryContext)
         choices.push({
           value: "desktop_unclear",

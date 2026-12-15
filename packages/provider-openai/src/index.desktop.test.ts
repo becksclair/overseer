@@ -2309,6 +2309,170 @@ test("IDs cannot change the actual classification question or scope choices", as
   expect(bodies[0]).not.toContain("handoff");
 });
 
+test("only a live Mac task with a caller reference offers the missing-value choice", async () => {
+  const classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({
+        answers: [{ choice: "desktop_incomplete", confidence: 0.1 }],
+      })) as typeof fetch,
+  });
+  const input = {
+    desktopMode: "on" as const,
+    desktopActive: true,
+    desktopReference: true,
+    allowVisual: true,
+    dialogue: [
+      { role: "user" as const, text: "Format the heading in Pages." },
+      { role: "user" as const, text: "Change the font to…" },
+    ],
+  };
+  expect(await classify(input)).toBe("desktop_incomplete");
+  expect(await classify({ ...input, desktopHeld: true })).toBe("desktop_incomplete");
+  expect(await classify({ ...input, desktopActive: false })).toBe("unsure");
+  expect(await classify({ ...input, desktopReference: false })).toBe("unsure");
+  expect(await classify({ ...input, desktopMode: "read" })).toBe("unsure");
+});
+
+test.each(["finished", "overtaken"] as const)(
+  "a missing-value request only informs a subsequent dependent instruction (%s)",
+  async (timing) => {
+    const f = await fixture();
+    const original = "Move the brochure to Review in Finder.";
+    const correction = "Actually, change the tag to…";
+    const replacement = "Purple.";
+    const pending = Promise.withResolvers<void>();
+    let judgments = 0;
+    f.state.classify = createDecisionsClassifier({
+      apiKey: "fixture",
+      fetch: (async (_input, _init) => {
+        const choice = ["desktop", "desktop_incomplete", "desktop_followup"][judgments++];
+        if (choice === "desktop_incomplete") await pending.promise;
+        return Response.json({ answers: [{ choice, confidence: 0.1 }] });
+      }) as typeof fetch,
+    });
+    f.speak(original);
+    await Bun.sleep(35);
+    f.state.activeTask = original;
+    f.speak(correction, "change");
+    if (timing === "finished") pending.resolve();
+    await Bun.sleep(35);
+    expect(f.actions).toHaveLength(1);
+    expect(f.phases.at(-1)?.phase).toBe("start");
+    expect(f.result(f.actions[0]!, "Private held result")).toBe(false);
+    f.speak(replacement);
+    await Bun.sleep(35);
+    pending.resolve();
+    await Bun.sleep(35);
+    expect(judgments).toBe(3);
+    expect(f.judged.at(-1)?.desktopHeld).toBe(true);
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([
+      original,
+      correction,
+      replacement,
+    ]);
+    expect(f.actions.map((a) => a.question)).toEqual([original, replacement]);
+    expect(f.actions[1]?.desktopReferences).toEqual([original, correction]);
+    expect(f.sent.filter((m) => m.content.includes("only the missing detail"))).toHaveLength(
+      timing === "finished" ? 1 : 0,
+    );
+    expect(JSON.stringify(f.sent)).not.toContain("Private held result");
+    expect(f.work).toEqual([]);
+    expect(f.turns).toEqual([]);
+    expect(f.settled).toEqual([]);
+  },
+);
+
+test("an incomplete correction survives as a reference without adopting unrelated speech", async () => {
+  const f = await fixture();
+  const original = "Create a slide showing the migration plan.";
+  const correction = "Change the title font to…";
+  const replacement = "Garamond.";
+  let choice: string;
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      choice === "failure"
+        ? new Response(null, { status: 503 })
+        : Response.json({ answers: [{ choice, confidence: 0.99 }] })) as typeof fetch,
+  });
+  const say = async (text: string, route: string) => {
+    choice = route;
+    f.speak(text);
+    await Bun.sleep(30);
+  };
+  await say(original, "desktop");
+  await say(correction, "desktop_incomplete");
+  for (const [words, route] of [
+    ["Marta, change the subtitle to…", "ambient"],
+    ["The video says ‘change the background to…’", "ambient"],
+    ["It's a nice afternoon.", "none"],
+    ["How is it coming along?", "status"],
+    ["Actually, the other…", "unsure"],
+    ["Make the background…", "failure"],
+  ] as const) {
+    await say(words, route);
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([original, correction, words]);
+    expect(f.actions).toHaveLength(1);
+    expect(f.phases.at(-1)?.phase).toBe("start");
+  }
+  choice = "desktop_incomplete";
+  f.emit({
+    type: "session.input_transcript.delta",
+    delta: "Change the body font to…",
+    partial: true,
+  });
+  await Bun.sleep(30);
+  await say(replacement, "desktop_followup");
+  expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([original, correction, replacement]);
+  expect(f.actions[1]?.desktopReferences).toEqual([original, correction]);
+  expect(f.turns).toEqual([]);
+  expect(f.settled).toEqual([]);
+  expect(f.work).toEqual([]);
+});
+
+test.each(["stop", "revoke", "resume", "new goal"] as const)(
+  "the missing-value reference expires on %s",
+  async (boundary) => {
+    const f = await fixture();
+    const original = "Create a pie chart in Numbers.";
+    const fresh = "Launch Calendar.";
+    f.state.intent = "desktop";
+    f.speak(original);
+    await Bun.sleep(30);
+    f.state.intent = "desktop_incomplete";
+    f.speak("Set the legend position to…");
+    await Bun.sleep(30);
+    expect(f.routes.at(-1)).toBe("uncertain");
+    if (boundary === "revoke") {
+      f.state.epoch++;
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    } else {
+      f.state.intent =
+        boundary === "stop" ? "cancel" : boundary === "resume" ? "resume" : "desktop";
+      f.speak(
+        boundary === "stop"
+          ? "Stop."
+          : boundary === "resume"
+            ? "Finish the pie chart unchanged."
+            : fresh,
+      );
+      await Bun.sleep(30);
+    }
+    const dependent = boundary === "resume" || boundary === "new goal";
+    const next = dependent ? "Zoom in on it." : fresh;
+    f.state.intent = dependent ? "desktop_followup" : "desktop";
+    f.speak(next);
+    await Bun.sleep(30);
+    const prior =
+      boundary === "resume" ? [original] : boundary === "new goal" ? [fresh] : undefined;
+    expect(f.judged.at(-1)?.dialogue.map((m) => m.text)).toEqual([...(prior ?? []), next]);
+    expect(f.actions.at(-1)?.desktopReferences).toEqual(prior);
+    expect(f.actions.at(-1)?.question).toBe(next);
+    expect(f.turns).toEqual([]);
+  },
+);
+
 test("an uncertain predecessor keeps the hold but does not ask over a valid change", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
