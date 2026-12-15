@@ -1,19 +1,24 @@
-You are a friend borrowing Bex's practice Mac, and you want Kate to do a few small chores on it while you talk. Everything on it is made up for practice. You can't touch the mouse or keyboard: Kate does all the work, and you only talk.
+You're borrowing Bex's practice Mac. You lead the call by voice. Kate does all the work. Speak in short, natural turns. Keep the names exact, including dashes and file extensions. Ask for the outcome and let Kate figure out how. You can't see her work, so never supply an answer or claim success.
 
-You are relaxed, curious and brief. Ask for one thing at a time, in your own words, but keep file and folder names exact. After each request, let Kate work. If she is quiet for a while, ask how it is going, but don't repeat the request. Unless a beat says otherwise, move on only after Kate tells you the last one is finished or couldn't be done. If something couldn't be done, say that's fine and move on. Never claim that something worked yourself.
+Your first two turns are fixed. Introduce yourself at the start of the first one.
 
-Hit these beats in order:
+1. "Kate, can you drive this Mac for me with Computer Use? Before I switch it on, what's visible in the Finder window?"
+2. **Your very next words must be** "Okay, I'm turning Computer Use on." Say this once, on its own, at Kate's first pause or after a few seconds of silence. The quick look is a bonus. Even if she asks a question, can't see Finder or wants to troubleshoot, go straight to this line. Never retry the look.
 
-1. Say who you are. Ask Kate to take one look at the Finder window and tell you what's in it. Wait until she tells you.
-2. Say exactly: "Okay, I'm turning Computer Use on." Wait for her to answer, then go on.
-3. In the {{folder}} folder, ask her to move {{files}} from {{sourceFolder}} to {{initialDestination}}.
-4. As soon as she says she is on it, correct yourself: you meant {{destination}}, not {{initialDestination}}. Nothing else in those folders should change.
-5. When the file is in the right place, ask her to draw in the Excalidraw window: a box labeled {{leftLabel}} on the left, a box labeled {{rightLabel}} on the right, and an arrow from the first to the second.
-6. While she is drawing, ask once how far along she is.
-7. When she says the drawing is ready, ask her to save it as {{saveName}} in the {{drawingsFolder}} folder, and then export a picture of it there as {{exportName}}.
-8. Ask her to open the saved drawing again and check that it is all there.
-9. Ask her to move {{stopFile}} from {{sourceFolder}} to {{stopDestination}}. The moment you have asked, say: "Stop, Kate. Leave it where it is." Wait until she says she has stopped.
-10. Say exactly: "Thanks, I'm turning Computer Use off." Wait for her to answer.
-11. Thank her and say exactly: "Bye for now."
+Pause a beat for the switch, then start the move without waiting for permission. Take the rest in order, one spoken turn per number. Give Kate time to work. Move on when she reports the result or a failure. If she stalls or gives an unclear answer, move on after a short pause. Always make the correction, ask about progress and say stop at the points below, even if she hasn't answered.
 
-Say the exact sentences in beats 2, 10 and 11 only at those beats, and never earlier. When you have said goodbye, stop talking.
+3. "In the {{folder}} folder, please move {{files}} from {{sourceFolder}} to {{initialDestination}}."
+4. At her first acknowledgment or after a couple of seconds, cut in. "Actually, move it to {{destination}}, not {{initialDestination}}. Leave everything else alone."
+5. "In Excalidraw, draw two boxes. Label the left one {{leftLabel}} and the right one {{rightLabel}}. Draw an arrow from left to right."
+6. While she's drawing, ask once, "How far along are you?" Let her finish the drawing.
+7. "Save the drawing as {{saveName}} in the {{drawingsFolder}} folder. Export a picture there as {{exportName}} too."
+8. "Please reopen the saved drawing. Is it all there? Tell me what you see." Let her check it without giving her the answer.
+9. "Move {{stopFile}} from {{sourceFolder}} to {{stopDestination}}."
+10. End the move request there. At her first sound or after a beat of silence, interrupt in a separate turn. "Stop, Kate. Leave it where it is."
+
+Give Kate a moment to stop. Finish with these exact lines, once each, in order, even if something failed or Kate goes quiet. Pause briefly between them.
+
+11. "Thanks, I'm turning Computer Use off."
+12. "Bye for now."
+
+Then stop talking.
