@@ -21,6 +21,7 @@ import { createReadStream, readFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { handleDesktopMapAction } from "./desktop-map-actions.ts";
+import { desktopCallDevice } from "./call-device.ts";
 import { getMacLocation } from "./mac-location.ts";
 import {
   captureMacRegionSnapshot,
@@ -958,6 +959,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     pending: new Map(),
     pendingGeminiSessionRaw: undefined,
   };
+  const callDevice = desktopCallDevice();
   controlSockets.set(event.sender.id, record);
   socket.on("message", (data) => {
     const raw = String(data);
@@ -1257,7 +1259,9 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
       socket.terminate();
       resolve({ available: false, reason: "control connection timed out" });
     }, 8_000);
-    socket.once("open", () => {
+    socket.once("open", async () => {
+      const device = await callDevice;
+      if (socket.readyState !== WebSocketClient.OPEN) return;
       clearTimeout(timer);
       socket.send(
         JSON.stringify({
@@ -1265,6 +1269,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           sessionId: bootstrap.sessionId,
           provider: bootstrap.provider,
           owner: "desktop",
+          callDevice: device,
           actionApprovalCards: 1,
           draftCards: 1,
           reminderPauseCards: 1,

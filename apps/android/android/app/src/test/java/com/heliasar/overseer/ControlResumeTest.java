@@ -6,6 +6,23 @@ import org.junit.Test;
 public class ControlResumeTest {
     private final ControlResume call = new ControlResume("thread", "openai", "service", 11);
 
+    @Test public void wristCoPresenceKeepsTheOriginalCallDeviceAndAdvertisesAvailablePhoneActions() throws Exception {
+        WearCallBinding wrist = new WearCallBinding("watch", "thread", "wrist-call", 3);
+        var coPresence = new ControlResume("thread", "openai", null, 8).bootstrap("resume", "My Galaxy", wrist);
+        assertEquals("wrist-call", coPresence.getString("voiceCallId"));
+        assertFalse(coPresence.has("callDevice"));
+        assertEquals(1, coPresence.getInt("phoneActions"));
+        assertEquals(1, coPresence.getInt("actionApprovalCards"));
+        assertEquals(1, coPresence.getInt("draftCards"));
+
+        for (String provider : new String[]{"openai", "gemini"}) {
+            var phone = new ControlResume("thread", provider, "new-call", 8).bootstrap("resume", "My Galaxy", wrist);
+            assertEquals("new-call", phone.getString("voiceCallId"));
+            assertEquals("phone", phone.getJSONObject("callDevice").getString("kind"));
+            assertEquals("My Galaxy", phone.getJSONObject("callDevice").getString("name"));
+        }
+    }
+
     @Test public void onlyAFreshOwningSessionAndLiveReadyEnableLockedResume() {
         assertFalse(call.canResume(true, true));
         assertFalse(call.session("elsewhere", "android", "openai", 1));

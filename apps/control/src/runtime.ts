@@ -87,6 +87,7 @@ import {
 import {
   createControlService,
   type ControlServiceOptions,
+  type CallDevice,
   type DesktopLookup,
   type OpenAiCallRequest,
   type PreparedSession,
@@ -296,6 +297,8 @@ export type OperatorRuntimeOptions = Omit<
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
+      isMediaReconnect?: boolean;
+      callDevice?: CallDevice;
       signal?: AbortSignal;
       sdp: string;
       dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
@@ -1014,6 +1017,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     return request;
   }
   type AndroidCallIntent = {
+    recovering?: boolean;
+    callDevice?: CallDevice;
     voiceCallId: string;
     connectionEpoch: number;
     ended: boolean;
@@ -1029,6 +1034,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
   type OpenAiConnection = {
+    callDevice?: CallDevice;
     connectionEpoch: number;
     providerSessionId: string;
     toolContext?: OpenAiCallRequest["toolContext"];
@@ -1064,14 +1070,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const cached = weatherByLocality.get(key);
     return cached && isFreshWeather(cached) ? cached : undefined;
   };
-  const currentSurroundings = (sessionId: string) => {
+  const currentVoice = (sessionId: string) => {
     const connection = openAiConnections.get(sessionId);
     if (
-      connection?.surroundings &&
+      connection?.state === "ready" &&
       latestSessionOwner(ledger.database, sessionId) === connection.owner
     )
-      return connection.surroundings;
+      return connection;
   };
+  const currentSurroundings = (sessionId: string) => currentVoice(sessionId)?.surroundings;
   // Pin the media and its original signaling owner before dispatch can wait for an operator.
   const weatherForDispatch = (scope: DaemonToolScope) => {
     const { sessionId } = scope;
@@ -1096,11 +1103,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         true;
     if (isCurrent()) return { isCurrent, read: () => callWeatherData(surroundings.measured) };
   };
-  const deviceContext = (sessionId: string, operator: OperatorContract) =>
-    localDeviceContext(
-      service.conversationDeviceContext(sessionId, driverOf(operator.target)),
-      currentSurroundings(sessionId),
+  const deviceContext = (sessionId: string, operator: OperatorContract) => {
+    const voice = currentVoice(sessionId);
+    const device =
+      voice?.callDevice &&
+      options.openAiRealtime?.isCallActive?.({
+        voiceSessionId: sessionId,
+        providerSessionId: voice.providerSessionId,
+      }) !== false
+        ? voice.callDevice
+        : undefined;
+    return localDeviceContext(
+      service.conversationDeviceContext(sessionId, driverOf(operator.target), device),
+      voice?.surroundings,
     );
+  };
 
   const assertOpenAiCall = (call: FunctionCall) => {
     const connection = openAiConnections.get(call.voiceSessionId);
@@ -3092,6 +3109,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               await previous.retryHangup();
             }
             const owner = assertOwner();
+            const intent = androidCallIntents.get(sessionId);
+            const callDevice = voiceCallId
+              ? intent?.callDevice
+              : service.connectedCallDevice(sessionId, connectionEpoch);
             if (creatingOpenAiCalls.has(sessionId))
               throw new Error("Voice call creation is already in progress");
             const binding = ledger.operatorGeneration(sessionId);
@@ -3120,7 +3141,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               drained: drained.promise,
             };
             creatingOpenAiCalls.set(sessionId, creation);
-            const prefetch = androidCallIntents.get(sessionId)?.localityRequest;
+            const prefetch = intent?.localityRequest;
             const lookup =
               prefetch?.epoch === connectionEpoch
                 ? prefetch
@@ -3133,13 +3154,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sdp,
+                ...(callDevice && { callDevice }),
+                ...(intent || openAiConnections.get(sessionId)?.voiceCallId
+                  ? { isMediaReconnect: intent?.recovering === true }
+                  : {}),
                 ...(dcid !== undefined ? { dcid } : {}),
                 settings: settings.desired,
                 persona: {
                   // The persona's own text is frozen with the session. The call rules belong to
                   // the voice API: a Live session has no tools, so it gets the Live rules, not the
                   // tool contract the persona snapshot carries for other providers.
-                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId), surroundings)}`,
+                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings)}`,
                   voice: persona.voices.openai,
                 },
                 contextSnapshot: initialContext,
@@ -3153,6 +3178,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   throw new Error("Voice call ended during signaling");
                 ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
                 connection = {
+                  callDevice,
                   connectionEpoch: owner.connectionEpoch,
                   providerSessionId: call.providerSessionId,
                   toolContext,
@@ -3168,6 +3194,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 options.openAiRealtime!.closeCall(sessionId);
                 throw error;
               }
+              if (intent) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
               void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
                 (error: unknown) => options.onError?.(error),
@@ -3224,8 +3251,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ledger.assertCurrentConnection(sessionId, "openai", epoch);
             const endingIntent = ownsIntent && !reason && !intent.ended;
             if (endingIntent) intent.ended = true;
-            if (reason && ownsIntent && intent.ended)
-              throw new Error("Android voice call has ended");
+            if (reason && ownsIntent) {
+              if (intent.ended) throw new Error("Android voice call has ended");
+              // After a daemon restart the phone can still identify a media replacement
+              // even though there is no previous provider connection in memory.
+              intent.recovering = true;
+            }
             if (ownsTarget && creation) {
               if (!reason && !creation.ended) {
                 creation.ended = true;
@@ -3264,6 +3295,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           else if (intent?.voiceCallId !== session.voiceCallId)
             androidCallIntents.set(session.sessionId, {
               voiceCallId: session.voiceCallId,
+              callDevice: session.callDevice,
               connectionEpoch: session.connectionEpoch,
               ended: false,
               localityRequest: requestLocality(session.sessionId, session.connectionEpoch),

@@ -1,6 +1,8 @@
 package com.heliasar.overseer;
 
 import java.util.concurrent.ThreadLocalRandom;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** The replay cursor describes events applied by this renderer. Incoming frames alone never advance it. */
 final class ControlResume {
@@ -25,6 +27,20 @@ final class ControlResume {
     void beginAttempt() {
         ready = false;
         hasSessionFrame = false;
+    }
+
+    JSONObject bootstrap(String mode, String phoneName, WearCallBinding wrist) throws JSONException {
+        JSONObject message = new JSONObject().put("type", mode).put("sessionId", sessionId)
+            .put("provider", provider).put("owner", "android").put("afterSequence", sequence)
+            .put("actionApprovalCards", 1).put("draftCards", 1)
+            .put("phoneActions", 1).put("intentActions", 1).put("callLocality", 1);
+        // The phone can join for text and actions while the same call still uses wrist audio.
+        if (voiceCallId == null && wrist != null && wrist.session().equals(sessionId))
+            return message.put("voiceCallId", wrist.call());
+        message.put("callDevice", new JSONObject().put("kind", "phone").put("name", phoneName));
+        if (voiceCallId != null) message.put("voiceCallId", voiceCallId);
+        else if ("gemini".equals(provider)) message.put("voiceCallId", JSONObject.NULL);
+        return message;
     }
 
     boolean session(String id, String owner, String frameProvider, int nextEpoch) {

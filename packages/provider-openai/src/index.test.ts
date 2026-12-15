@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import {
   AcknowledgementFailed,
   createAnswerPicker,
@@ -46,6 +46,8 @@ const budget = (maxItems: number, maxUtf8Bytes: number, includedItems: number, b
 function harness(
   options: {
     recordCalls?: boolean;
+    isMediaReconnect?: boolean;
+    callDevice?: { kind: "phone" | "watch" | "desktop"; name?: string };
     intent?: TurnIntent;
     /** Register verdicts, one per user turn, in order; an error is thrown by the judge. */
     registers?: Array<{ register: Register; confidence: number } | Error>;
@@ -166,6 +168,10 @@ function harness(
         voiceSessionId: "voice-1",
         sdp: SDP,
         persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+        ...(options.callDevice && { callDevice: options.callDevice }),
+        ...(options.isMediaReconnect !== undefined && {
+          isMediaReconnect: options.isMediaReconnect,
+        }),
         ...(contextSnapshot ? { contextSnapshot } : {}),
         ...(dcid !== undefined ? { dcid } : {}),
         ...(priorDialogueAgeMs !== undefined ? { priorDialogueAgeMs } : {}),
@@ -207,6 +213,102 @@ test("standby outranks transcript tails and their timers until speech resumes", 
 });
 
 describe("OpenAiLiveGateway", () => {
+  test.each(["watch", "phone", "desktop"] as const)(
+    "only a watch farewell uses the provider hangup (%s)",
+    async (kind) => {
+      const live = harness({ callDevice: { kind } });
+      await live.start();
+      jest.useFakeTimers();
+      try {
+        live.say("Bye, Kate.");
+        jest.advanceTimersByTime(2000);
+        expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
+        // Transcript fragments may arrive together ahead of their audio.
+        for (const [index, delta] of [
+          "Go cause ",
+          "some fashionable chaos. ",
+          "Bye, Joe!",
+        ].entries())
+          live.push({
+            type: "session.output_transcript.delta",
+            delta,
+            start_ms: 2000 + index * 1000,
+            end_ms: 3000 + index * 1000,
+          });
+        jest.advanceTimersByTime(2000);
+        expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
+        jest.advanceTimersByTime(2000);
+        expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(
+          kind === "watch" ? 1 : 0,
+        );
+      } finally {
+        live.gateway.closeAll();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  test("a short watch goodbye arriving ahead of its audio waits for the session timeline", async () => {
+    const live = harness({ callDevice: { kind: "watch" } });
+    await live.start();
+    jest.useFakeTimers();
+    try {
+      // The input has already played, but the reply is scheduled two seconds later.
+      live.push({
+        type: "session.input_transcript.delta",
+        delta: "See ya.",
+        start_ms: 9600,
+        end_ms: 10000,
+      });
+      live.push({
+        type: "session.output_transcript.delta",
+        delta: "Bye!",
+        start_ms: 12000,
+        end_ms: 12400,
+      });
+      jest.advanceTimersByTime(2400);
+      expect(live.sent.some((event) => event.type === "session.close")).toBeFalse();
+      jest.advanceTimersByTime(1000);
+      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(1);
+    } finally {
+      live.gateway.closeAll();
+      jest.useRealTimers();
+    }
+  });
+
+  test("losing the sideband disarms a pending watch farewell", async () => {
+    const live = harness({ callDevice: { kind: "watch" } });
+    await live.start();
+    live.say("Bye.");
+    live.reply("Bye!");
+    live.socket().onclose();
+    try {
+      await live.gateway.waitUntilConnected({
+        voiceSessionId: "voice-1",
+        providerSessionId: "live_1",
+      });
+      await Bun.sleep(2000);
+      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
+  test("a watch farewell cannot close a replacement call on the same thread", async () => {
+    const live = harness({ callDevice: { kind: "watch" } });
+    await live.start();
+    live.say("Bye.");
+    live.reply("Bye!");
+    live.push({ type: "session.closed" });
+    await live.start();
+    try {
+      await Bun.sleep(2000);
+      expect(live.sent.filter((event) => event.type === "session.close")).toHaveLength(0);
+    } finally {
+      live.gateway.closeAll();
+    }
+  });
+
   test("standby leaves the call attached, with distinct transitions and cumulative usage", async () => {
     const live = harness();
     await live.start();
@@ -1442,6 +1544,32 @@ describe("OpenAiLiveGateway", () => {
     const input = live.requests[0]!.body.session.input;
     expect(input.map((item: any) => item.role)).toEqual(["user", "assistant", "developer"]);
     expect(input[1].content[0]).toEqual({ type: "output_text", text: "Second." });
+    expect(input[2].content[0].text).toContain("just reconnected");
+  });
+
+  test("a new logical call treats even seconds-old device dialogue as historical", async () => {
+    const device = { kind: "phone", name: 'Joe’s "daily" phone' } as const;
+    const live = harness({ isMediaReconnect: false, callDevice: device });
+    await live.start(earlierSnapshot, undefined, 15_000);
+    const input = live.requests[0]!.body.session.input;
+    expect(input.map((item: any) => item.role)).toEqual([
+      "developer",
+      "user",
+      "assistant",
+      "developer",
+    ]);
+    expect(input[0].content[0].text).toContain("earlier call");
+    expect(input[2].content[0]).toEqual({ type: "output_text", text: "Second." });
+    expect(input[3].content[0].text).toContain("The call just connected.");
+    expect(input[3].content[0].text).toContain(`Current call device: ${JSON.stringify(device)}`);
+    expect(input[3].content[0].text).not.toContain("just reconnected");
+  });
+
+  test("repairing the same logical call reconnects even with old dialogue", async () => {
+    const live = harness({ isMediaReconnect: true });
+    await live.start(earlierSnapshot, undefined, 5 * 60 * 60_000);
+    const input = live.requests[0]!.body.session.input;
+    expect(input.map((item: any) => item.role)).toEqual(["user", "assistant", "developer"]);
     expect(input[2].content[0].text).toContain("just reconnected");
   });
 
