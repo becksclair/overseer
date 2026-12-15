@@ -600,6 +600,18 @@ describe("input", () => {
       expect(await invoke("desktop_click", { observation: id, ...args })).toMatchObject({ code });
     expect(service.actions()).toEqual([]);
 
+    service.act = () => ({
+      type: "error",
+      code: "ActionRequiresPhysicalInput",
+      message: "Private",
+    });
+    const blocked = await invoke("desktop_click", { observation: id, x: 1, y: 1 });
+    expect(blocked).toMatchObject({
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      reason: expect.stringContaining("That input was refused"),
+    });
+    expect(JSON.stringify(blocked)).not.toContain("answer any dialog");
     service.act = () => ({ type: "error", code: "InvalidRequest", message: "Private" });
     const refusal = await invoke("desktop_press_key", { observation: id, key: "Nope" });
     expect(refusal).toMatchObject({

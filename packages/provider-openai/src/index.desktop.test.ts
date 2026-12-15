@@ -936,6 +936,7 @@ test("after a final answer, reassurance, a request for a moment and status canno
   await Bun.sleep(30);
   expect(f.sent.at(-1)).toMatchObject({ delegation_id: "status" });
   expect(f.sent.at(-1)?.content).toContain("no active");
+  expect(f.sent.at(-1)?.content).toContain("Do not guess which steps remain");
   f.speak("Any updates?");
   await Bun.sleep(30);
   expect(f.sent.at(-1)).toMatchObject({ delegation_id: null });

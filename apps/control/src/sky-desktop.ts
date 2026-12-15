@@ -145,8 +145,7 @@ const reasons: Record<string, string> = {
   ElementNotVisible: "The element has no visible part in the image. Scroll it into view.",
   PointOutsideImage: "The point lies outside the observed image.",
   ActionRequiresPhysicalInput:
-    "A dialog or another window is in the way, or this window could not come to the front. " +
-    "Observe it, and answer any dialog first.",
+    "That input was refused. Check the current target before choosing another way to interact.",
   ActionUnsupportedForEnvironment: "This element does not offer that operation.",
   PermissionRequired: "macOS has not granted the desktop service the permission this needs.",
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",

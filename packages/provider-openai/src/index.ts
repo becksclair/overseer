@@ -1776,7 +1776,8 @@ export class OpenAiLiveGateway {
   }
 
   private desktopStatus(call: ActiveCall, work?: VisualTurnState): string | undefined {
-    if (!work) return "There's no active Mac task.";
+    if (!work)
+      return "There's no active Mac task. Use only a result you received for this task. Do not guess which steps remain.";
     // Releasing the speech hold can deliver a final answer. Don't talk over it.
     if (call.desktopWork !== work) return;
     const state = work.detailTimer ? "The Mac task is paused for clarification. " : "";

@@ -382,7 +382,7 @@ test("a dialog already reported does not hide what is proven inside it", async (
   expect(work.said).toEqual(["A dialog is open.", "Text that was typed is in its field."]);
 });
 
-test("an obstacle is reported once, and an ordinary refusal is not", async () => {
+test("one refused operation does not imply the window is blocked", async () => {
   const work = acting({ effect: "changed" });
   for (const code of [
     "StaleObservation",
@@ -395,7 +395,11 @@ test("an obstacle is reported once, and an ordinary refusal is not", async () =>
     await work.act({ x: code });
     await work.send();
   }
-  expect(work.said).toEqual(["The window can't take input. Something may be in the way."]);
+  expect(work.said).toEqual([]);
+  work.next({ effect: "verified", proof: proof("state", "toggle_on") });
+  await work.act({ x: 1 });
+  await work.send();
+  expect(work.said).toEqual(["An option was switched."]);
 });
 
 test("returning to the same screen is reported as a detour, once", async () => {

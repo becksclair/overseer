@@ -23,10 +23,7 @@ const milestones = new Map([
  * fixed text that never repeats the screen or the input. A changed window alone proves nothing.
  */
 function milestonesIn(result: SkyDesktopResult, repeating: boolean): string[] {
-  if (result.kind === "refused")
-    return result.code === "ActionRequiresPhysicalInput"
-      ? ["The window can't take input. Something may be in the way."]
-      : [];
+  // A refused operation can be followed by a successful one in the same window.
   if (result.kind !== "action") return [];
   if (!result.completed) return ["One input could not be confirmed."];
 
@@ -322,7 +319,7 @@ function refusalNotice(code: string): string | undefined {
     case "ElementNotVisible":
       return "The control is out of view.";
     case "ActionRequiresPhysicalInput":
-      return "I couldn't bring the target into focus. A dialog or another window may be in the way.";
+      return "The Mac refused that input. I couldn't confirm the change.";
     case "ServiceUnavailable":
       return "I couldn't reach the Mac desktop service.";
     case "DesktopBusy":
