@@ -1,0 +1,131 @@
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute } from "node:path";
+
+const kinds = [
+  "request",
+  "decision",
+  "capture",
+  "action",
+  "readback",
+  "retry",
+  "correction",
+  "cancellation",
+  "delivery",
+  "claim",
+  "playback",
+  "usage",
+  "failure",
+] as const;
+const statuses = [
+  "start",
+  "ok",
+  "failed",
+  "cancelled",
+  "verified",
+  "mismatch",
+  "progress",
+  "final",
+  "blocked",
+] as const;
+const operations = new Set(
+  `observe capture screenshot list_windows focus_window read click double_click right_click drag
+   move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
+   capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
+   desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
+   press paste hotkey`.split(/\s+/),
+);
+const metrics = [
+  "durationMs",
+  "attempt",
+  "inputTokens",
+  "outputTokens",
+  "cachedTokens",
+  "costUsd",
+] as const;
+export type DesktopEvent = {
+  kind: (typeof kinds)[number];
+  status?: (typeof statuses)[number];
+  /** Stable work and step identifiers. Never use a prompt or target as an identifier. */
+  id?: string;
+  stepId?: string;
+  operation?: string;
+} & Partial<Record<(typeof metrics)[number], number>>;
+
+export const desktopTraceLimit = 1024 * 1024;
+
+// Re-project even on replay. A trace file is not a trusted source of display text.
+export function projectDesktopEvent(event: DesktopEvent, replay = false): DesktopEvent | undefined {
+  if (
+    !kinds.includes(event?.kind) ||
+    (event.status !== undefined && !statuses.includes(event.status))
+  )
+    return;
+  const safe: DesktopEvent = { kind: event.kind, status: event.status };
+  if (operations.has(event.operation ?? "")) safe.operation = event.operation;
+  for (const key of ["id", "stepId"] as const) {
+    const id = event[key];
+    if (typeof id === "string" && id.length > 0 && id.length <= 256)
+      safe[key] =
+        replay && /^[a-f0-9]{20}$/.test(id)
+          ? id
+          : createHash("sha256").update(id).digest("hex").slice(0, 20);
+  }
+  for (const key of metrics) {
+    const value = event[key];
+    if (typeof value === "number" && value >= 0 && value <= Number.MAX_SAFE_INTEGER)
+      safe[key] = value;
+  }
+  return safe;
+}
+
+/** Synthetic runs only. A missing, full or unusable trace must never affect the call. */
+export function desktopTelemetry(event: DesktopEvent): void {
+  const path = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+  if (!path || !isAbsolute(path) || !path.endsWith(".jsonl")) return;
+  try {
+    const atMs = Date.now();
+    const profile = dirname(path);
+    if (
+      !basename(profile).startsWith("overseer-desktop-eval-") ||
+      realpathSync(dirname(profile)) !== realpathSync(tmpdir())
+    )
+      return;
+    const directory = lstatSync(profile);
+    if (
+      !directory.isDirectory() ||
+      (directory.mode & 0o077) !== 0 ||
+      directory.uid !== process.getuid?.()
+    )
+      return;
+    const safe = projectDesktopEvent(event);
+    if (!safe) return;
+    const line = JSON.stringify({ atMs, ...safe }) + "\n";
+    const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
+    const fd = openSync(path, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600);
+    try {
+      const file = fstatSync(fd);
+      if (
+        file.isFile() &&
+        file.nlink === 1 &&
+        file.uid === directory.uid &&
+        (file.mode & 0o077) === 0 &&
+        file.size + line.length <= desktopTraceLimit
+      )
+        writeSync(fd, line);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // No errors or paths in production logs.
+  }
+}

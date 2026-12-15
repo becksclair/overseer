@@ -1,0 +1,91 @@
+import { expect, test } from "bun:test";
+import {
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { desktopTelemetry, desktopTraceLimit, type DesktopEvent } from "./desktop-telemetry";
+
+function withProfile(run: (path: string) => void) {
+  const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
+  const previous = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+  try {
+    const path = join(profile, "trace.jsonl");
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = path;
+    run(path);
+  } finally {
+    if (previous === undefined) delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+    else process.env.OVERSEER_DESKTOP_EVAL_TRACE = previous;
+    rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+test("synthetic trace is opt-in, private and built from a closed vocabulary", () => {
+  withProfile((path) => {
+    const event = {
+      kind: "action",
+      status: "ok",
+      id: "private",
+      stepId: "private-step",
+      operation: "private",
+      inputTokens: "private",
+      payload: "private",
+      atMs: 42,
+    } as unknown as DesktopEvent;
+    delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+    desktopTelemetry(event);
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = path;
+    desktopTelemetry({ ...event, kind: "private" } as unknown as DesktopEvent);
+    desktopTelemetry({ ...event, status: "private" } as unknown as DesktopEvent);
+    expect(existsSync(path)).toBeFalse();
+    desktopTelemetry(event);
+    desktopTelemetry({ ...event, kind: "readback", status: "verified", operation: "verify" });
+    const trace = readFileSync(path, "utf8");
+    expect(trace).not.toContain("private");
+    const rows = trace
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(2);
+    expect(rows[0].atMs).toBeGreaterThan(42);
+    expect(rows[0].id).toBe(rows[1].id);
+    expect(rows[0].stepId).not.toBe(rows[1].id);
+    expect(rows[1].operation).toBe("verify");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+});
+
+test("rejects links, ordinary profiles and full files without interrupting the caller", () => {
+  withProfile((path) => {
+    const target = path + ".fixture";
+    writeFileSync(target, "", { mode: 0o600 });
+    symlinkSync(target, path);
+    desktopTelemetry({ kind: "request" });
+    const hardlink = path + ".jsonl";
+    linkSync(target, hardlink);
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = hardlink;
+    desktopTelemetry({ kind: "request" });
+    expect(statSync(target).size).toBe(0);
+    const ordinary = mkdtempSync(join(tmpdir(), "overseer-other-"));
+    try {
+      const other = join(ordinary, "trace.jsonl");
+      process.env.OVERSEER_DESKTOP_EVAL_TRACE = other;
+      desktopTelemetry({ kind: "request" });
+      expect(existsSync(other)).toBeFalse();
+    } finally {
+      rmSync(ordinary, { recursive: true });
+    }
+    const full = path + ".full.jsonl";
+    writeFileSync(full, Buffer.alloc(desktopTraceLimit - 1), { mode: 0o600 });
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = full;
+    desktopTelemetry({ kind: "request" });
+    expect(statSync(full).size).toBe(desktopTraceLimit - 1);
+  });
+});
