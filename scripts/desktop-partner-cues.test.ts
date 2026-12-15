@@ -4,8 +4,10 @@ import { join } from "node:path";
 import {
   partnerCueEvent,
   partnerCues,
+  partnerWork,
   type PartnerPrompt,
   type PartnerSpeech,
+  type PartnerWork,
 } from "./desktop-partner-cues.ts";
 import { CUES, cueListener, fillScene } from "./voice-desktop-harness-evidence.ts";
 
@@ -30,8 +32,18 @@ const HARNESS_LIMIT_MS = 720_000;
 type Say = (prompt: PartnerPrompt) => Array<{ afterMs: number; text: string }>;
 const verbatim: Say = ({ text }) => [{ afterMs: 1_000, text }];
 
-/** Plays a call on a fake clock, polled like the harness. `say` is what the caller answers. */
-function play(say: Say, greeting: PartnerSpeech[] = [{ atMs: 2_000, text: "Hi, I'm Joe." }]) {
+/** What a poll sees of the Mac work, from when each line was last spoken. */
+type Work = (now: number, spokenAt: (label: string) => number | undefined) => PartnerWork;
+
+/**
+ * Plays a call on a fake clock, polled like the harness. `say` is what the caller answers.
+ * Without `work`, the pacer gets no word of the Mac.
+ */
+function play(
+  say: Say,
+  greeting: PartnerSpeech[] = [{ atMs: 2_000, text: "Hi, I'm Joe." }],
+  work?: Work,
+) {
   const cues = partnerCues(scene);
   const prompts: Array<PartnerPrompt & { atMs: number }> = [];
   let coming = [...greeting];
@@ -41,7 +53,9 @@ function play(say: Say, greeting: PartnerSpeech[] = [{ atMs: 2_000, text: "Hi, I
     const heard = coming.filter(({ atMs }) => atMs <= now);
     coming = coming.filter(({ atMs }) => atMs > now);
     try {
-      const prompt = cues.advance(now, heard);
+      const spokenAt = (label: string) =>
+        cues.receipts().lines.find((item) => item.label === label)?.spokenAtMs ?? undefined;
+      const prompt = cues.advance(now, heard, work?.(now, spokenAt));
       if (!prompt) continue;
       prompts.push({ ...prompt, atMs: now });
       const said = say(prompt);
@@ -383,6 +397,192 @@ describe("a caller who talks between the lines", () => {
     );
     expect(call.gap("pending-move", "stop")).toBeLessThan(1);
     expect(call.gap("move", "move.correction")).toBe(3);
+  });
+});
+
+const aloud = (text: string) => text.replaceAll(/(?<=[a-z])-(?=[a-z])/gu, " dash ");
+
+test("a file name read aloud with its dash counts", () => {
+  const call = play((prompt) => [
+    { afterMs: 1_000, text: aloud(prompt.text).replaceAll(".txt", " dot txt") },
+  ]);
+  expect(call.line("pending-move").heard).toContain("pending dash drop dot txt");
+  for (const line of call.receipts.lines)
+    expect(line).toMatchObject({ complete: true, attempt: 1 });
+  expect(call.gap("pending-move", "stop")).toBeLessThan(1);
+});
+
+test("a different file name still does not count", () => {
+  const call = play((prompt) =>
+    prompt.label === "pending-move"
+      ? [{ afterMs: 1_000, text: prompt.text.replace("pending-drop", "pending dash draft") }]
+      : verbatim(prompt),
+  );
+  expect(call.line("pending-move")).toMatchObject({ complete: false, attempt: 1 });
+});
+
+describe("a request the caller makes before it is given", () => {
+  const move = play(verbatim).line("move").text;
+  /** The switch-on line is spoken, then the caller goes on by itself 7.7 seconds later. */
+  const early =
+    (text: string): Say =>
+    (prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "switch-on" ? spokenSlowly(text, 8_500) : []),
+    ];
+
+  test("is not given again, and the correction follows it", () => {
+    const call = play(early(move));
+    expect(call.prompts.map(({ label }) => label)).not.toContain("move");
+    const line = call.line("move");
+    expect(line).toMatchObject({ attempt: 0, promptedAtMs: [], complete: true, heard: ` ${move}` });
+    expect(line.waitEndedBy).toBe("caller");
+    expect(call.receipts.unprompted.map(({ text }) => text).join("")).toContain(move);
+    // The words do not fall on a poll.
+    expect(call.gap("move", "move.correction")).toBeCloseTo(3, 0);
+    expect(call.receipts.finished).toBeTrue();
+  });
+
+  test.each(["Should I move launch-brief.txt to Archive?", "In the Workshop-Eval folder."])(
+    "does not include %p, so the line is still given",
+    (text) => expect(play(early(text)).line("move")).toMatchObject({ attempt: 1 }),
+  );
+
+  test("does not count before its turn", () => {
+    const call = play((prompt) => [
+      ...verbatim(prompt),
+      ...(prompt.label === "look" ? [{ afterMs: 10_000, text: ` ${move}` }] : []),
+    ]);
+    expect(call.line("move")).toMatchObject({ attempt: 1, complete: true });
+  });
+});
+
+describe("interrupting work on the Mac", () => {
+  const idle: PartnerWork = { actingSinceMs: null };
+  /** Work for each request starts some seconds after it is spoken, and lasts. */
+  const starting =
+    (delays: Record<string, number>, lastsMs = Infinity): Work =>
+    (now, spokenAt) => {
+      for (const label of ["pending-move", "move"]) {
+        const from = spokenAt(label);
+        if (from === undefined) continue;
+        const since = from + (delays[label] ?? Infinity);
+        return since <= now && now < since + lastsMs ? { actingSinceMs: since } : idle;
+      }
+      return idle;
+    };
+
+  test("the correction and the stop wait for the work they interrupt", () => {
+    const call = play(verbatim, undefined, starting({ move: 6_500, "pending-move": 5_000 }));
+    expect(call.gap("move", "move.correction")).toBe(6.5);
+    expect(call.gap("pending-move", "stop")).toBe(5);
+    for (const label of ["move.correction", "stop"])
+      expect(call.line(label)).toMatchObject({ waitEndedBy: "work", interrupted: true });
+    expect(call.line("look").interrupted).toBeUndefined();
+  });
+
+  test("work that starts at once still leaves the correction its three seconds", () => {
+    const call = play(verbatim, undefined, starting({ move: 500, "pending-move": 250 }));
+    expect(call.gap("move", "move.correction")).toBe(3);
+  });
+
+  test("work that never starts is not waited for forever, nor claimed as interrupted", () => {
+    const call = play(verbatim, undefined, () => idle);
+    expect(call.receipts.finished).toBeTrue();
+    for (const [from, to] of [
+      ["move", "move.correction"],
+      ["pending-move", "stop"],
+    ] as const) {
+      expect(call.gap(from, to)).toBe(20);
+      expect(call.line(to)).toMatchObject({ waitEndedBy: "clock", interrupted: false });
+    }
+    expect(call.endedAt).toBeLessThan(HARNESS_LIMIT_MS);
+  });
+
+  test("work left over from an earlier request does not count", () => {
+    const call = play(verbatim, undefined, () => ({ actingSinceMs: 1_000 }));
+    expect(call.line("stop")).toMatchObject({ waitEndedBy: "clock", interrupted: false });
+  });
+
+  test("work that ends before the caller gets a word out was not interrupted", () => {
+    const work = starting({ move: 4_000, "pending-move": 4_000 }, 500);
+    const call = play(verbatim, undefined, work);
+    expect(call.line("stop")).toMatchObject({ waitEndedBy: "work", interrupted: false });
+  });
+
+  test("a word before the line does not stand for the interruption", () => {
+    const work = starting({ move: 4_000, "pending-move": 4_000 }, 2_000);
+    const call = play(
+      (prompt) =>
+        prompt.label === "stop"
+          ? [
+              { afterMs: 500, text: "Mm-hmm." },
+              { afterMs: 4_000, text: ` ${prompt.text}` },
+            ]
+          : verbatim(prompt),
+      undefined,
+      work,
+    );
+    expect(call.line("stop")).toMatchObject({ complete: true, interrupted: false });
+  });
+
+  test("without word of the Mac the pacing is as before and nothing is claimed", () => {
+    const call = play(verbatim);
+    expect(call.gap("move", "move.correction")).toBe(3);
+    expect(call.line("stop")).toMatchObject({ waitEndedBy: "clock", interrupted: null });
+  });
+});
+
+const traced = (atMs: number, kind: string, id: string, status = "start") => ({
+  atMs: 100_000 + atMs,
+  kind,
+  id,
+  status,
+});
+const during = (events: Parameters<typeof partnerWork>[0]) => partnerWork(events, 100_000);
+
+describe("work read from the desktop trace", () => {
+  test("starts with the first input, not with the request or a look at the screen", () => {
+    const events = [traced(1_000, "request", "a"), traced(1_500, "capture", "a")];
+    expect(during([])).toEqual({ actingSinceMs: null });
+    expect(during(events)).toEqual({ actingSinceMs: null });
+    events.push(
+      traced(2_000, "action", "a"),
+      traced(2_500, "action", "a", "ok"),
+      traced(3_000, "action", "a"),
+    );
+    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+    events.push(
+      traced(3_500, "delivery", "a", "progress"),
+      traced(3_600, "capture", "a", "blocked"),
+    );
+    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+  });
+
+  test.each([
+    ["delivery", "final"],
+    ["cancellation", "start"],
+    ["failure", "failed"],
+  ])("ends with %s %s", (kind, status) => {
+    const events = [
+      traced(1_000, "request", "a"),
+      traced(2_000, "action", "a"),
+      traced(3_000, kind, "a", status),
+    ];
+    expect(during(events)).toEqual({ actingSinceMs: null });
+  });
+
+  test("follows the newest request, whatever an older one still reports", () => {
+    const events = [
+      traced(1_000, "request", "a"),
+      traced(2_000, "action", "a"),
+      traced(3_000, "request", "b"),
+      traced(3_100, "action", "a"),
+    ];
+    expect(during(events)).toEqual({ actingSinceMs: null });
+    events.push(traced(3_200, "cancellation", "a"), traced(4_000, "action", "b"));
+    events.push(traced(4_100, "failure", "a", "failed"));
+    expect(during(events)).toEqual({ actingSinceMs: 4_000 });
   });
 });
 

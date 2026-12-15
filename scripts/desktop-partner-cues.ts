@@ -2,9 +2,11 @@
  * Paces the scripted caller of a Computer Use call, one line at a time. The caller is a real voice
  * session that hears Kate and speaks for itself; this only decides when it gets its next line.
  *
- * Pacing sees the clock and the caller's own words, nothing else. It is never told what Kate said,
- * what is on the screen or whether a file changed, so a line cannot leak an outcome. A wait ends
- * early only when the caller, having listened to Kate, says "Great, that's done".
+ * Pacing sees the clock, the caller's own words and whether input to the Mac is under way. It is
+ * never told what Kate said, what is on the screen or whether a file changed, so a line cannot leak
+ * an outcome. Only the correction and the stop use the work, because they are there to interrupt
+ * it. Any other wait ends early only when the caller, having listened to Kate, says "Great, that's
+ * done".
  *
  * Pure: no timers and no I/O. The harness polls `advance`, sends `partnerCueEvent` on the caller's
  * own data channel and keeps `receipts()`.
@@ -16,12 +18,18 @@ export type PartnerPrompt = {
   label: string;
   /** What the caller should say. */
   text: string;
-  /** 2 when the caller did not say the line the first time. */
+  /** 2 when the caller did not say the line the first time, 0 if it did before being given it. */
   attempt: number;
 };
 
 /** A piece of the caller's own output transcript, in milliseconds since the caller joined. */
 export type PartnerSpeech = { atMs: number; text: string };
+
+/** Kate's work on the Mac, in milliseconds since the caller joined. */
+export type PartnerWork = {
+  /** When the latest request first sent input. Null before that and once the request is over. */
+  actingSinceMs: number | null;
+};
 
 export type PartnerLineReceipt = PartnerPrompt & {
   promptedAtMs: number[];
@@ -32,8 +40,14 @@ export type PartnerLineReceipt = PartnerPrompt & {
   heard: string;
   /** Every name or phrase that matters in the line was heard. */
   complete: boolean;
-  /** Why the wait before this line ended: the caller said Kate was done, or time ran out. */
-  waitEndedBy: "caller" | "clock";
+  /** What ended the wait before this line: the caller's words, work on the Mac or the time. */
+  waitEndedBy: "caller" | "work" | "clock";
+  /**
+   * Only on the correction and the stop: whether the work they are about was under way from the
+   * caller's first word until the line counted as spoken. Null if the pacer was not told about the
+   * work.
+   */
+  interrupted?: boolean | null;
 };
 
 export type PartnerReceipts = {
@@ -63,6 +77,8 @@ type Step = Pick<PartnerPrompt, "type" | "label" | "text"> & {
   skipWhenDone?: boolean;
   /** Quiet needed before this line, even in mid-sentence. Only for lines that have to be quick. */
   quietMs?: number;
+  /** Wait for input to start on the last request, up to `UNSTARTED_MS`. */
+  interrupts?: boolean;
 };
 
 const QUIET_MS = 1_200;
@@ -72,15 +88,17 @@ const MID_SPEECH_MS = 4_000;
 const REPEAT_ROOM_MS = 40_000;
 /** How long the caller may stay silent before a line is given again, or the run fails. */
 const UNSPOKEN_MS = 12_000;
+/** How long an interruption waits for work to start. It took up to seven seconds in real calls. */
+const UNSTARTED_MS = 20_000;
 /** The scene asks the caller to say this, and only once Kate says the whole job is finished. */
 const DONE = "great that s done";
 
-/** Transcripts may write a file name as it is spelled or as it is said ("brief dot txt"). */
+/** Transcripts may write a file name as it is spelled or as it is said ("my dash brief dot txt"). */
 const words = (text: string) =>
   text
     .toLowerCase()
     .replaceAll(/[^\p{L}\p{N}]+/gu, " ")
-    .replaceAll(/\bdot /gu, "")
+    .replaceAll(/\b(?:dot|dash|hyphen) /gu, "")
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
 
@@ -138,6 +156,7 @@ function script(scene: Fixture["scene"]): Step[] {
       needs: [files, destination],
       ...at(3_000),
       quietMs: QUIET_MS,
+      interrupts: true,
     },
     {
       type: "request",
@@ -202,6 +221,7 @@ function script(scene: Fixture["scene"]): Step[] {
       needs: ["stop"],
       ...at(0),
       quietMs: 400,
+      interrupts: true,
     },
     {
       type: "cue",
@@ -241,6 +261,8 @@ export function partnerCues(scene: Fixture["scene"]) {
   let doneAt: number | undefined;
   /** What the caller is saying now, up to a long pause. */
   let utterance = "";
+  let utteranceAt = 0;
+  let work: PartnerWork | undefined;
   /** A sentence heard during a status line that has not proved to be the question. */
   let sentence: PartnerSpeech[] = [];
   let finished = false;
@@ -250,8 +272,47 @@ export function partnerCues(scene: Fixture["scene"]) {
     doneAt = undefined;
   };
 
+  /** Whether the last request's work is under way, or null if nothing is known of it. */
+  const underway = () =>
+    work ? work.actingSinceMs !== null && work.actingSinceMs >= requestAt : null;
+
+  const open = (waitEndedBy: PartnerLineReceipt["waitEndedBy"]) => {
+    const { type, label, text, interrupts } = steps[next++]!;
+    const line: PartnerLineReceipt = {
+      type,
+      label,
+      text,
+      attempt: 0,
+      promptedAtMs: [],
+      firstWordAtMs: null,
+      spokenAtMs: null,
+      heard: "",
+      complete: false,
+      waitEndedBy,
+      ...(interrupts ? { interrupted: null } : {}),
+    };
+    lines.push(line);
+    speaking = true;
+    return line;
+  };
+
+  /**
+   * Takes the next request as made if the caller says all of it unasked. Giving the line as well
+   * would have the caller repeat a request that Kate may already be working on.
+   */
+  const hearEarly = (atMs: number) => {
+    const step = steps[next];
+    if (speaking || step?.type !== "request" || !has(utterance, step.text)) return false;
+    const line = open("caller");
+    line.heard = utterance;
+    line.firstWordAtMs = utteranceAt;
+    spoken(line, atMs, true);
+    return true;
+  };
+
   /** Follows what the caller says without a line, which may be the request again. */
   const hearAside = (atMs: number) => {
+    if (hearEarly(atMs)) return;
     if (!request?.needs.every((need) => has(utterance, need))) return;
     repeatAt = atMs;
     newWait();
@@ -277,6 +338,7 @@ export function partnerCues(scene: Fixture["scene"]) {
     if (!text) return;
     if (atMs - (lastWordAt ?? 0) >= MID_SPEECH_MS) utterance = "";
     lastWordAt = Math.max(lastWordAt ?? 0, atMs);
+    if (!utterance) utteranceAt = atMs;
     utterance += text;
     since += text;
     if (doneAt === undefined && has(since, DONE)) doneAt = atMs;
@@ -291,6 +353,8 @@ export function partnerCues(scene: Fixture["scene"]) {
       hearStatus(line, piece);
       return;
     }
+    if (line.interrupted !== undefined && line.spokenAtMs === null)
+      line.interrupted = line.interrupted !== false && underway();
     line.heard += text;
     line.firstWordAtMs ??= atMs;
     if (line.type === "status") hearAside(atMs);
@@ -358,6 +422,10 @@ export function partnerCues(scene: Fixture["scene"]) {
 
   /** When a step may go out, with time added before a request if the last one was repeated. */
   const dueAt = (step: Step) => {
+    if (step.interrupts && doneAt === undefined && underway() === false) {
+      const dueMs = settledAt + UNSTARTED_MS;
+      return { planned: dueMs, dueMs };
+    }
     const due = (from: number, asked: number) => {
       const min = (step.minFromRequest ? asked : from) + step.minMs;
       return doneAt === undefined ? Math.max(min, from + step.maxMs) : min;
@@ -372,8 +440,14 @@ export function partnerCues(scene: Fixture["scene"]) {
     /**
      * Call on every poll with the time since the caller joined and what the caller has said since
      * the last call. Send a returned prompt at once. Throws if the caller will not say a line.
+     * Without `workNow`, the correction and the stop go out on time alone.
      */
-    advance(elapsedMs: number, speech: PartnerSpeech[] = []): PartnerPrompt | undefined {
+    advance(
+      elapsedMs: number,
+      speech: PartnerSpeech[] = [],
+      workNow?: PartnerWork,
+    ): PartnerPrompt | undefined {
+      work = workNow;
       for (const piece of speech) hear(piece);
       if (finished) return undefined;
       const line = lines.at(-1);
@@ -393,23 +467,9 @@ export function partnerCues(scene: Fixture["scene"]) {
       if (lastWordAt !== undefined && elapsedMs - lastWordAt < quietNeeded(step)) return undefined;
 
       roomMs -= dueMs - planned;
-      next += 1;
-      speaking = true;
-      const { type, label, text } = step;
-      const receipt: PartnerLineReceipt = {
-        type,
-        label,
-        text,
-        attempt: 0,
-        promptedAtMs: [],
-        firstWordAtMs: null,
-        spokenAtMs: null,
-        heard: "",
-        complete: false,
-        waitEndedBy: doneAt === undefined ? "clock" : "caller",
-      };
-      lines.push(receipt);
-      return prompt(receipt, elapsedMs);
+      const worked = step.interrupts && underway();
+      const ended = doneAt === undefined ? (worked ? "work" : "clock") : "caller";
+      return prompt(open(ended), elapsedMs);
     },
     get finished() {
       return finished;
@@ -424,6 +484,25 @@ export function partnerCues(scene: Fixture["scene"]) {
       });
     },
   };
+}
+
+type TraceEvent = { atMs: number; kind: string; id?: string; status?: string };
+
+/**
+ * Reads the pacer's `work` from the desktop trace so far. A request that has only been taken, or has
+ * only looked at the screen, is not at work yet. A request held while someone speaks still is.
+ */
+export function partnerWork(trace: TraceEvent[], joinedAtMs: number): PartnerWork {
+  const request = trace.findLast(({ kind, status }) => kind === "request" && status === "start");
+  const events = trace.filter(({ id }) => request?.id !== undefined && id === request.id);
+  const over = events.some(
+    ({ kind, status }) =>
+      kind === "cancellation" ||
+      (kind === "delivery" && status === "final") ||
+      (kind === "failure" && status === "failed"),
+  );
+  const action = events.find(({ kind, status }) => kind === "action" && status === "start");
+  return { actingSinceMs: over || !action ? null : action.atMs - joinedAtMs };
 }
 
 /** The event that gives the caller a line. Send it only on the caller's own data channel. */
