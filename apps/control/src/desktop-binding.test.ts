@@ -974,11 +974,57 @@ test("returning to the same selection signals a replan despite pixel changes and
   const again = await act(child, file);
   expect(again).toHaveProperty("repetition");
   expect(JSON.stringify((again as { repetition: string }).repetition)).not.toContain(file);
-  expect(p.state.progress.some((text) => text.includes("same"))).toBe(true);
+  // Matching titles and selections say nothing about the rest of the screen.
+  expect(p.state.progress).toEqual([]);
   expect(p.state.progress.join(" ")).not.toContain(file);
   expect(await act(home, "Reports")).not.toHaveProperty("repetition");
   expect(await act("Reports", file)).not.toHaveProperty("repetition");
   expect(p.state.stopped).toEqual([]);
+});
+
+test("returning between editors with different contents cannot create a spoken progress fact", async () => {
+  let step = 0;
+  const p = proposalFixture(async (name) => {
+    const n = ++step;
+    p.state.latest = String(n);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(n),
+        window: {
+          pid: 12,
+          window_id: (n % 2) + 1,
+          bundle_id: "com.example.editor",
+          app: "Editor",
+          title: n % 2 ? "Title A" : "Title B",
+          hidden: false,
+          focused: true,
+        },
+        elements: [],
+        png: new Uint8Array([33, n]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  for (const [i, text] of ["", "one", "", "two", ""].entries()) {
+    const [frame] = await Promise.all(
+      p.batch([
+        text
+          ? ["desktop_type_text", { observation: "n" + i, text }]
+          : ["desktop_activate_window", { window_id: 1 }],
+      ]),
+    );
+    const result = await inspectStep(frame);
+    if (i === 4) expect(result?.data).toHaveProperty("repetition");
+    await p.binding.desktop!.beforeSend();
+  }
+  expect(p.state.progress).toEqual([]);
 });
 
 test("a new selection in each window and an identical looking view in another window are progress", async () => {

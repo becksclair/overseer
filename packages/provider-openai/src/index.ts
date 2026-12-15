@@ -406,6 +406,8 @@ type ActiveCall = {
   desktopSpeech?: DesktopSpeech;
   /** After mid-speech revocation only a fresh onset from that owner can bind words. */
   awaitDesktopOnset?: "local" | "provider";
+  /** Speech outlived the hold. Keep no task, transcript or delegation alive for the notice. */
+  expiredNotice?: DesktopSpeech;
   desktopWork?: VisualTurnState;
   /** Only caller text goes to the turn judge. A delivered result is for adjacent status only. */
   desktopRequest?: { text: string; connectionEpoch?: number; result?: string };
@@ -499,6 +501,7 @@ const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer act
 // Releasing a native delegation requires audible commentary. Never give Live a
 // bookkeeping instruction that it could paraphrase to the caller.
 const DESKTOP_RETIRED = "Mm.";
+const DESKTOP_EXPIRED = "I stopped the paused Mac task when the clarification timed out.";
 const DESKTOP_PENDING =
   "The Mac operator is handling this request. A natural acknowledgment is fine, then wait quietly. Only operator updates for this request establish progress, a blocker or an outcome. Never infer one from silence or earlier work.";
 const DESKTOP_HELD = "The Mac task is paused. Ask for only the missing detail in the change.";
@@ -1283,9 +1286,20 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(input.voiceSessionId);
     if (!call || call.providerSessionId !== input.providerSessionId) return false;
     if (start) call.ordinary?.speechStarted();
+    const notice = call.expiredNotice;
+    if (notice && !start && notice[source]) {
+      notice[source] = false;
+      if (!notice.local && !notice.provider) {
+        call.expiredNotice = undefined;
+        if (!call.standby && this.currentDesktopOwner(call, notice))
+          this.desktopNotice(call, DESKTOP_EXPIRED);
+      }
+      return false;
+    }
     if (call.awaitDesktopOnset && (!start || source !== call.awaitDesktopOnset)) return false;
     const speech = start ? this.beginDesktopSpeech(call) : call.desktopSpeech;
     if (!speech || (!start && !speech[source])) return false;
+    call.expiredNotice = undefined;
     call.awaitDesktopOnset = undefined;
     speech[source] = start;
     if (speech.local || speech.provider) {
@@ -1321,11 +1335,15 @@ export class OpenAiLiveGateway {
     work.detailQuestion = question;
     work.detailTimer = setTimeout(() => {
       if (call.desktopWork !== work || !work.detailTimer) return;
-      const announce = !call.desktopSpeech && !call.standby && this.currentDesktopOwner(call, work);
+      const announce = !call.standby && this.currentDesktopOwner(call, work);
+      const speech = call.desktopSpeech;
       this.clearDesktop(call);
       this.desktopRoute("expired");
-      if (announce)
-        this.desktopNotice(call, "I stopped the paused Mac task when the clarification timed out.");
+      if (!announce) return;
+      if (speech?.local || speech?.provider) {
+        const { turnId, mode, local, provider, connectionEpoch } = speech;
+        call.expiredNotice = { turnId, mode, local, provider, connectionEpoch };
+      } else this.desktopNotice(call, DESKTOP_EXPIRED);
     }, this.timing.desktopClarificationMs);
   }
 
@@ -1831,7 +1849,7 @@ export class OpenAiLiveGateway {
           "There's no active Mac task. Last report for this request only.",
           request.result,
         );
-      return "There's no active Mac task or verified result available for this request. Do not guess which steps remain.";
+      return "There's no active Mac task. Only rely on a verified report you already received for this same request. Do not guess which steps remain.";
     }
     // Releasing the speech hold can deliver a final answer. Don't talk over it.
     if (call.desktopWork !== work) return;
@@ -2219,6 +2237,7 @@ export class OpenAiLiveGateway {
               !stop
             : intent === "delegate" ||
               intent === "steer" ||
+              (intent === "cancel" && speech.ordinaryOnly === "disconnected" && !desktopContext) ||
               (speech.ordinaryOnly === "disconnected" &&
                 !call.connected &&
                 delegationId &&
@@ -2610,6 +2629,7 @@ export class OpenAiLiveGateway {
   }
 
   private clearDesktop(call: ActiveCall, reason?: "disconnect"): void {
+    call.expiredNotice = undefined;
     call.desktopRequest = undefined;
     if (
       call.expectVisualAssistantTurn === "desktop" ||

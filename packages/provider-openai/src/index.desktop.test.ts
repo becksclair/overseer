@@ -1173,6 +1173,23 @@ test.each(["stop", "revoke", "epoch", "disconnect", "replace", "idle", "read"] a
   },
 );
 
+test("a later status question cannot deny a prior verified report after a Mac comment", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Save the invoice", "save");
+  await Bun.sleep(35);
+  expect(f.result(f.actions[0]!, "Invoice saved")).toBe(true);
+  f.state.intent = "desktop_comment";
+  f.speak("Okay, thanks.");
+  await Bun.sleep(35);
+  f.state.intent = "status";
+  f.speak("So did that save?", "status");
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).not.toContain("or verified result available");
+  expect(f.sent.at(-1)?.content).toContain("no active Mac task");
+  expect(f.actions).toHaveLength(1);
+});
+
 test("after a final answer, reassurance, a request for a moment and status cannot restart work", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
@@ -1988,6 +2005,26 @@ test("neither active nor completed owner context crosses a connection change", a
   }
 });
 
+test.each(["same", "other"] as const)(
+  "a completed read mode stop at sideband loss targets only the original ordinary owner (%s)",
+  async (owner) => {
+    const f = await fixture("read");
+    f.state.activeTask = "Check the team calendar";
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    f.speak("Cancel that.", "stop");
+    await Bun.sleep(38);
+    f.disconnect();
+    if (owner === "other") f.state.epoch++;
+    verdict.resolve("cancel");
+    await Bun.sleep(45);
+    expect(f.work.map((c) => c.name)).toEqual(owner === "same" ? ["cancel_operator_task"] : []);
+    expect(f.actions).toEqual([]);
+    expect(f.reads).toEqual([]);
+    expect(f.settled).toEqual([]);
+  },
+);
+
 test.each(["judging", "mid-speech", "waiting", "no ID"] as const)(
   "a read-only sideband drop preserves an ordinary request once (%s)",
   async (when) => {
@@ -2211,6 +2248,35 @@ test.each(["revoked", "new speech", "owner changed"] as const)(
     await Bun.sleep(115);
     expect(f.sent.slice(sent).filter((m) => m.type === "session.commentary.append")).toEqual([]);
     expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  },
+);
+
+test.each(["held", "revoked"] as const)(
+  "expiry during an answer waits for the owner's last speech edge (%s)",
+  async (boundary) => {
+    const f = await fixture("on", "desktop", 15, 12, 100);
+    f.state.intent = "desktop";
+    f.speak("Open Maps");
+    await Bun.sleep(35);
+    f.state.intent = "unsure";
+    f.speak("No, could you…");
+    await Bun.sleep(40);
+    const before = f.sent.length;
+    f.gateway.desktopSpeechStarted(session);
+    f.emit({ type: "session.input_audio.speech_started" });
+    await Bun.sleep(129);
+    expect(f.result(f.actions[0]!, "Old report")).toBe(false);
+    expect(f.routes.at(-1)).toBe("expired");
+    if (boundary === "revoked")
+      f.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+    f.gateway.desktopSpeechEnded(session);
+    expect(f.sent.slice(before).filter((m) => m.content?.includes("timed out"))).toHaveLength(0);
+    f.emit({ type: "session.input_audio.speech_stopped" });
+    f.gateway.desktopSpeechEnded(session);
+    expect(f.sent.slice(before).filter((m) => m.content?.includes("timed out"))).toHaveLength(
+      boundary === "held" ? 1 : 0,
+    );
+    expect(f.actions).toHaveLength(1);
   },
 );
 

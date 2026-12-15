@@ -128,7 +128,8 @@ function watchRepetition() {
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
       const revisited = result.kind === "windows" ? false : returned(view);
-      return repeated !== undefined || cycle(2) !== undefined || revisited;
+      const exact = repeated !== undefined || cycle(2) !== undefined;
+      return { exact, replan: exact || revisited };
     },
   };
 }
@@ -313,15 +314,15 @@ export function bindDesktop(
           status: result.kind === "refused" ? "blocked" : "ok",
         });
       }
-      const repeating = repetition.record(request, result);
-      const text = milestonesIn(result, repeating).find((fact) => !reported.has(fact));
+      const { exact, replan } = repetition.record(request, result);
+      const text = milestonesIn(result, exact).find((fact) => !reported.has(fact));
       if (text && !reading) progress = { text, isCurrent: () => !signal.aborted && isCurrent() };
-      if (repeating)
+      if (replan)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
-        ...(repeating && {
+        ...(replan && {
           repetition:
             "Recent steps revisited the same view. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
         }),
