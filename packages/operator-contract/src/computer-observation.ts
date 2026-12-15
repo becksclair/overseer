@@ -1,5 +1,7 @@
 type Observation = { png: Uint8Array; isCurrent: () => boolean };
-type Lease = Observation & { signal: AbortSignal; dispose: () => void };
+type DesktopObservation = { png?: Uint8Array; data: unknown; isCurrent: () => boolean };
+type Live<T> = T & { signal: AbortSignal };
+type Lease = Live<Observation | DesktopObservation> & { dispose: () => void };
 const observations = new WeakMap<object, Lease>();
 const LIFETIME_MS = 20_000;
 
@@ -8,6 +10,16 @@ const LIFETIME_MS = 20_000;
  * Neither JSON nor a structured clone can carry this authority across a process boundary.
  */
 export function computerObservation({ png, isCurrent }: Observation): unknown {
+  return mint({ png, isCurrent });
+}
+
+/** A desktop result carries a single response, including refusals and text-only observations. */
+export function desktopObservation({ png, data, isCurrent }: DesktopObservation): unknown {
+  return mint({ png, data, isCurrent });
+}
+
+function mint(input: Observation | DesktopObservation) {
+  const { png, isCurrent } = input;
   const token = Object.freeze({
     toJSON() {
       throw new Error("A computer observation cannot be serialized");
@@ -18,14 +30,14 @@ export function computerObservation({ png, isCurrent }: Observation): unknown {
   const dispose = () => {
     observations.delete(token);
     clearTimeout(timer);
-    png.fill(0);
+    png?.fill(0);
     expiry.abort();
   };
   // Also erase an abandoned result, e.g. when capture completes after its caller has left.
   const timer = setTimeout(dispose, LIFETIME_MS);
   timer.unref();
   observations.set(token, {
-    png,
+    ...input,
     isCurrent: () => !expiry.signal.aborted && performance.now() < deadline && isCurrent() === true,
     signal: expiry.signal,
     dispose,
@@ -36,7 +48,18 @@ export function computerObservation({ png, isCurrent }: Observation): unknown {
 /** Claim synchronously, once. Ordinary data never enters the callback. */
 export function consumeComputerObservation<T>(
   value: unknown,
-  use: (input: Observation & { signal: AbortSignal }) => Promise<T>,
+  use: (input: Live<Observation>) => Promise<T>,
+): Promise<T> | undefined;
+export function consumeComputerObservation<T>(
+  value: unknown,
+  use: (input: Live<DesktopObservation>) => Promise<T>,
+  kind: "desktop",
+): Promise<T> | undefined;
+export function consumeComputerObservation<T>(
+  value: unknown,
+  ...args:
+    | [use: (input: Live<Observation>) => Promise<T>]
+    | [use: (input: Live<DesktopObservation>) => Promise<T>, kind: "desktop"]
 ): Promise<T> | undefined {
   if (!value || typeof value !== "object") return;
   const lease = observations.get(value);
@@ -44,7 +67,10 @@ export function consumeComputerObservation<T>(
   observations.delete(value);
   return (async () => {
     try {
-      return await use(lease);
+      if ("data" in lease) {
+        if (args.length === 2 && args[1] === "desktop") return await args[0](lease);
+      } else if (args.length === 1) return await args[0](lease);
+      throw new Error("Wrong observation kind");
     } finally {
       lease.dispose();
     }

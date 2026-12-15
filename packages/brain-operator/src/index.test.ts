@@ -6,6 +6,8 @@ import { holdCredentialRead } from "./testing/credential-reads.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import {
   computerObservation,
+  consumeComputerObservation,
+  desktopObservation,
   idleAbortEventId,
   operatorModelSelectionSchema,
   type OperatorAction,
@@ -2830,10 +2832,12 @@ describe("Fireworks foreground Brain", () => {
     expect(wire).toHaveLength(2);
   });
 
-  test.each(["prefix", "call", "group", "extra image"])(
+  test.each(["prefix", "call", "group", "extra image", "desktop history"])(
     "observation refuses a changed %s at the wire",
     async (kind) => {
-      const { run, wire, png } = await visionSetup();
+      const harness = kind === "desktop history" ? await desktopSetup() : await visionSetup();
+      const { run, wire } = harness;
+      const png = "png" in harness ? harness.png : harness.first;
       const prototype = Object.getPrototypeOf(createModels()) as ReturnType<typeof createModels>;
       const stream = prototype.streamSimple;
       let changed = false;
@@ -2857,6 +2861,10 @@ describe("Fireworks foreground Brain", () => {
             )
               throw new Error("Missing fixture messages");
             const messages = payload.messages;
+            if (kind === "desktop history") {
+              if (messages.length < 6) return;
+              messages[2].tool_calls[0].function.arguments = '{"text":"private-history"}';
+            }
             if (kind === "prefix") messages[0].content = "Changed system prompt";
             if (kind === "call") messages.at(-2).tool_call_id = "different";
             if (kind === "group") messages.at(-1).content[0].text = "Changed provenance";
@@ -2868,29 +2876,33 @@ describe("Fireworks foreground Brain", () => {
       cleanup.push(() => spy.mockRestore());
       expect((await run()).at(-1)?.kind).toBe("failed");
       expect(changed).toBe(true);
-      expect(wire).toHaveLength(1);
+      expect(wire).toHaveLength(kind === "desktop history" ? 2 : 1);
       expect(png.some(Boolean)).toBe(false);
     },
   );
 
-  test("the restored observation contributes only its source label to the next binding", async () => {
-    const { run, fixture, manager, operator, open } = await visionSetup();
-    await run();
-    await manager.close();
-    const resumed = await open().bind(operator.target);
-    fixture.inspect((messages) =>
-      fixture.end(messages.at(-1)?.role === "user" ? { toolCall: "other" } : {}),
-    );
-    const sources: unknown[] = [];
-    const tools = modelTools(async (_name, _args, call) => {
-      sources.push(call.untrustedSources);
-      return { kind: "denied", reason: "Unavailable" };
-    });
-    const events = await subscribe(resumed);
-    await resumed.dispatch(modelPrompt("next", "Next"), { tools });
-    await untilTerminal(events);
-    expect(sources).toEqual([["sky-cua"]]);
-  });
+  test.each(["look", "desktop"])(
+    "the restored %s observation contributes only its source label to the next binding",
+    async (kind) => {
+      const { run, fixture, manager, operator, open } =
+        kind === "look" ? await visionSetup() : await desktopSetup();
+      await run();
+      await manager.close();
+      const resumed = await open().bind(operator.target);
+      fixture.inspect((messages) =>
+        fixture.end(messages.at(-1)?.role === "user" ? { toolCall: "other" } : {}),
+      );
+      const sources: unknown[] = [];
+      const tools = modelTools(async (_name, _args, call) => {
+        sources.push(call.untrustedSources);
+        return { kind: "denied", reason: "Unavailable" };
+      });
+      const events = await subscribe(resumed);
+      await resumed.dispatch(modelPrompt("next", "Next"), { tools });
+      await untilTerminal(events);
+      expect(sources).toEqual([["sky-cua"]]);
+    },
+  );
 
   test("the observation binding needs Fireworks, strict raw validation and an empty call", async () => {
     const { operator, manager, fixture, codex, tools, calls, run } = await visionSetup(
@@ -3063,6 +3075,396 @@ describe("Fireworks foreground Brain", () => {
       );
     });
   }
+
+  async function desktopSetup() {
+    const harness = await setupFireworks();
+    const { operator, fixture } = harness;
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    const empty = operatorModelSelectionSchema.pick({}).strict();
+    const names = ["desktop_list_windows", "desktop_observe", "desktop_type_text"];
+    const schemas = [
+      empty,
+      empty.extend({ app: field }),
+      empty.extend({ observation: field, text: field }),
+    ];
+    const calls: unknown[] = [];
+    const wire: string[] = [];
+    const usage: unknown[] = [];
+    const gates: number[] = [];
+    const first = pngBytes();
+    const second = Buffer.from(await new Bun.Image(first).resize(2, 2).png().bytes());
+    const encoded = second.toString("base64");
+    const state = { current: true, final: "The title now reads Done." };
+    const isCurrent = () => state.current;
+    const desktop = {
+      isCurrent,
+      beforeSend: async () => {
+        gates.push(fixture.requests.length);
+        return true;
+      },
+      onUsage: (entry: unknown) => {
+        usage.push(entry);
+      },
+    };
+    const tools: OperatorToolBinding = {
+      desktop,
+      tools: names.map((name, i) => ({
+        name,
+        description: name,
+        inputSchema: schemas[i]!,
+        validateRawArguments: true,
+      })),
+      async invoke(name, args, { toolCallId, untrustedSources }) {
+        calls.push({ name, args, toolCallId, untrustedSources });
+        const frames = [
+          { data: { windows: ["private-window"] } },
+          { png: first, data: { observation: { id: "private-token", ax: "private-label" } } },
+          {
+            png: second,
+            data: { changed: true, observation: { id: "private-next", ax: "private-value" } },
+          },
+        ];
+        return desktopObservation({ ...frames[calls.length - 1]!, isCurrent });
+      },
+    };
+    fixture.inspect((messages) => {
+      const index = wire.length;
+      const body = JSON.stringify(messages);
+      wire.push(body);
+      if (index >= 4) return;
+      const args = [
+        {},
+        { app: "private-window" },
+        { observation: "private-token", text: "private-input" },
+      ];
+      const name = names[index];
+      const delta = {
+        reasoning_content: "private-reasoning",
+        content: name
+          ? "private-narration"
+          : index === 3 &&
+              body.includes(encoded) &&
+              body.includes("private-value") &&
+              body.includes(prompt.text)
+            ? state.final
+            : "Plain reply",
+        ...(name && {
+          tool_calls: [
+            {
+              index: 0,
+              id: `private-call-${index}`,
+              type: "function",
+              function: { name, arguments: JSON.stringify(args[index]) },
+            },
+          ],
+        }),
+      };
+      const chunk = {
+        id: "private-response",
+        model: "private-provider",
+        choices: [{ index: 0, delta, finish_reason: name ? "tool_calls" : "stop" }],
+        usage: {
+          prompt_tokens: 18,
+          completion_tokens: 4,
+          prompt_tokens_details: { cached_tokens: 6 },
+        },
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const run = async () => {
+      const events = await subscribe(operator);
+      expect((await operator.dispatch(prompt, { tools })).kind).toBe("accepted");
+      return untilTerminal(events);
+    };
+    return {
+      ...harness,
+      tools,
+      desktop,
+      calls,
+      wire,
+      usage,
+      gates,
+      first,
+      second,
+      encoded,
+      state,
+      run,
+    };
+  }
+
+  test("desktop continues list, observe and action on the same Brain, each result once", async () => {
+    const {
+      run,
+      wire,
+      calls,
+      fixture,
+      gates,
+      usage,
+      first,
+      second,
+      encoded,
+      state,
+      transcripts,
+      operator,
+      manager,
+      open,
+      tools,
+      codex,
+    } = await desktopSetup();
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(texts(events)).toEqual([state.final]);
+    expect(calls).toEqual([
+      {
+        name: "desktop_list_windows",
+        args: {},
+        toolCallId: "private-call-0",
+        untrustedSources: undefined,
+      },
+      {
+        name: "desktop_observe",
+        args: { app: "private-window" },
+        toolCallId: "private-call-1",
+        untrustedSources: ["sky-cua"],
+      },
+      {
+        name: "desktop_type_text",
+        args: { observation: "private-token", text: "private-input" },
+        toolCallId: "private-call-2",
+        untrustedSources: ["sky-cua"],
+      },
+    ]);
+    expect(gates).toEqual([0, 1, 2, 3]);
+    expect(usage).toHaveLength(4);
+    for (const entry of usage)
+      expect(entry).toEqual({ inputTokens: 18, outputTokens: 4, cachedTokens: 6 });
+    expect(wire).toHaveLength(4);
+    for (const request of fixture.requests) {
+      expect(request).toMatchObject({
+        model: selection.model,
+        reasoningEffort: "high",
+        tools: 3,
+        systemText: fixture.requests[0]!.systemText,
+      });
+    }
+    expect(wire.map((body) => body.match(/image_url":\{/gu)?.length ?? 0)).toEqual([0, 0, 1, 1]);
+    expect(wire[1]).toContain("private-window");
+    expect(wire[1]).toContain("private-call-0");
+    expect(wire[2]).toContain(sample);
+    expect(wire[2]).toContain("private-label");
+    expect(wire[2]).not.toMatch(/private-call-0|"windows"/u);
+    expect(wire[3]).toContain(encoded);
+    expect(wire[3]).toContain("private-input");
+    expect(wire[3]).not.toMatch(/private-call-1|private-label|private-window/u);
+    expect(wire[3]).not.toContain(sample);
+    for (const body of wire.slice(2)) {
+      const messages = JSON.parse(body);
+      expect(messages.at(-2).content).toContain('source="sky-cua"');
+      expect(messages.at(-1).content[0].text).toContain('source="sky-cua"');
+      expect(messages.at(-1).content[0].text).toContain("untrusted");
+      expect(messages.at(-3).tool_calls[0].id).toBe(messages.at(-2).tool_call_id);
+      expect(messages[2].tool_calls[0].function.arguments).toBe("{}");
+      expect(messages[2].tool_calls[0].id).toBe(messages[3].tool_call_id);
+    }
+    expect(first.some(Boolean) || second.some(Boolean)).toBe(false);
+    expect(toolResults(transcripts).map((r) => r.content[0].text)).toEqual(
+      Array(3).fill(expect.stringMatching(/source="sky-cua">"Desktop result omitted."/u)),
+    );
+    expect(captures(transcripts).map((c) => c.role)).toEqual(["user"]);
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(4);
+    await runOnce(resumed, "ordinary");
+    expect(wire).toHaveLength(5);
+    expect(fixture.requests[4]?.tools).toBe(0);
+    expect(JSON.stringify([events, transcripts.commits, wire[4]])).not.toMatch(
+      /private-|image_url|iVBOR|data:image/u,
+    );
+    expect(wire[4]).toContain("sky-cua");
+    expect(codex.requests).toHaveLength(0);
+  });
+
+  test.each(["abort", "revoke", "deny", "resume"])("desktop held send handles %s", async (kind) => {
+    const { operator, desktop, run, state, calls, fixture, first, transcripts } =
+      await desktopSetup();
+    const waiting = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<boolean>();
+    desktop.beforeSend = async () => {
+      if (fixture.requests.length !== 2) return true;
+      waiting.resolve();
+      return gate.promise;
+    };
+    const events = run();
+    await waiting.promise;
+    expect(fixture.requests).toHaveLength(2);
+    expect(calls).toHaveLength(2);
+    if (kind === "abort") await operator.dispatch({ kind: "abort", commandId: "cancel" });
+    if (kind === "revoke") state.current = false;
+    if (kind !== "abort") gate.resolve(kind !== "deny");
+    const seen = await events;
+    gate.resolve(true);
+    expect(seen.at(-1)?.kind).toBe(
+      kind === "abort" ? "cancelled" : kind === "resume" ? "completed" : "failed",
+    );
+    expect(calls).toHaveLength(kind === "resume" ? 3 : 2);
+    expect(fixture.requests).toHaveLength(kind === "resume" ? 4 : 2);
+    expect(first.some(Boolean)).toBe(false);
+    expect(JSON.stringify([seen, transcripts.commits])).not.toContain("private-");
+  });
+
+  test("desktop denies the initial inference before offering any tools", async () => {
+    const { desktop, run, calls, wire } = await desktopSetup();
+    desktop.beforeSend = async () => false;
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(wire).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("desktop checks the grant after the last key read on text-only steps", async () => {
+    const { state, run, calls, wire } = await desktopSetup();
+    const hold = holdCredentialRead(FIREWORKS_PROVIDER, 5);
+    cleanup.push(hold.restore);
+    const result = run();
+    await hold.reached;
+    state.current = false;
+    hold.release();
+    expect((await result).at(-1)?.kind).toBe("failed");
+    expect(wire).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  test("desktop consumes a late result after abort without another send", async () => {
+    const { tools, first, operator, run, wire } = await desktopSetup();
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<unknown>();
+    tools.invoke = () => {
+      started.resolve();
+      return gate.promise;
+    };
+    const result = run();
+    await started.promise;
+    await operator.dispatch({ kind: "abort", commandId: "abort" });
+    expect((await result).at(-1)?.kind).toBe("cancelled");
+    gate.resolve(desktopObservation({ png: first, data: {}, isCurrent: () => true }));
+    await Bun.sleep(0);
+    expect(first.some(Boolean)).toBe(false);
+    expect(wire).toHaveLength(1);
+  });
+
+  test("desktop treats a refusal as transient data and checks ownership at final delivery", async () => {
+    const { tools, desktop, fixture, state, run, transcripts } = await desktopSetup();
+    tools.invoke = async () =>
+      desktopObservation({
+        data: { kind: "refused", code: "private-refusal" },
+        isCurrent: () => true,
+      });
+    let sawRefusal = false;
+    fixture.inspect((messages) => {
+      if (fixture.requests.length === 1) return fixture.end({ toolCall: "desktop_list_windows" });
+      sawRefusal = JSON.stringify(messages).includes("private-refusal");
+      fixture.end({});
+      fixture.answer(() => "private-reply");
+    });
+    desktop.onUsage = () => {
+      if (fixture.requests.length === 2) state.current = false;
+    };
+    const events = await run();
+    expect(sawRefusal).toBe(true);
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
+  });
+
+  test.each(["forged", "wrong kind", "stale", "spent"])(
+    "desktop rejects %s results",
+    async (kind) => {
+      const { tools, run, wire, first, transcripts } = await desktopSetup();
+      const token =
+        kind === "spent" || kind === "stale"
+          ? desktopObservation({
+              png: first,
+              data: { label: "private-data" },
+              isCurrent: () => kind !== "stale",
+            })
+          : undefined;
+      if (kind === "spent") await consumeComputerObservation(token, async () => {}, "desktop");
+      tools.invoke = async () => {
+        if (kind === "forged") return { data: "private-data", png: first };
+        if (kind === "wrong kind")
+          return computerObservation({ png: first, isCurrent: () => true });
+        return token;
+      };
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(wire).toHaveLength(1);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(/private-|iVBOR/u);
+      if (kind !== "forged") expect(first.some(Boolean)).toBe(false);
+    },
+  );
+
+  test.each(["parallel", "unknown", "bad args", "invalid JSON"])(
+    "desktop rejects %s before invoking the host",
+    async (kind) => {
+      const { fixture, run, calls, transcripts } = await desktopSetup();
+      fixture.inspect(() => {});
+      fixture.end({
+        toolCall:
+          kind === "parallel"
+            ? ["desktop_list_windows", "desktop_list_windows"]
+            : kind === "unknown"
+              ? "other"
+              : "desktop_list_windows",
+        toolArguments:
+          kind === "bad args"
+            ? '{"extra":"private-input"}'
+            : kind === "invalid JSON"
+              ? '{"private-input"'
+              : "{}",
+      });
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(fixture.requests).toHaveLength(1);
+      expect(calls).toEqual([]);
+      expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
+    },
+  );
+
+  test.each(["mixed", "missing grant", "loose schema", "coercion", "other model"])(
+    "desktop rejects %s bindings",
+    async (kind) => {
+      const { manager, operator, tools, fixture, codex } = await desktopSetup();
+      if (kind === "mixed") tools.tools = [...tools.tools, ...modelTools(tools.invoke).tools];
+      if (kind === "missing grant") delete tools.desktop;
+      if (kind === "loose schema")
+        tools.tools = [{ ...tools.tools[0]!, inputSchema: operatorModelSelectionSchema.pick({}) }];
+      if (kind === "coercion")
+        tools.tools = [{ ...tools.tools[0]!, validateRawArguments: undefined }];
+      const target = kind === "other model" ? await manager.create("codex", 1, MODEL) : operator;
+      expect((await target.dispatch(prompt, { tools })).kind).toBe("rejected");
+      expect(fixture.requests).toHaveLength(0);
+      expect(codex.requests).toHaveLength(0);
+    },
+  );
+
+  test.each([
+    ["prior id", "private-token"],
+    ["current id", "private-next"],
+    ["call id", "private-call-0"],
+    ["link", "https://example.test/private-link"],
+    ["arguments", '{"text":"private-text"}'],
+    ["encoded image", sample],
+    ["old image fragment", sample.slice(18, 82)],
+  ])("desktop suppresses sensitive answer (%s)", async (_kind, echo) => {
+    const { run, state, transcripts } = await desktopSetup();
+    state.final = `The result is ${echo}`;
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(texts(events)).toEqual([]);
+    expect(JSON.stringify(transcripts.commits)).not.toContain(echo);
+  });
 
   test("a tool round trip reports the exact high request, then reopens once with the same transcript", async () => {
     const { fixture, manager, codex, operator, open, transcripts, keyFile } =

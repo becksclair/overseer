@@ -86,6 +86,7 @@ export function fireworksRoute(
     }),
   );
   const fetchFor = (observation?: {
+    image: boolean;
     validate: (body: Record<string, unknown>) => void;
     admit: () => boolean;
   }) =>
@@ -107,7 +108,7 @@ export function fireworksRoute(
             // Only the verified final group of a live observation may contain an image.
             body.messages.some(
               (message, index, messages) =>
-                (!observation || index !== messages.length - 1) &&
+                (!observation?.image || index !== messages.length - 1) &&
                 Array.isArray(message.content) &&
                 message.content.some((part: { type?: string }) => part.type === "image_url"),
             )

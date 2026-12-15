@@ -202,6 +202,12 @@ export const requestedModelSchema = z.strictObject({
 });
 
 export type OperatorToolBinding = {
+  /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
+  desktop?: {
+    isCurrent: () => boolean;
+    beforeSend: () => Promise<boolean>;
+    onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
+  };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
   verifyObservation?: () => Promise<boolean>;
   tools: readonly {
@@ -354,4 +360,8 @@ export function modelChoice(selection: OperatorModelSelection): OperatorModelCho
 /** Identifies the terminal event for an interrupt that found its target already idle. */
 export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;
 
-export { computerObservation, consumeComputerObservation } from "./computer-observation.ts";
+export {
+  computerObservation,
+  consumeComputerObservation,
+  desktopObservation,
+} from "./computer-observation.ts";
