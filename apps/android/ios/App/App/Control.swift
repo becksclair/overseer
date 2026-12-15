@@ -12,7 +12,7 @@ import Foundation
     "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call",
   ]
 
-  private weak var plugin: CAPPlugin?
+  private weak var plugin: DevicePlugin?
   private var socket: URLSessionWebSocketTask?
   private var runner: Task<Void, Never>?
   private let request: URLRequest
@@ -27,7 +27,7 @@ import Foundation
   private var receivedSession = false
   private var refused = false
 
-  init(_ plugin: CAPPlugin, _ device: Enrollment, _ call: CAPPluginCall) throws {
+  init(_ plugin: DevicePlugin, _ device: Enrollment, _ call: CAPPluginCall) throws {
     self.plugin = plugin
     sessionId = try call.required("sessionId")
     provider = try call.required("provider")
@@ -52,6 +52,7 @@ import Foundation
   func releaseVoice() -> Bool {
     guard established, runner != nil else { return false }
     callId = nil
+    plugin?.locality.cancel()
     return true
   }
 
@@ -60,6 +61,7 @@ import Foundation
     runner = nil
     socket?.cancel(with: .normalClosure, reason: nil)
     socket = nil
+    plugin?.locality.cancel()
     ready = false
   }
 
@@ -99,10 +101,11 @@ import Foundation
             "owner": "android", "sessionId": sessionId, "provider": provider,
             "afterSequence": cursor,
             "actionApprovalCards": 1, "draftCards": 1,
-            "callDevice": ["kind": "ipad", "name": name],
+            "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
           if let callId {
             first["voiceCallId"] = callId
+            if provider == "openai" { first["callLocality"] = 1 }
           } else if provider == "gemini" {
             first["voiceCallId"] = NSNull()
           }
@@ -124,6 +127,7 @@ import Foundation
         watchdog.cancel()
         guard !Task.isCancelled else { return }
         socket = nil
+        plugin?.locality.cancel()
         let status = (current.response as? HTTPURLResponse)?.statusCode ?? 0
         let code = current.closeCode.rawValue
         let terminal = refused || [4003, 1008, 1009].contains(code) || [401, 403].contains(status)
@@ -145,6 +149,26 @@ import Foundation
     guard let value = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
       let type = value["type"] as? String
     else { throw DeviceError("Invalid message") }
+    if type == "phone.action" {
+      guard let socket, receivedSession, callId != nil, provider == "openai",
+        value["sessionId"] as? String == sessionId, value["connectionEpoch"] as? Int == epoch,
+        let requestId = value["requestId"] as? String,
+        let action = value["action"] as? [String: Any], action["kind"] as? String == "local_context"
+      else { return }
+      plugin?.locality.request { [weak self, epoch] result in
+        guard let self, self.socket === socket, self.epoch == epoch, self.callId != nil else {
+          return
+        }
+        let response: [String: Any] = [
+          "type": "phone.result", "sessionId": self.sessionId, "connectionEpoch": epoch,
+          "requestId": requestId, "result": result,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: response) {
+          socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
+        }
+      }
+      return
+    }
     if type == "session" {
       guard value["sessionId"] as? String == sessionId, value["owner"] as? String == "android",
         value["provider"] as? String == provider, let next = value["connectionEpoch"] as? Int,

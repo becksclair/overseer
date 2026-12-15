@@ -780,6 +780,7 @@ async function localCallFixture(
     "fetchLocalWeather" | "backgroundInstance" | "backgroundChecksEnabled"
   >,
   driver: "t3" | "brain" = "t3",
+  surface: "phone" | "ipad" = "phone",
 ) {
   const ledger = new Ledger(":memory:");
   ledger.operatorDriver = driver;
@@ -818,7 +819,9 @@ async function localCallFixture(
         provider: "openai",
         owner: "android",
         voiceCallId,
-        phoneActions: 1,
+        ...(surface === "ipad"
+          ? { callDevice: { kind: "ipad", name: "Tablet", timeZone: "Europe/Madrid" } }
+          : { phoneActions: 1 }),
         callLocality: 1,
       }),
     );
@@ -865,6 +868,50 @@ async function localCallFixture(
 }
 
 describe("local context at call startup", () => {
+  test("iPad shares local time and late weather with Live and Brain without Android actions", async () => {
+    const fixture = await localCallFixture(
+      {
+        fetchLocalWeather: async () => observation("Clear, 17 °C."),
+      },
+      "brain",
+      "ipad",
+    );
+    const { gateway, runtime, operator } = fixture;
+    try {
+      const first = await fixture.begin();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      const instructions = gateway.created[0]!.persona.effectiveLiveInstructions;
+      expect(instructions).toContain("iPad (iPadOS)");
+      expect(instructions).toContain("when this context was prepared (Europe/Madrid)");
+      expect(instructions).toContain(
+        new Intl.DateTimeFormat("en-US", { weekday: "long", timeZone: "Europe/Madrid" }).format(
+          new Date(),
+        ),
+      );
+      expect(instructions).not.toContain("find_nearby_place");
+      expect(instructions).not.toContain("find_android_intents");
+      await first.located();
+      await until(() => gateway.backgrounds.some((item) => item.brief.includes("17 °C")));
+      expect(gateway.backgrounds[0]!.brief).toContain("Test Borough");
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "ipad-weather",
+        name: "delegate_to_operator",
+        instruction: "What is the temperature where I am?",
+      });
+      await until(() => operator.actions.length > 0);
+      const action = operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing Brain prompt");
+      expect(action.deviceContext).toContain("Test Borough");
+      expect(action.deviceContext).toContain("17 °C");
+      expect(action.deviceContext).toContain("Europe/Madrid");
+      expect(action.deviceContext).not.toContain("123.4");
+    } finally {
+      await fixture.close();
+    }
+  });
+
   test("ready locality reaches the initial instructions and the read-only weather lookup enriches both participants", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
@@ -1272,15 +1319,20 @@ describe("local context at call startup", () => {
     }
   });
 
-  test.each(["t3", "brain"] as const)(
-    "startup WhatsApp unread enriches Kate and the foreground operator without requiring locality (%s)",
-    async (driver) => {
+  test.each([
+    ["t3", "phone"],
+    ["brain", "phone"],
+    ["brain", "ipad"],
+  ] as const)(
+    "startup WhatsApp unread enriches Kate and the foreground operator without requiring locality (%s, %s)",
+    async (driver, surface) => {
       const fixture = await localCallFixture(
         {
           backgroundInstance: "codexo",
           fetchLocalWeather: async () => undefined,
         },
         driver,
+        surface,
       );
       const { gateway, runtime, manager, operator } = fixture;
       try {

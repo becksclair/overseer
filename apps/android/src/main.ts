@@ -2954,7 +2954,7 @@ const callLocationEnabled = $<HTMLInputElement>("#call-location-enabled");
 const locationPermission = $<HTMLButtonElement>("#location-permission");
 function renderCallLocation(value: CallLocationPreferences) {
   callLocationEnabled.checked = value.enabled;
-  locationPermission.textContent = `Android location permission · ${value.permission}`;
+  locationPermission.textContent = `${isIPad ? "iPadOS" : "Android"} location permission · ${value.permission}`;
 }
 callLocationEnabled.addEventListener("change", () => {
   const enabled = callLocationEnabled.checked;
@@ -3126,6 +3126,7 @@ async function displayApp(status: EnrollmentStatus) {
     appReady = true;
     if (!enrolled) return setSessionConnection();
     renderConnectionBadge();
+    void Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
     await Promise.all([refreshCatalog().catch(showError), loadSettings().catch(showError)]);
     return;
   }
@@ -3164,7 +3165,7 @@ if (isIPad) {
   $("#enrollment h2").textContent = "Connect this iPad";
   $("#revoke").textContent = "Revoke this iPad";
   for (const element of document.querySelectorAll<HTMLElement>(
-    ".call-location-setting, #report-problem",
+    ".call-location-setting:not(#call-location-setting), #report-problem",
   ))
     element.hidden = true;
   document.addEventListener("keydown", (event) => {
@@ -3497,7 +3498,7 @@ void Native.addListener("foregroundReady", (event) => {
   const signal = foregroundEpoch.signal;
   suspended = false;
   reminderStrip.refresh();
-  if (!isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
+  if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
   if (enrolled && !isIPad) {
     void refreshMusicPlaybackAccess().catch(showError);
     void refreshDefaultAssistantAccess().catch(showError);

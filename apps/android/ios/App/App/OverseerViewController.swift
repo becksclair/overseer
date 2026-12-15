@@ -37,6 +37,7 @@ final class OverseerViewController: CAPBridgeViewController {
 
   func background() {
     device.foreground = false
+    device.locality.cancel()
     if audio.id == nil { device.suspend() }
   }
 
@@ -122,7 +123,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   let identifier = "DevicePlugin"
   let jsName = "SecureCredential"
   let pluginMethods = methods([
-    "status", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
+    "status", "callLocation", "scanEnrollment", "revoke", "checkPermissions", "requestPermissions",
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
@@ -132,6 +133,12 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
+  @MainActor let locality = CallLocality()
+
+  @objc func callLocation(_ call: CAPPluginCall) {
+    Task { @MainActor in locality.configure(call) }
+  }
+
   @MainActor private var control: Control?
   @MainActor private let scanner = PairingScanner()
 
