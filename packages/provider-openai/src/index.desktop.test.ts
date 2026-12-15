@@ -352,11 +352,13 @@ test("the turn judge distinguishes UI interaction from inspection without a low-
   expect(await classify({ dialogue, allowVisual: true })).toBe("unsure");
   const choices = bodies.map((b) => b.questions[0]!.choices);
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
-    "named app or window",
+    "window or in a selection",
   );
-  expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain("already visible");
+  expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
+    "without interacting",
+  );
   expect(choices[0]!.find((c) => c.value === "desktop")?.description).toContain(
-    "act and then inspect",
+    "interaction is requested before inspection",
   );
   expect(choices[1]!.map((c) => c.value)).toContain("cancel");
   expect(choices[2]!.map((c) => c.value)).not.toContain("desktop");
@@ -541,7 +543,13 @@ test("the desktop judge separates file and canvas requests from ordinary work", 
     expect(await classify(text)).toBe("desktop");
     const choices = inputs.at(-1)!.questions[0]!.choices;
     const action = choices.find((c) => c.value === "desktop")!.description;
-    for (const word of ["Finder", "move", "draw", "save", "export", "reopen"])
+    for (const word of [
+      "local files and folders",
+      "drawing",
+      "saved documents",
+      "export",
+      "destination",
+    ])
       expect(action).toContain(word);
     expect(choices.some((c) => c.value === "delegate")).toBe(false);
   }
@@ -864,11 +872,15 @@ test("the desktop judge distinguishes corrections and reopen requests from unres
   f.speak(reopenDrawing, "verify");
   await Bun.sleep(25);
   await judge(f.judged[1]!);
-  expect(prompts[0]).toContain("previous caller request");
-  expect(prompts[0]).toContain("reopen the saved drawing");
-  expect(prompts[0]).toContain("leave everything else alone");
+  expect(prompts[0]).toContain(saveDrawing);
+  expect(prompts[0]).toContain(reopenDrawing);
+  expect(prompts[0]).toContain("earlier requests only to resolve references");
+  expect(prompts[0]).toContain("the caller only supplies the replacement");
+  // Classify the actual requests. The instructions must not contain lines from the test script.
+  expect(prompts[0]).not.toContain("leave everything else alone");
   await judge(f.judged[0]!);
-  expect(prompts[1]).toContain("no previous desktop request");
+  expect(prompts[1]).toContain("no earlier desktop request");
+  expect(prompts[1]).not.toContain(reopenDrawing);
 });
 
 test("late words from revoked local speech cannot acquire a fresh grant", async () => {
@@ -1367,6 +1379,9 @@ test("the semantic route offers unchanged continuation only while held, with ful
   expect(
     await classify({ ...held, dialogue: [{ role: "user", text: "¿En qué punto está?" }] }),
   ).toBe("status");
+  choice = "offer";
+  expect(await classify(held)).toBe("unsure");
+  expect(await classify({ ...held, desktopActive: false, desktopHeld: false })).toBe("offer");
   choice = "none";
   expect(await classify({ ...held, dialogue: [{ role: "user", text: "Keine Eile." }] })).toBe(
     "none",
@@ -1520,7 +1535,7 @@ test("configured addressee and ambient scope are independent of IDs, names and c
     await Bun.sleep(30);
     expect(f.judged[0]?.assistantName).toBe("Kate");
     expect(bodies[0]).toContain("Kate");
-    expect(bodies[0]).toContain("No wake word");
+    expect(bodies[0]).toContain("No name is required");
     expect(bodies[0]).toContain("ambient");
     expect(f.actions).toEqual([]);
     expect(f.reads).toEqual([]);
