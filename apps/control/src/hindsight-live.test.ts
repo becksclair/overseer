@@ -505,7 +505,7 @@ test.each([
     f.restart();
     const resumed = f.configure();
     await resumed.captureLive(scope, current);
-    expect(f.records.map((r) => r.text)).toEqual(["Safe", "Before"]);
+    expect(f.records.map((r) => r.text)).toEqual(["Safe", "Before", "After"]);
     expect(f.queued).toHaveLength(0);
     f.reset();
     resumed.beginLiveCapture(sessionId)!([
@@ -513,7 +513,13 @@ test.each([
       f.turn("assistant", "After reset"),
     ]);
     await resumed.captureLive({ sessionId, threadGeneration: 2 }, current);
-    expect(f.records.map((r) => r.text)).toEqual(["Safe", "Before", "Fresh", "After reset"]);
+    expect(f.records.map((r) => r.text)).toEqual([
+      "Safe",
+      "Before",
+      "After",
+      "Fresh",
+      "After reset",
+    ]);
     await resumed.close();
   },
 );

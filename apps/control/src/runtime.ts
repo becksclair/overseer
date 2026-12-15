@@ -15,6 +15,7 @@ import type {
   FunctionCall,
   LiveStandbyChange,
   NarrationJudge,
+  OrdinaryDialogue,
   ReplyJudge,
   VisualQuestion,
   WaitingTask,
@@ -215,6 +216,9 @@ type CallSurroundings = {
   measured?: CallWeatherSample;
 };
 
+const voiceTurnId = (providerSessionId: string, role: "user" | "assistant", startMs: number) =>
+  `voice:${providerSessionId}:${role}:${startMs}`;
+
 const weatherKey = (fix: CallLocality) =>
   JSON.stringify([
     fix.locality.toLowerCase(),
@@ -341,6 +345,7 @@ export type OperatorRuntimeOptions = Omit<
       persona: { effectiveLiveInstructions: string; voice: string };
       contextSnapshot: ContextSnapshot;
       priorDialogueAgeMs?: number;
+      onOrdinaryDialogue?: (exchange: OrdinaryDialogue) => void;
     }): Promise<{ answerSdp: string; providerSessionId: string }>;
     waitUntilConnected(
       input: { voiceSessionId: string; providerSessionId: string },
@@ -1119,6 +1124,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     owner: "desktop" | "android";
     state: "ready" | "closed";
     pendingMediaReplacement?: boolean;
+    capture?: (eventIds: readonly string[]) => void;
     standby?: boolean;
     surroundings?: CallSurroundings;
     screen?: AndroidScreenOffer;
@@ -1882,7 +1888,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     closedOpenAiCalls.set(connection.providerSessionId, closed);
     // Keep the original epoch for result delivery, and flush speech on the current control epoch.
     connection.connectionEpoch = transcriptEpoch;
+    if (recovering) connection.capture = undefined;
     options.openAiRealtime!.closeCall(sessionId);
+    connection.capture = undefined;
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
     connection.pendingMediaReplacement = recovering;
@@ -3498,7 +3506,40 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             if (lookup.ready && options.backgroundChecksEnabled !== false)
               surroundings.weather = recentWeather(lookup.ready);
             try {
+              // Freeze consent and the transcript boundary before the sideband can record speech.
+              const capture =
+                toolContext &&
+                !intent?.recovering &&
+                !openAiConnections.get(sessionId)?.pendingMediaReplacement
+                  ? options.hindsight?.beginLiveCapture(sessionId)
+                  : undefined;
+              // These facts are embedded directly in the initial instructions.
+              const privateStartup = !!(
+                surroundings.location ||
+                callDevice?.name ||
+                callDevice?.timeZone
+              );
+              let connection: OpenAiConnection;
               const call = await options.openAiRealtime!.createCall({
+                ...(capture &&
+                  toolContext && {
+                    onOrdinaryDialogue({ providerSessionId, userStartMs, assistantStartMs }) {
+                      if (
+                        closing ||
+                        !connection?.capture ||
+                        openAiConnections.get(sessionId) !== connection ||
+                        connection.providerSessionId !== providerSessionId ||
+                        !ownerEventId ||
+                        latestSessionOwnerEventId(ledger.database, sessionId) !== ownerEventId ||
+                        !service.ownsOpenAiCall(toolContext)
+                      )
+                        return;
+                      const ids = [voiceTurnId(providerSessionId, "user", userStartMs)];
+                      if (!privateStartup && assistantStartMs !== undefined)
+                        ids.push(voiceTurnId(providerSessionId, "assistant", assistantStartMs));
+                      connection.capture(ids);
+                    },
+                  }),
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sdp,
@@ -3520,12 +3561,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   ? { priorDialogueAgeMs: Math.max(0, Date.now() - newestAt) }
                   : {}),
               });
-              let connection: OpenAiConnection;
               try {
                 if (creation.abort.signal.aborted)
                   throw new Error("Voice call ended during signaling");
                 ledger.restoreContextSnapshot(snapshotRequest, owner.connectionEpoch);
                 connection = {
+                  capture,
                   callDevice,
                   connectionEpoch: owner.connectionEpoch,
                   providerSessionId: call.providerSessionId,
@@ -5298,7 +5339,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       startMs: number;
       visual?: boolean;
     }) {
-      const turnId = `voice:${turn.providerSessionId}:${turn.role}:${turn.startMs}`;
+      const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
       if (ledger.hasEvent(turnId)) {
         if (typeof turn.visual === "boolean") {
           ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");

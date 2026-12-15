@@ -256,7 +256,7 @@ export type ControlServiceOptions = {
   resolveWindowCapture?: () => CaptureWindow | undefined;
   phoneMcpKey?: string;
   portableRead?: { bind(context: { isCurrent: () => boolean }): PortableReadBinding };
-  hindsight?: Pick<HindsightIntegration, "bind">;
+  hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture">;
   obsidianRead?: () => ObsidianReadBinding | undefined;
   fastmailRead?: FastmailReadBinding;
   googleCalendarRead?: GoogleCalendarReadBinding;
@@ -3211,6 +3211,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
     ledger,
     conversationDeviceContext,
     connectedCallDevice,
+    ownsOpenAiCall(expected: NonNullable<OpenAiCallRequest["toolContext"]>) {
+      const current = daemonToolContext(expected.sessionId);
+      return (
+        current?.ownerId === expected.ownerId &&
+        current.connectionEpoch === expected.connectionEpoch &&
+        current.threadGeneration === expected.threadGeneration &&
+        current.contextEpoch === expected.contextEpoch
+      );
+    },
     callLocality,
     get port() {
       return server.port;

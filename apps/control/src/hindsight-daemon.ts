@@ -1,3 +1,4 @@
+import type { Ledger } from "./ledger.ts";
 import type { Database } from "bun:sqlite";
 import { firstPrivateRead, legacyBackground } from "@overseer/brain-operator";
 import { brainThreadId } from "./brain-transcript-store.ts";
@@ -47,6 +48,26 @@ export function configureHindsight(
   const receipts = new HindsightReceipts(database);
   receipts.configureCapture(capture && memory ? memory.destination : null);
   if (memory) return new HindsightIntegration(memory, receipts, onError);
+}
+
+/** Brain follows its own transcript. Ordinary Live dialogue belongs to either foreground driver. */
+export function startLedgerCapture(
+  ledger: Ledger,
+  hindsight: HindsightIntegration,
+  onError: () => void,
+) {
+  return startHindsightCapture({
+    database: ledger.database,
+    feed: ledger.brainTranscripts,
+    hindsight,
+    isCurrent: ({ sessionId, threadGeneration }) => {
+      const generation = ledger.operatorGeneration(sessionId);
+      return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
+    },
+    isLiveCurrent: ({ sessionId, threadGeneration }) =>
+      ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration,
+    onError,
+  });
 }
 
 export function startHindsightCapture({

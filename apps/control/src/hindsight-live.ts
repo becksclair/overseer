@@ -213,10 +213,6 @@ export class HindsightLiveQueue {
     for (;;) {
       const group = head.get(sessionId, threadGeneration, this.destination, this.#epoch);
       if (!group) return;
-      if (this.hasPrivateContext(sessionId, threadGeneration, group.brainThrough)) {
-        this.discard(sessionId, threadGeneration, group.exchange);
-        continue;
-      }
       const rows = db
         .query<Queued, [string, number, number]>(`
         SELECT q.envelope_digest AS digest, q.request_id AS requestId,
@@ -235,7 +231,13 @@ export class HindsightLiveQueue {
         rows.every((row) => row.envelope && digest(row.envelope) === row.digest)
       ) {
         const event = eventEnvelopeSchema.parse(JSON.parse(next.envelope));
-        if (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal")
+        // Prior private context can influence the answer. The caller's own fresh
+        // words remain eligible, subject to the same whole-exchange integrity check.
+        if (
+          event.type === "UserTurnFinal" ||
+          (event.type === "AssistantTurnFinal" &&
+            !this.hasPrivateContext(sessionId, threadGeneration, group.brainThrough))
+        )
           return {
             exchange: group.exchange,
             requestId: next.requestId,

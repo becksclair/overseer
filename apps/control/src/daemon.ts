@@ -21,7 +21,7 @@ import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
-import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configureFastmailRead,
@@ -684,16 +684,7 @@ async function startDaemon(
     else obsidian = read;
   });
   const stopHindsight = hindsight?.captureEnabled
-    ? startHindsightCapture({
-        database: ledger.database,
-        feed: ledger.brainTranscripts,
-        hindsight,
-        isCurrent: ({ sessionId, threadGeneration }) => {
-          const generation = ledger.operatorGeneration(sessionId);
-          return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
-        },
-        onError: () => console.error("Hindsight capture failed"),
-      })
+    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {

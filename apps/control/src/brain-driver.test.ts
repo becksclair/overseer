@@ -29,7 +29,12 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { z } from "zod";
-import { command, startHindsightStub, task } from "./brain-driver-fixture.ts";
+import {
+  command,
+  developmentCollective,
+  startHindsightStub,
+  task,
+} from "./brain-driver-fixture.ts";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
@@ -38,7 +43,8 @@ import { googleContactsRead, googleContactsReadToolName } from "./google-contact
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
-import { configureHindsight } from "./hindsight-daemon.ts";
+import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import {
@@ -2674,6 +2680,229 @@ describe("brain driver", () => {
         ledger.close();
       }
     },
+    10_000,
+  );
+
+  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset"] as const)(
+    "ordinary Live capture through a loopback call and durable receipts (%s)",
+    async (scenario) => {
+      const sessionId = "synthetic-voice";
+      const providerSessionId = "synthetic-provider";
+      const scope = { sessionId, threadGeneration: 1 };
+      const liveId = (turn: string) =>
+        hindsightRequestId(scope, "capture", `voice:${providerSessionId}:${turn}`);
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const configure = (db: Ledger) =>
+        configureHindsight(
+          db.database,
+          bank.environment,
+          error,
+          "development",
+          bank.transport.bind(bank),
+        )!;
+      const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+      const memory = configure(ledger);
+      const receipts = new HindsightReceipts(ledger.database);
+      const stop = startLedgerCapture(ledger, memory, error);
+      const queued = () => ledger.database.query("SELECT * FROM hindsight_live_queue").all();
+      let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      let push!: (frame: Record<string, unknown>) => void;
+      let classified = 0;
+      let inspected = 0;
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "synthetic",
+        fetch: async () =>
+          Response.json({
+            session: { id: providerSessionId },
+            transport: { sdp: "v=0\r\nanswer" },
+          }),
+        socketFactory: async () => ({
+          on(event, handler) {
+            if (event === "open") queueMicrotask(handler);
+            if (event === "message") push = (frame) => handler({ data: JSON.stringify(frame) });
+          },
+          send() {},
+          close() {},
+        }),
+        // Exercise the common order where the assistant logs first.
+        timing: {
+          userTurnGapMs: 20,
+          assistantTurnGapMs: 5,
+          missedDelegationMs: 10,
+          delegatedTurnGapMs: 5,
+        },
+        classify: async ({ dialogue }) => {
+          classified++;
+          const text = dialogue.at(-1)?.text;
+          if (text === "Inspect the fixture") return "visual";
+          return text === "Run the fixture" ? "delegate" : "none";
+        },
+        onVisualQuestion: () => {
+          inspected++;
+        },
+        onTurn: (turn) => runtime.recordVoiceTurn(turn),
+        activeTask: (id) => runtime.activeTaskInstruction(id),
+        waitingTask: (id) => runtime.waitingTask(id),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+        onError: error,
+      });
+      const { runtime: started, t3 } = await start(
+        ledger,
+        new RecordingT3(),
+        true,
+        undefined,
+        undefined,
+        {
+          hindsight: memory,
+          openAiRealtime: gateway,
+          backgroundChecksEnabled: false,
+          onError: error,
+        },
+      );
+      runtime = started;
+      const owner = await connect(runtime.port!, sessionId, {
+        type: "start",
+        owner: "desktop",
+        ...(scenario === "named" && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
+      });
+      let epoch = owner.epoch;
+      const signal = async (method: "POST" | "DELETE") => {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch: epoch,
+            sdp: "v=0\r\n",
+            ...(scenario === "recovery" && method === "DELETE" && { reason: "media-recovery" }),
+          }),
+        });
+        expect(response.status).toBe(200);
+      };
+      const say = (role: "input" | "output", start_ms: number, delta: string) =>
+        push({ type: `session.${role}_transcript.delta`, start_ms, end_ms: start_ms + 30, delta });
+      const texts = () => bank.records.map((r) => r.text);
+      try {
+        await signal("POST");
+        say("input", 100, "Synthetic question");
+        say("output", 160, "Synthetic answer");
+        await until(() => classified === 1);
+        const turns = ledger
+          .replay(sessionId, 0)
+          .events.filter((e) => e.eventId.startsWith("voice:"));
+        expect(turns.map((e) => e.eventId)).toEqual([
+          "voice:synthetic-provider:assistant:160",
+          "voice:synthetic-provider:user:100",
+        ]);
+        expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
+        expect(queued()).toHaveLength(0);
+        expect(texts()).toEqual([]);
+        expect(fixture.requests).toHaveLength(0);
+        expect(ledger.operatorGeneration(sessionId)?.driver).toBe(
+          scenario === "t3" ? "t3" : "brain",
+        );
+
+        if (scenario === "brain" || scenario === "named") {
+          if (scenario === "named") {
+            say("input", 200, "Inspect the fixture");
+            say("output", 250, "Synthetic visual detail");
+            await until(() => inspected === 1);
+            expect(
+              ledger
+                .replay(sessionId, 0)
+                .events.find((e) => e.eventId === "voice:synthetic-provider:user:200")
+                ?.ingestionPolicy,
+            ).toBe("exclude");
+          }
+          fixture.answer(() => "Synthetic work result");
+          say("input", 300, "Run the fixture");
+          push({ type: "session.delegation.created", delegation: { id: "work" } });
+          await until(
+            () =>
+              ledger.delegationForProviderCall(sessionId, providerSessionId, "work")
+                ?.callbackState === "sent",
+          );
+          say("output", 360, "Spoken work result");
+          await until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
+          expect(fixture.requests).toHaveLength(1);
+          expect(fixture.requests[0]!.tools).not.toContain("memory_retain");
+          gateway.addBackground({
+            voiceSessionId: sessionId,
+            providerSessionId,
+            brief: "Synthetic private briefing",
+          });
+          say("input", 500, "More caller speech");
+          say("output", 560, "Private answer");
+          await until(() => classified === 3 + inspected);
+        } else if (scenario === "t3") bank.offline = true;
+        else if (scenario === "owner") {
+          const replacement = await connect(runtime.port!, sessionId);
+          epoch = replacement.epoch;
+          cleanups.push(replacement.close);
+        } else if (scenario === "disabled") receipts.disableCapture(receipts.captureDestination()!);
+        else if (scenario === "reset") {
+          owner.send(reset(sessionId, epoch, "reset", 1));
+          await until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
+        }
+        await signal("DELETE");
+        expect(t3.created).toEqual([]);
+        expect(t3.actions).toEqual([]);
+        if (scenario === "brain" || scenario === "named") {
+          await until(() => receipts.find(liveId("user:500"))?.status === "completed");
+          expect(texts()).toEqual([
+            "Synthetic question",
+            ...(scenario === "brain" ? ["Synthetic answer"] : []),
+            ...captured(ledger, sessionId).map((row) => row.text),
+            "More caller speech",
+          ]);
+          expect(texts().filter((t) => t === "Run the fixture")).toHaveLength(1);
+          expect(receipts.find(liveId("user:300"))).toBeNull();
+          expect(receipts.find(liveId("assistant:360"))).toBeNull();
+          expect(receipts.find(liveId("assistant:560"))).toBeNull();
+          expect(receipts.find(liveId("user:200"))).toBeNull();
+          expect(receipts.find(liveId("assistant:250"))).toBeNull();
+          expect(queued()).toHaveLength(0);
+        } else {
+          expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
+          expect(texts()).toEqual([]);
+        }
+        expect(errors).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await runtime.close();
+        ledger.close();
+      }
+      if (scenario !== "brain" && scenario !== "t3" && scenario !== "named") return;
+      bank.offline = false;
+      const restarted = openLedger("brain");
+      const completed = () =>
+        restarted.database
+          .query("SELECT request_id FROM hindsight_retain_receipts WHERE status = 'completed'")
+          .all();
+      const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
+      try {
+        await until(() => completed().length >= 2);
+        if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
+        expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
+        if (scenario === "named") expect(texts()).not.toContain("Synthetic answer");
+        else
+          expect(bank.records[1]).toMatchObject({
+            author: "kate-dev",
+            original_id: liveId("assistant:160"),
+          });
+        expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
+        expect(completed()).toHaveLength(bank.records.length);
+        expect(errors).toEqual([]);
+      } finally {
+        await stopAgain();
+        restarted.close();
+      }
+    },
+    10_000,
   );
 
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
