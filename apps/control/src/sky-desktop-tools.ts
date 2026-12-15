@@ -146,10 +146,7 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "Draw straight left-button strokes through the points in order, for canvases. The button is " +
     "released at every point.",
   desktop_scroll: "Scroll the area under a point or an element.",
-  desktop_press_key:
-    "Press a key or chord in the observed window. In Finder, Cmd+Up opens the parent folder. " +
-    "To move selected files, use Cmd+C, open the destination, then Cmd+Option+V. " +
-    "Copy can be silent. Verify the destination and source before retrying.",
+  desktop_press_key: "Press a key or chord in the observed window.",
   desktop_type_text:
     "Type text where the keyboard focus of the observed window is. Focus a field first.",
   desktop_set_value:

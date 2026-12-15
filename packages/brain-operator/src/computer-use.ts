@@ -507,8 +507,8 @@ export class ObservationRun {
             if (typeof tool?.function?.description !== "string") throw unavailable();
             tool.function.description += " " + DESKTOP_STRATEGY;
           }
-          if (!frame?.image) return;
-          // Pi groups tool images under a synthetic user role. Repeat provenance next to the pixels.
+          const references = this.#views && desktop?.references;
+          if (!frame?.image && !references?.length) return;
           if (
             !payload ||
             typeof payload !== "object" ||
@@ -516,6 +516,25 @@ export class ObservationRun {
             !Array.isArray(payload.messages)
           )
             throw unavailable();
+          if (references?.length) {
+            // A cancellation can precede recording the superseded request. Add reference
+            // data only to the provider copy, never to the prompt Pi journals or replays.
+            const messages = payload.messages;
+            const index = messages.findLastIndex(
+              (message) =>
+                message.role === "user" &&
+                Array.isArray(message.content) &&
+                message.content.every((part: { type: string }) => part.type === "text"),
+            );
+            if (index < 0) throw unavailable();
+            const owner = messages[index];
+            const text =
+              "Earlier caller words may resolve references. Only the current request authorizes work.\n" +
+              this.fence({ priorCallerRequests: references });
+            messages[index] = { ...owner, content: [{ type: "text", text }, ...owner.content] };
+          }
+          if (!frame?.image) return;
+          // Pi groups tool images under a synthetic user role. Repeat provenance next to the pixels.
           const group = payload.messages.at(-1);
           if (group?.role !== "user" || group.content?.[0]?.type !== "text") throw unavailable();
           group.content[0].text = frame.label;

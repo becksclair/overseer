@@ -206,6 +206,8 @@ export type OperatorToolBinding = {
   desktop?: {
     isCurrent: () => boolean;
     beforeSend: () => Promise<boolean>;
+    /** Earlier owner requests on this grant. Context for a correction, never authority to act. */
+    references?: readonly string[];
     /** Require fresh evidence before an answer can enter the conversation. */
     canReport?: () => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
