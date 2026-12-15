@@ -876,10 +876,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const recoveredCoordinatorCompletion = recoveredTask
     ? ledger.coordinatorParentCompletionDeferral(recoveredTask.sessionId, recoveredTask.taskId)
     : undefined;
+  let desktopIdle: (() => void) | undefined;
+
   /** Who holds the operator, and what may still reach its thread (see operator-slot.ts). */
   const slot = new OperatorSlot<ActiveTask>({
     persistSettling: (sessionId) => ledger.setOperatorSettling(sessionId),
-    onIdle: () => drainSoon(),
+    onIdle() {
+      desktopIdle?.();
+      drainSoon();
+    },
     onOrphanedAborts: () => reconcileAbortsSoon(),
   });
   const settlingAtStartup = ledger.operatorSettling();
@@ -2976,10 +2981,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   payload: { reason: "The owner withdrew the desktop request." },
                 },
               );
+              // An interrupt receipt can precede the end of the actual Brain turn. Only wait
+              // for this grant's own cancelled work. Never release the slot on a timeout.
+              if (outcome === "accepted" && slot.settlingFor === id) {
+                const idle = Promise.withResolvers<void>();
+                desktopIdle = idle.resolve;
+                const timer = setTimeout(idle.resolve, 4000);
+                try {
+                  await idle.promise;
+                } finally {
+                  clearTimeout(timer);
+                  if (desktopIdle === idle.resolve) desktopIdle = undefined;
+                }
+              }
               desktopTelemetry({
                 kind: "cancellation",
                 id,
-                status: outcome === "accepted" ? "cancelled" : "failed",
+                status: outcome === "accepted" && slot.settlingFor !== id ? "cancelled" : "failed",
               });
             } catch {
               desktopTelemetry({ kind: "cancellation", id, status: "failed" });

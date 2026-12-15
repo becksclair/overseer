@@ -2341,7 +2341,7 @@ describe("brain driver", () => {
     }
   }, 30_000);
 
-  test.each(["read", "act", "revoke", "stop"] as const)(
+  test.each(["read", "act", "revoke", "stop", "replace"] as const)(
     "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
     async (scenario) => {
       const {
@@ -2409,7 +2409,7 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
-        if (wire.length === 1) {
+        if (wire.length === 1 || (scenario === "replace" && wire.length === 2)) {
           fixture.end({ toolCall: "desktop_observe" });
           fixture.answer(() => "");
         } else {
@@ -2440,12 +2440,20 @@ describe("brain driver", () => {
               },
               async invoke(name) {
                 calls.push(name);
-                if (scenario === "revoke" || scenario === "stop") await release.promise;
+                if (
+                  scenario === "revoke" ||
+                  scenario === "stop" ||
+                  (scenario === "replace" && calls.length === 1)
+                )
+                  await release.promise;
                 return {
                   kind: "observation",
                   observation: {
                     id: "fixture-417",
-                    png,
+                    png:
+                      scenario === "replace" && calls.length > 1
+                        ? Buffer.from(encoded, "base64")
+                        : png,
                     width: 1,
                     height: 1,
                     elements: [],
@@ -2490,7 +2498,10 @@ describe("brain driver", () => {
         expect(offer.status).toBe(200);
         await until(() => !!push);
         expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
-        const question = "Read the label in the Synthetic window.";
+        const question =
+          scenario === "replace"
+            ? "Move the synthetic file in Finder to Archive."
+            : "Read the label in the Synthetic window.";
         push!({
           type: "session.input_transcript.delta",
           delta: question,
@@ -2502,7 +2513,30 @@ describe("brain driver", () => {
           delegation: { id: "visual-1", type: "delegation", target: "client" },
         });
         await until(() => calls.length > 0, 3500);
-        if (scenario === "revoke" || scenario === "stop") {
+        if (scenario === "replace") {
+          const correction = "No, use Ready instead.";
+          owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          push!({
+            type: "session.input_transcript.delta",
+            delta: correction,
+            start_ms: 850,
+            end_ms: 980,
+          });
+          owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+          push!({
+            type: "session.delegation.created",
+            delegation: { id: "visual-2", type: "delegation", target: "client" },
+          });
+          await until(() => disposed, 2000);
+          release.resolve();
+          await until(() => sent.some((e) => e.includes(answer)), 5000);
+          expect(wire).toHaveLength(3);
+          expect(wire[1]).toContain(question);
+          expect(wire[1]).toContain(correction);
+          expect(wire[1]).not.toContain(encoded);
+          expect(wire[2]).toContain(encoded);
+          expect(png.every((b) => b === 0)).toBe(true);
+        } else if (scenario === "revoke" || scenario === "stop") {
           if (scenario === "revoke") toggle(false);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           if (scenario === "stop") {
@@ -2524,7 +2558,9 @@ describe("brain driver", () => {
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
         }
-        expect(calls).toEqual(["desktop_observe"]);
+        expect(calls).toEqual(
+          scenario === "replace" ? ["desktop_observe", "desktop_observe"] : ["desktop_observe"],
+        );
         expect(codex.requests).toHaveLength(0);
         expect(t3.created).toHaveLength(0);
         const durable = JSON.stringify([
