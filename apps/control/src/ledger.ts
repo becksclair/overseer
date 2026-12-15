@@ -532,7 +532,7 @@ export type TaskDispatch = {
   connectionEpoch: number;
   instruction: string;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
-  requiredLookup?: "contact" | "drive" | "window";
+  requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -3439,6 +3439,7 @@ export class Ledger {
     hash: string,
     outcome: CommandOutcome,
     completedAt: string,
+    desktop = false,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -3448,11 +3449,12 @@ export class Ledger {
     if (generation === undefined) throw new Error("Missing authority state");
     const receiptState = outcome.status === "accepted" ? "succeeded" : outcome.status;
     // The full request hash fences retries. Keep the one-use selection out of durable history.
-    const stored =
-      command.type === "TaskSteer" &&
-      (command.payload.contactNamePrefix !== undefined ||
-        command.payload.driveLookup ||
-        command.payload.windowLookup)
+    const stored = desktop
+      ? { ...command, requiresDesktopDispatch: true }
+      : command.type === "TaskSteer" &&
+          (command.payload.contactNamePrefix !== undefined ||
+            command.payload.driveLookup ||
+            command.payload.windowLookup)
         ? {
             ...command,
             payload: { instruction: command.payload.instruction },
@@ -3824,7 +3826,8 @@ export class Ledger {
     {
       queued = false,
       transcriptTail: frozenTail,
-    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
+      desktop = false,
+    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail; desktop?: boolean } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (
@@ -3934,7 +3937,7 @@ export class Ledger {
         })),
       };
       const completedAt = new Date().toISOString();
-      this.insertCommandReceipt(command, hash, outcome, completedAt);
+      this.insertCommandReceipt(command, hash, outcome, completedAt, desktop);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
         this.database
@@ -6738,6 +6741,7 @@ export class Ledger {
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
+                    WHEN json_extract(envelope_json, '$.requiresDesktopDispatch') IS 1 THEN 'desktop'
                END AS lookup
         FROM command_receipts WHERE command_id = ?
       `)

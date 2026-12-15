@@ -108,7 +108,7 @@ export type SkyDesktop = {
   invoke(
     name: string,
     args: unknown,
-    call: { signal?: AbortSignal; isCurrent: () => boolean },
+    call: { signal?: AbortSignal; isCurrent: () => boolean; input?: Live["input"] },
   ): Promise<SkyDesktopResult>;
   /** Whether an observation can still be acted on, for example before showing its image. */
   isLatest(observationId: string): boolean;
@@ -245,10 +245,12 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     let rebased = false;
     for (let index = 0; index < plan.steps.length;) {
       const step = plan.steps[index]!;
+      const issued = await inputGrant(live);
+      if (!issued) return cancelled(delivered > 0);
       outcome =
         "input" in step
-          ? await native.input(base.window, base.shot, step.input, live)
-          : await native.accessibility(base.shot, step.accessibility, live);
+          ? await native.input(base.window, base.shot, step.input, issued)
+          : await native.accessibility(base.shot, step.accessibility, issued);
       if (outcome.kind === "confirmed") {
         delivered = ++index;
         continue;
@@ -362,10 +364,12 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         );
     if (!launch && !target) return refused("WindowNotFound");
 
+    const issued = await inputGrant(live);
+    if (!issued) return cancelled(false);
     keep(undefined);
     const outcome = launch
-      ? await native.launch(call.args.bundle_id, live)
-      : await native.activate(target!, live);
+      ? await native.launch(call.args.bundle_id, issued)
+      : await native.activate(target!, issued);
     if (!isLive(live)) return cancelled(outcome.kind === "confirmed" || outcome.kind === "unknown");
     if (outcome.kind === "not_sent") return refused("ServiceUnavailable");
     if (outcome.kind === "refused" || outcome.kind === "stale") return refused(outcome.code);
@@ -433,12 +437,13 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
 
   return {
     tools: skyDesktopTools,
-    invoke(name, args, { signal, isCurrent }) {
+    invoke(name, args, { signal, isCurrent, input }) {
       const call = parseSkyDesktopCall(name, args);
       if (!call) return Promise.resolve(refused("InvalidArguments"));
       const live = {
         signal: signal ? AbortSignal.any([signal, ended.signal]) : ended.signal,
         isCurrent,
+        input,
       };
       const result = queue.then(() => run(call, live));
       queue = result;
@@ -451,6 +456,15 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       selected = undefined;
     },
   };
+}
+
+// Hold between strokes as well as between tool calls. The client's final write check
+// also sees a new microphone edge. Readback of input already sent may finish.
+async function inputGrant(live: Live): Promise<Live | undefined> {
+  const { input } = live;
+  if (!input) return live;
+  if (!(await input.ready()) || !isLive(live)) return;
+  return { signal: live.signal, isCurrent: () => live.isCurrent() && input.dispatchable() };
 }
 
 function isLive({ signal, isCurrent }: Live) {

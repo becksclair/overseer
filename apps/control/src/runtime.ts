@@ -1,5 +1,13 @@
 import { SQLiteError } from "bun:sqlite";
-import { OPENAI_LIVE_CALL_RULES, SPOKEN_FAREWELL_RULE } from "@overseer/personas";
+import {
+  OPENAI_LIVE_CALL_RULES,
+  OPENAI_LIVE_DESKTOP_RULES,
+  SPOKEN_FAREWELL_RULE,
+} from "@overseer/personas";
+import { DesktopAccess, type DesktopRun } from "./desktop-access.ts";
+import { bindDesktop } from "./desktop-binding.ts";
+import { desktopTelemetry } from "./desktop-telemetry.ts";
+import type { SkyDesktop } from "./sky-desktop.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
 import type {
   AndroidScreenOffer,
@@ -301,8 +309,19 @@ type GeminiConnection = {
 
 export type OperatorRuntimeOptions = Omit<
   ControlServiceOptions,
-  "afterCommit" | "decide" | "executeDeletion" | "ledger" | "onSession"
+  | "afterCommit"
+  | "decide"
+  | "executeDeletion"
+  | "ledger"
+  | "onSession"
+  | "desktopAccess"
+  | "onDesktopEdge"
 > & {
+  desktop?: {
+    installed: () => boolean;
+    open: () => SkyDesktop | undefined;
+    preview: DesktopAccess["options"]["preview"];
+  };
   ledger?: Ledger;
   nativeLearning?: { paths: NativeReviewPaths; signal: AbortSignal };
   operators: OperatorManagerContract & {
@@ -373,7 +392,10 @@ export type OperatorRuntimeOptions = Omit<
       preserveArm?: boolean;
       minClientGeneration?: number;
     }): boolean;
+    desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
+    desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     deliverVisualAnswer?(input: {
+      partial?: boolean;
       voiceSessionId: string;
       providerSessionId: string;
       turnId: string;
@@ -501,7 +523,7 @@ function taskAccepted(
   return {
     eventId: `accepted:${command.commandId}`,
     source: "operator",
-    ingestionPolicy: command.payload.windowLookup ? "exclude" : "eligible",
+    ingestionPolicy: command.payload.windowLookup ? "exclude" : command.ingestionPolicy,
     taskId: taskId(command),
     type: "TaskAccepted",
     payload: {
@@ -635,7 +657,14 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+function isVisualTask(task: TaskDispatch) {
+  return task.requiredLookup === "window" || task.requiredLookup === "desktop";
+}
 const desktopLookups = {
+  desktop: {
+    name: "desktop_observe",
+    error: "This desktop request requires its original Mac owner and call.",
+  },
   contact: { name: googleContactsReadToolName, error: "Contact lookup is unavailable." },
   drive: { name: googleDriveReadToolName, error: "Drive lookup is unavailable." },
   window: {
@@ -1401,11 +1430,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ) => {
     const committed = ledger.appendTaskEvent(
       task.commandId,
-      task.requiredLookup === "window" ? { ...event, ingestionPolicy: "exclude" } : event,
+      isVisualTask(task) ? { ...event, ingestionPolicy: "exclude" } : event,
       terminalState,
       service.publish,
     );
     if (terminalState) {
+      if (spokenDesktop?.run.id === task.commandId) {
+        const { run, deliver } = spokenDesktop;
+        spokenDesktop = undefined;
+        try {
+          if (committed.type === "TaskCompleted" && committed.payload.summary)
+            deliver(committed.payload.summary);
+          else if (committed.type !== "TaskCancelled")
+            deliver("I couldn't confirm the result on your Mac.");
+        } finally {
+          run.finish();
+        }
+      }
       void deliverTerminalCallback(committed);
       // The operator is free once the caller has let go of the task.
       drainSoon();
@@ -1814,6 +1855,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return false;
     }
     connection.state = "closed";
+    desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
     const intent = androidCallIntents.get(sessionId);
@@ -2015,11 +2057,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     let accepted = false;
     const admission = foregroundTools && Promise.withResolvers<boolean>();
     try {
-      if (operator && lookup === "window" && !allowsWindowObservation(operator.target))
+      if (operator && lookup && isVisualTask(claimed) && !allowsWindowObservation(operator.target))
         result = {
           kind: "rejected",
           commandId: claimed.commandId,
-          reason: desktopLookups.window.error,
+          reason: desktopLookups[lookup].error,
         };
       // Only her own typed words choose: not a held, recovered, voice or read-only send, and not
       // one carrying attachments, a transcript tail or text other than what she submitted.
@@ -2896,6 +2938,188 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : {}),
     });
   };
+  type SpokenDesktop = {
+    run: DesktopRun;
+    deliver: (summary: string, partial?: boolean) => void;
+  };
+  let spokenDesktop: SpokenDesktop | undefined;
+  let waitForDesktopStop: Promise<void> | undefined;
+  const desktopAccess = options.desktop
+    ? new DesktopAccess({
+        preview: options.desktop.preview,
+        available(sessionId) {
+          if (closing || !options.desktop?.installed()) return false;
+          const binding = ledger.operatorBinding(sessionId);
+          return !binding || allowsWindowObservation(targetFromBinding(binding));
+        },
+        invalidate(sessionId) {
+          options.openAiRealtime?.clearVisualSnapshot?.({
+            voiceSessionId: sessionId,
+            preserveArm: true,
+          });
+        },
+        interrupt(sessionId, id) {
+          const task = slot.task;
+          if (spokenDesktop?.run.id === id) spokenDesktop = undefined;
+          desktopTelemetry({ kind: "cancellation", id, status: "start" });
+          if (!task || task.sessionId !== sessionId || task.commandId !== id || closing) return;
+          // The grant has already been withdrawn. Use the same durable cancellation and settling
+          // barrier as Stop, so a replacement can never share the interrupted turn.
+          waitForDesktopStop = (async () => {
+            try {
+              const outcome = await commitVoiceControl(
+                { voiceSessionId: sessionId },
+                task.connectionEpoch,
+                task,
+                {
+                  type: "TaskCancel",
+                  payload: { reason: "The owner withdrew the desktop request." },
+                },
+              );
+              desktopTelemetry({
+                kind: "cancellation",
+                id,
+                status: outcome === "accepted" ? "cancelled" : "failed",
+              });
+            } catch {
+              desktopTelemetry({ kind: "cancellation", id, status: "failed" });
+            }
+          })();
+        },
+      })
+    : undefined;
+
+  function desktopOwner(sessionId: string, providerSessionId: string) {
+    const c = openAiConnections.get(sessionId);
+    if (
+      !c ||
+      c.state !== "ready" ||
+      c.owner !== "desktop" ||
+      c.providerSessionId !== providerSessionId ||
+      c.pendingMediaReplacement ||
+      c.connectionEpoch !== c.toolContext?.connectionEpoch
+    )
+      return;
+    return c.toolContext;
+  }
+
+  function desktopMode(sessionId: string, providerSessionId: string) {
+    return desktopAccess?.mode(desktopOwner(sessionId, providerSessionId));
+  }
+
+  function desktopSpeech(e: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    phase: "start" | "resume" | "cancel" | "replace";
+    turnId?: string;
+  }) {
+    const owner = desktopOwner(e.voiceSessionId, e.providerSessionId);
+    if (!owner || !desktopAccess) return;
+    if (e.phase === "replace" && spokenDesktop)
+      desktopTelemetry({ kind: "correction", id: spokenDesktop.run.id, status: "start" });
+    desktopAccess.speech(owner, e.phase);
+  }
+
+  async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
+    const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
+    const owner = desktopOwner(sessionId, providerSessionId);
+    const id = crypto.randomUUID();
+    const deliver = (summary: string, partial = false) => {
+      const sent = options.openAiRealtime?.deliverVisualAnswer?.({
+        voiceSessionId: sessionId,
+        providerSessionId,
+        turnId,
+        summary,
+        partial,
+      });
+      desktopTelemetry({
+        kind: "delivery",
+        id,
+        status: sent ? (partial ? "progress" : "final") : "blocked",
+      });
+    };
+    if (
+      !mode ||
+      !owner ||
+      !desktopAccess ||
+      !options.desktop ||
+      (!readOnly && mode !== "on") ||
+      desktopAccess.mode(owner) !== mode ||
+      q.androidScreen ||
+      !q.question.trim()
+    ) {
+      deliver("I couldn't start a desktop request with the current Mac permissions.");
+      return;
+    }
+    const run = desktopAccess.begin(owner, id, mode);
+    if (!run) {
+      deliver("I couldn't start a new desktop request.");
+      return;
+    }
+    desktopTelemetry({ kind: "request", id, status: "start" });
+    const callCurrent = () => run.current() && desktopOwner(sessionId, providerSessionId) === owner;
+    const answer = (summary: string, partial = false) => {
+      if (callCurrent()) deliver(summary, partial);
+    };
+    try {
+      if (waitForDesktopStop) await waitForDesktopStop;
+      if (!callCurrent() || !(await run.ready())) {
+        run.finish();
+        return;
+      }
+      if (!slot.free) {
+        answer("The previous task is still settling. I haven't started a new desktop action.");
+        run.finish();
+        return;
+      }
+      const desktopTaskId = crypto.randomUUID();
+      const command: CommandEnvelope = {
+        type: "TaskSteer",
+        protocolVersion: 1,
+        sessionId,
+        provider: "openai",
+        connectionEpoch: owner.connectionEpoch,
+        eventId: crypto.randomUUID(),
+        commandId: id,
+        taskId: desktopTaskId,
+        source: "openai",
+        ingestionPolicy: "exclude",
+        createdAt: new Date().toISOString(),
+        payload: { instruction: q.question, includeTranscriptTail: true },
+      };
+      ledger.commitCommand(command, decide, service.publish, undefined, undefined, {
+        desktop: true,
+      });
+      const pending = ledger.taskDispatchForCommand(id);
+      if (!pending) throw new Error("Missing desktop dispatch");
+      spokenDesktop = { run, deliver: answer };
+      await dispatchPending(pending, {
+        foregroundTools: {
+          scope: { ...owner, dispatchId: id, taskId: desktopTaskId },
+          trigger: "user",
+          isCurrent: callCurrent,
+          lookup: {
+            kind: "desktop",
+            bind: (admitted, current) => {
+              const native = options.desktop?.open();
+              if (!native) return;
+              return bindDesktop(native, run, {
+                readOnly,
+                admitted,
+                current,
+                progress: (text) => answer(text, true),
+              });
+            },
+          },
+        },
+      });
+    } catch {
+      desktopTelemetry({ kind: "failure", id, status: "failed" });
+      answer("I couldn't verify the result on the Mac.");
+      run.cancel();
+    }
+  }
+
   const bookmarks = options.bookmarks ?? new PlaceBookmarkStore();
   const watchRules: WatchRulesBroker =
     options.watchRules ??
@@ -3057,6 +3281,22 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     service = createControlService({
       ...options,
       ledger,
+      desktopAccess,
+      onDesktopEdge(owner, phase) {
+        const c = openAiConnections.get(owner.sessionId);
+        if (
+          !c ||
+          c.state !== "ready" ||
+          c.owner !== "desktop" ||
+          c.connectionEpoch !== owner.connectionEpoch ||
+          c.toolContext?.ownerId !== owner.ownerId ||
+          !desktopAccess?.mode(c.toolContext)
+        )
+          return;
+        const ids = { voiceSessionId: owner.sessionId, providerSessionId: c.providerSessionId };
+        if (phase === "start") options.openAiRealtime?.desktopSpeechStarted?.(ids);
+        else options.openAiRealtime?.desktopSpeechEnded?.(ids);
+      },
       snapshots,
       watchRules,
       bookmarks,
@@ -3236,7 +3476,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // The persona's own text is frozen with the session. The call rules belong to
                   // the voice API: a Live session has no tools, so it gets the Live rules, not the
                   // tool contract the persona snapshot carries for other providers.
-                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings)}`,
+                  effectiveLiveInstructions: `${persona.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}${desktopAccess?.mode(toolContext) ? `\n\n${OPENAI_LIVE_DESKTOP_RULES}` : ""}\n\n${SPOKEN_FAREWELL_RULE}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings)}`,
                   voice: persona.voices.openai,
                 },
                 contextSnapshot: initialContext,
@@ -3945,7 +4185,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           task.missingDisplayResult = true;
           break;
         }
-        if (task.requiredLookup !== "window" && options.judgeNarration) {
+        if (!isVisualTask(task) && options.judgeNarration) {
           // Judged one at a time, so the replies keep their order.
           const judge = options.judgeNarration;
           // A reply from an attempt that failed meanwhile is not part of the retry's result.
@@ -4017,7 +4257,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           };
           return;
         }
-        if (task.requiredLookup !== "window" && options.judgeReply && !task.askedForRest)
+        if (!isVisualTask(task) && options.judgeReply && !task.askedForRest)
           completeIfWhole(task, base).catch((error) => options.onError?.(error));
         else completeTask(task, base);
         break;
@@ -4028,7 +4268,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         }
         const reason = spokenFailureReason(event.message);
         // One quiet second attempt; a second failure is final.
-        if (task.retried || task.requiredLookup === "window") failTask(task, base, reason);
+        if (task.retried || isVisualTask(task)) failTask(task, base, reason);
         else {
           task.retried = true;
           sendBack(task, "retry", base)
@@ -4254,7 +4494,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
 
   /** Commit and dispatch a control command the user gave by voice for the active task. */
   const commitVoiceControl = async (
-    call: FunctionCall,
+    call: Pick<FunctionCall, "voiceSessionId">,
     connectionEpoch: number,
     task: ActiveTask,
     control:
@@ -5052,8 +5292,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       )
         endOffer(connection);
     },
-    /** Handle a capture-armed or voice-triggered visual turn strictly through the tool-free vision lane (fail closed). */
+    desktopMode,
+    desktopSpeech,
+    handleDesktopRequest: (question: VisualQuestion) => spokenDesktopRequest(question, false),
+    /** A local Mac request stays with the foreground operator. Phone snapshots stay phone-scoped. */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {
+      if (question.desktopMode && !question.androidScreen)
+        return spokenDesktopRequest(question, true);
       const deliver = (summary: string) => {
         options.openAiRealtime?.deliverVisualAnswer?.({
           voiceSessionId: question.voiceSessionId,
@@ -5251,6 +5496,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     async close() {
       closing = true;
+      desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);
       clearTimeout(queueRetry);

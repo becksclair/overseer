@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -35,6 +36,8 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { createSkyDesktop } from "./sky-desktop.ts";
+import { createDesktopPreview } from "./desktop-preview.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
@@ -417,6 +420,9 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
+        | "desktopMode"
+        | "desktopSpeech"
+        | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
         | "waitingTask"
@@ -445,6 +451,9 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
+    onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
+    onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
@@ -547,6 +556,14 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const runtime = await createOperatorRuntime({
+    desktop:
+      localDesktop && brain.foreground
+        ? {
+            installed: () => existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+            open: () => createSkyDesktop(process.env),
+            preview: createDesktopPreview(),
+          }
+        : undefined,
     resolveWindowCapture:
       localDesktop && brain.foreground ? () => macWindowObservation(process.env) : undefined,
     operators,

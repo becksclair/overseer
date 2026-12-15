@@ -221,6 +221,10 @@ type PortableReadBinding = Pick<OperatorToolBinding, "tools"> & {
 
 /** Only the live desktop command carries the owner's choice, never the prompt or a receipt. */
 export type DesktopLookup =
+  | {
+      kind: "desktop";
+      bind: (admitted: Promise<boolean>, current: () => boolean) => OperatorToolBinding | undefined;
+    }
   | { kind: "contact"; prefix: string }
   | { kind: "drive" }
   | ReturnType<typeof selectWindow>;
@@ -3242,6 +3246,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const current = isCurrentRun() && daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
+      // Neither desktop lane has coding, memory or connector tools.
+      if (lookup?.kind === "desktop") {
+        if (!options.desktopAccess?.mode(expected) || !hasDesktopBrainOwner(sessionId, true))
+          return;
+        return lookup.bind(
+          admissionAccepted,
+          () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
+        );
+      }
       // The window cannot be combined with any other capability, including memory and coding.
       if (lookup?.kind === "window") {
         if (trigger !== "user" || !hasDesktopBrainOwner(sessionId, true)) return;

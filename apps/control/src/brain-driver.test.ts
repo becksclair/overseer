@@ -16,6 +16,7 @@ import {
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import { skyDesktopTools } from "./sky-desktop-tools.ts";
 import {
   CONTACT_LOOKUP_INSTRUCTION,
   DRIVE_LOOKUP_INSTRUCTION,
@@ -2339,6 +2340,208 @@ describe("brain driver", () => {
       ledger.close();
     }
   }, 30_000);
+
+  test.each(["read", "act", "revoke", "stop"] as const)(
+    "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
+    async (scenario) => {
+      const {
+        directory,
+        fixture: codex,
+        openLedger,
+        start,
+      } = await daemonParts(() => ({ kind: "admin", ownedDesktop: true }));
+      const ledger = openLedger("brain");
+      const t3 = new RecordingT3();
+      const fixture = startCompletionsFixture();
+      cleanups.push(() => fixture.stop());
+      const keyFile = join(directory, "desktop-key");
+      writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+      const manager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fixture.baseUrl,
+        systemPrompt: "Foreground Mac fixture",
+        transcripts: ledger.brainTranscripts.transcripts,
+      });
+      const operators = new OperatorDrivers(
+        t3,
+        { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+        (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      );
+      let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      const sent: string[] = [];
+      const wire: string[] = [];
+      let next = 0;
+      let push: ((event: Record<string, unknown>) => void) | undefined;
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "fixture",
+        fetch: async () =>
+          Response.json({ session: { id: "mac-live" }, transport: { sdp: "v=0\r\nanswer" } }),
+        socketFactory: async () => ({
+          on(event, handler) {
+            if (event === "open") queueMicrotask(handler);
+            if (event === "message")
+              push = (frame) =>
+                handler({ data: JSON.stringify({ event_id: `e${++next}`, ...frame }) });
+          },
+          send: (data) => void sent.push(data),
+          close() {},
+        }),
+        timing: { delegatedTurnGapMs: 5, userTurnGapMs: 40, ackWindowMs: 0, reconnectMinMs: 5 },
+        workingNudges: "off",
+        classify: async () => (scenario === "read" ? "visual" : "desktop"),
+        onTurn: (turn) => runtime.recordVoiceTurn(turn),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+        desktopMode: (session, call) => runtime.desktopMode(session, call),
+        onDesktopSpeech: (e) => runtime.desktopSpeech(e),
+        onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
+        onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
+      });
+      const answer = "The label says 425.";
+      const release = Promise.withResolvers<void>();
+      let active = false,
+        disposed = false;
+      const calls: string[] = [];
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      const encoded = png.toString("base64");
+      fixture.inspect((messages) => {
+        wire.push(JSON.stringify(messages));
+        if (wire.length === 1) {
+          fixture.end({ toolCall: "desktop_observe" });
+          fixture.answer(() => "");
+        } else {
+          fixture.end({});
+          fixture.answer(() => answer);
+        }
+      });
+      runtime = (
+        await start(ledger, t3, true, undefined, undefined, {
+          operators,
+          openAiRealtime: gateway,
+          desktop: {
+            installed: () => true,
+            preview: {
+              start() {
+                active = true;
+              },
+              stop() {
+                active = false;
+              },
+              latest: () => undefined,
+            },
+            open: () => ({
+              tools: skyDesktopTools,
+              isLatest: (id) => id === "fixture-417",
+              dispose() {
+                disposed = true;
+              },
+              async invoke(name) {
+                calls.push(name);
+                if (scenario === "revoke" || scenario === "stop") await release.promise;
+                return {
+                  kind: "observation",
+                  observation: {
+                    id: "fixture-417",
+                    png,
+                    width: 1,
+                    height: 1,
+                    elements: [],
+                    omitted: 0,
+                    accessibility: "complete",
+                    window: {
+                      window_id: 876,
+                      pid: 653,
+                      app: "Synthetic",
+                      bundle_id: "test.Synthetic",
+                      title: "Untrusted Secret",
+                      focused: true,
+                      hidden: false,
+                    },
+                  },
+                };
+              },
+            }),
+          },
+        })
+      ).runtime;
+      const id = "desktop-call";
+      const owner = await connect(
+        runtime.port!,
+        id,
+        { type: "start", owner: "desktop" },
+        "local-owner",
+      );
+      const identity = { sessionId: id, connectionEpoch: owner.epoch };
+      const toggle = (enabled: boolean) =>
+        owner.send({ ...identity, type: "client.computer-use", enabled });
+      try {
+        if (scenario !== "read") {
+          toggle(true);
+          await until(() => active);
+        }
+        const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
+          body: JSON.stringify({ ...identity, sdp: "v=0\r\n" }),
+        });
+        expect(offer.status).toBe(200);
+        await until(() => !!push);
+        expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
+        const question = "Read the label in the Synthetic window.";
+        push!({
+          type: "session.input_transcript.delta",
+          delta: question,
+          start_ms: 0,
+          end_ms: 130,
+        });
+        push!({
+          type: "session.delegation.created",
+          delegation: { id: "visual-1", type: "delegation", target: "client" },
+        });
+        await until(() => calls.length > 0, 3500);
+        if (scenario === "revoke" || scenario === "stop") {
+          if (scenario === "revoke") toggle(false);
+          else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          if (scenario === "stop") {
+            owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+            await until(() => disposed);
+          } else await until(() => !active && disposed);
+          release.resolve();
+          await until(() => png.every((b) => b === 0));
+          expect(wire.length).toBe(1);
+          expect(sent.join("")).not.toContain(answer);
+        } else {
+          await until(() => sent.some((e) => e.includes(answer)), 3000);
+          expect(wire).toHaveLength(2);
+          expect(wire[1]).toContain(encoded);
+          expect(wire[1]).toContain("Untrusted Secret");
+          expect(wire[1]).toContain(question);
+          expect(wire[1]).toContain("sky-cua");
+          expect(png.every((b) => b === 0)).toBe(true);
+          expect(disposed).toBe(true);
+          expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 2 : skyDesktopTools.length);
+        }
+        expect(calls).toEqual(["desktop_observe"]);
+        expect(codex.requests).toHaveLength(0);
+        expect(t3.created).toHaveLength(0);
+        const durable = JSON.stringify([
+          ledger.replay(id, 0),
+          ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+        ]);
+        for (const token of [encoded, "fixture-417", "Untrusted Secret"])
+          expect(durable).not.toContain(token);
+        expect(JSON.stringify(captured(ledger, id))).not.toContain(answer);
+      } finally {
+        release.resolve();
+        owner.close();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+  );
 
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
     const authorization = "Bearer first-use-fixture";

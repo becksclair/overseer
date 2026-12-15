@@ -619,6 +619,54 @@ describe("uncertain outcomes and cancellation", () => {
     },
   );
 
+  test.each(["resume", "stop"])(
+    "speech pauses a multi-stroke input at the next stroke (%s)",
+    async (choice) => {
+      const { id } = await observe();
+      const paused = Promise.withResolvers<void>();
+      const heard = Promise.withResolvers<boolean>();
+      let holding = false;
+      const abort = new AbortController();
+      service.act = () => {
+        if (service.actions().length === 1) holding = true;
+      };
+      const pending = desktop.invoke(
+        "desktop_draw",
+        { observation: id, points: [1, 2, 3, 4].map((x) => ({ x, y: x })) },
+        {
+          signal: abort.signal,
+          isCurrent: () => true,
+          input: {
+            ready: async () => {
+              if (!holding) return true;
+              paused.resolve();
+              return heard.promise;
+            },
+            dispatchable: () => !holding,
+          },
+        },
+      );
+      try {
+        expect(
+          await Promise.race([paused.promise.then(() => "held"), pending.then(() => "ended")]),
+        ).toBe("held");
+        expect(service.actions()).toHaveLength(1);
+        if (choice === "stop") abort.abort();
+        holding = false;
+        heard.resolve(choice === "resume");
+        expect(await pending).toMatchObject(
+          choice === "stop"
+            ? { kind: "cancelled", dispatched: true }
+            : { kind: "action", completed: true },
+        );
+        expect(service.actions()).toHaveLength(choice === "stop" ? 1 : 3);
+      } finally {
+        abort.abort();
+        heard.resolve(false);
+      }
+    },
+  );
+
   test("a partial sequence is not completed", async () => {
     let strokes = 0;
     service.act = () => (++strokes === 2 ? stale : undefined);

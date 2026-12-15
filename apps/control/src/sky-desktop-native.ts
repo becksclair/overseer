@@ -14,7 +14,11 @@ import {
  * The service acts only on its newest snapshot. Any capture by any client replaces it, so an action
  * can be refused as stale although this process did nothing.
  */
-export type Live = { signal: AbortSignal; isCurrent: () => boolean };
+export type Live = {
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+  input?: { ready: () => Promise<boolean>; dispatchable: () => boolean };
+};
 export type SkyWindow = {
   pid: number;
   windowId: number;
