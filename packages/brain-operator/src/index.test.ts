@@ -3304,6 +3304,181 @@ describe("Fireworks foreground Brain", () => {
     expect(codex.requests).toHaveLength(0);
   });
 
+  type Attempt = [string, Record<string, string | number>, Record<string, unknown>?];
+
+  async function actionSequence(steps: Attempt[]) {
+    const harness = await desktopSetup();
+    const { fixture, tools, run, wire } = harness;
+    const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
+    const fields = new Set(steps.flatMap(([, args]) => Object.keys(args)));
+    const schema = operatorModelSelectionSchema
+      .pick({})
+      .strict()
+      .extend(Object.fromEntries([...fields].map((field) => [field, scalar.optional()])));
+    tools.tools = [...new Set(steps.map(([name]) => name))].map((name) => ({
+      name: "desktop_" + name,
+      description: name,
+      inputSchema: schema,
+      validateRawArguments: true,
+    }));
+    let index = 0;
+    tools.invoke = async (name) => {
+      const step = steps[index++]!;
+      return desktopObservation({
+        isCurrent: () => true,
+        png: pngBytes(),
+        data: {
+          kind: name === "desktop_observe" ? "observation" : "action",
+          action: name,
+          completed: true,
+          effect: "changed",
+          observation: { id: `private-id-${index}`, title: `private-title-${index}` },
+          ...step[2],
+        },
+      });
+    };
+    const history: unknown[][] = [];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      const latest = messages.findLast((message) => message.role === "tool")?.content;
+      const match =
+        typeof latest === "string" &&
+        latest.match(
+          /\n<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorActionAttempts":.*\})<\/untrusted_data_[a-f0-9]{32}>$/u,
+        );
+      history.push(match ? JSON.parse(match[1]!).priorActionAttempts : []);
+      const next = steps[index];
+      fixture.end(
+        next ? { toolCall: "desktop_" + next[0], toolArguments: JSON.stringify(next[1]) } : {},
+      );
+      fixture.answer(() => (next ? "private-narration" : "The sequence ended."));
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(wire).toHaveLength(steps.length + 1);
+    return { ...harness, events, history };
+  }
+
+  test("desktop recalls only earlier action attempts on the latest wire result, never on replay", async () => {
+    const { wire, history, transcripts, manager, operator, tools, open, events } =
+      await actionSequence([
+        ["click", { x: 41.7, y: 87.1, observation: "private-token" }],
+        ["click", { x: 90, y: 45, clicks: 2 }, { effect: "unchanged" }],
+        ["click", { element: 562710, button: "right" }, { kind: "refused" }],
+        ["press_key", { key: "Cmd+Option+V" }],
+        ["observe", { app: "private-app" }],
+        [
+          "type_text",
+          { text: "private-typed" },
+          { effect: "verified", proof: { kind: "text", observed: "private-proof" } },
+        ],
+        ["drag", { from_x: 6, from_y: 21, to_x: 87, to_y: 96 }, { completed: false }],
+        ["scroll", { x: 15, y: 19, direction: "up" }, { effect: "verified" }],
+        ["observe", {}],
+      ]);
+    const expected = [
+      { input: "click", effect: "changed", x: 42, y: 87, clicks: 1, button: "left" },
+      { input: "click", effect: "unchanged", x: 90, y: 45, clicks: 2, button: "left" },
+      { input: "click", effect: "refused", target: "element", clicks: 1, button: "right" },
+      { input: "press_key", effect: "changed", key: "cmd+option+v", times: 1 },
+      { input: "type_text", effect: "verified" },
+      { input: "drag", effect: "unknown", from_x: 6, from_y: 21, to_x: 87, to_y: 96 },
+      { input: "scroll", effect: "unknown", x: 15, y: 19, direction: "up", notches: 3 },
+    ];
+    for (const [i, size] of [0, 0, 1, 2, 3, 4, 4, 5, 6, 7].entries()) {
+      expect(history[i]).toEqual(expected.slice(0, size));
+      expect(wire[i]!.match(/priorActionAttempts/gu)?.length ?? 0).toBe(size ? 1 : 0);
+      expect(wire[i]!.split(sample).length - 1).toBe(i ? 1 : 0);
+      if (i > 1) expect(wire[i]).not.toContain(`private-title-${i - 1}`);
+    }
+    expect(wire.at(-1)).not.toMatch(
+      /private-app|private-typed|private-proof|private-token|562710/u,
+    );
+    await manager.close();
+    const resumed = await open().bind(operator.target);
+    await resumed.dispatch(prompt, { tools });
+    expect(await untilTerminal(await subscribe(resumed, { resume: true }))).toEqual(events);
+    expect(wire).toHaveLength(10);
+    await runOnce(resumed, "ordinary");
+    expect(wire).toHaveLength(11);
+    const storedCalls = transcripts.commits.flatMap(({ record }) => {
+      const { message } = record.kind === "message" ? JSON.parse(record.payload) : {};
+      return message?.role === "assistant" && message.content[0]?.type === "toolCall"
+        ? [message.content[0].arguments]
+        : [];
+    });
+    expect(storedCalls).toEqual(Array.from({ length: 9 }, () => ({})));
+    expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
+      /private-|image_url|priorActionAttempts|cmd\+option/iu,
+    );
+  });
+
+  test("desktop bounds recall and admits only whole, canonical shortcut spellings", async () => {
+    const cases: [string, string?][] = [
+      ["Alt+Command+V", "cmd+option+v"],
+      ["Opt+Meta+V", "cmd+option+v"],
+      ["Super+Alt+V", "cmd+option+v"],
+      ["LeftCmd+Option_R+v", "cmd+option+v"],
+      ["Shift+CMD+G", "cmd+shift+g"],
+      ["Command+Up Arrow", "cmd+up"],
+      ["Arrow-Left", "left"],
+      ["Pg_Dn", "pagedown"],
+      ["cmd+BracketLeft", "cmd+["],
+      ["ForwardDelete", "delete"],
+      ["Backspace", "backspace"],
+      ["Return", "return"],
+      ["esc", "escape"],
+      ["Ctrl+V"],
+      ["Meta+Super+V"],
+      ["cmd+opt+alt+v"],
+      ["LeftCmd+Cmd_R+v"],
+      ["Cmd-C"],
+      ["Cmd+V+C"],
+      ["Cmd+V-"],
+      ["cmd++v"],
+      ["v+cmd"],
+      ["a"],
+      ["private-key"],
+      ["cmd+v cmd+c"],
+      ["cmd+option+v+return"],
+      ["cmd+v\n"],
+    ];
+    const steps: Attempt[] = cases.map(([key]) => ["press_key", { key, times: 2 }]);
+    const { history, wire, transcripts } = await actionSequence([...steps, ["observe", {}]]);
+    const expected: unknown[] = [];
+    for (const [i, [, key]] of cases.entries()) {
+      expected.push({ input: "press_key", effect: "changed", times: 2, ...(key && { key }) });
+      expect(history[i + 2]).toEqual(expected.slice(-16));
+    }
+    expect(wire.at(-1)).not.toContain("private-key");
+    expect(JSON.stringify(transcripts.commits)).not.toMatch(/private-|priorActionAttempts|cmd\+/iu);
+  });
+
+  test("desktop drops all attempts before the next dispatch with the same binding", async () => {
+    const steps: Attempt[] = [
+      ["launch_app", { bundle_id: "private-name" }],
+      ["activate_window", { pid: 29301, window_id: 73194 }],
+      ["element", { element: 70124, action: "private-label" }],
+      ["set_value", { value: "https://private-url.test" }, { effect: "private-effect" }],
+      ["observe", {}],
+    ];
+    const { operator, tools, history, wire } = await actionSequence(steps);
+    expect(history.at(-1)).toEqual([
+      { input: "launch_app", effect: "changed" },
+      { input: "activate_window", effect: "changed" },
+      { input: "element", effect: "changed" },
+      { input: "set_value", effect: "unknown" },
+    ]);
+    steps.push(["observe", {}]);
+    const next = await subscribe(operator);
+    await operator.dispatch({ ...prompt, commandId: "again" }, { tools });
+    expect((await untilTerminal(next)).at(-1)?.kind).toBe("completed");
+    expect(wire).toHaveLength(8);
+    expect(wire.slice(-2).join("")).not.toMatch(
+      /priorActionAttempts|private-name|private-label|private-url/u,
+    );
+  });
+
   test.each(["directly", "after an ordinary follow-up"])(
     "a desktop action gets fresh tools on the same thread when it follows a scoped read %s",
     async (sequence) => {
@@ -3762,6 +3937,7 @@ describe("Fireworks foreground Brain", () => {
   test.each([
     ["prior id", "private-token"],
     ["current id", "private-next"],
+    ["action metadata", "priorActionAttempts"],
     ["call id", "private-call-0"],
     ["link", "https://example.test/private-link"],
     ["arguments", '{"text":"private-text"}'],
