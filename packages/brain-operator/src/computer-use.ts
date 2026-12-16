@@ -44,6 +44,7 @@ type Frame = Call & {
   image?: string;
   data?: unknown;
   fileStep?: FileStep;
+  read?: string;
 };
 type Slot = { call: Call; stub: Record<string, unknown>; frame?: Frame; started?: boolean };
 type Fragment = { id?: string; index?: number; name?: string };
@@ -56,11 +57,21 @@ type InvalidCursor = { invalidCursor: "desktop_list_folder" | "desktop_find_entr
 type Correction = Rejection | InvalidCursor | "report" | "stalled";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
-function correctionNote(correction: Correction) {
+const visualReport =
+  " Answer any visual question from the current image, including requested visible labels and the direction of connections, separately from file locations or changes.";
+
+function correctionNote(correction: Correction, image: boolean) {
+  const visual = image ? visualReport : "";
   if (correction === "stalled")
-    return "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Report only verified progress, the current evidence and what is missing or still blocked. Do not claim completion.";
+    return (
+      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. Report verified progress and what is missing or still blocked. Do not claim completion. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
+      visual
+    );
   if (correction === "report")
-    return "Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
+    return (
+      "Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools." +
+      visual
+    );
   const reason = typeof correction === "string" ? correction : "raw_arguments";
   const hint =
     typeof correction === "string"
@@ -304,7 +315,16 @@ function readEvidence({ original, data }: Frame) {
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
   const shot = "observation" in data ? data.observation : undefined;
   const view = shot && typeof shot === "object" ? { ...shot, id: undefined } : undefined;
-  return digest({ ...data, observation: view });
+  const active = "activeWindow" in data ? data.activeWindow : undefined;
+  return digest({
+    ...data,
+    observation: view,
+    activeWindow:
+      active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
+    repeatedRoute: undefined,
+    repetition: undefined,
+    reportScope: undefined,
+  });
 }
 
 /** The same mistake again, whatever call IDs or snapshot it names. */
@@ -418,6 +438,7 @@ function fileResult(
         "entries",
         entries.map(({ type, name: label }) => [type, label]),
         step.truncated,
+        step.complete,
         step.omittedCount,
         step.omitted,
       ]),
@@ -689,6 +710,120 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
   return "other";
 }
 
+// Only the first block is the current owner's request. Device context, earlier
+// corrections and untrusted tool output cannot turn a lookup into a polling task.
+function requestedPolling(ctx: TranscriptContext) {
+  const content = ctx.messages.findLast((message) => message.role === "user")?.content;
+  const text =
+    typeof content === "string" ? content : content?.find((part) => part.type === "text")?.text;
+  return (
+    !text ||
+    /\b(?:poll(?:ing)?|monitor|until|repeatedly|keep (?:on )?(?:checking|looking|watching|trying)|watch for|every (?:\w+ )?(?:seconds?|minutes?)|\w+ times)\b/iu.test(
+      text,
+    )
+  );
+}
+
+type LookupResult = { outcome: string; picture: boolean };
+
+// A completed recheck with the same outcome is evidence of recurrence. A
+// proposal, a skipped sibling and two copies of a read in one batch are not.
+// Retain digests only. Never use these comparisons as proof of absence or success.
+class LookupHistory {
+  readonly #results = new Map<string, LookupResult & { rechecked: boolean }>();
+  readonly #groups = new Set<string>();
+  #root?: string;
+  #file = false;
+  #unchanged = false;
+
+  #key({ name, arguments: args }: ToolCall) {
+    if (name === "desktop_list_folder" || name === "desktop_find_entries") {
+      // The cursor alone can select a subfolder. Only an initial page
+      // defaults to root. The host matches visible names in folded NFC.
+      const root =
+        (args.folder === undefined && args.cursor === undefined) ||
+        (typeof args.folder === "string" && digest(args.folder) === this.#root);
+      const query = typeof args.name === "string" ? args.name.normalize().toLowerCase() : undefined;
+      return digest([name, root ? "root" : args.folder, query, args.cursor]);
+    }
+    return digest([name, Object.entries(args).toSorted(([a], [b]) => a.localeCompare(b))]);
+  }
+
+  #reset() {
+    this.#results.clear();
+    this.#groups.clear();
+    this.#unchanged = false;
+  }
+
+  record(frames: Frame[]) {
+    const batch = new Map<string, LookupResult>();
+    for (const frame of frames) {
+      const row = frame.data as Record<string, unknown> | undefined;
+      if (frame.fileStep?.entryCount !== undefined) {
+        const root = row?.root as { handle?: unknown } | undefined;
+        if (typeof root?.handle === "string") this.#root = digest(root.handle);
+      }
+      const key = this.#key(frame.original);
+      const kind = lookupKind(frame, frame.fileStep);
+      let result = kind !== "other" || row?.kind === "elements" ? frame.read : undefined;
+      if (
+        row?.kind === "refused" &&
+        typeof row.code === "string" &&
+        refusalEffect(row.code) === "refused" &&
+        !frame.image &&
+        (!actionKeys(frame.original).length || (frames.length === 1 && kind === "denied"))
+      )
+        result = digest(["refused", row.code, row.windows, row.windowsOmitted]);
+      // Pixels alone cannot earn a repair, but new canvas content must
+      // prevent a terminal report even when accessibility stayed identical.
+      if (frame.image && result)
+        result = createHash("sha256").update(result).update(frame.image).digest("hex");
+      if (!result || (batch.has(key) && batch.get(key)?.outcome !== result)) {
+        // An input may change any lookup. No stale check can stop a readback.
+        this.#file = false;
+        this.#reset();
+        return;
+      }
+      this.#file ||= !!frame.fileStep;
+      batch.set(key, { outcome: result, picture: !!frame.image });
+    }
+
+    // A changed result can invalidate other checks too, e.g. metadata
+    // after a file disappeared. Start again with the entire new batch.
+    for (const [key, { outcome }] of batch) {
+      const prior = this.#results.get(key);
+      if (prior && prior.outcome !== outcome) {
+        this.#reset();
+        break;
+      }
+    }
+    this.#unchanged = true;
+    for (const [key, result] of batch) {
+      const rechecked = this.#results.has(key);
+      this.#unchanged &&= rechecked;
+      this.#results.set(key, { ...result, rechecked });
+    }
+    if (batch.size > 1) this.#groups.add(digest([...batch.keys()].toSorted()));
+  }
+
+  repeats(calls: ToolCall[], frames: Frame[]) {
+    if (!this.#file || !this.#unchanged) return false;
+    const keys = new Set(calls.map((call) => this.#key(call)));
+    // A first joint read can supply evidence that separate reads replaced.
+    // Always permit a previously visible view to be acquired again if missing.
+    for (const key of keys) {
+      const prior = this.#results.get(key);
+      if (!prior?.rechecked) return false;
+      if (
+        prior.picture &&
+        !frames.some((frame) => frame.image && this.#key(frame.original) === key)
+      )
+        return false;
+    }
+    return keys.size === 1 || this.#groups.has(digest([...keys].toSorted()));
+  }
+}
+
 // Only projections which already went to this dispatch's provider are eligible.
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
@@ -757,8 +892,13 @@ class StepHistory {
       );
     const notice = (text: string) => ({
       role: "system",
-      content: change ? change.trim() + " " + text : text,
+      content:
+        (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : ""),
     });
+    if (reads.has("view") && (reads.has("listing") || reads.has("metadata") || performed))
+      return notice(
+        "Address each requested outcome you can verify now. Say which steps are blocked or unconfirmed.",
+      );
     // File handles and images are current-step evidence. If the task needs
     // both, another separate read will replace one with the other again.
     if (
@@ -788,7 +928,6 @@ class StepHistory {
         );
       if (
         this.canPair &&
-        !(reads.has("listing") && reads.has("view")) &&
         (reads.has("windows") ||
           reads.has("view") ||
           (repeatedPage &&
@@ -1007,7 +1146,8 @@ function desktopBudget(
   // The model can ignore disabled tool descriptions and instructions buried
   // in results. Follow the checked evidence (including images) with a host
   // message on this provider copy only. Its full cost is mandatory.
-  if (correction) messages.push({ role: "system", content: correctionNote(correction) });
+  if (correction)
+    messages.push({ role: "system", content: correctionNote(correction, !!images.length) });
   const imageParts = new Set(images.map((_, i) => group.content[i * 2 + 1]));
   const text = JSON.stringify(body, (_key, value) =>
     imageParts.has(value) ? { type: "image_url", image_url: { url: "" } } : value,
@@ -1054,6 +1194,7 @@ export class ObservationRun {
   readonly #imageSeedB: bigint;
   readonly #imageChunks = new Set<bigint>();
   #steps?: StepHistory;
+  #lookups?: LookupHistory;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
 
@@ -1118,6 +1259,7 @@ export class ObservationRun {
     this.#invalid.clear();
     this.#evidence.clear();
     this.#steps = undefined;
+    this.#lookups = undefined;
     this.#closed = true;
     this.#batch = [];
     this.#releaseGrants();
@@ -1265,6 +1407,7 @@ export class ObservationRun {
       }
       const read = file?.evidence ?? readEvidence(frame);
       if (read !== undefined) {
+        frame.read = read;
         if (this.#evidence.has(read)) continue;
         this.#evidence.add(read);
       } else {
@@ -1496,7 +1639,16 @@ export class ObservationRun {
       if (frames.length && !(await this.verify())) throw this.#failure("authority");
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
-      if (desktop && !correction) this.#creditProgress(frames);
+      if (desktop && !correction) {
+        this.#creditProgress(frames);
+        if (frames.length) this.#lookups?.record(frames);
+        else if (
+          desktop.finishOnRepeat &&
+          this.#names.includes("desktop_list_folder") &&
+          !requestedPolling(ctx)
+        )
+          this.#lookups = new LookupHistory();
+      }
       // A report repair cannot authorize another tool, even if a provider disregards tool_choice.
       if (reportOnly && (answer.stopReason !== "stop" || calls.length))
         throw this.#failure("invalid_output");
@@ -1527,7 +1679,9 @@ export class ObservationRun {
         )
           throw this.#failure("call_binding");
         // Never start a sibling or present the withheld batch as executed.
-        if (frames.length && desktop.finishOnRepeat?.(calls)) {
+        const finish: ((calls: ToolCall[], noProgress?: boolean) => boolean) | undefined =
+          desktop.finishOnRepeat;
+        if (frames.length && finish?.call(desktop, calls, this.#lookups?.repeats(calls, frames))) {
           attemptRecord?.({ rejection: "repeated_step" });
           return this.stream(ctx, options, "stalled");
         }

@@ -5851,6 +5851,266 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  // A scripted provider keeps proposing reads until the host requests a report.
+  // Stop the script itself after the proposed withheld batch so regressions fail locally.
+  async function lookupSetup(batches: Proposal[][], results: unknown[]) {
+    const h = await fileSetup([], results);
+    const decisions: boolean[] = [];
+    h.tools.desktop!.finishOnRepeat = (_, noProgress = false) => {
+      decisions.push(noProgress);
+      return noProgress;
+    };
+    h.tools.desktop!.canReport = (claim) => claim === "observed";
+    h.fixture.inspect((messages, tools) => {
+      const proposal = batches[h.wire.length];
+      h.wire.push(JSON.stringify(messages));
+      if (tools.length && proposal) return desktopProposal(...proposal);
+      h.fixture.answer(() => "[observed] I couldn't verify every requested step.");
+    });
+    return { ...h, decisions };
+  }
+
+  const folderCheck: Proposal = ["private-explicit", fileList[1], '{"folder":"root"}'];
+  const preview: Proposal = ["private-preview", "desktop_observe", '{"app":"Preview"}'];
+  const complete = { ...entries, complete: true };
+  const denial = { kind: "refused", code: "PermissionRequired", reason: "private-message" };
+
+  test("desktop recurrence ends alternating blocked file checks with a single scoped report", async () => {
+    const h = await lookupSetup(
+      [[fileList], [preview], [fileStat], [folderCheck], [preview], [fileStat], [fileList]],
+      [complete, denial, metadata, { ...complete, repeatedPage: true }, denial, metadata, complete],
+    );
+    h.tools.desktop!.references = ["Keep checking the other folder until the export appears."];
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(6);
+    expect(h.decisions).toEqual([false, false, false, false, false, true]);
+    expect(h.fixture.requests).toHaveLength(8);
+    expect(h.fixture.requests.slice(0, -1).every((r) => r.tools > 0)).toBe(true);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    const report = JSON.parse(h.wire.at(-1)!).at(-1);
+    expect(report.role).toBe("system");
+    expect(report.content).toContain("None of that proposal ran");
+    expect(report.content).toContain("each requested");
+    expect(report.content).not.toContain("private-");
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test.each([false, true])(
+    "desktop recurrence ignores preview timestamps but respects a title change (%s)",
+    async (changed) => {
+      const active = { pid: 7, windowId: 14, title: "Preview", observedAtMs: 1000 };
+      const current = { ...active, observedAtMs: 2000, title: changed ? "Report" : active.title };
+      const h = await lookupSetup(
+        [[fileList], [list("one")], [folderCheck], [list("two")], [fileList]],
+        [
+          complete,
+          { ...windows("A"), activeWindow: active },
+          complete,
+          { ...windows("A"), activeWindow: current, repeatedRoute: true },
+          complete,
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.decisions.at(-1)).toBe(!changed);
+      expect(h.calls).toHaveLength(changed ? 5 : 4);
+    },
+  );
+
+  test("desktop recurrence preserves distinct checks, continuations, changes and parallel work", async () => {
+    const cursor = crypto.randomUUID();
+    const page: Proposal = ["private-next", fileList[1], JSON.stringify({ cursor })];
+    const other: Proposal = ["private-other", fileList[1], '{"folder":"private-destination"}'];
+    const first = { ...complete, complete: false, truncated: true, cursor };
+    const next = { ...complete, entries: [] };
+    const h = await lookupSetup(
+      [
+        [fileList],
+        [fileList],
+        [page],
+        [fileFind],
+        [other],
+        [fileList, fileStat],
+        [fileList, fileMove],
+        [fileList],
+      ],
+      [
+        first,
+        first,
+        next,
+        next,
+        { ...next, folder: "private-destination" },
+        first,
+        metadata,
+        first,
+        moved,
+        complete,
+      ],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(10);
+    expect(h.decisions).not.toContain(true);
+    expect(h.wire.at(-1)).toContain("file_moved");
+  });
+
+  test("desktop recurrence gives a new combination of checked reads a turn and ignores sibling order", async () => {
+    const h = await lookupSetup(
+      [
+        [fileList],
+        [fileStat],
+        [fileList],
+        [fileStat],
+        [fileList, fileStat],
+        [fileStat, folderCheck],
+      ],
+      [complete, metadata, complete, metadata, complete, metadata, metadata, complete],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(6);
+    expect(h.decisions).toEqual([false, false, false, false, true]);
+  });
+
+  test("desktop recurrence keeps an explicit polling request live until the result changes", async () => {
+    const empty = { ...complete, entries: [] };
+    const h = await lookupSetup(
+      [[fileList], [fileList], [fileList], [fileList]],
+      [empty, empty, empty, complete],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Keep checking until my download appears." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(4);
+    expect(h.decisions).not.toContain(true);
+  });
+
+  test("desktop recurrence requests visual details on the live image after reacquisition", async () => {
+    const h = await lookupSetup(
+      [[fileList], [preview], [preview], [fileList], [preview], [fileList]],
+      [],
+    );
+    h.tools.invoke = async (name, _, call) => {
+      h.calls.push(call.toolCallId);
+      return desktopObservation({
+        ...(name === "desktop_observe"
+          ? { data: sameView("private-" + h.calls.length), png: pngBytes() }
+          : { data: complete }),
+        isCurrent: () => true,
+      });
+    };
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.wire[4]).not.toContain("image_url");
+    const final = JSON.parse(h.wire.at(-1)!);
+    expect(final.at(-2).content.at(-1).type).toBe("image_url");
+    expect(final.at(-1).content).toContain("visible labels");
+    expect(final.at(-1).content).toContain("direction");
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(JSON.stringify(h.transcripts.commits)).not.toContain(sample);
+  });
+
+  test.each(["pixels", "reordered controls", "changed value"])(
+    "desktop recurrence treats new %s with identical IDs as progress",
+    async (change) => {
+      const h = await lookupSetup([[fileList], [preview], [fileList], [preview], [fileList]], []);
+      h.tools.invoke = async (name, _, call) => {
+        h.calls.push(call.toolCallId);
+        if (name === fileList[1])
+          return desktopObservation({ data: complete, isCurrent: () => true });
+        const { observation } = observedView("Preview");
+        const changed = h.calls.length === 4;
+        if (changed && change === "reordered controls") observation.elements.reverse();
+        if (changed && change === "changed value") observation.elements[0]!.value = "private-edit";
+        return desktopObservation({
+          data: { kind: "observation", observation },
+          png: changed && change === "pixels" ? h.second : pngBytes(),
+          isCurrent: () => true,
+        });
+      };
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.decisions).not.toContain(true);
+      expect(h.calls).toHaveLength(5);
+    },
+  );
+
+  test("desktop recurrence reports only the checked location after an empty folder recheck", async () => {
+    const empty = { ...complete, entries: [], folderName: "Output" };
+    const byHandle: Proposal = ["private-root-call", fileList[1], '{"folder":"private-root"}'];
+    const h = await lookupSetup([[fileList], [folderCheck], [byHandle]], [empty, empty, empty]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(2);
+    expect(h.fixture.requests).toHaveLength(4);
+    const final = JSON.parse(h.wire.at(-1)!);
+    expect(final.at(-2).content).toContain('"folderName":"Output"');
+    expect(final.at(-1).content).toContain("checked location");
+    expect(h.wire.at(-1)).not.toContain("private-root-call");
+  });
+
+  test("desktop recurrence closes only after a recheck, even for an incomplete or filtered result", async () => {
+    const partial = { ...complete, entries: [], omitted: 1, complete: false };
+    const again: Proposal = ["private-again", fileFind[1], '{"name":"PRIVATE-QUERY"}'];
+    const h = await lookupSetup(
+      [[fileFind, again], [fileFind], [again]],
+      [partial, partial, partial, partial],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(3);
+    const note = JSON.parse(h.wire.at(-1)!).at(-1).content;
+    expect(note).toContain("cannot establish absence");
+    expect(note).not.toContain("complete folder listing returned no visible entries");
+  });
+
+  test("desktop recurrence retires prior checks when file evidence changes", async () => {
+    const changed = { ...complete, entries: [] };
+    const h = await lookupSetup(
+      [[fileList], [fileStat], [fileStat], [folderCheck], [fileList], [fileStat]],
+      [complete, metadata, metadata, changed, changed, { kind: "refused", code: "StaleEntry" }],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.decisions).not.toContain(true);
+    expect(h.calls).toHaveLength(6);
+  });
+
+  test("desktop recurrence honors host refusal to finish and rechecks the grant before reporting", async () => {
+    const reads = [[fileList], [folderCheck], [fileList]];
+    const allowed = await lookupSetup(reads, [complete, complete, complete]);
+    allowed.tools.desktop!.finishOnRepeat = () => false;
+    expect((await allowed.run()).at(-1)?.kind).toBe("completed");
+    expect(allowed.calls).toHaveLength(3);
+    const revoked = await lookupSetup(reads, [complete, complete, complete]);
+    revoked.desktop.beforeSend = async () => {
+      if (revoked.wire.length === 3) revoked.state.current = false;
+      return true;
+    };
+    expect((await revoked.run()).at(-1)?.kind).toBe("failed");
+    expect(revoked.rejections).toEqual([["authority"]]);
+    expect(revoked.calls).toHaveLength(2);
+    expect(revoked.wire).toHaveLength(3);
+  });
+
+  test("desktop recurrence never counts a skipped window step as an access refusal", async () => {
+    const skipped = { kind: "refused", code: "PriorStepIncomplete" };
+    const h = await lookupSetup(
+      [[fileList], [preview], [fileList], [preview], [fileList]],
+      [complete, skipped, complete, skipped, complete],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.decisions).not.toContain(true);
+    expect(h.wire.join("")).not.toContain("The Mac refused an earlier window step");
+  });
+
+  test("desktop recurrence never executes a proposal on the terminal request", async () => {
+    const h = await lookupSetup([[fileList], [fileList], [fileList]], [complete, complete]);
+    h.fixture.inspect((_, tools) => desktopProposal(tools.length ? fileList : fileMove));
+    expect((await h.run()).at(-1)?.kind).toBe("failed");
+    expect(h.rejections).toEqual([["invalid_output"]]);
+    expect(h.calls).toEqual([fileList[0], fileList[0]]);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+  });
+
   test("desktop repeat guidance distinguishes a selected portion from a whole document without limiting tools", async () => {
     const h = await repairSetup(
       [
