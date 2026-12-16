@@ -824,6 +824,13 @@ function currentRequest(ctx: TranscriptContext) {
     : content?.find((part) => part.type === "text")?.text;
 }
 
+// Transcripts spell out punctuation in a dictated name. Only a separate word
+// followed by another can be one. Names already written with it never match.
+const spokenPunctuation =
+  /(?<![\p{L}\p{M}\p{N}_.-])(?:dash|hyphen|dot|under ?score)[\s,]+[\p{L}\p{N}]/iu;
+const dictatedNameNote =
+  "\nIn a dictated file or folder name, a spoken dash, hyphen, dot or underscore means that character, not the word, unless clearly literal. Keep every other word and any specified spelling exact. Use the usual extension. Prefer a matching name already confirmed by a listing.";
+
 function namesLabel(request: string, label: string) {
   // Match a whole literal label, including its extension, with sentence
   // punctuation allowed after it. Report.pdf is not MyReport.pdf or Report.pdf.txt.
@@ -2239,6 +2246,13 @@ export class ObservationRun {
       let sent = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
+      let boundary: number | undefined;
+      const dictatedName =
+        !reportOnly &&
+        this.#names.includes("desktop_list_folder") &&
+        [currentRequest(ctx), ...(desktop?.references ?? [])].some(
+          (text) => text !== undefined && spokenPunctuation.test(text),
+        );
       const byId = new Map<string, Fragment>();
       const byIndex = new Map<number, Fragment>();
       let conflict: Rejection | undefined;
@@ -2273,6 +2287,8 @@ export class ObservationRun {
               correction,
               failure,
             );
+            let suffix = "";
+            let notice: { role: string; content: string } | undefined;
             if (frames.length && this.#steps) {
               const history = this.#steps.project(
                 this.#ids,
@@ -2285,6 +2301,7 @@ export class ObservationRun {
                   : undefined,
               );
               latest.content += history;
+              suffix = history;
               // Never displace evidence to fit an advisory. If the matching
               // row did not fit, omit its reminder too.
               const hasMatch =
@@ -2303,8 +2320,14 @@ export class ObservationRun {
                   failure,
                 );
                 if (typeof check === "string") {
-                  if (check && fits(history + check)) latest.content += check;
-                } else if (fits(history, check)) messages.push(check);
+                  if (check && fits(history + check)) {
+                    latest.content += check;
+                    suffix += check;
+                  }
+                } else if (fits(history, check)) {
+                  messages.push(check);
+                  notice = check;
+                }
               } else if (reportOnly) {
                 let extra =
                   hasMatch && fits(history + matchedListingNote) ? matchedListingNote : "";
@@ -2316,6 +2339,10 @@ export class ObservationRun {
                 messages.at(-1).content += extra;
               }
             }
+            // Last in line for space, after evidence, corrections and other guidance.
+            // It joins the host text before the owner's words, which stay unchanged.
+            if (dictatedName && boundary !== undefined && fits(suffix + dictatedNameNote, notice))
+              messages[boundary].content[0].text += dictatedNameNote;
           }
         },
         admit: () => {
@@ -2397,6 +2424,7 @@ export class ObservationRun {
                 message.content.every((part: { type: string }) => part.type === "text"),
             );
             if (index < 0) throw unavailable();
+            boundary = index;
             const owner = messages[index];
             const text =
               "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +

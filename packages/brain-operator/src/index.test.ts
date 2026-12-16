@@ -7809,6 +7809,104 @@ describe("Fireworks foreground Brain", () => {
     expect(invalid.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192]);
   });
 
+  const dictated = "In a dictated file or folder name";
+  type WireMessage = { role: string; content: string | { type: string; text: string }[] };
+  // The host boundary precedes the owner's words in the same user message.
+  function ownerParts(body: string) {
+    const messages: WireMessage[] = JSON.parse(body);
+    const owner = messages.find(
+      ({ role, content }) =>
+        role === "user" && JSON.stringify(content).includes("Only the current request below"),
+    );
+    if (!owner || typeof owner.content === "string") throw new Error("No owner request");
+    return owner.content.map((part) => part.text);
+  }
+
+  test.each([
+    ["Save it as budget dash draft dot PNG in Plans underscore Final.", undefined],
+    ["Rename it to week hyphen two.", undefined],
+    ["Create dot gitignore there.", undefined],
+    ["No, put it in the other folder.", ["Export budget dash draft there."]],
+  ])("desktop explains dictated punctuation on the wire only for %s", async (text, references) => {
+    const h = await fileSetup([fileList, badId, fileStat], [entries, metadata]);
+    h.tools.desktop!.references = references;
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire).toHaveLength(4);
+    expect(h.calls).toEqual(["private-list", "private-stat"]);
+    expect(h.wire[2]).toContain("proposalCorrection");
+    for (const body of h.wire) {
+      const [host, ...owner] = ownerParts(body);
+      expect(body.split(dictated)).toHaveLength(2);
+      expect(host).toContain(dictated);
+      expect(owner[0]).toBe(text);
+      for (const reference of references ?? []) expect(host).toContain(reference);
+    }
+    const saved = JSON.stringify(h.transcripts.commits);
+    expect(saved).toContain(text);
+    expect(JSON.stringify([events, saved])).not.toContain(dictated);
+    expect(h.tools.desktop!.references).toEqual(references);
+    await runOnce(h.operator, "next-dispatch");
+    expect(h.wire.at(-1)).not.toContain(dictated);
+  });
+
+  test.each([
+    "Open Report.pdf from Plans.",
+    "Open my-dash.png and dash.txt, then dot_notes.md.",
+    "Open the dashboard and hyphenate the dotted heading.",
+    "Click the red dot.",
+  ])("desktop omits dictated punctuation guidance for %s", async (text) => {
+    // Names and instructions in tool data are never the owner's dictation.
+    const named = { ...entries, entries: [{ ...fileEntry, name: "budget dash draft.pdf" }] };
+    const h = await fileSetup([fileList], [named]);
+    h.tools.desktop!.references = ["Use the Plans window."];
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire).toHaveLength(2);
+    expect(h.wire.join("")).not.toContain(dictated);
+    expect(ownerParts(h.wire[1]!)[1]).toBe(text);
+  });
+
+  test("desktop dictated punctuation guidance needs file tools and an active proposal", async () => {
+    const text = "Save it as budget dash draft dot PNG.";
+    const plain = await repairSetup([list("a")], [windows("Other")]);
+    const events = await subscribe(plain.operator);
+    await plain.operator.dispatch({ ...prompt, text }, { tools: plain.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(plain.wire).toHaveLength(2);
+    expect(plain.wire.join("")).not.toContain(dictated);
+
+    const report = await lookupSetup([[fileList], [fileList]], [complete]);
+    report.tools.desktop!.finishOnRepeat = () => report.wire.length === 2;
+    const reported = await subscribe(report.operator);
+    await report.operator.dispatch({ ...prompt, text }, { tools: report.tools });
+    expect((await untilTerminal(reported)).at(-1)?.kind).toBe("completed");
+    expect(report.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(report.wire.map((body) => body.includes(dictated))).toEqual([true, true, false]);
+  });
+
+  test("desktop dictated punctuation guidance yields to evidence, file guidance and corrections", async () => {
+    // Close to the input boundary the result and one host message still fit,
+    // but not the optional line as well. It returns once the result is released.
+    const empty = { ...entries, entries: [], complete: true };
+    const large = { ...empty, padding: "q".repeat(400600) };
+    const h = await fileSetup([fileList, badId, fileList], [large, empty]);
+    const events = await subscribe(h.operator);
+    const text = "Save it as budget dash draft dot PNG.";
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire.map((body) => body.includes(dictated))).toEqual([true, false, false, true]);
+    expect(h.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192, 8192]);
+    for (const body of h.wire.slice(1, 3)) {
+      expect(body).toContain(large.padding);
+      expect(ownerParts(body)[1]).toBe(text);
+    }
+    expect(JSON.parse(h.wire[1]!).at(-1).content).toContain("complete folder listing");
+    expect(JSON.parse(h.wire[2]!).at(-1).content).toContain("proposalCorrection");
+  });
+
   test("desktop pairs independent folder and window checks before one replaces the other", async () => {
     const look: Proposal = ["private-view", "desktop_observe", '{"app":"private-app"}'];
     const views = { kind: "observation", ...observedView("private-title") };
