@@ -41,8 +41,8 @@ export type HistoricalDesktopListing = {
   readonly folderName: string;
   /** True only when the listing is for the pinned original Finder root. */
   readonly isRoot: boolean;
-  /** Count of visible entries in the earlier complete listing. No raw names or handles. */
-  readonly entryCount: number;
+  /** Every visible entry, each confirmed unchanged before reuse. Never a handle. */
+  readonly entries: readonly { readonly name: string; readonly type: "file" | "folder" }[];
 };
 
 /** Private response from the signed Finder helper. No paths, IDs or hashes go on the wire. */
@@ -132,8 +132,8 @@ export type DesktopFiles = {
   /**
    * Opt-in task-local reuse for a previously completed, unpaginated, visible
    * desktop_list_folder result (root, exact direct child, or live folder handle).
-   * Always returns a historical prior_listing summary without raw names, handles,
-   * or fresh metadata, or undefined on any unavailability, invalidation, or uncertainty.
+   * Always returns a historical prior_listing without handles or fresh metadata,
+   * or undefined on any unavailability, invalidation, or uncertainty.
    */
   reuseListing?(args: unknown, grant: DesktopFileGrant): HistoricalDesktopListing | undefined;
   /**
@@ -144,9 +144,6 @@ export type DesktopFiles = {
   invoke(name: string, args: unknown, grant: DesktopFileGrant): Promise<DesktopFilesResult>;
   dispose(): void;
 };
-
-const rootNameAsChildRefusal =
-  'That name matches the original Finder folder, which is still accessible. No visible child folder matched. Use {"folder":"root"} only for the original folder. For a direct subfolder, pass its own name as child.';
 
 function refused(code: Code, reason = desktopFileRefusals[code]) {
   return { kind: "refused" as const, code, reason };
@@ -654,7 +651,9 @@ function service(
           historical: true,
           folderName: folder.entry.name,
           isRoot: folder === root,
-          entryCount: issuedTargets.length,
+          entries: Object.freeze(
+            issuedTargets.map(({ identity: { name, type } }) => Object.freeze({ name, type })),
+          ),
         });
         const snapshotEntries = Object.freeze(
           issuedTargets.map((target) =>
@@ -1085,12 +1084,23 @@ function service(
           item.name !== call.args.child
         ) {
           deleteCachedListing(cachedChildren.get(call.args.child));
+          // Callers often name the original folder itself. With no visible
+          // subfolder of that name, they can only mean the root. A hidden
+          // one looks the same as none, so its existence never leaks.
           if (
             (item === "absent" || item === "hidden") &&
             call.args.child === pinned.name &&
             refresh(root)
           )
-            return refused("StaleEntry", rootNameAsChildRefusal);
+            return await discover(
+              root,
+              undefined,
+              undefined,
+              0,
+              dispatchable,
+              live,
+              call.args.finish_with,
+            );
           return refused("StaleEntry");
         }
         if (!lookup(item, root) && !evict(1, protectedHandles())) return refused("FileLimit");

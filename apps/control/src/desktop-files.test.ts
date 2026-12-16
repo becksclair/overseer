@@ -226,7 +226,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     expect(await f.invoke(list, { child: "Ready" })).toMatchObject({ kind: "cancelled" });
   });
 
-  test("refusing the literal pinned root name as child guides to root without reinterpreting or leaking", async () => {
+  test("the literal pinned root name as child lists the root unless something visible there has that name", async () => {
     using f = fixture();
     const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
     const libc = dlopen("/usr/lib/libSystem.B.dylib", {
@@ -234,29 +234,17 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     });
     const hiddenRootChild = join(f.root, "Work");
     try {
-      for (const args of [{ child: "Work" }, { folder: "root", child: "Work" }]) {
-        const refused = await f.invoke(list, args);
-        expect(refused).toMatchObject({ kind: "refused", code: "StaleEntry" });
-        if (refused.kind !== "refused") throw new Error("Expected refusal");
-        expect(refused.reason).not.toBe(desktopFileRefusals.StaleEntry);
-        expect(refused.reason).toContain("original Finder folder");
-        expect(refused.reason).toContain("still accessible");
-        expect(refused.reason).toContain('{"folder":"root"}');
-        expect(refused.reason).toContain("direct subfolder");
-        const serialized = JSON.stringify(refused);
-        for (const secret of [f.base, f.root, "Work", "Ready", "Archive", "alpha.txt"]) {
-          expect(serialized).not.toContain(secret);
-        }
-      }
+      const root = entries(await f.invoke(list, { folder: "root" }));
+      for (const args of [{ child: "Work" }, { folder: "root", child: "Work" }])
+        expect(entries(await f.invoke(list, args))).toEqual(root);
 
       // Hidden same-named child behaves identically to absent so hidden entries are never leaked.
       mkdirSync(hiddenRootChild);
       expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0x8000)).toBe(0);
-      const hiddenRefused = await f.invoke(list, { child: "Work" });
-      expect(hiddenRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
-      if (hiddenRefused.kind !== "refused") throw new Error("Expected refusal");
-      expect(hiddenRefused.reason).toContain('{"folder":"root"}');
-      expect(hiddenRefused.reason).toContain("No visible child folder matched");
+      const besideHidden = entries(await f.invoke(list, { child: "Work" }));
+      expect(besideHidden).toEqual(entries(await f.invoke(list, { folder: "root" })));
+      expect(besideHidden.folder).toBe(besideHidden.root.handle);
+      expect(besideHidden.entries.map((entry) => entry.name)).not.toContain("Work");
       expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0)).toBe(0);
       rmSync(hiddenRootChild, { recursive: true });
 
@@ -364,7 +352,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     }
   });
 
-  test("root-name child guidance preserves NFC literal rules, stale-root races, correction scope, and Stop", async () => {
+  test("root-name child listing preserves NFC literal rules, stale-root races, correction scope, and Stop", async () => {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-nfc-")));
     const nfc = "R\u00e9sum\u00e9";
     const nfd = "Re\u0301sume\u0301";
@@ -386,11 +374,10 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
       const actualRootName = rootListing.root.name;
       const otherForm = actualRootName === nfc ? nfd : nfc;
 
-      // Exact literal root name gets root-child guidance; canonically equivalent other NFC/NFD form does not.
-      const literalRefused = await svc.invoke(list, { child: actualRootName }, makeGrant());
-      expect(literalRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
-      if (literalRefused.kind !== "refused") throw new Error("Expected refusal");
-      expect(literalRefused.reason).toContain('{"folder":"root"}');
+      // The exact root name lists the root. Its other NFC/NFD form does not.
+      expect(entries(await svc.invoke(list, { child: actualRootName }, makeGrant())).folder).toBe(
+        rootListing.root.handle,
+      );
 
       expect(await svc.invoke(list, { child: otherForm }, makeGrant())).toEqual({
         kind: "refused",
@@ -413,7 +400,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
       }
       rmSync(join(rootPath, otherForm), { recursive: true });
 
-      // Correction scope keeps root-name child guidance when intact and still rejects wrong roots.
+      // A correction can list the intact root by name and still rejects wrong roots.
       const outcome: FileOutcome = {};
       using corr = fixture(outcome);
       const corrRoot = entries(await corr.invoke(list));
@@ -428,10 +415,8 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
         correcting: outcome.verified,
       })!;
       try {
-        const corrRefused = await correcting.invoke(list, { child: "Work" }, corr.grant());
-        expect(corrRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
-        if (corrRefused.kind !== "refused") throw new Error("Expected refusal");
-        expect(corrRefused.reason).toContain('{"folder":"root"}');
+        const named = entries(await correcting.invoke(list, { child: "Work" }, corr.grant()));
+        expect(named.folder).toBe(named.root.handle);
         expect(
           createDesktopFiles(corr.outside, undefined, { correcting: outcome.verified }),
         ).toBeUndefined();
@@ -439,7 +424,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
         correcting.dispose();
       }
 
-      // Speech change during readiness refuses with SpeechChanged rather than root guidance.
+      // Speech change during readiness refuses with SpeechChanged rather than listing the root.
       const speechGrant = makeGrant();
       speechGrant.input.ready = async () => {
         speechGrant.input.speechEpoch = () => 1;
@@ -463,7 +448,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
         reason: desktopFileRefusals.StaleEntry,
       });
 
-      // Removing the pinned root entirely fails closed as FileUnavailable, never root-child guidance.
+      // Removing the pinned root entirely fails closed as FileUnavailable.
       rmSync(rootPath, { recursive: true });
       expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
         kind: "refused",
@@ -1792,7 +1777,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(afterAmbiguous.knownSource).toBeUndefined();
   });
 
-  test("opt-in reuse returns historical prior_listing summary across root, child, and handle aliases while skipping discovery", async () => {
+  test("opt-in reuse returns the earlier names without handles across root, child, and handle aliases while skipping discovery", async () => {
     using f = fixture();
     // Empty subfolder (like Drawings before Save) and populated sibling/nested folders.
     mkdirSync(join(f.root, "Drawings"));
@@ -1823,28 +1808,12 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
         historical: true,
         folderName: "Work",
         isRoot: true,
-        entryCount: rootPage.entries.length,
+        entries: rootPage.entries.map(({ name, type }) => ({ name, type })),
       });
-      // Strictly summary-only: no raw names array, no handles, no metadata, no paths.
-      expect(Object.keys(reused!).toSorted()).toEqual([
-        "entryCount",
-        "folderName",
-        "historical",
-        "isRoot",
-        "kind",
-      ]);
+      // Names and types only, exactly as listed. No handles, metadata or paths.
       const serialized = JSON.stringify(reused);
-      for (const secret of [
-        rootPage.root.handle,
-        drawingsHandle,
-        readyHandle,
-        "alpha.txt",
-        "Ready",
-        "Drawings",
-        f.base,
-      ]) {
+      for (const secret of [rootPage.root.handle, drawingsHandle, readyHandle, f.base])
         expect(serialized).not.toContain(secret);
-      }
       // Actually skipped directory scan and knownFolders revalidation.
       expect(f.work.directoryScans - before.directoryScans).toBe(0);
       expect(f.work.inspects - before.inspects).toBe(1);
@@ -1871,7 +1840,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
         historical: true,
         folderName: "Drawings",
         isRoot: false,
-        entryCount: 0,
+        entries: [],
       });
       expect(f.work.directoryScans - before.directoryScans).toBe(0);
       expect(f.work.entryInspects - before.entryInspects).toBe(0);
@@ -1888,7 +1857,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       historical: true,
       folderName: "Nested",
       isRoot: false,
-      entryCount: 1,
+      entries: [{ name: "leaf.txt", type: "file" }],
     });
     expect(f.work.directoryScans - beforeNested.directoryScans).toBe(0);
     expect(f.work.inspects - beforeNested.inspects).toBe(3);
@@ -1930,12 +1899,8 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
       ]) {
         expect(f.service.reuseListing!(args, f.grant())).toBeUndefined();
       }
-      // Original invoke still returns root-name guidance for { child: "Work" }.
-      const rootChildRefusal = await f.invoke(list, { child: "Work" });
-      expect(rootChildRefusal).toMatchObject({ kind: "refused", code: "StaleEntry" });
-      if (rootChildRefusal.kind === "refused") {
-        expect(rootChildRefusal.reason).toContain('{"folder":"root"}');
-      }
+      // Reuse never answers for the root's own name. A fresh listing does.
+      expect(entries(await f.invoke(list, { child: "Work" })).folder).toBe(rootPage.root.handle);
 
       // Genuine subfolder with same literal name as root stays distinct from root.
       mkdirSync(join(f.root, "Work"));
@@ -1947,21 +1912,21 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
         historical: true,
         folderName: "Work",
         isRoot: false,
-        entryCount: 1,
+        entries: [{ name: "inside.txt", type: "file" }],
       });
       expect(f.service.reuseListing!({ folder: "root" }, f.grant())).toEqual({
         kind: "prior_listing",
         historical: true,
         folderName: "Work",
         isRoot: true,
-        entryCount: freshRoot.entries.length,
+        entries: freshRoot.entries.map(({ name, type }) => ({ name, type })),
       });
       expect(f.service.reuseListing!({ folder: sameNamed.folder }, f.grant())).toEqual({
         kind: "prior_listing",
         historical: true,
         folderName: "Work",
         isRoot: false,
-        entryCount: 1,
+        entries: [{ name: "inside.txt", type: "file" }],
       });
 
       // Folder containing a non-dot UF_HIDDEN entry is skipped for reuse because unhiding it
@@ -1985,7 +1950,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
         historical: true,
         folderName: "Archive",
         isRoot: false,
-        entryCount: 0,
+        entries: [],
       });
       renameSync(join(f.root, "Archive", ".DS_Store"), join(f.root, "Archive", "visible.txt"));
       expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
@@ -2060,7 +2025,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
         historical: true,
         folderName: "Archive",
         isRoot: false,
-        entryCount: 0,
+        entries: [],
       });
       expect(f.work.directoryScans - beforeSibling.directoryScans).toBe(0);
 

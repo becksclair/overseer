@@ -94,7 +94,7 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   const prose = " Use brief plain language. Omit JSON, field names, tool names, IDs and links.";
   if (correction === "stalled")
     return (
-      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
+      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. A file already listed is present under that exact name, even if the owner dictated its punctuation as words. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
       prose +
       visual
     );
@@ -483,6 +483,8 @@ type FileStep = {
   finderRoot?: true;
   directChildOf?: string;
   requestedFiles?: string[];
+  /** Subfolders the owner named that this listing contained. */
+  requestedFolders?: string[];
   checkedFileName?: string;
   input: string;
   effect?: "verified" | "refused" | "skipped" | "unknown";
@@ -500,9 +502,18 @@ type FileStep = {
   omitted?: boolean;
 };
 
-function listedFolder({ name, arguments: args }: ToolCall, row: Record<string, unknown>) {
+// The host reads the original folder's own name as the root. Such a listing is
+// the root itself, never a subfolder that happens to share its name.
+function listedChild({ arguments: args }: ToolCall, row: Record<string, unknown> | undefined) {
+  const root = row?.root as { handle?: unknown; name?: unknown } | undefined;
+  const isRoot = !!root?.handle && row?.folder === root.handle && args.child === root.name;
+  return isRoot ? undefined : args.child;
+}
+
+function listedFolder(call: ToolCall, row: Record<string, unknown>) {
+  const { name, arguments: args } = call;
   const root = (row.root as { handle?: unknown } | undefined)?.handle;
-  if (args.child !== undefined)
+  if (listedChild(call, row) !== undefined)
     return (
       name === "desktop_list_folder" &&
       (args.folder === undefined || args.folder === "root") &&
@@ -517,7 +528,7 @@ function listedFolder({ name, arguments: args }: ToolCall, row: Record<string, u
       row.folder !== "root" &&
       row.folder !== root
     );
-  return args.folder === "root"
+  return args.folder === "root" || args.child !== undefined
     ? typeof root === "string" && !!root && row.folder === root
     : args.folder === undefined || args.folder === row.folder;
 }
@@ -578,7 +589,7 @@ function fileResult(
       const root = row.root as { name?: unknown; handle?: unknown } | undefined;
       const parent = displayName(root?.name, ids, edits, { request });
       if (parent && namesLabel(request, parent)) {
-        if (args.child !== undefined) step.directChildOf = parent;
+        if (listedChild(original, row) !== undefined) step.directChildOf = parent;
         else if (
           parent === step.folderName &&
           typeof row.folder === "string" &&
@@ -591,6 +602,11 @@ function fileResult(
     // A named folder's sole file answers a location question even when the
     // owner didn't know its name. Otherwise retain only explicitly named files.
     if (request) {
+      const folders = entries.flatMap((entry) => {
+        const label = entry.type === "folder" && displayName(entry.name, ids, edits, { request });
+        return label && namesLabel(request, label) ? [label] : [];
+      });
+      if (folders.length) step.requestedFolders = folders;
       if (
         step.folderName &&
         namesLabel(request, step.folderName) &&
@@ -1279,7 +1295,7 @@ class LookupHistory {
       let result = kind !== "other" || row?.kind === "elements" ? frame.read : undefined;
       // A replacement can have identical contents. Compare its identity
       // for recurrence only. Fresh handles alone never earn a repair.
-      if (kind === "listing" && frame.original.arguments.child !== undefined && result)
+      if (kind === "listing" && listedChild(frame.original, row) !== undefined && result)
         result = digest([this.#root, row?.folder, result]);
       if (
         row?.kind === "refused" &&
@@ -1320,13 +1336,10 @@ class LookupHistory {
         batchFolders.set(folderHandle, snapshot);
         const priorChecked = this.#checkedFolders.get(folderHandle);
         if (priorChecked && priorChecked.snapshot !== snapshot) changedFolder = true;
-        if (typeof frame.original.arguments.child === "string") {
+        const named = listedChild(frame.original, row);
+        if (typeof named === "string") {
           for (const entry of this.#checkedFolders.values())
-            if (
-              entry.namedChild === frame.original.arguments.child &&
-              entry.folder !== folderHandle
-            )
-              changedFolder = true;
+            if (entry.namedChild === named && entry.folder !== folderHandle) changedFolder = true;
         }
       } else if (frame.original.name === "desktop_list_folder") {
         const argFolder =
@@ -1420,10 +1433,8 @@ class LookupHistory {
         typeof frame.original.arguments.folder === "string" && frame.original.arguments.folder
           ? digest(frame.original.arguments.folder)
           : undefined;
-      const child =
-        typeof frame.original.arguments.child === "string"
-          ? frame.original.arguments.child
-          : undefined;
+      const named = listedChild(frame.original, row);
+      const child = typeof named === "string" ? named : undefined;
       if (completeFolder(frame.fileStep, row) && folder) {
         const rootHandle = (row?.root as { handle?: unknown } | undefined)?.handle;
         const root = typeof rootHandle === "string" && rootHandle ? digest(rootHandle) : undefined;
@@ -1676,6 +1687,7 @@ class StepHistory {
       delete step.newlyListedFiles;
       delete step.checkedFileName;
       delete step.requestedFiles;
+      delete step.requestedFolders;
       this.#listings.delete(step);
     };
     for (const { fileStep, data, original } of frames) {
@@ -1708,7 +1720,8 @@ class StepHistory {
         continue;
       const key = digest(row.folder);
       if (!completeFolder(fileStep, row)) {
-        if (fileStep.requestedFiles) this.#listings.set(fileStep, { folder: key });
+        if (fileStep.requestedFiles || fileStep.requestedFolders)
+          this.#listings.set(fileStep, { folder: key });
         continue;
       }
       const root = (row.root as { handle?: unknown } | undefined)?.handle;
@@ -1735,7 +1748,7 @@ class StepHistory {
         }
         if (
           previous.folder === key ||
-          (original.arguments.child !== undefined &&
+          (listedChild(original, row) !== undefined &&
             fileStep.folderName &&
             step.folderName === fileStep.folderName)
         )
@@ -1783,7 +1796,13 @@ class StepHistory {
           }
         }
       }
-      if (inventory || fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
+      if (
+        inventory ||
+        fileStep.listedFiles ||
+        fileStep.checkedFileName ||
+        fileStep.requestedFiles ||
+        fileStep.requestedFolders
+      )
         this.#listings.set(fileStep, { folder: key, inventory });
     }
   }
@@ -1902,7 +1921,7 @@ class StepHistory {
       emptyListing ||= completeEmpty;
       emptyChild ||=
         completeEmpty &&
-        (frame.original.arguments.child !== undefined || !!lookups?.isCheckedChild(row));
+        (listedChild(frame.original, row) !== undefined || !!lookups?.isCheckedChild(row));
       refusedDrag ||=
         (frame.original.name === "desktop_drag" || frame.original.name === "desktop_draw") &&
         row?.kind === "refused" &&
@@ -2032,7 +2051,7 @@ class StepHistory {
       );
     if (readOnlyView)
       return notice(
-        "Only reads have run. If asked to open or reopen a file, do that from its requested location or explicitly say you did not and why. For a question about the current view, answer now from this image." +
+        "Only reads have run. The folder checks in priorSteps are complete, so prerequisites are checked. If the request needs work in this window, start it now. This view and its element IDs are usable only in this reply, and another lookup would discard them. If asked to open or reopen a file, do that from its requested location or explicitly say you did not and why. For a question about the current view, answer now from this image." +
           (matched === "visible" ? matchedListingNote : ""),
       );
     if (matched === "visible") return notice(matchedListingNote.trim());
@@ -2220,6 +2239,7 @@ class StepHistory {
         finderRoot?: true;
         directChildOf?: string;
         requestedFiles?: string[];
+        requestedFolders?: string[];
         checkedFileName?: string;
         fileName?: string;
         proofKind?: string;
@@ -2246,6 +2266,10 @@ class StepHistory {
       if (step.requestedFiles) {
         const names = step.requestedFiles.filter((value) => fileLabel(value));
         clean.requestedFiles = names.length ? names : undefined;
+      }
+      if (step.requestedFolders) {
+        const names = step.requestedFolders.filter((value) => fileLabel(value));
+        clean.requestedFolders = names.length ? names : undefined;
       }
       if (!displayName(clean.folderName, ids, edits, { request, verified: receipt }))
         delete clean.folderName;
@@ -2327,7 +2351,10 @@ class StepHistory {
                   (step.effect === "unknown" &&
                     (step.input === "rename_file" || step.input === "move_file")) ||
                   ("entryCount" in step &&
-                    (step.checkedFileName || step.requestedFiles || step.listedFiles)) ||
+                    (step.checkedFileName ||
+                      step.requestedFiles ||
+                      step.requestedFolders ||
+                      step.listedFiles)) ||
                   ("proofKind" in step && fileChange(step.proofKind)),
               )
               .map((step) =>
@@ -3301,7 +3328,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

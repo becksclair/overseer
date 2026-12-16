@@ -174,7 +174,7 @@ test("an incidental folder check reuses only historical facts, never a tool argu
         historical: true,
         isRoot: false,
         folderName: "Output",
-        entryCount: 1,
+        entries: [{ name: "report.pdf", type: "file" }],
       };
     },
     invalidateListings() {
@@ -191,11 +191,16 @@ test("an incidental folder check reuses only historical facts, never a tool argu
   p.hooks.allowPriorListing = true;
   const [history, sibling] = await p.batch(folder, ui);
   expect(sibling).toMatchObject({ kind: "windows" });
-  expect(history).toMatchObject({ kind: "prior_listing", historical: true, entryCount: 1 });
-  expect(JSON.stringify(history)).not.toMatch(
-    /Output|"entries"|"handle"|repeatedPage|reportScope/iu,
-  );
-  expect(history).toMatchObject({ note: expect.stringContaining("desktop_list_folder alone") });
+  // The model keeps only its latest results. Without the names it would have to
+  // list the folder again and lose any view it holds.
+  expect(history).toMatchObject({
+    kind: "prior_listing",
+    historical: true,
+    folderName: "Output",
+    entries: [{ name: "report.pdf", type: "file" }],
+    note: expect.stringContaining("unchanged since your earlier check"),
+  });
+  expect(JSON.stringify(history)).not.toMatch(/"handle"|repeatedPage|reportScope/iu);
   expect(p.events).toEqual([windows]);
   expect(p.receipts).toEqual([]);
   p.hooks.allowPriorListing = undefined;
@@ -265,7 +270,7 @@ test.skipIf(process.platform !== "darwin")(
     p.hooks.allowPriorListing = true;
     const root: [string, object] = [list, { folder: "root" }];
     const drawings: [string, object] = [list, { child: "Ready" }];
-    const mistaken: [string, object] = [list, { child: basename(path()) }];
+    const rootByName: [string, object] = [list, { child: basename(path()) }];
     let sequence = 0;
     const ui = (): [string, object] => {
       const app = "Editor";
@@ -305,19 +310,23 @@ test.skipIf(process.platform !== "darwin")(
     expect(empty).toMatchObject({ ...fresh, entries: [] });
     const [edit, checked] = await p.batch(change("desktop_set_value"), drawings);
     expect(edit).toMatchObject({ kind: "action", completed: true });
-    expect(checked).toMatchObject({ ...prior, entryCount: 0 });
+    expect(checked).toMatchObject({ ...prior, entries: [] });
     const [view, left, right] = await p.batch(ui(), root, drawings);
     expect(view).toMatchObject({ kind: "windows" });
     expect(left).toMatchObject({ ...prior, isRoot: true });
     expect(right).toMatchObject({ ...prior, isRoot: false });
-    const [bad, other] = await p.batch(mistaken, ui());
+    const [named, beside] = await p.batch(rootByName, ui());
+    expect(named).toMatchObject({ ...fresh, folder: (first as { folder: string }).folder });
+    expect(beside).toMatchObject({ kind: "windows" });
+    const [bad, other] = await p.batch([list, { child: "Missing" }], ui());
     expect(bad).toMatchObject({ kind: "refused", code: "StaleEntry" });
     expect(other).toMatchObject({ kind: "windows" });
     // A prior result cannot clear a failed lookup. Get a fresh page for
     // recovery before resuming historical reuse.
     const [byId] = await p.batch([list, { folder: handle }], ui());
     expect(byId).toMatchObject(fresh);
-    expect(p.events).toEqual([windows, windows, "desktop_set_value", windows, windows, windows]);
+    expect(p.events.filter((event) => event !== windows)).toEqual(["desktop_set_value"]);
+    expect(p.events).toHaveLength(7);
     // A real external change invalidates that child. Another checked folder
     // can still be reused alongside the changed result and the UI.
     await p.batch([list, { child: "Archive" }], ui());

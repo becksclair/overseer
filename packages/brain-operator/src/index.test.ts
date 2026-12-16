@@ -5955,6 +5955,52 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  test("desktop history keeps the named subfolder after its listing leaves the context", async () => {
+    const root = { handle: "private-root", name: "Studio Room", type: "folder" };
+    const top = {
+      ...complete,
+      folder: root.handle,
+      folderName: root.name,
+      root,
+      entries: [
+        { handle: "private-drawings", name: "Drawings", type: "folder" },
+        { handle: "private-other", name: "Holiday", type: "folder" },
+      ],
+    };
+    const h = await lookupSetup(
+      [[fileList], [list("windows")], [list("again")]],
+      [top, windows("Editor"), windows("Editor")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save the sketch into Drawings inside Studio Room." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const later = JSON.parse(h.wire[2]!).findLast((m: { role: string }) => m.role === "tool");
+    expect(later.content).toContain('"requestedFolders":["Drawings"]');
+    expect(later.content).toContain('"folderName":"Studio Room"');
+    expect(h.wire[2]).not.toMatch(/Holiday|private-drawings/u);
+  });
+
+  test("desktop the original folder listed by its own name is the root, not a subfolder", async () => {
+    const root = { handle: "private-root", name: "Studio Room", type: "folder" };
+    const byName: Proposal = ["private-by-name", fileList[1], '{"child":"Studio Room"}'];
+    const h = await lookupSetup(
+      [[byName], [list("windows")]],
+      [{ ...complete, folder: root.handle, folderName: root.name, root }, windows("Editor")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "List what is in Studio Room." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const later = JSON.parse(h.wire[2]!).findLast((m: { role: string }) => m.role === "tool");
+    expect(later.content).toContain('"finderRoot":true');
+    expect(later.content).not.toContain("directChildOf");
+  });
+
   test("desktop a reused page supplies no fresh check or correction credit beside a changing window", async () => {
     const h = await lookupSetup(
       [[fileList], [folderCheck, list("windows")], [list("next")], [fileList]],

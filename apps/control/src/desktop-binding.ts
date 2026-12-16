@@ -1282,7 +1282,8 @@ export function bindDesktop(
         const earlier = service.reuseListing?.(args, grant);
         if (earlier) {
           // Don't refresh reporting authority, clear a refusal, or count this
-          // as another checked page. Never reissue names or handles here.
+          // as another checked page. The model no longer has that page, so give
+          // back its names. Never reissue handles here.
           desktopTelemetry({
             kind: "capture",
             id,
@@ -1295,9 +1296,10 @@ export function bindDesktop(
             data: {
               kind: earlier.kind,
               historical: true,
+              folderName: earlier.folderName,
               isRoot: earlier.isRoot,
-              entryCount: earlier.entryCount,
-              note: "Earlier folder check only. No fresh listing ran. Use only facts still shown. For missing names, live handles or a fresh check, call desktop_list_folder alone.",
+              entries: earlier.entries,
+              note: "Complete and unchanged since your earlier check, so there is no need to list it again. Open a subfolder by its name as child. Only to move or rename a file here, call desktop_list_folder alone for its handle.",
             },
             isCurrent: () => !signal.aborted && current() && proposal === group,
           });
