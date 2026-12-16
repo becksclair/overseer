@@ -355,6 +355,15 @@ function refusalEffect(code: unknown) {
   return code === "PriorStepIncomplete" ? "skipped" : "refused";
 }
 
+// Whether this input could press a file sheet's Save button.
+function maySubmit({ name, arguments: args }: ToolCall) {
+  return (
+    name === "desktop_click" ||
+    name === "desktop_element" ||
+    (name === "desktop_press_key" && /\b(?:return|enter)\b/iu.test(String(args.key)))
+  );
+}
+
 // A submitted file sheet identifies the input, never its filesystem outcome.
 function submittedPanel(name: string, data: unknown) {
   if ((name !== "desktop_click" && name !== "desktop_element") || !data || typeof data !== "object")
@@ -686,6 +695,7 @@ function fileResult(
         // A revealed download was never asked about by its facts, so keep those out.
         ...(entry.type === "file" &&
           !claim && {
+            folderName: displayName(row.folderName, ids, edits, { request }),
             modifiedAt: fileTime(entry.modifiedAt),
             sizeBytes: Number.isSafeInteger(entry.sizeBytes)
               ? (entry.sizeBytes as number)
@@ -1623,6 +1633,12 @@ class LookupHistory {
   }
 }
 
+function withoutFileFacts(step: PriorStep) {
+  if (!("modifiedAt" in step)) return;
+  delete step.modifiedAt;
+  delete step.sizeBytes;
+}
+
 type EnteredName = { full: string; stem?: string };
 
 // Only projections which already went to this dispatch's provider are eligible.
@@ -1641,6 +1657,8 @@ class StepHistory {
   // Entering a name again starts another Save and withdraws the earlier credit.
   readonly #submitted = new Map<string, EnteredName>();
   #pendingSave?: [label: string, keys: EnteredName];
+  // Whether a click or Return since then may have saved under that name.
+  #maybeSaved = false;
   // By folder, files seen before their own Save. They came from something else.
   readonly #unattributed = new Map<string, Set<string>>();
   // Any later window input may open or replace another Save.
@@ -1664,7 +1682,13 @@ class StepHistory {
     const { name, arguments: args } = original;
     const { effect, proofKind } = reportedEffect(name, data);
     const ran = effect !== "refused" && effect !== "skipped";
-    if (ran && !desktopRead(name) && !fileOperation(name)) this.#saveSettled = false;
+    if (ran && !desktopRead(name) && !fileOperation(name)) {
+      this.#saveSettled = false;
+      // It may have written any file, so an older date or size is no longer a fact about one.
+      if (name !== "desktop_activate_window" && name !== "desktop_scroll")
+        for (const step of this.#steps) withoutFileFacts(step);
+      this.#maybeSaved ||= maySubmit(original);
+    }
     this.#attribute(fileStep, data as Record<string, unknown> | undefined);
     const value =
       name === "desktop_type_text"
@@ -1705,7 +1729,11 @@ class StepHistory {
         (name === "desktop_set_value" && proofKind === "value")) &&
       displayName(value, ids, this.privateEdits, { verified: true })
     ) {
-      this.#pendingSave = [digest(value), { full, stem }];
+      const label = digest(value);
+      // Entering the same name again only corrects the sheet. Another name starts another Save.
+      if (this.#pendingSave?.[0] !== label) this.#dropPendingSave();
+      this.#pendingSave = [label, { full, stem }];
+      this.#maybeSaved = false;
       this.#entered.set(...this.#pendingSave);
       return value;
     }
@@ -1713,21 +1741,30 @@ class StepHistory {
     if (stem) this.privateEdits.add(stem);
     if (!ran) return;
     // This text may have replaced the name in an open sheet.
-    this.#pendingSave = undefined;
+    this.#dropPendingSave();
     // Drop a full name or a stem that could now echo a private edit. Distinct
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
       if (overlaps(keys)) this.#entered.delete(labelKey);
   }
 
+  // A Save that opened a Replace dialog, or was sent with Return, is never reported as submitted.
+  #dropPendingSave() {
+    if (this.#pendingSave && this.#maybeSaved) this.#unnamedSave = true;
+    this.#pendingSave = undefined;
+  }
+
+  // Says whether the latest Save of this name had been seen. A copy already retired was an
+  // earlier Save's.
   #retireAppearances(label: string) {
     let seen = false;
     for (const [{ newlyListedFiles }, { folder }] of this.#listings)
       for (const name of newlyListedFiles ?? []) {
-        if (digest(name) !== label) continue;
-        seen = true;
         const earlier = this.#unattributed.get(folder) ?? new Set();
-        this.#unattributed.set(folder, earlier.add(editDigest(name)));
+        const key = editDigest(name);
+        if (digest(name) !== label || earlier.has(key)) continue;
+        seen = true;
+        this.#unattributed.set(folder, earlier.add(key));
       }
     return seen;
   }
@@ -1879,24 +1916,28 @@ class StepHistory {
     }
   }
 
-  // Every Save so far had a verified name, and that name newly appeared after it.
-  // Says nothing about contents, or about outputs the request still needs.
+  // Every Save so far had a verified name, that name newly appeared after it, and every new
+  // file came from such a Save. Says nothing about contents, or about outputs the request
+  // still needs.
   saved() {
     const found = new Set<string>();
     for (const [{ newlyListedFiles }, { folder }] of this.#listings)
-      for (const name of newlyListedFiles ?? [])
-        if (!this.#unattributed.get(folder)?.has(editDigest(name))) found.add(digest(name));
+      for (const name of newlyListedFiles ?? []) {
+        if (this.#unattributed.get(folder)?.has(editDigest(name))) return false;
+        found.add(digest(name));
+      }
     return (
       !this.#pendingSave &&
       !this.#unnamedSave &&
+      !this.#ambiguousSave &&
       this.#submitted.size > 0 &&
       [...this.#submitted.keys()].every((name) => found.has(name))
     );
   }
 
-  // The same, with no window input since the last Save and no doubt which Save a file is from.
+  // The same, with no window input since the last Save.
   settled() {
-    return this.#saveSettled && !this.#ambiguousSave && this.saved();
+    return this.#saveSettled && this.saved();
   }
 
   // Every named output must be new to its folder and follow its own Save, with
@@ -2367,9 +2408,6 @@ class StepHistory {
       const receipt = fileChange(clean.proofKind);
       if (!clean.fileName || !fileLabel(clean.fileName, receipt)) {
         delete clean.fileName;
-        // A date with no name could be read as any file's.
-        delete clean.modifiedAt;
-        delete clean.sizeBytes;
       }
       if (!fileLabel(clean.enteredSaveName)) delete clean.enteredSaveName;
       if (step.listedFiles) {
@@ -2392,6 +2430,11 @@ class StepHistory {
       }
       if (!displayName(clean.folderName, ids, edits, { request, verified: receipt }))
         delete clean.folderName;
+      // A date without both could be read as another file's.
+      if (!clean.fileName || !clean.folderName) {
+        delete clean.modifiedAt;
+        delete clean.sizeBytes;
+      }
       if (!clean.folderName) delete clean.finderRoot;
       if (!clean.folderName || !displayName(clean.directChildOf, ids, edits, { request }))
         delete clean.directChildOf;

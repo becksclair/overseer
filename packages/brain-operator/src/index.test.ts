@@ -5806,6 +5806,7 @@ describe("Fireworks foreground Brain", () => {
   const metadata = {
     kind: "metadata",
     entry: { ...fileEntry, sizeBytes: 23154, modifiedAt: "2026-12-16T19:03:37+01:00" },
+    folderName: "Inbox",
   };
   const moved = {
     kind: "action",
@@ -7244,6 +7245,13 @@ describe("Fireworks foreground Brain", () => {
     folderName: "Drafts",
   });
   const openDrafts: Proposal = [subfolder[0], subfolder[1], JSON.stringify({ child: "Drafts" })];
+  const third = (...names: string[]) => ({
+    ...outputs(...names),
+    folder: "private-third-folder",
+    folderName: "Third",
+  });
+  const openThird: Proposal = [subfolder[0], subfolder[1], JSON.stringify({ child: "Third" })];
+  const unreported = { ...submitted, filePanelSubmitted: undefined };
   const unchanged: [Proposal, unknown][] = [
     [list("first"), windows("Editor")],
     [list("second"), windows("Editor")],
@@ -7300,6 +7308,38 @@ describe("Fireworks foreground Brain", () => {
         [fileList, { ...rootListing, entries: [], folder: "private-two", folderName: "Two" }],
       ],
     ],
+    [
+      "a Save that was never confirmed gave way to another name",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        ...saveBoth.slice(4),
+        [finish("East.png"), outputs("East.png")],
+        ...unchanged,
+      ],
+    ],
+    [
+      "a middle Save of one name was never checked",
+      [
+        ...saveBoth.slice(0, 4),
+        [openDrafts, drafts()],
+        [openThird, third()],
+        ...saveBoth.slice(1, 3),
+        ...saveBoth.slice(1, 3),
+        [openThird, third("East.svg")],
+        ...unchanged,
+      ],
+    ],
+    [
+      "a name that was entered but never saved turned up anyway",
+      [
+        ...saveBoth.slice(0, 2),
+        [subfolder, outputs("East.svg")],
+        ...saveBoth.slice(4),
+        [subfolder, both],
+        ...unchanged,
+      ],
+    ],
   ])("desktop does not offer to finish when %s", async (_, steps) => {
     const { h } = await finishRun(steps);
     expect(h.fixture.requests.every(({ tools }) => tools > 0)).toBe(true);
@@ -7313,6 +7353,41 @@ describe("Fireworks foreground Brain", () => {
     ]);
     expect(note(-1)).not.toContain("say that you saved");
     expect(note(-1)).not.toContain("adds nothing");
+  });
+
+  test.each<[string, [Proposal, unknown][]]>([
+    [
+      "never saved",
+      [
+        ...saveBoth.slice(0, 2),
+        [subfolder, outputs("East.svg")],
+        ...saveBoth.slice(4),
+        [subfolder, both],
+      ],
+    ],
+    [
+      "saved twice and seen once",
+      [
+        saveBoth[0]!,
+        ...saveBoth.slice(1, 3),
+        ...saveBoth.slice(1, 3),
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
+  ])("desktop does not say it saved everything when a listed file was %s", async (_, steps) => {
+    const { note } = await finishRun(steps);
+    expect(note(-1)).not.toContain("say that you saved");
+    expect(note(-1)).not.toContain("adds nothing");
+  });
+
+  test("desktop keeps the credit when the same name is entered again before one Save", async () => {
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 2),
+      [pressSave, unreported],
+      ...saveBoth.slice(1, 3),
+      [subfolder, outputs("East.svg")],
+    ]);
+    expect(note(-1)).toContain("say that you saved");
   });
 
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {
@@ -10830,6 +10905,7 @@ describe("Fireworks foreground Brain", () => {
         captured: false,
         entryType: "file",
         fileName: "Report.pdf",
+        folderName: "Inbox",
         modifiedAt: "2026-12-16T19:03:37+01:00",
         sizeBytes: 23154,
       },
@@ -10903,17 +10979,31 @@ describe("Fireworks foreground Brain", () => {
     return h;
   }
 
-  test("desktop keeps a file's date for the answer only beside a name it may show", async () => {
+  test("desktop keeps a file's date only beside the names that say which file it is", async () => {
     const hidden = { ...metadata, entry: { ...metadata.entry, name: "password.txt" } };
     for (const [result, shown] of [
       [metadata, true],
       [hidden, false],
+      [{ ...metadata, folderName: "password.txt" }, false],
+      [{ ...metadata, folderName: undefined }, false],
     ] as const) {
       const { wire, run } = await fileSetup([fileStat, fileList], [result, entries]);
       expect((await run()).at(-1)?.kind).toBe("completed");
       const history = JSON.parse(wire.at(-1)!).at(-1).content as string;
       expect(history.includes('"modifiedAt":"2026-12-16T19:03:37+01:00"')).toBe(shown);
       expect(history.includes('"sizeBytes":23154')).toBe(shown);
+    }
+  });
+
+  test("desktop drops a file's date once another input may have rewritten it", async () => {
+    const { wire, run } = await fileSetup(
+      [fileStat, enterName("Report.pdf"), list("last")],
+      [metadata, typedSave, windows("Editor")],
+    );
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    for (const index of [2, 3]) {
+      expect(wire[index]).toContain("entry_metadata");
+      expect(wire[index]).not.toMatch(/modifiedAt|23154/u);
     }
   });
 

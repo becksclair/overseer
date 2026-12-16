@@ -694,16 +694,27 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     }
   });
 
-  test("a file's date is this Mac's local time, not an epoch to convert", async () => {
-    using f = fixture();
-    const changed = new Date("2026-03-04T05:06:07.890Z");
-    utimesSync(join(f.root, "alpha.txt"), changed, changed);
-    const entry = handle(entries(await f.invoke(list)), "alpha.txt");
-    const result = (await f.invoke(metadata, { entry })) as { entry: { modifiedAt: string } };
-    const { modifiedAt } = result.entry;
-    expect(modifiedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/u);
-    expect(new Date(modifiedAt).getTime()).toBe(changed.getTime() - 890);
-    expect(Number(modifiedAt.slice(11, 13))).toBe(changed.getHours());
+  test.each([
+    ["America/St_Johns", "2026-01-04T05:06:07Z", "2026-01-04T01:36:07-03:30"],
+    ["America/St_Johns", "2026-07-04T05:06:07Z", "2026-07-04T02:36:07-02:30"],
+    ["Asia/Kolkata", "2026-07-04T20:06:07Z", "2026-07-05T01:36:07+05:30"],
+  ])("a file's date is this Mac's local time in %s at %s", async (zone, changed, local) => {
+    const before = process.env.TZ;
+    process.env.TZ = zone;
+    try {
+      using f = fixture();
+      writeFileSync(join(f.root, "Ready", "target.txt"), "synthetic");
+      utimesSync(join(f.root, "Ready", "target.txt"), new Date(changed), new Date(changed));
+      const folder = handle(entries(await f.invoke(list)), "Ready");
+      const entry = handle(entries(await f.invoke(list, { folder })), "target.txt");
+      expect(await f.invoke(metadata, { entry })).toMatchObject({
+        entry: { modifiedAt: local },
+        folderName: "Ready",
+      });
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
   });
 
   test("discovery is bounded, nonrecursive and returns every ambiguous match without selecting one", async () => {

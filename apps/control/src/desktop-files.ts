@@ -105,6 +105,8 @@ export type DesktopFilesResult =
       kind: "metadata";
       root?: Entry;
       entry: Entry & { sizeBytes?: number; modifiedAt: string };
+      /** The folder it is in, which tells two files of one name apart. A label, not a path. */
+      folderName?: string;
     })
   | {
       kind: "action";
@@ -1075,6 +1077,7 @@ function service(
             modifiedAt: localTime(info.modified),
             ...(info.type === "file" && { sizeBytes: Number(info.size) }),
           },
+          ...(target.parent && { folderName: target.parent.entry.name }),
         };
       }
       const query = "name" in call.args ? fold(call.args.name) : undefined;
