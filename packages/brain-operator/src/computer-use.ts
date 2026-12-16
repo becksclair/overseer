@@ -398,6 +398,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
 
 type FileStep = {
   requestedFiles?: string[];
+  checkedFileName?: string;
   input: string;
   effect?: "verified" | "refused" | "skipped" | "unknown";
   proofKind?: "file_moved" | "file_renamed";
@@ -454,18 +455,8 @@ function fileResult(
     )
       return unknown;
     const missing = omittedCount ?? omitted;
-    // When the next check loses the raw listing (e.g. a refused view), keep
-    // the evidence for files the owner explicitly named. Never copy a directory
-    // inventory, a tool's search term, a path or a handle into history.
-    const requestedFiles = request
-      ? entries.flatMap((entry) => {
-          const label = entry.type === "file" && fileName(entry.name);
-          return label && namesFile(request, label) ? [label] : [];
-        })
-      : [];
     const step: FileStep = {
       input,
-      requestedFiles: requestedFiles.length ? requestedFiles : undefined,
       entryCount: entries.length,
       folderName: displayName(row.folderName, ids, edits),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
@@ -478,6 +469,25 @@ function fileResult(
           : undefined,
       omitted: typeof omitted === "boolean" ? omitted : undefined,
     };
+    // A named folder's sole file answers a location question even when the
+    // owner didn't know its name. Otherwise retain only explicitly named files.
+    if (request) {
+      if (
+        step.folderName &&
+        namesLabel(request, step.folderName) &&
+        completeFolder(step, row) &&
+        entries.length === 1 &&
+        entries[0].type === "file"
+      ) {
+        step.checkedFileName = fileName(entries[0].name);
+      } else {
+        const requested = entries.flatMap((entry) => {
+          const label = entry.type === "file" && fileName(entry.name);
+          return label && namesLabel(request, label) ? [label] : [];
+        });
+        if (requested.length) step.requestedFiles = requested;
+      }
+    }
     return {
       step,
       evidence: digest([
@@ -792,7 +802,7 @@ function currentRequest(ctx: TranscriptContext) {
     : content?.find((part) => part.type === "text")?.text;
 }
 
-function namesFile(request: string, label: string) {
+function namesLabel(request: string, label: string) {
   // Match a whole literal label, including its extension, with sentence
   // punctuation allowed after it. Report.pdf is not MyReport.pdf or Report.pdf.txt.
   for (let i = request.indexOf(label); i >= 0; i = request.indexOf(label, i + 1)) {
@@ -1347,6 +1357,7 @@ class StepHistory {
       T extends Readback & {
         control?: string;
         requestedFiles?: string[];
+        checkedFileName?: string;
         fileName?: string;
         folderName?: string;
         sourceFolderName?: string;
@@ -1361,6 +1372,7 @@ class StepHistory {
         clean.requestedFiles = names.length ? names : undefined;
       }
       if (!allowed(clean.folderName)) delete clean.folderName;
+      if (!clean.folderName || !allowed(clean.checkedFileName)) delete clean.checkedFileName;
       if (!allowed(clean.sourceFolderName)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
@@ -2232,7 +2244,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

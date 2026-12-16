@@ -6214,6 +6214,101 @@ describe("Fireworks foreground Brain", () => {
     omitted: 0,
   };
 
+  test.each([
+    [
+      "Check whether signal-flow.png is in Drawings. Then look at the copy open in Preview. Which box does the arrow point to?",
+      "signal-flow.png",
+    ],
+    [
+      "Which file is in Drawings, and which way is the arrow on that drawing going in Preview? Read both labels.",
+      "signal-flow.png",
+    ],
+    [
+      "Reopen signal-flow.excalidraw from Drawings and tell me what it shows.",
+      "signal-flow.excalidraw",
+    ],
+  ])(
+    "desktop named folder projects the checked file with current evidence for %s",
+    async (text, name) => {
+      const folder = { ...singleChart, folderName: "Drawings", entries: [{ ...fileEntry, name }] };
+      const image = { kind: "observation", ...observedView(name) };
+      const h = await jointEvidence(
+        [[fileList], [subfolder], [list("apps")], [preview]],
+        [rootListing, folder, windows("Editor"), image],
+      );
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      for (const [index, pixels] of [
+        [3, false],
+        [4, true],
+      ] as const) {
+        const messages = JSON.parse(h.wire[index]!);
+        const content = messages.findLast((m: { role: string }) => m.role === "tool").content;
+        const history = content.split('"priorSteps"').at(-1);
+        expect(history).toContain('"folderName":"Drawings"');
+        expect(history).toContain('"checkedFileName":"' + name + '"');
+        expect(history.split(name)).toHaveLength(2);
+        expect(history).not.toMatch(/requestedFiles|private-|window_id|Drawings\//u);
+        expect(history.includes("soleFileNameMatchesVisibleTitle")).toBe(pixels);
+        expect(h.wire[index]!.includes("image_url")).toBe(pixels);
+        expect(messages.at(-1).content).not.toContain(name);
+      }
+      expect(h.decisions).not.toContain(true);
+      expect(JSON.stringify(h.transcripts.commits)).not.toContain("checkedFileName");
+    },
+  );
+
+  test("desktop named folder survives parallel discovery and rechecks privacy after a later edit", async () => {
+    const input: Proposal = [
+      "private-change",
+      "desktop_type_text",
+      '{"observation":"private-handle","text":"Chart"}',
+    ];
+    const h = await jointEvidence(
+      [[subfolder, list("apps")], [preview], [input]],
+      [singleChart, chartWindow, shot, typed("changed")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Which file is in Output? Show its labels, then type the title." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(JSON.parse(h.wire[2]!).at(-3).content).toContain('"checkedFileName":"Chart.png"');
+    expect(h.wire[2]).toContain("image_url");
+    expect(h.wire[3]).not.toMatch(/checkedFileName|Chart\.png|image_url/u);
+  });
+
+  test("desktop named folder requires an explicit current folder and a complete safe single file", async () => {
+    const page: Proposal = [
+      "private-more",
+      fileList[1],
+      JSON.stringify({ folder: "private-destination", cursor: crypto.randomUUID() }),
+    ];
+    for (const [call, listing, text] of [
+      [subfolder, singleChart, "Which file is in Output2?"],
+      [subfolder, { ...singleChart, entries: [fileEntry, fileEntry] }],
+      [subfolder, { ...singleChart, entries: [{ ...fileEntry, type: "folder" }] }],
+      [subfolder, { ...singleChart, entries: [{ ...fileEntry, name: "secret.pdf" }] }],
+      [subfolder, { ...singleChart, truncated: true }],
+      [subfolder, { ...singleChart, omittedCount: 1 }],
+      [subfolder, { ...singleChart, complete: false }],
+      [fileFind, singleChart],
+      [page, singleChart],
+    ] as const) {
+      const h = await jointEvidence([[call], [list("apps")]], [listing, windows("Editor")]);
+      h.tools.desktop!.references = ["Earlier check in Output."];
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        { ...prompt, text: text ?? "Which file is in Output?" },
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.wire[2]).not.toMatch(/checkedFileName|Chart\.png|Report\.pdf|secret\.pdf/u);
+    }
+  });
+
   const inputView = (name: string) => ({
     ...shot,
     observation: { ...shot.observation, id: "private-view-" + name },
