@@ -1867,6 +1867,28 @@ describe("the name field of a native save sheet", () => {
     });
   }
 
+  /** The service's own words for each part, where the sheet's parts have identifiers. */
+  const described = {
+    sheet: "ax_role=AXSheet identifier=save-panel",
+    label: "ax_role=AXStaticText identifier=nameFieldLabel",
+    field: "ax_role=AXTextField identifier=saveAsNameTextField",
+    cancel: "ax_role=AXButton identifier=CancelButton",
+    save: "ax_role=AXButton identifier=OKButton",
+  };
+
+  /** The labels, text and boxes that Sky CUA 0.12.14 reported for a native sheet over a page. */
+  function identified() {
+    compact();
+    for (const [key, description] of Object.entries(described))
+      parts[key]!.description = description;
+    const old = "signal-dash-flow.excalidraw";
+    Object.assign(parts.field!, { name: null, value: old, text: { content: old } });
+    service.act = ({ value, text }) => {
+      const content = value ?? text;
+      Object.assign(parts.field!, { value: content, text: { content, truncated: false } });
+    };
+  }
+
   async function set(key = "field", value = name) {
     const { id } = await observe();
     return expectAction(
@@ -1885,6 +1907,7 @@ describe("the name field of a native save sheet", () => {
   describe.each([
     ["compact", compact],
     ["expanded", expanded],
+    ["identified", identified],
   ])("%s", (_kind, open) => {
     beforeEach(open);
 
@@ -1906,6 +1929,89 @@ describe("the name field of a native save sheet", () => {
         expect((await type()).proof).toEqual({ kind: "text", observed: name });
       }
     });
+  });
+
+  test("a set name is marked while a page button behind the sheet reports the focus", async () => {
+    identified();
+    add("pageButton", "page", "button", "Export", {
+      ...boxAt(200, 600, 80, 30),
+      state_flags: ["ax", "enabled", "focused"],
+      semantic_actions: pressable,
+    });
+    expect((await set()).proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+    // Typing goes wherever the focus is, so two holders leave it unclear.
+    expect((await type("other.excalidraw")).proof).toEqual({
+      kind: "text",
+      observed: "other.excalidraw",
+    });
+  });
+
+  describe.each(Object.entries(described))("the description of the %s", (key, right) => {
+    const [role, identifier] = right.split(" ");
+    const wrong: [string, Json][] = [
+      ["another identifier", { description: `${role} identifier=other` }],
+      ["a longer identifier", { description: `${right}2` }],
+      ["an empty identifier", { description: `${role} identifier=` }],
+      ["another role", { description: `ax_role=AXGroup ${identifier}` }],
+      ["only another role", { description: "ax_role=AXGroup" }],
+      ["only the identifier", { description: identifier }],
+      ["the reverse order", { description: `${identifier} ${role}` }],
+      ["other letter case", { description: right.toLowerCase() }],
+      ["a subrole", { description: `${role} subrole=AXSecureTextField ${identifier}` }],
+      ["a placeholder", { description: `placeholder=Password ${right}` }],
+      ["text before it", { description: `Password ${right}` }],
+      ["text after it", { description: `${right} Password` }],
+      ["a second line", { description: `${right}\n` }],
+      ["its place taken by the name", { name: right, description: null }],
+      ["the same words as the name", { name: right }],
+      ...Object.entries(described)
+        .filter(([other]) => other !== key)
+        .map(([other, description]): [string, Json] => [`that of the ${other}`, { description }]),
+    ];
+
+    test.each(wrong)("does not count with %s", async (_what, change) => {
+      identified();
+      Object.assign(parts[key]!, change);
+      for (const act of [set, type]) {
+        Object.assign(parts.field!, { value: "old.txt", text: { content: "old.txt" } });
+        const { effect, proof } = await act();
+        expect(effect).toBe("verified");
+        expect(proof).toEqual({ kind: act === set ? "value" : "text", observed: name });
+      }
+    });
+
+    test("must count before and after", async () => {
+      identified();
+      const act = service.act;
+      service.act = (...action) => {
+        parts[key]!.description = `${role} identifier=other`;
+        return act(...action);
+      };
+      expect((await set()).proof).toEqual({ kind: "value", observed: name });
+    });
+  });
+
+  test.each(["label", "cancel", "save"] as const)(
+    "a second %s with another identifier leaves the sheet unclear",
+    async (key) => {
+      identified();
+      const { role, name: label } = parts[key]!;
+      add("twin", "sheet", role, label, {
+        ...boxAt(574, 440, 54, 18),
+        description: described[key].replace(/=\w+$/u, "=other"),
+      });
+      expect((await set()).proof).toEqual({ kind: "value", observed: name });
+    },
+  );
+
+  test.each([
+    ["cut", { truncated: true }],
+    ["withheld", { content_suppressed: true }],
+    ["different", { content: "other.txt" }],
+  ])("an identified field with %s text is not marked", async (_what, text) => {
+    identified();
+    parts.field!.text = { ...parts.field!.text, ...text };
+    expect((await set()).proof?.fileNameField).toBeUndefined();
   });
 
   test("an empty name can be filled while Save is still disabled", async () => {

@@ -1179,14 +1179,14 @@ function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | un
   const sheets = nativeSheets(shot.elements);
   const index = sheets[field.element_index];
   const sheet = index === undefined ? undefined : shot.elements[index];
-  if (sheet?.role !== "dialog" || !isCalled(sheet, /^save$/iu)) return;
+  if (sheet?.role !== "dialog" || !isCalled(sheet, /^save$/iu, savePanel.sheet)) return;
   if (isConcealed(sheet) || !visibleCenter(sheet, shot)) return;
 
   const value = valueOf(field);
   const contradictory =
     field.value != null && field.text?.content != null && field.value !== field.text.content;
-  const unnamed = [field.name, field.description].every(
-    (name) => !name || name === value || name === "ax_role=AXTextField" || saveAs.test(name),
+  const unnamed = labelsOf(field, savePanel.field).every(
+    (label) => label === value || saveAs.test(label),
   );
   if (
     field.role !== "text" ||
@@ -1203,18 +1203,20 @@ function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | un
   const inside = shot.elements.filter(
     (element) => element !== field && sheets[element.element_index] === index,
   );
-  const only = (role: string, name: RegExp) => {
+  const only = (role: string, wanted: RegExp, part: NativePart) => {
+    // One that also says something else still leaves it unclear which is meant.
     const [found, another] = inside.filter(
       (element) =>
         element.role === role &&
         !element.semantic_actions.includes("set_value") &&
-        isCalled(element, name),
+        labelsOf(element, part).some((label) => wanted.test(label)),
     );
-    return found && !another && isWhole(found, shot) ? found : undefined;
+    if (!found || another || !isCalled(found, wanted, part)) return;
+    return isWhole(found, shot) ? found : undefined;
   };
-  const label = only("text", saveAs);
-  const save = only("button", /^save$/iu);
-  const cancel = only("button", /^cancel$/iu);
+  const label = only("text", saveAs, savePanel.label);
+  const save = only("button", /^save$/iu, savePanel.save);
+  const cancel = only("button", /^cancel$/iu, savePanel.cancel);
   if (!label || !save || !cancel) return;
   const shown = valueOf(label);
   if ((shown && !saveAs.test(shown)) || !labels(label, field, inside)) return;
@@ -1225,6 +1227,17 @@ function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | un
 }
 
 const saveAs = /^save as:?$/iu;
+
+type NativePart = { role: string; identifier: string };
+
+/** The accessibility role and identifier macOS gives each part of its save sheet. */
+const savePanel = {
+  sheet: { role: "AXSheet", identifier: "save-panel" },
+  label: { role: "AXStaticText", identifier: "nameFieldLabel" },
+  field: { role: "AXTextField", identifier: "saveAsNameTextField" },
+  save: { role: "AXButton", identifier: "OKButton" },
+  cancel: { role: "AXButton", identifier: "CancelButton" },
+} satisfies Record<string, NativePart>;
 
 /** For each element, its innermost dialog, or -1 without one. Undefined in a page or a bad tree. */
 function nativeSheets(elements: SkyElement[]) {
@@ -1269,10 +1282,22 @@ function holdsOnlyFocus(field: SkyElement, { elements }: Observed["shot"]) {
   return focused.includes(field) && focused.every((element) => holders.has(element));
 }
 
-/** Whether its name and description both say this. The service can put the role in their place. */
-function isCalled({ name, description }: SkyElement, wanted: RegExp) {
-  const given = [name, description].filter((text) => text && !/^ax_role=AX\w+$/u.test(text));
-  return given.length > 0 && given.every((text) => wanted.test(text!));
+/** Whether its name and description both say this, apart from the service's own words for it. */
+function isCalled(element: SkyElement, wanted: RegExp, part: NativePart) {
+  const given = labelsOf(element, part);
+  return given.length > 0 && given.every((label) => wanted.test(label));
+}
+
+/**
+ * Its name and description, without the words the service puts in their place: this part's exact
+ * role, followed in a description by its exact identifier if it has one. Any other is a label.
+ */
+function labelsOf({ name, description }: SkyElement, { role, identifier }: NativePart) {
+  const bare = `ax_role=${role}`;
+  return [
+    name !== bare && name,
+    description !== bare && description !== `${bare} identifier=${identifier}` && description,
+  ].filter((label): label is string => !!label);
 }
 
 function isConcealed({ state_flags }: SkyElement) {
