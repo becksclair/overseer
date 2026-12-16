@@ -746,45 +746,56 @@ test.each([
     },
     true,
   ],
-])("%s decides whether a later sibling may act", async (_, plan, stopped) => {
-  const calls: string[] = [];
-  const p = proposalFixture(async (name) => {
-    calls.push(name);
-    p.state.latest = "after";
-    return {
-      kind: "action",
-      action: name as Action["action"],
-      completed: true,
-      effect: "changed",
-      ...(name === "desktop_press_plan" && { plan }),
-      observation: {
-        id: "after",
-        png: new Uint8Array([1]),
-        elements: [],
-        window: draft,
-        width: 1,
-        height: 1,
-        omitted: 0,
-        accessibility: "complete",
-      },
-    };
-  });
-  p.state.latest = "held";
-  const steps = [
-    { element: 1, expect: { title: "One" } },
-    { element: 2, expect: { title: "Two" } },
-  ];
-  const result = await Promise.all(
-    p.batch([
-      ["desktop_press_plan", { observation: "held", steps }],
-      ["desktop_launch_app", { bundle_id: "test.other" }],
-    ]),
-  );
-  expect(calls).toEqual(["desktop_press_plan", ...(stopped ? [] : ["desktop_launch_app"])]);
-  expect((await inspectStep(result[1]))?.data).toMatchObject(
-    stopped ? { kind: "refused", code: "PriorStepIncomplete" } : { kind: "action" },
-  );
-});
+])(
+  "%s decides whether a later sibling may act and what can be claimed",
+  async (_, plan, stopped) => {
+    const calls: string[] = [];
+    const p = proposalFixture(async (name) => {
+      calls.push(name);
+      p.state.latest = "after";
+      return {
+        kind: "action",
+        action: name as Action["action"],
+        completed: true,
+        effect: "changed",
+        ...(name === "desktop_press_plan" && { plan }),
+        observation: {
+          id: "after",
+          png: new Uint8Array([1]),
+          elements: [],
+          window: draft,
+          width: 1,
+          height: 1,
+          omitted: 0,
+          accessibility: "complete",
+        },
+      };
+    });
+    p.state.latest = "held";
+    const steps = [
+      { element: 1, expect: { title: "One" } },
+      { element: 2, expect: { title: "Two" } },
+    ];
+    const result = await Promise.all(
+      p.batch([
+        ["desktop_press_plan", { observation: "held", steps }],
+        ["desktop_launch_app", { bundle_id: "test.other" }],
+      ]),
+    );
+    expect(calls).toEqual(["desktop_press_plan", ...(stopped ? [] : ["desktop_launch_app"])]);
+
+    // Sent by itself, a plan that stopped halfway is no more finished.
+    const host = p.binding.desktop!;
+    p.state.latest = "held";
+    await Promise.all(p.batch([["desktop_press_plan", { observation: "held", steps }]]));
+    expect(host.canReport!("effect")).toBe(!stopped);
+    expect(host.canFinish!()).toBe(!stopped);
+    expect(host.canReport!("observed")).toBe(true);
+    expect((await inspectStep(result[1]))?.data).toMatchObject(
+      stopped ? { kind: "refused", code: "PriorStepIncomplete" } : { kind: "action" },
+    );
+  },
+);
 
 test("a page already in hand is invalid when the owner stops the task", async () => {
   const p = proposalFixture(async () => ({

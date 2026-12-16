@@ -644,6 +644,13 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         });
       else if (!effective && !observation)
         unsettled.push({ sent: true, fact: wanted, view: "any" });
+      // The presses before it hold, but the plan as a whole was not carried out.
+      const stopped = result.plan?.stopped;
+      if (stopped)
+        unsettled.push({
+          notice: refusalNotice(stopped.code),
+          ...(stopped.code !== "PermissionRequired" && { view: target ?? "any" }),
+        });
       return effective;
     },
   };
