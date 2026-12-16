@@ -15,6 +15,7 @@ import {
   untilStopped,
   WATCH_SESSIONS,
   wavMs,
+  withDaemonClose,
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
 
@@ -342,6 +343,36 @@ describe("ending the call", () => {
     );
     expect(receipts.kate).toMatchObject({ state: "confirmed", sentAt: null });
     expect(sent).toEqual(['partner {"type":"session.close"}']);
+  });
+
+  test("the provider's answer to the daemon confirms her session, and only a clear one does", () => {
+    const { kate, partner } = receiptsOf(both, {
+      kate: { sentAt: null, appClosedAt: 1_000, closedAt: null, usage: null },
+    });
+    expect(withDaemonClose(kate, 1, [1_700])).toMatchObject({
+      state: "confirmed",
+      appClosedAt: 1_000,
+      closedAt: 1_700,
+      closedOn: "daemon",
+    });
+    // No answer, two of them, or a call that was started again: none says which session closed.
+    for (const [sessions, at] of [
+      [1, []],
+      [1, [1_700, 1_800]],
+      [2, [1_700]],
+      [0, [1_700]],
+    ] as const)
+      expect(withDaemonClose(kate, sessions, at)).toEqual(kate);
+    expect(unconfirmed({ kate: withDaemonClose(kate, 1, [1_700]), partner })).toEqual(["partner"]);
+    // The page's own proof stands, and a session that never was cannot have closed.
+    const seen = { sentAt: 1, appClosedAt: null, closedAt: 2, usage: null };
+    const onPage = receiptsOf(both, { kate: seen }).kate;
+    expect(withDaemonClose(onPage, 1, [9])).toMatchObject({ closedAt: 2, closedOn: "page" });
+    const unstarted = receiptsOf({ kate: false, partner: false }).kate;
+    expect(withDaemonClose(unstarted, 1, [9]).state).toBe("not-started");
+    // It also settles a session whose recording was all there.
+    const whole = withRecording(kate, { startedAt: 0, endedAt: 9_000, recordingMs: 9_000 });
+    expect(withDaemonClose(whole, 1, [1_700]).state).toBe("confirmed");
   });
 
   test("a finished recording is its own state, never a confirmed close", () => {

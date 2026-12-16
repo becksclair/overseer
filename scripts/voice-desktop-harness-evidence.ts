@@ -406,6 +406,12 @@ export function redact(text: string, keys: Partial<Keys>): string {
     .replaceAll(/\b(?:sess|live|rtc|call|resp|item|event)_(?=\w*\d)[\w-]{10,}/gu, "[id]");
 }
 
+/**
+ * The daemon prints this, and nothing more on the line, when the provider's own `session.closed`
+ * arrives on its connection. It prints nothing when it only asked for the close or gave up waiting.
+ */
+export const SESSION_CLOSED_LINE = "Live session closed by provider";
+
 /** Whole lines the app prints that never carry what was said, seen or typed. */
 const SAFE_LINES = [
   /^overseerd listening on 127\.0\.0\.1:\d+$/u,
@@ -429,6 +435,7 @@ const SAFE_LABELS = [
 
 /** One line of the app's output as it may be kept, or undefined to drop it. */
 export function safeLogLine(line: string, keys: Partial<Keys>): string | undefined {
+  if (line === SESSION_CLOSED_LINE) return line;
   if (SAFE_LINES.some((pattern) => pattern.test(line))) return redact(line, keys).slice(0, 300);
   return SAFE_LABELS.find((label) => line.startsWith(label));
 }

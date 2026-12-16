@@ -304,8 +304,11 @@ export type Receipt = {
   /** When the app closed the channel as it hung up. The daemon then asks, on its own connection. */
   appClosedAt: number | null;
   closedAt: number | null;
+  /** Which connection the provider's answer came on: the page's channel or the daemon's. */
+  closedOn: "page" | "daemon" | null;
   /**
-   * `confirmed` only by the provider's own `session.closed` on that session's channel.
+   * `confirmed` only by the provider's own `session.closed`, on either of that session's
+   * connections.
    * `recording-complete` is less: the daemon was given a recording as long as the call.
    */
   state: "confirmed" | "recording-complete" | "unconfirmed" | "not-started";
@@ -323,7 +326,8 @@ export const receiptsOf = (
       const { sentAt = null, appClosedAt = null, closedAt = null, usage } = seen[name] ?? {};
       const state = closedAt !== null ? "confirmed" : started[name] ? "unconfirmed" : "not-started";
       const counted = usage ? usageNumbers(usage) : null;
-      const times = { sentAt, appClosedAt, closedAt };
+      const closedOn = closedAt === null ? null : ("page" as const);
+      const times = { sentAt, appClosedAt, closedAt, closedOn };
       return [name, { ...times, state, recordingMs: null, usage: counted }];
     }),
   ) as Record<Session, Receipt>;
@@ -334,6 +338,21 @@ export const unconfirmed = (receipts: Record<Session, Receipt>) =>
 
 /** How far the provider's recording may be from the call's length and still be all of it. */
 const RECORDING_SLACK_MS = 3_000;
+
+/**
+ * Adds what the daemon heard. When the app hangs up it closes Kate's channel first, so the provider
+ * can only answer on the daemon's connection. The line names no session, so it counts only when the
+ * run had one session of hers and one such answer. `at` is when each line was read.
+ */
+export function withDaemonClose(
+  receipt: Receipt,
+  sessions: number,
+  at: readonly number[],
+): Receipt {
+  if (receipt.state === "confirmed" || receipt.state === "not-started") return receipt;
+  if (sessions !== 1 || at.length !== 1) return receipt;
+  return { ...receipt, closedAt: at[0]!, closedOn: "daemon", state: "confirmed" };
+}
 
 /** Adds what the provider's recording says. The daemon asks for it only after it has hung up. */
 export function withRecording(

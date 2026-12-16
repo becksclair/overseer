@@ -30,6 +30,7 @@ import {
   parseRehearsal,
   redact,
   safeLogLine,
+  SESSION_CLOSED_LINE,
   usageNumbers,
   utterances,
 } from "./voice-desktop-harness-evidence.ts";
@@ -1129,6 +1130,10 @@ describe("what is kept", () => {
     expect(liveUsage("")).toBeNull();
     expect(safeLogLine("The window says: private words", keys)).toBeUndefined();
     expect(safeLogLine(`${usage} private words: "x"`, keys)).toBeUndefined();
+    expect(safeLogLine(SESSION_CLOSED_LINE, keys)).toBe("Live session closed by provider");
+    // Anything else on the line makes it another line, which proves nothing.
+    expect(safeLogLine(`${SESSION_CLOSED_LINE}: sess_1`, keys)).toBeUndefined();
+    expect(safeLogLine(`No ${SESSION_CLOSED_LINE}`, keys)).toBeUndefined();
     expect(safeLogLine("Vision lane request failed private words", keys)).toBe(
       "Vision lane request failed",
     );

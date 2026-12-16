@@ -99,6 +99,7 @@ import {
   parseRehearsal,
   redact,
   safeLogLine,
+  SESSION_CLOSED_LINE,
   usageNumbers,
   utterances,
   type Keys,
@@ -115,6 +116,7 @@ import {
   unconfirmed,
   untilStopped,
   WATCH_SESSIONS,
+  withDaemonClose,
   wavMs,
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
@@ -465,6 +467,7 @@ async function main() {
   let logging: Promise<unknown> | undefined;
   let sky: Awaited<ReturnType<typeof verifySkyService>> | undefined;
   let droppedLogLines = 0;
+  const daemonClosedAt: number[] = [];
   let decisions = 0;
   let failure: unknown;
   let clientSaved = false;
@@ -641,6 +644,7 @@ async function main() {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
           // One such line for each turn judged: the only Decisions requests that can be counted.
           if (line.startsWith("Register after user turn ")) decisions += 1;
+          if (line === SESSION_CLOSED_LINE) daemonClosedAt.push(Date.now());
           const safe = safeLogLine(line, keys);
           if (safe === undefined) droppedLogLines += 1;
           else await appendFile(logPath, `${safe}\n`, { mode: 0o600 });
@@ -951,6 +955,11 @@ async function main() {
     await stopApp();
     // Ends once the daemon, which shares the app's output, has exited too.
     await Promise.race([logging, Bun.sleep(stop.within(8_000, 3_000))]);
+    closed.kate = withDaemonClose(
+      closed.kate,
+      events.filter(({ type }) => type === "session.started").length,
+      daemonClosedAt,
+    );
     await collect("trace", keepTrace);
     let brainUsage: ReturnType<typeof ledgerEvidence>["brainUsage"] = null;
     await collect("ledger", () => {
