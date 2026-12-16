@@ -7,6 +7,7 @@ const rejections = [
   "raw_arguments",
   "pi_validation",
   "call_binding",
+  "repeated_step",
   "authority",
   "host_invoke",
   "tool_result",

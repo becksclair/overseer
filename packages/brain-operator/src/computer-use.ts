@@ -17,6 +17,7 @@ import {
 } from "@overseer/operator-contract";
 import { completionsAmbientSettings } from "./chat-completions.ts";
 import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
+import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
 
 export const OBSERVE = skyCuaObserveTool.name;
 export const COMPUTER_SOURCE = "sky-cua";
@@ -51,13 +52,6 @@ type Grant = { current: () => boolean; signal: AbortSignal; release: () => void 
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
 type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
 type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
-
-type DesktopAdapterRecord = (update: {
-  taskOrdinal?: number;
-  wireStep?: number;
-  parsed?: readonly { name: string; id: string; argumentsError: boolean }[];
-  rejection?: Rejection;
-}) => void;
 
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -1392,8 +1386,10 @@ export class ObservationRun {
         // Only a blocked first step permits an early report. Never start a
         // sibling or feed the withheld proposal back as if it had run.
         const first = calls[0];
-        if (frames.length && first && desktop.finishOnRepeat?.(first.name, first.arguments))
+        if (frames.length && first && desktop.finishOnRepeat?.(first.name, first.arguments)) {
+          attemptRecord?.({ rejection: "repeated_step" });
           return this.stream(ctx, options, "stalled");
+        }
       }
       const content = this.#content(answer, calls, frames, correction === undefined);
       if (content === "report") {

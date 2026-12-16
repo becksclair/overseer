@@ -728,8 +728,11 @@ function desktopHostFacts(label: DesktopHostLabel) {
     .filter(Boolean)
     .join(" and ");
   if (!changes) return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
-  const limit = scope === "verified" ? "" : " Other outcomes remain unconfirmed.";
-  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer what stayed untouched.${limit}`;
+  const limit =
+    scope === "verified"
+      ? "Do not infer completion of other steps."
+      : "Other outcomes remain unconfirmed. Mention any reported obstacle.";
+  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer what stayed untouched. ${limit}`;
 }
 
 /** A Mac report as it is kept for status, whole. */
@@ -2953,7 +2956,12 @@ export class OpenAiLiveGateway {
         !this.currentDesktopOwner(call, state)
       )
         return false;
-      state.progress = input.summary ? desktopReport(input.summary, input.hostLabel) : undefined;
+      // Retire stale screen observations without losing checked operations
+      // already performed by this request. Only the current host can attest to them.
+      const summary =
+        input.summary ||
+        (typeof input.hostLabel === "object" ? "No further screen details are confirmed." : "");
+      state.progress = summary ? desktopReport(summary, input.hostLabel) : undefined;
       return true;
     }
     if (input.partial) {

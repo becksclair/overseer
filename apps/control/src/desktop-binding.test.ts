@@ -1220,7 +1220,7 @@ test("the same three-step menu route with changing pixels suggests replanning wi
 test("a changed screen, different input or new target can still advance", async () => {
   const { step, change, view, calls, stops } = repeatDesktop();
   for (let i = 0; i < 6; i++) {
-    await step(1);
+    expect(await step(1)).not.toHaveProperty("repeatedRoute");
     change();
   }
   for (let i = 1; i <= 6; i++) await step(i);

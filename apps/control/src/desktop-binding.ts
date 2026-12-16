@@ -129,6 +129,18 @@ function watchRepetition() {
   function cycle(copies: number, comparison: "result" | "controls" = "result") {
     for (let width = 1; width <= maxPeriod && copies * width <= recent.length; width++) {
       const start = recent.length - width * copies;
+      // Changing pixels can be the only indication that a canvas command or
+      // scroll is working. The weaker check needs a sequence of distinct steps.
+      if (
+        comparison === "controls" &&
+        !recent
+          .slice(start, start + width)
+          .some(
+            (step) =>
+              step.request !== recent[start]!.request || step.controls !== recent[start]!.controls,
+          )
+      )
+        continue;
       if (
         recent.slice(start + width).every((step, index) => {
           const previous = recent[start + index]!;
@@ -740,7 +752,7 @@ export function bindDesktop(
         ...((replan || refusedGesture) && {
           repetition: refusedGesture
             ? "The Mac refused another drag in this window. Before changing coordinates again, check for an obstruction, including a dialog outside this window. If blocked, report the refusal and only causes you can verify."
-            : "Recent steps revisited the same view. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
+            : "Recent steps or controls look familiar. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
         }),
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),

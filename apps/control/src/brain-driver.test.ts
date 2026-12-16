@@ -2357,6 +2357,7 @@ describe("brain driver", () => {
     "independent",
     "fresh-status",
     "move-receipt",
+    "move-then-uncertain",
     "cycle",
     "no-window",
     "look",
@@ -2454,6 +2455,7 @@ describe("brain driver", () => {
       const deliveries = spyOn(gateway, "deliverVisualAnswer");
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
+      const withFile = scenario === "move-receipt" || scenario === "move-then-uncertain";
       const answer =
         scenario === "move-receipt"
           ? "No move needed. The file was already there."
@@ -2471,7 +2473,7 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
-        if (scenario === "move-receipt" && wire.length === 1) {
+        if (withFile && wire.length === 1) {
           fixture.end({ toolCall: "desktop_move_file", toolArguments: JSON.stringify(file) });
           fixture.answer(() => "");
           return;
@@ -2488,11 +2490,13 @@ describe("brain driver", () => {
           scenario === "cycle" ||
           wire.length === 1 ||
           (isReplacement && wire.length === 2) ||
+          (scenario === "move-then-uncertain" && wire.length === 2) ||
           (scenario === "fresh-status" && wire.length <= 3)
         ) {
           fixture.end(
             scenario === "cycle" ||
               scenario === "act" ||
+              scenario === "move-then-uncertain" ||
               (scenario === "fresh-status" && wire.length !== 2) ||
               scenario === "refused" ||
               scenario === "unconfirmed" ||
@@ -2519,7 +2523,7 @@ describe("brain driver", () => {
             installed: () => true,
             files: async (run) => {
               fileScopes.push(run.fileScope);
-              if (scenario === "move-receipt")
+              if (withFile)
                 return {
                   tools: desktopFileTools,
                   sourceKey: (value) => value,
@@ -2580,11 +2584,11 @@ describe("brain driver", () => {
                   };
                 if (scenario === "refused")
                   return { kind: "refused", code: "stale", reason: "No such target." };
-                if (scenario === "unconfirmed")
+                if (scenario === "unconfirmed" || scenario === "move-then-uncertain")
                   return {
                     kind: "action",
                     action: "desktop_activate_window",
-                    completed: true,
+                    completed: scenario === "unconfirmed",
                     effect: "unknown",
                   };
                 return {
@@ -2672,7 +2676,7 @@ describe("brain driver", () => {
           expect(bank.records).toHaveLength(0);
         }
         const question =
-          isReplacement || scenario === "unseen" || scenario === "move-receipt"
+          isReplacement || scenario === "unseen" || withFile
             ? "Move the synthetic file in Finder to Archive."
             : "Read the label in the Synthetic window.";
         push!({
@@ -2724,6 +2728,16 @@ describe("brain driver", () => {
           expect(wire[1]).not.toContain(encoded);
           expect(wire[2]).toContain(encoded);
           expect(png.every((b) => b === 0)).toBe(true);
+        } else if (scenario === "move-then-uncertain") {
+          await until(() => disposed, 3500);
+          const uncertain = "One input could not be confirmed.";
+          const update = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .find((d) => d.partial && d.summary === uncertain);
+          expect(update?.hostLabel).toEqual({ scope: "partial", moves: 1, renames: 0 });
+          const speech = sent.find((message) => message.includes(uncertain));
+          expect(speech).toContain("1 file move performed by this request");
+          expect(speech).toContain("Other outcomes remain unconfirmed");
         } else if (scenario === "move-receipt") {
           await until(() => disposed, 3500);
           expect(calls).toEqual(["desktop_move_file"]);
@@ -2822,17 +2836,19 @@ describe("brain driver", () => {
             ? ["desktop_observe", "desktop_inspect_elements"]
             : scenario === "fresh-status"
               ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-              : scenario === "move-receipt"
-                ? ["desktop_move_file"]
-                : scenario === "cycle"
-                  ? Array(3).fill("desktop_activate_window")
-                  : isReplacement
-                    ? ["desktop_observe", "desktop_activate_window"]
-                    : [
-                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                          ? "desktop_activate_window"
-                          : "desktop_observe",
-                      ],
+              : scenario === "move-then-uncertain"
+                ? ["desktop_move_file", "desktop_activate_window"]
+                : scenario === "move-receipt"
+                  ? ["desktop_move_file"]
+                  : scenario === "cycle"
+                    ? Array(3).fill("desktop_activate_window")
+                    : isReplacement
+                      ? ["desktop_observe", "desktop_activate_window"]
+                      : [
+                          scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                            ? "desktop_activate_window"
+                            : "desktop_observe",
+                        ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);

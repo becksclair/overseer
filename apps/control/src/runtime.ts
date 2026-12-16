@@ -3093,7 +3093,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         ...(moves || renames
           ? {
               hostLabel: {
-                scope: hostLabel ?? (partial ? "verified" : "uncertain"),
+                // The counts verify those file operations, not the current GUI update.
+                scope: hostLabel ?? (partial ? "partial" : "uncertain"),
                 moves,
                 renames,
               },

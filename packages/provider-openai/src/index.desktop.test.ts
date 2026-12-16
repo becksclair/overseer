@@ -315,6 +315,8 @@ test.each(["verified", "partial", "uncertain"] as const)(
       expect(host).toContain("2 file moves and 1 rename");
       expect(host).toContain("performed by this request");
       expect(host).toContain("takes precedence");
+      if (scope === "verified") expect(host).toContain("completion of other steps");
+      else expect(host).toContain("Other outcomes remain unconfirmed");
       expect(host).not.toContain("already in Ready");
     }
     f.state.intent = "desktop";
@@ -1515,6 +1517,43 @@ test("after a final answer, reassurance, a request for a moment and status canno
   expect(f.actions).toHaveLength(1);
   expect(f.work).toEqual([]);
   expect(f.turns).toEqual([]);
+});
+
+test("retiring a dialog silently keeps only the same task's verified file receipt for status", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("File the report and open the editor", "file");
+  await Bun.sleep(35);
+  const action = f.actions[0]!;
+  const hostLabel = { scope: "partial", moves: 1, renames: 0 } as const;
+  expect(f.result(action, "A dialog is open.", true, hostLabel)).toBe(true);
+  const count = f.sent.length;
+  const clear = () =>
+    f.gateway.deliverVisualAnswer({
+      ...action,
+      partial: true,
+      silent: true,
+      summary: "",
+      hostLabel,
+    });
+  f.state.intent = "status";
+  f.speak("Did you move the report?");
+  expect(clear()).toBe(true);
+  expect(f.sent).toHaveLength(count);
+  await Bun.sleep(35);
+  const status = f.sent.at(-1)?.content;
+  expect(status).toContain("1 file move performed by this request");
+  expect(status).toContain("Other outcomes remain unconfirmed");
+  expect(status).not.toContain("dialog");
+  expect(status).not.toContain("no verified progress");
+  f.state.intent = "desktop";
+  f.speak("Open a new document");
+  await Bun.sleep(35);
+  expect(clear()).toBe(false);
+  f.state.intent = "status";
+  f.speak("What is happening?");
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).not.toContain("1 file move");
 });
 
 test("silent Mac progress can retire a fact during speech without speaking or releasing the task", async () => {

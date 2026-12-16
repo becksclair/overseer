@@ -148,6 +148,22 @@ test("split UTF-8 SSE retains interleaved calls, duplicate IDs and malformed arg
   });
 });
 
+test("a repeat withheld for a tool-free answer remains a rejected proposal in the raw log", async () => {
+  const { meter, rows } = await fixture();
+  let callback: DesktopAdapterRecord | undefined;
+  const r = await meter(
+    body(true),
+    () => response(event([call(0, "{}", "desktop_list_windows", "held")]) + done),
+    undefined,
+    (record) => {
+      callback = record;
+    },
+  );
+  await r.text();
+  callback!({ rejection: "repeated_step" });
+  expect(rows()).toMatchObject([{ count: 1, calls: [{ id: "held" }], rejection: "repeated_step" }]);
+});
+
 test("reversed adapter updates and choice indices cannot attach to another attempt", async () => {
   const { meter, rows } = await fixture();
   const records: DesktopAdapterRecord[] = [];
