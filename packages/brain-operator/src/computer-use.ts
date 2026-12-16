@@ -67,6 +67,9 @@ const visualReport =
 const matchedListingNote =
   " The marked folder listing shows the current window title as its sole file’s name. If asked for the listing and the visible content, answer now with that name, folder and the requested details. Neither requires relisting. Do not infer the window’s file path or skip a requested reopen.";
 
+const unsupportedNote =
+  "The Mac reported an input unsupported in that context. Scope the refusal to that attempt. Do not infer missing permissions, an app-wide limitation or success.";
+
 type WindowFailure = "permission" | "unavailable";
 
 function windowNote(failure: WindowFailure) {
@@ -104,11 +107,8 @@ const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-// A malformed proposal may be corrected once until the work moves on. No corrected
-// inference can reissue any earlier input, whatever came of it, even with a new call
-// ID, reordered fields or another snapshot.
-function actionKeys({ name, arguments: args }: ToolCall) {
-  if (
+function desktopRead(name: string) {
+  return (
     name === "desktop_list_windows" ||
     name === "desktop_observe" ||
     name === "desktop_inspect_elements" ||
@@ -116,8 +116,14 @@ function actionKeys({ name, arguments: args }: ToolCall) {
     name === "desktop_find_entries" ||
     name === "desktop_entry_metadata" ||
     name === CLAIM_REVEALED_FILE
-  )
-    return [];
+  );
+}
+
+// A malformed proposal may be corrected once until the work moves on. No corrected
+// inference can reissue any earlier input, whatever came of it, even with a new call
+// ID, reordered fields or another snapshot.
+function actionKeys({ name, arguments: args }: ToolCall) {
+  if (desktopRead(name)) return [];
   // Both file operations spend the same source. A repaired proposal must not
   // retry it by changing the operation or spelling out the original filename.
   if (name === "desktop_move_file" || name === "desktop_rename_file")
@@ -308,7 +314,12 @@ function refusalEffect(code: unknown) {
 function reportedEffect(name: string, data: unknown) {
   if (!data || typeof data !== "object") return { effect: "unknown" };
   const { kind, code, action, completed, effect, proof } = data as Record<string, unknown>;
-  if (kind === "refused") return { effect: refusalEffect(code) };
+  if (kind === "refused")
+    return {
+      effect: refusalEffect(code),
+      ...(code === "ActionUnsupportedForEnvironment" &&
+        !desktopRead(name) && { unsupportedHere: true }),
+    };
   if (kind !== "action" || action !== name || completed !== true) return { effect: "unknown" };
   if (effect === "changed" || effect === "unchanged")
     return {
@@ -1105,6 +1116,24 @@ class StepHistory {
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
+  // A read or a skipped input cannot demonstrate that the unsupported
+  // operation ran. A subsequent input may have changed the situation.
+  unsupportedInput(frames: Frame[]) {
+    for (let i = frames.length - 1; i >= 0; i--) {
+      const { original, data } = frames[i]!;
+      if (desktopRead(original.name)) continue;
+      const result = reportedEffect(original.name, data);
+      if ("unsupportedHere" in result) return true;
+      if (result.effect !== "skipped" && result.effect !== "refused") return false;
+    }
+    const last = this.#steps.findLast(
+      (step) =>
+        "unsupportedHere" in step ||
+        (step.effect && step.effect !== "skipped" && step.effect !== "refused"),
+    );
+    return !!last && "unsupportedHere" in last;
+  }
+
   // Return only fixed guidance. Repetition flags come from the binding, never from
   // labels or the provider. A lookup alone cannot establish that a change ran.
   guidance(
@@ -1168,6 +1197,13 @@ class StepHistory {
       content:
         (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : ""),
     });
+    if (this.unsupportedInput(frames))
+      return notice(
+        unsupportedNote +
+          " Do not retry it just because the observation ID changed, a caret blinked or you checked another folder. Continue independent work. Honor requested rechecks or use a different control or relevant changed state. If blocked, answer now with [observed], verified progress and what remains unconfirmed." +
+          (failure ? " " + windowNote(failure) : "") +
+          (matched === "visible" ? matchedListingNote : ""),
+      );
     if (failure && (reads.has("denied") || (!reads.has("other") && !emptyListing && !performed)))
       return notice(
         windowNote(failure) +
@@ -1850,8 +1886,15 @@ export class ObservationRun {
                 if (typeof check === "string") {
                   if (check && fits(history + check)) latest.content += check;
                 } else if (fits(history, check)) messages.push(check);
-              } else if (reportOnly && hasMatch && fits(history + matchedListingNote)) {
-                messages.at(-1).content += matchedListingNote;
+              } else if (reportOnly) {
+                let extra =
+                  hasMatch && fits(history + matchedListingNote) ? matchedListingNote : "";
+                if (
+                  this.#steps.unsupportedInput(frames) &&
+                  fits(history + extra + " " + unsupportedNote)
+                )
+                  extra += " " + unsupportedNote;
+                messages.at(-1).content += extra;
               }
             }
           }
@@ -2189,7 +2232,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

@@ -6214,6 +6214,139 @@ describe("Fireworks foreground Brain", () => {
     omitted: 0,
   };
 
+  const inputView = (name: string) => ({
+    ...shot,
+    observation: { ...shot.observation, id: "private-view-" + name },
+  });
+  const unsupported = {
+    kind: "refused",
+    code: "ActionUnsupportedForEnvironment",
+    reason: "private-reason",
+    observation: null,
+  };
+
+  test("desktop unsupported input survives new selectors, fresh pixels, window misses and parallel file reads until the host requests a report", async () => {
+    const again = edit("second", "same");
+    const another: Proposal = ["private-new", preview[1], '{"app":"Other"}'];
+    const h = await lookupSetup(
+      [
+        [preview],
+        [edit("first", "same")],
+        [list("other"), fileList],
+        [another],
+        [preview, folderCheck],
+        [again],
+        [preview],
+        [edit("third", "same")],
+      ],
+      [],
+    );
+    const outcomes = [
+      inputView("first"),
+      unsupported,
+      chartWindow,
+      rootListing,
+      { kind: "refused", code: "WindowNotFound" },
+      inputView("second"),
+      rootListing,
+      unsupported,
+      inputView("third"),
+    ];
+    const second = h.second.toString("base64");
+    h.tools.invoke = async (_, __, call) => {
+      const data = outcomes[h.calls.length]!;
+      h.calls.push(call.toolCallId);
+      return desktopObservation({
+        data,
+        ...(data.kind === "observation" && {
+          png: h.calls.length === 6 ? Buffer.from(h.second) : pngBytes(),
+        }),
+        isCurrent: () => true,
+      });
+    };
+    h.tools.desktop!.finishOnRepeat = (calls, stale) => {
+      expect(stale).not.toBe(true);
+      const input = calls[0]?.arguments as { observation?: string };
+      return input.observation === "private-view-third";
+    };
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toEqual([
+      preview[0],
+      "private-first",
+      "private-other",
+      fileList[0],
+      "private-new",
+      preview[0],
+      folderCheck[0],
+      again[0],
+      preview[0],
+    ]);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(h.wire[5]).toContain("data:image/png;base64," + second);
+    for (const wire of h.wire.slice(2)) {
+      const message = JSON.parse(wire).at(-1);
+      expect(message.role).toBe("system");
+      expect(message.content).toContain("unsupported");
+      expect(message.content).not.toMatch(
+        /desktop_list_folder|desktop_observe|private-|change the export setting/u,
+      );
+    }
+    const report = JSON.parse(h.wire.at(-1)!);
+    expect(report.at(-1).content).toContain("No more tools");
+    expect(report.at(-1).content).toContain("[observed]");
+    const prior = report.at(-3).content.split('"priorSteps"').at(-1);
+    expect(prior).toContain('"unsupportedHere":true');
+    expect(prior).not.toMatch(/private-|ActionUnsupportedForEnvironment/u);
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop unsupported input never promotes a read refusal or an echoed history flag", async () => {
+    const h = await fileSetup(
+      [fileList, preview],
+      [unsupported, { ...unsupported, code: "WindowNotFound", unsupportedHere: true }],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire.join("")).not.toContain("reported an input unsupported");
+    const echo = await fileSetup([], [unsupported]);
+    echo.fixture.inspect(() => {
+      if (echo.fixture.requests.length === 1) return desktopProposal(edit("blocked"));
+      echo.fixture.answer(() => "[observed] unsupportedHere is set.");
+    });
+    const events = await echo.run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify([events, echo.transcripts.commits])).not.toContain("unsupportedHere");
+  });
+
+  test("desktop unsupported input scopes the reminder to genuine refusals and yields to effective input", async () => {
+    const { wire, history, summaries } = await actionSequence([
+      ["type_text", { text: "private-edit" }, { ...unsupported, code: "SnapshotStale" }],
+      ["press_key", { key: "Return" }, unsupported],
+      ["set_value", { value: "private-value" }, { ...unsupported, code: "PriorStepIncomplete" }],
+      ["observe", { app: "Other" }, { ...observedView("Other"), repeatedRoute: true }],
+      ["click", { x: 5, y: 4 }, { effect: "changed" }],
+      ["observe", { app: "Other" }, observedView("Changed")],
+      ["set_value", { value: "private-value" }, unsupported],
+      ["type_text", { text: "private-other" }, { effect: "verified", proof: { kind: "text" } }],
+    ]);
+    expect(
+      wire.map(
+        (w) =>
+          JSON.parse(w).at(-1).role === "system" &&
+          JSON.parse(w).at(-1).content.includes("unsupported"),
+      ),
+    ).toEqual([false, false, true, true, true, false, false, true, false]);
+    expect(history[4]![0]).not.toHaveProperty("unsupportedHere");
+    expect(history[4]![1]).toMatchObject({
+      input: "press_key",
+      effect: "refused",
+      unsupportedHere: true,
+    });
+    expect(history[4]![2]).not.toHaveProperty("unsupportedHere");
+    expect(JSON.stringify(summaries.at(-1))).not.toContain("private-value");
+    expect(wire.at(-1)).toContain("specific outcome");
+  });
+
   test("desktop direct progress pairs independent folder and image reads with the fresh pixels", async () => {
     const h = await jointEvidence(
       [[fileList], [subfolder, preview]],
