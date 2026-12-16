@@ -27,7 +27,7 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 
 ### Stage 3 delivery and verification
 
-7.6.2 shipped same-context Fireworks High images for `/look`. 8.2.0 added direct Collective memory with separate production and development grants. 8.3.0 made Brain the default for new generations and Reset. 8.4.0 added native skill learning. The signed app ran an isolated test against a loopback model. After a wrong diagnostic lookup, Overseer saved one procedure. The next session found it by description after a full restart and went directly to the requested lookup. The diagnostic reads fell from two to one. The daily review moved to the daemon at the original 08:30 Europe/Madrid slot. The existing skill files and all 33 acknowledgements were unchanged. Brain passed the voice accuracy gate. The first automatic Brain retention check also passed. The Mac Computer Use guest proof and ordinary GPT-Live retention rollout remain separate checks.
+7.6.2 shipped same-context Fireworks High images for `/look`. 8.2.0 added direct Collective memory with separate production and development grants. 8.3.0 made Brain the default for new generations and Reset. 8.4.0 added native skill learning. The signed app ran an isolated test against a loopback model. After a wrong diagnostic lookup, Overseer saved one procedure. The next session found it by description after a full restart and went directly to the requested lookup. The diagnostic reads fell from two to one. The daily review moved to the daemon at the original 08:30 Europe/Madrid slot. The existing skill files and all 33 acknowledgements were unchanged. Brain passed the voice accuracy gate. The first automatic Brain retention check also passed. Ordinary GPT-Live retention rollout remains a separate check.
 
 #### Native desktop delivery order
 
@@ -35,6 +35,18 @@ Stage 1 includes the [live reconnect cases](#stage-1--pure-decoupling-zero-pi-de
 2. **Desktop authority.** One local Mac composer toggle starts a session-scoped grant. On enables ambient awareness and native Sky CUA actions without a picker or further prompts for each window or action. Off revokes pending work and clears ambient state. A direct spoken look can still request one read. Respect macOS availability. Passive updates must never replace a snapshot that an action depends on. Keep coding, message approvals and phone flows separate.
 3. **One live conversation.** GPT-Live carries the owner’s words, progress, corrections and checked outcomes. The foreground operator interprets images and chooses actions. Hold further dispatch locally on speech onset. Check the target again after interruption and verify the effect or cancellation before reporting it.
 4. **Real guest proof.** Joe uses the Vesper voice in a disposable Mac. Record both voices and the guest video. Compare the move, untouched files, drawing, exported file and reopened artifact to independent expectations. Include status, correction, stop and unrelated speech. Align tool events with the recorded audio. Keep the synthetic evaluation recording separate from production data.
+
+On December 16, one signed call in a disposable Mac completed the whole guest scene on application code `afb05a09`, with Sky CUA 0.12.14 and Fireworks model 1214. A scripted caller spoke every request.
+
+| Check                             | Result                                                                                             |
+| --------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Spoken correction before the move | Took effect 1.2 s after dispatch, before any file change. Only the corrected move ran              |
+| Spoken stop                       | Took effect 1.24 s after dispatch. The file stayed in place                                        |
+| Drawing and export                | Editable file and whole PNG saved under the requested names, then reopened and described correctly |
+| Other files                       | Unchanged                                                                                          |
+| Captured images                   | None found in the call's report, trace or logs                                                     |
+
+Two earlier calls that day failed because the scripted caller spoke too late or left out a hyphen in a file name. The passing call is a single run. Its video missed the recorder's quality bar, with 47 of 12,659 frame slots lost and a longest gap of 486 ms. Its caller audio is missing up to 34 ms. Nobody has listened to the mix.
 
 On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
 
