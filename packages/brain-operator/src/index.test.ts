@@ -6781,6 +6781,7 @@ describe("Fireworks foreground Brain", () => {
       },
     ];
     h.tools.desktop!.canFinish = () => canFinish;
+    h.tools.desktop!.observationOnly = () => true;
     if (reply) {
       let next = 0;
       h.fixture.inspect((messages, tools) => {
@@ -6850,11 +6851,88 @@ describe("Fireworks foreground Brain", () => {
       false,
       ...Array<boolean>(3).fill(true),
     ]);
-    expect(note(8)).toContain("only the missing part");
+    expect(note(8)).toContain("only the missing or wrong part");
   });
 
   const both = outputs("East.svg", "East.png");
   const finalCheck = finish("East.svg", "East.png");
+
+  test("desktop keeps a delivered answer that only lacks its marker", async () => {
+    const { h, note } = await finishRun(
+      [...saveBoth, [finalCheck, both]],
+      undefined,
+      true,
+      (request) => (request === 8 ? "Both files are in Output." : "[observed] Both are saved."),
+    );
+    expect(h.calls).toHaveLength(7);
+    expect(h.fixture.requests.map(({ tools }) => tools > 0)).toEqual([
+      ...Array<boolean>(7).fill(true),
+      false,
+      false,
+    ]);
+    expect(note(-1)).toContain("Answer from the current evidence only");
+  });
+
+  test.each(["Unfinished", "**unfinished.**", "", "<think>done?</think>"])(
+    "desktop resumes after a final reply without an answer (%s)",
+    async (text) => {
+      const { h, note } = await finishRun(
+        [...saveBoth, [finalCheck, both], [list("reopened"), windows("Editor")]],
+        undefined,
+        true,
+        () => text || " ",
+      );
+      expect(h.calls).toHaveLength(8);
+      expect(h.fixture.requests.filter(({ tools }) => !tools)).toHaveLength(1);
+      expect(note(8)).toContain("says nothing about their contents");
+      expect(note(8)).not.toContain("You said");
+    },
+  );
+
+  test.each([
+    ["inside the answer", "[observed] Both files are in Output. [unfinished] No reopen."],
+    ["instead of an answer", "[unfinished]"],
+  ])("desktop never repeats the decline marker %s", async (_, later) => {
+    const h = await jointEvidence(
+      [...saveBoth, [finalCheck, both]].map(([call]) => [call as Proposal]),
+      [...saveBoth, [finalCheck, both]].map(([, result]) => result),
+    );
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: pressSave[1],
+        description: "Click",
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ observation: field, element: field }),
+        validateRawArguments: true,
+      },
+    ];
+    h.tools.desktop!.canFinish = () => true;
+    h.tools.desktop!.observationOnly = () => true;
+    const steps = [...saveBoth, [finalCheck, both]];
+    let request = 0;
+    h.fixture.inspect(() => {
+      const step = steps[request++]?.[0];
+      if (step) return desktopProposal(step as Proposal);
+      h.fixture.answer(() =>
+        request === 8 ? "[unfinished]" : request === 9 ? later : "[observed] No reopen.",
+      );
+    });
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save both in Output and reopen them." },
+      { tools: h.tools },
+    );
+    const trace = await untilTerminal(events);
+    expect(trace.at(-1)?.kind).toBe("completed");
+    const said = JSON.stringify([trace, h.transcripts.commits]);
+    expect(said).not.toContain("[unfinished]");
+    expect(said).toContain("No reopen.");
+  });
+
   type Case = [
     label: string,
     steps: [Proposal | Proposal[], ...unknown[]][],
@@ -6904,6 +6982,46 @@ describe("Fireworks foreground Brain", () => {
         [pressSave, submitted],
         [finalCheck, both],
       ],
+      {},
+    ],
+    [
+      "the same name is entered again",
+      [...saveBoth, [subfolder, both], [enterName("East.png"), typedSave], [finalCheck, both]],
+      {},
+    ],
+    [
+      "another Save leaves a dialog open",
+      [
+        ...saveBoth,
+        [subfolder, both],
+        [enterName("East.png"), typedSave],
+        [pressSave, { ...submitted, filePanelSubmitted: undefined }],
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    [
+      "an earlier output is entered again before the last Save",
+      [
+        ...saveBoth.slice(0, 4),
+        [enterName("East.svg"), typedSave],
+        ...saveBoth.slice(4),
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    [
+      "a later window input",
+      [
+        ...saveBoth,
+        [pressSave, { ...submitted, filePanelSubmitted: undefined }],
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    [
+      "a file listed before its own Save",
+      [...saveBoth.slice(0, 5), [subfolder, both], saveBoth[5]!, [finalCheck, both]],
       {},
     ],
     ["a refused sibling", [...saveBoth, [[finalCheck, preview], both, denial]], {}],

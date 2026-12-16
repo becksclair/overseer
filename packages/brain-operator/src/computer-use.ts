@@ -108,7 +108,7 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
     );
   if (correction === "unfinished")
     return (
-      "You said part of the request is unfinished. The files already found are delivered. Do not save or check them again. Use the offered tools for only the missing part, or answer with [observed] and the specific blocker." +
+      "That reply did not finish the request. The named files exist, which says nothing about their contents. Save or check one again only when something you saw shows it is wrong or incomplete. Use the offered tools for only the missing or wrong part, or answer with [observed] and the specific blocker." +
       visual
     );
   if (correction === "report")
@@ -130,6 +130,14 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   return `Adapter proposalCorrection (${reason}). None of the rejected proposal ran.${hint} Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.`;
 }
 
+// The reply protocol asks for a bare marker. Accept it without brackets, or an
+// empty reply, so a formatting slip resumes work instead of failing the task.
+function declined(answer: AssistantMessage) {
+  separateFireworksAnswer(answer);
+  const text = answer.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+  return /\[unfinished\]/iu.test(text) || !text.replaceAll(/unfinished|[^\p{L}\p{N}]/giu, "");
+}
+
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -146,6 +154,10 @@ function desktopRead(name: string) {
   );
 }
 
+function fileOperation(name: string) {
+  return name === "desktop_move_file" || name === "desktop_rename_file";
+}
+
 // A malformed proposal may be corrected once until the work moves on. No corrected
 // inference can reissue any earlier input, whatever came of it, even with a new call
 // ID, reordered fields or another snapshot.
@@ -153,8 +165,7 @@ function actionKeys({ name, arguments: args }: ToolCall) {
   if (desktopRead(name)) return [];
   // Both file operations spend the same source. A repaired proposal must not
   // retry it by changing the operation or spelling out the original filename.
-  if (name === "desktop_move_file" || name === "desktop_rename_file")
-    return [digest(["file-source", args.source])];
+  if (fileOperation(name)) return [digest(["file-source", args.source])];
   const { observation, ...input } = args;
   const keys = [digest(actionIdentity(name, input))];
   if (typeof observation === "string") keys.push(digest(observation));
@@ -1568,6 +1579,8 @@ class LookupHistory {
   }
 }
 
+type EnteredName = { full: string; stem?: string };
+
 // Only projections which already went to this dispatch's provider are eligible.
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
@@ -1579,10 +1592,15 @@ class StepHistory {
   // the exact Save field value even if a web form previously echoed its stem.
   // An unrelated later private edit masks colliding names again.
   readonly privateEdits = new Set<string>();
-  readonly #entered = new Map<string, { full: string; stem?: string }>();
+  readonly #entered = new Map<string, EnteredName>();
   // Names whose native sheet was submitted after that exact name was entered.
-  readonly #submitted = new Set<string>();
-  #pendingSave?: string;
+  // Entering a name again starts another Save and withdraws the earlier credit.
+  readonly #submitted = new Map<string, EnteredName>();
+  #pendingSave?: [label: string, keys: EnteredName];
+  // A file listed before its own Save came from something else.
+  readonly #unattributed = new Set<string>();
+  // Any later window input may open or replace another Save.
+  #saveSettled = false;
   // Compare exact local identities between complete reads. Never put an
   // inventory of unrelated names or a reusable handle in the history.
   readonly #listings = new Map<
@@ -1594,8 +1612,13 @@ class StepHistory {
   >();
   #lastCapturedApp?: string;
 
-  recordEdit({ original, data }: Frame, ids: Set<string>) {
+  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>) {
     const { name, arguments: args } = original;
+    const { effect, proofKind } = reportedEffect(name, data);
+    const ran = effect !== "refused" && effect !== "skipped";
+    if (ran && !desktopRead(name) && !fileOperation(name)) this.#saveSettled = false;
+    for (const listed of fileStep?.newlyListedFiles ?? [])
+      if (!this.#submitted.has(digest(listed))) this.#unattributed.add(digest(listed));
     const value =
       name === "desktop_type_text"
         ? args.text
@@ -1604,16 +1627,23 @@ class StepHistory {
           : undefined;
     if (typeof value !== "string") {
       const panel = submittedPanel(name, data);
-      if (panel === "save" && this.#pendingSave) this.#submitted.add(this.#pendingSave);
+      if (panel === "save" && this.#pendingSave) {
+        this.#submitted.set(...this.#pendingSave);
+        this.#saveSettled = true;
+      }
       if (panel) this.#pendingSave = undefined;
       return;
     }
     const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
-    const { effect, proofKind } = reportedEffect(name, data);
     const full = editDigest(value);
     const stem = fileSuffix.test(value)
       ? editDigest(value.slice(0, value.lastIndexOf(".")))
       : undefined;
+    const overlaps = (keys: EnteredName) =>
+      keys.full === full || keys.stem === full || keys.full === stem;
+    if (ran)
+      for (const [label, keys] of this.#submitted)
+        if (overlaps(keys)) this.#submitted.delete(label);
     if (
       this.canPair &&
       effect === "verified" &&
@@ -1622,20 +1652,19 @@ class StepHistory {
         (name === "desktop_set_value" && proofKind === "value")) &&
       displayName(value, ids, this.privateEdits, { verified: true })
     ) {
-      this.#entered.set(digest(value), { full, stem });
-      this.#pendingSave = digest(value);
+      this.#pendingSave = [digest(value), { full, stem }];
+      this.#entered.set(...this.#pendingSave);
       return value;
     }
     this.privateEdits.add(full);
     if (stem) this.privateEdits.add(stem);
-    if (effect === "refused" || effect === "skipped") return;
+    if (!ran) return;
     // This text may have replaced the name in an open sheet.
     this.#pendingSave = undefined;
     // Drop a full name or a stem that could now echo a private edit. Distinct
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
-      if (keys.full === full || keys.stem === full || keys.full === stem)
-        this.#entered.delete(labelKey);
+      if (overlaps(keys)) this.#entered.delete(labelKey);
   }
 
   updateListings(frames: Frame[], ids: Set<string>, request?: string) {
@@ -1759,11 +1788,13 @@ class StepHistory {
     }
   }
 
-  // Every named output must be new to its folder and follow its own Save.
-  // This supports delivery only, never contents or the rest of the request.
+  // Every named output must be new to its folder and follow its own Save, with
+  // no window input after the last one. This supports delivery only, never
+  // contents or the rest of the request.
   delivered(frames: Frame[]) {
     const checks = frames.filter((frame) => frame.original.arguments.finish_with !== undefined);
     return (
+      this.#saveSettled &&
       checks.length > 0 &&
       checks.every(({ original, fileStep, data }) => {
         const names = original.arguments.finish_with;
@@ -1775,7 +1806,9 @@ class StepHistory {
           !row.notReady.length &&
           names.every(
             (name) =>
-              fileStep?.newlyListedFiles?.includes(name) && this.#submitted.has(digest(name)),
+              fileStep?.newlyListedFiles?.includes(name) &&
+              this.#submitted.has(digest(name)) &&
+              !this.#unattributed.has(digest(name)),
           )
         );
       })
@@ -3033,9 +3066,7 @@ export class ObservationRun {
       }
       if (
         correction === "complete" &&
-        (answer.stopReason !== "stop" ||
-          calls.length ||
-          answer.content.some((part) => part.type === "text" && /\[unfinished\]/iu.test(part.text)))
+        (answer.stopReason !== "stop" || calls.length || declined(answer))
       ) {
         // Nothing from this reply runs. Work resumes with the same results and grant.
         this.#unfinished = true;
@@ -3119,7 +3150,7 @@ export class ObservationRun {
         answer,
         calls,
         frames,
-        correction === undefined || correction === "unfinished",
+        correction === undefined || correction === "unfinished" || correction === "complete",
       );
       if (content === "report") {
         attemptRecord?.({ rejection: "missing_observation" });
@@ -3259,8 +3290,14 @@ export class ObservationRun {
       // Only a scoped description can use a view without claiming a change.
       // Remove the marker here, before either Live or history sees the reply.
       const observed = /^[*_]*\[observed\]/iu.test(text);
-      text = text.replaceAll(/[*_]*\[observed\][*_]*:?\s*/giu, "").trim();
-      if (!text) throw unavailable();
+      const marked = text;
+      text = text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, "").trim();
+      if (!text) {
+        // A repeated decline carries no answer. Ask once for the blocker instead.
+        if (mayClarify && /\[unfinished\]/iu.test(marked) && desktop.observationOnly?.())
+          return "report";
+        throw unavailable();
+      }
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
