@@ -347,6 +347,8 @@ While on, Overseer checks which window has focus. This local check reads window 
 
 When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
 
+Kate cannot type into web pages in Safari. Safari does not report whether a text box is protected, and Sky CUA refuses input it cannot check. Use a Chromium browser such as Brave or Chrome for forms and web apps.
+
 With `OVERSEER_DESKTOP_PHRASES=1`, a few exact requests run without a model call while Computer Use is on: scroll up or down, optionally by a page or half a page, next tab, previous tab, back, forward, reload and again. Back, forward and reload need a known browser in front. Tabs also work in Finder and Terminal. Again repeats a scroll that came right before, in the same window. Only the case, outer punctuation, “please” and Kate's name are ignored. Kate handles any other wording, an open dialog or a request during other work as usual.
 
 **Move a file from Finder.** With Computer Use on, bring the folder that contains

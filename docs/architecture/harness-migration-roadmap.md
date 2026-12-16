@@ -48,6 +48,10 @@ On December 16, one signed call in a disposable Mac completed the whole guest sc
 
 Two earlier calls that day failed because the scripted caller spoke too late or left out a hyphen in a file name. The passing call is a single run. Its video missed the recorder's quality bar, with 47 of 12,659 frame slots lost and a longest gap of 486 ms. Its caller audio is missing up to 34 ms. Nobody has listened to the mix.
 
+Later that day a second signed call completed the same scene in Brave on application code `bb06c47e`, with Sky CUA 0.12.15. The correction and the stop each took effect 1.0 s after dispatch, before any file change. Asked about the drawing while it was under way, Kate said she was still working on it. No Mac input was refused. The call used 66 model requests, down from 97. From the end of a spoken request, the median was 2.5 s to Kate's first sound, 6.3 s to the first Mac input and 6.9 s to the first verified effect. Those medians cover six requests, three with input and two with a verified effect. Its video also missed the quality bar, with 33 of 13,201 frame slots lost and a longest gap of 415 ms. Nobody has listened to the mix.
+
+The call before it failed because the scene was set up in Safari. Sky CUA refuses to type into Safari's text boxes, so the drawing was never labelled or saved.
+
 On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
 
 | Per challenge unless marked total            |           7.6.0 | Foreground image |
