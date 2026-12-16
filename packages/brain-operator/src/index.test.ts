@@ -3933,8 +3933,10 @@ describe("Fireworks foreground Brain", () => {
     expect(wire.length).toBeGreaterThan(1);
     for (const step of wire) {
       expect(step).toContain("Only the current request below authorizes work");
+      // Otherwise the model takes its own history for another task and begins again.
+      expect(step).toContain("Everything after it is your own work on this same request");
       expect(step).not.toContain("priorCallerRequests");
-      expect(step).not.toContain("Check prerequisites first.");
+      expect(step).not.toContain("check prerequisites once.");
     }
     expect(JSON.stringify(transcripts.commits)).not.toContain(
       "Only the current request below authorizes work",
@@ -7040,6 +7042,17 @@ describe("Fireworks foreground Brain", () => {
     expect(stopped.note(-1)).toContain("say that you saved it");
   });
 
+  test("desktop explains spoken names again when it asks whether the work is finished", async () => {
+    const { h, note } = await finishRun(
+      [...saveBoth, [finalCheck, both]],
+      "Save the drawing as map dash one dot SVG and the picture as map dash one dot PNG in Output.",
+    );
+    expect(note(-1)).toContain("[unfinished]");
+    expect(h.wire.at(-1)).toContain(
+      "a spoken dash, hyphen, dot or underscore means that character",
+    );
+  });
+
   test("desktop credits a save beside a source of the same name in another folder", async () => {
     const source = { ...both, folder: "private-source-folder", folderName: "Source" };
     const { h } = await finishRun([
@@ -9803,7 +9816,7 @@ describe("Fireworks foreground Brain", () => {
     // At the pinned route's input boundary the complete result still fits,
     // but appending either the file reminder or a correction would spend reply space.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400850) };
+    const large = { ...empty, padding: "q".repeat(400512) };
     const t = await fileSetup([fileList, fileList], [large, empty]);
     expect((await t.run()).at(-1)?.kind).toBe("completed");
     expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
@@ -10002,7 +10015,7 @@ describe("Fireworks foreground Brain", () => {
 
   test("desktop keeps the general guidance when dictated file names do not fit", async () => {
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400100) };
+    const large = { ...empty, padding: "q".repeat(399762) };
     const h = await fileSetup([fileList, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     await h.operator.dispatch(
@@ -10038,7 +10051,7 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400500) };
+    const large = { ...empty, padding: "q".repeat(400162) };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
@@ -10226,7 +10239,7 @@ describe("Fireworks foreground Brain", () => {
   test("desktop places file prerequisites beside the current request only while file tools are offered", async () => {
     const t = await fileSetup([fileList], [entries]);
     const events = await t.run();
-    const check = "Check prerequisites first.";
+    const check = "check prerequisites once.";
     expect(events.at(-1)?.kind).toBe("completed");
     for (const step of t.wire) {
       const owner = JSON.parse(step).findLast((m: { role: string }) => m.role === "user");

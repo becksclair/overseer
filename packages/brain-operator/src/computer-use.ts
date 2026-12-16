@@ -2909,8 +2909,9 @@ export class ObservationRun {
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
       let boundary: number | undefined;
+      // Deciding whether the work is finished compares the spoken names too.
       const dictatedName =
-        !reportOnly &&
+        (!reportOnly || correction === "complete") &&
         this.#names.includes("desktop_list_folder") &&
         [currentRequest(ctx), ...(desktop?.references ?? [])].some(
           (text) => text !== undefined && spokenPunctuation.test(text),
@@ -3107,12 +3108,13 @@ export class ObservationRun {
             if (index < 0) throw unavailable();
             boundary = index;
             const owner = messages[index];
+            // It stays the same on every step, so it has to hold on the first and the fortieth.
             const text =
-              "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
+              "Only the current request below authorizes work. Tasks before it are historical, including interrupted requests and failed calls. Do not retry them. Everything after it is your own work on this same request. The prior steps listed with the latest results are yours, in order. Continue from there. Do not start over or check again what they established, unless the owner asks or something changed. A dialog you opened or a name you entered there is yours to finish." +
               (this.#steps.canPair
-                ? ' Check prerequisites first. Batch independent reads. Finder folder {"folder":"root"}, direct subfolder {"child":"name"}. Report absence with [observed], never from incomplete or filtered checks.'
+                ? ' Before your first input, check prerequisites once. Batch independent reads. Finder folder {"folder":"root"}, direct subfolder {"child":"name"}. Report absence with [observed], never from incomplete or filtered checks.'
                 : this.#names.includes("desktop_list_folder")
-                  ? " Check prerequisites first. Batch independent reads. Report confirmed absence there with [observed], never from incomplete or filtered checks."
+                  ? " Before your first input, check prerequisites once. Batch independent reads. Report confirmed absence there with [observed], never from incomplete or filtered checks."
                   : "") +
               (references?.length
                 ? "\nUse these earlier caller words only to resolve references.\n" +
