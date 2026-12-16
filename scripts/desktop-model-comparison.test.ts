@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { compareDesktopModels, readTake, type Take } from "./desktop-model-comparison.ts";
 
 const privateText = "synthetic-private-marker";
-const deepseek = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+const deepseek = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const checkpoint = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 
 function take(arm: "terra" | "deepseek" = "terra", pair = 1) {
   const terra = arm === "terra";
@@ -55,7 +56,11 @@ function take(arm: "terra" | "deepseek" = "terra", pair = 1) {
       index,
       provider: terra ? "openai" : "fireworks",
       requested: { ...requested },
-      served: { ...requested, serviceTier: terra ? "priority" : "default" },
+      served: {
+        ...requested,
+        model: terra ? model : checkpoint,
+        serviceTier: terra ? "priority" : "default",
+      },
       status: "completed",
       durationMs: index * 100,
       firstTokenMs: 20,
@@ -205,6 +210,23 @@ test("a missing or substituted model, tier or effort never qualifies, even on a 
   const fw = take("deepseek");
   fw.requests[1]!.requested.model = "gpt-6.1-terra";
   expect(evaluate(take(), fw).priority.pairs).toBe(0);
+});
+
+test("1214 receipts preserve the returned checkpoint without inferring effort or accepting 1017", () => {
+  const fw = take("deepseek");
+  Object.assign(fw.requests[0]!.served, { reasoningEffort: null });
+  const run = evaluate(fw).runs[0]!;
+  expect(run.bucket).toBe("unconfirmed");
+  expect(run.requests[0]?.served.model).toBe(checkpoint);
+  Object.assign(fw.requests[0]!.served, {
+    model: "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+    reasoningEffort: "high",
+  });
+  const mismatch = evaluate(fw).runs[0]!;
+  expect(mismatch.bucket).toBe("response-mismatch");
+  expect(mismatch.requests[0]?.served.model).toBe(
+    "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+  );
 });
 
 test("partial receipts, duplicate indices and changed controls do not pool across repetitions", () => {

@@ -2,7 +2,8 @@
  * How a packaged desktop voice run (voice-desktop-harness.ts) ends, on time or early: what it may
  * spend, one stop with a deadline, and closing both provider sessions with proof that they closed.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join, sep } from "node:path";
 import { partnerWork, type PartnerLineReceipt } from "./desktop-partner-cues.ts";
 import {
   ledgerSpend,
@@ -51,7 +52,10 @@ export function readPartnerWork(path: string | undefined, joinedAtMs: number) {
   return partnerWork(events, joinedAtMs);
 }
 
-/** Necessary but not sufficient. The separate recording review checks actual speech and effects. */
+/**
+ * The older condition, kept beside the judged interruptions so that takes can be compared: by the
+ * transcript, each line fell while input was under way. It proves no cut-off and passes no run.
+ */
 export function interruptedBoth(
   lines: readonly Pick<PartnerLineReceipt, "label" | "interrupted" | "complete">[],
 ) {
@@ -161,7 +165,104 @@ export type StopReason =
   | "request-limit"
   | "cost-limit"
   | "usage-unreadable"
+  | "system-alert"
+  | "alert-monitor-unavailable"
   | "error";
+
+/** Stops that are a fault of the guest. They score nobody. */
+const INFRASTRUCTURE: Partial<Record<StopReason, string>> = {
+  "system-alert":
+    "Sky Box saw a system alert in this guest run; clear it and repeat the off-camera preflight",
+  "alert-monitor-unavailable":
+    "this run's folder could not be checked for a system alert, so whether there was one is unknown; start a new guest run",
+};
+export const isInfrastructure = (reason: StopReason | undefined) =>
+  reason !== undefined && reason in INFRASTRUCTURE;
+
+export const stopMessage = (reason: StopReason) =>
+  `The run was stopped: ${reason}${
+    isInfrastructure(reason) ? ` (infrastructure: ${INFRASTRUCTURE[reason]})` : ""
+  }`;
+
+/** Where Sky Box stages each run in the guest, in a folder named by the run's ID. */
+const GUEST_RUNS = "/Users/admin/sky-box";
+
+/**
+ * Says whether Sky Box has seen a system alert in this run. While it records, it leaves an empty
+ * file in the run's folder, and clears it in its own off-camera preflight. This only looks for the
+ * name: it never reads or removes the file.
+ *
+ * The ID is set by hand when the harness is started by hand, and a wrong one would watch a folder
+ * where no alert ever shows. So the harness must be started from inside the folder the ID names.
+ *
+ * Only a missing file in that same folder means there is no alert. If the folder cannot be searched,
+ * is gone or was replaced, the returned function throws.
+ */
+export function systemAlert(
+  env: Record<string, string | undefined>,
+  cwd: string,
+  root = GUEST_RUNS,
+): () => boolean {
+  const id = env.SKY_BOX_RUN_ID ?? "";
+  if (!/^[0-9a-f]{32}$/u.test(id))
+    throw new Error("SKY_BOX_RUN_ID is not a Sky Box run ID (32 lowercase hex digits)");
+  const run = join(root, id);
+  const identity = () => {
+    const { dev, ino } = lstatSync(run, { bigint: true });
+    return `${dev}:${ino}`;
+  };
+  const original = attempt(identity);
+  if (
+    original === undefined ||
+    attempt(() => realpathSync(run)) !== run ||
+    !`${cwd}${sep}`.startsWith(`${run}${sep}`)
+  )
+    throw new Error("Start the harness from inside this run's own folder in the Sky Box guest");
+  const marker = join(run, ".sky-box-system-alert");
+  return () => {
+    // False only if it is missing. Undefined if the look itself failed.
+    const found = attempt(() => lstatSync(marker, { throwIfNoEntry: false }) !== undefined);
+    // Checked after the look, so that a folder replaced just before it is noticed.
+    if (found === undefined || attempt(identity) !== original)
+      throw new Error("The harness cannot tell whether Sky Box saw a system alert in this run");
+    return found;
+  };
+}
+
+/**
+ * Stops the run when the alert shows, or when `present` throws because it cannot tell. `look` never
+ * throws. It also notes either in a run that is already stopping, whose first reason stays.
+ */
+export function watchAlert(present: () => boolean, stop: Pick<Stop, "request">, everyMs = 250) {
+  let seenAt: number | null = null;
+  let unavailableAt: number | null = null;
+  const look = () => {
+    if (seenAt !== null) return;
+    try {
+      if (!present()) return;
+    } catch {
+      unavailableAt ??= Date.now();
+      stop.request("alert-monitor-unavailable");
+      return;
+    }
+    seenAt = Date.now();
+    stop.request("system-alert");
+  };
+  const timer = setInterval(look, everyMs);
+  return {
+    look,
+    end: () => clearInterval(timer),
+    /** When this driver first saw it, which can be after it appeared. */
+    get seenAt() {
+      return seenAt;
+    },
+    /** When a look first failed. It says nothing about an alert. */
+    get unavailableAt() {
+      return unavailableAt;
+    },
+  };
+}
+
 type Step = { name: string; result: "ok" | "failed" | "timed-out" | "skipped"; ms: number };
 
 /**
@@ -177,7 +278,7 @@ export function stopControl(onDeadline: () => void, deadlineMs = STOP_MS) {
   let first: { reason: StopReason; at: number } | undefined;
   let signals = 0;
   const check = () => {
-    if (first) throw new Error(`The run was stopped: ${first.reason}`);
+    if (first) throw new Error(stopMessage(first.reason));
   };
   return {
     steps,
@@ -198,7 +299,7 @@ export function stopControl(onDeadline: () => void, deadlineMs = STOP_MS) {
       if (first) return;
       first = { reason, at: Date.now() };
       setTimeout(onDeadline, deadlineMs);
-      stopped.reject(new Error(`The run was stopped: ${reason}`));
+      stopped.reject(new Error(stopMessage(reason)));
     },
     /** Runs one step for at most `ms`. It never throws, so the steps after it always run. */
     async step(name: string, ms: number, work: () => Promise<unknown>): Promise<Step["result"]> {
@@ -304,8 +405,11 @@ export type Receipt = {
   /** When the app closed the channel as it hung up. The daemon then asks, on its own connection. */
   appClosedAt: number | null;
   closedAt: number | null;
+  /** Which connection the provider's answer came on: the page's channel or the daemon's. */
+  closedOn: "page" | "daemon" | null;
   /**
-   * `confirmed` only by the provider's own `session.closed` on that session's channel.
+   * `confirmed` only by the provider's own `session.closed`, on either of that session's
+   * connections.
    * `recording-complete` is less: the daemon was given a recording as long as the call.
    */
   state: "confirmed" | "recording-complete" | "unconfirmed" | "not-started";
@@ -323,7 +427,8 @@ export const receiptsOf = (
       const { sentAt = null, appClosedAt = null, closedAt = null, usage } = seen[name] ?? {};
       const state = closedAt !== null ? "confirmed" : started[name] ? "unconfirmed" : "not-started";
       const counted = usage ? usageNumbers(usage) : null;
-      const times = { sentAt, appClosedAt, closedAt };
+      const closedOn = closedAt === null ? null : ("page" as const);
+      const times = { sentAt, appClosedAt, closedAt, closedOn };
       return [name, { ...times, state, recordingMs: null, usage: counted }];
     }),
   ) as Record<Session, Receipt>;
@@ -334,6 +439,38 @@ export const unconfirmed = (receipts: Record<Session, Receipt>) =>
 
 /** How far the provider's recording may be from the call's length and still be all of it. */
 const RECORDING_SLACK_MS = 3_000;
+
+/**
+ * Adds what the daemon heard. When the app hangs up it closes Kate's channel first, so the provider
+ * can only answer on the daemon's connection. The line names no session, so it counts only when the
+ * run had one session of hers and one such answer. `at` is when each line was read.
+ */
+export function withDaemonClose(
+  receipt: Receipt,
+  sessions: number,
+  at: readonly number[],
+): Receipt {
+  if (receipt.state === "confirmed" || receipt.state === "not-started") return receipt;
+  if (sessions !== 1 || at.length !== 1) return receipt;
+  return { ...receipt, closedAt: at[0]!, closedOn: "daemon", state: "confirmed" };
+}
+
+/** How long the daemon listens for the provider's answer after it asks for the close, and a margin. */
+const DAEMON_ANSWER_MS = 6_000;
+
+/**
+ * Gives the daemon that long, from when the app hung up, before it is stopped. A recording can be
+ * ready sooner. `canWait` is the run's own limit, which this never extends.
+ */
+export async function awaitDaemonAnswer(
+  receipt: Receipt,
+  heard: () => boolean,
+  canWait: () => boolean,
+) {
+  if (receipt.state !== "unconfirmed" && receipt.state !== "recording-complete") return;
+  const until = (receipt.appClosedAt ?? Date.now()) + DAEMON_ANSWER_MS;
+  while (!heard() && canWait() && Date.now() < until) await Bun.sleep(100);
+}
 
 /** Adds what the provider's recording says. The daemon asks for it only after it has hung up. */
 export function withRecording(

@@ -17,7 +17,7 @@ const aimed = (at: { x?: number; y?: number; element?: number }) =>
     : at.x === undefined && at.y === undefined;
 const aimMessage = { message: "Give either x and y, or element." };
 
-/** `desktop_element` operations, as sky-cua names them. */
+/** `desktop_element` operations, as sky-cua names them. `select_text` has its own native route. */
 export const elementOperations = {
   focus: "focus_element",
   activate: "activate_element",
@@ -36,6 +36,8 @@ const optionalText = (max: number) =>
     .max(max)
     .nullish()
     .transform((value) => (value?.trim() ? value : undefined));
+
+const textUnits = z.int().min(0).max(1_000_000).nullish();
 
 const bundleId = z
   .string()
@@ -139,18 +141,36 @@ const schemas = {
   }),
   desktop_type_text: z.strictObject({ observation, text: z.string().min(1).max(4000) }),
   desktop_set_value: z.strictObject({ observation, element, value: z.string().max(20_000) }),
-  desktop_element: z.strictObject({
-    observation,
-    element,
-    repeat_for,
-    operation: z.enum(Object.keys(elementOperations) as [keyof typeof elementOperations]),
-    action: z
-      .string()
-      .min(1)
-      .max(100)
-      .optional()
-      .describe('For "perform": a name from the element\'s actions.'),
-  }),
+  desktop_element: z
+    .strictObject({
+      observation,
+      element,
+      repeat_for,
+      operation: z.enum([
+        ...(Object.keys(elementOperations) as [keyof typeof elementOperations]),
+        "select_text",
+      ]),
+      action: z
+        .string()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('For "perform": a name from the element\'s actions.'),
+      offset: textUnits.describe(
+        'For "select_text" only: where the selection starts in the element\'s full value, from 0. ' +
+          "Count UTF-16 code units, as in JavaScript strings, so most emoji count as 2.",
+      ),
+      length: textUnits.describe(
+        'For "select_text" only: how many UTF-16 code units to select. 0 places the insertion point.',
+      ),
+    })
+    .refine(
+      ({ operation, offset, length }) =>
+        operation === "select_text"
+          ? typeof offset === "number" && typeof length === "number"
+          : (offset ?? length ?? undefined) === undefined,
+      { message: "Give offset and length together, only for select_text." },
+    ),
 };
 
 export type SkyDesktopToolName = keyof typeof schemas;
@@ -159,7 +179,7 @@ export type SkyDesktopArguments<Name extends SkyDesktopToolName> = z.infer<(type
 const descriptions: Record<SkyDesktopToolName, string> = {
   desktop_list_windows:
     "List the open windows of this Mac with their pid and window_id, front to back. " +
-    "When next is present, more follow. The order can change between calls.",
+    "Omit app to find a page or document by title across apps. When next is present, more follow. The order can change between calls.",
   desktop_observe:
     "Select one window and see it: an image, its labelled elements and an observation id. Choose " +
     "by pid and window_id, or by app. With no choice, observes the selected window again, or the " +
@@ -186,7 +206,9 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "Replace the value of an element whose actions include set_value. Prefer it to typing.",
   desktop_element:
     "Operate a labelled control through Accessibility, as its actions list allows. Prefer it to " +
-    "clicking when the element offers the operation.",
+    "clicking when the element offers the operation. select_text selects part of the text in a " +
+    "field that is focused and lists that action, and changes no text. For report.txt, offset 0 and " +
+    "length 6 select the name without its extension. Typing then replaces only the selection.",
 };
 
 export const skyDesktopTools = (Object.keys(schemas) as SkyDesktopToolName[]).map((name) => ({

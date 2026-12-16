@@ -1,5 +1,6 @@
 import {
   computerUseControlSchema,
+  computerUseStateSchema,
   desktopSpeechSchema,
   type ComputerUseControl,
   type DesktopSpeech,
@@ -71,4 +72,18 @@ export function validateClientDesktopSpeechMessage(
   if (!parsed.success || !matchesIdentity(parsed.data, identity))
     return { ok: false, reason: "speech edge is stale" };
   return { ok: true, payload: parsed.data };
+}
+
+export function resolveBubbleCompactFromControlMessage(
+  message: unknown,
+  context: {
+    platform: NodeJS.Platform;
+    ownedDesktop: boolean;
+    identity: MainControlIdentity | undefined;
+  },
+): boolean | undefined {
+  if (context.platform !== "darwin" || !context.ownedDesktop) return undefined;
+  const parsed = computerUseStateSchema.safeParse(message);
+  if (!parsed.success || !matchesIdentity(parsed.data, context.identity)) return undefined;
+  return parsed.data.enabled && parsed.data.available;
 }

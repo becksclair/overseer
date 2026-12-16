@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRouteReason } from "@overseer/provider-openai";
+import type { SkyCause } from "./sky-desktop-native.ts";
 
 const kinds = [
   "route",
@@ -35,6 +36,7 @@ const kinds = [
 const statuses = [
   "start",
   "ok",
+  "historical",
   "failed",
   "cancelled",
   "verified",
@@ -66,7 +68,7 @@ const operations = new Set(
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
-   press paste hotkey press_key type_text element draw launch_app list_folder find_entries entry_metadata move_file rename_file`.split(
+   press paste hotkey press_key type_text element draw launch_app list_folder find_entries entry_metadata claim_revealed_file move_file rename_file`.split(
     /\s+/,
   ),
 );
@@ -103,8 +105,26 @@ const refusals = new Set(
    ComputerUseInactive ServiceUnavailable InvalidRequest SKY_CUA_INVALID_REQUEST
    SKY_CUA_INVALID_CONTEXT SKY_CUA_INVALID_ARGUMENT SKY_CUA_TARGET_UNAVAILABLE
    SKY_CUA_DUPLICATE_ACTIVE_TURN SKY_CUA_TURN_CANCELLED SKY_CUA_DEADLINE_EXCEEDED
-   StaleEntry DestinationExists DuplicateAction SpeechChanged FileUnavailable FileLimit
+   StaleEntry DestinationExists DuplicateAction SpeechChanged FileUnavailable DownloadUnavailable FileLimit
    UncertainChange PriorStepIncomplete ReadLimit`.split(/\s+/u),
+);
+/** The adapter's own names for why the service sent nothing. Never the service's text. */
+const causes = new Set<string>(
+  Object.keys({
+    covered: true,
+    path: true,
+    dialog: true,
+    front: true,
+    page: true,
+    element: true,
+    protected: true,
+    modifier: true,
+    shortcut: true,
+    selection: true,
+    focus: true,
+    range: true,
+    occupied: true,
+  } satisfies Record<SkyCause, true>),
 );
 const metrics = [
   "durationMs",
@@ -122,6 +142,8 @@ export type DesktopEvent = {
   stepId?: string;
   operation?: string;
   refusal?: string;
+  /** Kept only beside the refusal of a blocked native step. */
+  cause?: string;
 } & Partial<Record<(typeof metrics)[number], number>>;
 
 export const desktopTraceLimit = 1024 * 1024;
@@ -153,6 +175,8 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
     refusals.has(event.refusal)
   )
     safe.refusal = event.refusal;
+  if (safe.kind === "capture" && safe.refusal && event.cause && causes.has(event.cause))
+    safe.cause = event.cause;
   for (const key of ["id", "stepId"] as const) {
     const id = event[key];
     if (typeof id === "string" && id.length > 0 && id.length <= 256)

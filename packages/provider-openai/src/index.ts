@@ -196,6 +196,9 @@ export type DesktopRouteReason =
 type SessionIds = Pick<LiveTurn, "voiceSessionId" | "providerSessionId">;
 type DesktopPhase = "start" | "resume" | "cancel" | "replace";
 
+/** A step the host is about to start on the Mac. An action may send input or change a file. */
+export type DesktopStep = "read" | "action";
+
 export type VisualQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -205,6 +208,10 @@ export type VisualQuestion = {
   desktopMode?: DesktopMode;
   /** Earlier scoped caller instructions and corrections, for reference only. Never replay as work. */
   desktopReferences?: readonly string[];
+  /** Previous host receipt for an explicit correction. No file identity or authority. */
+  desktopPriorChange?: { moves: number; renames: number };
+  /** Desktop actions only. Called synchronously before each step starts, even if it then fails. */
+  onDesktopStep?: (step: DesktopStep) => void;
   androidScreen?: AndroidScreenOffer;
   delegationId?: string;
   snapshotId?: string;
@@ -213,6 +220,7 @@ export type VisualQuestion = {
 
 const DEFAULT_TIMING = {
   startupMs: 8_000,
+  closeDrainMs: 5_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
   desktopClarificationMs: 120_000,
   /** After successful headers, give an abandoned JSON answer time to identify the session to close. */
@@ -304,6 +312,8 @@ export type LiveGatewayOptions = {
     pausedSeconds?: number;
     contextRatio?: number;
   }) => void;
+  /** Confirmed by the provider, never inferred from local teardown. */
+  onProviderClosed?: () => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
   onContextCompacted?: (compaction: {
     voiceSessionId: string;
@@ -368,6 +378,8 @@ type VisualTurnState = {
   connectionEpoch?: number;
   desktopMode?: DesktopMode;
   desktopAction: boolean;
+  /** Steps this request has started. Undefined is unknown, and an action is permanent. */
+  desktopSteps?: DesktopStep;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
   /** Scoped changes awaiting a value or overtaken before dispatch. Resume discards them. */
@@ -423,8 +435,13 @@ type ActiveCall = {
   /** Speech outlived the hold. Keep no task, transcript or delegation alive for the notice. */
   expiredNotice?: DesktopSpeech;
   desktopWork?: VisualTurnState;
-  /** Only caller text goes to the turn judge. A delivered result is for adjacent status only. */
-  desktopRequest?: { text: string; connectionEpoch?: number; result?: DesktopReport };
+  /** Only caller text and correction eligibility go to the judge, never report data. */
+  desktopRequest?: {
+    text: string;
+    connectionEpoch?: number;
+    priorChange?: VisualQuestion["desktopPriorChange"];
+    result?: DesktopReport;
+  };
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -516,6 +533,7 @@ const VISUAL_CLEARED_NOTE = "The screen capture was cleared and is no longer act
 // Releasing a native delegation requires audible commentary. Never give Live a
 // bookkeeping instruction that it could paraphrase to the caller.
 const DESKTOP_RETIRED = "Mm.";
+const DESKTOP_LISTENING = /^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+)[.!…]*$/iu;
 const DESKTOP_EXPIRED = "I stopped the paused Mac task when the clarification timed out.";
 const DESKTOP_PENDING =
   "The Mac operator is handling this request. A natural acknowledgment is fine, then wait quietly. Only operator updates for this request establish progress, a blocker or an outcome. Never infer one from silence or earlier work.";
@@ -697,42 +715,99 @@ const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
 function isDesktopAction(intent: TurnIntent): boolean {
-  return intent === "desktop" || intent === "desktop_followup";
+  return intent === "desktop" || intent === "desktop_followup" || intent === "desktop_correction";
 }
 
 /** What the host established about a Mac report. The wording stays here. */
 const DESKTOP_HOST_LABELS = {
   observed:
-    "Describe only the requested visible facts. Omit unrelated details and do not claim a change.",
+    "Describe only the requested observations. Keep names and counts exact. Omit unrelated details and do not claim a change.",
   verified:
     "The host confirmed a specific effect. Don't infer earlier changes, what stayed untouched or completion of other steps.",
-  partial: "The host confirmed only part of the request.",
+  partial: "Separate confirmed facts from unfinished or unverified steps.",
   uncertain: "The host did not confirm the outcome.",
 } as const;
 export type DesktopHostScope = keyof typeof DESKTOP_HOST_LABELS;
 export type DesktopHostLabel =
   | DesktopHostScope
-  | Readonly<{ scope: DesktopHostScope; moves: number; renames: number }>;
+  | Readonly<{
+      scope: DesktopHostScope;
+      moves: number;
+      renames: number;
+      blockedInput?: "drag" | "input";
+    }>;
 
 function changeCount(n: number, noun: string) {
   return Number.isSafeInteger(n) && n > 0 ? `${n} ${noun}${n === 1 ? "" : "s"}` : undefined;
 }
 
+function fileChanges(label?: DesktopHostLabel | VisualQuestion["desktopPriorChange"]) {
+  if (typeof label !== "object") return "";
+  return [changeCount(label.moves, "file move"), changeCount(label.renames, "rename")]
+    .filter(Boolean)
+    .join(" and ");
+}
+
+function completedFileChange(call: ActiveCall, speech: DesktopSpeech) {
+  const request = call.desktopRequest;
+  if (
+    call.desktopWork ||
+    speech.mode !== "on" ||
+    request?.connectionEpoch !== speech.connectionEpoch
+  )
+    return;
+  const label = request?.result?.hostLabel;
+  if (typeof label !== "object" || label.scope !== "verified") return;
+  const { moves, renames } = label;
+  if ([moves, renames].every((n) => Number.isSafeInteger(n) && n >= 0) && (moves || renames))
+    return { moves, renames };
+}
+
+function priorReceipt(change: NonNullable<VisualQuestion["desktopPriorChange"]>) {
+  return `The earlier request verified ${fileChanges(change)}. This doesn't establish the current location or the correction's outcome.`;
+}
+
+function hostScope(label: DesktopHostLabel) {
+  return typeof label === "object" ? label.scope : label;
+}
+
+// Stop retires all report text. Only the host's own receipts can establish
+// what already happened, including a readback that arrived during speech.
+function desktopStop(work: VisualTurnState, currentOwner: boolean) {
+  const changes = fileChanges(work.pendingHostLabel) || fileChanges(work.progress?.hostLabel);
+  const verified = [work.pendingHostLabel, work.progress?.hostLabel].some(
+    (label) => label && hostScope(label) === "verified",
+  );
+  if (!changes && !verified && currentOwner && work.desktopSteps === "read")
+    return "I stopped further Mac work. Only checks had started for this request, so I stopped before sending any input or changing a file. Say that briefly. It's true of this request only. Don't describe what earlier requests changed or say this one was completed.";
+  const checked = changes
+    ? `The Mac already verified ${changes} for this request. Mention that briefly.`
+    : verified
+      ? "The Mac already confirmed a change for this request."
+      : "Don't guess whether anything changed.";
+  return `I stopped further Mac work. ${checked} Don't assume Stop prevented or undid a step already in flight, or that the whole request succeeded.`;
+}
+
 // File receipts describe operations at readback time. A later listing alone
 // cannot tell Live whether this request placed a file there or just found it.
 function desktopHostFacts(label: DesktopHostLabel) {
-  const scope = typeof label === "string" ? label : label.scope;
-  const intro = `Host label: ${scope}.`;
-  if (typeof label === "string") return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
-  const changes = [changeCount(label.moves, "file move"), changeCount(label.renames, "rename")]
-    .filter(Boolean)
-    .join(" and ");
+  const scope = hostScope(label);
+  const refusal = typeof label === "object" && label.blockedInput;
+  const intro =
+    `Host label: ${scope}. Include any reported blocker.` +
+    (refusal
+      ? ` The Mac refused the ${refusal === "drag" ? "drag" : "input"}. It was not sent. State this specific blocker even if the report gives a different explanation.`
+      : "") +
+    (scope === "verified"
+      ? ""
+      : " A refused input alone says nothing about window visibility. For exports, distinguish a preview or download from delivery to the requested destination.");
+  const changes = fileChanges(label);
   if (!changes) return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
   const limit =
     scope === "verified"
       ? "Do not infer completion of other steps."
-      : "Other outcomes remain unconfirmed. Mention any reported obstacle.";
-  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer what stayed untouched. ${limit}`;
+      : "Other outcomes remain unconfirmed.";
+  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer earlier changes or what stayed untouched. Omit blanket reassurances about other files, even if the report includes them. ${limit}`;
 }
 
 /** A Mac report as it is kept for status, whole. */
@@ -831,6 +906,7 @@ export class OpenAiLiveGateway {
   private readonly creating = new Map<string, AbortController>();
 
   private shutdownGeneration = 0;
+  private readonly closeDrains = new Map<Socket, Timer>();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -1137,14 +1213,15 @@ export class OpenAiLiveGateway {
           for (const { delegationId, note, kind } of call.untold.splice(0))
             this.tell(call, delegationId, note, kind);
         },
-        message: (event) => {
+        message: (event, socket) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
           if (detached) {
             call.ordinary?.lostSideband();
-            if (this.desktopMode(call)) return;
+            if (call.closed || this.desktopMode(call)) return;
           }
           this.handleMessage(
             call,
+            socket,
             typeof event?.data === "string" ? event.data : String(event?.data ?? event),
           );
         },
@@ -1171,7 +1248,7 @@ export class OpenAiLiveGateway {
     providerSessionId: string,
     handlers: {
       open(socket: Socket): void;
-      message?(event: any): void;
+      message?(event: any, socket: Socket): void;
       close?(socket: Socket): void;
     },
     signal: AbortSignal,
@@ -1185,14 +1262,17 @@ export class OpenAiLiveGateway {
           state = "closed";
           signal.removeEventListener("abort", aborted);
           reject(error instanceof Error ? error : new Error("sideband unavailable"));
-        } else if (state === "open") this.opts.onError?.(error);
+        } else if (state === "open") {
+          if (socket && this.finishCloseDrain(socket)) return;
+          this.opts.onError?.(error);
+        }
       };
       const aborted = () => {
         failed(signal.reason);
         socket?.close();
       };
       const message = (event: any) => {
-        if (state === "open") handlers.message?.(event);
+        if (state === "open" && socket) handlers.message?.(event, socket);
       };
       signal.addEventListener("abort", aborted, { once: true });
       const factory = this.opts.socketFactory ?? defaultSocketFactory;
@@ -1216,7 +1296,10 @@ export class OpenAiLiveGateway {
           };
           const close = () => {
             if (state === "opening") failed(new Error("sideband unavailable"));
-            else if (state === "open") handlers.close?.(created);
+            else if (state === "open") {
+              this.finishCloseDrain(created, true);
+              handlers.close?.(created);
+            }
           };
           if (created.on) {
             created.on("open", open);
@@ -1268,13 +1351,46 @@ export class OpenAiLiveGateway {
     }, delay);
   }
 
-  private handleMessage(call: ActiveCall, raw: string): void {
-    if (call.closed) return;
+  private finishCloseDrain(socket: Socket, disconnected = false): boolean {
+    const timer = this.closeDrains.get(socket);
+    if (!timer) return false;
+    this.closeDrains.delete(socket);
+    clearTimeout(timer);
+    if (!disconnected) socket.close();
+    return true;
+  }
+
+  private handleMessage(call: ActiveCall, socket: Socket, raw: string): void {
+    if (call.providerEnded || (call.closed && !this.closeDrains.has(socket))) return;
     let event: Record<string, any>;
     try {
       event = JSON.parse(raw) as Record<string, any>;
     } catch {
       call.ordinary?.discard();
+      return;
+    }
+    if (!event || typeof event !== "object") return;
+    if (event.type === "session.closed") {
+      if (!call.closed && socket !== call.socket) return;
+      if (
+        [event.session_id, event.session?.id].some(
+          (id) => id !== undefined && id !== call.providerSessionId,
+        )
+      )
+        return;
+      if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
+      call.providerEnded = true;
+      call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
+      if (call.closed) this.finishCloseDrain(socket);
+      else this.closeCall(call.voiceSessionId);
+      if (event.usage) this.usage(call, event);
+      if (!event.error) this.opts.onProviderClosed?.();
+      return;
+    }
+    // Local authority is gone. Never route a late transcript, usage tick or
+    // delegation, even if a new call has already reused the logical session.
+    if (call.closed) {
+      if (event.type === "error") this.finishCloseDrain(socket);
       return;
     }
     if (typeof event.event_id === "string") {
@@ -1294,11 +1410,7 @@ export class OpenAiLiveGateway {
     else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
-    else if (event.type === "session.closed") {
-      call.providerEnded = true;
-      if (event.usage) this.usage(call, event);
-      this.closeCall(call.voiceSessionId);
-    } else if (event.type === "error")
+    else if (event.type === "error")
       this.opts.onError?.(
         new Error(`Live session error: ${event.error?.message ?? event.error?.code ?? "unknown"}`),
       );
@@ -1316,7 +1428,7 @@ export class OpenAiLiveGateway {
       ...(typeof paused_seconds === "number" ? { pausedSeconds: paused_seconds } : {}),
       ...(call.meter.ratio !== undefined ? { contextRatio: call.meter.ratio } : {}),
     });
-    if (!compaction) return;
+    if (!compaction || call.closed || call.providerEnded) return;
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
@@ -1921,6 +2033,7 @@ export class OpenAiLiveGateway {
             desktopActive: !!call.desktopWork,
             desktopHeld: !!call.desktopWork?.detailTimer,
             desktopReference: !!prior,
+            ...(completedFileChange(call, desktop) && { desktopFileVerified: true }),
           }
         : {}),
     };
@@ -1957,6 +2070,8 @@ export class OpenAiLiveGateway {
     report: DesktopReport,
     delegationId?: string,
   ): boolean {
+    const prior = call.desktopRequest?.priorChange;
+    if (prior && !fileChanges(report.hostLabel)) label += ` ${priorReceipt(prior)}`;
     const contents = desktopAppends(label, report, call.appends + 1, appendCapacity(call));
     const spoken = contents.pop()!;
     return (
@@ -2020,20 +2135,25 @@ export class OpenAiLiveGateway {
         request.connectionEpoch === speech.connectionEpoch
       )
         return {
-          label: "There's no active Mac task. Last report for this request only.",
+          label:
+            "There's no active Mac task. Last report for this request only. No fresh check. Lead with the reported facts.",
           report: request.result,
         };
-      return "There's no active Mac task. Only rely on a verified report you already received for this same request. Do not guess which steps remain.";
+      return "There's no active Mac task. Don't reuse earlier reports or infer success or failure. Do not guess which steps remain.";
     }
     // Releasing the speech hold can deliver a final answer. Don't talk over it.
     if (call.desktopWork !== work) return;
     const state =
       work.detailTimer && !work.detailQuestion ? "The Mac task is paused for clarification. " : "";
+    if (work.pendingSummary !== undefined)
+      return `${state}A Mac report is pending. Don't repeat earlier progress or infer the outcome.`;
     if (work.progress)
       return {
-        label: `${state}This task's latest verified progress. The task is still open.`,
+        label: `${state}This task's latest update. The task is still open. Give the update directly.`,
         report: work.progress,
       };
+    if (call.desktopRequest?.priorChange)
+      return `${state}The correction is still open. ${priorReceipt(call.desktopRequest.priorChange)}`;
     return `${state}The Mac task is still open. There is no verified progress to report for the current state. Do not assume earlier observations still hold or infer a blocker or outcome.`;
   }
 
@@ -2078,6 +2198,10 @@ export class OpenAiLiveGateway {
           previous === "cancel"
         ) {
           speech.judgment?.verdict.resolve("cancel");
+          if (previous === "cancel" && work?.turnId === workId && speech === call.desktopSpeech) {
+            this.routeScreenIntent(call, request.turn, "cancel", delegationId, folded);
+            return;
+          }
           if (speech === call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
           this.desktopReply(
             call,
@@ -2114,7 +2238,7 @@ export class OpenAiLiveGateway {
         speech === call.desktopSpeech &&
         this.currentDesktopOwner(call, speech) &&
         (call.desktopWork || call.desktopRequest) &&
-        /^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+)[.!…]*$/iu.test(text)
+        DESKTOP_LISTENING.test(text)
       ) {
         this.routeScreenIntent(call, request.turn, "desktop_comment", delegationId, folded);
         return;
@@ -2438,21 +2562,42 @@ export class OpenAiLiveGateway {
         this.promoteNonVisualTurn(call, turn);
         return false;
       }
-      if (!current || changed || stop) {
+      if (!current || changed) {
         if (current) this.endDesktopSpeech(call, "cancel");
-        return reply(!current || changed ? "stale" : "stop");
+        return reply("stale");
+      }
+      if (stop) {
+        const note = work?.desktopAction
+          ? desktopStop(work, this.currentDesktopOwner(call, work))
+          : undefined;
+        // Without a separate Stop handoff, let the acknowledgment itself
+        // close the original ID instead of preceding it with a second sound.
+        if (note && work && !delegationId) {
+          delegationId = work.delegationIds.values().next().value;
+          if (delegationId) work.delegationIds.delete(delegationId);
+        }
+        this.endDesktopSpeech(call, "cancel");
+        const announce =
+          !call.standby && !call.desktopSpeech && this.currentDesktopOwner(call, speech);
+        return reply("stop", announce ? note : undefined);
       }
       const effect = action || intent === "resume";
       if (effect && speech.mode !== "on") {
         this.endDesktopSpeech(call, "cancel");
         return reply("disabled", "Computer Use is off. Ask her to turn it on to operate her Mac.");
       }
-      // Only a dependent operation may carry caller words across a replacement.
+      // Recheck the grant and receipt at dispatch. Finished work cannot resume.
+      const priorChange =
+        intent === "desktop_correction" && desktopContext
+          ? completedFileChange(call, speech)
+          : undefined;
       const references =
-        intent === "desktop_followup" && work ? this.desktopReferences(call) : undefined;
+        priorChange || (intent === "desktop_followup" && work)
+          ? this.desktopReferences(call)
+          : undefined;
       if (
         (effect && !this.opts.onDesktopRequest) ||
-        (intent === "desktop_followup" && !references) ||
+        ((intent === "desktop_followup" || intent === "desktop_correction") && !references) ||
         (intent === "resume" && !work?.detailTimer) ||
         intent === "desktop_incomplete" ||
         intent === "desktop_unclear" ||
@@ -2475,7 +2620,11 @@ export class OpenAiLiveGateway {
       if (intent === "visual" || action) {
         this.endDesktopSpeech(call, "replace");
         if (action)
-          call.desktopRequest = { text: turn.text, connectionEpoch: speech.connectionEpoch };
+          call.desktopRequest = {
+            text: turn.text,
+            connectionEpoch: speech.connectionEpoch,
+            priorChange,
+          };
         this.claimVisualTurn(
           call,
           turn,
@@ -2494,8 +2643,10 @@ export class OpenAiLiveGateway {
         intent === "desktop_comment" ||
         (intent === "none" && work)
       ) {
-        // Drop the prior report before resume can release a fresh held final.
-        if (call.desktopRequest && (intent !== "status" || !desktopContext))
+        // A listening sound keeps the last report available for adjacent
+        // status. Drop it before any other turn can release a fresh final.
+        const listening = intent === "desktop_comment" && DESKTOP_LISTENING.test(turn.text);
+        if (call.desktopRequest && (!desktopContext || (intent !== "status" && !listening)))
           call.desktopRequest.result = undefined;
         if (intent === "resume" && work) {
           work.pendingCorrections = undefined;
@@ -2638,16 +2789,21 @@ export class OpenAiLiveGateway {
     const failVisualTurn = () => {
       if (state.answered || state.cleared || state.failed) return;
       if (call.desktopWork === state) {
+        // A handler can reject while the caller is speaking, even after
+        // supplying a held final. Use the same revocable delivery path.
+        if (state.pendingSummary !== undefined) return;
         call.desktopRequest = undefined;
-        if (
-          this.sendVisualAnswer(call, state, "I couldn't verify the outcome of that Mac request.")
-        )
-          return;
-        // A failure cannot speak over an interruption or follow a revoked grant.
-        if (state.cleared) return;
-        call.desktopWork = undefined;
-        if (state.detailTimer && !call.desktopSpeech)
-          this.desktopPhase(call, "cancel", state.turnId);
+        const label = state.progress?.hostLabel;
+        this.deliverVisualAnswer({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          turnId,
+          summary: fileChanges(label)
+            ? "I couldn't verify the rest of that Mac request."
+            : "I couldn't verify the outcome of that Mac request.",
+          hostLabel: typeof label === "object" ? { ...label, scope: "uncertain" } : "uncertain",
+        });
+        return;
       }
       state.failed = true;
       turn.androidScreen?.finish();
@@ -2680,6 +2836,18 @@ export class OpenAiLiveGateway {
           trigger: route === "desktop" ? "voice" : route,
           ...(desktopMode ? { desktopMode } : {}),
           ...(state.references ? { desktopReferences: state.references } : {}),
+          ...(state.references &&
+            call.desktopRequest?.priorChange && {
+              desktopPriorChange: { ...call.desktopRequest.priorChange },
+            }),
+          ...(state.desktopAction && {
+            onDesktopStep: (step: DesktopStep) => {
+              // Never drop an action, even from a request that just lost its owner.
+              if (step === "action") state.desktopSteps = step;
+              else if (call.desktopWork === state && this.currentDesktopOwner(call, state))
+                state.desktopSteps ??= step;
+            },
+          }),
           ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
           ...(armedCapture?.snapshotId ? { snapshotId: armedCapture.snapshotId } : {}),
           ...(connectionEpoch !== undefined ? { connectionEpoch } : {}),
@@ -3560,14 +3728,20 @@ export class OpenAiLiveGateway {
     const socket = call.socket;
     call.socket = undefined;
     call.connected = false;
-    if (!call.providerEnded) {
+    if (call.providerEnded) socket?.close();
+    else {
       try {
+        if (socket) {
+          const timer = setTimeout(() => this.finishCloseDrain(socket), this.timing.closeDrainMs);
+          timer.unref?.();
+          this.closeDrains.set(socket, timer);
+        }
         sendProviderHangup(socket);
       } catch {
+        if (socket) this.finishCloseDrain(socket);
         this.queueProviderHangup(voiceSessionId, call.providerSessionId);
       }
     }
-    if (socket) setTimeout(() => socket.close(), 500).unref?.();
     if (this.opts.recordCalls) void this.fetchRecording(call);
   }
 
@@ -3603,6 +3777,7 @@ export class OpenAiLiveGateway {
     const queued = [...this.pendingHangups.values()];
     for (const call of this.calls.values()) call.ordinary = undefined;
     for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
+    for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
   }

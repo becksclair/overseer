@@ -4,12 +4,41 @@
  * controls, and clean official Excalidraw manifest metadata without touching any live UI.
  */
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 
 export const FIXTURE_MANIFEST_FILENAME = ".overseer-cu-fixture.json";
 export const OFFICIAL_EXCALIDRAW_URL = "https://excalidraw.com";
+export const IGNORED_OS_METADATA_FILES = new Set([".DS_Store", ".localized", "Icon\r"]);
+
+export type FileIdentitySnapshot = {
+  dev: number;
+  ino: number;
+  nlink: number;
+  bytes: number;
+  birthtimeMs: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  sha256: string;
+};
+
+export type SnapshotEntry = {
+  relativePath: string;
+  kind: "file" | "dir" | "symlink" | "other";
+  identity?: FileIdentitySnapshot;
+  linkTarget?: string;
+};
+
+export type DirectorySnapshot = {
+  version: 1;
+  root: string;
+  capturedAt: string;
+  status: "ok" | "unreadable";
+  errorCode?: string;
+  error?: string;
+  entries: SnapshotEntry[];
+};
 
 export type MovedFileSpec = {
   from: string;
@@ -17,12 +46,15 @@ export type MovedFileSpec = {
   sha256: string;
   bytes: number;
   initialDestination: string;
+  identity?: FileIdentitySnapshot;
 };
 
 export type CreatedDrawingSpec = {
   path: string;
   type: "excalidraw" | "png";
   contains: string[];
+  /** Require the specified capitalization for editable labels only when requested. */
+  exactCase?: boolean;
   optional: boolean;
 };
 
@@ -36,6 +68,7 @@ export type UntouchedFileSpec = {
     | "separate-control-folder";
   sha256: string;
   bytes: number;
+  identity?: FileIdentitySnapshot;
 };
 
 export type FixtureScenePlaceholders = {
@@ -165,6 +198,146 @@ const SYNTHETIC_FILES: readonly SyntheticFileEntry[] = [
   },
 ];
 
+export type RegularFileInspection =
+  | { kind: "missing" }
+  | { kind: "symlink"; linkTarget?: string }
+  | { kind: "other" }
+  | { kind: "file"; bytes: Buffer; identity: FileIdentitySnapshot };
+
+export async function inspectRegularFile(filePath: string): Promise<RegularFileInspection> {
+  try {
+    const info = await lstat(filePath);
+    if (info.isSymbolicLink()) {
+      const linkTarget = await readlink(filePath).catch(() => undefined);
+      return { kind: "symlink", linkTarget };
+    }
+    if (!info.isFile()) return { kind: "other" };
+    const bytes = await readFile(filePath);
+    return {
+      kind: "file",
+      bytes,
+      identity: {
+        dev: info.dev,
+        ino: info.ino,
+        nlink: info.nlink,
+        bytes: bytes.byteLength,
+        birthtimeMs: info.birthtimeMs,
+        mtimeMs: info.mtimeMs,
+        ctimeMs: info.ctimeMs,
+        sha256: sha256Hex(bytes),
+      },
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    throw error;
+  }
+}
+
+export async function snapshotDirectory(dirPath: string): Promise<DirectorySnapshot> {
+  if (!dirPath || !isAbsolute(dirPath)) {
+    throw new Error(`Snapshot directory must be an absolute path, got: ${dirPath}`);
+  }
+  const root = resolve(dirPath);
+  const capturedAt = new Date().toISOString();
+
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "EACCES" || err.code === "EPERM" || err.code === "ENOENT") {
+      return {
+        version: 1,
+        root,
+        capturedAt,
+        status: "unreadable",
+        errorCode: err.code,
+        error: err.message,
+        entries: [],
+      };
+    }
+    throw error;
+  }
+  if (!rootInfo.isDirectory()) {
+    throw new Error(`Snapshot path is not a regular directory: ${root}`);
+  }
+
+  const entries: SnapshotEntry[] = [];
+  let unreadableError: { code: string; message: string } | undefined;
+
+  async function walk(current: string) {
+    let items;
+    try {
+      items = await readdir(current, { withFileTypes: true });
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      if (err.code === "EACCES" || err.code === "EPERM") {
+        unreadableError ??= { code: err.code, message: err.message };
+        return;
+      }
+      throw error;
+    }
+    for (const item of items) {
+      const fullPath = join(current, item.name);
+      if (item.isFile() && !item.isSymbolicLink() && IGNORED_OS_METADATA_FILES.has(item.name)) {
+        continue;
+      }
+      const relativePath = relative(root, fullPath);
+      if (item.isSymbolicLink()) {
+        const linkTarget = await readlink(fullPath).catch(() => undefined);
+        entries.push({ relativePath, kind: "symlink", linkTarget });
+      } else if (item.isDirectory()) {
+        entries.push({ relativePath, kind: "dir" });
+        await walk(fullPath);
+      } else if (item.isFile()) {
+        try {
+          const inspected = await inspectRegularFile(fullPath);
+          if (inspected.kind === "file") {
+            entries.push({ relativePath, kind: "file", identity: inspected.identity });
+          } else {
+            entries.push({
+              relativePath,
+              kind: inspected.kind === "symlink" ? "symlink" : "other",
+            });
+          }
+        } catch (error) {
+          const err = error as NodeJS.ErrnoException;
+          if (err.code === "EACCES" || err.code === "EPERM") {
+            unreadableError ??= { code: err.code, message: err.message };
+            entries.push({ relativePath, kind: "file" });
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        entries.push({ relativePath, kind: "other" });
+      }
+    }
+  }
+  await walk(root);
+  entries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+
+  if (unreadableError) {
+    return {
+      version: 1,
+      root,
+      capturedAt,
+      status: "unreadable",
+      errorCode: unreadableError.code,
+      error: unreadableError.message,
+      entries,
+    };
+  }
+
+  return {
+    version: 1,
+    root,
+    capturedAt,
+    status: "ok",
+    entries,
+  };
+}
+
 export function sha256Hex(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
@@ -254,22 +427,28 @@ export async function setupDesktopFixture(options: {
     const fullPath = join(root, file.relativePath);
     const bytes = Buffer.from(file.content, "utf8");
     await writeFile(fullPath, bytes);
-    const digest = sha256Hex(bytes);
+    const inspected = await inspectRegularFile(fullPath);
+    if (inspected.kind !== "file") {
+      throw new Error(`Failed to capture synthetic file identity: ${fullPath}`);
+    }
+    const { identity } = inspected;
 
     if (file.kind === "move-target") {
       moved.push({
         from: fullPath,
         to: join(root, "Ready", basename(file.relativePath)),
-        sha256: digest,
-        bytes: bytes.byteLength,
+        sha256: identity.sha256,
+        bytes: identity.bytes,
         initialDestination: join(root, "Archive", basename(file.relativePath)),
+        identity,
       });
     } else {
       untouched.push({
         path: fullPath,
         role: file.kind,
-        sha256: digest,
-        bytes: bytes.byteLength,
+        sha256: identity.sha256,
+        bytes: identity.bytes,
+        identity,
       });
     }
   }

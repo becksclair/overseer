@@ -49,6 +49,9 @@ function scheduleRegions() {
 window.overseerBubble.onPresentation((presentation) => {
   const needsRegions = presentation.active && !active;
   active = presentation.active;
+  const nextLayout = presentation.compact ? "compact" : "default";
+  const layoutChanged = document.documentElement.dataset.layout !== nextLayout;
+  document.documentElement.dataset.layout = nextLayout;
   text.textContent =
     presentation.activity === "standby" ? "Standby" : presentation.text || "Listening…";
   orb.setAudioBands(presentation.audio);
@@ -63,7 +66,7 @@ window.overseerBubble.onPresentation((presentation) => {
       (snap.active ? `Looking at ${snap.appName || "window"}` : "Snapshot unavailable");
     snapshotClearButton.hidden = !snap.active;
   }
-  if (needsRegions || visibilityChanged) scheduleRegions();
+  if (needsRegions || visibilityChanged || layoutChanged) scheduleRegions();
 });
 
 snapButton.addEventListener("click", () => void window.overseerBubble.snap());

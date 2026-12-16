@@ -60,7 +60,7 @@ import {
   spokenRichReply,
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
-import { FOREGROUND_PROVIDER, FOREGROUND_MODEL } from "@overseer/brain-operator";
+import { isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -696,14 +696,7 @@ function desktopLookup(
 }
 
 function allowsWindowObservation(target: OperatorTarget) {
-  return (
-    driverOf(target) === "brain" &&
-    target.model.instanceId === FOREGROUND_PROVIDER &&
-    target.model.model === FOREGROUND_MODEL &&
-    target.model.options.length === 1 &&
-    target.model.options[0]?.id === "reasoningEffort" &&
-    target.model.options[0].value === "high"
-  );
+  return driverOf(target) === "brain" && isForegroundSelection(target.model);
 }
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";
@@ -1472,7 +1465,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           else if (committed.type !== "TaskCancelled")
             pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
-          run.finish(pending ? "pending-answer" : undefined);
+          const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
+          run.finish({ verified, pending });
         }
       }
       void deliverTerminalCallback(committed);
@@ -2151,7 +2145,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 callWeather,
                 foregroundTools.lookup,
               );
-            if (lookup && !tools?.tools.some((tool) => tool.name === desktopLookups[lookup].name)) {
+            // A correction of a completed file change has only file tools.
+            // Its independent Finder check replaces the window observation.
+            const requiredTool =
+              lookup === "desktop" &&
+              spokenDesktop?.run.id === claimed.commandId &&
+              spokenDesktop.run.fileScope?.correcting
+                ? "desktop_list_folder"
+                : lookup && desktopLookups[lookup].name;
+            if (lookup && !tools?.tools.some((tool) => tool.name === requiredTool)) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
@@ -3079,6 +3081,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Send a snapshot, never a reference that can change after a speech hold.
     let moves = 0;
     let renames = 0;
+    let blockedInput: "drag" | "input" | undefined;
     const deliver = (
       summary: string,
       partial = false,
@@ -3091,13 +3094,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnId,
         summary,
         partial,
-        ...(moves || renames
+        ...(moves || renames || blockedInput
           ? {
               hostLabel: {
                 // The counts verify those file operations, not the current GUI update.
                 scope: hostLabel ?? (partial ? "partial" : "uncertain"),
                 moves,
                 renames,
+                ...(blockedInput && { blockedInput }),
               },
             }
           : !partial && { hostLabel: hostLabel ?? "uncertain" }),
@@ -3129,9 +3133,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       id,
       mode,
       !readOnly && q.desktopReferences?.length ? turnId : undefined,
+      q.desktopPriorChange,
     );
     if (!run) {
-      deliver("I couldn't start a new desktop request.");
+      deliver(
+        q.desktopPriorChange
+          ? "I couldn't match that correction to the same file change. I didn't make another change."
+          : "I couldn't start a new desktop request.",
+      );
       return;
     }
     desktopTelemetry({ kind: "request", id, status: "start" });
@@ -3148,7 +3157,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const sent = answer(
           "I couldn't verify the earlier file change. I stopped before making another change.",
         );
-        run.finish(sent ? undefined : "pending-answer");
+        run.finish({ pending: !sent });
         return;
       }
       // Resolve the folder before the first tool call. Neither a voice read nor
@@ -3160,6 +3169,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       if (!slot.free) {
         answer("The previous task is still settling. I haven't started a new desktop action.");
+        run.finish();
+        return;
+      }
+      if (run.fileScope?.correcting && !files) {
+        answer(
+          "I couldn't verify the original Finder folder for that correction. I didn't make another change.",
+        );
         run.finish();
         return;
       }
@@ -3204,10 +3220,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
+                onStep: q.onDesktopStep,
+                blockedInput(input) {
+                  if (spokenDesktop?.run !== run || input === blockedInput) return;
+                  blockedInput = input;
+                  // A status question can hold the next send. Publish the host
+                  // evidence now without attempting to speak through the hold.
+                  answer("", true, true);
+                },
                 verifiedChange(kind) {
                   if (spokenDesktop?.run !== run) return;
                   if (kind === "file_moved") moves++;
                   else renames++;
+                  // A speech hold can stop the next model send. Keep the receipt
+                  // available for a Stop answer even if no progress text follows.
+                  answer("", true, true);
                 },
                 reportScope(scope) {
                   if (spokenDesktop?.run === run) spokenDesktop.hostLabel = scope;

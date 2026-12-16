@@ -282,6 +282,10 @@ test.each(["observed", "verified"] as const)(
       expect(instructions).toContain(
         label === "verified" ? "earlier changes" : "unrelated details",
       );
+      if (label === "observed") {
+        expect(instructions).toContain("names and counts exact");
+        expect(instructions).toContain("do not claim a change");
+      }
     }
   },
 );
@@ -303,6 +307,40 @@ test.each(["observed", "verified", "partial", "uncertain"] as const)(
   },
 );
 
+test.each(["observed", "partial", "uncertain"] as const)(
+  "%s export reports keep the obstacle and distinguish a preview from delivery",
+  async (scope) => {
+    const report =
+      "The preview shows Intake and Ship. Export was blocked. I couldn't verify either file in Drawings.";
+    const { delivery, status } = await finished(report, scope);
+    for (const { spoken, data } of [delivery, status]) {
+      expect(data).toBe(report);
+      const guidance = spoken.split("<<<desktop")[0];
+      expect(guidance).toContain("reported blocker");
+      expect(guidance).toContain("requested destination");
+      expect(guidance).not.toContain("State what you did");
+    }
+  },
+);
+
+test("a blocked drag stays distinct from a checked move in the final answer and status", async () => {
+  const report = "The editor was missing. No files moved.";
+  const { delivery, status } = await finished(report, {
+    scope: "partial",
+    moves: 1,
+    renames: 0,
+    blockedInput: "drag",
+  });
+  for (const { data, spoken } of [delivery, status]) {
+    const host = spoken.slice(0, spoken.indexOf("<<<desktop"));
+    expect(data).toBe(report);
+    expect(host).toContain("The Mac refused the drag. It was not sent.");
+    expect(host).toContain("nothing about window visibility");
+    expect(host).toContain("1 file move performed by this request");
+    expect(host).not.toContain("The editor was missing");
+  }
+});
+
 test.each(["verified", "partial", "uncertain"] as const)(
   "the %s scope preserves a checked move over a conflicting report on delivery and status",
   async (scope) => {
@@ -315,6 +353,9 @@ test.each(["verified", "partial", "uncertain"] as const)(
       expect(host).toContain("2 file moves and 1 rename");
       expect(host).toContain("performed by this request");
       expect(host).toContain("takes precedence");
+      expect(host).toContain("earlier changes");
+      expect(host).toContain("Omit blanket reassurances about other files");
+      expect(host).toContain("reported blocker");
       if (scope === "verified") expect(host).toContain("completion of other steps");
       else expect(host).toContain("Other outcomes remain unconfirmed");
       expect(host).not.toContain("already in Ready");
@@ -326,6 +367,125 @@ test.each(["verified", "partial", "uncertain"] as const)(
     expect(lastReport(f.sent).spoken).not.toContain("file moves");
   },
 );
+
+test("an explicit correction after delivery carries checked counts separately from the new outcome", async () => {
+  const f = await fixture();
+  let choice = "desktop";
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice, confidence: 0.1 }] })) as typeof fetch,
+  });
+  const goal = "Move leaf.txt from Garden to Shed.";
+  f.speak(goal);
+  await Bun.sleep(35);
+  expect(
+    f.result(f.actions[0]!, "Private note.", false, { scope: "verified", moves: 1, renames: 0 }),
+  ).toBe(true);
+
+  choice = "desktop_correction";
+  const correction = "Actually move leaf.txt from Garden to Porch instead.";
+  f.speak(correction);
+  await Bun.sleep(35);
+  expect(f.actions[1]).toMatchObject({
+    question: correction,
+    desktopReferences: [goal],
+    desktopPriorChange: { moves: 1, renames: 0 },
+  });
+  expect(JSON.stringify(f.judged)).not.toContain("Private note");
+
+  choice = "status";
+  f.speak("How is it going?");
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).toContain("earlier request verified 1 file move");
+  expect(f.sent.at(-1)?.content).not.toContain("no verified progress");
+  expect(f.result(f.actions[1]!, "I couldn't locate it.", false, "uncertain")).toBe(true);
+  const delivery = lastReport(f.sent);
+  f.speak("What happened?");
+  await Bun.sleep(35);
+  for (const { spoken } of [delivery, lastReport(f.sent)]) {
+    expect(spoken).toContain("earlier request verified 1 file move");
+    expect(spoken).not.toContain("performed by this request");
+    expect(spoken).not.toContain("Private note");
+  }
+  choice = "desktop";
+  f.speak("Open Maps.");
+  await Bun.sleep(35);
+  expect(f.actions.at(-1)?.desktopPriorChange).toBeUndefined();
+  expect(f.actions.at(-1)?.desktopReferences).toBeUndefined();
+  expect(f.result(f.actions[2]!, "Opened.")).toBe(true);
+  expect(lastReport(f.sent).spoken).not.toContain("file move");
+});
+
+test("the finished-file route never offers held-task actions or accepts a missing receipt", async () => {
+  let choice = "desktop_correction";
+  const classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice, confidence: 1 }] })) as typeof fetch,
+  });
+  const request = {
+    dialogue: [
+      { role: "user" as const, text: "Rename Juniper to Hazel." },
+      { role: "user" as const, text: "I meant Willow instead." },
+    ],
+    desktopMode: "on" as const,
+    desktopReference: true,
+    desktopFileVerified: true,
+  };
+  for (const invalid of [
+    { desktopMode: "read" as const },
+    { desktopReference: false },
+    { desktopFileVerified: false },
+    { desktopActive: true },
+    { activeTask: "Check calendar" },
+  ])
+    expect(await classify({ ...request, ...invalid })).toBe("unsure");
+  for (choice of ["resume", "desktop_followup", "desktop_incomplete"])
+    expect(await classify(request)).toBe("unsure");
+});
+
+test.each(["stop", "new grant", "unrelated", "unverified", "unclear", "ordinary work"] as const)(
+  "a completed file correction requires adjacent host evidence in this grant (%s)",
+  async (boundary) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Rename Juniper to Hazel.");
+    await Bun.sleep(35);
+    expect(
+      f.result(
+        f.actions[0]!,
+        "Verified 1 rename.",
+        false,
+        boundary === "unverified" ? "verified" : { scope: "verified", moves: 0, renames: 1 },
+      ),
+    ).toBe(true);
+    if (boundary === "new grant") f.state.epoch++;
+    if (boundary === "ordinary work") f.state.activeTask = "Check calendar";
+    if (boundary === "stop" || boundary === "unrelated" || boundary === "unclear") {
+      f.state.intent = boundary === "stop" ? "cancel" : boundary === "unclear" ? "unsure" : "none";
+      f.speak(boundary === "stop" ? "Stop." : boundary === "unclear" ? "Maybe..." : "How are you?");
+      await Bun.sleep(35);
+    }
+    f.state.intent = "desktop_correction";
+    f.speak("I meant Willow instead.");
+    await Bun.sleep(35);
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+    expect(f.routes.at(-1)).toBe("uncertain");
+  },
+);
+
+test("a refused input does not establish window state on delivery or repeated status", async () => {
+  const report = "The Mac refused the drag. The edit is unconfirmed.";
+  const { delivery, status } = await finished(report, "partial");
+  for (const { spoken, data } of [delivery, status]) {
+    expect(data).toBe(report);
+    expect(spoken.split("<<<desktop")[0]).toContain(
+      "refused input alone says nothing about window visibility",
+    );
+  }
+});
 
 test("long progress is whole on status, and a later task never repeats it", async () => {
   const f = await fixture();
@@ -1021,6 +1181,189 @@ test("status resumes the same task and stop withdraws it even without a native h
   expect(f.work).toEqual([]);
 });
 
+const NO_INPUT = "before sending any input";
+const stopNotes = (sent: Sent) =>
+  sent.filter((m) => m.content.startsWith("I stopped further Mac work.")).map((m) => m.content);
+
+test.each([
+  ["only checks", ["read", "read"], true],
+  ["a first action", ["action"], false],
+  ["an action after checks", ["read", "action"], false],
+  ["checks after an action", ["action", "read"], false],
+  ["no reported step", [], false],
+] as const)(
+  "Stop says no input was sent only for checks alone (%s)",
+  async (_name, steps, clean) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Move the brief to Archive.", "work");
+    await Bun.sleep(35);
+    const action = f.actions[0]!;
+    const count = f.sent.length;
+    // Nothing acknowledges the last step. It is still pending at Stop.
+    for (const step of steps) action.onDesktopStep!(step);
+    expect(f.sent).toHaveLength(count);
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    const notes = stopNotes(f.sent);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.includes(NO_INPUT)).toBe(clean);
+    expect(notes[0]!.includes("Don't guess whether anything changed.")).toBe(!clean);
+    if (clean) expect(notes[0]).toContain("this request only");
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+
+    action.onDesktopStep!("read");
+    await Bun.sleep(15);
+    expect(stopNotes(f.sent)).toHaveLength(1);
+  },
+);
+
+test.each([
+  "held answer",
+  "action during Stop",
+  "verified change",
+  "receipt without a step",
+] as const)("what the host knows when Stop resolves decides the claim (%s)", async (source) => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Move the brief to Archive.", "work");
+  await Bun.sleep(35);
+  const action = f.actions[0]!;
+  action.onDesktopStep!("read");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.speak("Stop.", "stop");
+  await Bun.sleep(35);
+  if (source === "held answer")
+    expect(f.result(action, "Private answer.", false, "observed")).toBe(false);
+  else if (source !== "receipt without a step") action.onDesktopStep!("action");
+  if (source === "verified change" || source === "receipt without a step")
+    f.gateway.deliverVisualAnswer({
+      ...action,
+      partial: true,
+      silent: true,
+      summary: "",
+      hostLabel: { scope: "partial", moves: 1, renames: 0 },
+    });
+  verdict.resolve("cancel");
+  await Bun.sleep(35);
+  const [note] = stopNotes(f.sent);
+  expect(note).toBeDefined();
+  expect(note!.includes(NO_INPUT)).toBe(source === "held answer");
+  expect(note!.includes("1 file move")).toBe(
+    source === "verified change" || source === "receipt without a step",
+  );
+  expect(JSON.stringify(f.sent)).not.toContain("Private");
+});
+
+test("a step speaks only for its own request and its current owner", async () => {
+  for (const [stale, own, clean] of [
+    ["read", undefined, false],
+    ["action", "read", true],
+    ["read", "action", false],
+  ] as const) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open Notes", "notes");
+    await Bun.sleep(35);
+    f.speak("Open Maps instead", "maps");
+    await Bun.sleep(35);
+    expect(f.actions).toHaveLength(2);
+    if (own) f.actions[1]!.onDesktopStep!(own);
+    f.actions[0]!.onDesktopStep!(stale);
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    expect(stopNotes(f.sent).map((note) => note.includes(NO_INPUT))).toEqual([clean]);
+  }
+
+  // A check seen under another grant proves nothing. An action there still counts.
+  for (const step of ["read", "action"] as const) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open Notes", "notes");
+    await Bun.sleep(35);
+    f.state.epoch++;
+    f.actions[0]!.onDesktopStep!(step);
+    f.state.epoch--;
+    if (step === "action") f.actions[0]!.onDesktopStep!("read");
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    expect(stopNotes(f.sent).map((note) => note.includes(NO_INPUT))).toEqual([false]);
+  }
+
+  const f = await fixture("read");
+  f.speak("What does this window say?", "look");
+  await Bun.sleep(35);
+  expect(f.reads).toHaveLength(1);
+  expect(f.reads[0]!.onDesktopStep).toBeUndefined();
+});
+
+test.each(["silent", "held final", "unknown", "revoked", "overtaken"] as const)(
+  "in-flight Stop reports only checked changes from the current grant (%s)",
+  async (source) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Move the brief and export the drawing.", "work");
+    await Bun.sleep(35);
+    const action = f.actions[0]!;
+    const count = f.sent.length;
+    const verdict = Promise.withResolvers<TurnIntent>();
+    f.state.intent = verdict.promise;
+    f.speak("Stop, leave it there.", source === "silent" ? undefined : "stop");
+    await Bun.sleep(35);
+    const snapshot = () =>
+      f.gateway.deliverVisualAnswer({
+        ...action,
+        partial: true,
+        silent: true,
+        summary: "",
+        hostLabel: { scope: "partial", moves: 1, renames: 0 },
+      });
+    if (source === "unknown") {
+      expect(f.result(action, "Private preview.", false, "observed")).toBe(false);
+    } else if (source === "held final") {
+      expect(
+        f.result(action, "Private final.", false, { scope: "verified", moves: 1, renames: 0 }),
+      ).toBe(false);
+    } else expect(snapshot()).toBe(true);
+    expect(f.sent).toHaveLength(count);
+    if (source === "revoked") f.state.epoch++;
+    if (source === "overtaken") {
+      f.speak("Mm-hmm.");
+      await Bun.sleep(35);
+    }
+    verdict.resolve("cancel");
+    await Bun.sleep(35);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(snapshot()).toBe(false);
+    expect(f.result(action, "Private late result.")).toBe(false);
+    const sent = f.sent.slice(count);
+    if (source === "silent") expect(sent).toMatchObject([{ delegation_id: "work" }]);
+    const replies = sent.filter((m) => m.content !== "Mm.");
+    expect(replies).toHaveLength(source === "revoked" ? 0 : 1);
+    if (source === "revoked") return;
+    const note = replies[0]!.content;
+    expect(note).toContain("stopped");
+    expect(note).toContain("in flight");
+    expect(note).toContain("prevented or undid");
+    expect(note).not.toContain("Private");
+    if (source === "unknown") expect(note).not.toContain("file move");
+    else expect(note).toContain("1 file move");
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+    f.emit({ type: "session.output_transcript.delta", delta: "Stopped. Private update." });
+    await Bun.sleep(25);
+    expect(f.turns).toEqual([]);
+    f.state.intent = "status";
+    f.speak("Any progress?");
+    await Bun.sleep(35);
+    expect(f.sent.at(-1)?.content).not.toContain("file move");
+  },
+);
+
 test("revocation during a correction verdict fences the action and late ID", async () => {
   const f = await fixture("on", "desktop", 150);
   f.state.intent = "desktop";
@@ -1431,6 +1774,37 @@ test("status after a hold uses the final released by the listening turn", async 
   expect(f.actions).toHaveLength(1);
 });
 
+test("listening after a verified correction preserves its receipt for an explicit status only", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak(finderMove);
+  await Bun.sleep(35);
+  f.state.intent = "desktop_followup";
+  f.speak("Actually, use Ready.");
+  await Bun.sleep(35);
+  const corrected = f.actions[1]!;
+  const report = "Moved the brief from Archive to Ready.";
+  expect(f.result(corrected, report, false, { scope: "verified", moves: 1, renames: 0 })).toBe(
+    true,
+  );
+  const count = f.sent.length;
+  for (const words of ["Yeah.", "Mm-hmm."]) {
+    f.speak(words);
+    await Bun.sleep(35);
+  }
+  expect(f.sent).toHaveLength(count);
+  f.state.intent = "status";
+  f.speak("So where did it end up?", "check");
+  await Bun.sleep(35);
+  expect(f.sent.slice(count)).toMatchObject([{ delegation_id: "check" }]);
+  expect(fenced(f.sent.at(-1)!.content)).toBe(report);
+  expect(f.sent.at(-1)?.content).toContain("1 file move");
+  expect(f.sent.at(-1)?.content).toContain("No fresh check");
+  expect(f.actions).toHaveLength(2);
+  expect(JSON.stringify(f.judged)).not.toContain(report);
+  expect(f.turns).toEqual([]);
+});
+
 test.each(["stop", "revoke", "epoch", "disconnect", "replace", "idle", "read"] as const)(
   "status cannot reuse a terminal report after %s",
   async (boundary) => {
@@ -1467,6 +1841,9 @@ test.each(["stop", "revoke", "epoch", "disconnect", "replace", "idle", "read"] a
     expect(JSON.stringify(f.sent.slice(sent))).not.toContain("Private result");
     expect(f.sent.at(-1)?.content).not.toContain("Screen report");
     expect(f.sent.at(-1)?.content).not.toContain("a result you received");
+    expect(f.sent.at(-1)?.content).toContain(
+      boundary === "replace" ? "no verified progress" : "Don't reuse earlier reports",
+    );
   },
 );
 
@@ -1653,7 +2030,8 @@ test("Mac status distinguishes current delivered progress from withheld and prev
   await Bun.sleep(20);
   f.speak("Uh, how's it going?", "later");
   await Bun.sleep(30);
-  expect(f.sent.at(-1)?.content).toContain("latest verified progress");
+  expect(f.sent.at(-1)?.content).toContain("latest update");
+  expect(f.sent.at(-1)?.content).not.toContain("verified progress");
   expect(f.sent.at(-1)?.content).not.toContain("First progress");
   f.emit({ type: "session.output_transcript.delta", delta: "Calendar opened." });
   await Bun.sleep(20);
@@ -1684,6 +2062,30 @@ test("a split status question releases a held final once, without an extra statu
   expect(f.sent[1]?.content).toContain("Maps is open");
   expect(f.actions).toHaveLength(1);
   expect(f.work).toEqual([]);
+});
+
+test("a pending final retires earlier status without releasing a clarification hold", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Export the drawing.");
+  await Bun.sleep(35);
+  const action = f.actions[0]!;
+  expect(f.result(action, "A dialog is open.", true)).toBe(true);
+  f.state.intent = "unsure";
+  f.speak("Wait, the folder…");
+  await Bun.sleep(35);
+  expect(f.result(action, "Export blocked.", false, "uncertain")).toBe(false);
+  const count = f.sent.length;
+  f.state.intent = "status";
+  f.speak("Where are we?");
+  await Bun.sleep(35);
+  expect(f.sent.slice(count)).toHaveLength(1);
+  expect(f.sent.at(-1)?.content).toContain("paused");
+  expect(f.sent.at(-1)?.content).not.toMatch(/dialog|Export blocked/);
+  f.state.intent = "resume";
+  f.speak("Continue as planned.");
+  await Bun.sleep(35);
+  expect(f.sent.filter((m) => fenced(m.content) === "Export blocked.")).toHaveLength(1);
 });
 
 test("Mac status cues leave unrelated foreground work to its ordinary judge", async () => {
@@ -2827,6 +3229,52 @@ test("no-ID failures report only an unverified outcome while the request is curr
     expect(f.result(f.actions[0]!, "stale")).toBe(false);
   }
 });
+
+test("a late handler rejection cannot erase a checked final held during speech", async () => {
+  const f = await fixture();
+  const handler = Promise.withResolvers<void>();
+  f.state.handler = handler.promise;
+  f.state.intent = "desktop";
+  f.speak(finderMove);
+  await Bun.sleep(35);
+  f.state.intent = "status";
+  f.speak("How did it go?");
+  expect(
+    f.result(f.actions[0]!, "Moved the brief.", false, { scope: "verified", moves: 1, renames: 0 }),
+  ).toBe(false);
+  handler.reject(new Error("private diagnostic"));
+  await Bun.sleep(35);
+  expect(f.sent.filter((m) => m.type === "session.commentary.append")).toHaveLength(1);
+  expect(fenced(f.sent.at(-1)!.content)).toBe("Moved the brief.");
+  expect(f.sent.at(-1)?.content).toContain("1 file move");
+});
+
+test.each(["status", "cancel", "desktop"] as const)(
+  "a handler failure during speech follows the same final answer hold through %s",
+  async (intent) => {
+    const f = await fixture();
+    const handler = Promise.withResolvers<void>();
+    f.state.handler = handler.promise;
+    f.state.intent = "desktop";
+    f.speak("Export to Drawings.", "export");
+    await Bun.sleep(35);
+    const count = f.sent.length;
+    f.state.handler = undefined;
+    f.state.intent = intent;
+    f.speak({ status: "Any news?", cancel: "Stop.", desktop: "Open Notes instead." }[intent]);
+    handler.reject(new Error("private diagnostic"));
+    await Bun.sleep(35);
+    const replies = f.sent
+      .slice(count)
+      .filter((m) => m.content !== "Mm." && m.type === "session.commentary.append");
+    if (intent === "status") {
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.content).toContain("couldn't verify");
+    } else expect(replies.some((m) => m.content.includes("couldn't verify"))).toBe(false);
+    expect(JSON.stringify(f.sent)).not.toContain("private diagnostic");
+    expect(f.result(f.actions[0]!, "stale")).toBe(false);
+  },
+);
 
 test("neither active nor completed owner context crosses a connection change", async () => {
   for (const completed of [true, false]) {

@@ -618,15 +618,18 @@ describe("the cleanup child", () => {
 
     service.requests.length = 0;
     during = [];
+    // Children of earlier tests may still be watching for their own late copies.
+    const earlier = new Set(cleanups());
+    const started = () => cleanups().filter((pid) => !earlier.has(pid));
     await expectFailure(
       capture(undefined, () => {
-        during = cleanups();
+        during = started();
         return false;
       }),
     );
     expect(during).toHaveLength(1);
     expect(captureRequest()).toBeUndefined();
-    await until(() => cleanups().length === 0);
+    await until(() => started().length === 0);
   });
 
   test("accepts nothing but one Overseer request ID", () => {

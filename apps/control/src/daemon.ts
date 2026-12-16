@@ -485,6 +485,7 @@ async function startDaemon(
     process.env.OVERSEER_WORKING_NUDGES === "off"
       ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
       : {}),
+    onProviderClosed: () => console.log("Live session closed by provider"),
     onUsage: ({ seconds, activeSeconds, pausedSeconds, contextRatio }) =>
       console.log(
         `Live usage: ${seconds ?? "?"} billable s (active ${activeSeconds ?? "?"}, standby ${pausedSeconds ?? "?"}), context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
@@ -631,7 +632,7 @@ async function startDaemon(
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
     brainCredentialsConfigured: Boolean(brain.foreground || process.env.OVERSEER_BRAIN_CREDENTIALS),
-    brainProvider: brain.foreground === "fireworks" ? brain.foreground : undefined,
+    brainProvider: brain.foreground?.provider === "fireworks" ? "fireworks" : undefined,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,

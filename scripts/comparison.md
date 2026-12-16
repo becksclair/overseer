@@ -37,6 +37,8 @@ larger of elapsed time and reported seconds at the active rate, including a star
 and margin. Decisions retain the full estimate. The cumulative microdollar figure includes
 holds and excludes subscription quotas. Recheck prices and limits before a new campaign.
 
+The Fireworks arm requests DeepSeek V4.1 Flash 1214 Ultrafast. The budget guards here and in the desktop voice harness retain the higher 1017 uncached rates ($1.20 per million input tokens and $4.80 per million output tokens) as conservative ceilings. These estimates exceed the [1214 Ultrafast preview rates](https://docs.fireworks.ai/serverless/pricing). Use provider receipts for actual charges.
+
 ## Reading the evidence
 
 Each pair reverses the previous order. Each arm gets a fresh in-memory control ledger,

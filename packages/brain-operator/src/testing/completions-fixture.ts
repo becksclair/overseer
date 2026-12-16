@@ -17,6 +17,7 @@ export type CompletionsRequest = {
   model: string | undefined;
   /** The wire value Pi mapped the chosen effort to. */
   reasoningEffort: string | undefined;
+  contextLengthExceededBehavior?: string;
   parallelToolCalls?: boolean;
   authorization: string | null;
   accept: string | null;
@@ -78,6 +79,9 @@ export function startCompletionsFixture() {
       requests.push({
         model: body.model,
         reasoningEffort: body.reasoning_effort,
+        ...(typeof body.context_length_exceeded_behavior === "string" && {
+          contextLengthExceededBehavior: body.context_length_exceeded_behavior,
+        }),
         ...(typeof body.parallel_tool_calls === "boolean" && {
           parallelToolCalls: body.parallel_tool_calls,
         }),
@@ -113,6 +117,16 @@ export function startCompletionsFixture() {
           function: { name, arguments: ending.toolArguments ?? "{}" },
         })),
       };
+      const served = body.model?.match(
+        /^accounts\/fireworks\/routers\/(deepseek-v4p1-flash-(?:1017|1214))-ultrafast$/u,
+      );
+      const chunk = (delta: Record<string, unknown>, reason: string | null) => ({
+        id: "chatcmpl-fixture",
+        object: "chat.completion.chunk",
+        created: 0,
+        model: served ? "accounts/fireworks/models/" + served[1] : "fixture",
+        choices: [{ index: 0, delta, finish_reason: reason }],
+      });
       const chunks = [
         ...(answer.match(/.{1,6}/gs) ?? []).map((content) => chunk({ content }, null)),
         ...(call ? [chunk(call, null)] : []),
@@ -209,16 +223,6 @@ export async function fixtureOllamaCredentials(key = "fixture-ollama-key"): Prom
   });
   await chmod(path, 0o600);
   return path;
-}
-
-function chunk(delta: Record<string, unknown>, finishReason: string | null) {
-  return {
-    id: "chatcmpl-fixture",
-    object: "chat.completion.chunk",
-    created: 0,
-    model: "fixture",
-    choices: [{ index: 0, delta, finish_reason: finishReason }],
-  };
 }
 
 function text(message: Message | undefined): string {

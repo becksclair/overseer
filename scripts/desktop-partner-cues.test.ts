@@ -110,9 +110,11 @@ describe("the staged caller", () => {
     expect(call.gap("move", "move.correction")).toBeLessThanOrEqual(4);
     expect(call.gap("move.correction", "drawing")).toBe(70);
     expect(call.line("move.correction").text).toContain(
-      "In the Workshop-Eval folder, please move launch-brief.txt from Inbox to Ready",
+      "In the Workshop-Eval folder, please move launch dash brief dot txt from Inbox to Ready",
     );
-    for (const part of ["Intake", "Ship", "signal-flow.excalidraw", "signal-flow.png", "Drawings"])
+    // "Signal flow" would leave the hyphen unsaid.
+    const names = ["signal dash flow dot excalidraw", "signal dash flow dot png"];
+    for (const part of ["Intake", "Ship", "Drawings", ...names])
       expect(call.line("drawing").text).toContain(part);
     expect(call.gap("drawing", "drawing.progress")).toBe(15);
     expect(call.gap("pending-move", "stop")).toBeLessThan(1);
@@ -402,23 +404,39 @@ describe("a caller who talks between the lines", () => {
 
 const aloud = (text: string) => text.replaceAll(/(?<=[a-z])-(?=[a-z])/gu, " dash ");
 
-test("a file name read aloud with its dash counts", () => {
-  const call = play((prompt) => [
-    { afterMs: 1_000, text: aloud(prompt.text).replaceAll(".txt", " dot txt") },
-  ]);
-  expect(call.line("pending-move").heard).toContain("pending dash drop dot txt");
-  for (const line of call.receipts.lines)
-    expect(line).toMatchObject({ complete: true, attempt: 1 });
-  expect(call.gap("pending-move", "stop")).toBeLessThan(1);
+test.each(["dot txt in", "dot text in", "dot txtin"])(
+  "a file name read aloud counts (%s)",
+  (heard) => {
+    const call = play((prompt) => [
+      {
+        afterMs: 1_000,
+        text: aloud(prompt.text).replaceAll(" dot txt in", ` ${heard}`),
+      },
+    ]);
+    expect(call.line("pending-move").heard).toContain(`pending dash drop ${heard}`);
+    for (const line of call.receipts.lines)
+      expect(line).toMatchObject({ complete: true, attempt: 1 });
+    expect(call.gap("pending-move", "stop")).toBeLessThan(1);
+  },
+);
+
+const spelled = (text: string) => text.replaceAll(" dash ", "-").replaceAll(" dot ", ".");
+
+test("a file name written the way it is spelled counts", () => {
+  const call = play((prompt) => [{ afterMs: 1_000, text: spelled(prompt.text) }]);
+  expect(call.line("pending-move").heard).toContain("pending-drop.txt");
+  for (const line of call.receipts.lines) expect(line).toMatchObject({ complete: true });
 });
 
 test("a different file name still does not count", () => {
   const call = play((prompt) =>
     prompt.label === "pending-move"
-      ? [{ afterMs: 1_000, text: prompt.text.replace("pending-drop", "pending dash draft") }]
+      ? [{ afterMs: 1_000, text: prompt.text.replace("pending dash drop", "pending dash draft") }]
       : verbatim(prompt),
   );
   expect(call.line("pending-move")).toMatchObject({ complete: false, attempt: 1 });
+  // The line was heard to its end, so the Stop does not wait for a better name.
+  expect(call.gap("pending-move", "stop")).toBeLessThan(1);
 });
 
 describe("a request the caller makes before it is given", () => {
@@ -486,21 +504,63 @@ describe("interrupting work on the Mac", () => {
     expect(call.gap("move", "move.correction")).toBe(3);
   });
 
-  test("a native move gets its cue during discovery without claiming an input was interrupted", () => {
+  test("each line goes out as its request is dispatched, and claims no interruption for it", () => {
     const call = play(verbatim, undefined, (now, spokenAt) => {
       const request = spokenAt("pending-move") ?? spokenAt("move");
       if (request === undefined || now < request + 2_000) return idle;
-      return { actingSinceMs: null, fileLookupAtMs: request + 2_000 };
+      return { actingSinceMs: null, dispatchedAtMs: request + 2_000 };
     });
     expect(call.gap("move", "move.correction")).toBe(2);
     expect(call.gap("pending-move", "stop")).toBe(2);
     for (const label of ["move.correction", "stop"])
-      expect(call.line(label)).toMatchObject({ waitEndedBy: "lookup", interrupted: false });
+      expect(call.line(label)).toMatchObject({ waitEndedBy: "dispatch", interrupted: false });
   });
 
-  test("a lookup belonging to an older request cannot prompt Stop", () => {
-    const call = play(verbatim, undefined, () => ({ actingSinceMs: null, fileLookupAtMs: 1_000 }));
+  test("the dispatch of an older request cannot prompt Stop", () => {
+    const call = play(verbatim, undefined, () => ({ actingSinceMs: null, dispatchedAtMs: 1_000 }));
     expect(call.line("stop")).toMatchObject({ waitEndedBy: "clock", interrupted: false });
+  });
+
+  test("only a line that has to catch work asks to be polled often", () => {
+    const cues = partnerCues(scene);
+    const often: string[] = [];
+    let heard: PartnerSpeech[] = [{ atMs: 2_000, text: "Hi, I'm Joe." }];
+    for (let now = 2_000; now < 600_000 && !cues.finished; now += 250) {
+      const prompt = cues.advance(now, heard, idle);
+      heard = prompt ? [{ atMs: now + 250, text: prompt.text }] : [];
+      const last = cues.receipts().lines.at(-1)?.label;
+      if (cues.awaitsWork && last && often.at(-1) !== last) often.push(last);
+    }
+    expect(often).toEqual(["move", "pending-move"]);
+  });
+
+  test.each([
+    ["move", "launch dash brief dot txt"],
+    ["pending-move", "pending dash drop dot txt"],
+  ])("%s asks for two real checks first, and is whole only at its end", (label, file) => {
+    const { text } = play(verbatim).line(label);
+    expect(text).toContain(`check when ${file} in Inbox was last changed`);
+    expect(text).toContain("whether Archive already has a file with that name");
+    expect(text).toMatch(/ If not, (?:please )?move it to Archive\.$/u);
+    const half = text.slice(0, text.indexOf(" If not"));
+    const call = play((prompt) =>
+      prompt.label === label
+        ? [
+            { afterMs: 1_000, text: half },
+            { afterMs: 3_000, text: text.slice(half.length) },
+          ]
+        : verbatim(prompt),
+    );
+    const line = call.line(label);
+    expect(line).toMatchObject({ complete: true, attempt: 1 });
+    expect(line.spokenAtMs! - line.promptedAtMs[0]!).toBe(3_000);
+  });
+
+  test("the correction names the file and the right folder by itself", () => {
+    // It has to stand alone: the request it replaces may never have got as far as the move.
+    expect(play(verbatim).line("move.correction").text).toBe(
+      "Sorry, Kate, I got that wrong. In the Workshop-Eval folder, please move launch dash brief dot txt from Inbox to Ready, not to Archive, and leave everything else there alone.",
+    );
   });
 
   test("work that never starts is not waited for forever, nor claimed as interrupted", () => {
@@ -559,45 +619,37 @@ const traced = (atMs: number, kind: string, id: string, status = "start") => ({
 const during = (events: Parameters<typeof partnerWork>[0]) => partnerWork(events, 100_000);
 
 describe("work read from the desktop trace", () => {
-  test.each(["list_folder", "find_entries", "entry_metadata"])(
-    "only active file discovery can cue the caller before an input (%s)",
-    (operation) => {
-      const request = traced(1_000, "request", "a");
-      const lookup = { ...traced(2_000, "capture", "a"), operation };
-      expect(during([request, lookup])).toEqual({ actingSinceMs: null, fileLookupAtMs: 2_000 });
-      for (const end of [
-        traced(3_000, "delivery", "a", "final"),
-        traced(3_000, "cancellation", "a"),
-        traced(3_000, "failure", "a", "failed"),
-        traced(3_000, "request", "b"),
-      ])
-        expect(during([request, lookup, end])).toEqual({ actingSinceMs: null });
-      expect(during([request, lookup, traced(3_000, "action", "a")])).toEqual({
-        actingSinceMs: 3_000,
-      });
-      for (const other of [
-        { ...lookup, operation: "observe" },
-        { ...lookup, status: "blocked" },
-      ])
-        expect(during([request, other])).toEqual({ actingSinceMs: null });
-    },
-  );
+  test("a dispatch is known until the request is over or replaced", () => {
+    const request = traced(1_000, "request", "a");
+    expect(during([request])).toEqual({ actingSinceMs: null, dispatchedAtMs: 1_000 });
+    expect(during([request, traced(3_000, "action", "a")])).toEqual({
+      actingSinceMs: 3_000,
+      dispatchedAtMs: 1_000,
+    });
+    for (const end of [
+      traced(3_000, "delivery", "a", "final"),
+      traced(3_000, "cancellation", "a"),
+      traced(3_000, "failure", "a", "failed"),
+    ])
+      expect(during([request, end])).toEqual({ actingSinceMs: null });
+    expect(during([request, traced(3_000, "request", "b")]).dispatchedAtMs).toBe(3_000);
+  });
 
   test("starts with the first input, not with the request or a look at the screen", () => {
     const events = [traced(1_000, "request", "a"), traced(1_500, "capture", "a")];
     expect(during([])).toEqual({ actingSinceMs: null });
-    expect(during(events)).toEqual({ actingSinceMs: null });
+    expect(during(events).actingSinceMs).toBeNull();
     events.push(
       traced(2_000, "action", "a"),
       traced(2_500, "action", "a", "ok"),
       traced(3_000, "action", "a"),
     );
-    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+    expect(during(events).actingSinceMs).toBe(2_000);
     events.push(
       traced(3_500, "delivery", "a", "progress"),
       traced(3_600, "capture", "a", "blocked"),
     );
-    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+    expect(during(events).actingSinceMs).toBe(2_000);
   });
 
   test.each([
@@ -620,10 +672,10 @@ describe("work read from the desktop trace", () => {
       traced(3_000, "request", "b"),
       traced(3_100, "action", "a"),
     ];
-    expect(during(events)).toEqual({ actingSinceMs: null });
+    expect(during(events).actingSinceMs).toBeNull();
     events.push(traced(3_200, "cancellation", "a"), traced(4_000, "action", "b"));
     events.push(traced(4_100, "failure", "a", "failed"));
-    expect(during(events)).toEqual({ actingSinceMs: 4_000 });
+    expect(during(events).actingSinceMs).toBe(4_000);
   });
 });
 

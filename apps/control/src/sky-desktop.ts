@@ -11,6 +11,7 @@ import {
   type AxOperation,
   type Live,
   type MacOperation,
+  type SkyCause,
   type SkyElement,
   type SkyNative,
   type SkyOutcome,
@@ -41,9 +42,11 @@ export type SkyDesktopElement = {
   value?: string;
   states?: string[];
   actions?: string[];
+  /** Where the selection is in the full value, in UTF-16 code units. Only with select_text. */
+  selection?: { offset: number; length: number };
   /** Left, top, width and height in image pixels. */
   box?: [number, number, number, number];
-  /** Listed without its actions, box and any value beside its label. Its id still works. */
+  /** Listed without its actions, selection, box and any value beside its label. Its id still works. */
   brief?: true;
   /** Inspection only: the rest of this element's text or actions is on the next page. */
   partial?: true;
@@ -71,6 +74,11 @@ export type SkyDesktopProof = {
   kind: "value" | "text" | "state" | "window_focused" | "window_closed" | "app_window";
   /** What the fresh readback showed, at most 200 characters. Untrusted screen text. */
   observed: string;
+  /**
+   * The call's whole text is now exactly the name in a native save sheet. Take the name from the
+   * call, because `observed` can be cut. It does not say that a file was saved, or grant anything.
+   */
+  fileNameField?: true;
 };
 export type SkyDesktopResult =
   /** `omitted` counts every matching window not listed here, skipped ones too. `next` continues. */
@@ -102,6 +110,11 @@ export type SkyDesktopResult =
       note?: string;
       /** The same button is still visible. This says nothing about an external effect. */
       buttonStillVisible?: true;
+      /**
+       * The button of this native file panel was pressed, and the window then showed no dialog. It
+       * is a hint and never proof: a file may not have been saved or opened, or be another one.
+       */
+      filePanelSubmitted?: "save" | "open";
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
@@ -116,6 +129,8 @@ export type SkyDesktopResult =
       reason: string;
       /** Repeated pre-input refusals for a drag in this window. Cause unknown. */
       repeatedGesture?: true;
+      /** The window to bring to the front before this input can run. */
+      activate?: { pid: number; window_id: number };
       observation?: SkyDesktopObservation;
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -134,10 +149,24 @@ export type SkyDesktop = {
   invoke(
     name: string,
     args: unknown,
-    call: { signal?: AbortSignal; isCurrent: () => boolean; input?: Live["input"] },
+    call: {
+      signal?: AbortSignal;
+      isCurrent: () => boolean;
+      input?: Live["input"];
+      /** Host only. Why the service refused an input, before the refusal is returned. */
+      onCause?: (cause: SkyCause) => void;
+    },
   ): Promise<SkyDesktopResult>;
   /** Does the current handle match? Undefined checks that the service holds no snapshot. */
   isLatest(observationId: string | undefined): boolean;
+  /** Host only. A hint for a separate, live Finder check, never a file grant. */
+  fileContext?(
+    id: string,
+    epoch: number,
+  ):
+    | { kind: "finder"; windowId: number; name: string }
+    | { kind: "safari"; originHash: string }
+    | undefined;
   /** Another native driver may have changed Finder. */
   invalidate?: () => void;
   /** Withdraws running input and forgets the window. Later calls are cancelled. */
@@ -159,12 +188,19 @@ type ObservedAction = Exclude<
   { name: "desktop_inspect_elements" }
 >;
 type Step = { input: MacOperation } | { accessibility: AxOperation };
-type Plan = { steps: Step[] } | { code: string };
+type Plan = { steps: Step[] } | { code: string; reason?: string };
 type ImageSize = { width: number; height: number };
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
   Extract<SkyDesktopResult, { kind: "action" }>,
-  "effect" | "proof" | "observation" | "windows" | "windowsOmitted" | "buttonStillVisible" | "note"
+  | "effect"
+  | "proof"
+  | "observation"
+  | "windows"
+  | "windowsOmitted"
+  | "buttonStillVisible"
+  | "filePanelSubmitted"
+  | "note"
 >;
 
 /** A window left alone this long is observed again before input. */
@@ -198,14 +234,58 @@ const reasons: Record<string, string> = {
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
+  AccessibilityCoverageLimited:
+    "The service could not tell this window or its dialog apart from others, so it sent nothing. Bring the window to the front, then act on the new observation.",
 };
+/** The dialog may be the very thing to use. Keys reach it only once its window is in front. */
+const dialogBehind =
+  "This window is behind another one, so nothing was sent to it or its dialog. If a separate dialog window is in front, use that one first. Otherwise call desktop_activate_window with the pid and window_id in activate, then repeat the input on the new observation.";
+/** More useful than the code alone. Each says what to check next, and that nothing was sent. */
+const causeReasons: Record<SkyCause, string> = {
+  covered:
+    "Something covers that point, so nothing was sent. List the windows and deal with the one in front, or choose a point that is not covered.",
+  path: "Something is in the way of that path, so nothing was sent. Look for a dialog, panel or window in front of it before trying other coordinates.",
+  dialog:
+    "A dialog blocks that control, so nothing was sent. Observe again and deal with the dialog first.",
+  front:
+    "The window did not stay in front, so nothing was sent. Call desktop_activate_window with the pid and window_id in activate, then act on the new observation.",
+  page: "In a covered page, both points must lie inside one visible document. Nothing was sent. Use desktop_activate_window, then act on the new observation.",
+  element:
+    "This control did not accept that operation through Accessibility, so nothing was sent. Choose another operation from its actions.",
+  protected:
+    "The service could not confirm that this field is unprotected, so nothing was sent. Do not try another input method. Ask the owner to enter it.",
+  modifier:
+    "Secure input is on or a modifier key is held down, so nothing was sent. Ask the owner to release the key or finish the secure entry.",
+  shortcut:
+    "The app does not offer this shortcut as one enabled menu command, so nothing was sent. Look for the command in the app's menus.",
+  selection:
+    "The text selection changed, so nothing was sent. Observe again and click once in the text to leave a single insertion point.",
+  focus:
+    "The keyboard focus moved or is not in this window, so nothing was sent. Observe again and focus the field before typing.",
+  range:
+    "The offset and length must cover whole characters inside this element's full value, counted in UTF-16 code units. Nothing was sent.",
+  occupied:
+    "Something else is now at that point, so nothing was sent. Observe again and choose from what is there.",
+};
+/** The input would reach something other than what was observed, even if the window looks the same. */
+const recipientChanged = new Set<SkyCause | undefined>([
+  "focus",
+  "occupied",
+  "protected",
+  "selection",
+]);
 const unavailable = "The desktop service could not do this.";
 const badKey =
   "The desktop service does not know this key or chord. Join key names with +, with at most one " +
   "key that is not a modifier.";
+const namedTextSelection =
+  "Nothing was sent. Use the select_text operation with an offset and a length for this.";
 const quietKey =
   "Every key was delivered, and no visible change followed. Some shortcuts never show one, and " +
   "others take longer. Observe again before repeating it.";
+const unfocusedInput =
+  "The input went to a window that is not focused, and nothing visible changed. A covered page can " +
+  "show an effect late. Observe again and check the result before repeating it.";
 
 /**
  * Native desktop Computer Use through the installed sky-cua service, or nothing when it is not
@@ -323,11 +403,15 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return { kind: "elements", observationId: observation, ...page, next: token };
   }
 
-  async function act(call: ObservedAction, live: Live): Promise<SkyDesktopResult> {
+  async function act(
+    call: ObservedAction,
+    live: Live,
+    onCause?: (cause: SkyCause) => void,
+  ): Promise<SkyDesktopResult> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
-    if ("code" in plan) return refused(plan.code);
+    if ("code" in plan) return refused(plan.code, plan.reason ? { reason: plan.reason } : {});
     const button = buttonKey(call, before);
     const previousPress = button && pressed.get(button);
     if (previousPress === "uncertain") return refused("ButtonDeliveryUncertain");
@@ -356,6 +440,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           continue;
         }
         if (outcome.kind !== "stale" || delivered || rebased) break;
+        if (recipientChanged.has(outcome.cause)) break;
         rebased = true;
       }
       // After a partial delivery even losing the window is not a refusal.
@@ -377,6 +462,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
             effect: "unknown",
             observation,
           };
+        if ("cause" in outcome && outcome.cause) onCause?.(outcome.cause);
         return refused("SnapshotStale", { observation });
       }
       fresh.png.fill(0);
@@ -387,21 +473,37 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const completed = outcome.kind === "confirmed";
     if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
-    if (!delivered && outcome.kind === "stale") return refused("StaleObservation");
+    const because = "cause" in outcome && outcome.cause;
+    const behind = because === "dialog" && !base.window.focused;
+    // The next reply sees only this refusal, so it has to name the window itself.
+    const { pid, windowId } = base.window;
+    const reason = because
+      ? {
+          reason: behind ? dialogBehind : causeReasons[because],
+          ...((behind || because === "front") && { activate: { pid, window_id: windowId } }),
+        }
+      : {};
+    if (because && !delivered && outcome.kind !== "unknown") onCause?.(because);
+    // The window looks the same, so another observation would not clear the path either.
+    if (outcome.kind === "stale" && because === "path")
+      outcome = { kind: "refused", code: "ActionRequiresPhysicalInput" };
+    if (!delivered && outcome.kind === "stale") return refused("StaleObservation", reason);
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       keep({ ...base, id: before.id, pages: before.pages });
       if (call.name === "desktop_drag" || call.name === "desktop_draw") {
         // Both issue native drags. A fresh capture, changing coordinates or
         // refocusing the same window doesn't by itself resolve an obstruction.
-        const { appId, pid, windowId } = base.window;
-        const target = JSON.stringify([appId, pid, windowId, outcome.code]);
+        const target = JSON.stringify([base.window.appId, pid, windowId, outcome.code]);
         const repeated = refusedGesture === target;
         refusedGesture = target;
-        return refused(outcome.code, repeated ? { repeatedGesture: true } : {});
+        return refused(outcome.code, {
+          ...reason,
+          ...(repeated && { repeatedGesture: true }),
+        });
       }
       const unknownKey = call.name === "desktop_press_key" && outcome.code === "InvalidRequest";
-      return refused(outcome.code, unknownKey ? { reason: badKey } : {});
+      return refused(outcome.code, unknownKey ? { reason: badKey } : reason);
     }
 
     refusedGesture = undefined;
@@ -417,19 +519,32 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     ) {
       pressed.set(button, completed ? "confirmed" : "uncertain");
     }
-    const quiet =
-      call.name === "desktop_press_key" && judged.effect === "unchanged" && !judged.windows;
+    const codes = "codes" in outcome ? outcome.codes : [];
+    if (
+      call.name === "desktop_press_key" &&
+      codes.includes("ShortcutEffectVerified") &&
+      judged.effect !== "unknown" &&
+      !judged.proof
+    ) {
+      // The service read the editor's selection back. The image need not show it.
+      judged.effect = "verified";
+      judged.proof = { kind: "state", observed: "text selection" };
+    }
+    const quiet = judged.effect === "unchanged" && !judged.windows && !judged.note;
+    const quietNote =
+      call.name === "desktop_press_key"
+        ? quietKey
+        : codes.includes("ProcessTargetedInput") && unfocusedInput;
     return {
       kind: "action" as const,
       action: call.name,
       completed,
       ...judged,
       ...("code" in outcome && { code: outcome.code }),
-      ...(quiet && { note: quietKey }),
-      ...("codes" in outcome &&
-        outcome.codes.includes("ScrollBoundaryReached") && {
-          note: "This area cannot scroll further in that direction.",
-        }),
+      ...(quiet && quietNote && { note: quietNote }),
+      ...(codes.includes("ScrollBoundaryReached") && {
+        note: "This area cannot scroll further in that direction.",
+      }),
     };
   }
 
@@ -477,9 +592,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       };
     if (proof) return { ...extra, effect: "verified", proof };
     if (!completed || !last.observed) return { ...extra, effect: "unknown" };
+    const submitted = open ? submittedPanel(call, before, last.observed) : undefined;
     return {
       ...extra,
       effect: sameScreen(before.shot, last.observed.shot) ? "unchanged" : "changed",
+      ...(submitted && { filePanelSubmitted: submitted }),
       ...(!listed &&
         buttonRemains(call, before.shot, last.observed.shot) && {
           buttonStillVisible: true,
@@ -500,6 +617,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   async function bring(
     call: Extract<SkyDesktopCall, { name: "desktop_activate_window" | "desktop_launch_app" }>,
     live: Live,
+    onCause?: (cause: SkyCause) => void,
   ) {
     const issued = await inputGrant(live);
     if (!issued) return cancelled(false);
@@ -517,7 +635,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       : await native.activate(target!, issued);
     if (!isLive(live)) return cancelled(outcome.kind === "confirmed" || outcome.kind === "unknown");
     if (outcome.kind === "not_sent") return refused("ServiceUnavailable");
-    if (outcome.kind === "refused" || outcome.kind === "stale") return refused(outcome.code);
+    if (outcome.kind === "refused" || outcome.kind === "stale") {
+      if (outcome.cause) onCause?.(outcome.cause);
+      return refused(outcome.code);
+    }
 
     const completed = outcome.kind === "confirmed";
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
@@ -557,6 +678,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     call: SkyDesktopCall,
     live: Live,
     previous: Promise<void>,
+    onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
     if (!isLive(live)) return cancelled(false);
     try {
@@ -580,9 +702,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           return await observe(call.args, live, previous);
         case "desktop_activate_window":
         case "desktop_launch_app":
-          return await bring(call, live);
+          return await bring(call, live, onCause);
         default:
-          return await act(call, live);
+          return await act(call, live, onCause);
       }
     } catch (error) {
       // Every request after input handles its own failure, so nothing was delivered here.
@@ -593,7 +715,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
 
   return {
     tools: skyDesktopTools,
-    invoke(name, args, { signal, isCurrent, input }) {
+    invoke(name, args, { signal, isCurrent, input, onCause }) {
       const call = parseSkyDesktopCall(name, args);
       if (!call) return Promise.resolve(refused("InvalidArguments"));
       const live = {
@@ -606,7 +728,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         call.name === "desktop_observe" ||
         call.name === "desktop_inspect_elements";
       const previous = captured;
-      const result = (discovery ? written : idle).then(() => run(call, live, previous));
+      const result = (discovery ? written : idle).then(() => run(call, live, previous, onCause));
       // Barriers hold no pixels. Even a failed lookup must wait for an earlier capture before
       // the next capture can publish. An input and its readback exclude all other operations.
       const done = result.then(() => {});
@@ -620,6 +742,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       return result;
     },
     isLatest: (id) => latest?.id === id,
+    fileContext: (id, epoch) =>
+      latest?.id === id && latest.speechEpoch === epoch ? fileContext(latest) : undefined,
     invalidate: () => {
       refusedGesture = undefined;
       keep(undefined);
@@ -667,7 +791,7 @@ function refused(
   extra: Partial<
     Pick<
       Extract<SkyDesktopResult, { kind: "refused" }>,
-      "reason" | "repeatedGesture" | "observation" | "windows" | "windowsOmitted"
+      "reason" | "repeatedGesture" | "activate" | "observation" | "windows" | "windowsOmitted"
     >
   > = {},
 ) {
@@ -789,8 +913,22 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
       return { steps: [input({ kind: "set_value", element_index: element, value })] };
     }
     case "desktop_element": {
-      const { element, operation, action } = call.args;
-      if (!shot.elements[element]) return { code: "UnknownElement" };
+      const { element, operation, action, offset, length } = call.args;
+      const observed = shot.elements[element];
+      if (!observed) return { code: "UnknownElement" };
+      if (operation === "select_text") {
+        if (typeof offset !== "number" || typeof length !== "number")
+          return { code: "InvalidArguments" };
+        if (!canSelectText(observed, shot.capabilities))
+          return { code: "ActionUnsupportedForEnvironment" };
+        if (!observed.state_flags.includes("focused"))
+          return { code: "ActionUnsupportedForEnvironment", reason: causeReasons.focus };
+        return { steps: [input({ kind: "select_text", element_index: element, offset, length })] };
+      }
+      if (operation === "perform" && /^select[ _-]?text$/iu.test(action?.trim() ?? ""))
+        return { code: "ActionUnsupportedForEnvironment", reason: namedTextSelection };
+      const exact = controlOperation(call.args, observed, shot.capabilities);
+      if (exact) return { steps: [input(exact)] };
       return {
         steps: [
           {
@@ -804,6 +942,64 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
       };
     }
   }
+}
+
+/**
+ * The same operation as `mac_action`, when the service has it and the observation offered it. The
+ * service then rechecks the control it observed, and withdraws the operation if the caller leaves.
+ */
+function controlOperation(
+  { element, operation, action = "" }: SkyDesktopArguments<"desktop_element">,
+  { state_flags, semantic_actions }: SkyElement,
+  capabilities: ReadonlySet<string>,
+): MacOperation | undefined {
+  if (!state_flags.includes("enabled") || state_flags.includes("offscreen")) return;
+  const offers = (name: string) => semantic_actions.includes(name);
+  const named = operation === "perform" ? action.toLowerCase().replace(/^ax/, "") : operation;
+  switch (named) {
+    case "toggle":
+      // Named by "perform", this is an app's own action rather than a press.
+      if (operation !== "toggle" || !offers("toggle")) return;
+    // falls through
+    case "press":
+    case "click":
+    case "activate":
+      if (!capabilities.has("mac.press") || !offers("click")) return;
+      return { kind: "press", element_index: element };
+    case "show_menu":
+    case "showmenu":
+      if (!capabilities.has("mac.perform_action") || !offers("showmenu")) return;
+      return { kind: "perform_action", element_index: element, action: "show_menu" };
+    case "pick":
+    case "increment":
+    case "decrement":
+      if (!capabilities.has("mac.perform_action") || !offers(named)) return;
+      return { kind: "perform_action", element_index: element, action: named };
+  }
+}
+
+/** Whether the service offers to select part of this editor's whole, unprotected text. */
+function canSelectText(element: SkyElement, capabilities: ReadonlySet<string>) {
+  const { state_flags, semantic_actions, text } = element;
+  return (
+    capabilities.has("mac.select_text") &&
+    semantic_actions.includes("select_text") &&
+    state_flags.includes("enabled") &&
+    !isConcealed(element) &&
+    !text?.content_suppressed &&
+    !text?.truncated &&
+    typeof text?.content === "string"
+  );
+}
+
+/** The one selected range of an editor that can select text. An insertion point selects nothing. */
+function selectionOf(element: SkyElement, capabilities: ReadonlySet<string>) {
+  if (!canSelectText(element, capabilities)) return;
+  const [range, another] = element.text?.selections ?? [];
+  if (!range || another) return;
+  const { start_offset: offset, end_offset: end } = range;
+  if (offset < 0 || end <= offset || end > (element.text?.content?.length ?? 0)) return;
+  return { offset, length: end - offset };
 }
 
 /** The middle of the part of the element that lies in the image. */
@@ -828,7 +1024,7 @@ function sameScreen(a: Observed["shot"], b: Observed["shot"]) {
 }
 
 function face(element: SkyElement) {
-  const { role, name, description, bounds, state_flags, semantic_actions } = element;
+  const { role, name, description, bounds, state_flags, semantic_actions, text } = element;
   return JSON.stringify([
     role,
     name,
@@ -837,6 +1033,9 @@ function face(element: SkyElement) {
     bounds,
     state_flags,
     semantic_actions,
+    // Typing replaces the selection, which a covered window may not have drawn yet.
+    text?.caret_offset,
+    text?.selections,
   ]);
 }
 
@@ -844,6 +1043,55 @@ function face(element: SkyElement) {
 function valueOf({ value, text, numeric_value, state_flags }: SkyElement) {
   if (text?.content_suppressed || state_flags.includes("password")) return;
   return text?.content ?? value ?? numeric_value?.current.toString();
+}
+
+/** Never take the browser origin from a page control with a matching label. */
+function inBrowserToolbar(field: SkyElement, elements: SkyElement[]) {
+  let toolbar = false;
+  let node = field;
+  while (node.parent_index != null) {
+    // The snapshot is in tree order. A bad or cyclic link breaks the proof.
+    if (node.parent_index >= node.element_index) return false;
+    node = elements[node.parent_index]!;
+    if (node.role === "document") return false;
+    if (node.role === "tool_bar") toolbar = true;
+  }
+  return toolbar && node.role === "window";
+}
+
+function fileContext({
+  window,
+  shot,
+}: Observed): ReturnType<NonNullable<SkyDesktop["fileContext"]>> {
+  if (window.hidden || !window.focused) return;
+  const finder = window.appId === "com.apple.finder";
+  if (!finder && window.appId !== "com.apple.Safari") return;
+  const [field, other] = shot.elements.filter(
+    (e) =>
+      e.role === "text" &&
+      (finder
+        ? e.state_flags.includes("selected")
+        : [e.name, e.description].some(
+            (label) => label && /^smart search field(?: in a private window)?$/iu.test(label),
+          )),
+  );
+  if (
+    !field ||
+    other ||
+    !visibleCenter(field, shot) ||
+    field.state_flags.includes("hidden") ||
+    field.text?.truncated
+  )
+    return;
+  const value = valueOf(field);
+  if (!value) return;
+  if (finder) return { kind: "finder", windowId: window.windowId, name: value };
+  if (!inBrowserToolbar(field, shot.elements)) return;
+  // Never save a URL. The matching quarantine record is read directly from the
+  // selected file, and includes the origins of both the blob and its creator.
+  const url = URL.parse(value);
+  if (!url || url.protocol !== "https:" || url.username || url.password) return;
+  return { kind: "safari", originHash: createHash("sha256").update(url.origin).digest("hex") };
 }
 
 /** The state each element operation must leave behind. */
@@ -856,7 +1104,11 @@ const expectedStates: Partial<Record<keyof typeof elementOperations, string>> = 
 
 function wantsProof(call: SkyDesktopCall) {
   if (call.name === "desktop_element")
-    return call.args.operation === "toggle" || call.args.operation in expectedStates;
+    return (
+      call.args.operation === "toggle" ||
+      call.args.operation === "select_text" ||
+      call.args.operation in expectedStates
+    );
   return call.name === "desktop_set_value" || call.name === "desktop_type_text";
 }
 
@@ -875,7 +1127,13 @@ function prove(
       const [was, now] = [plain(valueOf(previous) ?? ""), plain(valueOf(element) ?? "")];
       return now.split(typed).length > was.split(typed).length;
     });
-    return field && { kind: "text", observed: clip(valueOf(field) ?? "") };
+    if (!field) return;
+    const named = namesFile(call, field.element_index, before, after);
+    return {
+      kind: "text",
+      observed: clip(valueOf(field) ?? ""),
+      ...(named && { fileNameField: true }),
+    };
   }
   const aim = selectingAim(call, before);
   if (aim)
@@ -883,7 +1141,10 @@ function prove(
   if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
 
   const previous = before.elements[call.args.element]!;
-  const element = after.elements[call.args.element];
+  const element =
+    call.name === "desktop_set_value" && saveSheetOf(previous, before)
+      ? sameField(previous, after)
+      : after.elements[previous.element_index];
   if (!element || !sameElement(previous, element)) return;
   if (call.name === "desktop_set_value") {
     const value = valueOf(element);
@@ -891,7 +1152,21 @@ function prove(
     if (value === undefined) return;
     const number = wanted.trim() ? Number(wanted) : Number.NaN;
     const same = plain(value) === plain(wanted) || element.numeric_value?.current === number;
-    return same ? { kind: "value", observed: clip(value) } : undefined;
+    if (!same) return;
+    const named = namesFile(call, element.element_index, before, after, previous);
+    return { kind: "value", observed: clip(value), ...(named && { fileNameField: true }) };
+  }
+  if (call.args.operation === "select_text") {
+    const { offset, length } = call.args;
+    if (!canSelectText(element, after.capabilities)) return;
+    const selected = selectionOf(element, after.capabilities);
+    const { caret_offset, selections } = element.text ?? {};
+    const placed = length
+      ? selected?.offset === offset && selected?.length === length
+      : caret_offset === offset && !selections?.length;
+    const kept = valueOf(element) === valueOf(previous);
+    if (!placed || !kept || !element.state_flags.includes("focused")) return;
+    return { kind: "state", observed: "text selection" };
   }
   if (call.args.operation === "toggle") {
     const [was, now] = [previous, element].map(({ state_flags }) =>
@@ -902,6 +1177,282 @@ function prove(
   const expected = expectedStates[call.args.operation];
   if (expected && element.state_flags.includes(expected))
     return { kind: "state", observed: expected };
+}
+
+/** Whether a verified input left exactly its own text as the name in one unchanged save sheet. */
+function namesFile(
+  call: Extract<SkyDesktopCall, { name: "desktop_set_value" | "desktop_type_text" }>,
+  index: number,
+  before: Observed["shot"],
+  after: Observed["shot"],
+  previous = before.elements[index]!,
+) {
+  const typed = call.name === "desktop_type_text";
+  const wanted = typed ? call.args.text : call.args.value;
+  const field = after.elements[index]!;
+  if (!wanted || /\p{Cc}/u.test(wanted) || valueOf(field) !== wanted) return false;
+
+  const [was, now] = [saveSheetOf(previous, before), saveSheetOf(field, after)];
+  if (!was || !now || was.element_index !== now.element_index || !sameElement(was, now))
+    return false;
+  // A value is set on a chosen element. Typing goes wherever the focus is.
+  return !typed || [before, after].every((shot) => holdsOnlyFocus(shot.elements[index]!, shot));
+}
+
+/**
+ * The native save sheet whose name field this is. Every part has to fit: a sheet called "save" in
+ * a window and outside any web page, one "Save As:" directly left of the field, and one Save and
+ * one Cancel button. Other wordings and languages are not recognized.
+ */
+function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | undefined {
+  if (shot.accessibility !== "complete") return;
+  const sheets = nativeSheets(shot.elements);
+  const index = sheets[field.element_index];
+  const sheet = index === undefined ? undefined : shot.elements[index];
+  if (sheet?.role !== "dialog" || !isCalled(sheet, /^save$/iu, savePanel.sheet)) return;
+  if (isConcealed(sheet) || !visibleCenter(sheet, shot)) return;
+
+  const value = valueOf(field);
+  const contradictory =
+    field.value != null && field.text?.content != null && field.value !== field.text.content;
+  const unnamed = labelsOf(field, savePanel.field).every(
+    (label) => label === value || saveAs.test(label),
+  );
+  if (
+    field.role !== "text" ||
+    !unnamed ||
+    contradictory ||
+    field.text?.truncated ||
+    field.text?.content_suppressed ||
+    !field.state_flags.includes("enabled") ||
+    !field.semantic_actions.includes("set_value") ||
+    !isWhole(field, shot)
+  )
+    return;
+
+  const inside = shot.elements.filter(
+    (element) => element !== field && sheets[element.element_index] === index,
+  );
+  const only = (role: string, wanted: RegExp, part: NativePart) => {
+    // One that also says something else still leaves it unclear which is meant.
+    const [found, another] = inside.filter(
+      (element) =>
+        element.role === role &&
+        !element.semantic_actions.includes("set_value") &&
+        labelsOf(element, part).some((label) => wanted.test(label)),
+    );
+    if (!found || another || !isCalled(found, wanted, part)) return;
+    return isWhole(found, shot) ? found : undefined;
+  };
+  const label = only("text", saveAs, savePanel.label);
+  const save = only("button", /^save$/iu, savePanel.save);
+  const cancel = only("button", /^cancel$/iu, savePanel.cancel);
+  if (!label || !save || !cancel) return;
+  const shown = valueOf(label);
+  if ((shown && !saveAs.test(shown)) || !labels(label, field, inside)) return;
+  // The sheet disables Save while the name is empty.
+  if (!cancel.state_flags.includes("enabled")) return;
+  if (value && !save.state_flags.includes("enabled")) return;
+  return sheet;
+}
+
+/**
+ * Which native file panel a delivered input submitted. The input must name the panel's own button,
+ * the panel must be the only dialog before, and a whole view of the same window must show none
+ * after. For an Open panel this does not say that a file loaded, or which one was chosen.
+ */
+function submittedPanel(call: SkyDesktopCall, before: Observed, after: Observed) {
+  const { shot } = before;
+  const button = namedPress(call, shot);
+  if (!button || before.window.hidden || after.window.hidden) return;
+  const [sheet, another] = shot.elements.filter(isDialog);
+  if (!sheet || another || shot.accessibility !== "complete") return;
+  const saves = isIdentified(sheet, savePanel.sheet);
+  if (!saves && !isIdentified(sheet, openSheet)) return;
+
+  const sheets = nativeSheets(shot.elements);
+  const inside = shot.elements.filter(
+    ({ element_index }) => sheets[element_index] === sheet.element_index,
+  );
+  // A whole sheet has exactly one button called Save or Open, so this has to be it.
+  if (
+    !inside.includes(button) ||
+    button.role !== "button" ||
+    !isCalled(button, saves ? /^save$/iu : /^open$/iu, savePanel.save) ||
+    !isIdentified(button, savePanel.save) ||
+    !button.state_flags.includes("enabled") ||
+    !button.semantic_actions.includes("click") ||
+    !(saves
+      ? inside.some(
+          (field) =>
+            field.semantic_actions.includes("set_value") && saveSheetOf(field, shot) === sheet,
+        )
+      : isOpenSheet(sheet, inside, shot))
+  )
+    return;
+  // A click goes to the middle of the button. The page behind the sheet cannot receive it.
+  const point = visibleCenter(button, shot)!;
+  if (inside.some((other) => other !== button && other.role === "button" && covers(other, point)))
+    return;
+
+  const { accessibility, elements } = after.shot;
+  if (accessibility !== "complete" || elements.some(isDialog)) return;
+  if (!elements.some(({ role }) => role === "window")) return;
+  return saves ? ("save" as const) : ("open" as const);
+}
+
+/**
+ * Whether this is a whole native Open sheet, as Sky CUA 0.12.14 reported one: directly in a
+ * standard window, with one Open and one Cancel button directly in it. Both are enabled, which Open
+ * is only with a file selected. Its fields and files are not considered.
+ */
+function isOpenSheet(sheet: SkyElement, inside: SkyElement[], shot: Observed["shot"]) {
+  const root = shot.elements[0]!;
+  const standard = root.description?.split(" ").includes("subrole=AXStandardWindow");
+  if (root.role !== "window" || !standard || isConcealed(root) || !visibleCenter(root, shot))
+    return false;
+
+  const isPlain = (element: SkyElement, wanted: RegExp, part: NativePart) =>
+    isIdentified(element, part) &&
+    isCalled(element, wanted, part) &&
+    isWhole(element, shot) &&
+    !valueOf(element) &&
+    !element.text?.content_suppressed;
+  const holds = (wanted: RegExp, part: NativePart) => {
+    const [found, another] = inside.filter(
+      (element) =>
+        isIdentified(element, part) ||
+        (element.role === "button" && labelsOf(element, part).some((label) => wanted.test(label))),
+    );
+    return (
+      !!found &&
+      !another &&
+      found.role === "button" &&
+      found.parent_index === sheet.element_index &&
+      found.state_flags.includes("enabled") &&
+      found.semantic_actions.includes("click") &&
+      within(found, sheet) &&
+      isPlain(found, wanted, part)
+    );
+  };
+  return (
+    sheet.parent_index === root.element_index &&
+    isPlain(sheet, /^open$/iu, openSheet) &&
+    holds(/^open$/iu, savePanel.save) &&
+    holds(/^cancel$/iu, savePanel.cancel)
+  );
+}
+
+function isDialog({ role }: SkyElement) {
+  return role === "dialog";
+}
+
+/** The element that a single press names. A point or a key only implies one. */
+function namedPress(call: SkyDesktopCall, shot: Observed["shot"]) {
+  if (call.name !== "desktop_click" && call.name !== "desktop_element") return;
+  // A double click is a press to `buttonAim`, but not to `selectingAim`.
+  const aim = call.name === "desktop_click" ? selectingAim(call, shot) : buttonAim(call, shot);
+  return aim && call.args.element !== undefined ? shot.elements[call.args.element] : undefined;
+}
+
+/** Whether the service gave exactly this part's role and identifier. */
+function isIdentified({ description }: SkyElement, { role, identifier }: NativePart) {
+  return description === `ax_role=${role} identifier=${identifier}`;
+}
+
+const saveAs = /^save as:?$/iu;
+
+type NativePart = { role: string; identifier: string };
+
+/** The accessibility role and identifier macOS gives each part of its save sheet. */
+const savePanel = {
+  sheet: { role: "AXSheet", identifier: "save-panel" },
+  label: { role: "AXStaticText", identifier: "nameFieldLabel" },
+  field: { role: "AXTextField", identifier: "saveAsNameTextField" },
+  save: { role: "AXButton", identifier: "OKButton" },
+  cancel: { role: "AXButton", identifier: "CancelButton" },
+} satisfies Record<string, NativePart>;
+
+/** The Open panel's sheet. Its two buttons have the identifiers of those in the save sheet. */
+const openSheet: NativePart = { role: "AXSheet", identifier: "open-panel" };
+
+/** For each element, its innermost dialog, or -1 without one. Undefined in a page or a bad tree. */
+function nativeSheets(elements: SkyElement[]) {
+  const sheets: (number | undefined)[] = [];
+  for (const { element_index, parent_index, role } of elements) {
+    const root = role === "window" ? -1 : undefined;
+    // The snapshot is in tree order. A bad or cyclic link breaks the proof.
+    const above =
+      parent_index == null ? root : parent_index < element_index ? sheets[parent_index] : undefined;
+    const native = above !== undefined && role !== "document";
+    sheets.push(native ? (role === "dialog" ? element_index : above) : undefined);
+  }
+  return sheets;
+}
+
+/** Whether a label is on the field's own row, directly left of it, with no other text there. */
+function labels(label: SkyElement, field: SkyElement, others: SkyElement[]) {
+  const [left, right] = [label.bounds!, field.bounds!];
+  const gap = right.x - (left.x + left.width);
+  const middles = left.y + left.height / 2 - (right.y + right.height / 2);
+  if (gap < 0 || gap > right.height || Math.abs(middles) > right.height / 4) return false;
+  return !others.some((other) => {
+    const { bounds } = other;
+    if (other === label || isConcealed(other) || bounds?.space !== "stream_pixels") return false;
+    return (
+      (other.role === "text" || other.semantic_actions.includes("set_value")) &&
+      bounds.y < right.y + right.height &&
+      bounds.y + bounds.height > right.y &&
+      bounds.x < right.x + right.width &&
+      bounds.x + bounds.width > left.x
+    );
+  });
+}
+
+/** Whether nothing but the field and what contains it reports the focus. */
+function holdsOnlyFocus(field: SkyElement, { elements }: Observed["shot"]) {
+  const holders = new Set([field]);
+  // `nativeSheets` already found this chain to be sound.
+  for (let node = field; node.parent_index != null; holders.add(node))
+    node = elements[node.parent_index]!;
+  const focused = elements.filter(({ state_flags }) => state_flags.includes("focused"));
+  return focused.includes(field) && focused.every((element) => holders.has(element));
+}
+
+/** Whether its name and description both say this, apart from the service's own words for it. */
+function isCalled(element: SkyElement, wanted: RegExp, part: NativePart) {
+  const given = labelsOf(element, part);
+  return given.length > 0 && given.every((label) => wanted.test(label));
+}
+
+/**
+ * Its name and description, without the words the service puts in their place: this part's exact
+ * role, followed in a description by its exact identifier if it has one. Any other is a label.
+ */
+function labelsOf({ name, description }: SkyElement, { role, identifier }: NativePart) {
+  const bare = `ax_role=${role}`;
+  return [
+    name !== bare && name,
+    description !== bare && description !== `${bare} identifier=${identifier}` && description,
+  ].filter((label): label is string => !!label);
+}
+
+function isConcealed({ state_flags }: SkyElement) {
+  return state_flags.some((flag) =>
+    ["hidden", "invisible", "offscreen", "password"].includes(flag),
+  );
+}
+
+/** Whether all of it lies in the image. */
+function isWhole(element: SkyElement, shot: ImageSize) {
+  const { bounds } = element;
+  if (!bounds || isConcealed(element) || !visibleCenter(element, shot)) return false;
+  return (
+    bounds.x >= 0 &&
+    bounds.y >= 0 &&
+    bounds.x + bounds.width <= shot.width &&
+    bounds.y + bounds.height <= shot.height
+  );
 }
 
 /** An activation names its element. A click reaches whatever is at its point. */
@@ -1059,6 +1610,18 @@ function sameElement(a: SkyElement, b: SkyElement) {
   return a.role === b.role && named && a.bounds?.x === b.bounds?.x && a.bounds?.y === b.bounds?.y;
 }
 
+/**
+ * A save sheet's name field after a readback. A list that loads above it moves its id, never its
+ * place. Elsewhere a list can slide its next row into that place, so only the id will do.
+ */
+function sameField(previous: SkyElement, after: Observed["shot"]) {
+  const element = after.elements[previous.element_index];
+  if (element && sameElement(previous, element)) return element;
+  if (!previous.bounds) return;
+  const [moved, another] = after.elements.filter((other) => sameElement(previous, other));
+  return another ? undefined : moved;
+}
+
 const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");
 
 function clip(text: string) {
@@ -1101,14 +1664,16 @@ function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
 }
 
 /** Labelled or operable elements in window order, with secure text already withheld. */
-function eligible(elements: SkyElement[], find: string | undefined) {
+function eligible({ elements, capabilities }: Observed["shot"], find: string | undefined) {
   const wanted = find?.toLowerCase();
   return elements.flatMap((element) => {
     const label = element.name || element.description;
     const shown = valueOf(element);
     // Some controls take their label from their value.
     const value = shown === label ? undefined : shown;
-    const actions = element.semantic_actions;
+    const actions = element.semantic_actions.filter(
+      (action) => action !== "select_text" || canSelectText(element, capabilities),
+    );
     if (!label && !value && !actions.length) return [];
     if (
       wanted &&
@@ -1118,7 +1683,14 @@ function eligible(elements: SkyElement[], find: string | undefined) {
     const states = element.state_flags.filter(
       (flag) => !["ax", "enabled", "focusable"].includes(flag),
     );
-    return { element, label, value, actions, states };
+    return {
+      element,
+      label,
+      value,
+      actions,
+      states,
+      selection: selectionOf(element, capabilities),
+    };
   });
 }
 
@@ -1130,10 +1702,10 @@ function boxOf({ bounds }: SkyElement) {
 
 /** One page of elements in full, in id order. An element larger than a page spans several. */
 function pageElements(
-  { elements }: Observed["shot"],
+  shot: Observed["shot"],
   { find, element: first, offset }: Place,
 ): { elements: SkyDesktopElement[]; remaining: number; next?: Place } {
-  const rest = eligible(elements, find).filter(({ element }) => element.element_index >= first);
+  const rest = eligible(shot, find).filter(({ element }) => element.element_index >= first);
   const page: SkyDesktopElement[] = [];
   let left = MAX_ELEMENT_CHARS - 1;
   for (const [position, item] of rest.entries()) {
@@ -1158,7 +1730,7 @@ type Eligible = ReturnType<typeof eligible>[number];
 
 /** The label, the value and the actions count as one sequence, which `from` and `to` cut. */
 function detail(
-  { element, label, value, actions, states }: Eligible,
+  { element, label, value, actions, states, selection }: Eligible,
   from = 0,
   to = Number.POSITIVE_INFINITY,
 ): SkyDesktopElement {
@@ -1179,6 +1751,7 @@ function detail(
     ...(valuePart && { value: valuePart }),
     ...(!from && states.length && { states }),
     ...(actionPart.length && { actions: actionPart }),
+    ...(!from && selection && { selection }),
     ...(box && { box }),
     ...(from && { continued: true as const }),
     ...(to < valueEnd + actions.length && { partial: true as const }),
@@ -1200,13 +1773,53 @@ function largestFit(item: Eligible, from: number) {
   return splits && low - 1 > from ? low - 1 : low;
 }
 
+const collections = new Set(["browser", "grid", "list", "table", "tree"]);
+
+/**
+ * How each element belongs to the open dialog: 2 for its own controls, 1 for what is inside a list
+ * in it, and 0 for the rest. The innermost dialog that holds the focus counts, or else every dialog.
+ */
+function dialogRanks(shot: Observed["shot"]) {
+  const { elements } = shot;
+  // The snapshot is in tree order. A parent that does not come first places nothing.
+  const parents = elements.map(({ element_index, parent_index }) =>
+    parent_index != null && parent_index < element_index ? parent_index : undefined,
+  );
+  const dialogs: (number | undefined)[] = [];
+  for (const [index, { role }] of elements.entries()) {
+    const parent = parents[index];
+    dialogs.push(role === "dialog" ? index : parent === undefined ? undefined : dialogs[parent]);
+  }
+  const active = dialogs.findLast((dialog, index) => {
+    const element = elements[index]!;
+    return (
+      dialog !== undefined &&
+      element.state_flags.includes("focused") &&
+      visibleCenter(element, shot) !== undefined
+    );
+  });
+
+  const ranks: number[] = [];
+  for (const [index, { role }] of elements.entries()) {
+    const parent = parents[index];
+    const above = parent === undefined ? 0 : ranks[parent]!;
+    const opens = active === undefined ? role === "dialog" : index === active;
+    const listed = parent !== undefined && collections.has(elements[parent]!.role);
+    ranks.push(opens ? 2 : listed ? Math.min(above, 1) : above);
+  }
+  return ranks;
+}
+
 /**
  * Labelled or operable elements, in window order. All share one text budget: as many as possible
  * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
- * or the focus, and any dialog, comes first in both, then what is visible.
+ * or the focus, and any dialog, comes first in both, then what is visible. The visible controls of
+ * an open dialog get their detail before the window behind it is listed at all.
  */
-function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
-  const useful = eligible(elements, find).map(({ element, label, value, actions, states }) => {
+function listElements(shot: Observed["shot"], find: string | undefined) {
+  const ranks = dialogRanks(shot);
+  const useful = eligible(shot, find).map((item) => {
+    const { element, label, value, actions, states, selection } = item;
     const box = boxOf(element);
     const short: SkyDesktopElement = {
       id: element.element_index,
@@ -1218,26 +1831,30 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
       ...short,
       ...(value && { value: clip(value) }),
       ...(actions.length && { actions }),
+      ...(selection && { selection }),
       ...(box && { box }),
     };
     const brief: SkyDesktopElement = { ...short, brief: true };
     const fullSize = JSON.stringify(full).length + 1;
     const briefSize = JSON.stringify(brief).length + 1;
     const complete = fullSize <= briefSize;
+    const visible = !!visibleCenter(element, shot);
     return {
       full,
       listed: complete ? full : brief,
       size: complete ? fullSize : briefSize,
       cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
       detail: complete ? 0 : fullSize - briefSize,
-      visible: !!visibleCenter(element, { width, height }),
+      visible,
+      dialog: visible ? ranks[element.element_index]! : 0,
       holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
     };
   });
 
-  const ranked = useful.toSorted(
-    (a, b) => Number(b.holds) - Number(a.holds) || Number(b.visible) - Number(a.visible),
+  const placed = useful.toSorted(
+    (a, b) => b.dialog - a.dialog || Number(b.visible) - Number(a.visible),
   );
+  const ranked = placed.toSorted((a, b) => Number(b.holds) - Number(a.holds));
   let left = MAX_ELEMENT_CHARS - 1;
   const spend = (size: number, keep = 0) => {
     if (left - size < keep) return false;
@@ -1248,16 +1865,26 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
   const chosen = new Set(
     ranked.filter(({ holds, size }) => holds && spend(size, MAX_ELEMENT_CHARS / 2)),
   );
-  for (const item of useful.toSorted((a, b) => Number(b.visible) - Number(a.visible)))
-    if (!chosen.has(item) && spend(item.size)) chosen.add(item);
-  for (const item of ranked)
-    if (chosen.has(item) && item.detail && spend(item.detail)) item.listed = item.full;
+  const list = (items: typeof useful, keep?: number) => {
+    for (const item of items) if (!chosen.has(item) && spend(item.size, keep)) chosen.add(item);
+  };
+  const expand = (items: typeof useful, keep?: number) => {
+    for (const item of items)
+      if (chosen.has(item) && item.listed !== item.full && spend(item.detail, keep))
+        item.listed = item.full;
+  };
+  const controls = ranked.filter(({ dialog }) => dialog === 2);
+  // Even with very many controls, the first ones get their detail and other elements some room.
+  list(controls, MAX_ELEMENT_CHARS / 4);
+  expand(controls, MAX_ELEMENT_CHARS / 8);
+  list(placed);
+  expand(ranked);
 
   const listed = [...chosen].map((item) => item.listed).toSorted((a, b) => a.id - b.id);
   const omitted = useful.length - listed.length;
   const notes = [
     listed.some(({ brief }) => brief) &&
-      "Elements marked brief may also have a value, actions and a box. Their ids still work.",
+      "Elements marked brief may also have a value, actions, a text selection and a box. Their ids still work.",
     [...chosen].some(({ cut }) => cut) && "Longer labels and values are cut.",
     omitted && `${omitted} more elements are not listed.`,
   ].filter((text) => typeof text === "string");

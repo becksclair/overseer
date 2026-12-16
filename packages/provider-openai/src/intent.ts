@@ -15,6 +15,8 @@ export type TurnIntent =
   | "desktop"
   /** Corrects the current Mac goal or requests an action that depends on it. */
   | "desktop_followup"
+  /** Explicitly amends the same just-finished file operation. */
+  | "desktop_correction"
   /** The caller identified what to change in the current Mac task, but omitted the new value. */
   | "desktop_incomplete"
   /** A progress question requires no new action or inspection. */
@@ -65,6 +67,7 @@ export type TurnIntentRequest = {
   desktopHeld?: boolean;
   /** Earlier scoped caller requests and corrections in this grant, for reference only. */
   desktopReference?: boolean;
+  desktopFileVerified?: boolean;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
@@ -243,6 +246,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     assistantName,
     desktopHeld,
     desktopReference,
+    desktopFileVerified,
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
@@ -265,6 +269,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       (activeTask !== undefined || waitingTask?.state === "offered");
     const unclearTarget = ordinaryContext ? "desktop_unclear" : "unsure";
     const canFollowUp = desktopMode === "on" && desktopActive && desktopReference;
+    const canCorrect =
+      desktopMode === "on" &&
+      desktopReference &&
+      desktopFileVerified &&
+      !desktopActive &&
+      !activeTask &&
+      !waitingTask;
     if (desktopMode) {
       // The same scope decision applies whether or not Live supplied a commentary ID.
       choices = choices.filter(
@@ -286,11 +297,13 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         },
         {
           value: "desktop",
-          description: canFollowUp
-            ? "An independent Mac operation with its own goal. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. No correction or dependence on the previous work."
-            : desktopActive && desktopHeld
-              ? "A different Mac operation or a change to the goal, destination or target. Includes changing what to open or navigate to before inspection. Excludes continuing the original goal unchanged."
-              : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. If interaction is requested before inspection, the request as a whole is desktop.",
+          description: canCorrect
+            ? "A new Mac operation, including another step, a broader request or a different item. Excludes explicitly correcting the same completed file operation."
+            : canFollowUp
+              ? "An independent Mac operation with its own goal. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. No correction or dependence on the previous work."
+              : desktopActive && desktopHeld
+                ? "A different Mac operation or a change to the goal, destination or target. Includes changing what to open or navigate to before inspection. Excludes continuing the original goal unchanged."
+                : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. If interaction is requested before inspection, the request as a whole is desktop.",
         },
         {
           value: "unsure",
@@ -319,6 +332,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               "The caller directly asks this assistant to change a specific detail of the current Mac task and identifies that detail, but leaves its replacement missing. Excludes unclear targets, speech to others, quotes, dictation and background speech.",
           },
         );
+      if (canCorrect)
+        choices.push({
+          value: "desktop_correction",
+          description:
+            "Explicitly corrects the destination or name for the very same file operation just completed, even if restating the original source. Requires a clear replacement. No new goal or additional action.",
+        });
       if (ordinaryContext)
         choices.push({
           value: "desktop_unclear",
@@ -394,10 +413,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                       ? "A request to stop or leave something as it is cancels the work. Classify a separate goal independently, even if requested in parallel."
                       : "Filler alone means none. Stop overrides any earlier request.",
                     "Questions about how to do something yourself are conversation.",
-                    desktopReference
-                      ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
-                      : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
-                    canFollowUp
+                    canCorrect
+                      ? "The earlier file request ended. Use it only to resolve an explicit correction. A doubtful reference or a value alone is unsure."
+                      : desktopReference
+                        ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
+                        : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
+                    canFollowUp || canCorrect
                       ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
                       : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
@@ -418,9 +439,11 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
                 {
                   role: "developer" as const,
-                  text: canFollowUp
-                    ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
-                    : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
+                  text: canCorrect
+                    ? "Only a clear correction of that same operation is desktop_correction. Progress alone is status."
+                    : canFollowUp
+                      ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
+                      : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
                 },
                 ...dialogue.slice(-1),
               ]

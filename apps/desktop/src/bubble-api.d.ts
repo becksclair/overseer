@@ -7,6 +7,7 @@ type BubbleSnapshotState = {
 type BubblePresentation = {
   active: boolean;
   visible: boolean;
+  compact?: boolean;
   activity: import("@overseer/ui").VoiceOrbActivity;
   text: string;
   audio: { low: number; mid: number; high: number; overall: number };

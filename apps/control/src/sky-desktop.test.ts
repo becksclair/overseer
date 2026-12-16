@@ -20,6 +20,7 @@ import {
   createSkyDesktop,
   skyDesktop,
   type SkyDesktop,
+  type SkyDesktopElement,
   type SkyDesktopResult,
 } from "./sky-desktop.ts";
 
@@ -63,6 +64,14 @@ const element = (index: number, role: string, name: string, extra: Json = {}) =>
 let root: string;
 let copies: string;
 let service: Awaited<ReturnType<typeof startService>>;
+/** The one text field in the default window. */
+const editor = () => service.elements[1]!;
+/** What the service would read back for this range. */
+const selectRange = (offset: number, length: number) =>
+  Object.assign(editor().text, {
+    caret_offset: offset + length,
+    selections: length ? [{ start_offset: offset, end_offset: offset + length }] : [],
+  });
 let desktop: SkyDesktop;
 let previousTmpdir: string | undefined;
 
@@ -84,7 +93,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The parts of the sky-cua 0.12.11 service that the driver relies on, over synthetic windows. */
+/** The parts of the sky-cua service that the driver relies on, over synthetic windows. */
 async function startService(socketPath: string) {
   const fake = {
     socketPath,
@@ -96,6 +105,8 @@ async function startService(socketPath: string) {
       Object.assign(window, { focused: index === 0, hidden: false }),
     ) as Json[],
     screen: screens[0] as Buffer,
+    size: { width: 200, height: 100 },
+    complete: true,
     elements: [
       element(0, "button", "Send", { semantic_actions: ["click", "activate"] }),
       element(1, "text", "Subject", {
@@ -112,6 +123,7 @@ async function startService(socketPath: string) {
     ] as Json[],
     /** The service's one newest snapshot, whoever captured it. */
     newest: "",
+    capabilities: ["appshot_capture.v1"],
     capture: (_request: Json): Answer | Promise<Answer> => undefined,
     /** Applies an action. Returning an answer replaces the successful one. */
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
@@ -133,7 +145,7 @@ async function startService(socketPath: string) {
           ok: true,
           service_socket: socketPath,
           protocol_version: 1,
-          capabilities: ["appshot_capture.v1"],
+          capabilities: fake.capabilities,
           desktop_env: {},
           browser_env: {
             SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(root, "sky-cua/codex-browser.sock"),
@@ -193,7 +205,7 @@ async function startService(socketPath: string) {
       result: {
         request_id: request.request_id,
         application: { name: "Fixture", ...window },
-        image: { ...image, path: join(copies, filename), dimensions: { width: 200, height: 100 } },
+        image: { ...image, path: join(copies, filename), dimensions: fake.size },
         ax_status: "available",
         capture_scope: "window",
         capture_backend: "screen_capture_kit",
@@ -209,7 +221,7 @@ async function startService(socketPath: string) {
             snapshot_id: fake.newest,
             session_id: request.context.session_id,
           },
-          coverage: { semantics_complete: true },
+          coverage: { semantics_complete: fake.complete },
           image: {
             ...image,
             filename,
@@ -253,7 +265,104 @@ const box = (y: number, x = 10, width = 100, height = 10) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
 
+/** Two unlabelled rows whose neighbours look alike. */
+const twinRows = (first: number, y: number) => [
+  element(first, "check_box", "", { state_flags: ["ax", "toggle_on"], ...box(y) }),
+  element(first + 1, "check_box", "", {
+    state_flags: ["ax", "toggle_off"],
+    semantic_actions: ["toggle"],
+    ...box(y + 20),
+  }),
+  element(first + 2, "text", "", { value: "Paid", ...box(y + 40) }),
+  element(first + 3, "text", "", {
+    value: "Due",
+    semantic_actions: ["set_value"],
+    ...box(y + 60),
+  }),
+];
+
+const boxAt = (x: number, y: number, width: number, height: number) => ({
+  bounds: { x, y, width, height, space: "stream_pixels" },
+});
+
 const offscreen = { bounds: { x: 0, y: 500, width: 9, height: 9, space: "stream_pixels" } };
+
+test("only the current Finder view can identify a single visible selected file", async () => {
+  service.windows[0]!.app_id = "com.apple.finder";
+  const file = element(0, "text", "ax_role=AXTextField", {
+    value: "Report.png",
+    state_flags: ["ax", "selected"],
+  });
+  service.elements = [file];
+  const first = await observe();
+  expect(desktop.fileContext?.(first.id, 0)).toEqual({
+    kind: "finder",
+    windowId: 7,
+    name: "Report.png",
+  });
+  expect(desktop.fileContext?.(first.id, 1)).toBeUndefined();
+  for (const other of [
+    [file, { ...file, element_index: 1, value: "second.png" }],
+    [{ ...file, state_flags: ["selected", "password"] }],
+    [{ ...file, state_flags: ["selected", "hidden"] }],
+    [{ ...file, state_flags: ["selected", "offscreen"] }],
+    [{ ...file, text: { content_suppressed: true } }],
+    [{ ...file, ...offscreen }],
+    [{ ...file, state_flags: [] }],
+  ]) {
+    service.elements = other;
+    expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+  }
+  expect(desktop.fileContext?.(first.id, 0)).toBeUndefined();
+  service.elements = [file];
+  service.windows[0]!.app_id = "com.example.Finder";
+  desktop.invalidate?.();
+  expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+});
+
+test("only Safari's visible HTTPS address can supply the private browser origin", async () => {
+  service.windows[0]!.app_id = "com.apple.Safari";
+  const chrome = [element(0, "window", ""), element(1, "tool_bar", "", { parent_index: 0 })];
+  const field = element(2, "text", "Smart Search field in a private window", {
+    parent_index: 1,
+    value: "https://Example.org:443/doc?q=private",
+  });
+  service.elements = [...chrome, field];
+  const result = await observe();
+  expect(desktop.fileContext?.(result.id, 0)).toEqual({
+    kind: "safari",
+    originHash: createHash("sha256").update("https://example.org").digest("hex"),
+  });
+  expect(desktop.fileContext?.(result.id, 1)).toBeUndefined();
+  for (const elements of [
+    [field, { ...field, element_index: 3 }],
+    [{ ...field, parent_index: 0 }],
+    [{ ...field, parent_index: 4 }],
+    [{ ...field, parent_index: 2 }],
+    [
+      element(2, "document", "", { parent_index: 1 }),
+      { ...field, element_index: 3, parent_index: 2 },
+    ],
+    [
+      element(2, "document", "", { parent_index: 0 }),
+      element(3, "tool_bar", "", { parent_index: 2 }),
+      { ...field, element_index: 4, parent_index: 3 },
+    ],
+    [{ ...field, value: "http://example.org" }],
+    [{ ...field, value: "https://other@example.org" }],
+    [{ ...field, state_flags: ["password"] }],
+    [{ ...field, text: { truncated: true } }],
+    [{ ...field, name: "Address" }],
+    [{ ...field, ...offscreen }],
+  ]) {
+    service.elements = [...chrome, ...elements];
+    expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+  }
+  service.elements = [...chrome, field];
+  service.windows[0]!.app_id = "com.example.Safari";
+  desktop.invalidate?.();
+  expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+});
 
 const entry = (index: number, extra: Json = {}) =>
   element(index, "list_item", `Entry ${index} ${"x".repeat(24)}`, {
@@ -261,6 +370,7 @@ const entry = (index: number, extra: Json = {}) =>
     bounds: { x: 1, y: index % 90, width: 90, height: 9, space: "stream_pixels" },
     ...extra,
   });
+const byId = (elements: SkyDesktopElement[], id: number) => elements.find((item) => item.id === id);
 const flags = (...states: string[]) => ({ state_flags: ["ax", "enabled", ...states] });
 const textSize = (elements: object[]) => JSON.stringify(elements).length;
 const tinyCell = (index: number) => element(index, "cell", "a", { bounds: null });
@@ -269,6 +379,17 @@ async function attempt(name: string, args: object) {
   const { id } = await observe();
   return expectAction(await invoke(name, { observation: id, ...args }));
 }
+
+/** Also collects what the host alone is told about a refusal. */
+const withCause = async (name: string, args: object, signal?: AbortSignal) => {
+  const causes: string[] = [];
+  const result = await desktop.invoke(name, args, {
+    ...(signal && { signal }),
+    isCurrent: () => true,
+    onCause: (cause) => void causes.push(cause),
+  });
+  return { causes, result };
+};
 
 const click = (observation: string) => invoke("desktop_click", { observation, x: 1, y: 1 });
 
@@ -579,6 +700,161 @@ describe("selection", () => {
       const { elements, omitted } = await observe();
       expect(elements.some(({ label }) => label === "a")).toBe(true);
       expect(elements.length + omitted).toBe(400);
+    });
+
+    describe("with an open dialog", () => {
+      const inWindow = { x: 5, y: 5, width: 50, height: 9, space: "stream_pixels" };
+      const at = (parent: number | null, extra: Json = {}) => ({
+        parent_index: parent,
+        bounds: inWindow,
+        ...extra,
+      });
+      /** A page that fills the budget, then a sheet with a file list before its last buttons. */
+      function sheet({ page = 400, rows = 8, focus = true, extra = {} as Json } = {}) {
+        const first = page + 1;
+        const last = first + 5 + rows;
+        service.elements = [
+          element(0, "window", "Page"),
+          ...Array.from({ length: page - 1 }, (_, i) => entry(i + 1, { parent_index: 0 })),
+          element(page, "dialog", "", at(0)),
+          element(first, "text", "Save As", {
+            ...at(page),
+            ...(focus && flags("focused")),
+            value: "drawing.png",
+            semantic_actions: ["focus", "set_value"],
+          }),
+          element(first + 1, "combo_box", "Where", {
+            ...at(page),
+            value: "Downloads",
+            semantic_actions: ["click", "showmenu"],
+          }),
+          element(first + 2, "pane", "", at(page)),
+          element(first + 3, "tree", "Files", at(first + 2)),
+          ...Array.from({ length: rows }, (_, i) =>
+            entry(first + 4 + i, { ...at(first + 3), role: "tree_item", ...extra }),
+          ),
+          element(last - 1, "button", "Cancel", { ...at(page), semantic_actions: ["click"] }),
+          element(last, "button", "Save", { ...at(page), semantic_actions: ["click"] }),
+        ];
+        return { saveAs: first, where: first + 1, row: first + 4, cancel: last - 1, save: last };
+      }
+      const shown: SkyDesktopElement["box"] = [5, 5, 50, 9];
+
+      async function expectControls(ids: ReturnType<typeof sheet>) {
+        const view = await observe();
+        expect(byId(view.elements, ids.saveAs)).toMatchObject({ value: "drawing.png", box: shown });
+        expect(byId(view.elements, ids.where)).toMatchObject({
+          value: "Downloads",
+          actions: ["click", "showmenu"],
+          box: shown,
+        });
+        for (const id of [ids.cancel, ids.save])
+          expect(byId(view.elements, id)).toMatchObject({ actions: ["click"], box: shown });
+        expect(textSize(view.elements)).toBeLessThanOrEqual(16_000);
+        expect(view.elements.length + view.omitted).toBe(
+          (await inspectAll(view.id)).flatMap(({ elements }) => elements).length,
+        );
+        const order = view.elements.map(({ id }) => id);
+        expect(order).toEqual(order.toSorted((a, b) => a - b));
+        return view;
+      }
+
+      test.each([
+        ["a page of 164 elements", { page: 164, rows: 29 }],
+        ["a page that fills the budget alone", {}],
+        ["no focus in the dialog", { focus: false }],
+        ["a very long file list", { rows: 1500 }],
+        ["a whole file list selected", { rows: 1500, extra: flags("selected") }],
+      ])("its controls come first and in full: %s", async (_, shape) => {
+        await expectControls(sheet(shape));
+      });
+
+      test("the window behind it is still listed", async () => {
+        const ids = sheet();
+        const { elements } = await expectControls(ids);
+        expect(elements.filter(({ id }) => id < 400).length).toBeGreaterThan(50);
+
+        // Even when the dialog alone has more controls than fit in full.
+        for (let i = 0; i < 80; i++)
+          service.elements.push(
+            element(ids.save + 1 + i, "button", `Choice ${i} ${"x".repeat(40)}`, {
+              ...at(400),
+              semantic_actions: ["click", "activate", "showmenu"],
+            }),
+          );
+        const crowded = (await observe()).elements;
+        expect(crowded.filter(({ id }) => id > ids.save)).toHaveLength(80);
+        expect(crowded.some(({ id }) => id < 400)).toBe(true);
+        expect(textSize(crowded)).toBeLessThanOrEqual(16_000);
+      });
+
+      test("a large selection behind it keeps its share", async () => {
+        const ids = sheet();
+        for (let i = 1; i < 400; i++)
+          service.elements[i]!.state_flags = ["ax", "enabled", "selected"];
+        const { elements } = await expectControls(ids);
+        const held = elements.filter(({ states }) => states?.includes("selected"));
+        expect(textSize(held)).toBeGreaterThan(7_000);
+      });
+
+      test("focus decides between two dialogs", async () => {
+        const ids = sheet();
+        const next = ids.save + 1;
+        service.elements.push(
+          element(next, "dialog", "Replace?", at(400)),
+          ...Array.from({ length: 150 }, (_, i) =>
+            element(next + 1 + i, "button", `Answer ${i} ${"x".repeat(60)}`, {
+              ...at(next),
+              semantic_actions: ["click"],
+            }),
+          ),
+        );
+        expect(byId((await observe()).elements, ids.save)?.box).toEqual(shown);
+        service.elements[ids.saveAs]!.state_flags = ["ax", "enabled"];
+        service.elements[next + 1]!.state_flags = ["ax", "enabled", "focused"];
+        expect(byId((await observe()).elements, next + 1)?.box).toEqual(shown);
+        expect(byId((await observe()).elements, next + 2)?.box).toEqual(shown);
+        expect(byId((await observe()).elements, ids.save)?.box).toBeUndefined();
+      });
+
+      test.each<[string, (ids: ReturnType<typeof sheet>) => unknown]>([
+        ["none", () => null],
+        ["itself", ({ save }) => save],
+        ["a later element", ({ save }) => save + 1],
+        ["one that does not exist", () => 99_999],
+      ])("a control whose parent is %s is treated as part of the window", async (_, parent) => {
+        const ids = sheet();
+        service.elements.push(element(ids.save + 1, "dialog", "Later", at(ids.save)));
+        service.elements[ids.save]!.parent_index = parent(ids) as null;
+        const { elements } = await observe();
+        expect(byId(elements, ids.cancel)).toMatchObject({ box: shown });
+        expect(byId(elements, ids.save)?.box).toBeUndefined();
+      });
+
+      test("hidden controls gain nothing, and protected text stays withheld", async () => {
+        const ids = sheet();
+        service.elements[ids.cancel]!.state_flags = ["ax", "enabled", "offscreen"];
+        Object.assign(service.elements[ids.where]!, { ...flags("password"), value: "hunter2" });
+        const view = await observe();
+        expect(byId(view.elements, ids.cancel)?.box).toBeUndefined();
+        expect(byId(view.elements, ids.save)).toMatchObject({ box: shown });
+        expect(JSON.stringify({ ...view, png: undefined })).not.toContain("hunter2");
+      });
+
+      test("every element can still be reached by page, and the last control used", async () => {
+        const ids = sheet();
+        const { id } = await observe();
+        const read = (await inspectAll(id)).flatMap(({ elements }) => elements);
+        const labelled = service.elements.filter(({ name }) => name).map((e) => e.element_index);
+        expect(read.map((item) => item.id)).toEqual(labelled);
+        await invoke("desktop_element", {
+          observation: id,
+          element: ids.save,
+          operation: "activate",
+        });
+        const sent = service.requests.find(({ type }) => type === "execute_action")!.request;
+        expect(sent.element_index).toBe(ids.save);
+      });
     });
 
     test("an unlabelled field is still told apart by its value when listed briefly", async () => {
@@ -935,6 +1211,23 @@ describe("input", () => {
     expect(
       await invoke("desktop_type_text", { observation: typed.observation!.id, text: " there" }),
     ).toMatchObject({ effect: "changed" });
+  });
+
+  test("a list that slides its next row into place proves nothing about the changed row", async () => {
+    // The app ignores the input while the list moves down by one row.
+    service.act = () => {
+      const loaded = [element(0, "image", "New", box(0)), element(1, "text", "Loaded", box(0))];
+      service.elements = [...loaded, ...twinRows(2, 20)];
+    };
+    for (const [tool, args] of [
+      ["desktop_element", { element: 1, operation: "toggle" }],
+      ["desktop_set_value", { element: 3, value: "Paid" }],
+    ] as const) {
+      service.elements = twinRows(0, 0);
+      const { id } = await observe();
+      const { proof } = expectAction(await invoke(tool, { observation: id, ...args }));
+      expect(proof).toBeUndefined();
+    }
   });
 
   test("operates controls through Accessibility and verifies their state", async () => {
@@ -1525,6 +1818,899 @@ describe("input", () => {
   });
 });
 
+describe("the name field of a native save sheet", () => {
+  const size = { width: 1440, height: 792 };
+  const name = "quarterly-signal-map.excalidraw";
+  const editable = ["focus", "set_value", "showmenu", "confirm"];
+  const pressable = ["click", "focus", "activate"];
+  let parts: Record<string, Json>;
+
+  beforeEach(async () => {
+    service.size = size;
+    service.screen = Buffer.from(
+      await pixel.resize(size.width, size.height).webp({ quality: 10 }).bytes(),
+    );
+    service.act = ({ value, text }) => void (parts.field!.value = value ?? text);
+  });
+
+  /** Adds a control in tree order. Its parent is named, so a later change cannot misplace it. */
+  function add(key: string, parent: string | null, role: string, label: string, extra: Json = {}) {
+    parts[key] = element(service.elements.length, role, label, {
+      parent_index: parent && parts[parent]!.element_index,
+      ...extra,
+    });
+    service.elements.push(parts[key]);
+  }
+
+  /** The control boxes come from an observed Brave sheet. The page behind it is synthetic. */
+  function compact() {
+    parts = {};
+    service.elements = [];
+    add("window", null, "window", "Drawing", boxAt(0, 0, 1440, 792));
+    add("page", "window", "document", "Drawing", boxAt(0, 88, 1440, 704));
+    add("pageText", "page", "text", "Behind the sheet", boxAt(560, 340, 300, 20));
+    add("sheet", "window", "dialog", "save", boxAt(535, 291, 370, 210));
+    add("whereLabel", "sheet", "text", "Where:", boxAt(574, 415, 54, 18));
+    const where = { value: "Downloads", semantic_actions: pressable };
+    add("where", "sheet", "combo_box", "Where:", { ...where, ...boxAt(634, 411, 200, 26) });
+    add("expand", "sheet", "button", "", {
+      ...boxAt(840, 411, 26, 26),
+      semantic_actions: [...pressable, "expand"],
+    });
+    add("message", "sheet", "text", "", boxAt(554, 310, 181, 18));
+    add("label", "sheet", "text", "Save As:", boxAt(574, 342, 54, 18));
+    add("field", "sheet", "text", "ax_role=AXTextField", {
+      ...boxAt(634, 338, 232, 26),
+      value: "signal-dash-flow.excalidraw",
+      state_flags: ["ax", "enabled", "focused"],
+      semantic_actions: editable,
+    });
+    add("tagsLabel", "sheet", "text", "Tags:", boxAt(574, 378, 54, 18));
+    add("tags", "sheet", "text", "", { ...boxAt(634, 374, 232, 27), semantic_actions: editable });
+    add("cancel", "sheet", "button", "Cancel", {
+      ...boxAt(728, 456, 76, 26),
+      semantic_actions: pressable,
+    });
+    add("save", "sheet", "button", "Save", {
+      ...boxAt(810, 456, 76, 26),
+      semantic_actions: pressable,
+    });
+  }
+
+  function expanded() {
+    compact();
+    const move = (key: string, ...place: Parameters<typeof boxAt>) =>
+      Object.assign(parts[key]!, boxAt(...place));
+    move("sheet", 320, 120, 800, 600);
+    move("message", 340, 132, 181, 18);
+    move("cancel", 944, 680, 76, 26);
+    move("save", 1026, 680, 76, 26);
+    add("split", "sheet", "pane", "", boxAt(320, 450, 800, 220));
+    add("sidebar", "split", "tree", "Sidebar", boxAt(320, 450, 160, 220));
+    add("favorite", "sidebar", "text", "Documents", boxAt(340, 460, 120, 18));
+    add("files", "split", "table", "Files", boxAt(480, 490, 640, 180));
+    add("file", "files", "text", "", { value: "old.excalidraw", ...boxAt(500, 500, 300, 18) });
+    add("search", "split", "text", "Search", {
+      ...boxAt(900, 455, 200, 26),
+      semantic_actions: editable,
+    });
+    add("folder", "sheet", "button", "New Folder", {
+      ...boxAt(340, 680, 100, 26),
+      semantic_actions: pressable,
+    });
+  }
+
+  /** The service's own words for each part, where the sheet's parts have identifiers. */
+  const described = {
+    sheet: "ax_role=AXSheet identifier=save-panel",
+    label: "ax_role=AXStaticText identifier=nameFieldLabel",
+    field: "ax_role=AXTextField identifier=saveAsNameTextField",
+    cancel: "ax_role=AXButton identifier=CancelButton",
+    save: "ax_role=AXButton identifier=OKButton",
+  };
+
+  /** The labels, text and boxes that Sky CUA 0.12.14 reported for a native sheet over a page. */
+  function identified() {
+    compact();
+    for (const [key, description] of Object.entries(described))
+      parts[key]!.description = description;
+    const old = "signal-dash-flow.excalidraw";
+    Object.assign(parts.field!, { name: null, value: old, text: { content: old } });
+    service.act = ({ value, text }) => {
+      const content = value ?? text;
+      Object.assign(parts.field!, { value: content, text: { content, truncated: false } });
+    };
+  }
+
+  async function set(key = "field", value = name) {
+    const { id } = await observe();
+    return expectAction(
+      await invoke("desktop_set_value", {
+        observation: id,
+        element: parts[key]!.element_index,
+        value,
+      }),
+    );
+  }
+  async function type(text = name) {
+    const { id } = await observe();
+    return expectAction(await invoke("desktop_type_text", { observation: id, text }));
+  }
+
+  /** Leaves only what is behind the sheet. */
+  function dismiss() {
+    service.elements = service.elements.slice(0, parts.sheet!.element_index);
+  }
+  async function press(args: object = {}, tool = "desktop_click", key = "save") {
+    const { id } = await observe();
+    const target = parts[key]!.element_index;
+    return invoke(tool, { observation: id, element: target, ...args });
+  }
+  const pressOpen = (args: object = {}, tool = "desktop_click") => press(args, tool, "open");
+
+  describe.each([
+    ["compact", compact],
+    ["expanded", expanded],
+    ["identified", identified],
+  ])("%s", (_kind, open) => {
+    beforeEach(open);
+
+    test("a set name is marked", async () => {
+      expect((await set()).proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+    });
+
+    test("a typed name that replaced the old one is marked", async () => {
+      expect((await type()).proof).toEqual({ kind: "text", observed: name, fileNameField: true });
+    });
+
+    test("no other field is marked", async () => {
+      for (const key of ["tags", ...(parts.search ? ["search"] : [])]) {
+        service.act = ({ value, text }) => void (parts[key]!.value = value ?? text);
+        expect((await set(key)).proof).toEqual({ kind: "value", observed: name });
+        parts[key]!.value = null;
+        parts.field!.state_flags = ["ax", "enabled"];
+        parts[key]!.state_flags = ["ax", "enabled", "focused"];
+        expect((await type()).proof).toEqual({ kind: "text", observed: name });
+      }
+    });
+  });
+
+  test("a set name is marked while a page button behind the sheet reports the focus", async () => {
+    identified();
+    add("pageButton", "page", "button", "Export", {
+      ...boxAt(200, 600, 80, 30),
+      state_flags: ["ax", "enabled", "focused"],
+      semantic_actions: pressable,
+    });
+    expect((await set()).proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+    // Typing goes wherever the focus is, so two holders leave it unclear.
+    expect((await type("other.excalidraw")).proof).toEqual({
+      kind: "text",
+      observed: "other.excalidraw",
+    });
+  });
+
+  describe.each(Object.entries(described))("the description of the %s", (key, right) => {
+    const [role, identifier] = right.split(" ");
+    const wrong: [string, Json][] = [
+      ["another identifier", { description: `${role} identifier=other` }],
+      ["a longer identifier", { description: `${right}2` }],
+      ["an empty identifier", { description: `${role} identifier=` }],
+      ["another role", { description: `ax_role=AXGroup ${identifier}` }],
+      ["only another role", { description: "ax_role=AXGroup" }],
+      ["only the identifier", { description: identifier }],
+      ["the reverse order", { description: `${identifier} ${role}` }],
+      ["other letter case", { description: right.toLowerCase() }],
+      ["a subrole", { description: `${role} subrole=AXSecureTextField ${identifier}` }],
+      ["a placeholder", { description: `placeholder=Password ${right}` }],
+      ["text before it", { description: `Password ${right}` }],
+      ["text after it", { description: `${right} Password` }],
+      ["a second line", { description: `${right}\n` }],
+      ["its place taken by the name", { name: right, description: null }],
+      ["the same words as the name", { name: right }],
+      ...Object.entries(described)
+        .filter(([other]) => other !== key)
+        .map(([other, description]): [string, Json] => [`that of the ${other}`, { description }]),
+    ];
+
+    test.each(wrong)("does not count with %s", async (_what, change) => {
+      identified();
+      Object.assign(parts[key]!, change);
+      for (const act of [set, type]) {
+        Object.assign(parts.field!, { value: "old.txt", text: { content: "old.txt" } });
+        const { effect, proof } = await act();
+        expect(effect).toBe("verified");
+        expect(proof).toEqual({ kind: act === set ? "value" : "text", observed: name });
+      }
+    });
+
+    test("must count before and after", async () => {
+      identified();
+      const act = service.act;
+      service.act = (...action) => {
+        parts[key]!.description = `${role} identifier=other`;
+        return act(...action);
+      };
+      expect((await set()).proof).toEqual({ kind: "value", observed: name });
+    });
+  });
+
+  test.each(["label", "cancel", "save"] as const)(
+    "a second %s with another identifier leaves the sheet unclear",
+    async (key) => {
+      identified();
+      const { role, name: label } = parts[key]!;
+      add("twin", "sheet", role, label, {
+        ...boxAt(574, 440, 54, 18),
+        description: described[key].replace(/=\w+$/u, "=other"),
+      });
+      expect((await set()).proof).toEqual({ kind: "value", observed: name });
+    },
+  );
+
+  test.each([
+    ["cut", { truncated: true }],
+    ["withheld", { content_suppressed: true }],
+    ["different", { content: "other.txt" }],
+  ])("an identified field with %s text is not marked", async (_what, text) => {
+    identified();
+    parts.field!.text = { ...parts.field!.text, ...text };
+    expect((await set()).proof?.fileNameField).toBeUndefined();
+  });
+
+  /** A row that loads above a part moves every later control down by one. */
+  function shift(above: string) {
+    const at = parts[above]!.element_index as number;
+    const later = service.elements.slice(at);
+    for (const part of service.elements)
+      if (part.parent_index != null && part.parent_index >= at) part.parent_index += 1;
+    for (const part of later) part.element_index += 1;
+    const row = element(at, "text", "Drawings", {
+      parent_index: parts.sheet!.element_index,
+      ...boxAt(545, 470, 60, 18),
+    });
+    service.elements.splice(at, 0, row);
+  }
+
+  test("a set name keeps its receipt when a row loads above the field", async () => {
+    identified();
+    const act = service.act;
+    service.act = (...action) => {
+      shift("label");
+      return act(...action);
+    };
+    const { effect, proof } = await set();
+    expect(effect).toBe("verified");
+    expect(proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+  });
+
+  test("a shifted field has no receipt when two controls could be it, or none", async () => {
+    identified();
+    const act = service.act;
+    service.act = (...action) => {
+      shift("label");
+      add("twin", "sheet", "text", parts.field!.name, { ...parts.field!, value: action[0].value });
+      return act(...action);
+    };
+    expect((await set()).proof).toBeUndefined();
+    identified();
+    service.act = (...action) => {
+      shift("label");
+      Object.assign(parts.field!, boxAt(634, 360, 232, 26));
+      return act(...action);
+    };
+    expect((await set()).proof).toBeUndefined();
+  });
+
+  test("an empty name can be filled while Save is still disabled", async () => {
+    compact();
+    parts.field!.value = "";
+    parts.save!.state_flags = ["ax"];
+    service.act = ({ text }) => {
+      parts.field!.value = text;
+      parts.save!.state_flags = ["ax", "enabled"];
+    };
+    expect((await type()).proof?.fileNameField).toBe(true);
+  });
+
+  test("a long name stays marked although its shown proof is cut", async () => {
+    compact();
+    const long = `${"a".repeat(240)}.txt`;
+    const { proof } = await set("field", long);
+    expect(proof).toEqual({
+      kind: "value",
+      observed: `${"a".repeat(200)}…`,
+      fileNameField: true,
+    });
+  });
+
+  /** Each leaves the action itself verified, so only the mark is lost. */
+  const unproven: [string, () => void][] = [
+    ["no sheet", () => (parts.sheet!.role = "pane")],
+    ["another sheet", () => (parts.sheet!.name = "export settings")],
+    ["a sheet outside a window", () => (parts.window!.role = "pane")],
+    ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+    [
+      "a document in the sheet",
+      () => {
+        parts.message!.role = "document";
+        parts.field!.parent_index = parts.message!.element_index;
+      },
+    ],
+    ["a missing parent", () => (parts.field!.parent_index = null)],
+    ["a forward parent", () => (parts.field!.parent_index = parts.save!.element_index)],
+    ["a cyclic parent", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+    ["no label", () => (parts.label!.name = null)],
+    ["another label", () => (parts.label!.name = "Password:")],
+    ["a longer label", () => (parts.label!.name = "Save As: password")],
+    ["a label with other text", () => (parts.label!.value = "Password:")],
+    ["an editable label", () => (parts.label!.semantic_actions = editable)],
+    ["a page label", () => (parts.label!.parent_index = parts.page!.element_index)],
+    ["a contradictory label", () => (parts.label!.description = "Password:")],
+    ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+    ["a hidden label", () => parts.label!.state_flags.push("hidden")],
+    ["a label above", () => Object.assign(parts.label!, boxAt(634, 316, 54, 18))],
+    ["a label on the next row", () => Object.assign(parts.label!, boxAt(574, 354, 54, 18))],
+    ["a label on the right", () => Object.assign(parts.label!, boxAt(870, 342, 30, 18))],
+    ["a distant label", () => Object.assign(parts.label!, boxAt(540, 342, 54, 18))],
+    ["two labels", () => add("twin", "sheet", "text", "Save As:", boxAt(574, 440, 54, 18))],
+    [
+      "a second text on the row",
+      () => add("other", "sheet", "text", "Tags:", boxAt(600, 342, 20, 18)),
+    ],
+    ["a field that names itself", () => (parts.field!.name = "Password")],
+    ["a field described otherwise", () => (parts.field!.description = "Tags")],
+    ["a secure field", () => (parts.field!.name = "ax_role=AXSecureTextField")],
+    ["another role", () => (parts.field!.role = "combo_box")],
+    ["a hidden field", () => parts.field!.state_flags.push("hidden")],
+    ["an invisible field", () => parts.field!.state_flags.push("invisible")],
+    ["an offscreen field", () => parts.field!.state_flags.push("offscreen")],
+    ["a disabled field", () => (parts.field!.state_flags = ["ax", "focused"])],
+    ["a field without a box", () => (parts.field!.bounds = null)],
+    ["a cut-off field", () => (service.size = { ...size, width: 800 })],
+    ["a field that cannot be set", () => (parts.field!.semantic_actions = ["focus"])],
+    ["truncated text", () => (parts.field!.text = { truncated: true })],
+    ["no Save button", () => (parts.save!.name = "Upload")],
+    ["a disabled Save button", () => (parts.save!.state_flags = ["ax"])],
+    ["two Save buttons", () => add("twin", "sheet", "button", "Save", boxAt(640, 456, 76, 26))],
+    ["a disabled Cancel button", () => (parts.cancel!.state_flags = ["ax"])],
+    ["no Cancel button", () => (parts.cancel!.role = "text")],
+    ["a page's buttons", () => (parts.save!.parent_index = parts.page!.element_index)],
+  ];
+
+  test.each(unproven)("%s is not marked", async (what, change) => {
+    compact();
+    change();
+    if (what === "a cut-off field")
+      service.screen = Buffer.from(await pixel.resize(800, 792).webp({ quality: 10 }).bytes());
+    for (const act of [set, type]) {
+      parts.field!.value = "old.txt";
+      const { effect, proof } = await act();
+      expect(effect).toBe("verified");
+      expect(proof).toEqual({ kind: act === set ? "value" : "text", observed: name });
+    }
+  });
+
+  test.each([
+    ["the sheet", () => (parts.sheet!.name = "open")],
+    ["the label", () => (parts.label!.name = "Tags:")],
+    ["the Save button", () => (parts.save!.name = "Send")],
+  ])("%s must match before and after", async (_what, change) => {
+    compact();
+    service.act = ({ value }) => {
+      parts.field!.value = value;
+      change();
+    };
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+
+    // The sheet that is right now was something else when the action was chosen.
+    compact();
+    const right = structuredClone(service.elements);
+    change();
+    service.act = ({ value }) => {
+      right[parts.field!.element_index]!.value = value;
+      service.elements = right;
+    };
+    expect((await set()).proof?.fileNameField).toBeUndefined();
+  });
+
+  test("a moved sheet is another sheet", async () => {
+    compact();
+    service.act = ({ value }) => {
+      parts.field!.value = value;
+      parts.sheet!.bounds = { ...parts.sheet!.bounds, x: 500 };
+    };
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test("typing needs one clear focus", async () => {
+    for (const key of ["tags", "pageText", "save"]) {
+      compact();
+      parts[key]!.state_flags.push("focused");
+      expect((await type()).proof).toEqual({ kind: "text", observed: name });
+    }
+    compact();
+    // Containers of the focused field can report the focus as well.
+    for (const key of ["window", "sheet"]) parts[key]!.state_flags.push("focused");
+    expect((await type()).proof?.fileNameField).toBe(true);
+  });
+
+  test("only the whole name counts", async () => {
+    compact();
+    service.act = ({ text }) => void (parts.field!.value += text);
+    expect(await type(" copy")).toMatchObject({ effect: "verified" });
+    expect((await type(" copy")).proof?.fileNameField).toBeUndefined();
+
+    // These are equal enough for the action's own proof.
+    service.act = () => void (parts.field!.value = "cafe\u0301");
+    expect((await set("field", "caf\u00e9")).proof).toEqual({
+      kind: "value",
+      observed: "cafe\u0301",
+    });
+    service.act = () => {
+      parts.field!.value = "35";
+      parts.field!.numeric_value = { current: 35 };
+    };
+    expect((await set("field", "35.0")).proof).toEqual({ kind: "value", observed: "35" });
+  });
+
+  test.each(["", "two\nlines", "tab\tbed"])("%j is not a file name", async (value) => {
+    compact();
+    expect((await set("field", value)).proof).toEqual({ kind: "value", observed: value });
+  });
+
+  test("a contradictory readback is not marked", async () => {
+    compact();
+    service.act = ({ value }) => void (parts.field!.text = { content: value });
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test.each([
+    ["mismatched", () => (parts.field!.value = "other.txt")],
+    ["missing", () => (parts.field!.value = null)],
+    ["withheld", () => (parts.field!.text = { content_suppressed: true })],
+    ["protected", () => parts.field!.state_flags.push("password")],
+  ])("a %s readback proves nothing", async (_what, change) => {
+    for (const act of [set, type]) {
+      compact();
+      service.act = () => void change();
+      expect((await act()).proof).toBeUndefined();
+    }
+  });
+
+  test("an incomplete tree is not marked", async () => {
+    compact();
+    service.complete = false;
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test("other actions in the sheet are not marked", async () => {
+    compact();
+    parts.field!.state_flags = ["ax", "enabled"];
+    service.act = () => void parts.field!.state_flags.push("focused");
+    const { id } = await observe();
+    const focus = { observation: id, element: parts.field!.element_index, operation: "focus" };
+    expect(expectAction(await invoke("desktop_element", focus)).proof).toEqual({
+      kind: "state",
+      observed: "focused",
+    });
+  });
+
+  describe("a dismissed panel", () => {
+    beforeEach(() => {
+      identified();
+      service.act = () => void dismiss();
+    });
+
+    test.each<[string, string, object]>([
+      ["a click", "desktop_click", {}],
+      ["an explicit single left click", "desktop_click", { button: "left", clicks: 1 }],
+      ["an activation", "desktop_element", { operation: "activate" }],
+      ["a press", "desktop_element", { operation: "perform", action: "AXPress" }],
+    ])("is reported after %s on Save, and proves nothing", async (_what, tool, args) => {
+      parts.field!.value = "private-name.png";
+      parts.field!.text = { content: "private-name.png" };
+      const result = expectAction(await press(args, tool));
+      const { observation, ...rest } = result;
+      expect(rest).toEqual({
+        kind: "action",
+        action: result.action,
+        completed: true,
+        effect: "changed",
+        filePanelSubmitted: "save",
+      });
+      expect(observation!.elements.some(({ role }) => role === "dialog")).toBe(false);
+      expect(JSON.stringify(result)).not.toMatch(/private-name|OKButton|save-panel/u);
+    });
+
+    test("is reported after a native press", async () => {
+      service.capabilities = [...service.capabilities, "mac.press"];
+      const result = await press({ operation: "activate" }, "desktop_element");
+      expect(service.actions()).toEqual([
+        { kind: "press", element_index: parts.save!.element_index },
+      ]);
+      expect(expectAction(result).filePanelSubmitted).toBe("save");
+    });
+
+    test("is reported in the larger panel, over a page button at the same point", async () => {
+      expanded();
+      for (const [key, description] of Object.entries(described))
+        parts[key]!.description = description;
+      add("pageButton", "page", "button", "Export", {
+        ...boxAt(1000, 670, 200, 60),
+        semantic_actions: pressable,
+      });
+      expect(expectAction(await press()).filePanelSubmitted).toBe("save");
+    });
+
+    test.each<[string, string, object, string]>([
+      ["a point", "desktop_click", { x: 848, y: 469 }, "save"],
+      ["a right click", "desktop_click", { button: "right" }, "save"],
+      ["a double click", "desktop_click", { clicks: 2 }, "save"],
+      ["Return", "desktop_press_key", { key: "Return" }, "save"],
+      ["a focus", "desktop_element", { operation: "focus" }, "save"],
+      ["another action", "desktop_element", { operation: "perform", action: "AXShowMenu" }, "save"],
+      ["Cancel", "desktop_click", {}, "cancel"],
+      ["an activated Cancel", "desktop_element", { operation: "activate" }, "cancel"],
+      ["the name field", "desktop_click", {}, "field"],
+      ["the sheet", "desktop_click", {}, "sheet"],
+    ])("is not reported after %s", async (_what, tool, args, key) => {
+      const { id } = await observe();
+      const aim = "x" in args || "key" in args ? {} : { element: parts[key]!.element_index };
+      const result = expectAction(await invoke(tool, { observation: id, ...aim, ...args }));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => void]>([
+      ["a hidden Save", () => parts.save!.state_flags.push("hidden")],
+      ["an invisible Save", () => parts.save!.state_flags.push("invisible")],
+      ["a secure Save", () => parts.save!.state_flags.push("password")],
+      ["a disabled Save", () => (parts.save!.state_flags = ["ax"])],
+      [
+        "a disabled Save without a name",
+        () => {
+          parts.save!.state_flags = ["ax"];
+          Object.assign(parts.field!, { value: "", text: { content: "" } });
+        },
+      ],
+      ["a Save without a press", () => (parts.save!.semantic_actions = ["focus"])],
+      ["an unidentified Save", () => (parts.save!.description = null)],
+      ["another Save", () => (parts.save!.description = "ax_role=AXButton identifier=other")],
+      ["an unidentified sheet", () => (parts.sheet!.description = null)],
+      ["another sheet", () => (parts.sheet!.description = "ax_role=AXSheet identifier=other")],
+      ["a Replace button", () => (parts.save!.name = "Replace")],
+      ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+      ["a secure field", () => parts.field!.state_flags.push("password")],
+      ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+      ["a page's Save", () => (parts.save!.parent_index = parts.page!.element_index)],
+      ["a cyclic sheet", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+      ["two Save buttons", () => add("twin", "sheet", "button", "Save", boxAt(640, 456, 76, 26))],
+      [
+        "another button at the same point",
+        () => add("cover", "sheet", "button", "Options", boxAt(800, 450, 100, 40)),
+      ],
+      [
+        "a second sheet",
+        () => add("second", "window", "dialog", "save", boxAt(535, 291, 370, 210)),
+      ],
+      ["a nested sheet", () => add("nested", "sheet", "dialog", "", boxAt(600, 320, 200, 100))],
+      [
+        "the sheet of an Open panel",
+        () => {
+          Object.assign(parts.sheet!, {
+            name: "open",
+            description: "ax_role=AXSheet identifier=open-panel",
+          });
+        },
+      ],
+      ["a partial tree", () => (service.complete = false)],
+      ["a hidden window", () => (service.windows[0]!.hidden = true)],
+    ])("is not reported with %s before", async (_what, change) => {
+      change();
+      service.act = () => {
+        dismiss();
+        service.complete = true;
+        service.windows[0]!.hidden = false;
+      };
+      const result = expectAction(await press({}, "desktop_click"));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["the same sheet", () => parts.save!.state_flags.push("focused")],
+      [
+        "a Replace confirmation",
+        () => {
+          add("confirm", "sheet", "dialog", "", boxAt(600, 320, 200, 100));
+          add("replace", "confirm", "button", "Replace", boxAt(620, 380, 76, 26));
+        },
+      ],
+      [
+        "another dialog",
+        () => {
+          dismiss();
+          add("alert", "window", "dialog", "", boxAt(600, 320, 200, 100));
+        },
+      ],
+      [
+        "a dialog in the page",
+        () => {
+          dismiss();
+          add("pageDialog", "page", "dialog", "Export", boxAt(600, 320, 200, 100));
+        },
+      ],
+      ["a partial tree", () => (dismiss(), (service.complete = false))],
+      ["an empty tree", () => (service.elements = [])],
+      ["no window", () => (service.windows = service.windows.slice(1))],
+      ["a hidden window", () => (dismiss(), (service.windows[0]!.hidden = true))],
+      ["a failed window list", () => (dismiss(), service.windows.push({ window_id: 9 }))],
+      ["a failed readback", () => (dismiss(), (service.capture = () => "hang_up"))],
+      ["a reused window id", () => (dismiss(), (service.windows[0]!.app_id = "com.example.Other"))],
+    ])("is not reported with %s afterwards", async (_what, change) => {
+      service.act = () => void change();
+      expect(expectAction(await press())).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each([
+      ["a page button", "page", "button", "Save"],
+      ["a text", "sheet", "text", "Save"],
+      ["a button with another label", "sheet", "button", "Options"],
+    ])("is not reported for %s that resembles Save", async (_what, parent, role, label) => {
+      add("twin", parent, role, label, {
+        ...boxAt(560, 456, 76, 26),
+        description: described.save,
+        semantic_actions: pressable,
+      });
+      const closed = service.elements.slice(parts.sheet!.element_index);
+      expect(expectAction(await press({}, "desktop_click", "twin"))).not.toHaveProperty(
+        "filePanelSubmitted",
+      );
+
+      // The panel itself is sound, so only the choice of button made the difference.
+      service.elements = [...service.elements, ...closed];
+      expect(expectAction(await press()).filePanelSubmitted).toBe("save");
+    });
+
+    test("is not reported when delivery is uncertain", async () => {
+      service.act = () => {
+        dismiss();
+        return "hang_up";
+      };
+      const result = expectAction(await press());
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("is not reported for a spent observation or a sheet that left before input", async () => {
+      const { id } = await observe();
+      const save = { observation: id, element: parts.save!.element_index };
+      await observe();
+      expect(await invoke("desktop_click", save)).toMatchObject({ code: "StaleObservation" });
+
+      const { id: current } = await observe();
+      dismiss();
+      service.newest = "";
+      const refused = await invoke("desktop_click", { ...save, observation: current });
+      expect(refused).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(refused).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("does not loosen the guard on repeated presses", async () => {
+      service.act = () => void (parts.save!.state_flags = ["ax", "enabled", "focused"]);
+      const first = expectAction(await press());
+      expect(first.buttonStillVisible).toBe(true);
+      expect(first).not.toHaveProperty("filePanelSubmitted");
+      expect(await press()).toMatchObject({ kind: "refused", code: "ButtonAlreadyPressed" });
+    });
+  });
+
+  describe("a dismissed Open panel", () => {
+    /** The sheet and both buttons as Sky CUA 0.12.14 reported them. The rest is synthetic. */
+    beforeEach(async () => {
+      service.size = { width: 1440, height: 791 };
+      service.screen = Buffer.from(await pixel.resize(1440, 791).webp({ quality: 10 }).bytes());
+      parts = {};
+      service.elements = [];
+      add("window", null, "window", "Drawing", {
+        ...boxAt(0, 0, 1440, 791),
+        description: "ax_role=AXWindow subrole=AXStandardWindow",
+      });
+      add("page", "window", "document", "Drawing", boxAt(0, 88, 1440, 703));
+      add("sheet", "window", "dialog", "open", {
+        ...boxAt(280, 171, 880, 448),
+        description: "ax_role=AXSheet identifier=open-panel",
+        state_flags: [],
+      });
+      add("files", "sheet", "table", "Files", boxAt(440, 220, 720, 340));
+      add("file", "files", "text", "private-name.png", {
+        ...boxAt(460, 240, 300, 18),
+        state_flags: ["enabled", "selected"],
+      });
+      add("cancel", "sheet", "button", "Cancel", {
+        ...boxAt(983, 574, 76, 26),
+        description: described.cancel,
+        state_flags: ["enabled"],
+        semantic_actions: ["click"],
+      });
+      add("open", "sheet", "button", "Open", {
+        ...boxAt(1065, 574, 76, 26),
+        description: described.save,
+        state_flags: ["enabled"],
+        semantic_actions: ["click"],
+      });
+      service.act = () => void dismiss();
+    });
+
+    test.each<[string, string, object]>([
+      ["a click", "desktop_click", {}],
+      ["an activation", "desktop_element", { operation: "activate" }],
+      ["a press", "desktop_element", { operation: "perform", action: "AXPress" }],
+    ])("is reported after %s on Open, and proves nothing", async (_what, tool, args) => {
+      const result = expectAction(await pressOpen(args, tool));
+      const { observation, ...rest } = result;
+      expect(rest).toEqual({
+        kind: "action",
+        action: result.action,
+        completed: true,
+        effect: "changed",
+        filePanelSubmitted: "open",
+      });
+      expect(observation!.elements.some(({ role }) => role === "dialog")).toBe(false);
+      expect(JSON.stringify(result)).not.toMatch(/private-name|OKButton|open-panel/u);
+    });
+
+    test("is reported whatever its fields hold, and over a page button", async () => {
+      add("search", "sheet", "text", "Search", {
+        ...boxAt(900, 185, 200, 26),
+        value: "private-name",
+        semantic_actions: editable,
+      });
+      add("pageButton", "page", "button", "Open", {
+        ...boxAt(1000, 560, 200, 60),
+        semantic_actions: pressable,
+      });
+      expect(expectAction(await pressOpen()).filePanelSubmitted).toBe("open");
+    });
+
+    test.each<[string, string, object, string]>([
+      ["a point", "desktop_click", { x: 1103, y: 587 }, "open"],
+      ["a right click", "desktop_click", { button: "right" }, "open"],
+      ["a double click", "desktop_click", { clicks: 2 }, "open"],
+      ["Return", "desktop_press_key", { key: "Return" }, "open"],
+      ["a focus", "desktop_element", { operation: "focus" }, "open"],
+      ["Cancel", "desktop_click", {}, "cancel"],
+      ["an activated Cancel", "desktop_element", { operation: "activate" }, "cancel"],
+      ["a file", "desktop_click", {}, "file"],
+      ["the sheet", "desktop_click", {}, "sheet"],
+    ])("is not reported after %s", async (_what, tool, args, key) => {
+      const { id } = await observe();
+      const aim = "x" in args || "key" in args ? {} : { element: parts[key]!.element_index };
+      const result = expectAction(await invoke(tool, { observation: id, ...aim, ...args }));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["nothing selected, so a disabled Open", () => (parts.open!.state_flags = [])],
+      ["a hidden Open", () => parts.open!.state_flags.push("hidden")],
+      ["a protected Open", () => parts.open!.state_flags.push("password")],
+      ["an Open without a press", () => (parts.open!.semantic_actions = ["focus"])],
+      ["an unidentified Open", () => (parts.open!.description = null)],
+      ["another Open", () => (parts.open!.description = "ax_role=AXButton identifier=other")],
+      ["a Save button", () => (parts.open!.name = "Save")],
+      ["an unnamed Open", () => (parts.open!.name = "")],
+      ["an Open with a value", () => (parts.open!.value = "1")],
+      ["an Open with withheld text", () => (parts.open!.text = { content_suppressed: true })],
+      [
+        "an Open deeper in the sheet",
+        () => (parts.open!.parent_index = parts.files!.element_index),
+      ],
+      ["a page's Open", () => (parts.open!.parent_index = parts.page!.element_index)],
+      ["an Open outside the sheet", () => Object.assign(parts.open!, boxAt(1200, 574, 76, 26))],
+      ["a disabled Cancel", () => (parts.cancel!.state_flags = [])],
+      ["a hidden Cancel", () => parts.cancel!.state_flags.push("hidden")],
+      ["an unidentified Cancel", () => (parts.cancel!.description = null)],
+      ["a Cancel at the same point", () => (parts.cancel!.bounds = parts.open!.bounds)],
+      ["two Open buttons", () => add("twin", "sheet", "button", "Open", boxAt(700, 574, 76, 26))],
+      [
+        "two buttons with Open's identifier",
+        () =>
+          add("twin", "sheet", "button", "Options", {
+            ...boxAt(700, 574, 76, 26),
+            description: described.save,
+          }),
+      ],
+      [
+        "two Cancel buttons",
+        () =>
+          add("twin", "sheet", "button", "Cancel", {
+            ...boxAt(700, 574, 76, 26),
+            description: described.cancel,
+          }),
+      ],
+      [
+        "a button over Open",
+        () => add("cover", "sheet", "button", "Options", boxAt(1060, 570, 90, 40)),
+      ],
+      ["an unidentified sheet", () => (parts.sheet!.description = null)],
+      ["another sheet", () => (parts.sheet!.description = "ax_role=AXSheet identifier=other")],
+      ["the sheet of a Save panel", () => (parts.sheet!.description = described.sheet)],
+      ["a sheet with another name", () => (parts.sheet!.name = "Choose")],
+      ["a sheet with a value", () => (parts.sheet!.value = "open")],
+      ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+      [
+        "a sheet cut off by the image",
+        () => Object.assign(parts.sheet!, boxAt(280, 400, 880, 448)),
+      ],
+      ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+      ["a sheet without a window", () => (parts.sheet!.parent_index = null)],
+      ["a cyclic sheet", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+      ["a second sheet", () => add("second", "window", "dialog", "", boxAt(535, 291, 370, 210))],
+      ["a nested sheet", () => add("nested", "sheet", "dialog", "", boxAt(600, 320, 200, 100))],
+      ["an unidentified window", () => (parts.window!.description = null)],
+      [
+        "a window of another kind",
+        () => (parts.window!.description = "ax_role=AXWindow subrole=AXDialog"),
+      ],
+      ["a concealed window", () => parts.window!.state_flags.push("invisible")],
+      ["a partial tree", () => (service.complete = false)],
+      ["a hidden window", () => (service.windows[0]!.hidden = true)],
+    ])("is not reported with %s before", async (_what, change) => {
+      change();
+      service.act = () => {
+        dismiss();
+        service.complete = true;
+        service.windows[0]!.hidden = false;
+      };
+      const result = expectAction(await pressOpen());
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["the same sheet", () => parts.open!.state_flags.push("focused")],
+      [
+        "a confirmation",
+        () => {
+          add("confirm", "sheet", "dialog", "", boxAt(600, 320, 200, 100));
+          add("replace", "confirm", "button", "Open", boxAt(620, 380, 76, 26));
+        },
+      ],
+      [
+        "another dialog",
+        () => {
+          dismiss();
+          add("alert", "window", "dialog", "", boxAt(600, 320, 200, 100));
+        },
+      ],
+      ["a partial tree", () => (dismiss(), (service.complete = false))],
+      ["an empty tree", () => (service.elements = [])],
+      ["no window", () => (service.windows = service.windows.slice(1))],
+      ["a hidden window", () => (dismiss(), (service.windows[0]!.hidden = true))],
+      ["a failed window list", () => (dismiss(), service.windows.push({ window_id: 9 }))],
+      ["a failed readback", () => (dismiss(), (service.capture = () => "hang_up"))],
+      ["a reused window id", () => (dismiss(), (service.windows[0]!.app_id = "com.example.Other"))],
+    ])("is not reported with %s afterwards", async (_what, change) => {
+      service.act = () => void change();
+      expect(expectAction(await pressOpen())).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("is not reported when delivery is uncertain", async () => {
+      service.act = () => {
+        dismiss();
+        return "hang_up";
+      };
+      const result = expectAction(await pressOpen());
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+  });
+});
+
 describe("stale observations", () => {
   test("only the newest observation acts, once", async () => {
     const old = await observe();
@@ -1613,6 +2799,597 @@ describe("stale observations", () => {
       code: "StaleObservation",
     });
     expect(service.actions()).toHaveLength(2);
+  });
+});
+
+const refusal = (code: string, message: string) => ({ type: "error", code, message });
+/** A successful native input whose outcome carries one diagnostic. */
+const report = (code: string) => () => {
+  const { context, snapshot_id } = service.requests.at(-1)!;
+  return {
+    type: "mac_action",
+    session_id: context.session_id,
+    turn_id: context.turn_id,
+    snapshot_id,
+    outcome: { ...completed, diagnostics: [{ code, message: "Private" }] },
+  };
+};
+const accessibilityRequests = () =>
+  service.requests.filter(({ type }) => type === "execute_action");
+
+describe("sky-cua 0.12.14", () => {
+  beforeEach(() => {
+    service.capabilities = ["appshot_capture.v1", "mac.press", "mac.perform_action"];
+  });
+
+  test("a retired snapshot is refused before a value write, never left uncertain", async () => {
+    service.act = () => refusal("SnapshotStale", "obtain the latest macOS AppShot");
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_set_value", { observation: id, element: 1, value: "x" }),
+    ).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    expect(service.actions()).toHaveLength(2);
+  });
+
+  test("a value write that lost its element stays uncertain", async () => {
+    service.act = () =>
+      refusal("SnapshotStale", "macOS Accessibility AXValue failed: invalid element");
+    expect(await attempt("desktop_set_value", { element: 1, value: "x" })).toMatchObject({
+      completed: false,
+      effect: "unknown",
+    });
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test.each([
+    [{ operation: "activate" }, ["click", "activate"], { kind: "press" }],
+    [{ operation: "toggle" }, ["click", "toggle"], { kind: "press" }],
+    [{ operation: "perform", action: "AXPress" }, ["click"], { kind: "press" }],
+    [{ operation: "show_menu" }, ["showmenu"], { kind: "perform_action", action: "show_menu" }],
+    [
+      { operation: "perform", action: "increment" },
+      ["increment"],
+      { kind: "perform_action", action: "increment" },
+    ],
+  ])("acts on the exact observed control for %j", async (args, semantic_actions, operation) => {
+    service.elements[0]!.semantic_actions = semantic_actions;
+    await attempt("desktop_element", { element: 0, ...args });
+    expect(service.actions()).toEqual([{ element_index: 0, ...operation }]);
+    expect(accessibilityRequests()).toHaveLength(0);
+  });
+
+  test.each([
+    ["an older service", {}, ["appshot_capture.v1"]],
+    ["a control out of view", { state_flags: ["ax", "enabled", "offscreen"] }, undefined],
+    ["a control that is not reported enabled", { state_flags: ["ax"] }, undefined],
+    ["a press the observation did not offer", { semantic_actions: ["activate"] }, undefined],
+  ])("keeps the earlier Accessibility route for %s", async (_, change, capabilities) => {
+    if (capabilities) service.capabilities = capabilities;
+    Object.assign(service.elements[0]!, change);
+    await attempt("desktop_element", { element: 0, operation: "activate" });
+    expect(service.actions()).toHaveLength(0);
+    expect(accessibilityRequests()).toHaveLength(1);
+  });
+
+  test("a refused press never takes another route", async () => {
+    service.act = () => refusal("ActionUnsupportedForEnvironment", "Private");
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_element", { observation: id, element: 0, operation: "activate" }),
+    ).toMatchObject({ kind: "refused" });
+    expect(service.actions()).toHaveLength(1);
+    expect(accessibilityRequests()).toHaveLength(0);
+  });
+
+  test("stopping withdraws a press that the service has not finished", async () => {
+    const stop = new AbortController();
+    const withdrawn = Promise.withResolvers<void>();
+    service.act = async (_, peer) => {
+      peer.once("close", () => withdrawn.resolve());
+      stop.abort();
+      await withdrawn.promise;
+      return "hang_up";
+    };
+    const { id } = await observe();
+    const args = { observation: id, element: 0, operation: "activate" };
+    expect(await invoke("desktop_element", args, stop.signal)).toEqual({
+      kind: "cancelled",
+      dispatched: true,
+    });
+    await withdrawn.promise;
+  });
+
+  test.each([
+    [
+      "ActionRequiresPhysicalInput",
+      "the pointer would miss macOS window 7 at (1, 2), so physical input was not sent; Private",
+      "covers that point",
+    ],
+    [
+      "ActionRequiresPhysicalInput",
+      "a macOS dialog blocks the requested control; observe and target the dialog",
+      "dialog blocks",
+    ],
+    [
+      "ActionRequiresPhysicalInput",
+      "macOS window 7 could not be brought to the front within 900 ms, Private",
+      "desktop_activate_window",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "background gestures require points inside one visible Chromium document",
+      "covered page",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "Cannot verify that the keyboard recipient is unprotected.",
+      "another input method",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "Secure input is active or a keyboard modifier is already held.",
+      "modifier key",
+    ],
+  ])("%s explains its cause without the service's text: %s", async (code, message, advice) => {
+    service.act = () => refusal(code, message);
+    const { id } = await observe();
+    const result = await click(id);
+    expect(result).toMatchObject({
+      kind: "refused",
+      code,
+      reason: expect.stringContaining(advice),
+    });
+    expect(JSON.stringify(result)).not.toContain("Private");
+    expect(JSON.stringify(result)).not.toContain(message);
+    expect(desktop.isLatest(id)).toBe(true);
+  });
+
+  test("a dialog on a window that isn't in front says to activate that window", async () => {
+    service.act = () =>
+      refusal(
+        "ActionRequiresPhysicalInput",
+        "a macOS dialog blocks the requested control; observe and target the dialog",
+      );
+    const { id } = await observe({ app: "Paint" });
+    const behind = await withCause("desktop_press_key", { observation: id, key: "Meta+Shift+G" });
+    expect(behind).toMatchObject({
+      causes: ["dialog"],
+      result: {
+        kind: "refused",
+        reason: expect.stringMatching(/separate dialog window.*desktop_activate_window/u),
+        activate: { pid: 43, window_id: 8 },
+      },
+    });
+
+    service.windows[1]!.focused = true;
+    service.windows[0]!.focused = false;
+    const front = await observe({ app: "Paint" });
+    const told = await withCause("desktop_press_key", {
+      observation: front.id,
+      key: "Meta+Shift+G",
+    });
+    expect(told).toMatchObject({
+      causes: ["dialog"],
+      result: { kind: "refused", reason: expect.stringContaining("dialog blocks") },
+    });
+    expect(told.result).not.toHaveProperty("activate");
+  });
+
+  test("a window that lost the front is named so it can be activated", async () => {
+    service.act = () =>
+      refusal("ActionUnsupportedForEnvironment", "macOS window 7 lost focus before physical input");
+    const { id } = await observe({ app: "Paint" });
+    expect(await invoke("desktop_press_key", { observation: id, key: "Meta+S" })).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("desktop_activate_window"),
+      activate: { pid: 43, window_id: 8 },
+    });
+  });
+
+  describe("the host-only refusal cause", () => {
+    test.each([
+      ["covered", "the pointer would miss macOS window 7 at (1, 2)"],
+      ["path", "the macOS gesture path is obstructed by"],
+      ["dialog", "a macOS dialog blocks the requested control"],
+      ["front", "macOS window 7 lost focus before physical input"],
+      ["page", "background gestures require points inside one visible Chromium document"],
+      ["element", "macOS Accessibility press was unavailable for the selected element"],
+      ["protected", "Cannot verify that the keyboard recipient is unprotected."],
+      ["modifier", "Secure input is active or a keyboard modifier is already held."],
+      ["shortcut", "Cannot establish a unique enabled macOS text shortcut."],
+      ["selection", "editor selection changed"],
+      ["focus", "window lost keyboard focus"],
+      ["range", "Select whole composed characters within the observed text"],
+      ["occupied", "another element now occupies the observed point"],
+    ])("is the fixed word %s, and the result stays the same", async (cause, message) => {
+      service.act = () => refusal("ActionUnsupportedForEnvironment", `${message} Private title`);
+      const args = { observation: (await observe()).id, text: "hi" };
+      const plain = await invoke("desktop_type_text", args);
+      const told = await withCause("desktop_type_text", args);
+      expect(told.causes).toEqual([cause]);
+      expect(told.result).toEqual(plain);
+      expect(told.result).not.toHaveProperty("cause");
+      expect(JSON.stringify(told)).not.toContain("Private");
+    });
+
+    test("is not invented for an unknown service text or a host refusal", async () => {
+      service.act = () => refusal("ActionUnsupportedForEnvironment", "Private protected focus");
+      const args = { observation: (await observe()).id, text: "hi" };
+      expect(await withCause("desktop_type_text", args)).toMatchObject({
+        causes: [],
+        result: { kind: "refused" },
+      });
+      expect(await withCause("desktop_type_text", { ...args, observation: "old" })).toMatchObject({
+        causes: [],
+        result: { code: "StaleObservation" },
+      });
+    });
+
+    test("survives a recapture that shows another screen", async () => {
+      const { id } = await observe();
+      service.act = () => {
+        service.elements[1]!.name = "Something else";
+        return refusal("SnapshotStale", "the macOS gesture path is obstructed by Private");
+      };
+      const drag = { observation: id, from_x: 1, from_y: 1, to_x: 20, to_y: 20 };
+      expect(await withCause("desktop_drag", drag)).toMatchObject({
+        causes: ["path"],
+        result: { kind: "refused", code: "SnapshotStale" },
+      });
+    });
+
+    test("covers a refused app launch", async () => {
+      service.act = () =>
+        refusal(
+          "ActionUnsupportedForEnvironment",
+          "macOS window 7 could not be brought to the front; Private",
+        );
+      const told = await withCause("desktop_launch_app", { bundle_id: "com.example.Clock" });
+      expect(told).toMatchObject({ causes: ["front"], result: { kind: "refused" } });
+      expect(JSON.stringify(told)).not.toContain("Private");
+    });
+
+    test("is left out once any input was delivered", async () => {
+      let presses = 0;
+      service.act = () =>
+        ++presses > 1
+          ? refusal(
+              "ActionUnsupportedForEnvironment",
+              "Cannot verify that the keyboard recipient is unprotected.",
+            )
+          : undefined;
+      const args = { observation: (await observe()).id, key: "Tab", times: 2 };
+      expect(await withCause("desktop_press_key", args)).toMatchObject({
+        causes: [],
+        result: { kind: "action", completed: false },
+      });
+    });
+
+    test("is left out when Stop cancels the step", async () => {
+      const stop = new AbortController();
+      const withdrawn = Promise.withResolvers<void>();
+      service.act = async (_, peer) => {
+        peer.once("close", () => withdrawn.resolve());
+        stop.abort();
+        await withdrawn.promise;
+        return "hang_up";
+      };
+      const args = { observation: (await observe()).id, text: "hi" };
+      expect(await withCause("desktop_type_text", args, stop.signal)).toEqual({
+        causes: [],
+        result: { kind: "cancelled", dispatched: true },
+      });
+      await withdrawn.promise;
+    });
+  });
+
+  test.each([
+    ["keyboard recipient changed during validation", "keyboard focus"],
+    ["shortcut recipient or selection changed", "single insertion point"],
+    ["another element now occupies the observed point", "at that point"],
+  ])("input whose recipient changed is not sent again: %s", async (message, advice) => {
+    service.act = () => refusal("SnapshotStale", message);
+    const { id } = await observe();
+    expect(await invoke("desktop_type_text", { observation: id, text: "hi" })).toMatchObject({
+      kind: "refused",
+      code: "StaleObservation",
+      reason: expect.stringContaining(advice),
+    });
+    expect(service.actions()).toHaveLength(1);
+    expect(desktop.isLatest(id)).toBe(false);
+  });
+
+  test("typing is not sent again once the text selection moved on an identical image", async () => {
+    const text = { content: "Hello", caret_offset: 5, selections: [] };
+    service.elements[1]!.text = text;
+    const { id } = await observe();
+    service.newest = "someone-else";
+    service.elements[1]!.text = { ...text, selections: [{ start_offset: 0, end_offset: 5 }] };
+    expect(await invoke("desktop_type_text", { observation: id, text: "x" })).toMatchObject({
+      kind: "refused",
+      code: "SnapshotStale",
+    });
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test("an obstructed drag counts as a refused gesture instead of an old observation", async () => {
+    service.act = () =>
+      refusal(
+        "SnapshotStale",
+        "the macOS gesture path is obstructed or its target changed, observe again",
+      );
+    const { id } = await observe();
+    const drag = { observation: id, from_x: 1, from_y: 1, to_x: 9, to_y: 9 };
+    const first = await invoke("desktop_drag", drag);
+    expect(first).toMatchObject({
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      reason: expect.stringContaining("in the way"),
+    });
+    expect(first).not.toHaveProperty("repeatedGesture");
+    expect(service.actions()).toHaveLength(2);
+    expect(desktop.isLatest(id)).toBe(true);
+    expect(await invoke("desktop_drag", { ...drag, to_x: 20 })).toMatchObject({
+      repeatedGesture: true,
+    });
+  });
+
+  test("an ambiguous window is a refusal only where the service proves nothing was sent", async () => {
+    service.act = () => refusal("AccessibilityCoverageLimited", "Private");
+    const { id } = await observe();
+    expect(await click(id)).toMatchObject({ kind: "refused" });
+    expect(
+      await invoke("desktop_scroll", { observation: id, x: 1, y: 1, direction: "down" }),
+    ).toMatchObject({ kind: "action", effect: "unknown" });
+    service.capabilities = ["appshot_capture.v1"];
+    expect(await click((await observe()).id)).toMatchObject({ kind: "action", effect: "unknown" });
+  });
+
+  test("a selection the service read back is verified", async () => {
+    service.act = report("ShortcutEffectVerified");
+    const result = await attempt("desktop_press_key", { key: "Cmd+A" });
+    expect(result).toMatchObject({
+      effect: "verified",
+      proof: { kind: "state", observed: "text selection" },
+    });
+    expect(result.note).toBeUndefined();
+  });
+
+  test("a quiet click in an unfocused window warns that the page can lag", async () => {
+    service.act = report("ProcessTargetedInput");
+    const result = await attempt("desktop_click", { x: 1, y: 1 });
+    expect(result).toMatchObject({ completed: true, effect: "unchanged" });
+    expect(result.note).toContain("not focused");
+    expect(JSON.stringify(result)).not.toContain("Private");
+  });
+
+  describe("selecting text", () => {
+    const name = "report 😀.txt";
+    const stem = { element: 1, operation: "select_text", offset: 0, length: 9 };
+    const request = (observation: string, args: object = {}) =>
+      invoke("desktop_element", { observation, ...stem, ...args });
+
+    beforeEach(() => {
+      service.capabilities.push("mac.select_text");
+      Object.assign(editor(), {
+        name: "File name",
+        value: null,
+        text: { content: name, content_suppressed: false, caret_offset: 3, selections: [] },
+        semantic_actions: ["set_value", "select_text"],
+      });
+      service.act = ({ kind, offset, length }) =>
+        void (kind === "select_text" && selectRange(offset, length));
+    });
+
+    test("selects a filename stem and proves it, leaving the whole name as it was", async () => {
+      const before = await observe();
+      expect(before.elements[1]).toMatchObject({
+        value: name,
+        actions: ["set_value", "select_text"],
+      });
+      expect(before.elements[1]).not.toHaveProperty("selection");
+      const result = expectAction(await request(before.id));
+      expect(service.actions()).toEqual([
+        { kind: "select_text", element_index: 1, offset: 0, length: 9 },
+      ]);
+      expect(result).toMatchObject({
+        completed: true,
+        effect: "verified",
+        proof: { kind: "state", observed: "text selection" },
+      });
+      const selection = { offset: 0, length: 9 };
+      expect(result.observation!.elements[1]).toMatchObject({ value: name });
+      expect(result.observation!.elements[1]!.selection).toEqual(selection);
+      expect((await inspect({ observation: result.observation!.id })).elements[1]).toMatchObject({
+        selection,
+      });
+      expect(accessibilityRequests()).toHaveLength(0);
+    });
+
+    test("a length of 0 places the insertion point", async () => {
+      const result = await attempt("desktop_element", { ...stem, length: 0 });
+      expect(result).toMatchObject({ effect: "verified", proof: { observed: "text selection" } });
+      expect(result.observation!.elements[1]).not.toHaveProperty("selection");
+    });
+
+    test.each<[string, () => void]>([
+      ["another range", () => void selectRange(0, 4)],
+      ["no change", () => undefined],
+      ["changed text", () => void Object.assign(selectRange(0, 9), { content: "report 😀.pdf" })],
+      [
+        "a lost focus",
+        () => {
+          selectRange(0, 9);
+          editor().state_flags = ["ax", "enabled"];
+        },
+      ],
+      [
+        "a second selection",
+        () => void selectRange(0, 9).selections.push({ start_offset: 10, end_offset: 11 }),
+      ],
+      [
+        "protected text",
+        () => void Object.assign(selectRange(0, 9), { content: null, content_suppressed: true }),
+      ],
+    ])("the service's success is no proof when the readback shows %s", async (_, act) => {
+      service.act = () => void act();
+      const result = await attempt("desktop_element", stem);
+      expect(result).toMatchObject({ completed: true });
+      expect(result.effect).not.toBe("verified");
+      expect(result.proof).toBeUndefined();
+    });
+
+    test.each<[string, () => void]>([
+      ["a service without it", () => void service.capabilities.pop()],
+      ["an editor that does not offer it", () => void (editor().semantic_actions = ["set_value"])],
+      ["a protected editor", () => void editor().state_flags.push("password")],
+      ["suppressed text", () => void (editor().text.content_suppressed = true)],
+      ["cut text", () => void Object.assign(editor().text, { truncated: true })],
+      ["an editor out of view", () => void editor().state_flags.push("offscreen")],
+      ["a hidden editor", () => void editor().state_flags.push("hidden")],
+      ["a disabled editor", () => void (editor().state_flags = ["ax", "focused"])],
+    ])("neither offers nor sends it for %s", async (_, change) => {
+      selectRange(0, 9);
+      change();
+      const { id, elements } = await observe();
+      const item = elements.find(({ id: index }) => index === 1);
+      expect(item?.actions ?? []).not.toContain("select_text");
+      expect(item).not.toHaveProperty("selection");
+      expect((await inspect({ observation: id })).elements.some((e) => e.selection)).toBe(false);
+      expect(await request(id)).toMatchObject({
+        kind: "refused",
+        code: "ActionUnsupportedForEnvironment",
+      });
+      expect(service.actions()).toHaveLength(0);
+      expect(accessibilityRequests()).toHaveLength(0);
+      expect(desktop.isLatest(id)).toBe(true);
+    });
+
+    test("a selection past the shown part of a long value gives only its position", async () => {
+      editor().text.content = `${"a".repeat(300)}SECRET`;
+      selectRange(300, 6);
+      const { elements } = await observe();
+      expect(elements[1]!.selection).toEqual({ offset: 300, length: 6 });
+      expect(JSON.stringify(elements)).not.toContain("SECRET");
+      selectRange(300, 7);
+      expect((await observe()).elements[1]).not.toHaveProperty("selection");
+    });
+
+    test("asks for focus first instead of moving it", async () => {
+      editor().state_flags = ["ax", "enabled"];
+      const { id } = await observe();
+      expect(await request(id)).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("focus the field"),
+      });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test.each([
+      { offset: undefined },
+      { length: undefined },
+      { length: null },
+      { offset: -1 },
+      { length: 1.5 },
+      { offset: "0" },
+      { operation: "activate" },
+      { operation: "focus", length: null },
+    ])("rejects incomplete or misplaced ranges (%j)", async (args) => {
+      const { id } = await observe();
+      expect(await request(id, args)).toMatchObject({ code: "InvalidArguments" });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test("other operations accept an unused range left null", async () => {
+      await attempt("desktop_element", {
+        element: 0,
+        operation: "activate",
+        offset: null,
+        length: null,
+      });
+      expect(service.actions()).toEqual([{ kind: "press", element_index: 0 }]);
+    });
+
+    test("the action name alone selects nothing", async () => {
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_element", {
+          observation: id,
+          element: 1,
+          operation: "perform",
+          action: "select_text",
+        }),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("offset") });
+      expect(service.actions()).toHaveLength(0);
+      expect(accessibilityRequests()).toHaveLength(0);
+    });
+
+    test("a range that splits a character can be corrected on the same observation", async () => {
+      const { act } = service;
+      service.act = () =>
+        refusal(
+          "InvalidRequest",
+          "Select whole composed characters within the observed text using UTF-16 offset and length",
+        );
+      const { id } = await observe();
+      expect(await request(id, { length: 8 })).toMatchObject({
+        kind: "refused",
+        code: "InvalidRequest",
+        reason: expect.stringContaining("whole characters"),
+      });
+      service.act = act;
+      expect(await request(id)).toMatchObject({ effect: "verified" });
+    });
+
+    test.each(["editor lost focus", "focus left the observed window", "editor became protected"])(
+      "is not sent again or rerouted after: %s",
+      async (message) => {
+        service.act = () => refusal("SnapshotStale", message);
+        const { id } = await observe();
+        expect(await request(id)).toMatchObject({ kind: "refused", code: "StaleObservation" });
+        expect(service.actions()).toHaveLength(1);
+        expect(accessibilityRequests()).toHaveLength(0);
+      },
+    );
+
+    test.each(["selection", "text"])("a changed %s needs a new choice", async (what) => {
+      const { id } = await observe();
+      service.newest = "someone-else";
+      if (what === "selection") selectRange(2, 1);
+      else editor().text.content = "other.txt";
+      expect(await request(id)).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(service.actions()).toHaveLength(1);
+    });
+
+    test.each(["SKY_CUA_ACTION_OUTCOME_UNKNOWN", "hang_up"])(
+      "an uncertain selection is neither repeated nor proven (%s)",
+      async (failure) => {
+        service.act = () => (failure === "hang_up" ? "hang_up" : refusal(failure, "Private"));
+        expect(await attempt("desktop_element", stem)).toMatchObject({
+          completed: false,
+          effect: "unknown",
+        });
+        expect(service.actions()).toHaveLength(1);
+        expect(accessibilityRequests()).toHaveLength(0);
+      },
+    );
+
+    test("stopping withdraws it", async () => {
+      const stop = new AbortController();
+      const withdrawn = Promise.withResolvers<void>();
+      service.act = async (_, peer) => {
+        peer.once("close", () => withdrawn.resolve());
+        stop.abort();
+        await withdrawn.promise;
+        return "hang_up";
+      };
+      const { id } = await observe();
+      expect(await invoke("desktop_element", { observation: id, ...stem }, stop.signal)).toEqual({
+        kind: "cancelled",
+        dispatched: true,
+      });
+      await withdrawn.promise;
+    });
   });
 });
 

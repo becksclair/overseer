@@ -6,7 +6,7 @@ import {
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
   FOREGROUND_PROVIDER,
-  FOREGROUND_MODEL,
+  isForegroundModel,
   BrainOperatorManager,
   type BrainTranscripts,
   OllamaCloudChildManager,
@@ -97,13 +97,13 @@ export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): O
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
-  foreground?: typeof FOREGROUND_PROVIDER;
+  foreground?: { provider: typeof FOREGROUND_PROVIDER; model: string };
 };
 
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
 export function fireworksKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
-  if (environment.OVERSEER_BRAIN_MODEL !== FOREGROUND_MODEL) {
+  if (!isForegroundModel(environment.OVERSEER_BRAIN_MODEL)) {
     if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
     return undefined;
   }
@@ -162,7 +162,11 @@ export function brainFromEnvironment(
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return fireworksKeyFile
-    ? { manager, model: DEFAULT_BRAIN_MODEL, foreground: FOREGROUND_PROVIDER }
+    ? {
+        manager,
+        model: DEFAULT_BRAIN_MODEL,
+        foreground: { provider: FOREGROUND_PROVIDER, model: environment.OVERSEER_BRAIN_MODEL! },
+      }
     : { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
 }
 
@@ -266,8 +270,8 @@ export class OperatorDrivers implements OperatorManagerContract {
       throw new Error(`The brain manager must use project ${BRAIN_PROJECT_ID}`);
     this.#t3 = t3;
     this.#brain = brain.manager;
-    this.#brainModel = brain.model;
-    this.#brainProvider = brain.foreground ?? BRAIN_PROVIDER;
+    this.#brainModel = brain.foreground?.model ?? brain.model;
+    this.#brainProvider = brain.foreground?.provider ?? BRAIN_PROVIDER;
     this.#generationDriver = generationDriver;
   }
 
@@ -280,18 +284,14 @@ export class OperatorDrivers implements OperatorManagerContract {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
       return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
     // Only the Codex route inherits a T3 effort. Fireworks always requests high.
-    const brainModel: OperatorModelSelection =
-      this.#brainProvider === FOREGROUND_PROVIDER
-        ? {
-            instanceId: FOREGROUND_PROVIDER,
-            model: FOREGROUND_MODEL,
-            options: [{ id: "reasoningEffort", value: "high" }],
-          }
-        : {
-            instanceId: BRAIN_PROVIDER,
-            model: this.#brainModel,
-            options: model.options.filter((option) => option.id === "reasoningEffort"),
-          };
+    const brainModel: OperatorModelSelection = {
+      instanceId: this.#brainProvider,
+      model: this.#brainModel,
+      options:
+        this.#brainProvider === FOREGROUND_PROVIDER
+          ? [{ id: "reasoningEffort", value: "high" }]
+          : model.options.filter((option) => option.id === "reasoningEffort"),
+    };
     // Without a credential the thread still opens; each prompt is then rejected as unavailable.
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode);
   }

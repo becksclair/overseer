@@ -10,6 +10,7 @@
  *
  * Usage: voice-desktop-harness --app </abs/Overseer.app> --partner </abs/scene.md>
  *          --fixture </abs/manifest.json> --keys <-|/abs/keys.json> --evidence </abs/new-folder>
+ *          --sky-cua-manifest-sha256 <verified RELEASE.json digest>
  *          [--partner-name Joe] [--partner-voice vesper] [--max-s 720] [--sky-cua-client </abs/path>]
  *          [--max-requests 140] [--max-usd <n>] [--live]
  *
@@ -42,6 +43,11 @@
  * stays if recording.wav could not be saved. Exit 3 is a run stopped early with its recording and
  * report saved, and 1 any other failure.
  *
+ * Start it from inside /Users/admin/sky-box/<SKY_BOX_RUN_ID>, with that variable and SKY_BOX=1 set.
+ * When Sky Box reports a system alert in that run, the dry run is blocked and a live run stops the
+ * same way, with the reason "system-alert". If that run's folder can no longer be checked for one,
+ * the reason is "alert-monitor-unavailable". Both are faults of the guest and score nobody.
+ *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
  *     scripts/voice-desktop-harness.ts --outfile dist/voice-desktop-harness
@@ -66,6 +72,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
 import { partnerCueEvent, partnerCues } from "./desktop-partner-cues.ts";
+import { stopGuestService, verifySkyPackage, verifySkyService } from "./desktop-qa/sky-cua.ts";
 import {
   checkTones,
   clientCapture,
@@ -97,25 +104,38 @@ import {
   parseRehearsal,
   redact,
   safeLogLine,
+  SESSION_CLOSED_LINE,
   usageNumbers,
   utterances,
   type Keys,
   type PageEvent,
 } from "./voice-desktop-harness-evidence.ts";
 import {
+  awaitDaemonAnswer,
   budget,
   endCall,
   readPartnerWork,
   interruptedBoth,
+  isInfrastructure,
   receiptsOf,
   STOP_MS,
   stopControl,
+  stopMessage,
+  systemAlert,
   unconfirmed,
   untilStopped,
+  watchAlert,
   WATCH_SESSIONS,
+  withDaemonClose,
   wavMs,
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
+import {
+  interruptions,
+  readTrace,
+  stopFileWatch,
+  type HeardAudio,
+} from "./voice-desktop-harness-interruptions.ts";
 import {
   analyzeRecording,
   attach,
@@ -277,6 +297,25 @@ function reportCapture(report: Record<string, unknown>, heard: ClientRecording) 
     report.recordingError = `The recording is not whole: ${heard.interruption}`;
 }
 
+/** The client recording as the interruptions are judged by, if its times hold. */
+function heardAudio(report: Record<string, unknown>): HeardAudio | undefined {
+  const { audioStartMs, clockUncertaintyMs, recordingAnalysis, recordingPauses } = report;
+  if (report.recordingSource !== "client" || !recordingAnalysis || !recordingPauses)
+    return undefined;
+  if (typeof audioStartMs !== "number" || typeof clockUncertaintyMs !== "number") return undefined;
+  const { user, assistant } = recordingAnalysis as ReturnType<typeof analyzeRecording>;
+  const { caller } = recordingPauses as NonNullable<ClientRecording["pauses"]>;
+  return {
+    startedAtMs: audioStartMs,
+    clockUncertaintyMs,
+    caller: user,
+    assistant,
+    callerGaps: caller
+      .filter(({ samples }) => samples !== "present")
+      .map(({ startMs, ms }) => ({ startMs, endMs: startMs + ms })),
+  };
+}
+
 const saveTiming = (capture: ReturnType<typeof clientCapture>, evidence: string) =>
   writeFile(join(evidence, "capture-timing.json"), `${JSON.stringify(capture.timing())}\n`, {
     mode: 0o600,
@@ -410,11 +449,13 @@ async function rehearse() {
 async function main() {
   const selected = parseOptions(process.argv.slice(2));
   assertReady();
+  const alertPresent = systemAlert(process.env, process.cwd());
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
   const partner = partnerCues(fixture.scene);
   const outcomes = outcomeChecks(fixture);
+  const stopFileUntouched = stopFileWatch(fixture);
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
   // A new folder, so nothing from another run is mistaken for this one's evidence.
@@ -461,7 +502,11 @@ async function main() {
   let page: Page | undefined;
   let app: ReturnType<typeof Bun.spawn> | undefined;
   let logging: Promise<unknown> | undefined;
+  let sky: Awaited<ReturnType<typeof verifySkyService>> | undefined;
   let droppedLogLines = 0;
+  const daemonClosedAt: number[] = [];
+  let cuts: ReturnType<typeof interruptions> | undefined;
+  let partnerJoinedAt: number | undefined;
   let decisions = 0;
   let failure: unknown;
   let clientSaved = false;
@@ -501,12 +546,19 @@ async function main() {
     if (finished && selected.live && failure === undefined && missed.length)
       failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
     const caller = partner.receipts();
-    if (finished && selected.live && failure === undefined && !interruptedBoth(caller.lines))
-      failure = new Error("The correction and Stop did not both interrupt active Mac work");
+    const missedCuts = (["correction", "stop"] as const).filter((name) => !cuts?.[name].passed);
+    if (finished && selected.live && failure === undefined && missedCuts.length)
+      failure = new Error(
+        `Not shown to cut off pending Mac work: ${missedCuts
+          .map((name) => `${name} (${cuts?.[name].reason ?? "not judged"})`)
+          .join(", ")}`,
+      );
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
       partnerCues: caller,
+      interruptions: cuts ?? null,
+      interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
       deltaTimes: deltaTimes(events),
@@ -523,7 +575,14 @@ async function main() {
       report.shutdown = stop.steps;
       report.partialRecordingFailed = partial!.failed;
     }
-    if (stop.reason) report.stop = { reason: stop.reason, at: stop.at };
+    if (stop.reason)
+      report.stop = {
+        reason: stop.reason,
+        at: stop.at,
+        ...(isInfrastructure(stop.reason) && { kind: "infrastructure" }),
+      };
+    report.systemAlertSeenAt = alert.seenAt;
+    report.alertMonitorUnavailableAt = alert.unavailableAt;
     if (collectionErrors.length) report.collectionErrors = collectionErrors;
     if (failure !== undefined)
       report.error = redact(
@@ -541,6 +600,7 @@ async function main() {
   const stop = stopControl(() => {
     // Out of time. The daemon hangs up by itself once the app is gone.
     app?.kill("SIGKILL");
+    if (sky) void stopGuestService(sky, home).catch(() => {});
     failure ??= new Error("The run was stopped");
     collectionErrors.push("deadline");
     let code = 1;
@@ -562,12 +622,15 @@ async function main() {
   const signalled = () => stop.request("signal");
   process.on("SIGINT", signalled);
   process.on("SIGTERM", signalled);
+  const alert = watchAlert(alertPresent, stop);
   const wall = setTimeout(
     () => stop.request("wall-limit"),
     STARTUP_MS + (selected.maxSeconds + 30) * 1_000,
   );
 
   try {
+    alert.look();
+    stop.check();
     for (const path of [daemonDirectory, recordings, temporary]) await mkdir(path, { mode: 0o700 });
     const traceDirectory = await mkdtemp(join(temporary, "overseer-desktop-eval-"));
     trace = join(traceDirectory, "trace.jsonl");
@@ -579,15 +642,17 @@ async function main() {
       await realpath(selected.skyCuaClient ?? join(homedir(), ".local/bin/sky-cua-client")),
       client,
     );
+    const distribution = await verifySkyPackage(client, selected.skyCuaManifestSha256);
     const health = JSON.parse(output([client, "health"], environment));
     if (health?.ok !== true || health.service_socket !== join(home, ".cache/sky-cua/service.sock"))
       throw new Error("sky-cua did not start a service in the temporary home");
+    sky = await verifySkyService(health.service_socket, distribution);
     const readiness = Object.fromEntries(
       Object.entries(JSON.parse(output([client, "doctor"], environment))?.readiness ?? {}).filter(
         ([, value]) => typeof value === "boolean",
       ),
     );
-    report.skyCua = { readiness };
+    report.skyCua = { ...sky.receipt, readiness };
     if (readiness.can_capture_screen !== true)
       throw new Error("sky-cua cannot capture this guest's screen; grant it Screen Recording");
 
@@ -605,6 +670,8 @@ async function main() {
 
     if (selected.live) {
       phase = "launch";
+      // The checks above block, so the timer may not have run.
+      alert.look();
       stop.check();
       spending = budget({ trace, ledger: database }, selected.limits, selected.arm);
       await writeFile(keyFile, terra ? keys.openai : keys.fireworks, { mode: 0o600, flag: "wx" });
@@ -631,18 +698,20 @@ async function main() {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const keepLog = async (stream: ReadableStream<Uint8Array>) => {
+      const keepLog = async (stream: ReadableStream<Uint8Array>, fromDaemon: boolean) => {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
           // One such line for each turn judged: the only Decisions requests that can be counted.
           if (line.startsWith("Register after user turn ")) decisions += 1;
+          // The app relays what the daemon prints on the stream of its own it came on.
+          if (fromDaemon && line === SESSION_CLOSED_LINE) daemonClosedAt.push(Date.now());
           const safe = safeLogLine(line, keys);
           if (safe === undefined) droppedLogLines += 1;
           else await appendFile(logPath, `${safe}\n`, { mode: 0o600 });
         }
       };
       logging = Promise.all([
-        keepLog(app.stdout as ReadableStream<Uint8Array>),
-        keepLog(app.stderr as ReadableStream<Uint8Array>),
+        keepLog(app.stdout as ReadableStream<Uint8Array>, true),
+        keepLog(app.stderr as ReadableStream<Uint8Array>, false),
       ]);
 
       await writeFile(
@@ -674,6 +743,7 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
+        stopFileUntouched();
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -755,7 +825,7 @@ async function main() {
               })()`);
               if (!sent) throw new Error("The partner's voice channel is not open");
             }
-            await Bun.sleep(250);
+            await Bun.sleep(partner.awaitsWork ? 50 : 250);
           }
         };
 
@@ -787,7 +857,7 @@ async function main() {
         await joining;
         stop.check();
         mark("partner.joined");
-        startedAt = lastWordAt = Date.now();
+        startedAt = lastWordAt = partnerJoinedAt = Date.now();
 
         phase = "computer-use.off.read";
         await heard(CUES.on, TURN_ON_MS);
@@ -880,6 +950,7 @@ async function main() {
 
   // Every step from here has its own limit, and a stop has one for them all.
   clearTimeout(wall);
+  alert.end();
 
   const collect = async (what: string, work: () => Promise<void> | void) => {
     try {
@@ -941,10 +1012,20 @@ async function main() {
       });
     if (!stereo)
       report.recordingError = "No recording was captured, and none arrived from the provider";
+    await awaitDaemonAnswer(
+      closed.kate,
+      () => daemonClosedAt.length > 0 || app?.exitCode !== null,
+      () => stop.at === undefined || stop.within(0, STOP_MS) > PROVIDER_LEFT_MS,
+    );
     page?.close();
     await stopApp();
     // Ends once the daemon, which shares the app's output, has exited too.
     await Promise.race([logging, Bun.sleep(stop.within(8_000, 3_000))]);
+    closed.kate = withDaemonClose(
+      closed.kate,
+      events.filter(({ type }) => type === "session.started").length,
+      daemonClosedAt,
+    );
     await collect("trace", keepTrace);
     let brainUsage: ReturnType<typeof ledgerEvidence>["brainUsage"] = null;
     await collect("ledger", () => {
@@ -984,7 +1065,35 @@ async function main() {
       });
   }
 
-  if (stop.reason) failure ??= new Error(`The run was stopped: ${stop.reason}`);
+  if (partnerJoinedAt !== undefined) {
+    const joinedAtMs = partnerJoinedAt;
+    await collect("interruptions", () => {
+      const { lines } = partner.receipts();
+      cuts = interruptions({
+        trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
+        lines,
+        joinedAtMs,
+        audio: heardAudio(report),
+        stopFileUntouched: stopFileUntouched(),
+        shutdownAtMs: isInfrastructure(stop.reason) ? stop.at : undefined,
+      });
+    });
+  }
+
+  if (sky) {
+    const peer = sky;
+    await collect("sky-cua-peer", async () => {
+      await peer.recheck();
+      report.skyCuaPeerRechecked = true;
+      sky = undefined;
+      await stopGuestService(peer, home);
+      report.skyCuaServiceExited = true;
+    });
+  }
+  // Sky Box may report an alert a little after it appeared, and a pass needs a last look that
+  // worked. Nothing is left to cut short by now.
+  alert.look();
+  if (stop.reason) failure ??= new Error(stopMessage(stop.reason));
   if (partial && !clientSaved) report.recordingPartial = "recording-partial.wav";
   writeReport(true);
   if (clientSaved) partial?.remove();

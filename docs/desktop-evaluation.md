@@ -15,7 +15,16 @@ and [Joe’s scene](../.agents/skills/verify-overseer-voice/scenes/desktop-joe.m
    in the guest or use the compiled equivalent. Preserve the manifest. It records
    the source and control hashes, folder names and expected drawing. Put Finder
    on the fixture root and open a blank, signed-out Excalidraw canvas.
-3. Before recording, verify Sky CUA Service permissions and read both windows with
+3. Use the latest tagged standalone Darwin ARM64 distribution. Run Sky CUA's
+   `scripts/verify_darwin_release.py` against its archive and source tag, then install
+   that archive into the disposable guest. The default local build can be older.
+   Pass `--sky-cua-manifest-sha256` with the SHA-256 of **RELEASE.json from that
+   verified archive** to both the dry and live harness. Compare `report.skyCua`
+   to the release version, client and service digests. Check the Mac capabilities
+   and `skyCuaPeerRechecked`. The harness checks the kernel's process identity
+   and loaded code hash on its private socket before and after the call.
+   Confirm `skyCuaServiceExited` before using the guest for another call.
+   Before recording, verify Sky CUA Service permissions and read both windows with
    the same service and profile. Check the guest agent, real app launch, relaunch
    and the browser’s site-specific download setting. Look behind the front window
    for other dialogs. Do not grant unrelated permissions or change global defaults.
@@ -67,11 +76,27 @@ the composer switch and the delivery of the caller’s lines. It must not simula
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections
 and questions. Keep the driver passive until the scored interaction ends.
 
-A native move can finish in its first input. In that case the caller gets the
-correction or Stop cue as soon as file discovery begins and the caller is quiet.
-The receipt distinguishes this cue (`lookup`) from a first input (`work`).
-A lookup alone earns no interruption credit. Check the actual speech, native
-input times and final file locations independently.
+A native move can finish in its first input, and the caller is heard about a
+second after a cue. So the correction and Stop are cued when their request is
+dispatched and the caller is quiet. The receipt calls this cue `dispatch`. A
+cue, a transcript and a dispatch prove no interruption.
+
+`interruptions` in the report judges the correction and Stop separately, from
+the client recording, the trace and the file. Each passes only if:
+
+- the caller is audible after the dispatch and before the first file change or
+  the end of the request;
+- the operator has chosen a step, and the app then holds the work, confirms its
+  cancellation and sends no more input for it;
+- for Stop, nothing at all is sent afterwards and the file never moved or
+  changed.
+
+`uncertaintyMs` covers the recording's clock and the speech detector. An onset
+within it of the dispatch, the change or the end is too close to call and fails.
+Speech over Kate's own voice is reported as `duringKateSpeech` and earns no
+credit for cutting work off. `interruptedInputByTranscript` keeps the older
+condition for comparison with earlier takes. It passes no run. Never rescore an
+earlier take.
 
 Monitor both sessions and every Brain request. The default scene limit is 140
 requests. For multiple tasks, `--max-requests 240` allows up to 240 across the
@@ -85,8 +110,29 @@ and save its audio. Allow 75 seconds before forcing either process to exit.
 Exit 3 means the run stopped early and saved the report and client recording.
 If only `recording-partial.wav` survives, use it for listening, never timing.
 
+Start the harness from inside `/Users/admin/sky-box/<SKY_BOX_RUN_ID>`, with
+`SKY_BOX=1` and that run ID set. The adapter sets them only for commands it
+launches itself. While Sky Box records, it leaves `.sky-box-system-alert` in
+that folder if it sees a system alert. The harness then ends the conversation,
+turns Computer Use off and closes the run as it does on SIGTERM. `report.stop`
+has the reason `system-alert` and the kind `infrastructure`. Score neither Kate
+nor the caller's Stop from that take. A dry run reports the same blocker. Clear
+the alert and repeat Sky Box's off-camera preflight. Never delete the file by
+hand. `systemAlertSeenAt` also records an alert seen after another stop had begun.
+
+Only a missing marker in the run's original folder counts as clear. If the
+folder can't be searched, has gone or was replaced, the harness closes the run
+the same way with the reason `alert-monitor-unavailable`, also `infrastructure`.
+That doesn't mean there was an alert. Score nothing from that take and start a
+new guest run. `alertMonitorUnavailableAt` records the first failed check, even
+after another stop had begun.
+
 Measure voice usage on each session separately. Count cumulative voice seconds
 once and sum per-inference Brain usage. Keep missing close receipts unconfirmed.
+Only the provider's own `session.closed` confirms a close. `closedOn` says whether
+the page or the daemon received it. After the app hangs up only the daemon can,
+so the harness gives it up to six seconds before stopping the app. A saved
+recording confirms nothing.
 Stop on a loop or timeout. Preserve the evidence from failed attempts. Never
 fill missing client audio from a provider recording to score playback.
 

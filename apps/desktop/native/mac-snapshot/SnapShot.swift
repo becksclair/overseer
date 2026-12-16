@@ -1,6 +1,7 @@
 import ApplicationServices
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 
 // Ephemeral macOS window capture + same-PID visible-only AX reader for Overseer.
@@ -602,6 +603,217 @@ func currentFinderFolder(_ flags: [String: String]) -> [String: String]? {
     return ["path": folder.path, "dev": String(identity.st_dev), "ino": String(identity.st_ino)]
 }
 
+// The mode takes one decimal window and the deny flags. Anything repeated, unpaired or unknown
+// fails, so a malformed deny flag can never be dropped without notice.
+func finderSelectionWindowId(_ arguments: [String], _ flags: [String: String]) -> Int? {
+    let known: Set<String> = ["--window-id", "--denied-bundles", "--denied-titles"]
+    guard arguments.count == 1 + flags.count * 2, known.isSuperset(of: flags.keys),
+          let raw = flags["--window-id"], let id = UInt32(raw), id > 0, String(id) == raw
+    else { return nil }
+    return Int(id)
+}
+
+/// The one file selected in this window's listing. Reads nothing outside the window, and a second
+/// file, an active search, an unreadable item or an exhausted budget leaves no answer.
+func finderSelectedFile(_ window: AXUIElement) -> URL? {
+    guard let frame = axFrame(window) else { return nil }
+    var remaining = maxAxNodes
+    var selected = Set<AXUIElement>()
+
+    func collect(_ node: AXUIElement, depth: Int) -> Bool {
+        guard depth <= maxAxDepth, remaining > 0 else { return false }
+        remaining -= 1
+        let role = axAttribute(node, kAXRoleAttribute) as? String
+        let subrole = axAttribute(node, kAXSubroleAttribute) as? String
+        // Finder's List view can expose the selected sidebar shortcut as a
+        // plain outline, without an AXSourceList subrole. Never discard an
+        // unknown selected row in the file list to make a selection unique.
+        if subrole == "AXSourceList" ||
+            (role == kAXOutlineRole && axAttribute(node, kAXDescriptionAttribute) as? String == "sidebar") {
+            return true
+        }
+        if subrole == kAXSearchFieldSubrole {
+            return (axAttribute(node, kAXValueAttribute) as? String ?? "").isEmpty
+        }
+        if axAttribute(node, "AXFilename") != nil {
+            if axAttribute(node, kAXSelectedAttribute) as? Bool == true { selected.insert(node) }
+            return true
+        }
+        if role == kAXOutlineRole || role == kAXTableRole {
+            selected.formUnion(axAttribute(node, kAXSelectedRowsAttribute) as? [AXUIElement] ?? [])
+            return true
+        }
+        if role == kAXListRole {
+            selected.formUnion(axAttribute(node, kAXSelectedChildrenAttribute) as? [AXUIElement] ?? [])
+        }
+        let children = axAttribute(node, kAXVisibleChildrenAttribute) as? [AXUIElement]
+            ?? axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        return children.allSatisfy { collect($0, depth: depth + 1) }
+    }
+
+    // A row or an icon's group holds the element that names its file.
+    var file: URL?
+    func resolve(_ node: AXUIElement, depth: Int) -> Bool {
+        guard depth <= maxAxDepth, remaining > 0 else { return false }
+        remaining -= 1
+        if let name = axAttribute(node, "AXFilename") as? String {
+            guard let url = axAttribute(node, kAXURLAttribute) as? URL, localFinderURL(url),
+                  !url.hasDirectoryPath, url.lastPathComponent == name,
+                  file == nil || file == url else { return false }
+            file = url
+            return true
+        }
+        let children = axAttribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        return children.allSatisfy { resolve($0, depth: depth + 1) }
+    }
+
+    guard collect(window, depth: 0), !selected.isEmpty else { return nil }
+    for item in selected {
+        let others = file
+        file = nil
+        guard let bounds = axFrame(item), bounds.intersects(frame), resolve(item, depth: 0),
+              file != nil, others == nil || others == file else { return nil }
+    }
+    return file
+}
+
+func extendedAttribute(_ descriptor: Int32, _ name: String) -> Data? {
+    let size = fgetxattr(descriptor, name, nil, 0, 0, 0)
+    guard size > 0, size <= 65_536 else { return nil }
+    var bytes = [UInt8](repeating: 0, count: size)
+    guard fgetxattr(descriptor, name, &bytes, size, 0, 0) == size else { return nil }
+    return Data(bytes)
+}
+
+/// When Safari quarantined the file, in Unix seconds. Any other agent or shape has no answer.
+func safariQuarantineTime(_ record: Data) -> Int? {
+    guard let text = String(data: record, encoding: .utf8) else { return nil }
+    let fields = text.split(separator: ";", omittingEmptySubsequences: false)
+    // `UInt32` alone would also take a leading sign.
+    let hex: (Substring) -> UInt32? = { field in
+        field.utf8.allSatisfy { isxdigit(Int32($0)) != 0 } ? UInt32(field, radix: 16) : nil
+    }
+    guard fields.count == 4, hex(fields[0]) != nil, let time = hex(fields[1]), time > 0,
+          fields[2] == "Safari" else { return nil }
+    return Int(time)
+}
+
+/// The browser's form of an HTTPS origin: lowercase ASCII host, and a port only when it is not 443.
+func httpsOrigin(_ raw: String) -> (url: URLComponents, origin: String)? {
+    let plain = raw.utf8.allSatisfy { $0 > 32 && $0 != 127 && $0 != UInt8(ascii: "\\") }
+    guard plain, let url = URLComponents(string: raw), url.scheme?.lowercased() == "https",
+          url.user == nil, url.password == nil,
+          let host = url.encodedHost?.lowercased(), !host.isEmpty,
+          host.utf8.allSatisfy({ $0 < 128 && $0 != UInt8(ascii: "%") }) else { return nil }
+    let port = url.port ?? 443
+    return (url, "https://" + host + (port == 443 ? "" : ":\(port)"))
+}
+
+/// The origin of a page that exported its own blob: the recorded sources are that blob and the page.
+func exportOrigin(_ sources: Data) -> String? {
+    var format = PropertyListSerialization.PropertyListFormat.xml
+    guard let urls = try? PropertyListSerialization.propertyList(from: sources, format: &format) as? [String],
+          format == .binary, urls.count == 2, urls[0].hasPrefix("blob:"),
+          let blob = httpsOrigin(String(urls[0].dropFirst("blob:".count))),
+          let page = httpsOrigin(urls[1]), blob.origin == page.origin,
+          blob.url.query == nil, blob.url.fragment == nil, blob.url.path.hasPrefix("/"),
+          UUID(uuidString: String(blob.url.path.dropFirst())) != nil else { return nil }
+    return page.origin
+}
+
+/// Lowercase hex, so the origin can be compared without leaving the helper.
+func originDigest(_ origin: String) -> String {
+    SHA256.hash(data: Data(origin.utf8)).map { String(format: "%02x", $0) }.joined()
+}
+
+struct DownloadIdentity: Codable, Equatable {
+    let path: String
+    let dev: String
+    let ino: String
+    let name: String
+    let fileDev: String
+    let fileIno: String
+    let quarantinedAt: Int
+    let originHash: String
+}
+
+/// A plain file that Safari exported directly into this account's own Downloads folder. The
+/// folder is never listed, and the file is opened for its attributes only, never its contents.
+func finderDownloadIdentity(folder: URL, file: URL, home: String, uid: uid_t) -> DownloadIdentity? {
+    let downloads = URL(fileURLWithPath: home, isDirectory: true)
+        .appendingPathComponent("Downloads", isDirectory: true).path
+    let name = file.lastPathComponent
+    guard folder.path == downloads, file.deletingLastPathComponent().path == downloads,
+          !name.hasPrefix(".") else { return nil }
+    var volume = statfs()
+    var parent = stat()
+    guard statfs(downloads, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+          lstat(downloads, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR, parent.st_uid == uid
+    else { return nil }
+
+    func isPlain(_ item: stat) -> Bool {
+        item.st_mode & S_IFMT == S_IFREG && item.st_uid == uid && item.st_nlink == 1 &&
+            item.st_dev == parent.st_dev && item.st_flags & UInt32(UF_HIDDEN) == 0
+    }
+    var listed = stat()
+    guard lstat(file.path, &listed) == 0, isPlain(listed) else { return nil }
+    // Stays open until the helper exits, so the inode cannot be reused between the two reads.
+    let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+    guard descriptor >= 0,
+          let quarantine = extendedAttribute(descriptor, "com.apple.quarantine"),
+          let quarantinedAt = safariQuarantineTime(quarantine),
+          let sources = extendedAttribute(descriptor, "com.apple.metadata:kMDItemWhereFroms"),
+          let origin = exportOrigin(sources) else { return nil }
+
+    // The name must still lead to the file whose attributes were read.
+    var opened = stat()
+    guard fstat(descriptor, &opened) == 0, isPlain(opened),
+          lstat(file.path, &listed) == 0, isPlain(listed), listed.st_ino == opened.st_ino
+    else { return nil }
+    return DownloadIdentity(
+        path: downloads, dev: String(parent.st_dev), ino: String(parent.st_ino),
+        name: name, fileDev: String(opened.st_dev), fileIno: String(opened.st_ino),
+        quarantinedAt: quarantinedAt, originHash: originDigest(origin)
+    )
+}
+
+struct FinderSelection: Equatable {
+    let window: AXUIElement
+    let title: String
+    let identity: DownloadIdentity
+}
+
+func readFinderSelection(_ windowId: Int, _ flags: [String: String]) -> FinderSelection? {
+    let bundle = "com.apple.finder"
+    let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+    // CoreGraphics is asked each time. AppKit can keep its first answer in a process with no run loop.
+    guard AXIsProcessTrusted(), candidates.count == 1, let finder = candidates.first,
+          !finder.isHidden, finder.bundleURL?.path == "/System/Library/CoreServices/Finder.app",
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == finder.processIdentifier,
+          !matchesBundleOrSubBundle(bundle, excluded: Set(splitCsv(flags["--denied-bundles"]))),
+          let target = resolveTargetWindow(excludePid: getpid(), preferredPid: nil),
+          target.id == windowId, target.pid == finder.processIdentifier, target.bundleId == bundle,
+          let window = matchAxWindow(pid: target.pid, target: target),
+          axAttribute(window, kAXMainAttribute) as? Bool == true,
+          axAttribute(window, kAXMinimizedAttribute) as? Bool == false,
+          axAttribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+          let title = axAttribute(window, kAXTitleAttribute) as? String, !title.isEmpty,
+          !splitCsv(flags["--denied-titles"]).contains(where: { title.lowercased().contains($0) }),
+          let folder = finderFolder(window, title: title),
+          let file = finderSelectedFile(window),
+          let account = getpwuid(geteuid()),
+          let identity = finderDownloadIdentity(
+              folder: folder, file: file, home: String(cString: account.pointee.pw_dir), uid: geteuid()
+          ) else { return nil }
+    return FinderSelection(window: window, title: title, identity: identity)
+}
+
+/// Two whole reads must agree, so a window, selection or file that moves between them is refused.
+func steady<Value: Equatable>(_ observe: () -> Value?) -> Value? {
+    guard let first = observe(), let second = observe(), first == second else { return nil }
+    return second
+}
+
 func extractOriginHost(from raw: String) -> String? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
@@ -835,6 +1047,13 @@ case "finder-folder":
         fail("folder_unavailable", "No unambiguous Finder folder is available.")
     }
     writeJson(result)
+
+case "finder-selection":
+    guard let windowId = finderSelectionWindowId(Array(CommandLine.arguments.dropFirst()), flags),
+          let result = steady({ readFinderSelection(windowId, flags) }) else {
+        fail("selection_unavailable", "No single Safari export selected in Downloads is available.")
+    }
+    writeJson(result.identity)
 
 case "preflight":
     writeJson(PreflightResult(

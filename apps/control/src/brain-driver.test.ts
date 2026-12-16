@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  FIREWORKS_1017_MODEL,
   FIREWORKS_BRAIN_MODEL,
   type OperatorAction,
   type OperatorContract,
@@ -1180,6 +1181,9 @@ describe("brain driver", () => {
 
   test.each([
     "owner",
+    "owner-1017",
+    "missing-checkpoint",
+    "changed-checkpoint",
     "unpaired",
     "stale",
     "codex",
@@ -1214,9 +1218,13 @@ describe("brain driver", () => {
       systemPrompt: "Private foreground fixture",
       transcripts: ledger.brainTranscripts.transcripts,
     });
+    const model =
+      scenario === "owner-1017"
+        ? "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
+        : FIREWORKS_BRAIN_MODEL;
     const operators = new OperatorDrivers(
       t3,
-      { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+      { manager, foreground: { provider: FIREWORKS_PROVIDER, model }, model: DEFAULT_BRAIN_MODEL },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );
     const target = { pid: 4512, windowId: 4152, bundleId: "org.example.PrivateWindow" };
@@ -1230,6 +1238,33 @@ describe("brain driver", () => {
     const wire: string[] = [];
     fixture.inspect((messages) => {
       wire.push(JSON.stringify(messages));
+      if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
+        const proposal = {
+          index: 0,
+          id: "call_1",
+          type: "function",
+          function: { name: skyCuaObserveToolName, arguments: "{}" },
+        };
+        const chunks = [
+          {
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            choices: [{ index: 0, delta: { tool_calls: [proposal] }, finish_reason: null }],
+          },
+          {
+            model:
+              scenario === "changed-checkpoint"
+                ? "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+                : undefined,
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          },
+        ];
+        return new Response(
+          chunks.map((c) => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+          {
+            headers: { "content-type": "text/event-stream" },
+          },
+        );
+      }
       if (wire.length === 1 && scenario !== "no-call") {
         fixture.end({ toolCall: skyCuaObserveToolName });
         fixture.answer(() => (scenario === "intermediate-text" ? "Unverified screenshot." : ""));
@@ -1304,11 +1339,11 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, id).length === 1);
         const outcome = outcomes(ledger, id)[0];
         expect(outcome?.ingestionPolicy).toBe("exclude");
-        if (scenario === "owner" || scenario === "intermediate-text") {
+        if (scenario === "owner" || scenario === "owner-1017" || scenario === "intermediate-text") {
           expect(outcome?.type).toBe("TaskCompleted");
           expect(captures).toEqual([target]);
           expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.tools])).toEqual(
-            [1, 1].map((n) => [FIREWORKS_BRAIN_MODEL, "high", n]),
+            [1, 1].map((n) => [model, "high", n]),
           );
           expect(wire).toHaveLength(2);
           expect(wire[0]).not.toContain(encoded);
@@ -1333,7 +1368,13 @@ describe("brain driver", () => {
           expect(history).not.toContain("Unverified screenshot.");
         } else expect(outcome?.type).toBe("TaskFailed");
       }
-      if (
+      if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
+        expect(wire).toHaveLength(1);
+        expect(captures).toEqual([]);
+        expect(ledger.replay(id, 0).events.some((e) => e.type === "AssistantTurnFinal")).toBe(
+          false,
+        );
+      } else if (
         scenario === "window-changed" ||
         scenario === "no-call" ||
         scenario === "no-image" ||
@@ -1353,6 +1394,7 @@ describe("brain driver", () => {
         ).not.toContain("Code 425.");
       } else if (
         scenario !== "owner" &&
+        scenario !== "owner-1017" &&
         scenario !== "intermediate-text" &&
         scenario !== "cancel" &&
         scenario !== "reconnect"
@@ -2353,11 +2395,16 @@ describe("brain driver", () => {
     "act",
     "revoke",
     "stop",
+    "stop-checks",
+    "stop-action",
     "replace",
     "independent",
     "fresh-status",
     "move-receipt",
     "move-held-final",
+    "move-delivered-final",
+    "move-resumed-final",
+    "blocked-drag",
     "move-standby-uncertain",
     "move-speech-uncertain",
     "move-then-uncertain",
@@ -2383,7 +2430,10 @@ describe("brain driver", () => {
       const standby = scenario === "move-standby-uncertain";
       const pendingWarning = standby || scenario === "move-speech-uncertain";
       const heldFinal = scenario === "move-held-final" || pendingWarning;
-      const isReplacement = heldFinal || scenario === "replace" || scenario === "independent";
+      const resumed = scenario === "move-resumed-final";
+      const delivered = scenario === "move-delivered-final" || resumed;
+      const correctingFile = heldFinal || delivered;
+      const isReplacement = correctingFile || scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2412,7 +2462,11 @@ describe("brain driver", () => {
       });
       const operators = new OperatorDrivers(
         t3,
-        { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+        {
+          manager,
+          foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+          model: DEFAULT_BRAIN_MODEL,
+        },
         (id, generation) => ledger.operatorGenerationDriver(id, generation),
       );
       let runtime: Awaited<ReturnType<typeof start>>["runtime"];
@@ -2446,11 +2500,15 @@ describe("brain driver", () => {
         classify: async ({ dialogue }) =>
           dialogue.at(-1)?.text === "My favourite fruit is a peach."
             ? "none"
-            : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
-              ? "desktop_followup"
-              : scenario === "read" || scenario === "no-window"
-                ? "visual"
-                : "desktop",
+            : dialogue.at(-1)?.text === "Stop."
+              ? "cancel"
+              : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
+                ? delivered
+                  ? "desktop_correction"
+                  : "desktop_followup"
+                : scenario === "read" || scenario === "no-window"
+                  ? "visual"
+                  : "desktop",
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
@@ -2462,9 +2520,9 @@ describe("brain driver", () => {
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
       const withFile =
-        heldFinal || scenario === "move-receipt" || scenario === "move-then-uncertain";
+        correctingFile || scenario === "move-receipt" || scenario === "move-then-uncertain";
       const liveCall = { voiceSessionId: "desktop-call", providerSessionId: "mac-live" };
-      const answer = heldFinal
+      const answer = correctingFile
         ? "I moved it to Ready."
         : scenario === "move-receipt"
           ? "No move needed. The file was already there."
@@ -2482,14 +2540,15 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
-        if (heldFinal && wire.length === 2) {
+        if (correctingFile && wire.length === 2) {
           // Joe starts correcting the destination while the final answer is in flight.
-          gateway.desktopSpeechStarted(liveCall);
+          if (heldFinal) gateway.desktopSpeechStarted(liveCall);
+          if (resumed) push!({ type: "session.paused" });
           fixture.end({});
           fixture.answer(() => "The move to Archive finished.");
           return;
         }
-        if (heldFinal && wire.length === 3) {
+        if (correctingFile && wire.length === 3) {
           fixture.end({
             toolCall: "desktop_move_file",
             toolArguments: JSON.stringify({
@@ -2513,6 +2572,30 @@ describe("brain driver", () => {
           fixture.answer(() => "");
           return;
         }
+        if (scenario === "blocked-drag" && wire.length === 2) {
+          fixture.end({
+            toolCall: "desktop_drag",
+            toolArguments: JSON.stringify({
+              observation: "fixture-417",
+              from_x: 0,
+              from_y: 0,
+              to_x: 1,
+              to_y: 1,
+            }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
+        if (scenario === "blocked-drag" && wire.length === 3) {
+          fixture.end({ toolCall: "desktop_list_windows" });
+          fixture.answer(() => "");
+          return;
+        }
+        if (scenario === "blocked-drag" && wire.length === 4) {
+          fixture.end({});
+          fixture.answer(() => "[observed] I couldn't see the editor.");
+          return;
+        }
         if (
           scenario === "cycle" ||
           wire.length === 1 ||
@@ -2523,6 +2606,7 @@ describe("brain driver", () => {
           fixture.end(
             scenario === "cycle" ||
               scenario === "act" ||
+              scenario === "stop-action" ||
               scenario === "move-then-uncertain" ||
               (scenario === "fresh-status" && wire.length !== 2) ||
               scenario === "refused" ||
@@ -2568,6 +2652,15 @@ describe("brain driver", () => {
                         effect: "unknown",
                       };
                     }
+                    if (delivered)
+                      run.fileScope!.verified = [
+                        {
+                          operation: "move",
+                          root: "private-root",
+                          folder: "private-folder",
+                          file: "private-digest",
+                        },
+                      ];
                     return {
                       kind: "action",
                       action: "desktop_move_file",
@@ -2611,7 +2704,7 @@ describe("brain driver", () => {
                   };
                 if (
                   scenario === "revoke" ||
-                  scenario === "stop" ||
+                  scenario.startsWith("stop") ||
                   (isReplacement && calls.length === 1)
                 )
                   await release.promise;
@@ -2623,6 +2716,14 @@ describe("brain driver", () => {
                   };
                 if (scenario === "refused")
                   return { kind: "refused", code: "stale", reason: "No such target." };
+                if (scenario === "blocked-drag" && name === "desktop_drag")
+                  return {
+                    kind: "refused",
+                    code: "ActionRequiresPhysicalInput",
+                    reason: "private diagnostic",
+                  };
+                if (scenario === "blocked-drag" && name === "desktop_list_windows")
+                  return { kind: "windows", windows: [], omitted: 1 };
                 if (scenario === "unconfirmed" || scenario === "move-then-uncertain")
                   return {
                     kind: "action",
@@ -2734,7 +2835,18 @@ describe("brain driver", () => {
             scenario !== "independent"
               ? "No, use Ready instead."
               : "Create a diagram with an arrow in the drawing window.";
-          if (heldFinal) {
+          if (delivered) {
+            if (resumed) {
+              await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+              expect(sent.join("")).not.toContain("The move to Archive finished.");
+              push!({ type: "session.resumed" });
+            }
+            await until(
+              () => disposed && sent.some((e) => e.includes("The move to Archive finished.")),
+              3500,
+            );
+            gateway.desktopSpeechStarted(liveCall);
+          } else if (heldFinal) {
             await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
             expect(sent.join("")).not.toContain("The move to Archive finished.");
             if (pendingWarning) {
@@ -2752,7 +2864,7 @@ describe("brain driver", () => {
             start_ms: 850,
             end_ms: 980,
           });
-          if (heldFinal && !standby) gateway.desktopSpeechEnded(liveCall);
+          if (correctingFile && !standby) gateway.desktopSpeechEnded(liveCall);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
           push!({
             type: "session.delegation.created",
@@ -2775,8 +2887,8 @@ describe("brain driver", () => {
             await until(() => sent.some((e) => e.includes(answer)), 5000);
             expect(fileScopes).toHaveLength(2);
             expect(fileScopes[0]).toBeDefined();
-            expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
-            expect(wire).toHaveLength(heldFinal ? 4 : 3);
+            expect(fileScopes[0] === fileScopes[1]).toBe(!delivered && scenario !== "independent");
+            expect(wire).toHaveLength(correctingFile ? 4 : 3);
             for (const step of wire.slice(-2)) {
               expect(step).toContain(correction);
               expect(step).toContain("Only the current request below authorizes work");
@@ -2788,13 +2900,19 @@ describe("brain driver", () => {
                   step.indexOf("Only the current request below authorizes work"),
                 );
                 expect(current.split(question)).toHaveLength(2);
-                if (!heldFinal) expect(step.split(question)).toHaveLength(2);
+                if (!correctingFile) expect(step.split(question)).toHaveLength(2);
               } else {
                 expect(step).not.toContain("priorCallerRequests");
                 expect(step).not.toContain(question);
               }
             }
-            if (heldFinal) {
+            if (delivered) {
+              expect(fileScopes[1]).toMatchObject({ correcting: [{ file: "private-digest" }] });
+              expect(fixture.requests[2]?.tools).toBe(desktopFileTools.length - 1);
+              expect(wire.join("")).not.toContain("private-digest");
+              expect(wire[2]).not.toContain(file.source);
+              expect(sent.filter((e) => e.includes(answer))).toHaveLength(1);
+            } else if (heldFinal) {
               expect(wire[2]).not.toContain(file.source);
               expect(sent.join("")).not.toContain("The move to Archive finished.");
               expect(wire[2]).toContain("The move to Archive finished.");
@@ -2820,6 +2938,12 @@ describe("brain driver", () => {
         } else if (scenario === "move-receipt") {
           await until(() => disposed, 3500);
           expect(calls).toEqual(["desktop_move_file"]);
+          expect(deliveries.mock.calls[0]?.[0]).toMatchObject({
+            partial: true,
+            silent: true,
+            summary: "",
+            hostLabel: { scope: "partial", moves: 1, renames: 0 },
+          });
           expect(sent.join("")).not.toContain("private-name.txt");
           expect(sent.join("")).not.toContain(file.source);
           const final = deliveries.mock.calls.map(([delivery]) => delivery).find((d) => !d.partial);
@@ -2833,11 +2957,11 @@ describe("brain driver", () => {
             .map(([delivery]) => delivery)
             .filter((d) => d.partial);
           expect(progress.map((d) => [d.summary, !!d.silent])).toEqual([
-            ["A dialog is open.", false],
+            ["A dialog is open.", true],
             ["", true],
-            ["A dialog is open.", false],
+            ["A dialog is open.", true],
           ]);
-          expect(sent.filter((m) => m.includes("A dialog is open."))).toHaveLength(2);
+          expect(sent.filter((m) => m.includes("A dialog is open."))).toEqual([]);
         } else if (scenario === "cycle") {
           await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
           expect(wire).toHaveLength(5);
@@ -2854,6 +2978,20 @@ describe("brain driver", () => {
                 "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
             },
           });
+        } else if (scenario === "blocked-drag") {
+          await until(() => disposed, 3500);
+          const progress = deliveries.mock.calls.map(([d]) => d).find((d) => d.silent && d.partial);
+          const final = deliveries.mock.calls.map(([d]) => d).find((d) => !d.partial);
+          const receipt = { scope: "partial", moves: 0, renames: 0, blockedInput: "drag" } as const;
+          expect(progress?.hostLabel).toEqual(receipt);
+          expect(final?.hostLabel).toEqual(receipt);
+          const spoken = sent.find((e) => e.includes("The Mac refused the drag."));
+          expect(spoken).toBeDefined();
+          expect(spoken).toContain("A refused input alone says nothing about window visibility.");
+          expect(sent.join("")).not.toContain("private diagnostic");
+          expect(spoken!.indexOf("The Mac refused the drag.")).toBeLessThan(
+            spoken!.indexOf("I couldn't see the editor."),
+          );
         } else if (scenario === "no-window") {
           await until(() => disposed, 3500);
           expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
@@ -2879,6 +3017,31 @@ describe("brain driver", () => {
               ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
             ),
           ).not.toContain(answer);
+        } else if (scenario === "stop-checks" || scenario === "stop-action") {
+          // The Mac has not answered the only step when the caller says Stop.
+          push!({
+            type: "session.input_transcript.delta",
+            delta: "Stop.",
+            start_ms: 850,
+            end_ms: 980,
+          });
+          push!({
+            type: "session.delegation.created",
+            delegation: { id: "visual-2", type: "delegation", target: "client" },
+          });
+          const stopped = () => sent.filter((e) => e.includes("I stopped further Mac work."));
+          await until(() => disposed && stopped().length > 0, 3500);
+          release.resolve();
+          await until(() => png.every((b) => b === 0));
+          expect(stopped()).toHaveLength(1);
+          expect(stopped()[0]!.includes("before sending any input")).toBe(
+            scenario === "stop-checks",
+          );
+          expect(stopped()[0]!.includes("Don't guess whether anything changed.")).toBe(
+            scenario === "stop-action",
+          );
+          expect(wire).toHaveLength(1);
+          expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "revoke" || scenario === "stop") {
           if (scenario === "revoke") toggle(false);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
@@ -2913,21 +3076,28 @@ describe("brain driver", () => {
         expect(calls).toEqual(
           scenario === "read"
             ? ["desktop_observe", "desktop_inspect_elements"]
-            : scenario === "fresh-status"
-              ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-              : withFile
-                ? scenario === "move-then-uncertain"
-                  ? ["desktop_move_file", "desktop_activate_window"]
-                  : Array(scenario === "move-held-final" ? 2 : 1).fill("desktop_move_file")
-                : scenario === "cycle"
-                  ? Array(3).fill("desktop_activate_window")
-                  : isReplacement
-                    ? ["desktop_observe", "desktop_activate_window"]
-                    : [
-                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                          ? "desktop_activate_window"
-                          : "desktop_observe",
-                      ],
+            : scenario === "blocked-drag"
+              ? ["desktop_observe", "desktop_drag", "desktop_list_windows"]
+              : scenario === "fresh-status"
+                ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
+                : withFile
+                  ? scenario === "move-then-uncertain"
+                    ? ["desktop_move_file", "desktop_activate_window"]
+                    : Array(scenario === "move-held-final" || delivered ? 2 : 1).fill(
+                        "desktop_move_file",
+                      )
+                  : scenario === "cycle"
+                    ? Array(3).fill("desktop_activate_window")
+                    : isReplacement
+                      ? ["desktop_observe", "desktop_activate_window"]
+                      : [
+                          scenario === "act" ||
+                          scenario === "stop-action" ||
+                          scenario === "refused" ||
+                          scenario === "unconfirmed"
+                            ? "desktop_activate_window"
+                            : "desktop_observe",
+                        ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);
@@ -3698,6 +3868,140 @@ describe("brain driver", () => {
         "Echo: What colour?",
       ]);
     } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a checkpoint cutover keeps bound generations on 1017 and starts new ones on 1214", async () => {
+    const { directory, fixture: codex, openLedger, start } = await daemonParts();
+    const fixture = startCompletionsFixture();
+    cleanups.push(() => fixture.stop());
+    const wire: string[] = [];
+    fixture.inspect((messages) => void wire.push(JSON.stringify(messages)));
+    const keyFile = join(directory, "fixture-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    /** Starts a daemon whose new Brain generations use `model`. */
+    const startOn = (ledger: Ledger, model: string) => {
+      const t3 = new RecordingT3();
+      const manager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fixture.baseUrl,
+        systemPrompt: "Checkpoint cutover fixture",
+        transcripts: ledger.brainTranscripts.transcripts,
+      });
+      const operators = new OperatorDrivers(
+        t3,
+        {
+          manager,
+          foreground: { provider: FIREWORKS_PROVIDER, model },
+          model: DEFAULT_BRAIN_MODEL,
+        },
+        (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      );
+      return start(ledger, t3, true, undefined, undefined, { operators });
+    };
+    let ledger = openLedger("t3");
+    const completed = (sessionId: string) =>
+      outcomes(ledger, sessionId).filter((event) => event.type === "TaskCompleted").length;
+    startBoundSession(
+      ledger,
+      "voice-t3",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "voice-t3",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-thread",
+        directory: "/project",
+        agent: "t3",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+      },
+      SETTINGS,
+    );
+    const t3Binding = ledger.operatorBinding("voice-t3");
+    ledger.close();
+
+    ledger = openLedger("brain");
+    let { runtime, t3 } = await startOn(ledger, FIREWORKS_1017_MODEL);
+    let control: Awaited<ReturnType<typeof connect>> | undefined;
+    let boundBinding: ReturnType<Ledger["operatorBinding"]>;
+    try {
+      ledger.startSessionConnection("voice-bound", "openai", "desktop", SETTINGS);
+      ledger.startSessionConnection("voice-unused", "openai", "desktop", SETTINGS);
+      control = await connect(runtime.port!, "voice-bound");
+      control.send(task("voice-bound", control.epoch, "c1", "Remember blue"));
+      await until(() => completed("voice-bound") === 1);
+      boundBinding = ledger.operatorBinding("voice-bound");
+      expect(boundBinding).toMatchObject({
+        threadGeneration: 1,
+        providerId: FIREWORKS_PROVIDER,
+        modelId: FIREWORKS_1017_MODEL,
+      });
+      expect(ledger.operatorBinding("voice-unused")).toBeUndefined();
+    } finally {
+      control?.close();
+      await runtime.close();
+      ledger.close();
+    }
+
+    ledger = openLedger("brain");
+    ({ runtime, t3 } = await startOn(ledger, FIREWORKS_BRAIN_MODEL));
+    const controls: Array<Awaited<ReturnType<typeof connect>>> = [];
+    try {
+      const bound = await connect(runtime.port!, "voice-bound");
+      controls.push(bound);
+      bound.send(task("voice-bound", bound.epoch, "c2", "What colour?"));
+      await until(() => completed("voice-bound") === 2);
+      expect(ledger.operatorBinding("voice-bound")).toEqual(boundBinding);
+
+      bound.send(reset("voice-bound", bound.epoch, "r1", 1));
+      await until(() => ledger.operatorGeneration("voice-bound")?.threadGeneration === 2);
+      bound.send(task("voice-bound", bound.epoch, "c3", "Start over"));
+      await until(() => completed("voice-bound") === 3);
+      expect(ledger.operatorBindingHistory("voice-bound")).toMatchObject([
+        { threadGeneration: 1, modelId: FIREWORKS_1017_MODEL, status: "superseded" },
+        { threadGeneration: 2, modelId: FIREWORKS_BRAIN_MODEL, status: "active" },
+      ]);
+
+      // Opened before the cutover but never used, so its first task picks the new checkpoint.
+      const unused = await connect(runtime.port!, "voice-unused");
+      controls.push(unused);
+      unused.send(task("voice-unused", unused.epoch, "c4", "First use"));
+      await until(() => completed("voice-unused") === 1);
+      expect(ledger.operatorBinding("voice-unused")).toMatchObject({
+        threadGeneration: 1,
+        modelId: FIREWORKS_BRAIN_MODEL,
+      });
+
+      const existingT3 = await connect(runtime.port!, "voice-t3");
+      controls.push(existingT3);
+      existingT3.send(task("voice-t3", existingT3.epoch, "c5", "Still on T3"));
+      await until(() => completed("voice-t3") === 1);
+      expect(ledger.operatorBinding("voice-t3")).toEqual(t3Binding);
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(t3.created).toEqual([]);
+
+      // The sessions' low T3 effort never reaches Fireworks, and only the resume carries history.
+      expect(
+        fixture.requests.map((request, index) => [
+          request.model,
+          request.reasoningEffort,
+          wire[index]!.includes("Remember blue"),
+        ]),
+      ).toEqual([
+        [FIREWORKS_1017_MODEL, "high", true],
+        [FIREWORKS_1017_MODEL, "high", true],
+        [FIREWORKS_BRAIN_MODEL, "high", false],
+        [FIREWORKS_BRAIN_MODEL, "high", false],
+      ]);
+      expect(codex.requests).toHaveLength(0);
+    } finally {
+      for (const socket of controls) socket.close();
       await runtime.close();
       ledger.close();
     }

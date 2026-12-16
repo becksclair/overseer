@@ -4,13 +4,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import {
+  FIREWORKS_BRAIN_MODEL,
+  requestedModelSchema,
   type OperatorContract,
   type OperatorManagerContract,
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
 import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
-import { fixtureOllamaCredentials } from "@overseer/brain-operator/testing/completions";
+import {
+  fixtureOllamaCredentials,
+  startCompletionsFixture,
+} from "@overseer/brain-operator/testing/completions";
 import { fixtureAnthropicCredentials } from "@overseer/brain-operator/testing/anthropic";
 import { OPENAI_LIVE_CALL_RULES, OPERATOR_RUNTIME_CONTRACT } from "@overseer/personas";
 import { DEFAULT_VOICE_SETTINGS } from "@overseer/protocol";
@@ -89,6 +94,8 @@ function fakeT3(overrides: Partial<OperatorManagerContract> = {}) {
 }
 
 const NO_TRANSCRIPTS = { load: () => [], commit: () => {} };
+const latest = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const previous = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
 
 /** voice-1's generation 2 was pinned to the brain; every other generation to T3. */
 const pinned: GenerationDriver = (voiceSessionId, threadGeneration) =>
@@ -103,14 +110,16 @@ async function brain() {
 
 describe("operator drivers", () => {
   test("a partial Fireworks selection cannot switch to an unrelated credential or endpoint", () => {
-    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
     const selected = {
-      OVERSEER_BRAIN_MODEL: model,
+      OVERSEER_BRAIN_MODEL: latest,
       OVERSEER_FIREWORKS_KEY_FILE: "/fixture/private.key",
     };
     expect(fireworksKeyFromEnvironment({})).toBeUndefined();
     for (const invalid of [
-      { OVERSEER_BRAIN_MODEL: model },
+      { OVERSEER_BRAIN_MODEL: latest },
+      { OVERSEER_BRAIN_MODEL: previous },
+      { ...selected, OVERSEER_BRAIN_MODEL: latest.replace("1214", "1215") },
+      { ...selected, OVERSEER_BRAIN_MODEL: "accounts/fireworks/models/deepseek-v4p1-flash-1214" },
       { OVERSEER_FIREWORKS_KEY_FILE: selected.OVERSEER_FIREWORKS_KEY_FILE },
       { ...selected, OVERSEER_BRAIN_MODEL: "gpt-6.1-terra" },
       { ...selected, OVERSEER_FIREWORKS_KEY_FILE: "relative.key" },
@@ -119,10 +128,73 @@ describe("operator drivers", () => {
     ])
       expect(() => fireworksKeyFromEnvironment(invalid)).toThrow("Fireworks");
   });
+  test("1214 is the Fireworks pin and both exact routers are reportable", () => {
+    expect(FIREWORKS_BRAIN_MODEL).toBe(latest);
+    for (const model of [latest, previous])
+      expect(requestedModelSchema.safeParse({ model, effort: "high" }).success).toBe(true);
+    expect(
+      requestedModelSchema.safeParse({ model: latest + "-other", effort: "high" }).success,
+    ).toBe(false);
+  });
+  test("a bound 1017 thread and a new 1214 generation keep independent Pi routes", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "fireworks-switch-"));
+    const key = join(directory, "api.key");
+    await writeFile(key, "fw_test-only\n", { mode: 0o600 });
+    const fixture = startCompletionsFixture();
+    const ledger = new Ledger(":memory:");
+    const open = () =>
+      new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        systemPrompt: "Synthetic checkpoint test",
+        transcripts: ledger.brainTranscripts.transcripts,
+        fireworksKeyFile: key,
+        fireworksTestBaseUrl: fixture.baseUrl,
+      });
+    const before = open();
+    const manager = open();
+    try {
+      ledger.startSessionConnection("voice-1", "openai", "desktop");
+      const first = await before.create("voice-1", 1, {
+        instanceId: FIREWORKS_PROVIDER,
+        model: previous,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      await runOnce(first, "before");
+      await before.close();
+      const current = await manager.create("voice-1", 2, { ...first.target.model, model: latest });
+      const old = await manager.bind(first.target);
+      await runOnce(old, "resume");
+      await runOnce(current, "new");
+      await runOnce(old, "continue");
+      expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.maxTokens])).toEqual(
+        [previous, previous, latest, previous].map((model) => [model, "high", 8192]),
+      );
+      expect(fixture.requests[1]!.roles).toEqual(["system", "user", "assistant", "user"]);
+      expect(fixture.requests[2]!.roles).toEqual(["system", "user"]);
+      for (const request of fixture.requests) {
+        expect(request.contextLengthExceededBehavior).toBe("error");
+        expect(request.fields).not.toContain("service_tier");
+        expect(request.fields).not.toContain("prompt_cache_key");
+        expect(request.fields).not.toContain("parallel_tool_calls");
+      }
+      await expect(manager.bind({ ...old.target, model: current.target.model })).rejects.toThrow(
+        "model changed",
+      );
+      await expect(manager.create("voice-1", 1, current.target.model)).rejects.toThrow(
+        "model changed",
+      );
+    } finally {
+      await before.close();
+      await manager.close();
+      ledger.close();
+      fixture.stop();
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
   test("Fireworks is a fixed high foreground route, independent of stored T3 options and Codex", async () => {
     const directory = await mkdtemp(join(tmpdir(), "fireworks-driver-"));
     const key = join(directory, "api.key");
-    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+    const model = previous;
     await writeFile(key, "fw_test-only\n", { mode: 0o600 });
     const t3 = fakeT3();
     const configured = brainFromEnvironment(
@@ -295,7 +367,7 @@ describe("operator drivers", () => {
   test("Fireworks High stays selected when OVERSEER_OPERATOR_DRIVER is unset", async () => {
     const directory = await mkdtemp(join(tmpdir(), "fireworks-default-"));
     const key = join(directory, "api.key");
-    const model = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+    const model = latest;
     await writeFile(key, "fw_test-only\n", { mode: 0o600 });
     const env = { OVERSEER_BRAIN_MODEL: model, OVERSEER_FIREWORKS_KEY_FILE: key };
     const ledger = new Ledger(":memory:");

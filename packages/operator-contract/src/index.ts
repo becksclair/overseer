@@ -187,16 +187,26 @@ export const skyCuaObserveTool = {
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
 } as const;
-/** The only non-Codex model whose exact wire ID the foreground observation can return. */
+/** Only router IDs are valid selections. Fireworks can report the underlying model separately. */
 export const FIREWORKS_BRAIN_MODEL =
-  "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+  "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+export const FIREWORKS_1017_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+export const FIREWORKS_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+export const FIREWORKS_1017_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+/** Keep an unexpected older checkpoint distinguishable from arbitrary provider text. */
+export const FIREWORKS_RECEIPT_MODELS = [
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_SERVED_MODEL,
+  FIREWORKS_1017_MODEL,
+  FIREWORKS_1017_SERVED_MODEL,
+] as const;
 export const requestedModelSchema = z.strictObject({
   model: z.union([
     z
       .string()
       .max(64)
       .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
-    z.literal(FIREWORKS_BRAIN_MODEL),
+    z.enum([FIREWORKS_BRAIN_MODEL, FIREWORKS_1017_MODEL]),
   ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });
@@ -212,9 +222,15 @@ export type OperatorToolBinding = {
     canReport?: (claim?: "observed" | "effect") => boolean;
     /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
     observationOnly?: () => boolean;
-    /** After full preflight, withhold a batch that would repeat at dispatch.
-     * If true, only a description of still-current evidence may follow. */
-    finishOnRepeat?: (calls: readonly { name: string; arguments: unknown }[]) => boolean;
+    /** Nothing is pending, refused or uncertain, so a checked final result may go straight to
+     * the answer. Pure, and never a claim that the request itself is complete. */
+    canFinish?: () => boolean;
+    /** After preflight the operator can flag a repeated check that returned no new evidence.
+     * The host still decides whether to withhold the batch and allow a description only. */
+    finishOnRepeat?: (
+      calls: readonly { name: string; arguments: unknown }[],
+      noProgress?: boolean,
+    ) => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (
@@ -254,7 +270,12 @@ export type OperatorToolBinding = {
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
-      readonly desktopBatch?: { readonly index: number; readonly size: number };
+      readonly desktopBatch?: {
+        readonly index: number;
+        readonly size: number;
+        /** The host may answer this incidental folder read from prior evidence. Never grants access. */
+        readonly allowPriorListing?: true;
+      };
       /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },

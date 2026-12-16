@@ -13,6 +13,7 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,12 +21,14 @@ import { setImmediate } from "node:timers/promises";
 import { DesktopAccess } from "./desktop-access.ts";
 import {
   createDesktopFiles,
+  desktopFileRefusals,
   desktopFileTools,
   isDesktopFileRead,
   type DesktopFiles,
   type DesktopFilesResult,
+  type FileOutcome,
 } from "./desktop-files.ts";
-import { openDesktopRoot } from "./desktop-files-native.ts";
+import { openDesktopRoot, type DesktopRoot } from "./desktop-files-native.ts";
 
 const list = "desktop_list_folder";
 const find = "desktop_find_entries";
@@ -46,7 +49,40 @@ const identity = (path: string) => {
   return { dev: String(dev), ino: String(ino) };
 };
 
-function fixture() {
+function countedRoot(counts: {
+  inspects: number;
+  entryInspects: number;
+  directoryScans: number;
+  renames: number;
+}) {
+  return (path: string): DesktopRoot | undefined => {
+    const native = openDesktopRoot(path);
+    if (!native) return;
+    return {
+      inspect(relative) {
+        counts.inspects++;
+        return native.inspect(relative);
+      },
+      inspectEntry(relative) {
+        counts.entryInspects++;
+        return native.inspectEntry(relative);
+      },
+      pinned: () => native.pinned(),
+      *names(relative, expected) {
+        counts.directoryScans++;
+        yield* native.names(relative, expected);
+      },
+      sourceDescriptor: () => native.sourceDescriptor(),
+      rename(from, to, source) {
+        counts.renames++;
+        return native.rename(from, to, source);
+      },
+      close: () => native.close(),
+    };
+  };
+}
+
+function fixture(outcome?: FileOutcome) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-")));
   const root = join(base, "Work");
   const outside = join(base, "Elsewhere");
@@ -57,7 +93,8 @@ function fixture() {
   writeFileSync(join(root, "alpha.txt"), "synthetic-only");
   writeFileSync(join(root, "alpha-copy.txt"), "control");
   const expected = identity(root);
-  const service = createDesktopFiles(root, expected)!;
+  const work = { inspects: 0, entryInspects: 0, directoryScans: 0, renames: 0 };
+  const service = createDesktopFiles(root, expected, outcome, undefined, countedRoot(work))!;
   const stop = new AbortController();
   let next = 0;
   const grant = (): Grant => ({
@@ -74,6 +111,7 @@ function fixture() {
     outside,
     expected,
     identity,
+    work,
     service,
     stop,
     grant,
@@ -94,6 +132,404 @@ function handle(result: DesktopFilesResult, name: string) {
   if (!match) throw new Error("Missing test handle");
   return match.handle;
 }
+
+describe.if(process.platform === "darwin")("named child of the original Finder folder", () => {
+  test("independent reads issue normal checked handles without first listing unrelated siblings", async () => {
+    using f = fixture();
+    writeFileSync(join(f.root, "Ready", "brief.txt"), "example");
+    const [first, second] = await Promise.all([
+      f.invoke(list, { child: "Ready" }),
+      f.invoke(list, { folder: "root", child: "Archive" }),
+    ]);
+    const from = entries(first);
+    const to = entries(second);
+    expect(from).toMatchObject({
+      folderName: "Ready",
+      complete: true,
+      entries: [{ name: "brief.txt" }],
+    });
+    expect(to).toMatchObject({ folderName: "Archive", complete: true, entries: [] });
+    expect(JSON.stringify([from, to])).not.toContain("alpha");
+    expect(from.folder).not.toBe(from.root.handle);
+    const source = handle(from, "brief.txt");
+    expect(await f.invoke(move, { source, folder: to.folder })).toMatchObject({
+      effect: "verified",
+    });
+    expect(handle(await f.invoke(list), "Ready")).toBe(from.folder);
+    expect(readFileSync(join(f.root, "Archive", "brief.txt"), "utf8")).toBe("example");
+  });
+
+  test("only one exact visible folder name resolves, without links, paths, hidden entries or fallback", async () => {
+    using f = fixture();
+    mkdirSync(join(f.root, ".hidden"));
+    mkdirSync(join(f.root, "root"));
+    symlinkSync(f.outside, join(f.root, "Linked"));
+    writeFileSync(join(f.outside, "never-read.txt"), "private");
+    for (const child of [
+      "",
+      " ",
+      ".hidden",
+      ".",
+      "..",
+      "../Elsewhere",
+      "/tmp",
+      "Ready/..",
+      "Ready\\",
+      "Ready:",
+      "Ready\0more",
+      "a".repeat(256),
+    ]) {
+      expect(await f.invoke(list, { child })).toMatchObject({ code: "InvalidArguments" });
+    }
+    for (const child of ["ready", "Absent", "Linked", "alpha.txt"]) {
+      expect(await f.invoke(list, { child })).toMatchObject({ code: "StaleEntry" });
+    }
+    const original = entries(await f.invoke(list));
+    const literal = entries(await f.invoke(list, { child: "root" }));
+    expect(literal.folder).toBe(handle(original, "root"));
+    expect(await f.invoke(list, { child: "Ready", folder: literal.folder })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(list, { child: "Ready", folder: original.root.handle })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(find, { child: "Ready", name: "alpha" })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    expect(
+      await f.invoke(move, { source: handle(original, "alpha.txt"), child: "Ready" }),
+    ).toMatchObject({ code: "InvalidArguments" });
+  });
+
+  test("a cursor keeps the original directory, and a replacement needs fresh handles", async () => {
+    using f = fixture();
+    const dir = join(f.root, "Ready");
+    for (let i = 0; i < 68; i++) writeFileSync(join(dir, "item" + i), "");
+    const first = entries(await f.invoke(list, { child: "Ready" }));
+    expect(first.truncated).toBe(true);
+    const cursor = first.cursor!;
+    expect(await f.invoke(list, { child: "Ready", cursor })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    const last = entries(await f.invoke(list, { cursor }));
+    expect(last.folder).toBe(first.folder);
+    expect(first.entries.length + last.entries.length).toBe(68);
+    renameSync(dir, join(f.root, "Previous"));
+    mkdirSync(dir);
+    expect(await f.invoke(list, { cursor })).toMatchObject({ code: "StaleEntry" });
+    const fresh = entries(await f.invoke(list, { child: "Ready" }));
+    expect(fresh.folder).not.toBe(first.folder);
+    expect(
+      await f.invoke(move, { source: first.entries[0]!.handle, folder: fresh.folder }),
+    ).toMatchObject({ code: "StaleEntry" });
+    expect(readdirSync(dir)).toEqual([]);
+    f.stop.abort();
+    expect(await f.invoke(list, { child: "Ready" })).toMatchObject({ kind: "cancelled" });
+  });
+
+  test("the literal pinned root name as child lists the root unless something visible there has that name", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+    });
+    const hiddenRootChild = join(f.root, "Work");
+    try {
+      const root = entries(await f.invoke(list, { folder: "root" }));
+      for (const args of [{ child: "Work" }, { folder: "root", child: "Work" }])
+        expect(entries(await f.invoke(list, args))).toEqual(root);
+
+      // Hidden same-named child behaves identically to absent so hidden entries are never leaked.
+      mkdirSync(hiddenRootChild);
+      expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0x8000)).toBe(0);
+      const besideHidden = entries(await f.invoke(list, { child: "Work" }));
+      expect(besideHidden).toEqual(entries(await f.invoke(list, { folder: "root" })));
+      expect(besideHidden.folder).toBe(besideHidden.root.handle);
+      expect(besideHidden.entries.map((entry) => entry.name)).not.toContain("Work");
+      expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0)).toBe(0);
+      rmSync(hiddenRootChild, { recursive: true });
+
+      // Wrong case or non-root child names keep the generic StaleEntry refusal.
+      for (const child of ["work", "Absent", "Elsewhere"]) {
+        expect(await f.invoke(list, { child })).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+      }
+
+      // Non-folder, symlink, or case-different child at the root name keeps generic StaleEntry.
+      writeFileSync(join(f.root, "Work"), "not-a-folder");
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "Work"));
+
+      symlinkSync(f.outside, join(f.root, "Work"));
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "Work"));
+
+      // Finder alias at the root name is omitted, not absent -> generic StaleEntry.
+      const setxattr = dlopen("/usr/lib/libSystem.B.dylib", {
+        setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+      });
+      try {
+        const aliasPath = join(f.root, "Work");
+        writeFileSync(aliasPath, "");
+        const aliasInfo = Buffer.alloc(32);
+        aliasInfo.writeUInt16BE(0x8000, 8);
+        expect(
+          setxattr.symbols.setxattr(
+            Buffer.from(aliasPath + "\0"),
+            Buffer.from("com.apple.FinderInfo\0"),
+            aliasInfo,
+            32,
+            0,
+            0,
+          ),
+        ).toBe(0);
+        expect(await f.invoke(list, { child: "Work" })).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+        rmSync(aliasPath);
+      } finally {
+        setxattr.close();
+      }
+
+      mkdirSync(join(f.root, "work"));
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "work"), { recursive: true });
+
+      // A genuine visible subfolder with the same literal name as the root still resolves and proves moves.
+      mkdirSync(join(f.root, "Work"));
+      writeFileSync(join(f.root, "Work", "nested.txt"), "inside-same-named-child");
+      const sameNamed = entries(await f.invoke(list, { child: "Work" }));
+      expect(sameNamed).toMatchObject({
+        folderName: "Work",
+        complete: true,
+        entries: [{ name: "nested.txt", type: "file" }],
+      });
+      expect(sameNamed.folder).not.toBe(sameNamed.root.handle);
+      const ready = entries(await f.invoke(list, { child: "Ready" }));
+      expect(
+        await f.invoke(move, {
+          source: handle(sameNamed, "nested.txt"),
+          folder: ready.folder,
+        }),
+      ).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+        proof: {
+          kind: "file_moved",
+          folder: ready.folder,
+          folderName: "Ready",
+          sourceFolderName: "Work",
+          name: "nested.txt",
+          sourceAbsent: true,
+        },
+      });
+      expect(readFileSync(join(f.root, "Ready", "nested.txt"), "utf8")).toBe(
+        "inside-same-named-child",
+      );
+      expect(existsSync(join(f.root, "Work", "nested.txt"))).toBe(false);
+    } finally {
+      if (existsSync(hiddenRootChild)) {
+        libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0);
+      }
+      libc.close();
+    }
+  });
+
+  test("root-name child listing preserves NFC literal rules, stale-root races, correction scope, and Stop", async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-nfc-")));
+    const nfc = "R\u00e9sum\u00e9";
+    const nfd = "Re\u0301sume\u0301";
+    const rootPath = join(base, nfc);
+    const outsidePath = join(base, "Elsewhere");
+    mkdirSync(rootPath);
+    mkdirSync(outsidePath);
+    const svc = createDesktopFiles(rootPath, identity(rootPath))!;
+    const stop = new AbortController();
+    let callNum = 0;
+    const makeGrant = (): Grant => ({
+      signal: stop.signal,
+      isCurrent: () => true,
+      toolCallId: `nfc-${++callNum}`,
+      input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+    });
+    try {
+      const rootListing = entries(await svc.invoke(list, { folder: "root" }, makeGrant()));
+      const actualRootName = rootListing.root.name;
+      const otherForm = actualRootName === nfc ? nfd : nfc;
+
+      // The exact root name lists the root. Its other NFC/NFD form does not.
+      expect(entries(await svc.invoke(list, { child: actualRootName }, makeGrant())).folder).toBe(
+        rootListing.root.handle,
+      );
+
+      expect(await svc.invoke(list, { child: otherForm }, makeGrant())).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+
+      // A child stored in the other Unicode normalization form is NOT absent -> generic StaleEntry.
+      mkdirSync(join(rootPath, otherForm));
+      const actualChild = readdirSync(rootPath)[0];
+      if (actualChild && actualChild !== actualRootName) {
+        expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+        const resolvedOther = entries(await svc.invoke(list, { child: actualChild }, makeGrant()));
+        expect(resolvedOther.folder).not.toBe(rootListing.root.handle);
+        expect(resolvedOther.folderName).toBe(actualChild);
+      }
+      rmSync(join(rootPath, otherForm), { recursive: true });
+
+      // A correction can list the intact root by name and still rejects wrong roots.
+      const outcome: FileOutcome = {};
+      using corr = fixture(outcome);
+      const corrRoot = entries(await corr.invoke(list));
+      expect(
+        await corr.invoke(move, {
+          source: handle(corrRoot, "alpha.txt"),
+          folder: handle(corrRoot, "Archive"),
+        }),
+      ).toMatchObject({ effect: "verified" });
+      corr.service.dispose();
+      const correcting = createDesktopFiles(corr.root, corr.expected, {
+        correcting: outcome.verified,
+      })!;
+      try {
+        const named = entries(await correcting.invoke(list, { child: "Work" }, corr.grant()));
+        expect(named.folder).toBe(named.root.handle);
+        expect(
+          createDesktopFiles(corr.outside, undefined, { correcting: outcome.verified }),
+        ).toBeUndefined();
+      } finally {
+        correcting.dispose();
+      }
+
+      // Speech change during readiness refuses with SpeechChanged rather than listing the root.
+      const speechGrant = makeGrant();
+      speechGrant.input.ready = async () => {
+        speechGrant.input.speechEpoch = () => 1;
+        return true;
+      };
+      expect(await svc.invoke(list, { child: actualRootName }, speechGrant)).toMatchObject({
+        kind: "refused",
+        code: "SpeechChanged",
+      });
+
+      // Replacing the pinned root during readiness returns generic StaleEntry (root is no longer accessible).
+      const raceGrant = makeGrant();
+      raceGrant.input.ready = async () => {
+        renameSync(rootPath, join(outsidePath, "moved-root"));
+        mkdirSync(rootPath);
+        return true;
+      };
+      expect(await svc.invoke(list, { child: actualRootName }, raceGrant)).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+
+      // Removing the pinned root entirely fails closed as FileUnavailable.
+      rmSync(rootPath, { recursive: true });
+      expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+        kind: "refused",
+        code: "FileUnavailable",
+        reason: desktopFileRefusals.FileUnavailable,
+      });
+
+      // Stop still cancels immediately even when child matches pinned root name.
+      stop.abort();
+      expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+        kind: "cancelled",
+        dispatched: false,
+      });
+    } finally {
+      svc.dispose();
+      rmSync(base, { recursive: true });
+    }
+  });
+});
+
+test
+  .if(process.platform === "darwin")
+  .each(["unchanged", "changed", "replaced", "renamed", "other root"])(
+  "a completed file correction can change only the same file in a freshly checked root (%s)",
+  async (event) => {
+    const outcome: FileOutcome = {};
+    using f = fixture(outcome);
+    const from = await f.invoke(list);
+    const source = handle(from, "alpha.txt");
+    const folder = handle(from, "Archive");
+    const result = await f.invoke(move, { source, folder });
+    expect(result).toMatchObject({ effect: "verified" });
+    f.service.dispose();
+    const receipt = JSON.stringify(outcome.verified);
+    expect(outcome.verified).toHaveLength(1);
+    for (const secret of [source, folder, "alpha", f.root, "Archive"])
+      expect(receipt).not.toContain(secret);
+    const file = join(f.root, "Archive", "alpha.txt");
+    const again = { correcting: outcome.verified };
+    if (event === "other root") {
+      expect(createDesktopFiles(f.outside, undefined, again)).toBeUndefined();
+      return;
+    }
+    if (event === "changed") writeFileSync(file, "different");
+    if (event === "replaced") {
+      renameSync(file, join(f.outside, "old.txt"));
+      writeFileSync(file, "synthetic-only");
+    }
+    if (event === "renamed") renameSync(file, join(f.root, "Archive", "new.txt"));
+    // Same name, same contents, different file at the original location.
+    writeFileSync(join(f.root, "alpha.txt"), "synthetic-only");
+    const fresh = createDesktopFiles(f.root, f.expected, again)!;
+    try {
+      const byName = entries(await fresh.invoke(list, { child: "Archive" }, f.grant()));
+      expect(byName.folder).not.toBe(folder);
+      expect(byName.entries[0]!.earlierChange === true).toBe(event === "unchanged");
+      const current = entries(await fresh.invoke(list, {}, f.grant()));
+      expect(current.entries.find((e) => e.name === "Archive")?.earlierDestination).toBe(true);
+      const ready = handle(current, "Ready");
+      const fake = handle(current, "alpha.txt");
+      expect(await fresh.invoke(move, { source: fake, folder: ready }, f.grant())).toMatchObject({
+        kind: "refused",
+        code: "StaleEntry",
+      });
+      const saved = entries(
+        await fresh.invoke(list, { folder: handle(current, "Archive") }, f.grant()),
+      );
+      const item = saved.entries[0]!;
+      expect(item.handle).toBe(byName.entries[0]!.handle);
+      expect(item.earlierChange === true).toBe(event === "unchanged");
+      expect(item.handle).not.toBe(source);
+      const change = await fresh.invoke(move, { source: item.handle, folder: ready }, f.grant());
+      expect(change.kind).toBe(event === "unchanged" ? "action" : "refused");
+      expect(existsSync(join(f.root, "Ready", item.name))).toBe(event === "unchanged");
+      expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+    } finally {
+      fresh.dispose();
+    }
+  },
+);
 
 test("the first file lookup needs no handle and never offers a placeholder capability", () => {
   const listing = desktopFileTools.find((tool) => tool.name === list)!;
@@ -116,6 +552,27 @@ test("the first file lookup needs no handle and never offers a placeholder capab
     );
   }
   expect(listing.description).toContain('{"folder":"root"}');
+  expect(listing.description).toContain("without a folder handle or cursor");
+  expect(listing.description.length).toBeLessThanOrEqual(584);
+  const listSchemaJson = listing.inputSchema.toJSONSchema({ io: "input" }) as {
+    properties?: { child?: { description?: string } };
+  };
+  const childDesc = listSchemaJson.properties?.child?.description ?? "";
+  expect(childDesc).toContain("not the root itself");
+  expect(childDesc).toContain("never pass a folder handle or cursor");
+  expect(childDesc.length).toBeLessThanOrEqual(133);
+  const rootHandle = crypto.randomUUID();
+  const invalidWithHandle = listing.inputSchema.safeParse({
+    child: "Drawings",
+    folder: rootHandle,
+  });
+  expect(invalidWithHandle.success).toBe(false);
+  if (!invalidWithHandle.success) {
+    expect(invalidWithHandle.error.issues.every((issue) => issue.path.length === 0)).toBe(true);
+  }
+  expect(listing.inputSchema.safeParse({ child: "Drawings" }).success).toBe(true);
+  expect(listing.inputSchema.safeParse({ child: "Drawings", folder: "root" }).success).toBe(true);
+  expect(listing.inputSchema.safeParse({ folder: rootHandle }).success).toBe(true);
   for (const tool of [listing, search]) {
     const schema = JSON.stringify(tool.inputSchema.toJSONSchema({ io: "input" }));
     expect(schema).toContain("Omit cursor");
@@ -128,6 +585,7 @@ test("all file tools require strict raw arguments and opaque handles", () => {
     list,
     find,
     metadata,
+    "desktop_claim_revealed_file",
   ]);
   for (const tool of desktopFileTools) {
     expect(tool.validateRawArguments).toBe(true);
@@ -236,6 +694,29 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     }
   });
 
+  test.each([
+    ["America/St_Johns", "2026-01-04T05:06:07Z", "2026-01-04T01:36:07-03:30"],
+    ["America/St_Johns", "2026-07-04T05:06:07Z", "2026-07-04T02:36:07-02:30"],
+    ["Asia/Kolkata", "2026-07-04T20:06:07Z", "2026-07-05T01:36:07+05:30"],
+  ])("a file's date is this Mac's local time in %s at %s", async (zone, changed, local) => {
+    const before = process.env.TZ;
+    process.env.TZ = zone;
+    try {
+      using f = fixture();
+      writeFileSync(join(f.root, "Ready", "target.txt"), "synthetic");
+      utimesSync(join(f.root, "Ready", "target.txt"), new Date(changed), new Date(changed));
+      const folder = handle(entries(await f.invoke(list)), "Ready");
+      const entry = handle(entries(await f.invoke(list, { folder })), "target.txt");
+      expect(await f.invoke(metadata, { entry })).toMatchObject({
+        entry: { modifiedAt: local },
+        folderName: "Ready",
+      });
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
+  });
+
   test("discovery is bounded, nonrecursive and returns every ambiguous match without selecting one", async () => {
     using f = fixture();
     writeFileSync(join(f.root, "Ready", "alpha.txt"), "nested");
@@ -337,7 +818,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(await f.invoke(rename, { source: again, new_name: "résumé.txt" })).toMatchObject({
       kind: "action",
       effect: "verified",
-      proof: { kind: "file_renamed", sourceAbsent: true },
+      proof: { kind: "file_renamed", name: "résumé.txt", folderName: "Ready", sourceAbsent: true },
     });
     expect(f.identity(join(f.root, "Ready", "résumé.txt"))).toEqual(original);
     expect(f.identity(join(f.root, "alpha-copy.txt"))).toEqual(control);
@@ -1318,5 +1799,470 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(ambiguous.knownSource).toBeUndefined();
     const afterAmbiguous = entries(await f.invoke(find, { name: "Ready" }));
     expect(afterAmbiguous.knownSource).toBeUndefined();
+  });
+
+  test("opt-in reuse returns the earlier names without handles across root, child, and handle aliases while skipping discovery", async () => {
+    using f = fixture();
+    // Empty subfolder (like Drawings before Save) and populated sibling/nested folders.
+    mkdirSync(join(f.root, "Drawings"));
+    mkdirSync(join(f.root, "Ready", "Nested"));
+    writeFileSync(join(f.root, "Ready", "Nested", "leaf.txt"), "leaf");
+    for (let i = 1; i <= 8; i++) mkdirSync(join(f.root, `Sibling-${i}`));
+
+    // Before any listing, reuse misses with zero filesystem work.
+    expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    expect(f.service.reuseListing!({ child: "Drawings" }, f.grant())).toBeUndefined();
+    expect(f.work).toEqual({ inspects: 0, entryInspects: 0, directoryScans: 0, renames: 0 });
+
+    // Ordinary root listing does zero extra reads compared to baseline discover().
+    const rootPage = entries(await f.invoke(list, { folder: "root" }));
+    const drawingsHandle = handle(rootPage, "Drawings");
+    const readyHandle = handle(rootPage, "Ready");
+    // Baseline discover() for root: start refresh (1) + post-names refresh (1) + post-inspect refresh (1) = 3 inspects, 1 scan.
+    expect(f.work.directoryScans).toBe(1);
+    expect(f.work.inspects).toBe(3);
+    expect(f.work.entryInspects).toBe(rootPage.entries.length);
+
+    // Root reuse works via {}, { folder: "root" }, and { folder: root.handle }.
+    for (const args of [{}, { folder: "root" }, { folder: rootPage.root.handle }]) {
+      const before = { ...f.work };
+      const reused = f.service.reuseListing!(args, f.grant());
+      expect(reused).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Work",
+        isRoot: true,
+        entries: rootPage.entries.map(({ name, type }) => ({ name, type })),
+      });
+      // Names and types only, exactly as listed. No handles, metadata or paths.
+      const serialized = JSON.stringify(reused);
+      for (const secret of [rootPage.root.handle, drawingsHandle, readyHandle, f.base])
+        expect(serialized).not.toContain(secret);
+      // Actually skipped directory scan and knownFolders revalidation.
+      expect(f.work.directoryScans - before.directoryScans).toBe(0);
+      expect(f.work.inspects - before.inspects).toBe(1);
+      expect(f.work.entryInspects - before.entryInspects).toBe(rootPage.entries.length);
+    }
+
+    // Empty subfolder Drawings skips directory scan AND does 0 entryInspects and 0 knownFolders refreshes.
+    const beforeDrawings = { ...f.work };
+    const drawingsPage = entries(await f.invoke(list, { child: "Drawings" }));
+    expect(drawingsPage.entries).toEqual([]);
+    expect(f.work.directoryScans - beforeDrawings.directoryScans).toBe(1);
+    expect(f.work.inspects - beforeDrawings.inspects).toBeGreaterThan(2);
+
+    for (const args of [
+      { child: "Drawings" },
+      { folder: "root", child: "Drawings" },
+      { folder: drawingsPage.folder },
+      { folder: drawingsHandle },
+    ]) {
+      const before = { ...f.work };
+      const reused = f.service.reuseListing!(args, f.grant());
+      expect(reused).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Drawings",
+        isRoot: false,
+        entries: [],
+      });
+      expect(f.work.directoryScans - before.directoryScans).toBe(0);
+      expect(f.work.entryInspects - before.entryInspects).toBe(0);
+      expect(f.work.inspects - before.inspects).toBe(2);
+    }
+
+    // Depth-2 subfolder works via its returned folder handle with 0 scans and 3 ancestor inspects.
+    const readyPage = entries(await f.invoke(list, { child: "Ready" }));
+    const nestedHandle = handle(readyPage, "Nested");
+    entries(await f.invoke(list, { folder: nestedHandle }));
+    const beforeNested = { ...f.work };
+    expect(f.service.reuseListing!({ folder: nestedHandle }, f.grant())).toEqual({
+      kind: "prior_listing",
+      historical: true,
+      folderName: "Nested",
+      isRoot: false,
+      entries: [{ name: "leaf.txt", type: "file" }],
+    });
+    expect(f.work.directoryScans - beforeNested.directoryScans).toBe(0);
+    expect(f.work.inspects - beforeNested.inspects).toBe(3);
+    expect(f.work.entryInspects - beforeNested.entryInspects).toBe(1);
+  });
+
+  test("reuse fails closed on find, pagination, omitted or hidden non-dot entries, ambiguity, invalid args, foreign handles, and root-name child", async () => {
+    using f = fixture();
+    using foreign = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+    });
+    const hiddenNonDot = join(f.root, "Archive", "secret-flag.txt");
+    try {
+      const foreignRoot = entries(await foreign.invoke(list));
+      const foreignReady = handle(foreignRoot, "Ready");
+
+      // desktop_find_entries never populates reusable listing cache.
+      expect(entries(await f.invoke(find, { name: "alpha" })).entries).toHaveLength(2);
+      expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+
+      // Populate root and Ready, then check strict selector matching.
+      const rootPage = entries(await f.invoke(list));
+      const readyHandle = handle(rootPage, "Ready");
+      entries(await f.invoke(list, { folder: readyHandle }));
+
+      for (const args of [
+        { child: "ready" },
+        { child: "Work" },
+        { folder: "root", child: "Work" },
+        { child: "Absent" },
+        { child: "../Elsewhere" },
+        { child: "Ready", folder: readyHandle },
+        { folder: foreignReady },
+        { folder: crypto.randomUUID() },
+        { folder: "invalid" },
+        { cursor: crypto.randomUUID() },
+      ]) {
+        expect(f.service.reuseListing!(args, f.grant())).toBeUndefined();
+      }
+      // Reuse never answers for the root's own name. A fresh listing does.
+      expect(entries(await f.invoke(list, { child: "Work" })).folder).toBe(rootPage.root.handle);
+
+      // Genuine subfolder with same literal name as root stays distinct from root.
+      mkdirSync(join(f.root, "Work"));
+      writeFileSync(join(f.root, "Work", "inside.txt"), "inside");
+      const sameNamed = entries(await f.invoke(list, { child: "Work" }));
+      const freshRoot = entries(await f.invoke(list, { folder: "root" }));
+      expect(f.service.reuseListing!({ child: "Work" }, f.grant())).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Work",
+        isRoot: false,
+        entries: [{ name: "inside.txt", type: "file" }],
+      });
+      expect(f.service.reuseListing!({ folder: "root" }, f.grant())).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Work",
+        isRoot: true,
+        entries: freshRoot.entries.map(({ name, type }) => ({ name, type })),
+      });
+      expect(f.service.reuseListing!({ folder: sameNamed.folder }, f.grant())).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Work",
+        isRoot: false,
+        entries: [{ name: "inside.txt", type: "file" }],
+      });
+
+      // Folder containing a non-dot UF_HIDDEN entry is skipped for reuse because unhiding it
+      // via chflags(0) would not update directory mtime.
+      writeFileSync(hiddenNonDot, "hidden");
+      expect(libc.symbols.chflags(Buffer.from(hiddenNonDot + "\0"), 0x8000)).toBe(0);
+      const archiveWithHidden = entries(await f.invoke(list, { child: "Archive" }));
+      expect(archiveWithHidden.complete).toBe(true);
+      expect(archiveWithHidden.entries).toEqual([]);
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
+      expect(libc.symbols.chflags(Buffer.from(hiddenNonDot + "\0"), 0)).toBe(0);
+      rmSync(hiddenNonDot);
+
+      // Dotfiles (.DS_Store) cannot become visible without a rename (which changes dir mtime),
+      // so a clean folder with .DS_Store still safely reuses and invalidates if renamed.
+      writeFileSync(join(f.root, "Archive", ".DS_Store"), "meta");
+      const archiveWithDot = entries(await f.invoke(list, { child: "Archive" }));
+      expect(archiveWithDot.entries).toEqual([]);
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Archive",
+        isRoot: false,
+        entries: [],
+      });
+      renameSync(join(f.root, "Archive", ".DS_Store"), join(f.root, "Archive", "visible.txt"));
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
+      rmSync(join(f.root, "Archive", "visible.txt"));
+
+      // Paginated folder (>64 entries) is never cached, and cursor requests never reuse.
+      for (let i = 1; i <= 68; i++) {
+        writeFileSync(join(f.root, "Ready", `page-${String(i).padStart(2, "0")}.txt`), "");
+      }
+      const page1 = entries(await f.invoke(list, { folder: readyHandle }));
+      expect(page1.truncated).toBe(true);
+      expect(f.service.reuseListing!({ folder: readyHandle }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ cursor: page1.cursor }, f.grant())).toBeUndefined();
+      const page2 = entries(await f.invoke(list, { cursor: page1.cursor }));
+      expect(page2.truncated).toBe(false);
+      expect(f.service.reuseListing!({ folder: readyHandle }, f.grant())).toBeUndefined();
+
+      // Folder with omitted entries (symlink) has complete: false -> never cached.
+      symlinkSync(f.outside, join(f.root, "Archive", "sym"));
+      const archivePage = entries(await f.invoke(list, { child: "Archive" }));
+      expect(archivePage.complete).toBe(false);
+      expect(archivePage.omitted).toBe(1);
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
+    } finally {
+      if (existsSync(hiddenNonDot)) {
+        libc.symbols.chflags(Buffer.from(hiddenNonDot + "\0"), 0);
+      }
+      libc.close();
+    }
+  });
+
+  test("reuse invalidates on metadata/visibility/hardlink/alias changes with unchanged dir mtime, same-name replacement, external changes, and mutations while preserving unchanged siblings", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+      setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+    });
+    const setAliasFlag = (path: string, flag: number) => {
+      const info = Buffer.alloc(32);
+      info.writeUInt16BE(flag, 8);
+      return libc.symbols.setxattr(
+        Buffer.from(path + "\0"),
+        Buffer.from("com.apple.FinderInfo\0"),
+        info,
+        32,
+        0,
+        0,
+      );
+    };
+    const readyFile = join(f.root, "Ready", "note.txt");
+    const archiveFolder = join(f.root, "Archive");
+    try {
+      writeFileSync(readyFile, "v1");
+      const rootPage = entries(await f.invoke(list));
+      const readyHandle = handle(rootPage, "Ready");
+      const archiveHandle = handle(rootPage, "Archive");
+      const alphaHandle = handle(rootPage, "alpha.txt");
+      entries(await f.invoke(list, { child: "Ready" }));
+      entries(await f.invoke(list, { child: "Archive" }));
+
+      // 1. In-place content/metadata edit (directory mtime stays put!) invalidates Ready
+      // while leaving unchanged sibling Archive reusable with 0 directory scans.
+      const readyMtimeBefore = statSync(join(f.root, "Ready"), { bigint: true }).mtimeNs;
+      writeFileSync(readyFile, "v2-modified-in-place");
+      expect(statSync(join(f.root, "Ready"), { bigint: true }).mtimeNs).toBe(readyMtimeBefore);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      const beforeSibling = { ...f.work };
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toEqual({
+        kind: "prior_listing",
+        historical: true,
+        folderName: "Archive",
+        isRoot: false,
+        entries: [],
+      });
+      expect(f.work.directoryScans - beforeSibling.directoryScans).toBe(0);
+
+      // 2. Hiding an existing entry via UF_HIDDEN (dir mtime stays put!) invalidates Ready.
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      expect(libc.symbols.chflags(Buffer.from(readyFile + "\0"), 0x8000)).toBe(0);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(libc.symbols.chflags(Buffer.from(readyFile + "\0"), 0)).toBe(0);
+
+      // 3. Turning an existing entry into a Finder alias (kIsAlias) or Finder-invisible (kIsInvisible)
+      // while dir mtime stays put invalidates Ready.
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      expect(setAliasFlag(readyFile, 0x8000)).toBe(0);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(setAliasFlag(readyFile, 0)).toBe(0);
+
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      expect(setAliasFlag(readyFile, 0x4000)).toBe(0);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      // While kIsInvisible is set on a non-dot entry, fresh listing does not re-cache Ready.
+      expect(entries(await f.invoke(list, { child: "Ready" })).entries).toEqual([]);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(setAliasFlag(readyFile, 0)).toBe(0);
+
+      // 4. Hardlinking an existing file (nlink becomes 2, dir mtime stays put!) invalidates Ready.
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      linkSync(readyFile, join(f.outside, "hardlink-extra.txt"));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      rmSync(join(f.outside, "hardlink-extra.txt"));
+
+      // 5. Replacing a file with a new file of the SAME visible name and identical content,
+      // or replacing a file with a folder of the same visible name, invalidates Ready.
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      rmSync(readyFile);
+      writeFileSync(readyFile, "v2-modified-in-place");
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      rmSync(readyFile);
+      mkdirSync(readyFile);
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      rmSync(readyFile, { recursive: true });
+      writeFileSync(readyFile, "v2-modified-in-place");
+
+      // 5b. In-place desktop_rename_file invalidates Ready while leaving unchanged sibling Archive reusable.
+      const readyForRename = entries(await f.invoke(list, { child: "Ready" }));
+      const noteHandle = handle(readyForRename, "note.txt");
+      entries(await f.invoke(list, { child: "Archive" }));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+      expect(
+        await f.invoke(rename, { source: noteHandle, new_name: "renamed-note.txt" }),
+      ).toMatchObject({ effect: "verified" });
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeDefined();
+      // Restore note.txt name for cleanup symmetry.
+      renameSync(join(f.root, "Ready", "renamed-note.txt"), readyFile);
+
+      // 6. Replacing a child folder with a new folder of the SAME visible name invalidates BOTH
+      // the child and root listings while keeping unchanged sibling Archive reusable.
+      entries(await f.invoke(list));
+      entries(await f.invoke(list, { child: "Ready" }));
+      entries(await f.invoke(list, { child: "Archive" }));
+      renameSync(join(f.root, "Ready"), join(f.outside, "replaced-ready"));
+      mkdirSync(join(f.root, "Ready"));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ folder: readyHandle }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeDefined();
+
+      // 7. Verified move invalidates source.parent (root) and destination (new Ready), not unchanged Archive,
+      // and writes still require fresh identity.
+      const updatedRoot = entries(await f.invoke(list));
+      const newReadyHandle = handle(updatedRoot, "Ready");
+      entries(await f.invoke(list, { child: "Ready" }));
+      expect(await f.invoke(move, { source: alphaHandle, folder: newReadyHandle })).toMatchObject({
+        effect: "verified",
+      });
+      expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeDefined();
+
+      // 8. Hiding Archive itself via UF_HIDDEN or replacing Ready with a symlink invalidates reuse.
+      expect(libc.symbols.chflags(Buffer.from(archiveFolder + "\0"), 0x8000)).toBe(0);
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({ folder: archiveHandle }, f.grant())).toBeUndefined();
+      expect(libc.symbols.chflags(Buffer.from(archiveFolder + "\0"), 0)).toBe(0);
+
+      entries(await f.invoke(list, { child: "Ready" }));
+      renameSync(join(f.root, "Ready"), join(f.outside, "sym-target"));
+      symlinkSync(f.outside, join(f.root, "Ready"));
+      expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+      rmSync(join(f.root, "Ready"));
+      renameSync(join(f.outside, "sym-target"), join(f.root, "Ready"));
+
+      // 9. Replacing pinned root invalidates ALL cached listings (root and children).
+      entries(await f.invoke(list));
+      entries(await f.invoke(list, { child: "Archive" }));
+      expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeDefined();
+      renameSync(f.root, join(f.outside, "moved-root"));
+      mkdirSync(f.root);
+      expect(f.service.reuseListing!({ child: "Archive" }, f.grant())).toBeUndefined();
+      expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    } finally {
+      if (existsSync(readyFile)) libc.symbols.chflags(Buffer.from(readyFile + "\0"), 0);
+      if (existsSync(archiveFolder)) libc.symbols.chflags(Buffer.from(archiveFolder + "\0"), 0);
+      libc.close();
+    }
+  });
+
+  test("invalidation stays distinct from archival history, and Stop, holds, in-flight writes, corrections, and dispose fail closed", async () => {
+    const outcome: FileOutcome = {};
+    using f = fixture(outcome);
+    const rootPage = entries(await f.invoke(list));
+    const readyHandle = handle(rootPage, "Ready");
+    const alphaHandle = handle(rootPage, "alpha.txt");
+    entries(await f.invoke(list, { child: "Ready" }));
+    expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+    expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeDefined();
+
+    // Explicit invalidation (e.g. post-save) clears cached listings without breaking live handles.
+    f.service.invalidateListings!();
+    expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    expect(f.service.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+    expect(f.service.sourceKey(alphaHandle)).toBeDefined();
+    expect(await f.invoke(metadata, { entry: alphaHandle })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "alpha.txt", type: "file" },
+    });
+
+    // Re-populate cache to test Stop, speech hold, speechEpoch, and in-flight writes.
+    entries(await f.invoke(list));
+    expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+
+    // Speech hold (dispatchable: false) fails closed without consuming ready().
+    let readyCalled = 0;
+    const heldGrant = f.grant();
+    heldGrant.input.dispatchable = () => false;
+    heldGrant.input.ready = async () => {
+      readyCalled++;
+      return true;
+    };
+    expect(f.service.reuseListing!({}, heldGrant)).toBeUndefined();
+    expect(readyCalled).toBe(0);
+
+    // Non-current or throwing grant fails closed.
+    const staleGrant = f.grant();
+    staleGrant.isCurrent = () => false;
+    expect(f.service.reuseListing!({}, staleGrant)).toBeUndefined();
+    const throwingGrant = f.grant();
+    throwingGrant.input.speechEpoch = () => {
+      throw new Error("disconnected");
+    };
+    expect(f.service.reuseListing!({}, throwingGrant)).toBeUndefined();
+
+    // In-flight write blocks reuse immediately while queued behind readiness.
+    const writeGate = Promise.withResolvers<boolean>();
+    const writeGrant = f.grant();
+    writeGrant.input.ready = () => writeGate.promise;
+    const pendingMove = f.invoke(move, { source: alphaHandle, folder: readyHandle }, writeGrant);
+    expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    writeGate.resolve(true);
+    expect(await pendingMove).toMatchObject({ effect: "verified" });
+
+    // Correction scope never reuses listings.
+    const correcting = createDesktopFiles(f.root, f.expected, { correcting: outcome.verified })!;
+    try {
+      entries(await correcting.invoke(list, {}, f.grant()));
+      entries(await correcting.invoke(list, { child: "Ready" }, f.grant()));
+      expect(correcting.reuseListing!({}, f.grant())).toBeUndefined();
+      expect(correcting.reuseListing!({ child: "Ready" }, f.grant())).toBeUndefined();
+    } finally {
+      correcting.dispose();
+    }
+
+    // New Finder pin (fresh service on same directory) starts with an empty reuse cache
+    // and never accepts handles from the earlier service.
+    const freshPin = createDesktopFiles(f.root, f.expected)!;
+    try {
+      expect(freshPin.reuseListing!({}, f.grant())).toBeUndefined();
+      expect(freshPin.reuseListing!({ folder: readyHandle }, f.grant())).toBeUndefined();
+    } finally {
+      freshPin.dispose();
+    }
+
+    // Uncertain change (outcome.unconfirmed) blocks reuse immediately.
+    entries(await f.invoke(list));
+    expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+    outcome.unconfirmed = true;
+    expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    outcome.unconfirmed = false;
+    expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+
+    // Stop (aborted signal) fails closed, and dispose clears cache.
+    entries(await f.invoke(list));
+    expect(f.service.reuseListing!({}, f.grant())).toBeDefined();
+    f.stop.abort();
+    expect(f.service.reuseListing!({}, f.grant())).toBeUndefined();
+    const freshStop = new AbortController();
+    const liveGrant: Grant = {
+      signal: freshStop.signal,
+      isCurrent: () => true,
+      toolCallId: "after-dispose",
+      input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+    };
+    expect(f.service.reuseListing!({}, liveGrant)).toBeDefined();
+    f.service.dispose();
+    expect(f.service.reuseListing!({}, liveGrant)).toBeUndefined();
   });
 });

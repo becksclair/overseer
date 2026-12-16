@@ -27,6 +27,11 @@ export interface BubbleSnapshotState {
 
 export interface VoiceBubbleController {
   setSnapshotState(state: BubbleSnapshotState): void;
+  setCompact(compact: boolean): void;
+}
+
+function isSnapshotVisible(state: BubbleSnapshotState): boolean {
+  return Boolean(state.active || state.message);
 }
 
 export function installVoiceBubble(options: {
@@ -83,7 +88,16 @@ export function installVoiceBubble(options: {
         bubbleWindow.hide();
       },
       isDestroyed: () => bubbleWindow.isDestroyed(),
-      setBounds: (bounds) => bubbleWindow.setBounds(bounds),
+      setBounds: (bounds) => {
+        const current = bubbleWindow.getBounds();
+        const resizing = current.width !== bounds.width || current.height !== bounds.height;
+        if (resizing) bubbleWindow.setResizable(true);
+        try {
+          bubbleWindow.setBounds(bounds);
+        } finally {
+          if (resizing) bubbleWindow.setResizable(false);
+        }
+      },
       setFocusable: (focusable) => bubbleWindow.setFocusable(focusable),
       show: () => {
         if (resetMouseOnShow) bubbleWindow.setIgnoreMouseEvents(false);
@@ -110,6 +124,12 @@ export function installVoiceBubble(options: {
     audio: { low: 0, mid: 0, high: 0, overall: 0 },
   };
   let snapshotState: BubbleSnapshotState = { active: false };
+  let compactMode = false;
+
+  const currentWorkArea = () =>
+    desktopWindow.isDestroyed()
+      ? undefined
+      : screen.getDisplayMatching(desktopWindow.getBounds()).workArea;
 
   const sendPresentation = () => {
     if (!bubbleWindow.webContents.isDestroyed())
@@ -117,6 +137,7 @@ export function installVoiceBubble(options: {
         ...presentation,
         active: host.active(),
         visible: host.visible(),
+        compact: compactMode,
         snapshot: snapshotState,
       });
   };
@@ -213,6 +234,7 @@ export function installVoiceBubble(options: {
   ipcMain.handle("voice-bubble-exit", async (event) => {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
     snapshotState = { active: false };
+    host.setLayout({ snapshotVisible: false });
     options.onBubbleExit?.();
     const exited = await host.exit();
     sendPresentation();
@@ -305,6 +327,14 @@ export function installVoiceBubble(options: {
   return {
     setSnapshotState(state: BubbleSnapshotState) {
       snapshotState = state;
+      host.setLayout({ snapshotVisible: isSnapshotVisible(state) }, currentWorkArea());
+      sendPresentation();
+    },
+    setCompact(compact: boolean) {
+      const next = process.platform === "darwin" && compact;
+      if (compactMode === next) return;
+      compactMode = next;
+      host.setLayout({ compact: compactMode }, currentWorkArea());
       sendPresentation();
     },
   };

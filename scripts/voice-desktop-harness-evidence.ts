@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { verifyExcalidrawScene } from "./desktop-fixture-drawing.ts";
 import { PAUSE_MS, type VoiceEvent } from "./voice-transcript.ts";
 
 /** The longest call a run may hold, whatever it is asked for. */
@@ -25,6 +26,7 @@ export function parseOptions(argv: string[]) {
     "--keys",
     "--evidence",
     "--sky-cua-client",
+    "--sky-cua-manifest-sha256",
     "--max-s",
     "--max-requests",
     "--compare",
@@ -62,6 +64,9 @@ export function parseOptions(argv: string[]) {
     throw new Error("--compare must be terra or deepseek");
   const keys = values.get("--keys");
   if (keys !== "-") path("--keys");
+  const skyCuaManifestSha256 = values.get("--sky-cua-manifest-sha256");
+  if (!skyCuaManifestSha256 || !/^[a-f0-9]{64}$/u.test(skyCuaManifestSha256))
+    throw new Error("--sky-cua-manifest-sha256 needs the verified release manifest digest");
   return {
     live,
     ...(arm && ({ arm } as const)),
@@ -73,6 +78,7 @@ export function parseOptions(argv: string[]) {
     keys: keys!,
     evidence: path("--evidence"),
     skyCuaClient: values.has("--sky-cua-client") ? path("--sky-cua-client") : undefined,
+    skyCuaManifestSha256,
     maxSeconds,
     limits: { maxRequests, maxUsd },
   };
@@ -146,6 +152,8 @@ export type Fixture = {
     contains: string[];
     /** Checked when it is there, but the run passes without it. */
     optional: boolean;
+    /** Only when the caller asks for the capitalization of `contains` in an Excalidraw drawing. */
+    exactCase: boolean;
   }>;
 };
 
@@ -175,24 +183,27 @@ export function parseFixture(text: string): Fixture {
         absolute(item.path) &&
         ["png", "svg", "excalidraw"].includes(String(item.type)) &&
         (item.optional === undefined || typeof item.optional === "boolean") &&
+        (item.exactCase === undefined ||
+          (typeof item.exactCase === "boolean" && item.type === "excalidraw")) &&
         (item.contains === undefined ||
           (Array.isArray(item.contains) &&
             item.contains.every((label) => typeof label === "string"))),
     )
   )
     throw new Error(
-      "The fixture needs `created`: [{ path, type, contains?, optional? }] with absolute paths",
+      "The fixture needs `created`: [{ path, type, contains?, optional?, exactCase? }] with absolute paths, and exactCase only for excalidraw",
     );
   if (value.moved.length + value.created.length === 0)
     throw new Error("The fixture names no outcome to check");
   return {
     scene: value.scene as Fixture["scene"],
     moved: value.moved.map(({ from, to }) => ({ from, to })),
-    created: value.created.map(({ path, type, contains, optional }) => ({
+    created: value.created.map(({ path, type, contains, optional, exactCase }) => ({
       path,
       type,
       contains: contains ?? [],
       optional: optional ?? false,
+      exactCase: exactCase ?? false,
     })),
   };
 }
@@ -266,18 +277,17 @@ export function outcomeChecks(fixture: Fixture) {
         check: settled(() => !existsSync(from) && hash(to) === before),
       };
     }),
-    ...fixture.created.map(({ path, type, contains, optional }, index) => ({
+    ...fixture.created.map(({ path, optional, ...expected }, index) => ({
       name: `created.${index}`,
       optional,
-      check: settled(() => isExport(readFileSync(path), type, contains)),
+      check: settled(() => isExport(readFileSync(path), expected)),
     })),
   ];
 }
 
 function isExport(
   bytes: Buffer,
-  type: Fixture["created"][number]["type"],
-  contains: string[],
+  { type, contains, exactCase }: Omit<Fixture["created"][number], "path" | "optional">,
 ): boolean {
   // A PNG still being written has its header but not its end marker. Its labels are pixels, which
   // the fixture's scorer judges.
@@ -287,8 +297,17 @@ function isExport(
       bytes.subarray(-8, -4).toString("latin1") === "IEND"
     );
   const text = bytes.toString("utf8");
-  if (!contains.every((label) => text.includes(label))) return false;
-  if (type === "svg") return /<svg[\s>]/u.test(text) && text.trimEnd().endsWith("</svg>");
+  if (type === "svg")
+    return (
+      contains.every((label) => text.includes(label)) &&
+      /<svg[\s>]/u.test(text) &&
+      text.trimEnd().endsWith("</svg>")
+    );
+
+  // Use the same complete labels, box associations, connector and case policy as the scorer.
+  if (contains.length > 0) {
+    return verifyExcalidrawScene(text, contains, { exactCase }).ok;
+  }
   const drawing = JSON.parse(text) as { type?: unknown; elements?: unknown };
   return (
     drawing.type === "excalidraw" &&
@@ -401,6 +420,12 @@ export function redact(text: string, keys: Partial<Keys>): string {
     .replaceAll(/\b(?:sess|live|rtc|call|resp|item|event)_(?=\w*\d)[\w-]{10,}/gu, "[id]");
 }
 
+/**
+ * The daemon prints this, and nothing more on the line, when the provider's own `session.closed`
+ * arrives on its connection. It prints nothing when it only asked for the close or gave up waiting.
+ */
+export const SESSION_CLOSED_LINE = "Live session closed by provider";
+
 /** Whole lines the app prints that never carry what was said, seen or typed. */
 const SAFE_LINES = [
   /^overseerd listening on 127\.0\.0\.1:\d+$/u,
@@ -424,6 +449,7 @@ const SAFE_LABELS = [
 
 /** One line of the app's output as it may be kept, or undefined to drop it. */
 export function safeLogLine(line: string, keys: Partial<Keys>): string | undefined {
+  if (line === SESSION_CLOSED_LINE) return line;
   if (SAFE_LINES.some((pattern) => pattern.test(line))) return redact(line, keys).slice(0, 300);
   return SAFE_LABELS.find((label) => line.startsWith(label));
 }

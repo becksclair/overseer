@@ -12,14 +12,19 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { consumeComputerObservation, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
-import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
-import type { SkyDesktopResult } from "./sky-desktop.ts";
+import {
+  createDesktopFiles,
+  desktopFileTools,
+  type DesktopFiles,
+  type DesktopFilesResult,
+} from "./desktop-files.ts";
+import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -40,10 +45,17 @@ const find = "desktop_find_entries";
 const windows = "desktop_list_windows";
 const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
 
-function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
+function fixture(
+  mode: "on" | "read" = "on",
+  service?: DesktopFiles,
+  onlyRead = false,
+  context?: { fileContext: NonNullable<SkyDesktop["fileContext"]>; allowed?: boolean },
+) {
   const next: SkyDesktopResult[] = [];
   const scopes: string[] = [];
   const receipts: string[] = [];
+  const blockers: (string | undefined)[] = [];
+  const hooks: { step?: (step: string) => void; allowPriorListing?: true } = {};
   const events: string[] = [],
     notices: string[] = [],
     status: string[] = [];
@@ -71,8 +83,10 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
   const binding = bindDesktop(
     {
       tools: skyDesktopTools,
-      invoke: async (name) => {
+      ...context,
+      invoke: async (name, _args, live) => {
         events.push(name);
+        if (context?.allowed !== undefined) live.input?.onInputCheck?.(context.allowed);
         return next.shift() ?? { kind: "windows", windows: [], omitted: 0 };
       },
       isLatest: (id) => id === held,
@@ -96,6 +110,8 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
       },
       reportScope: (scope) => scopes.push(scope),
       verifiedChange: (kind) => receipts.push(kind),
+      blockedInput: (input) => blockers.push(input),
+      onStep: (step) => hooks.step?.(step),
       stopped: (text) => notices.push(text),
     },
   );
@@ -106,13 +122,26 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
         const value = await binding.invoke(name, args, {
           signal: run.signal,
           toolCallId: "file-" + ++id,
-          desktopBatch: { index, size: calls.length },
+          desktopBatch: { index, size: calls.length, allowPriorListing: hooks.allowPriorListing },
         });
         return consumeComputerObservation(value, async (lease) => lease.data, "desktop");
       }),
     );
   }
-  return { events, notices, status, binding, access, batch, run, next, scopes, receipts };
+  return {
+    events,
+    notices,
+    status,
+    binding,
+    access,
+    batch,
+    run,
+    next,
+    scopes,
+    receipts,
+    blockers,
+    hooks,
+  };
 }
 
 function directory() {
@@ -130,6 +159,410 @@ function directory() {
 }
 
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+
+test.each([
+  [true, "Open a subfolder by its name as child"],
+  [false, "not of this one"],
+])(
+  "a reused listing says how to open its subfolders (original folder: %s)",
+  async (isRoot, advice) => {
+    const p = fixture("on", {
+      tools: desktopFileTools,
+      sourceKey: () => undefined,
+      reuseListing: () => ({
+        kind: "prior_listing",
+        historical: true,
+        isRoot,
+        folderName: "Archive",
+        entries: [{ name: "2025", type: "folder" }],
+      }),
+      async invoke() {
+        throw new Error("Not reused");
+      },
+      dispose() {},
+    });
+    p.hooks.allowPriorListing = true;
+    const [history] = await p.batch([list, {}], [windows, {}]);
+    expect(history).toMatchObject({ note: expect.stringContaining(advice) });
+  },
+);
+
+test("an incidental folder check reuses only historical facts, never a tool argument or fresh report", async () => {
+  const invoked: string[] = [];
+  let valid = true;
+  const p = fixture("on", {
+    tools: desktopFileTools,
+    sourceKey: () => undefined,
+    reuseListing() {
+      if (!valid) return;
+      invoked.push("reuse");
+      return {
+        kind: "prior_listing",
+        historical: true,
+        isRoot: false,
+        folderName: "Output",
+        entries: [{ name: "report.pdf", type: "file" }],
+      };
+    },
+    invalidateListings() {
+      valid = false;
+    },
+    async invoke(name) {
+      invoked.push(name);
+      return { kind: "refused", code: "StaleEntry", reason: "Test" };
+    },
+    dispose() {},
+  });
+  const folder: [string, object] = [list, { child: "Output" }];
+  const ui: [string, object] = [windows, {}];
+  p.hooks.allowPriorListing = true;
+  const [history, sibling] = await p.batch(folder, ui);
+  expect(sibling).toMatchObject({ kind: "windows" });
+  // The model keeps only its latest results. Without the names it would have to
+  // list the folder again and lose any view it holds.
+  expect(history).toMatchObject({
+    kind: "prior_listing",
+    historical: true,
+    folderName: "Output",
+    entries: [{ name: "report.pdf", type: "file" }],
+    note: expect.stringContaining("unchanged since your earlier check"),
+  });
+  expect(JSON.stringify(history)).not.toMatch(/"handle"|repeatedPage|reportScope/iu);
+  expect(p.events).toEqual([windows]);
+  expect(p.receipts).toEqual([]);
+  p.hooks.allowPriorListing = undefined;
+  await p.batch([list, { child: "Output", allowPriorListing: true }], ui);
+  expect(invoked).toEqual(["reuse", list]);
+  p.hooks.allowPriorListing = true;
+  await p.batch(folder);
+  expect(invoked).toEqual(["reuse", list, list]);
+  p.next.push({
+    kind: "action",
+    action: "desktop_click",
+    completed: true,
+    effect: "changed",
+    filePanelSubmitted: "save",
+  });
+  await p.batch(["desktop_click", { observation: "before", element: 1 }], folder);
+  expect(invoked).toEqual(["reuse", list, list, list]);
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "a final check reads the disk, reports unfinished names and stays blocked by an open refusal",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    p.hooks.allowPriorListing = true;
+    const ready = p.binding.desktop!.canFinish!;
+    const names = { finish_with: ["drawing.svg", "drawing.png"] };
+    const final: [string, object] = [list, { child: "Ready", ...names }];
+    expect(ready()).toBe(false);
+    writeFileSync(path("Ready", "drawing.svg"), "drawing");
+    writeFileSync(path("Ready", "drawing.png"), "");
+    await p.batch([list, { child: "Ready" }]);
+    // Even beside UI work, historical facts cannot answer a final check.
+    const [pending] = await p.batch(final, [windows, {}]);
+    expect(pending).toMatchObject({ kind: "entries", notReady: ["drawing.png"] });
+    writeFileSync(path("Ready", "drawing.png"), "picture");
+    expect((await p.batch(final))[0]).toMatchObject({ complete: true, notReady: [] });
+    expect(ready()).toBe(true);
+    // The expected names don't make an unchanged folder look like a new page.
+    expect((await p.batch([list, { child: "Ready" }]))[0]).toMatchObject({ repeatedPage: true });
+    expect((await p.batch([list, { folder: "root", ...names }]))[0]).toMatchObject({
+      notReady: names.finish_with,
+    });
+
+    await p.batch([list, { child: "Missing" }]);
+    expect(ready()).toBe(false);
+    await p.batch(final);
+    expect(ready()).toBe(true);
+    for (const args of [
+      { finish_with: [] },
+      { finish_with: ["drawing.png", "drawing.png"] },
+      { finish_with: ["../drawing.png"] },
+      { finish_with: ["drawing.png"], cursor: crypto.randomUUID() },
+    ])
+      expect((await p.batch([list, args]))[0]).toMatchObject({ code: "InvalidArguments" });
+    await p.batch(final);
+    p.run.finish();
+    expect(ready()).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "two export sheets keep useful UI steps and skip repeated folder discovery until each Save",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    p.hooks.allowPriorListing = true;
+    const root: [string, object] = [list, { folder: "root" }];
+    const drawings: [string, object] = [list, { child: "Ready" }];
+    const rootByName: [string, object] = [list, { child: basename(path()) }];
+    let sequence = 0;
+    const ui = (): [string, object] => {
+      const app = "Editor";
+      p.next.push({
+        kind: "windows",
+        omitted: 0,
+        windows: [
+          {
+            app,
+            bundle_id: "example.editor",
+            pid: 45,
+            window_id: 57,
+            focused: true,
+            hidden: false,
+            title: "Sheet " + ++sequence,
+          },
+        ],
+      });
+      return [windows, {}];
+    };
+    const prior = { kind: "prior_listing", historical: true };
+    const fresh = { kind: "entries", complete: true };
+    const change = (action: "desktop_click" | "desktop_set_value", save = false) => {
+      p.next.push({
+        kind: "action",
+        action,
+        completed: true,
+        effect: "changed",
+        ...(save && { filePanelSubmitted: "save" as const }),
+      });
+      return [action, { observation: "before", element: 7 }] as [string, object];
+    };
+    const [first] = await p.batch(root, ui());
+    expect(first).toMatchObject(fresh);
+    const handle = entry(first, "Ready");
+    const [empty] = await p.batch(drawings, ui());
+    expect(empty).toMatchObject({ ...fresh, entries: [] });
+    const [edit, checked] = await p.batch(change("desktop_set_value"), drawings);
+    expect(edit).toMatchObject({ kind: "action", completed: true });
+    expect(checked).toMatchObject({ ...prior, entries: [] });
+    const [view, left, right] = await p.batch(ui(), root, drawings);
+    expect(view).toMatchObject({ kind: "windows" });
+    expect(left).toMatchObject({ ...prior, isRoot: true });
+    expect(right).toMatchObject({ ...prior, isRoot: false });
+    const [named, beside] = await p.batch(rootByName, ui());
+    expect(named).toMatchObject({ ...fresh, folder: (first as { folder: string }).folder });
+    expect(beside).toMatchObject({ kind: "windows" });
+    const [bad, other] = await p.batch([list, { child: "Missing" }], ui());
+    expect(bad).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(other).toMatchObject({ kind: "windows" });
+    // A prior result cannot clear a failed lookup. Get a fresh page for
+    // recovery before resuming historical reuse.
+    const [byId] = await p.batch([list, { folder: handle }], ui());
+    expect(byId).toMatchObject(fresh);
+    expect(p.events.filter((event) => event !== windows)).toEqual(["desktop_set_value"]);
+    expect(p.events).toHaveLength(7);
+    // A real external change invalidates that child. Another checked folder
+    // can still be reused alongside the changed result and the UI.
+    await p.batch([list, { child: "Archive" }], ui());
+    writeFileSync(path("Archive", "external.txt"), "arrived");
+    const [updated, same] = await p.batch([list, { child: "Archive" }], drawings, ui());
+    expect(updated).toMatchObject({ ...fresh, entries: [{ name: "external.txt" }] });
+    expect(same).toMatchObject(prior);
+    p.next.push({ kind: "action", action: "desktop_draw", completed: true, effect: "changed" });
+    await p.batch([
+      "desktop_draw",
+      {
+        observation: "before",
+        points: [
+          [1, 2],
+          [3, 4],
+        ],
+      },
+    ]);
+    expect((await p.batch(drawings, ui()))[0]).toMatchObject(fresh);
+    for (const ext of ["excalidraw", "png"]) {
+      await p.batch(change("desktop_click", true));
+      // The write may still be pending. Verify that even the unchanged
+      // folder is read afresh, then that an external arrival retires it.
+      expect((await p.batch(drawings, ui()))[0]).toMatchObject(fresh);
+      writeFileSync(path("Ready", "output." + ext), "export");
+      const [saved] = await p.batch(drawings, ui());
+      expect(saved).toMatchObject(fresh);
+      expect(entry(saved, "output." + ext)).toBeTruthy();
+      expect((await p.batch(drawings, ui()))[0]).toMatchObject(prior);
+    }
+    p.hooks.allowPriorListing = undefined;
+    const [confirmed] = await p.batch(drawings, ui());
+    expect(confirmed).toMatchObject(fresh);
+    expect((confirmed as Listings).entries.map(({ name }) => name)).toEqual([
+      "output.excalidraw",
+      "output.png",
+    ]);
+    expect(p.receipts).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "an earlier refusal requires a fresh mixed read before reporting verified work",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const folder: [string, object] = [list, { child: "Control" }];
+    const ui: [string, object] = [windows, {}];
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { child: "Inbox" }]);
+    await p.batch([move, { source: entry(inbox, "sample.txt"), folder: entry(root, "Ready") }]);
+    await p.batch(folder);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    p.hooks.allowPriorListing = true;
+    expect((await p.batch([list, { child: "Unknown" }], ui))[0]).toMatchObject({ kind: "refused" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    const [checked] = await p.batch(folder, ui);
+    expect(checked).toMatchObject({ kind: "entries", complete: true });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    const [previous] = await p.batch(folder, ui);
+    expect(previous).toMatchObject({ kind: "prior_listing" });
+    expect(p.receipts).toEqual(["file_moved"]);
+  },
+);
+
+test("a stopped task cannot answer a paired listing from history", async () => {
+  let calls = 0;
+  const p = fixture("on", {
+    tools: desktopFileTools,
+    sourceKey: () => undefined,
+    reuseListing() {
+      calls++;
+      return undefined;
+    },
+    async invoke() {
+      calls++;
+      throw new Error("No read expected");
+    },
+    dispose() {},
+  });
+  p.hooks.allowPriorListing = true;
+  p.run.finish();
+  await expect(p.batch([list, {}], [windows, {}])).rejects.toThrow("outside the live grant");
+  expect(calls).toBe(0);
+});
+
+test("each step is declared before Mac or file work starts, and a skipped one never is", async () => {
+  const service: DesktopFiles = {
+    tools: desktopFileTools,
+    sourceKey: (value) => value,
+    async invoke(name) {
+      p.events.push(name);
+      return { kind: "refused", code: "StaleEntry", reason: "Check again." };
+    },
+    dispose() {},
+  };
+  const p = fixture("on", service);
+  p.hooks.step = (step) => void p.events.push(step);
+  await p.batch([windows, {}]);
+  await p.batch([list, {}]);
+  // The refused move was still declared. The input after it never started.
+  await p.batch([move, { source: "file", folder: "folder" }], apple);
+  expect(p.events).toEqual(["read", windows, "read", list, "action", move]);
+
+  p.access.set(owner, false);
+  await expect(p.batch(apple)).rejects.toThrow("live grant");
+  expect(p.events.slice(6)).toEqual(["dispose"]);
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "direct Save and Open are available without the Safari download route",
+  () => {
+    const { files } = directory();
+    const instructions = (mode: "on" | "read") =>
+      fixture(mode, files).binding.tools.find(({ name }) => name === "desktop_observe")!
+        .description;
+    expect(instructions("read")).not.toContain("Save As");
+    const text = instructions("on");
+    expect(text).toContain("Save As");
+    expect(text).toContain("destination");
+    expect(text).toContain("Open");
+    expect(text).toContain("selection-only");
+    expect(text).toContain("current canvas");
+    expect(text).toContain("child");
+    expect(text).not.toContain("claim it");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "only delivered browser inputs followed by current Finder proof can claim an exported file",
+  async () => {
+    const { path } = directory();
+    const download = path("Inbox", "sample.png");
+    const originHash = "c".repeat(64);
+    const origins = new Map<string, number>();
+    let checks = 0;
+    const files = createDesktopFiles(
+      path("Ready"),
+      undefined,
+      {},
+      {
+        origins,
+        async read(windowId) {
+          expect(windowId).toBe(52);
+          checks++;
+          const parent = statSync(path("Inbox"), { bigint: true });
+          const info = statSync(download, { bigint: true });
+          return {
+            path: path("Inbox"),
+            dev: String(parent.dev),
+            ino: String(parent.ino),
+            name: "sample.png",
+            fileDev: String(info.dev),
+            fileIno: String(info.ino),
+            quarantinedAt: Number(info.birthtimeNs / 1_000_000_000n),
+            originHash,
+          };
+        },
+      },
+    )!;
+    cleanup.push(() => files.dispose());
+    const context = {
+      allowed: true,
+      fileContext(id: string) {
+        if (id === "browser") return { kind: "safari" as const, originHash };
+        if (id === "finder") return { kind: "finder" as const, windowId: 52, name: "sample.png" };
+      },
+    };
+    const p = fixture("on", files, false, context);
+    const instructions = p.binding.tools.find(
+      ({ name }) => name === "desktop_observe",
+    )!.description;
+    expect(instructions).toContain("Save As");
+    expect(instructions).toContain("Safari");
+    expect(instructions).toContain("claim it");
+    const claim: [string, object] = ["desktop_claim_revealed_file", { observation: "finder" }];
+    const click: [string, object] = ["desktop_click", { observation: "browser", x: 30, y: 31 }];
+    const done = {
+      kind: "action",
+      action: "desktop_click",
+      completed: true,
+      effect: "changed",
+    } as const;
+    p.next.push({ kind: "refused", code: "SnapshotStale", reason: "Check again." });
+    await p.batch(click);
+    p.next.push({ ...done, completed: false, effect: "unknown" });
+    await p.batch(click);
+    context.allowed = false;
+    p.next.push(done);
+    await p.batch(click);
+    expect(origins.size).toBe(0);
+    expect((await p.batch(claim))[0]).toMatchObject({ code: "DownloadUnavailable" });
+    expect(checks).toBe(0);
+    context.allowed = true;
+    p.next.push(done);
+    await p.batch(click);
+    expect(origins.has(originHash)).toBe(true);
+    writeFileSync(download, "synthetic");
+    const [revealed] = await p.batch(claim);
+    expect(revealed).toMatchObject({
+      kind: "metadata",
+      entry: { name: "sample.png", type: "file" },
+    });
+    expect(checks).toBe(2);
+    expect(JSON.stringify(revealed)).not.toContain(originHash);
+    expect(JSON.stringify(revealed)).not.toContain(path("Inbox"));
+    expect(p.receipts).toHaveLength(0);
+  },
+);
 function entry(result: unknown, name: string) {
   const found = (result as Listings).entries.find((x) => x.name === name);
   if (!found) throw new Error("Missing synthetic entry");
@@ -147,7 +580,9 @@ test.skipIf(process.platform !== "darwin")(
     expect(root).not.toHaveProperty("repetition");
     await p.batch([windows, { app: "Finder" }]);
     const [again] = await p.batch([list, {}]);
-    expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
+    const { repetition } = again as { repetition: string };
+    expect(repetition).toContain("remaining step");
+    expect(repetition).not.toMatch(/download|another location/iu);
     expect(again).not.toHaveProperty("reviewVerifiedChange");
     expect(again).toHaveProperty("repeatedPage", true);
     expect(again).toMatchObject({ entries: (root as Listings).entries });
@@ -168,6 +603,53 @@ test.skipIf(process.platform !== "darwin")(
     expect(observe(p.binding)).toContain("desktop_list_folder");
     expect(observe(fixture("on").binding)).not.toContain("desktop_list_folder");
     expect(observe(fixture("on", files, true).binding)).not.toContain("desktop_list_folder");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a named child and its handle return the same page without repeating the search elsewhere",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [initial] = await p.batch([list, { child: "Inbox" }]);
+    const folder = (initial as { folder: string }).folder;
+    expect(initial).not.toHaveProperty("repeatedPage");
+    const [checked] = await p.batch([list, { folder }]);
+    expect(checked).toMatchObject({
+      repeatedPage: true,
+      repetition: expect.stringContaining("remaining step"),
+      entries: (initial as Listings).entries,
+    });
+    const [search] = await p.batch([find, { folder, name: "sample" }]);
+    expect(search).not.toHaveProperty("repeatedPage");
+    const [other] = await p.batch([list, { child: "Control" }]);
+    expect(other).not.toHaveProperty("repeatedPage");
+    writeFileSync(path("Inbox", "changed.txt"), "new");
+    const [changed] = await p.batch([list, { folder }]);
+    expect(changed).not.toHaveProperty("repeatedPage");
+    const [rechecked] = await p.batch([list, { folder: "root", child: "Inbox" }]);
+    expect(rechecked).toHaveProperty("repeatedPage", true);
+    expect(entry(rechecked, "changed.txt")).toBe(entry(changed, "changed.txt"));
+    expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a verified file move retires an earlier drag refusal while a simple read keeps it",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    p.next.push({ kind: "refused", code: "ActionRequiresPhysicalInput", reason: "Drag refused." });
+    await p.batch([
+      "desktop_drag",
+      { observation: "before", from_x: 5, from_y: 5, to_x: 35, to_y: 42 },
+    ]);
+    const [root] = await p.batch([list, {}]);
+    const [current] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    expect(p.blockers).toEqual(["drag"]);
+    await p.batch([move, { source: entry(current, "sample.txt"), folder: entry(root, "Ready") }]);
+    expect(p.receipts).toEqual(["file_moved"]);
+    expect(p.blockers).toStrictEqual(["drag", undefined]);
   },
 );
 
@@ -695,7 +1177,8 @@ test.skipIf(process.platform !== "darwin").each(["destination-first", "source-fi
       order === "source-first" ? ["Brief 350.txt", "Ready"] : ["Ready", "Brief 350.txt"];
     model.inspect((messages, tools) => {
       const step = model.requests.length;
-      const last = messages.at(-1)?.content;
+      // The host may append advice after the current tool results.
+      const last = messages.findLast(({ role }) => role === "tool")?.content;
       const current = typeof last === "string" ? last : "";
       const call = (toolCall: string, args: object) => {
         expect(tools.some((t) => t.function.name === toolCall)).toBe(true);
@@ -769,7 +1252,7 @@ test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
       const wire = JSON.stringify(messages);
       if (wire.includes("Move the brief to Archive.") && wire.includes("Use Ready instead"))
         corrected = true;
-      const final = messages.at(-1)?.content;
+      const final = messages.findLast(({ role }) => role === "tool")?.content;
       const text = typeof final === "string" ? final : "";
       // Use only arguments actually offered on the private wire. This fixture
       // has no direct access to file handles or the tool adapter's state.

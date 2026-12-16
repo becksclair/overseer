@@ -14,7 +14,8 @@ import { freshTestDirectory } from "./test-directory.ts";
 
 const marker = "synthetic-private-marker";
 const terra = "gpt-6.1-terra";
-const deepseek = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+const deepseek = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const checkpoint = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 const body = JSON.stringify({
   messages: [
     {
@@ -128,7 +129,7 @@ test("DeepSeek missing tier and effort stay absent, cumulative usage is never do
   const { meter, rows } = await fixture("fireworks");
   const data =
     event({
-      model: deepseek,
+      model: checkpoint,
       choices: [{ delta: { reasoning_content: marker } }],
       usage: { prompt_tokens: 10, completion_tokens: 1 },
     }) +
@@ -144,7 +145,7 @@ test("DeepSeek missing tier and effort stay absent, cumulative usage is never do
   expect(rows()[0]).toMatchObject({
     provider: "fireworks",
     requested: { model: deepseek, serviceTier: null, reasoningEffort: "high" },
-    served: { model: deepseek, serviceTier: null, reasoningEffort: null },
+    served: { model: checkpoint, serviceTier: null, reasoningEffort: null },
     status: "completed",
     firstTokenMs: expect.any(Number),
     usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 9, reasoningTokens: null },

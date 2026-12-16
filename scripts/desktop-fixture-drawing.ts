@@ -14,9 +14,13 @@ export type ExcalidrawSceneCheck = {
   boxCount: number;
   distinctBoxCount: number;
   connectorCount: number;
+  directedArrowCount: number;
   connectorSpansBoxes: boolean;
+  arrowDirectionOk: boolean;
+  leftToRightOk: boolean;
   labelsFound: string[];
   labelsMissing: string[];
+  labelCaseMismatches: string[];
   boundingBox?: {
     minX: number;
     minY: number;
@@ -45,6 +49,7 @@ export type PngDrawingCheck = {
     width: number;
     height: number;
   };
+  labelsVerified: "embedded_scene" | "unverified_raster_only";
   embeddedScene?: ExcalidrawSceneCheck;
 };
 
@@ -54,6 +59,15 @@ export type BlankCanvasCheck = {
   width?: number;
   height?: number;
   inkRatio: number;
+};
+
+export type OnScreenChangeCheck = {
+  ok: boolean;
+  reasons: string[];
+  sameDimensions: boolean;
+  changedPixelCount: number;
+  changedRatio: number;
+  beforeBlankOk: boolean;
 };
 
 type ExcalidrawElement = {
@@ -67,9 +81,20 @@ type ExcalidrawElement = {
   points?: unknown;
   text?: unknown;
   originalText?: unknown;
+  containerId?: unknown;
+  startArrowhead?: unknown;
+  endArrowhead?: unknown;
+  startBinding?: unknown;
+  endBinding?: unknown;
+  opacity?: unknown;
+  strokeColor?: unknown;
+  backgroundColor?: unknown;
+  strokeWidth?: unknown;
+  fontSize?: unknown;
 };
 
 type RectBox = {
+  id?: string;
   x1: number;
   y1: number;
   x2: number;
@@ -80,6 +105,22 @@ type RectBox = {
   height: number;
 };
 
+type DirectedArrow = {
+  tail: [number, number];
+  head: [number, number];
+  length: number;
+  tailBindingId?: string;
+  headBindingId?: string;
+};
+
+type TextNode = {
+  raw: string;
+  normalized: string;
+  containerId?: string;
+  cx?: number;
+  cy?: number;
+};
+
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const BOX_TYPES = new Set(["rectangle", "ellipse", "diamond"]);
 const CONNECTOR_TYPES = new Set(["arrow", "line"]);
@@ -88,8 +129,12 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function labelWords(value: string): string {
+  return value.replaceAll(/\s+/g, " ").trim();
+}
+
 function normalizeLabel(value: string): string {
-  return value.toLowerCase().replaceAll(/\s+/g, " ").trim();
+  return labelWords(value).toLowerCase();
 }
 
 function parsePoints(raw: unknown): Array<[number, number]> {
@@ -124,9 +169,57 @@ function distancePointToBox(x: number, y: number, box: RectBox): number {
   return Math.hypot(dx, dy);
 }
 
+function isTransparentColor(value: unknown): boolean {
+  return typeof value === "string" && value.trim().toLowerCase() === "transparent";
+}
+
+function isElementVisible(element: ExcalidrawElement, kind: "box" | "connector" | "text"): boolean {
+  if (isFiniteNumber(element.opacity) && element.opacity <= 0) return false;
+  const strokeHidden =
+    isTransparentColor(element.strokeColor) ||
+    (isFiniteNumber(element.strokeWidth) && element.strokeWidth <= 0);
+  if (kind === "box") {
+    const fillHidden =
+      element.backgroundColor === undefined || isTransparentColor(element.backgroundColor);
+    return !(strokeHidden && fillHidden);
+  }
+  if (kind === "connector") return !strokeHidden;
+  if (isTransparentColor(element.strokeColor)) return false;
+  if (isFiniteNumber(element.fontSize) && element.fontSize <= 0) return false;
+  return true;
+}
+
+function bindingElementId(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const id = (raw as { elementId?: unknown }).elementId;
+  return typeof id === "string" && id.trim() ? id : undefined;
+}
+
+function emptyExcalidrawCheck(
+  reasons: string[],
+  requiredLabels: readonly string[],
+): ExcalidrawSceneCheck {
+  return {
+    ok: false,
+    reasons,
+    activeElementCount: 0,
+    boxCount: 0,
+    distinctBoxCount: 0,
+    connectorCount: 0,
+    directedArrowCount: 0,
+    connectorSpansBoxes: false,
+    arrowDirectionOk: false,
+    leftToRightOk: false,
+    labelsFound: [],
+    labelsMissing: [...requiredLabels],
+    labelCaseMismatches: [],
+  };
+}
+
 export function verifyExcalidrawScene(
   rawJson: string | unknown,
   requiredLabels: readonly string[] = ["Intake", "Ship"],
+  { exactCase = false }: { exactCase?: boolean } = {},
 ): ExcalidrawSceneCheck {
   const reasons: string[] = [];
   let parsed: unknown = rawJson;
@@ -134,32 +227,12 @@ export function verifyExcalidrawScene(
     try {
       parsed = JSON.parse(rawJson);
     } catch {
-      return {
-        ok: false,
-        reasons: ["Invalid JSON in .excalidraw file"],
-        activeElementCount: 0,
-        boxCount: 0,
-        distinctBoxCount: 0,
-        connectorCount: 0,
-        connectorSpansBoxes: false,
-        labelsFound: [],
-        labelsMissing: [...requiredLabels],
-      };
+      return emptyExcalidrawCheck(["Invalid JSON in .excalidraw file"], requiredLabels);
     }
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return {
-      ok: false,
-      reasons: ["Excalidraw payload is not a JSON object"],
-      activeElementCount: 0,
-      boxCount: 0,
-      distinctBoxCount: 0,
-      connectorCount: 0,
-      connectorSpansBoxes: false,
-      labelsFound: [],
-      labelsMissing: [...requiredLabels],
-    };
+    return emptyExcalidrawCheck(["Excalidraw payload is not a JSON object"], requiredLabels);
   }
 
   const scene = parsed as Record<string, unknown>;
@@ -178,8 +251,9 @@ export function verifyExcalidrawScene(
   if (active.length === 0) reasons.push("Excalidraw canvas has no active elements");
 
   const boxes: RectBox[] = [];
-  const connectors: Array<{ start: [number, number]; end: [number, number]; length: number }> = [];
-  const texts: string[] = [];
+  let connectorCount = 0;
+  const directedArrows: DirectedArrow[] = [];
+  const textNodes: TextNode[] = [];
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
@@ -194,6 +268,7 @@ export function verifyExcalidrawScene(
 
   for (const element of active) {
     const type = typeof element.type === "string" ? element.type : "";
+    const id = typeof element.id === "string" && element.id.trim() ? element.id : undefined;
     const x = isFiniteNumber(element.x) ? element.x : undefined;
     const y = isFiniteNumber(element.y) ? element.y : undefined;
     const width = isFiniteNumber(element.width) ? element.width : undefined;
@@ -201,6 +276,7 @@ export function verifyExcalidrawScene(
 
     if (
       BOX_TYPES.has(type) &&
+      isElementVisible(element, "box") &&
       x !== undefined &&
       y !== undefined &&
       width !== undefined &&
@@ -214,6 +290,7 @@ export function verifyExcalidrawScene(
         const x2 = Math.max(x, x + width);
         const y2 = Math.max(y, y + height);
         boxes.push({
+          id,
           x1,
           y1,
           x2,
@@ -225,25 +302,69 @@ export function verifyExcalidrawScene(
         });
         includeBounds(x1, y1, x2, y2);
       }
-    } else if (CONNECTOR_TYPES.has(type) && x !== undefined && y !== undefined) {
+    } else if (
+      CONNECTOR_TYPES.has(type) &&
+      isElementVisible(element, "connector") &&
+      x !== undefined &&
+      y !== undefined
+    ) {
       const points = parsePoints(element.points);
       const length = polylineLength(points);
       if (points.length >= 2 && length >= 20) {
+        connectorCount += 1;
         const first = points[0]!;
         const last = points[points.length - 1]!;
-        const start: [number, number] = [x + first[0], y + first[1]];
-        const end: [number, number] = [x + last[0], y + last[1]];
-        connectors.push({ start, end, length });
+        const startPt: [number, number] = [x + first[0], y + first[1]];
+        const endPt: [number, number] = [x + last[0], y + last[1]];
         for (const [px, py] of points) includeBounds(x + px, y + py, x + px, y + py);
+
+        if (type === "arrow") {
+          const hasStartHead =
+            typeof element.startArrowhead === "string" && element.startArrowhead.trim().length > 0;
+          const hasEndHead =
+            element.endArrowhead === undefined
+              ? true
+              : typeof element.endArrowhead === "string" && element.endArrowhead.trim().length > 0;
+          if (hasStartHead !== hasEndHead) {
+            const startBindingId = bindingElementId(element.startBinding);
+            const endBindingId = bindingElementId(element.endBinding);
+            directedArrows.push(
+              hasEndHead
+                ? {
+                    tail: startPt,
+                    head: endPt,
+                    length,
+                    tailBindingId: startBindingId,
+                    headBindingId: endBindingId,
+                  }
+                : {
+                    tail: endPt,
+                    head: startPt,
+                    length,
+                    tailBindingId: endBindingId,
+                    headBindingId: startBindingId,
+                  },
+            );
+          }
+        }
       }
-    } else if (type === "text") {
+    } else if (type === "text" && isElementVisible(element, "text")) {
       const rawText =
         typeof element.text === "string" && element.text.trim()
           ? element.text
           : typeof element.originalText === "string"
             ? element.originalText
             : "";
-      if (rawText.trim()) texts.push(normalizeLabel(rawText));
+      const normalized = normalizeLabel(rawText);
+      if (normalized) {
+        const containerId =
+          typeof element.containerId === "string" && element.containerId.trim()
+            ? element.containerId
+            : undefined;
+        const cx = x !== undefined ? (width !== undefined ? x + width / 2 : x) : undefined;
+        const cy = y !== undefined ? (height !== undefined ? y + height / 2 : y) : undefined;
+        textNodes.push({ raw: rawText.trim(), normalized, containerId, cx, cy });
+      }
       if (x !== undefined && y !== undefined && width !== undefined && height !== undefined) {
         includeBounds(x, y, x + width, y + height);
       }
@@ -263,42 +384,155 @@ export function verifyExcalidrawScene(
   }
 
   if (distinctBoxes.length < 2) {
-    reasons.push(`Expected at least 2 distinct shape boxes, found ${distinctBoxes.length}`);
+    reasons.push(`Expected at least 2 distinct visible shape boxes, found ${distinctBoxes.length}`);
   }
-  if (connectors.length < 1) {
-    reasons.push("Expected at least 1 arrow or connector line (>= 20px)");
+  if (directedArrows.length < 1) {
+    reasons.push(
+      "Expected at least 1 visible single-headed arrow (>= 20px; undirected lines, headless arrows, and bidirectional arrows do not qualify)",
+    );
   }
 
-  let connectorSpansBoxes = false;
-  if (distinctBoxes.length >= 2 && connectors.length >= 1) {
-    for (const connector of connectors) {
-      for (let i = 0; i < distinctBoxes.length; i += 1) {
-        for (let j = i + 1; j < distinctBoxes.length; j += 1) {
-          const a = distinctBoxes[i]!;
-          const b = distinctBoxes[j]!;
-          const threshold = Math.max(80, Math.hypot(a.cx - b.cx, a.cy - b.cy) * 0.45);
-          const forward =
-            distancePointToBox(connector.start[0], connector.start[1], a) <= threshold &&
-            distancePointToBox(connector.end[0], connector.end[1], b) <= threshold;
-          const reverse =
-            distancePointToBox(connector.start[0], connector.start[1], b) <= threshold &&
-            distancePointToBox(connector.end[0], connector.end[1], a) <= threshold;
-          if (forward || reverse) connectorSpansBoxes = true;
+  // Match each required label as a whole label associated with its own distinct box.
+  const labelsFound: string[] = [];
+  const labelsMissing: string[] = [];
+  const labelCaseMismatches: string[] = [];
+  const assignedBoxes = new Map<string, RectBox>();
+  const usedBoxIndices = new Set<number>();
+
+  const findAssociatedBox = (node: TextNode): number => {
+    if (node.containerId) {
+      const boundIdx = distinctBoxes.findIndex((box) => box.id === node.containerId);
+      if (boundIdx >= 0) {
+        const box = distinctBoxes[boundIdx]!;
+        if (
+          node.cx === undefined ||
+          node.cy === undefined ||
+          distancePointToBox(node.cx, node.cy, box) <= 80
+        ) {
+          return boundIdx;
         }
       }
     }
-  }
+    if (node.cx === undefined || node.cy === undefined) return -1;
+    let bestIdx = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < distinctBoxes.length; i += 1) {
+      const dist = distancePointToBox(node.cx, node.cy, distinctBoxes[i]!);
+      if (dist <= 24 && dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
 
-  const combinedText = texts.join("\n");
-  const labelsFound: string[] = [];
-  const labelsMissing: string[] = [];
   for (const label of requiredLabels) {
     const target = normalizeLabel(label);
-    if (target && combinedText.includes(target)) labelsFound.push(label);
-    else labelsMissing.push(label);
+    if (!target) continue;
+    const exactMatches = textNodes.filter((node) => node.normalized === target);
+    let matchedBoxIdx = -1;
+    let matchedRaw: string | undefined;
+    for (const node of exactMatches) {
+      const boxIdx = findAssociatedBox(node);
+      if (boxIdx >= 0 && !usedBoxIndices.has(boxIdx)) {
+        matchedBoxIdx = boxIdx;
+        matchedRaw = node.raw;
+        // A different capitalization can explain a failure, but it should
+        // not hide a later exact match associated with an eligible box.
+        if (!exactCase || labelWords(node.raw) === labelWords(label)) break;
+      }
+    }
+    if (matchedBoxIdx >= 0) {
+      usedBoxIndices.add(matchedBoxIdx);
+      assignedBoxes.set(label, distinctBoxes[matchedBoxIdx]!);
+      labelsFound.push(label);
+      if (matchedRaw !== undefined && labelWords(matchedRaw) !== labelWords(label)) {
+        labelCaseMismatches.push(label);
+        if (exactCase) reasons.push(`Label "${label}" has the wrong capitalization`);
+      }
+    } else {
+      labelsMissing.push(label);
+      if (exactMatches.length > 0) {
+        reasons.push(
+          `Label "${label}" is not associated with its own distinct box (floating or sharing a box with another label)`,
+        );
+      }
+    }
   }
   if (labelsMissing.length > 0) {
-    reasons.push(`Missing required drawing labels: ${labelsMissing.join(", ")}`);
+    reasons.push(`Missing required distinct-box drawing labels: ${labelsMissing.join(", ")}`);
+  }
+
+  let leftToRightOk = requiredLabels.length < 2;
+  let arrowDirectionOk = false;
+  let connectorSpansBoxes = false;
+
+  const arrowConnectsOrdered = (
+    arrow: DirectedArrow,
+    fromBox: RectBox,
+    toBox: RectBox,
+  ): boolean => {
+    if (arrow.tailBindingId && fromBox.id && arrow.tailBindingId !== fromBox.id) return false;
+    if (arrow.headBindingId && toBox.id && arrow.headBindingId !== toBox.id) return false;
+    const gap = Math.max(0, toBox.x1 - fromBox.x2);
+    const margin = Math.min(60, Math.max(35, gap * 0.25));
+    const tailToFrom = distancePointToBox(arrow.tail[0], arrow.tail[1], fromBox);
+    const tailToTo = distancePointToBox(arrow.tail[0], arrow.tail[1], toBox);
+    const headToTo = distancePointToBox(arrow.head[0], arrow.head[1], toBox);
+    const headToFrom = distancePointToBox(arrow.head[0], arrow.head[1], fromBox);
+    return (
+      tailToFrom <= margin &&
+      headToTo <= margin &&
+      tailToFrom < tailToTo &&
+      headToTo < headToFrom &&
+      arrow.head[0] > arrow.tail[0]
+    );
+  };
+
+  if (requiredLabels.length >= 2) {
+    const leftBox = assignedBoxes.get(requiredLabels[0]!);
+    const rightBox = assignedBoxes.get(requiredLabels[1]!);
+    if (leftBox && rightBox) {
+      const horizOverlap = Math.max(
+        0,
+        Math.min(leftBox.x2, rightBox.x2) - Math.max(leftBox.x1, rightBox.x1),
+      );
+      leftToRightOk =
+        leftBox.cx < rightBox.cx &&
+        rightBox.cx - leftBox.cx >= 30 &&
+        horizOverlap < Math.min(leftBox.width, rightBox.width) * 0.5;
+      if (!leftToRightOk) {
+        reasons.push(
+          `Expected "${requiredLabels[0]}" box to be positioned cleanly to the left of "${requiredLabels[1]}" box`,
+        );
+      }
+
+      if (directedArrows.some((arrow) => arrowConnectsOrdered(arrow, leftBox, rightBox))) {
+        connectorSpansBoxes = true;
+        arrowDirectionOk = true;
+      } else if (directedArrows.length > 0) {
+        reasons.push(
+          `No directed arrow connects "${requiredLabels[0]}" box to "${requiredLabels[1]}" box from left to right`,
+        );
+      }
+    }
+  } else if (distinctBoxes.length >= 2 && directedArrows.length >= 1) {
+    for (const arrow of directedArrows) {
+      for (let i = 0; i < distinctBoxes.length; i += 1) {
+        for (let j = 0; j < distinctBoxes.length; j += 1) {
+          if (i === j) continue;
+          const a = distinctBoxes[i]!;
+          const b = distinctBoxes[j]!;
+          if (a.cx < b.cx && arrowConnectsOrdered(arrow, a, b)) {
+            connectorSpansBoxes = true;
+            arrowDirectionOk = true;
+          }
+        }
+      }
+    }
+    if (!connectorSpansBoxes) {
+      reasons.push("Directed arrow does not connect two distinct boxes left to right");
+    }
   }
 
   const boundingBox =
@@ -314,10 +548,14 @@ export function verifyExcalidrawScene(
     activeElementCount: active.length,
     boxCount: boxes.length,
     distinctBoxCount: distinctBoxes.length,
-    connectorCount: connectors.length,
+    connectorCount,
+    directedArrowCount: directedArrows.length,
     connectorSpansBoxes,
+    arrowDirectionOk,
+    leftToRightOk,
     labelsFound,
     labelsMissing,
+    labelCaseMismatches,
     boundingBox,
   };
 }
@@ -329,6 +567,7 @@ type DecodedPng = {
   colorType: number;
   rgba: Uint8Array;
   embeddedExcalidrawRaw?: string;
+  embeddedExcalidrawError?: string;
 };
 
 function paethPredictor(a: number, b: number, c: number): number {
@@ -378,6 +617,7 @@ function decodePng(bytes: Uint8Array): { png?: DecodedPng; error?: string } {
   let transparency: Buffer | undefined;
   const idatChunks: Buffer[] = [];
   let embeddedExcalidrawRaw: string | undefined;
+  let embeddedExcalidrawError: string | undefined;
 
   while (offset + 12 <= buffer.length) {
     const length = buffer.readUInt32BE(offset);
@@ -416,9 +656,15 @@ function decodePng(bytes: Uint8Array): { png?: DecodedPng; error?: string } {
       if (nul > 0) {
         const keyword = data.subarray(0, nul).toString("latin1");
         if (keyword === "application/vnd.excalidraw+json") {
-          embeddedExcalidrawRaw = decodeEmbeddedExcalidrawPayload(
-            data.subarray(nul + 1).toString("utf8"),
-          );
+          const rawBuf = data.subarray(nul + 1);
+          const decoded =
+            decodeEmbeddedExcalidrawPayload(rawBuf.toString("utf8")) ??
+            decodeEmbeddedExcalidrawPayload(rawBuf.toString("latin1"));
+          if (decoded === undefined) {
+            embeddedExcalidrawError = "Corrupt or unreadable tEXt Excalidraw metadata";
+          } else {
+            embeddedExcalidrawRaw = decoded;
+          }
         }
       }
     } else if (type === "iTXt") {
@@ -436,10 +682,17 @@ function decodePng(bytes: Uint8Array): { png?: DecodedPng; error?: string } {
                 compressionFlag === 1
                   ? inflateSync(payload).toString("utf8")
                   : payload.toString("utf8");
-              embeddedExcalidrawRaw = decodeEmbeddedExcalidrawPayload(text);
+              const decoded = decodeEmbeddedExcalidrawPayload(text);
+              if (decoded === undefined) {
+                embeddedExcalidrawError = "Corrupt or unreadable iTXt Excalidraw metadata";
+              } else {
+                embeddedExcalidrawRaw = decoded;
+              }
             } catch {
               return { error: "Corrupt compressed iTXt Excalidraw metadata" };
             }
+          } else {
+            embeddedExcalidrawError = "Malformed iTXt Excalidraw metadata header";
           }
         }
       }
@@ -533,7 +786,17 @@ function decodePng(bytes: Uint8Array): { png?: DecodedPng; error?: string } {
     }
   }
 
-  return { png: { width, height, bitDepth, colorType, rgba, embeddedExcalidrawRaw } };
+  return {
+    png: {
+      width,
+      height,
+      bitDepth,
+      colorType,
+      rgba,
+      embeddedExcalidrawRaw,
+      embeddedExcalidrawError,
+    },
+  };
 }
 
 function detectBackground(
@@ -631,6 +894,9 @@ function measureInk(
       : undefined;
 
   return {
+    mask,
+    cropW,
+    cropH,
     inkPixelCount,
     inkRatio: inkPixelCount / (cropW * cropH),
     edgeTransitions,
@@ -638,9 +904,121 @@ function measureInk(
   };
 }
 
+function checkTwoBoxDiagramStructure(
+  mask: Uint8Array,
+  imageWidth: number,
+  inkBounds: {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    width: number;
+    height: number;
+  },
+  inkPixelCount: number,
+): string[] {
+  const reasons: string[] = [];
+  const { minX, minY, width: W, height: H } = inkBounds;
+  if (W < 100 || H < 28) {
+    reasons.push(`PNG diagram bounds too small for two labeled boxes and arrow (${W}x${H})`);
+    return reasons;
+  }
+  if (W <= H * 1.15) {
+    reasons.push(`PNG diagram is not wider than tall for a left-to-right layout (${W}x${H})`);
+  }
+
+  const colCount = new Uint32Array(W);
+  const colMinY = new Int32Array(W).fill(H);
+  const colMaxY = new Int32Array(W).fill(-1);
+
+  for (let relY = 0; relY < H; relY += 1) {
+    const rowOffset = (minY + relY) * imageWidth + minX;
+    for (let relX = 0; relX < W; relX += 1) {
+      if (mask[rowOffset + relX] === 1) {
+        colCount[relX] = colCount[relX]! + 1;
+        if (relY < colMinY[relX]!) colMinY[relX] = relY;
+        if (relY > colMaxY[relX]!) colMaxY[relX] = relY;
+      }
+    }
+  }
+
+  const measureBand = (xStart: number, xEnd: number) => {
+    let bandInk = 0;
+    let bandMinY = H;
+    let bandMaxY = -1;
+    for (let x = xStart; x < xEnd; x += 1) {
+      if (colCount[x]! > 0) {
+        bandInk += colCount[x]!;
+        if (colMinY[x]! < bandMinY) bandMinY = colMinY[x]!;
+        if (colMaxY[x]! > bandMaxY) bandMaxY = colMaxY[x]!;
+      }
+    }
+    return { bandInk, span: bandMaxY >= bandMinY ? bandMaxY - bandMinY + 1 : 0 };
+  };
+
+  const leftEnd = Math.max(1, Math.floor(W * 0.35));
+  const rightStart = Math.min(W - 1, Math.ceil(W * 0.65));
+  const left = measureBand(0, leftEnd);
+  const right = measureBand(rightStart, W);
+  const minBandInk = Math.max(40, Math.floor(inkPixelCount * 0.1));
+
+  if (left.bandInk < minBandInk || left.span < H * 0.45) {
+    reasons.push(
+      `PNG lacks a left-side box structure (leftInk=${left.bandInk}, leftVerticalSpan=${left.span}/${H})`,
+    );
+  }
+  if (right.bandInk < minBandInk || right.span < H * 0.45) {
+    reasons.push(
+      `PNG lacks a right-side box structure (rightInk=${right.bandInk}, rightVerticalSpan=${right.span}/${H})`,
+    );
+  }
+
+  // Detect wide empty vertical cut (two boxes with no connecting arrow).
+  const midStart = Math.floor(W * 0.2);
+  const midEnd = Math.ceil(W * 0.8);
+  let emptyRun = 0;
+  let maxEmptyRun = 0;
+  for (let x = midStart; x < midEnd; x += 1) {
+    if ((colCount[x] ?? 0) === 0) {
+      emptyRun += 1;
+      if (emptyRun > maxEmptyRun) maxEmptyRun = emptyRun;
+    } else {
+      emptyRun = 0;
+    }
+  }
+  const maxAllowedGap = Math.max(24, Math.floor(W * 0.15));
+  if (maxEmptyRun >= maxAllowedGap) {
+    reasons.push(
+      `PNG has an empty ${maxEmptyRun}px vertical gap between left and right shapes (missing connector)`,
+    );
+  }
+
+  // Detect single enclosing box or solid block (no interior connector valley between two boxes).
+  const valleyStart = Math.floor(W * 0.22);
+  const valleyEnd = Math.ceil(W * 0.78);
+  let valleyColumns = 0;
+  let valleyInkColumns = 0;
+  for (let x = valleyStart; x < valleyEnd; x += 1) {
+    const spansFullHeight = colCount[x]! > 0 && colMinY[x]! <= 3 && colMaxY[x]! >= H - 4;
+    if (!spansFullHeight) {
+      valleyColumns += 1;
+      if (colCount[x]! > 0) valleyInkColumns += 1;
+    }
+  }
+  const minValleyColumns = Math.max(6, Math.floor(W * 0.05));
+  if (valleyColumns < minValleyColumns || valleyInkColumns < 4) {
+    reasons.push(
+      `PNG lacks two separated boxes joined by an interior connector (valleyColumns=${valleyColumns}, connectorColumns=${valleyInkColumns})`,
+    );
+  }
+
+  return reasons;
+}
+
 export function verifyPngDrawing(
   bytes: Uint8Array,
   requiredLabels: readonly string[] = ["Intake", "Ship"],
+  options?: { layout?: "two-box-diagram" | "any" },
 ): PngDrawingCheck {
   const decoded = decodePng(bytes);
   if (!decoded.png) {
@@ -650,10 +1028,19 @@ export function verifyPngDrawing(
       inkPixelCount: 0,
       inkRatio: 0,
       edgeTransitions: 0,
+      labelsVerified: "unverified_raster_only",
     };
   }
 
-  const { width, height, bitDepth, colorType, rgba, embeddedExcalidrawRaw } = decoded.png;
+  const {
+    width,
+    height,
+    bitDepth,
+    colorType,
+    rgba,
+    embeddedExcalidrawRaw,
+    embeddedExcalidrawError,
+  } = decoded.png;
   const reasons: string[] = [];
   if (width < 64 || height < 64) {
     reasons.push(`PNG dimensions too small for genuine drawing (${width}x${height})`);
@@ -678,11 +1065,25 @@ export function verifyPngDrawing(
     );
   }
 
+  const layout = options?.layout ?? "two-box-diagram";
+  if (layout === "two-box-diagram" && metrics.inkBounds) {
+    reasons.push(
+      ...checkTwoBoxDiagramStructure(metrics.mask, width, metrics.inkBounds, metrics.inkPixelCount),
+    );
+  }
+
+  if (embeddedExcalidrawError) {
+    reasons.push(embeddedExcalidrawError);
+  }
+
   let embeddedScene: ExcalidrawSceneCheck | undefined;
+  let labelsVerified: PngDrawingCheck["labelsVerified"] = "unverified_raster_only";
   if (embeddedExcalidrawRaw !== undefined) {
     embeddedScene = verifyExcalidrawScene(embeddedExcalidrawRaw, requiredLabels);
     if (!embeddedScene.ok) {
       reasons.push(`Embedded Excalidraw scene failed: ${embeddedScene.reasons.join("; ")}`);
+    } else if (requiredLabels.length > 0) {
+      labelsVerified = "embedded_scene";
     }
   }
 
@@ -697,7 +1098,88 @@ export function verifyPngDrawing(
     inkRatio: Number(metrics.inkRatio.toFixed(6)),
     edgeTransitions: metrics.edgeTransitions,
     inkBounds: metrics.inkBounds,
+    labelsVerified,
     embeddedScene,
+  };
+}
+
+/**
+ * Verify an actual on-screen canvas transition between a pre-reopen screenshot and a post-reopen
+ * screenshot, rejecting identical/stale captures of an already-open canvas.
+ */
+export function comparePngOnScreenChange(
+  beforeBytes: Uint8Array,
+  afterBytes: Uint8Array,
+): OnScreenChangeCheck {
+  const before = decodePng(beforeBytes);
+  const after = decodePng(afterBytes);
+  const reasons: string[] = [];
+  if (!before.png) reasons.push(`Invalid before-reopen PNG: ${before.error ?? "decode failed"}`);
+  if (!after.png) reasons.push(`Invalid after-reopen PNG: ${after.error ?? "decode failed"}`);
+  if (!before.png || !after.png) {
+    return {
+      ok: false,
+      reasons,
+      sameDimensions: false,
+      changedPixelCount: 0,
+      changedRatio: 0,
+      beforeBlankOk: false,
+    };
+  }
+
+  const beforeBlankOk = verifyPngBlankCanvas(beforeBytes).ok;
+  const sameDimensions =
+    before.png.width === after.png.width && before.png.height === after.png.height;
+  if (!sameDimensions) {
+    reasons.push(
+      `Before/after reopen screenshots have different dimensions (${before.png.width}x${before.png.height} vs ${after.png.width}x${after.png.height})`,
+    );
+    return {
+      ok: false,
+      reasons,
+      sameDimensions: false,
+      changedPixelCount: 0,
+      changedRatio: 0,
+      beforeBlankOk,
+    };
+  }
+
+  const width = before.png.width;
+  const height = before.png.height;
+  const x0 = Math.floor(width * 0.1);
+  const y0 = Math.floor(height * 0.1);
+  const x1 = Math.ceil(width * 0.9);
+  const y1 = Math.ceil(height * 0.9);
+  const totalPixels = Math.max(1, (x1 - x0) * (y1 - y0));
+
+  let changedPixelCount = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const bi = (y * before.png.width + x) * 4;
+      const ai = (y * after.png.width + x) * 4;
+      const diff =
+        Math.abs(before.png.rgba[bi]! - after.png.rgba[ai]!) +
+        Math.abs(before.png.rgba[bi + 1]! - after.png.rgba[ai + 1]!) +
+        Math.abs(before.png.rgba[bi + 2]! - after.png.rgba[ai + 2]!) +
+        Math.abs(before.png.rgba[bi + 3]! - after.png.rgba[ai + 3]!);
+      if (diff > 30) changedPixelCount += 1;
+    }
+  }
+
+  const changedRatio = changedPixelCount / totalPixels;
+  if (changedPixelCount < 150 || changedRatio < 0.002) {
+    reasons.push(
+      `No meaningful on-screen canvas change between before-reopen and after-reopen screenshots (changedPixels=${changedPixelCount}, ratio=${changedRatio.toFixed(5)})`,
+    );
+  }
+
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    sameDimensions,
+    changedPixelCount,
+    changedRatio: Number(changedRatio.toFixed(6)),
+    beforeBlankOk,
   };
 }
 

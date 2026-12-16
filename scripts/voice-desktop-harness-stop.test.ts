@@ -1,20 +1,36 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOptions } from "./voice-desktop-harness-evidence.ts";
 import {
+  awaitDaemonAnswer,
   budget,
   CLOSE_SESSIONS,
   endCall,
+  isInfrastructure,
   READ_SESSIONS,
   receiptsOf,
   stopControl,
+  systemAlert,
   unconfirmed,
   untilStopped,
+  watchAlert,
   WATCH_SESSIONS,
   wavMs,
+  withDaemonClose,
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
 
@@ -22,9 +38,12 @@ const directory = mkdtempSync(join(tmpdir(), "overseer-joe-stop-"));
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 const never = () => new Promise<never>(() => undefined);
 
-const options = (...more: string[]) =>
-  parseOptions(`--app /a --partner /b --fixture /c --keys - --evidence /d`.split(" ").concat(more))
-    .limits;
+const required = [
+  ..."--app /a --partner /b --fixture /c --keys - --evidence /d".split(" "),
+  "--sky-cua-manifest-sha256",
+  "d".repeat(64),
+];
+const options = (...more: string[]) => parseOptions([...required, ...more]).limits;
 
 test("requests are always limited, and cost only when asked", () => {
   expect(options()).toEqual({ maxRequests: 140, maxUsd: undefined });
@@ -75,11 +94,10 @@ const used = (inputTokens: number, outputTokens: number) => ({
 describe("the budget", () => {
   const idle = { voiceMs: 0, decisions: 0, working: false };
   test("only explicit synthetic comparison arms adjust the estimate, never the default", () => {
-    const args = "--app /a --partner /b --fixture /c --keys - --evidence /d".split(" ");
-    expect(parseOptions(args).arm).toBeUndefined();
-    expect(() => parseOptions([...args, "--compare", "automatic"])).toThrow();
+    expect(parseOptions(required).arm).toBeUndefined();
+    expect(() => parseOptions([...required, "--compare", "automatic"])).toThrow();
     for (const arm of ["terra", "deepseek"] as const) {
-      const o = parseOptions([...args, "--compare", arm]);
+      const o = parseOptions([...required, "--compare", arm]);
       expect(o.arm).toBe(arm);
       const b = budget(files([used(100_000, 5_000)]), o.limits, o.arm);
       expect(b.check(0, idle)).toBeUndefined();
@@ -288,9 +306,17 @@ const steps = (order: string[]) => ({
   finishCapture: async () => void order.push("finish"),
 });
 
-describe("ending the call", () => {
-  const both = { kate: true, partner: true };
+const both = { kate: true, partner: true };
+const hungUp = (appClosedAt: number) => ({ ...receiptsOf(both).kate, appClosedAt });
+const took = async (...of: Parameters<typeof awaitDaemonAnswer>) => {
+  const from = Date.now();
+  await awaitDaemonAnswer(...of);
+  return Date.now() - from;
+};
+const yes = () => true;
+const no = () => false;
 
+describe("ending the call", () => {
   test("stops desktop work, closes both sessions with proof, then hangs up", async () => {
     const { page, sent } = callPage(both);
     const order: string[] = [];
@@ -342,6 +368,49 @@ describe("ending the call", () => {
     );
     expect(receipts.kate).toMatchObject({ state: "confirmed", sentAt: null });
     expect(sent).toEqual(['partner {"type":"session.close"}']);
+  });
+
+  test("the provider's answer to the daemon confirms her session, and only a clear one does", () => {
+    const { kate, partner } = receiptsOf(both, {
+      kate: { sentAt: null, appClosedAt: 1_000, closedAt: null, usage: null },
+    });
+    expect(withDaemonClose(kate, 1, [1_700])).toMatchObject({
+      state: "confirmed",
+      appClosedAt: 1_000,
+      closedAt: 1_700,
+      closedOn: "daemon",
+    });
+    // No answer, two of them, or a call that was started again: none says which session closed.
+    for (const [sessions, at] of [
+      [1, []],
+      [1, [1_700, 1_800]],
+      [2, [1_700]],
+      [0, [1_700]],
+    ] as const)
+      expect(withDaemonClose(kate, sessions, at)).toEqual(kate);
+    expect(unconfirmed({ kate: withDaemonClose(kate, 1, [1_700]), partner })).toEqual(["partner"]);
+    // The page's own proof stands, and a session that never was cannot have closed.
+    const seen = { sentAt: 1, appClosedAt: null, closedAt: 2, usage: null };
+    const onPage = receiptsOf(both, { kate: seen }).kate;
+    expect(withDaemonClose(onPage, 1, [9])).toMatchObject({ closedAt: 2, closedOn: "page" });
+    const unstarted = receiptsOf({ kate: false, partner: false }).kate;
+    expect(withDaemonClose(unstarted, 1, [9]).state).toBe("not-started");
+    // It also settles a session whose recording was all there.
+    const whole = withRecording(kate, { startedAt: 0, endedAt: 9_000, recordingMs: 9_000 });
+    expect(withDaemonClose(whole, 1, [1_700]).state).toBe("confirmed");
+  });
+
+  test("the daemon gets time to hear the answer, but no more than the run has", async () => {
+    // Until the answer comes, or the time since the app hung up is over.
+    const at = Date.now() + 150;
+    expect(await took(hungUp(Date.now()), () => Date.now() >= at, yes)).toBeWithin(100, 1_000);
+    expect(await took(hungUp(Date.now() - 5_800), no, yes)).toBeWithin(100, 1_000);
+    // A run out of time, a close already confirmed and a session that never was do not wait.
+    expect(await took(hungUp(Date.now()), no, no)).toBeLessThan(90);
+    const confirmed = withDaemonClose(hungUp(Date.now()), 1, [Date.now()]);
+    expect(await took(confirmed, no, yes)).toBeLessThan(90);
+    const unstarted = receiptsOf({ kate: false, partner: false }).kate;
+    expect(await took(unstarted, no, yes)).toBeLessThan(90);
   });
 
   test("a finished recording is its own state, never a confirmed close", () => {
@@ -407,6 +476,274 @@ describe("ending the call", () => {
   test("the page scripts are whole expressions", () => {
     for (const script of [WATCH_SESSIONS, CLOSE_SESSIONS, READ_SESSIONS])
       expect(() => new Function(`return ${script}`)).not.toThrow();
+  });
+});
+
+/** As Sky Box does it: whole at once. */
+const raise = (marker: string) => {
+  writeFileSync(`${marker}.new`, "");
+  renameSync(`${marker}.new`, marker);
+};
+
+describe("a system alert seen by Sky Box", () => {
+  const ALERT = ".sky-box-system-alert";
+  const [id, other] = ["0123456789abcdef0123456789abcdef", "f".repeat(32)];
+  /** A guest with two runs, launched from where the harness normally is. */
+  const guest = () => {
+    const root = realpathSync(mkdtempSync(join(directory, "guest-")));
+    const cwd = join(root, id, "dist/desktop-qa/computer-use");
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(root, other));
+    const present = systemAlert({ SKY_BOX_RUN_ID: id }, cwd, root);
+    return { root, cwd, present, marker: join(root, id, ALERT) };
+  };
+
+  test("only this run's own marker counts, and it is left as it was", () => {
+    const { root, cwd, present, marker } = guest();
+    // Another run's alert, and what else Sky Box and an ordinary dialog leave behind.
+    raise(join(root, other, ALERT));
+    raise(join(root, ALERT));
+    raise(join(cwd, ALERT));
+    for (const name of ["app.ready", "app.log", `${ALERT}.tmp`])
+      writeFileSync(join(root, id, name), "a dialog");
+    expect(present()).toBeFalse();
+    writeFileSync(marker, "private words", { mode: 0o000 });
+    expect(present()).toBeTrue();
+    expect(existsSync(marker)).toBeTrue();
+  });
+
+  test("a run that cannot be tied to its own folder is refused, and never by its path", () => {
+    const { root, cwd } = guest();
+    const check = (run: string | undefined, from = cwd) => {
+      try {
+        systemAlert({ SKY_BOX_RUN_ID: run }, from, root);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return undefined;
+    };
+    expect(check(id)).toBeUndefined();
+    expect(check(id, join(root, id))).toBeUndefined();
+    for (const bad of [undefined, "", "run", id.toUpperCase(), `${id}0`, `${id}\n`, `../${id}`])
+      expect(check(bad)).toContain("SKY_BOX_RUN_ID");
+    const missing = "a".repeat(32);
+    const linked = "b".repeat(32);
+    symlinkSync(join(root, id), join(root, linked));
+    mkdirSync(join(root, `${id}-copy`));
+    for (const [run, from] of [
+      [other, cwd],
+      [missing, cwd],
+      [linked, cwd],
+      [id, root],
+      [id, join(root, `${id}-copy`)],
+      [id, directory],
+    ] as const) {
+      expect(check(run, from)).toContain("this run's own folder");
+      expect(check(run, from)).not.toContain(root);
+    }
+  });
+
+  /** What can keep the harness from knowing whether there is an alert, with the marker in place. */
+  const failures: Array<[string, (run: string) => void]> = [
+    ["cannot be searched", (run) => chmodSync(run, 0o000)],
+    ["is gone", (run) => rmSync(run, { recursive: true })],
+    [
+      "is now a file",
+      (run) => {
+        rmSync(run, { recursive: true });
+        writeFileSync(run, "");
+      },
+    ],
+    [
+      "was replaced by an empty one",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        mkdirSync(run);
+      },
+    ],
+    [
+      "was replaced by one with an alert",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        mkdirSync(run);
+        raise(join(run, ALERT));
+      },
+    ],
+    [
+      "is now a link to where it went",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        symlinkSync(`${run}-old`, run);
+      },
+    ],
+  ];
+
+  test.each(failures)("a folder that %s is neither clear nor an alert", async (_, spoil) => {
+    const { root, present } = guest();
+    const run = join(root, id);
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop, 5);
+    expect(present()).toBeFalse();
+    spoil(run);
+    try {
+      let message = "";
+      try {
+        present();
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toContain("cannot tell");
+      expect(message).not.toContain(root);
+      // The timer finds it by itself, and an error thrown there would fail this test.
+      const stopped = await Promise.race([
+        stop.stopped.catch((error: Error) => error.message),
+        Bun.sleep(2_000),
+      ]);
+      expect(stopped).toContain("The run was stopped: alert-monitor-unavailable");
+      expect(stopped).toContain("infrastructure");
+      expect(stopped).not.toContain("saw a system alert");
+      expect(stop.reason).toBe("alert-monitor-unavailable");
+      expect(alert.seenAt).toBeNull();
+      expect(alert.unavailableAt).toBeWithin(Date.now() - 5_000, Date.now() + 1);
+    } finally {
+      alert.end();
+      if (existsSync(run)) chmodSync(run, 0o700);
+    }
+  });
+
+  test("only a fault of the guest is infrastructure", () => {
+    expect(isInfrastructure("system-alert")).toBeTrue();
+    expect(isInfrastructure("alert-monitor-unavailable")).toBeTrue();
+    for (const reason of [undefined, "signal", "wall-limit", "usage-unreadable", "error"] as const)
+      expect(isInfrastructure(reason)).toBeFalse();
+  });
+
+  test("a failed look ends the call the normal way, and a later alert is still noted", async () => {
+    const { root, present, marker } = guest();
+    const { page } = callPage({ kate: true, partner: false });
+    const order: string[] = [];
+    const stop = stopControl(() => undefined, 400);
+    const alert = watchAlert(present, stop, 5);
+    const run = join(root, id);
+    renameSync(run, `${run}-away`);
+    await stop.stopped.catch(() => undefined);
+    const at = stop.at;
+    const receipts = await endCall(stop, page, both, steps(order));
+    expect(order).toEqual(["off", "hang up", "finish"]);
+    expect(receipts.kate.state).toBe("confirmed");
+    const { unavailableAt } = alert;
+    expect(unavailableAt).toBeNumber();
+
+    renameSync(`${run}-away`, run);
+    raise(marker);
+    alert.look();
+    alert.end();
+    expect(alert.seenAt).toBeNumber();
+    expect(alert.unavailableAt).toBe(unavailableAt);
+    expect(stop).toMatchObject({ reason: "alert-monitor-unavailable", at });
+  });
+
+  test("a failed look after another stop is noted, and renames neither it nor an alert", () => {
+    for (const first of ["signal", "system-alert"] as const) {
+      const { root, present, marker } = guest();
+      const stop = stopControl(() => undefined);
+      const alert = watchAlert(present, stop);
+      alert.end();
+      if (first === "signal") stop.request(first);
+      else raise(marker);
+      alert.look();
+      const { at } = stop;
+      rmSync(join(root, id), { recursive: true });
+      alert.look();
+      expect(stop).toMatchObject({ reason: first, at });
+      // An alert that was seen stands, so nothing more is looked for.
+      if (first === "signal") expect(alert.unavailableAt).toBeNumber();
+      else expect(alert.unavailableAt).toBeNull();
+    }
+  });
+
+  test("a folder lost during collection is found by the last look", () => {
+    const { root, present } = guest();
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop);
+    alert.look();
+    alert.end();
+    rmSync(join(root, id), { recursive: true });
+    expect(stop.reason).toBeUndefined();
+    alert.look();
+    expect(stop.reason).toBe("alert-monitor-unavailable");
+    expect(alert.seenAt).toBeNull();
+  });
+
+  test("one already there stops the run at the first look, with a fixed reason", () => {
+    const { present, marker } = guest();
+    raise(marker);
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop);
+    alert.look();
+    alert.end();
+    expect(stop.reason).toBe("system-alert");
+    expect(() => stop.check()).toThrow("The run was stopped: system-alert");
+    expect(() => stop.check()).toThrow("infrastructure");
+    expect(alert.seenAt).toBeWithin(Date.now() - 5_000, Date.now() + 1);
+  });
+
+  test("without one nothing is stopped", async () => {
+    const { present } = guest();
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop, 5);
+    await Bun.sleep(40);
+    alert.look();
+    alert.end();
+    expect(stop.reason).toBeUndefined();
+    expect(alert.seenAt).toBeNull();
+    expect(stop.within(90_000, 10_000)).toBe(90_000);
+  });
+
+  test("one raised during the call ends it the normal way, and proves no close by itself", async () => {
+    const { present, marker } = guest();
+    const { page } = callPage({ kate: true, partner: false });
+    const order: string[] = [];
+    const stop = stopControl(() => undefined, 400);
+    const alert = watchAlert(present, stop, 5);
+    setTimeout(() => raise(marker), 20);
+    expect(await stop.stopped.catch((error: Error) => error.message)).toContain("system-alert");
+    const receipts = await endCall(stop, page, both, steps(order));
+    alert.end();
+    expect(order).toEqual(["off", "hang up", "finish"]);
+    expect(receipts.kate.state).toBe("confirmed");
+    expect(unconfirmed(receipts)).toEqual(["partner"]);
+    // Limits and the host's first signal after it change nothing.
+    stop.request("request-limit");
+    stop.request("signal");
+    expect(stop.reason).toBe("system-alert");
+    expect(await stop.step("later", 1_000, async () => undefined)).toBe("ok");
+  });
+
+  test("one raised after another stop is noted, and neither renames nor hurries it", async () => {
+    const { present, marker } = guest();
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop, 5);
+    stop.request("signal");
+    const at = stop.at;
+    raise(marker);
+    await Bun.sleep(40);
+    alert.end();
+    expect(alert.seenAt).toBeNumber();
+    expect(stop).toMatchObject({ reason: "signal", at });
+    expect(await stop.step("later", 1_000, async () => undefined)).toBe("ok");
+  });
+
+  test("one raised during collection is found by the last look, not before", async () => {
+    const { present, marker } = guest();
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop, 5);
+    alert.end();
+    raise(marker);
+    await Bun.sleep(40);
+    expect(stop.reason).toBeUndefined();
+    alert.look();
+    expect(stop.reason).toBe("system-alert");
   });
 });
 
