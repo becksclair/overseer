@@ -61,7 +61,13 @@ const expectation = z
     title: optionalText(256).describe("The window's whole new title."),
     element: element.nullish().transform(unused).describe("The element whose state changes."),
     value: optionalText(256).describe("That element's whole new text or number."),
-    selected: z.boolean().nullish().transform(unused).describe("Its new selected state."),
+    selected: z
+      .boolean()
+      .nullish()
+      .transform(unused)
+      .describe(
+        "Its new selected state, for a tab or a row. Not for a checkbox, radio button or switch.",
+      ),
   })
   .refine(
     ({ title, element: at, value, selected }) =>

@@ -299,9 +299,15 @@ const causeReasons: Record<SkyCause, string> = {
     "The offset and length must cover whole characters inside this element's full value, counted in UTF-16 code units. Nothing was sent.",
   occupied:
     "Something else is now at that point, so nothing was sent. Observe again and choose from what is there.",
+  evidence:
+    "This control does not report the expected result, so nothing was sent. Observe again, then repeat the press without expect and judge it from the new observation.",
 };
-/** The input would reach something other than what was observed, even if the window looks the same. */
-const recipientChanged = new Set<SkyCause | undefined>([
+/**
+ * Looking again would not help. The input would reach something other than what was observed, even
+ * if the window looks the same, or its result can never be checked.
+ */
+const notRetried = new Set<SkyCause | undefined>([
+  "evidence",
   "focus",
   "occupied",
   "protected",
@@ -485,7 +491,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           continue;
         }
         if (outcome.kind !== "stale" || delivered || rebased) break;
-        if (recipientChanged.has(outcome.cause)) break;
+        if (notRetried.has(outcome.cause)) break;
         rebased = true;
       }
       // After a partial delivery even losing the window is not a refusal.
@@ -1377,7 +1383,7 @@ function effectOf(expect: Expectation, observed: Observed): SkyEffect | undefine
   if (!shown || element === undefined || isConcealed(shown) || shown.text?.content_suppressed)
     return;
   if (selected !== undefined)
-    return isSelected(shown) === selected
+    return isToggle(shown) || isSelected(shown) === selected
       ? undefined
       : { kind: "selected", element_index: element, expected: selected };
 
@@ -1423,6 +1429,8 @@ function planDenied(steps: PlannedPress[], observed: Observed) {
     const control = shot.elements[element];
     if (!control || (expect.element !== undefined && !shot.elements[expect.element]))
       return `${step} names an element that this observation does not have.`;
+    if (expect.selected !== undefined && isToggle(shot.elements[expect.element!]!))
+      return `${step} expects a checkbox, radio button or switch to change, which a plan cannot check. Press it by itself.`;
     const press = { observation: "", element, operation: "activate" as const, expect };
     if (
       !plannable.has(control.role) ||
@@ -2104,6 +2112,15 @@ function selectedAt(aim: Aim, before: Observed["shot"], after: Observed["shot"])
         contents.every((element) => remaining.has(identity(element)) && !diverts(element))
       );
     })
+  );
+}
+
+/** The service reads `selected` from tabs and rows. These report on and off as a value instead. */
+function isToggle({ role, state_flags }: SkyElement) {
+  return (
+    role === "checkbox" ||
+    role === "radio_button" ||
+    state_flags.some((flag) => flag.startsWith("toggle_"))
   );
 }
 

@@ -174,6 +174,7 @@ const causes = {
   range: /^Select whole composed characters within the observed text/,
   occupied:
     /^(?:another element now occupies the observed point|cannot confirm the target at the observed point)/,
+  evidence: /^macOS (?:effect evidence|selection) unavailable/,
 };
 export type SkyCause = keyof typeof causes;
 

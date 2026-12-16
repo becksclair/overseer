@@ -127,6 +127,7 @@ const causes = new Set<string>(
     focus: true,
     range: true,
     occupied: true,
+    evidence: true,
   } satisfies Record<SkyCause, true>),
 );
 const metrics = [

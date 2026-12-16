@@ -4342,6 +4342,16 @@ describe("sky-cua 0.12.15", () => {
       ["another operation", () => {}, { ...north, operation: "focus" }],
       ["no expectation", () => {}, { ...north, expect: null }],
       [
+        "a checkbox, which reports no selected state",
+        () => void (named("South").role = "checkbox"),
+        { ...north, element: 4, expect: { element: 4, selected: true } },
+      ],
+      [
+        "a switch, which reports no selected state",
+        () => void named("South").state_flags.push("toggle_off"),
+        { ...north, element: 4, expect: { element: 4, selected: true } },
+      ],
+      [
         "an empty expectation",
         () => {},
         { ...north, expect: { title: null, element: null, value: "", selected: null } },
@@ -4398,6 +4408,31 @@ describe("sky-cua 0.12.15", () => {
       expect(sent("mac_action").at(-1)).toMatchObject({
         operation: { element_index: 8 },
         effect: { element_index: 9 },
+      });
+    });
+
+    test("is refused once, with the reason, when its control cannot show the result", async () => {
+      service.act = () => ({
+        type: "error",
+        code: "SnapshotStale",
+        message: "macOS effect evidence unavailable; observe again",
+      });
+      const pressing = { element: 10, operation: "activate" };
+      const first = await observe();
+      service.requests.length = 0;
+      expect(
+        await invoke("desktop_element", {
+          ...pressing,
+          observation: first.id,
+          expect: { element: 10, selected: true },
+        }),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("without expect") });
+      expect(sent("mac_action")).toHaveLength(1);
+
+      service.act = react;
+      const { id } = await observe();
+      expect(await invoke("desktop_element", { observation: id, ...pressing })).toMatchObject({
+        completed: true,
       });
     });
 
@@ -4639,6 +4674,11 @@ describe("sky-cua 0.12.15", () => {
       ["a control out of view", () => void named("South").state_flags.push("offscreen")],
       ["a control without a press", () => void (named("South").semantic_actions = [])],
       ["a link", () => void (named("South").role = "link")],
+      [
+        "a checkbox that should become selected",
+        () => void (named("South").role = "checkbox"),
+        [tour[0]!, { element: 4, expect: { element: 4, selected: true } }],
+      ],
       ["no label", () => void (named("South").name = "ax_role=AXButton")],
       ...[
         "Send",
