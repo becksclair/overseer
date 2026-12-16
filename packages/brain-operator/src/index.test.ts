@@ -6208,6 +6208,166 @@ describe("Fireworks foreground Brain", () => {
     return h;
   }
 
+  const chartWindow = {
+    kind: "windows",
+    windows: [shot.observation.window],
+    omitted: 0,
+  };
+
+  test("desktop direct progress pairs independent folder and image reads with the fresh pixels", async () => {
+    const h = await jointEvidence(
+      [[fileList], [subfolder, preview]],
+      [rootListing, singleChart, shot],
+    );
+    const expected = Buffer.from(pngBytes()).toString("base64");
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.fixture.requests.map((r) => r.parallelToolCalls)).toEqual([true, true, true]);
+    expect(JSON.parse(h.wire[1]!).at(-1).content).toContain("independent reads");
+    expect(JSON.parse(h.wire[1]!).at(-1).content).toContain("desktop_observe");
+    const messages = JSON.parse(h.wire[2]!);
+    expect(messages.slice(-4, -2).map((m: { tool_call_id: string }) => m.tool_call_id)).toEqual([
+      subfolder[0],
+      preview[0],
+    ]);
+    expect(messages.at(-4).content).toContain("Chart.png");
+    expect(messages.at(-2).content.at(-1).image_url.url).toBe("data:image/png;base64," + expected);
+    expect(messages.at(-1).content).toContain("visible labels");
+    expect(messages.at(-1).content).toContain("answer now");
+    expect(messages.at(-1).content).not.toContain("private-");
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop direct progress links a checked folder to a current window list without inventing a view", async () => {
+    const h = await jointEvidence(
+      [[fileList], [subfolder], [list("target")], [preview], [fileStat]],
+      [rootListing, singleChart, chartWindow, shot, metadata],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.decisions).not.toContain(true);
+    const checked = JSON.parse(h.wire[2]!).at(-1).content;
+    expect(checked).toContain("desktop_observe");
+    expect(checked).toContain("metadata");
+    const listed = JSON.parse(h.wire[3]!);
+    const history = listed.at(-2).content.split('"priorSteps"').at(-1);
+    expect(history).toContain('"folderName":"Output"');
+    expect(history).toContain('"soleFileNameMatchesListedTitle":true');
+    expect(history).not.toMatch(/Chart\.png|private-|window_id|soleFileNameMatchesVisibleTitle/u);
+    expect(listed.at(-1).content).toContain("listed title");
+    expect(listed.at(-1).content).toContain("desktop_observe");
+    expect(listed.at(-1).content).not.toMatch(/Chart\.png|Output|private-|desktop_list_folder/u);
+    expect(h.wire[3]).not.toContain("image_url");
+    expect(h.wire[4]).toContain("soleFileNameMatchesVisibleTitle");
+    expect(h.wire[4]).toContain("image_url");
+    expect(h.wire[5]).not.toMatch(/image_url|soleFileNameMatches/u);
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toMatch(
+      /Chart\.png|soleFileNameMatches|image_url/u,
+    );
+  });
+
+  test("desktop direct progress ignores ambiguous, paged, changed and hidden window matches", async () => {
+    const window = shot.observation.window;
+    for (const result of [
+      { ...chartWindow, windows: [window, { ...window, window_id: 6 }] },
+      { ...chartWindow, omitted: 1, next: 1 },
+      { ...chartWindow, windows: [{ ...window, hidden: true }] },
+      { ...chartWindow, windows: [{ ...window, title: "Other.png" }] },
+    ]) {
+      const h = await jointEvidence(
+        [[subfolder], [list("all")], [preview]],
+        [singleChart, result, shot],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire[2]).not.toMatch(/soleFileNameMatches|marked folder|listed title/u);
+      expect(h.calls.at(-1)).toBe(preview[0]);
+    }
+  });
+
+  test("desktop direct progress scopes a nonmatch to a complete folder and moves from confirmed files to a view", async () => {
+    const other = { ...singleChart, entries: [{ ...fileEntry, name: "Other.txt" }] };
+    const h = await jointEvidence(
+      [[fileList], [subfolder], [list("target"), fileStat], [preview]],
+      [rootListing, other, chartWindow, metadata, denial],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    const completeNote = JSON.parse(h.wire[2]!).at(-1).content;
+    expect(completeNote).toContain("no matching entry");
+    expect(completeNote).toContain("[observed]");
+    expect(completeNote).not.toContain("Other.txt");
+    const lookup = JSON.parse(h.wire[3]!).at(-1).content;
+    expect(lookup).toContain("desktop_observe");
+    expect(lookup).not.toContain("desktop_list_folder");
+    expect(JSON.parse(h.wire[4]!).at(-1).content).toContain("other windows");
+    for (const partial of [
+      { ...other, omitted: 1 },
+      { ...other, complete: false },
+      { ...other, truncated: true },
+    ]) {
+      const t = await jointEvidence([[subfolder]], [partial]);
+      expect((await t.run()).at(-1)?.kind).toBe("completed");
+      expect(t.wire[1]).not.toContain("no matching entry");
+    }
+  });
+
+  test("desktop direct progress keeps an incomplete sibling and its continuation open", async () => {
+    const cursor = crypto.randomUUID();
+    const page: Proposal = [
+      "private-more",
+      fileList[1],
+      JSON.stringify({ folder: "private-destination", cursor }),
+    ];
+    const h = await jointEvidence(
+      [[fileList, subfolder], [page]],
+      [rootListing, { ...singleChart, complete: false, truncated: true, cursor }, singleChart],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire.join("")).not.toContain("no matching entry");
+    expect(h.calls).toEqual([fileList[0], subfolder[0], page[0]]);
+  });
+
+  test("desktop direct progress keeps listed title markers out of spoken answers", async () => {
+    const h = await fileSetup([], [singleChart, chartWindow]);
+    h.fixture.inspect(() => {
+      if (h.fixture.requests.length === 1) return desktopProposal(subfolder);
+      if (h.fixture.requests.length === 2) return desktopProposal(list("window"));
+      h.fixture.answer(() => "[observed] soleFileNameMatchesListedTitle is true.");
+    });
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toContain(
+      "soleFileNameMatchesListedTitle",
+    );
+  });
+
+  test("desktop direct progress trusts a verified field only, never input delivery or a changed screen", async () => {
+    const { wire } = await actionSequence([
+      ["type_text", { text: "private-edit" }, { effect: "verified", proof: { kind: "text" } }],
+      ["type_text", { text: "private-other" }, { effect: "changed" }],
+      ["type_text", { text: "private-next" }, { effect: "verified" }],
+    ]);
+    const note = JSON.parse(wire[1]!).at(-1);
+    expect(note.role).toBe("system");
+    expect(note.content).toContain("specific outcome");
+    expect(note.content).toContain("export or delivery");
+    expect(note.content).not.toContain("private-");
+    expect(wire.slice(2).join("")).not.toContain("specific outcome");
+  });
+
+  test("desktop direct progress treats verified input as scoped and still runs independent work", async () => {
+    const h = await jointEvidence([[fileList], [fileMove], [preview]], [rootListing, moved, shot]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    const after = JSON.parse(h.wire[2]!).at(-1);
+    expect(after.role).toBe("system");
+    expect(after.content).toContain("verified");
+    expect(after.content).toContain("answer now");
+    expect(after.content).toContain("unfinished");
+    expect(h.calls.at(-1)).toBe(preview[0]);
+    expect(h.wire[3]).toContain("image_url");
+    expect(h.wire[3]).toContain("file_moved");
+  });
+
   test("desktop joint evidence matches a first listing for description only and lets the recheck run", async () => {
     const h = await jointEvidence(
       [[fileList], [subfolder], [list("one")], [folderCheck, preview], [subfolder]],

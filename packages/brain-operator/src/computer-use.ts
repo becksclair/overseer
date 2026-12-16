@@ -65,7 +65,7 @@ const visualReport =
   " Read the current image even if the element list is empty. Give requested visible labels verbatim and describe requested relationships or direction. If a term is ambiguous, say where you see it and separate that from any unverified interpretation. A matching title proves neither file identity nor that you reopened anything.";
 
 const matchedListingNote =
-  " The marked folder listing shows the current window title as its sole file’s name. Give that name, folder and the requested visible details now. Do not infer the window’s file path.";
+  " The marked folder listing shows the current window title as its sole file’s name. If asked for the listing and the visible content, answer now with that name, folder and the requested details. Neither requires relisting. Do not infer the window’s file path or skip a requested reopen.";
 
 type WindowFailure = "permission" | "unavailable";
 
@@ -76,7 +76,7 @@ function windowNote(failure: WindowFailure) {
       : "A missing view alone does not establish a permission problem or an access denial. Report either only if explicitly returned for that step.";
   return (
     reason +
-    " The step returned no usable view. Do not infer that a window is closed or a change succeeded."
+    " The step returned no usable view. Do not infer that a window is closed or a change succeeded. This does not show that the target or other windows are missing or unavailable."
   );
 }
 
@@ -982,6 +982,38 @@ class LookupHistory {
     );
   }
 
+  #soleListing(title: string | undefined, ids: Set<string>, edits: Set<string>) {
+    if (!title || !fileSuffix.test(title)) return;
+    const nameDigest = digest(title);
+    let match: ListingMatch | undefined;
+    for (const [key, { soleFile, rechecked, retired }] of this.#results) {
+      if (soleFile?.nameDigest !== nameDigest) continue;
+      if (match || !displayName(soleFile.step.folderName, ids, edits)) return;
+      match = { key, step: soleFile.step, rechecked, retired };
+    }
+    return match;
+  }
+
+  // This equality is a hint for choosing the next read, never a view or
+  // a reusable selector. Compare only the current, complete window results.
+  listedFile(frames: Frame[], ids: Set<string>, edits: Set<string>) {
+    let title: string | undefined;
+    for (const frame of frames) {
+      if (frame.image || lookupKind(frame) !== "windows" || frame.original.arguments.skip) return;
+      const row = frame.data as { windows: unknown[]; omitted?: number; next?: number };
+      if (row.omitted !== 0 || row.next !== undefined) return;
+      for (const item of row.windows) {
+        if (!item || typeof item !== "object" || !("title" in item)) return;
+        const label = displayName(item.title, ids, edits);
+        if (!label || !fileSuffix.test(label)) continue;
+        if (title || !("hidden" in item) || item.hidden !== false) return;
+        title = label;
+      }
+    }
+    const match = this.#soleListing(title, ids, edits);
+    if (match && !match.retired) return match.step;
+  }
+
   // Match a single unambiguous earlier label without copying an inventory,
   // inferring file identity or transferring any authority to the window.
   matchingListing(frames: Frame[], ids: Set<string>, edits: Set<string>) {
@@ -994,14 +1026,7 @@ class LookupHistory {
     )
       return;
     const title = readback(frame, [], ids, edits)?.windowTitle;
-    if (!title || !fileSuffix.test(title)) return;
-    const nameDigest = digest(title);
-    let match: ListingMatch | undefined;
-    for (const [key, { soleFile, rechecked, retired }] of this.#results) {
-      if (soleFile?.nameDigest !== nameDigest) continue;
-      if (match || !displayName(soleFile.step.folderName, ids, edits)) return;
-      match = { key, step: soleFile.step, rechecked, retired };
-    }
+    const match = this.#soleListing(title, ids, edits);
     if (!match) return;
     for (const sibling of frames) {
       if (sibling === frame) continue;
@@ -1070,7 +1095,7 @@ class LookupHistory {
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
 class StepHistory {
-  constructor(private readonly canPair: boolean) {}
+  constructor(readonly canPair: boolean) {}
 
   readonly #steps: PriorStep[] = [];
   #firstWindowTitle?: string;
@@ -1086,14 +1111,17 @@ class StepHistory {
     frames: Frame[],
     ids: Set<string>,
     edits: Set<string>,
-    matched: boolean,
+    matched: "visible" | "listed" | undefined,
     failure?: WindowFailure,
   ) {
     const reads = new Set<ReturnType<typeof lookupKind>>();
     let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
       fileChange(proofKind),
     );
-    let checked = true,
+    let verified = true,
+      verifiedControl = false,
+      completeListings = true,
+      checked = true,
       repeatedPage = false,
       emptyListing = false,
       refusedDrag = false,
@@ -1101,8 +1129,14 @@ class StepHistory {
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       const step = fileResult(frame, ids, edits)?.step;
+      // A refused or uncertain sibling still needs attention, even beside
+      // an independently verified change.
+      const outcome = step ?? actionAttempt(frame.original, frame.data);
+      verified &&= outcome?.effect === "verified";
+      verifiedControl ||= !step && outcome?.effect === "verified";
       performed ||= step?.effect === "verified" && fileChange(step.proofKind);
       const kind = lookupKind(frame, step);
+      completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
       repeatedPage ||= step?.repeatedPage === true;
@@ -1139,14 +1173,26 @@ class StepHistory {
         windowNote(failure) +
           " File names and sizes cannot tell you what a document shows or whether it is empty. If blocked, answer now with [observed], the verified location and what remains unconfirmed. Repeating listings cannot open a file.",
       );
-    if (matched) return notice(matchedListingNote.trim());
+    if (matched === "visible") return notice(matchedListingNote.trim());
+    if (matched === "listed")
+      return notice(
+        "The marked folder’s sole filename equals a listed title. This proves neither identity nor contents. If that window is the requested target, use desktop_observe directly with its current selector. No folder or metadata refresh is needed to see it.",
+      );
+    if (verified && !repeatedRoute)
+      return notice(
+        (verifiedControl
+          ? "Trust only the specific outcome in each proof. Input or a UI change alone cannot establish export or delivery. "
+          : "") +
+          "If every requested part is resolved, answer now. Continue only unfinished work. Recheck a verified outcome only if requested, uncertain or something changed.",
+      );
     if (reads.has("view") && (reads.has("listing") || reads.has("metadata") || performed))
       return notice(
-        "Address each requested outcome you can verify now. Say which steps are blocked or unconfirmed.",
+        "If the evidence covers every requested part, answer now. Otherwise do only what remains or state the blocker. A view alone cannot verify a requested reopen.",
       );
-    // File handles and images are current-step evidence. If the task needs
-    // both, another separate read will replace one with the other again.
+    // A prior check may answer a file question without carrying its handle
+    // forward. A new read is still needed for a new target or fresh state.
     if (
+      this.canPair &&
       !reads.has("other") &&
       !performed &&
       !emptyListing &&
@@ -1162,15 +1208,28 @@ class StepHistory {
               step.input === "activate_window" ||
               step.input === "launch_app")),
       );
+      if (reads.has("listing") && completeListings)
+        return notice(
+          "If the requested folder has no matching entry, even if other files exist, report that blocker there with [observed] without another search. A listed file needs no metadata check to prove presence. If done, answer now. Batch independent reads, including desktop_observe for a known requested window. Respect dependencies and requested rechecks.",
+        );
       if (
-        this.canPair &&
-        (reads.has("windows") ||
-          reads.has("view") ||
-          (repeatedPage &&
-            (prior?.captured || this.#steps.some((step) => step.input === "list_windows"))))
+        reads.has("windows") &&
+        (reads.has("metadata") ||
+          this.#steps.some(
+            (step) => step.input === "list_folder" && "complete" in step && step.complete,
+          ))
       )
         return notice(
-          "Answer the parts you can verify now. If work remains, do only the missing steps. Another lookup replaces the current evidence. If you still need both a folder check and window contents, request desktop_list_folder and desktop_observe together. Listing folders or windows cannot open a file. If blocked, report the verified parts and the blocker with [observed].",
+          "Use checked file facts already in evidence. If a view is still needed and the target is identifiable, use desktop_observe now with the current selector. Do not add a root listing, cursor or metadata just to keep those facts. Continue discovery only for unresolved targets.",
+        );
+      if (
+        reads.has("windows") ||
+        reads.has("view") ||
+        (repeatedPage &&
+          (prior?.captured || this.#steps.some((step) => step.input === "list_windows")))
+      )
+        return notice(
+          "Use checked file facts from priorSteps. If only a view remains, call desktop_observe directly on the identified target without repeating a folder or metadata check. Only if both independent checks remain, request desktop_list_folder and desktop_observe together. Listing folders or windows cannot open a file. If complete, answer now.",
         );
     }
     if (emptyListing || repeatedPage) {
@@ -1238,6 +1297,7 @@ class StepHistory {
     fence: (value: unknown) => string,
     fits: (suffix: string) => boolean,
     matched?: PriorStep,
+    listed?: PriorStep,
   ) {
     if (!this.#steps.length) return "";
     // A once-visible label can subsequently collide with a typed edit or token.
@@ -1275,9 +1335,12 @@ class StepHistory {
       }
       return clean;
     };
-    const steps = this.#steps.map((step) =>
-      step === matched ? { ...scrub(step), soleFileNameMatchesVisibleTitle: true } : scrub(step),
-    );
+    const steps = this.#steps.map((step) => {
+      const row = scrub(step);
+      if (step === matched) return { ...row, soleFileNameMatchesVisibleTitle: true };
+      if (step === listed) return { ...row, soleFileNameMatchesListedTitle: true };
+      return row;
+    });
     const firstSelection = this.#firstSelection && scrub(this.#firstSelection);
     const verifiedInputs = [...this.#proofs.values()].toReversed().map(scrub);
     const titleRevisits = [...this.#titles]
@@ -1763,6 +1826,9 @@ export class ObservationRun {
                 this.fence,
                 fits,
                 matched?.step,
+                !correction && this.#steps.canPair
+                  ? this.#lookups?.listedFile(frames, this.#ids, this.#edits)
+                  : undefined,
               );
               latest.content += history;
               // Never displace evidence to fit an advisory. If the matching
@@ -1774,7 +1840,11 @@ export class ObservationRun {
                   frames,
                   this.#ids,
                   this.#edits,
-                  hasMatch,
+                  hasMatch
+                    ? "visible"
+                    : history.includes('"soleFileNameMatchesListedTitle":true')
+                      ? "listed"
+                      : undefined,
                   failure,
                 );
                 if (typeof check === "string") {
@@ -1869,7 +1939,7 @@ export class ObservationRun {
             const text =
               "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
               (this.#names.includes("desktop_list_folder")
-                ? " Check prerequisites first. If an item needed for this task is missing from the requested location, report the specific blocker immediately with [observed]. A complete check is enough. Never claim absence based on an incomplete or filtered result alone."
+                ? " Check prerequisites first. Batch independent reads with known targets. A complete check is enough. Report missing prerequisites at the checked location with [observed]. Never infer absence from an incomplete or filtered result alone."
                 : "") +
               (references?.length
                 ? "\nUse these earlier caller words only to resolve references.\n" +
@@ -2119,7 +2189,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|soleFileNameMatchesVisibleTitle|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
