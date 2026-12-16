@@ -44,6 +44,46 @@ function fixture() {
     },
   };
 }
+test.each([
+  "correct",
+  "ordinary",
+  "cancel",
+  "wrong turn",
+  "revoke",
+  "wrong counts",
+  "unverified",
+] as const)(
+  "a delivered file correction needs the adjacent receipt and a new Finder lookup (%s)",
+  (which) => {
+    const { access } = fixture();
+    access.set(owner, true);
+    const first = access.begin(owner, "first", "on")!;
+    const receipt = { operation: "move" as const, root: "root", folder: "folder", file: "file" };
+    first.fileScope!.reopen = () => {
+      throw new Error("old Finder pin reused");
+    };
+    first.fileScope!.verified = [receipt];
+    first.finish(which === "unverified" ? undefined : "verified-answer");
+    if (which === "revoke") {
+      access.set(owner, false);
+      access.set(owner, true);
+    }
+    if (which === "cancel") access.speech(owner, "cancel");
+    access.speech(owner, "start");
+    access.speech(owner, "replace", "second");
+    const count = { moves: which === "wrong counts" ? 2 : 1, renames: 0 };
+    const next =
+      which === "ordinary"
+        ? access.begin(owner, "next", "on")
+        : access.begin(owner, "next", "on", which === "wrong turn" ? "another" : "second", count);
+    if (which === "ordinary") expect(next?.fileScope).toEqual({});
+    else if (which === "correct") expect(next?.fileScope).toEqual({ correcting: [receipt] });
+    else expect(next).toBeUndefined();
+    next?.finish();
+    expect(access.begin(owner, "third", "on", "second", { moves: 1, renames: 0 })).toBeUndefined();
+  },
+);
+
 test("a fresh socket starts off and cannot inherit an old grant or a read", () => {
   const { access, states, active, interrupted } = fixture();
   expect(access.mode(owner)).toBe("read");

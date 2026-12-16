@@ -1465,7 +1465,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           else if (committed.type !== "TaskCancelled")
             pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
-          run.finish(pending ? "pending-answer" : undefined);
+          const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
+          run.finish(pending ? "pending-answer" : verified ? "verified-answer" : undefined);
         }
       }
       void deliverTerminalCallback(committed);
@@ -2144,7 +2145,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 callWeather,
                 foregroundTools.lookup,
               );
-            if (lookup && !tools?.tools.some((tool) => tool.name === desktopLookups[lookup].name)) {
+            // A correction of a completed file change has only file tools.
+            // Its independent Finder check replaces the window observation.
+            const requiredTool =
+              lookup === "desktop" &&
+              spokenDesktop?.run.id === claimed.commandId &&
+              spokenDesktop.run.fileScope?.correcting
+                ? "desktop_list_folder"
+                : lookup && desktopLookups[lookup].name;
+            if (lookup && !tools?.tools.some((tool) => tool.name === requiredTool)) {
               result = {
                 kind: "rejected",
                 commandId: claimed.commandId,
@@ -3122,9 +3131,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       id,
       mode,
       !readOnly && q.desktopReferences?.length ? turnId : undefined,
+      q.desktopPriorChange,
     );
     if (!run) {
-      deliver("I couldn't start a new desktop request.");
+      deliver(
+        q.desktopPriorChange
+          ? "I couldn't match that correction to the same file change. I didn't make another change."
+          : "I couldn't start a new desktop request.",
+      );
       return;
     }
     desktopTelemetry({ kind: "request", id, status: "start" });
@@ -3153,6 +3167,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       if (!slot.free) {
         answer("The previous task is still settling. I haven't started a new desktop action.");
+        run.finish();
+        return;
+      }
+      if (run.fileScope?.correcting && !files) {
+        answer(
+          "I couldn't verify the original Finder folder for that correction. I didn't make another change.",
+        );
         run.finish();
         return;
       }

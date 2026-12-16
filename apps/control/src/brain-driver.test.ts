@@ -2399,6 +2399,7 @@ describe("brain driver", () => {
     "fresh-status",
     "move-receipt",
     "move-held-final",
+    "move-delivered-final",
     "move-standby-uncertain",
     "move-speech-uncertain",
     "move-then-uncertain",
@@ -2424,7 +2425,9 @@ describe("brain driver", () => {
       const standby = scenario === "move-standby-uncertain";
       const pendingWarning = standby || scenario === "move-speech-uncertain";
       const heldFinal = scenario === "move-held-final" || pendingWarning;
-      const isReplacement = heldFinal || scenario === "replace" || scenario === "independent";
+      const delivered = scenario === "move-delivered-final";
+      const correctingFile = heldFinal || delivered;
+      const isReplacement = correctingFile || scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2492,7 +2495,9 @@ describe("brain driver", () => {
           dialogue.at(-1)?.text === "My favourite fruit is a peach."
             ? "none"
             : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
-              ? "desktop_followup"
+              ? delivered
+                ? "desktop_correction"
+                : "desktop_followup"
               : scenario === "read" || scenario === "no-window"
                 ? "visual"
                 : "desktop",
@@ -2507,9 +2512,9 @@ describe("brain driver", () => {
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
       const withFile =
-        heldFinal || scenario === "move-receipt" || scenario === "move-then-uncertain";
+        correctingFile || scenario === "move-receipt" || scenario === "move-then-uncertain";
       const liveCall = { voiceSessionId: "desktop-call", providerSessionId: "mac-live" };
-      const answer = heldFinal
+      const answer = correctingFile
         ? "I moved it to Ready."
         : scenario === "move-receipt"
           ? "No move needed. The file was already there."
@@ -2527,14 +2532,14 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
-        if (heldFinal && wire.length === 2) {
+        if (correctingFile && wire.length === 2) {
           // Joe starts correcting the destination while the final answer is in flight.
-          gateway.desktopSpeechStarted(liveCall);
+          if (heldFinal) gateway.desktopSpeechStarted(liveCall);
           fixture.end({});
           fixture.answer(() => "The move to Archive finished.");
           return;
         }
-        if (heldFinal && wire.length === 3) {
+        if (correctingFile && wire.length === 3) {
           fixture.end({
             toolCall: "desktop_move_file",
             toolArguments: JSON.stringify({
@@ -2613,6 +2618,15 @@ describe("brain driver", () => {
                         effect: "unknown",
                       };
                     }
+                    if (delivered)
+                      run.fileScope!.verified = [
+                        {
+                          operation: "move",
+                          root: "private-root",
+                          folder: "private-folder",
+                          file: "private-digest",
+                        },
+                      ];
                     return {
                       kind: "action",
                       action: "desktop_move_file",
@@ -2779,7 +2793,13 @@ describe("brain driver", () => {
             scenario !== "independent"
               ? "No, use Ready instead."
               : "Create a diagram with an arrow in the drawing window.";
-          if (heldFinal) {
+          if (delivered) {
+            await until(
+              () => disposed && sent.some((e) => e.includes("The move to Archive finished.")),
+              3500,
+            );
+            gateway.desktopSpeechStarted(liveCall);
+          } else if (heldFinal) {
             await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
             expect(sent.join("")).not.toContain("The move to Archive finished.");
             if (pendingWarning) {
@@ -2797,7 +2817,7 @@ describe("brain driver", () => {
             start_ms: 850,
             end_ms: 980,
           });
-          if (heldFinal && !standby) gateway.desktopSpeechEnded(liveCall);
+          if (correctingFile && !standby) gateway.desktopSpeechEnded(liveCall);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
           push!({
             type: "session.delegation.created",
@@ -2820,8 +2840,8 @@ describe("brain driver", () => {
             await until(() => sent.some((e) => e.includes(answer)), 5000);
             expect(fileScopes).toHaveLength(2);
             expect(fileScopes[0]).toBeDefined();
-            expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
-            expect(wire).toHaveLength(heldFinal ? 4 : 3);
+            expect(fileScopes[0] === fileScopes[1]).toBe(!delivered && scenario !== "independent");
+            expect(wire).toHaveLength(correctingFile ? 4 : 3);
             for (const step of wire.slice(-2)) {
               expect(step).toContain(correction);
               expect(step).toContain("Only the current request below authorizes work");
@@ -2833,13 +2853,19 @@ describe("brain driver", () => {
                   step.indexOf("Only the current request below authorizes work"),
                 );
                 expect(current.split(question)).toHaveLength(2);
-                if (!heldFinal) expect(step.split(question)).toHaveLength(2);
+                if (!correctingFile) expect(step.split(question)).toHaveLength(2);
               } else {
                 expect(step).not.toContain("priorCallerRequests");
                 expect(step).not.toContain(question);
               }
             }
-            if (heldFinal) {
+            if (delivered) {
+              expect(fileScopes[1]).toMatchObject({ correcting: [{ file: "private-digest" }] });
+              expect(fixture.requests[2]?.tools).toBe(desktopFileTools.length - 1);
+              expect(wire.join("")).not.toContain("private-digest");
+              expect(wire[2]).not.toContain(file.source);
+              expect(sent.filter((e) => e.includes(answer))).toHaveLength(1);
+            } else if (heldFinal) {
               expect(wire[2]).not.toContain(file.source);
               expect(sent.join("")).not.toContain("The move to Archive finished.");
               expect(wire[2]).toContain("The move to Archive finished.");
@@ -2969,7 +2995,9 @@ describe("brain driver", () => {
               : withFile
                 ? scenario === "move-then-uncertain"
                   ? ["desktop_move_file", "desktop_activate_window"]
-                  : Array(scenario === "move-held-final" ? 2 : 1).fill("desktop_move_file")
+                  : Array(scenario === "move-held-final" || delivered ? 2 : 1).fill(
+                      "desktop_move_file",
+                    )
                 : scenario === "cycle"
                   ? Array(3).fill("desktop_activate_window")
                   : isReplacement

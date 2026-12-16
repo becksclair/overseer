@@ -24,6 +24,7 @@ import {
   isDesktopFileRead,
   type DesktopFiles,
   type DesktopFilesResult,
+  type FileOutcome,
 } from "./desktop-files.ts";
 import { openDesktopRoot } from "./desktop-files-native.ts";
 
@@ -46,7 +47,7 @@ const identity = (path: string) => {
   return { dev: String(dev), ino: String(ino) };
 };
 
-function fixture() {
+function fixture(outcome?: FileOutcome) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-")));
   const root = join(base, "Work");
   const outside = join(base, "Elsewhere");
@@ -57,7 +58,7 @@ function fixture() {
   writeFileSync(join(root, "alpha.txt"), "synthetic-only");
   writeFileSync(join(root, "alpha-copy.txt"), "control");
   const expected = identity(root);
-  const service = createDesktopFiles(root, expected)!;
+  const service = createDesktopFiles(root, expected, outcome)!;
   const stop = new AbortController();
   let next = 0;
   const grant = (): Grant => ({
@@ -94,6 +95,63 @@ function handle(result: DesktopFilesResult, name: string) {
   if (!match) throw new Error("Missing test handle");
   return match.handle;
 }
+
+test
+  .if(process.platform === "darwin")
+  .each(["unchanged", "changed", "replaced", "renamed", "other root"])(
+  "a completed file correction can change only the same file in a freshly checked root (%s)",
+  async (event) => {
+    const outcome: FileOutcome = {};
+    using f = fixture(outcome);
+    const from = await f.invoke(list);
+    const source = handle(from, "alpha.txt");
+    const folder = handle(from, "Archive");
+    const result = await f.invoke(move, { source, folder });
+    expect(result).toMatchObject({ effect: "verified" });
+    f.service.dispose();
+    const receipt = JSON.stringify(outcome.verified);
+    expect(outcome.verified).toHaveLength(1);
+    for (const secret of [source, folder, "alpha", f.root, "Archive"])
+      expect(receipt).not.toContain(secret);
+    const file = join(f.root, "Archive", "alpha.txt");
+    const again = { correcting: outcome.verified };
+    if (event === "other root") {
+      expect(createDesktopFiles(f.outside, undefined, again)).toBeUndefined();
+      return;
+    }
+    if (event === "changed") writeFileSync(file, "different");
+    if (event === "replaced") {
+      renameSync(file, join(f.outside, "old.txt"));
+      writeFileSync(file, "synthetic-only");
+    }
+    if (event === "renamed") renameSync(file, join(f.root, "Archive", "new.txt"));
+    // Same name, same contents, different file at the original location.
+    writeFileSync(join(f.root, "alpha.txt"), "synthetic-only");
+    const fresh = createDesktopFiles(f.root, f.expected, again)!;
+    try {
+      const current = entries(await fresh.invoke(list, {}, f.grant()));
+      expect(current.entries.find((e) => e.name === "Archive")?.earlierDestination).toBe(true);
+      const ready = handle(current, "Ready");
+      const fake = handle(current, "alpha.txt");
+      expect(await fresh.invoke(move, { source: fake, folder: ready }, f.grant())).toMatchObject({
+        kind: "refused",
+        code: "StaleEntry",
+      });
+      const saved = entries(
+        await fresh.invoke(list, { folder: handle(current, "Archive") }, f.grant()),
+      );
+      const item = saved.entries[0]!;
+      expect(item.earlierChange === true).toBe(event === "unchanged");
+      expect(item.handle).not.toBe(source);
+      const change = await fresh.invoke(move, { source: item.handle, folder: ready }, f.grant());
+      expect(change.kind).toBe(event === "unchanged" ? "action" : "refused");
+      expect(existsSync(join(f.root, "Ready", item.name))).toBe(event === "unchanged");
+      expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+    } finally {
+      fresh.dispose();
+    }
+  },
+);
 
 test("the first file lookup needs no handle and never offers a placeholder capability", () => {
   const listing = desktopFileTools.find((tool) => tool.name === list)!;

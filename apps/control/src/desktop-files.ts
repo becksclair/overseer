@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import type { Live } from "./sky-desktop-native.ts";
@@ -13,7 +13,13 @@ import {
 
 export { desktopFileTools, isDesktopFileRead };
 
-type Entry = { handle: string; name: string; type: "file" | "folder" };
+type Entry = {
+  handle: string;
+  name: string;
+  type: "file" | "folder";
+  earlierDestination?: true;
+  earlierChange?: true;
+};
 type Target = { entry: Entry; identity: FileIdentity; relative: string; parent?: Target };
 type Cursor = {
   folder: Target;
@@ -158,8 +164,29 @@ function insertWindow(window: string[], name: string, limit: number): boolean {
   return false;
 }
 
-/** Remains set across a correction if the kernel call has no conclusive readback. */
-export type FileOutcome = { unconfirmed?: boolean };
+// Host-only evidence for a correction after a completed operation. These
+// fingerprints cannot locate or open anything. Never retain a path or handle.
+type FileReceipt = {
+  operation: "move" | "rename";
+  root: string;
+  folder: string;
+  file: string;
+};
+export type FileOutcome = {
+  /** Remains set until a dispatched kernel call has a conclusive readback. */
+  unconfirmed?: boolean;
+  verified?: FileReceipt[];
+  correcting?: readonly FileReceipt[];
+};
+
+function fingerprint(entry: FileIdentity) {
+  const { type, dev, ino, birth, name, changed, modified, size } = entry;
+  const hash = createHash("sha256").update(`${type}:${dev}:${ino}:${birth}:${name}`);
+  // Sibling changes update the directory's timestamps, but a modified
+  // document is no longer the same checked version.
+  if (type === "file") hash.update(`\0${changed}:${modified}:${size}`);
+  return hash.digest("hex");
+}
 
 /** One host-selected, physical Finder directory per live Computer Use run. */
 export function createDesktopFiles(
@@ -175,12 +202,15 @@ export function createDesktopFiles(
     if (
       directory &&
       pinned?.type === "folder" &&
+      (!outcome.correcting ||
+        (outcome.correcting.length > 0 &&
+          outcome.correcting.every((r) => r.root === fingerprint(pinned)))) &&
       (!expected ||
         (String(pinned.dev) === expected.dev &&
           String(pinned.ino) === expected.ino &&
           (expected.birth === undefined || String(pinned.birth) === expected.birth)))
     )
-      return service(directory, pinned, outcome, downloads);
+      return service(directory, pinned, outcome, outcome.correcting ? undefined : downloads);
   } catch {
     // Unsupported host, inaccessible folder or missing native primitive. No path diagnostics.
   }
@@ -259,7 +289,18 @@ function service(
     if (superseded && superseded.parent === parent && superseded.identity.type === "file") {
       drop(superseded);
     }
-    const entry = Object.freeze({ handle: randomUUID(), name: identity.name, type: identity.type });
+    const entry: Entry = { handle: randomUUID(), name: identity.name, type: identity.type };
+    if (outcome.correcting) {
+      const digest = fingerprint(identity);
+      if (identity.type === "folder") {
+        if (outcome.correcting.some((r) => r.folder === digest)) entry.earlierDestination = true;
+      } else if (parent) {
+        const folder = fingerprint(parent.identity);
+        if (outcome.correcting.some((r) => r.folder === folder && r.file === digest))
+          entry.earlierChange = true;
+      }
+    }
+    Object.freeze(entry);
     const target: Target = {
       entry,
       identity,
@@ -728,6 +769,9 @@ function service(
     if (attempts.has(attemptKey)) return refused("DuplicateAction");
     const source = handles.get(call.args.source);
     if (!source?.parent || source.identity.type !== "file") return refused("StaleEntry");
+    // The usual pre-rename refresh below checks this immutable identity
+    // again. A new copy in the original folder is not eligible.
+    if (outcome.correcting && !source.entry.earlierChange) return refused("StaleEntry");
     const target = call.args.folder === undefined ? source.parent : handles.get(call.args.folder);
     if (!target || target.identity.type !== "folder") return refused("StaleEntry");
     const name = call.name === "desktop_rename_file" ? call.args.new_name : source.identity.name;
@@ -807,6 +851,12 @@ function service(
           touchChain(target);
           focusFolder(target);
           outcome.unconfirmed = false;
+          (outcome.verified ??= []).push({
+            operation: call.name === "desktop_move_file" ? "move" : "rename",
+            root: fingerprint(pinned),
+            folder: fingerprint(target.identity),
+            file: fingerprint(after),
+          });
           return {
             kind: "action",
             action: call.name,

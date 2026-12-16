@@ -18,8 +18,9 @@ type Connection = {
   speechEpoch: number;
   hold?: ReturnType<typeof Promise.withResolvers<void>>;
   pendingScope?: FinderScope;
+  checked?: FinderScope["correcting"];
   run?: DesktopRun;
-  replacement?: { turnId: string; scope: FinderScope };
+  replacement?: { turnId: string; scope?: FinderScope; checked?: FinderScope["correcting"] };
 };
 export type DesktopRun = {
   id: string;
@@ -31,7 +32,7 @@ export type DesktopRun = {
   dispatchable: () => boolean;
   speechEpoch: () => number;
   preview: () => DesktopPreviewWindow | undefined;
-  finish: (delivery?: "pending-answer") => void;
+  finish: (delivery?: "pending-answer" | "verified-answer") => void;
   cancel: () => void;
 };
 
@@ -88,6 +89,7 @@ export class DesktopAccess {
 
   #revoke(c: Connection) {
     c.enabled = false;
+    c.checked = undefined;
     c.replacement = undefined;
     c.pendingScope = undefined;
     this.options.preview.stop();
@@ -140,7 +142,9 @@ export class DesktopAccess {
     if (phase === "replace" && turnId && c.hold && this.mode(owner) === "on") {
       const scope = c.run?.fileScope ?? c.pendingScope;
       if (scope) c.replacement = { turnId, scope };
+      else if (c.checked) c.replacement = { turnId, checked: c.checked };
     }
+    if (phase !== "resume") c.checked = undefined;
     c.pendingScope = undefined;
     if (phase !== "resume") c.run?.cancel();
     else if (c.hold) c.speechEpoch++;
@@ -159,17 +163,31 @@ export class DesktopAccess {
     id: string,
     mode: DesktopMode,
     dependentTurn?: string,
+    priorChange?: { moves: number; renames: number },
   ): DesktopRun | undefined {
     const c = this.#connection;
     if (!c || c.run || c.hold || this.mode(owner) !== mode) return;
-    const previous = c.replacement;
+    const previous = c.replacement?.turnId === dependentTurn ? c.replacement : undefined;
     c.replacement = undefined;
     c.pendingScope = undefined;
+    c.checked = undefined;
     let fileScope: FinderScope | undefined;
-    if (mode === "on") {
+    if (priorChange) {
+      // A completed correction can restrict an independently pinned folder.
+      // It cannot reopen a prior grant or inherit the browser's inputs.
+      const checked = previous?.checked;
+      if (
+        mode !== "on" ||
+        !checked?.length ||
+        checked.filter((r) => r.operation === "move").length !== priorChange.moves ||
+        checked.filter((r) => r.operation === "rename").length !== priorChange.renames
+      )
+        return;
+      fileScope = { correcting: checked };
+    } else if (mode === "on") {
       if (dependentTurn === undefined) fileScope = {};
       else {
-        fileScope = previous?.turnId === dependentTurn ? previous.scope : {};
+        fileScope = previous?.scope ?? {};
         // A superseded request might not have reached its first Finder lookup.
         // Leave native tools unavailable when there is no pinned origin.
         fileScope.reopen ??= null;
@@ -177,8 +195,18 @@ export class DesktopAccess {
     }
     const abort = new AbortController();
     const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
-    const finish = (delivery?: "pending-answer") => {
+    // A held request may have already verified changes before this turn.
+    // Only the effects of the new turn belong to its own final receipt.
+    const previousChanges = fileScope?.verified?.length ?? 0;
+    const finish: DesktopRun["finish"] = (delivery) => {
       if (c.run !== run) return;
+      if (
+        delivery === "verified-answer" &&
+        fileScope?.verified?.length &&
+        !fileScope.unconfirmed &&
+        current()
+      )
+        c.checked = fileScope.verified.slice(previousChanges);
       if (delivery === "pending-answer" && fileScope && current()) {
         // Only speech already holding this answer can carry the pinned folder.
         // Standby can also delay a warning. A correction that wakes the call
