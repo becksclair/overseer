@@ -461,6 +461,14 @@ describe("a request the caller makes before it is given", () => {
     expect(call.receipts.finished).toBeTrue();
   });
 
+  test("is not given again when its file name is read aloud", () => {
+    const heard = aloud(move).replaceAll(" dot txt in", " dot text in");
+    expect(heard).not.toBe(aloud(move));
+    const call = play(early(heard));
+    expect(call.prompts.map(({ label }) => label)).not.toContain("move");
+    expect(call.line("move")).toMatchObject({ attempt: 0, complete: true });
+  });
+
   test.each(["Should I move launch-brief.txt to Archive?", "In the Workshop-Eval folder."])(
     "does not include %p, so the line is still given",
     (text) => expect(play(early(text)).line("move")).toMatchObject({ attempt: 1 }),

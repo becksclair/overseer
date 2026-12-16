@@ -109,6 +109,7 @@ const words = (text: string) =>
     .replaceAll(/[^\p{L}\p{N}]+/gu, " ")
     .replaceAll(/\b(?:dot text\b|txt(?=in\b))/gu, "txt ")
     .replaceAll(/\b(?:dot|dash|hyphen) /gu, "")
+    .replaceAll(/ +/gu, " ")
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
 
