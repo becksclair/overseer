@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sampleValidExcalidrawScene } from "./desktop-fixture-drawing.test.ts";
 import {
   assertGuest,
   cueListener,
@@ -413,7 +414,7 @@ test("outcomes come from the files, not from what was said", () => {
     writeFileSync(inDirectory("flow.excalidraw"), JSON.stringify({ type: "excalidraw", elements }));
   drawing([{ type: "text", text: "Intake" }]);
   expect(seen()[1]).toBeFalse();
-  drawing([{ text: "Intake" }, { text: "Ship" }]);
+  writeFileSync(inDirectory("flow.excalidraw"), JSON.stringify(sampleValidExcalidrawScene()));
   expect(seen()[1]).toBeTrue();
 
   const png = Buffer.from("89504e470d0a1a0a", "hex");
@@ -431,6 +432,124 @@ test("outcomes come from the files, not from what was said", () => {
   expect(() => parseFixture('{"scene":{},"moved":[{"from":"a","to":"b"}],"created":[]}')).toThrow(
     "absolute",
   );
+});
+
+describe("a drawing with named labels", () => {
+  type Scene = ReturnType<typeof sampleValidExcalidrawScene>;
+  let staged = 0;
+  /** Stages a fresh fixture, saves the changed sample scene and returns what readiness says of it. */
+  const ready = (
+    change: (scene: Scene) => void,
+    spec: object = {},
+    savedAs = "flow.excalidraw",
+  ) => {
+    const folder = inDirectory(`drawing-${(staged += 1)}`);
+    mkdirSync(folder);
+    const path = join(folder, "flow.excalidraw");
+    const created = [{ path, type: "excalidraw", contains: ["Intake", "Ship"], ...spec }];
+    const [outcome] = outcomeChecks(
+      parseFixture(JSON.stringify({ scene: spoken, moved: [], created })),
+    );
+    const scene = sampleValidExcalidrawScene();
+    change(scene);
+    writeFileSync(join(folder, savedAs), JSON.stringify(scene));
+    expect(outcome!.name).toBe("created.0");
+    return outcome!.check();
+  };
+  const label = (left: string, right: string) => (scene: Scene) => {
+    scene.elements[1]!.text = left;
+    scene.elements[3]!.text = right;
+  };
+  const arrow = (change: Partial<Scene["elements"][number]>) => (scene: Scene) =>
+    Object.assign(scene.elements[4]!, change);
+
+  test("is ready in any capitalization unless the fixture asks for the exact one", () => {
+    expect(ready(label("Intake", "Ship"))).toBeTrue();
+    expect(ready(label("intake", "ship"))).toBeTrue();
+    expect(ready(label("INTAKE", "Ship"))).toBeTrue();
+    expect(ready(label("intake", "ship"), { exactCase: false })).toBeTrue();
+
+    expect(ready(label("Intake", "Ship"), { exactCase: true })).toBeTrue();
+    expect(ready(label("intake", "ship"), { exactCase: true })).toBeFalse();
+    expect(ready(label("Intake", "ship"), { exactCase: true })).toBeFalse();
+  });
+
+  test("is not ready with partial, wrong or misplaced labels", () => {
+    expect(ready(label("reintake", "shipping"))).toBeFalse();
+    expect(ready(label("Intake box", "Ship"))).toBeFalse();
+    expect(ready(label("Intake", "Shop"))).toBeFalse();
+    // The right words, but as a caption away from the boxes or in a field nobody sees.
+    expect(
+      ready((scene) => {
+        label("Inbox", "Outbox")(scene);
+        scene.elements.push(
+          { ...scene.elements[1]!, id: "t3", text: "Intake", y: 500 },
+          { ...scene.elements[3]!, id: "t4", text: "Ship", y: 500 },
+        );
+      }),
+    ).toBeFalse();
+    expect(
+      ready((scene) => {
+        label("Inbox", "Outbox")(scene);
+        scene.appState.name = "Intake to Ship";
+      }),
+    ).toBeFalse();
+    expect(ready(label("Ship", "Intake"))).toBeFalse();
+    expect(ready((scene) => (scene.elements[3]!.x = 95))).toBeFalse();
+  });
+
+  test("is not ready without one arrow from the left box to the right box", () => {
+    expect(ready((scene) => scene.elements.pop())).toBeFalse();
+    expect(ready(arrow({ type: "line" }))).toBeFalse();
+    expect(ready(arrow({ startArrowhead: "arrow", endArrowhead: null }))).toBeFalse();
+    expect(ready(arrow({ y: 500 }))).toBeFalse();
+    expect(ready(arrow({ isDeleted: true }))).toBeFalse();
+  });
+
+  test("is ready only under the exact filename", () => {
+    expect(ready(() => {}, {}, "flow (1).excalidraw")).toBeFalse();
+    expect(ready(() => {}, {}, "flow.excalidraw.json")).toBeFalse();
+  });
+});
+
+const exactCase = (spec: object) => {
+  const created = [{ path: "/flow", ...spec }];
+  return parseFixture(JSON.stringify({ scene: spoken, moved: [], created })).created[0]!.exactCase;
+};
+
+test("only an editable drawing can ask for exact label capitalization", () => {
+  expect(exactCase({ type: "excalidraw" })).toBeFalse();
+  expect(exactCase({ type: "excalidraw", exactCase: true })).toBeTrue();
+  expect(() => exactCase({ type: "excalidraw", exactCase: "yes" })).toThrow("exactCase");
+  // A picture's labels are pixels here, so the demand could not be met.
+  expect(() => exactCase({ type: "png", exactCase: true })).toThrow("exactCase");
+});
+
+test("exports without named labels and other formats keep their own checks", () => {
+  const folder = inDirectory("other-formats");
+  mkdirSync(folder);
+  const [plain, svg] = [join(folder, "plain.excalidraw"), join(folder, "flow.svg")];
+  const checks = outcomeChecks(
+    parseFixture(
+      JSON.stringify({
+        scene: spoken,
+        moved: [],
+        created: [
+          { path: plain, type: "excalidraw" },
+          { path: svg, type: "svg", contains: ["Intake"] },
+        ],
+      }),
+    ),
+  );
+  const seen = () => checks.map(({ check }) => check());
+  const save = (elements: unknown[], text: string) => {
+    writeFileSync(plain, JSON.stringify({ type: "excalidraw", elements }));
+    writeFileSync(svg, `<svg><text>${text}</text></svg>\n`);
+  };
+  save([{ type: "ellipse", isDeleted: true }], "intake");
+  expect(seen()).toEqual([false, false]);
+  save([{ type: "ellipse" }], "Intake");
+  expect(seen()).toEqual([true, true]);
 });
 
 const finish = (pieces: Array<Drained | null>, callEndedAt?: number) => {
