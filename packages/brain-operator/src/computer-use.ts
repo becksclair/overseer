@@ -822,6 +822,7 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
           "focus",
           "activate",
           "select",
+          "select_text",
           "expand",
           "collapse",
           "toggle",

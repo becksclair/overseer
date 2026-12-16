@@ -825,6 +825,7 @@ export function bindDesktop(
       }
       fileReport = "effect";
       verifiedFile = true;
+      options.blockedInput?.();
       options.verifiedChange?.(result.proof.kind);
       repetition.reset();
       if (source) refusedChanges.delete(source);
@@ -1359,7 +1360,7 @@ const desktopScope =
 const desktopAnswer =
   "Answer the requested question briefly. Include specific blockers. Omit unrelated screen details, links, images and internal IDs.";
 const correctionInstructions =
-  "The previous file change was verified. Correct its name or destination using the same file, even if the caller mentions the original source. List the current root and check the folder marked earlierDestination. Only a file marked earlierChange is the same checked file. If you cannot identify it, report the blocker with [observed].";
+  "Correct the verified file even if the caller names its original source. List the current root and check earlierDestination. Only earlierChange identifies that file. If absent, report the blocker with [observed]. To change both name and destination, use desktop_rename_file with folder in one call.";
 const readInstructions = [
   desktopScope,
   "Observe one window once. Read any remaining elements with desktop_inspect_elements on that observation and answer from what you can verify.",

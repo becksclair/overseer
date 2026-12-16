@@ -1466,7 +1466,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
           const verified = committed.type === "TaskCompleted" && hostLabel === "verified";
-          run.finish(pending ? "pending-answer" : verified ? "verified-answer" : undefined);
+          run.finish({ verified, pending });
         }
       }
       void deliverTerminalCallback(committed);
@@ -3157,7 +3157,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const sent = answer(
           "I couldn't verify the earlier file change. I stopped before making another change.",
         );
-        run.finish(sent ? undefined : "pending-answer");
+        run.finish({ pending: !sent });
         return;
       }
       // Resolve the folder before the first tool call. Neither a voice read nor

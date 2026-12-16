@@ -63,7 +63,7 @@ test.each([
       throw new Error("old Finder pin reused");
     };
     first.fileScope!.verified = [receipt];
-    first.finish(which === "unverified" ? undefined : "verified-answer");
+    first.finish({ verified: which !== "unverified" });
     if (which === "revoke") {
       access.set(owner, false);
       access.set(owner, true);
@@ -81,6 +81,34 @@ test.each([
     else expect(next).toBeUndefined();
     next?.finish();
     expect(access.begin(owner, "third", "on", "second", { moves: 1, renames: 0 })).toBeUndefined();
+  },
+);
+
+test.each(["resume", "standby", "replace", "cancel", "uncertain", "revoke", "unverified"] as const)(
+  "a checked change can outlast delayed delivery without passing on a Finder grant (%s)",
+  (event) => {
+    const { access } = fixture();
+    access.set(owner, true);
+    const first = access.begin(owner, "first", "on")!;
+    const receipt = { operation: "rename" as const, root: "root", folder: "folder", file: "file" };
+    first.fileScope!.verified = [receipt];
+    if (event === "uncertain") first.fileScope!.unconfirmed = true;
+    if (event !== "standby") access.speech(owner, "start", "speech");
+    first.finish({ verified: event !== "unverified", pending: true });
+    if (event === "revoke") {
+      access.set(owner, false);
+      access.set(owner, true);
+    } else if (event !== "standby" && event !== "replace") {
+      access.speech(owner, event === "cancel" ? "cancel" : "resume", "speech");
+    }
+    if (event !== "replace") access.speech(owner, "start", "next");
+    access.speech(owner, "replace", "next");
+    const next = access.begin(owner, "correction", "on", "next", { moves: 0, renames: 1 });
+    if (event === "resume" || event === "standby") {
+      expect(next?.fileScope).toEqual({ correcting: [receipt] });
+      expect(next?.fileScope).not.toBe(first.fileScope);
+    } else expect(next).toBeUndefined();
+    next?.finish();
   },
 );
 
@@ -148,7 +176,7 @@ test.each([
     const first = access.begin(owner, "initial", "on")!;
     first.fileScope!.unconfirmed = true;
     if (event !== "late speech") access.speech(owner, "start", "speech");
-    first.finish(event === "delivered" ? undefined : "pending-answer");
+    first.finish({ pending: event !== "delivered" });
     expect(first.current()).toBe(false);
     if (event === "resume" || event === "cancel") access.speech(owner, event, "speech");
     if (event === "revoke") {
@@ -181,7 +209,7 @@ test.each([
   const first = access.begin(owner, "first", "on")!;
   first.fileScope!.reopen = () => undefined;
   first.fileScope!.unconfirmed = true;
-  first.finish(event === "delivered" ? undefined : "pending-answer");
+  first.finish({ pending: event !== "delivered" });
   if (event === "hangup") access.endCall(owner.sessionId, owner.connectionEpoch);
   if (event === "revoke") {
     access.set(owner, false);
@@ -207,7 +235,7 @@ test("standby alone never carries the Finder pin, even when a correction wakes t
   access.set(owner, true);
   const first = access.begin(owner, "first", "on")!;
   first.fileScope!.reopen = () => undefined;
-  first.finish("pending-answer");
+  first.finish({ pending: true });
   access.speech(owner, "start");
   access.speech(owner, "replace", "reply");
   const next = access.begin(owner, "next", "on", "reply")!;

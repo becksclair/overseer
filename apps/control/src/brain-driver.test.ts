@@ -2403,6 +2403,7 @@ describe("brain driver", () => {
     "move-receipt",
     "move-held-final",
     "move-delivered-final",
+    "move-resumed-final",
     "blocked-drag",
     "move-standby-uncertain",
     "move-speech-uncertain",
@@ -2429,7 +2430,8 @@ describe("brain driver", () => {
       const standby = scenario === "move-standby-uncertain";
       const pendingWarning = standby || scenario === "move-speech-uncertain";
       const heldFinal = scenario === "move-held-final" || pendingWarning;
-      const delivered = scenario === "move-delivered-final";
+      const resumed = scenario === "move-resumed-final";
+      const delivered = scenario === "move-delivered-final" || resumed;
       const correctingFile = heldFinal || delivered;
       const isReplacement = correctingFile || scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
@@ -2541,6 +2543,7 @@ describe("brain driver", () => {
         if (correctingFile && wire.length === 2) {
           // Joe starts correcting the destination while the final answer is in flight.
           if (heldFinal) gateway.desktopSpeechStarted(liveCall);
+          if (resumed) push!({ type: "session.paused" });
           fixture.end({});
           fixture.answer(() => "The move to Archive finished.");
           return;
@@ -2833,6 +2836,11 @@ describe("brain driver", () => {
               ? "No, use Ready instead."
               : "Create a diagram with an arrow in the drawing window.";
           if (delivered) {
+            if (resumed) {
+              await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+              expect(sent.join("")).not.toContain("The move to Archive finished.");
+              push!({ type: "session.resumed" });
+            }
             await until(
               () => disposed && sent.some((e) => e.includes("The move to Archive finished.")),
               3500,

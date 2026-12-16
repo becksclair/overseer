@@ -32,7 +32,7 @@ export type DesktopRun = {
   dispatchable: () => boolean;
   speechEpoch: () => number;
   preview: () => DesktopPreviewWindow | undefined;
-  finish: (delivery?: "pending-answer" | "verified-answer") => void;
+  finish: (answer?: { verified?: boolean; pending?: boolean }) => void;
   cancel: () => void;
 };
 
@@ -198,16 +198,13 @@ export class DesktopAccess {
     // A held request may have already verified changes before this turn.
     // Only the effects of the new turn belong to its own final receipt.
     const previousChanges = fileScope?.verified?.length ?? 0;
-    const finish: DesktopRun["finish"] = (delivery) => {
+    const finish: DesktopRun["finish"] = (answer) => {
       if (c.run !== run) return;
-      if (
-        delivery === "verified-answer" &&
-        fileScope?.verified?.length &&
-        !fileScope.unconfirmed &&
-        current()
-      )
+      // Speech and standby can delay delivery of an already checked change.
+      // Preserve its receipt separately from the scope of any current hold.
+      if (answer?.verified && fileScope?.verified?.length && !fileScope.unconfirmed && current())
         c.checked = fileScope.verified.slice(previousChanges);
-      if (delivery === "pending-answer" && fileScope && current()) {
+      if (answer?.pending && fileScope && current()) {
         // Only speech already holding this answer can carry the pinned folder.
         // Standby can also delay a warning. A correction that wakes the call
         // must still stop both drivers, without acquiring any file authority.

@@ -4053,6 +4053,22 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("desktop remembers a text selection without the selected value or offsets", async () => {
+    const view = observedView("Editor");
+    const { history } = await actionSequence([
+      [
+        "element",
+        { operation: "select_text", element: 453105, offset: 81236, length: 1 },
+        { ...view, effect: "changed" },
+      ],
+      ["observe", {}, view],
+    ]);
+    expect(history[2]).toMatchObject([
+      { input: "element", effect: "changed", operation: "select_text" },
+    ]);
+    expect(JSON.stringify(history)).not.toMatch(/453105|81236|offset|length/iu);
+  });
+
   test("desktop keeps refusals, evidence gaps and quiet input even without usable labels", async () => {
     const view = observedView("Dialog");
     const { history } = await actionSequence([

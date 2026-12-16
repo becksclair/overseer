@@ -54,6 +54,7 @@ function fixture(
   const next: SkyDesktopResult[] = [];
   const scopes: string[] = [];
   const receipts: string[] = [];
+  const blockers: (string | undefined)[] = [];
   const hooks: { step?: (step: string) => void } = {};
   const events: string[] = [],
     notices: string[] = [],
@@ -109,6 +110,7 @@ function fixture(
       },
       reportScope: (scope) => scopes.push(scope),
       verifiedChange: (kind) => receipts.push(kind),
+      blockedInput: (input) => blockers.push(input),
       onStep: (step) => hooks.step?.(step),
       stopped: (text) => notices.push(text),
     },
@@ -126,7 +128,20 @@ function fixture(
       }),
     );
   }
-  return { events, notices, status, binding, access, batch, run, next, scopes, receipts, hooks };
+  return {
+    events,
+    notices,
+    status,
+    binding,
+    access,
+    batch,
+    run,
+    next,
+    scopes,
+    receipts,
+    blockers,
+    hooks,
+  };
 }
 
 function directory() {
@@ -336,6 +351,25 @@ test.skipIf(process.platform !== "darwin")(
     expect(rechecked).toHaveProperty("repeatedPage", true);
     expect(entry(rechecked, "changed.txt")).toBe(entry(changed, "changed.txt"));
     expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a verified file move retires an earlier drag refusal while a simple read keeps it",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    p.next.push({ kind: "refused", code: "ActionRequiresPhysicalInput", reason: "Drag refused." });
+    await p.batch([
+      "desktop_drag",
+      { observation: "before", from_x: 5, from_y: 5, to_x: 35, to_y: 42 },
+    ]);
+    const [root] = await p.batch([list, {}]);
+    const [current] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    expect(p.blockers).toEqual(["drag"]);
+    await p.batch([move, { source: entry(current, "sample.txt"), folder: entry(root, "Ready") }]);
+    expect(p.receipts).toEqual(["file_moved"]);
+    expect(p.blockers).toStrictEqual(["drag", undefined]);
   },
 );
 

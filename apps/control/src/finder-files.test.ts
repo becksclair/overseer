@@ -270,7 +270,7 @@ mac(
     if (old.kind !== "entries") throw new Error("Missing root");
     const handle = old.entries[0]!.handle;
     access.speech(caller, "start", "speech");
-    original.finish("pending-answer");
+    original.finish({ pending: true });
     expect(original.signal.aborted).toBe(true);
     expect(await files!.invoke("desktop_list_folder", {}, grantFor(original))).toMatchObject({
       kind: "cancelled",
