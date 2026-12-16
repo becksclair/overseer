@@ -625,7 +625,13 @@ func finderSelectedFile(_ window: AXUIElement) -> URL? {
         remaining -= 1
         let role = axAttribute(node, kAXRoleAttribute) as? String
         let subrole = axAttribute(node, kAXSubroleAttribute) as? String
-        if subrole == "AXSourceList" { return true }
+        // Finder's List view can expose the selected sidebar shortcut as a
+        // plain outline, without an AXSourceList subrole. Never discard an
+        // unknown selected row in the file list to make a selection unique.
+        if subrole == "AXSourceList" ||
+            (role == kAXOutlineRole && axAttribute(node, kAXDescriptionAttribute) as? String == "sidebar") {
+            return true
+        }
         if subrole == kAXSearchFieldSubrole {
             return (axAttribute(node, kAXValueAttribute) as? String ?? "").isEmpty
         }
