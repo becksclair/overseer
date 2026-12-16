@@ -19,7 +19,7 @@ import { startCompletionsFixture } from "@overseer/brain-operator/testing/comple
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
-import type { SkyDesktopResult } from "./sky-desktop.ts";
+import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -40,7 +40,12 @@ const find = "desktop_find_entries";
 const windows = "desktop_list_windows";
 const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
 
-function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
+function fixture(
+  mode: "on" | "read" = "on",
+  service?: DesktopFiles,
+  onlyRead = false,
+  context?: { fileContext: NonNullable<SkyDesktop["fileContext"]>; allowed?: boolean },
+) {
   const next: SkyDesktopResult[] = [];
   const scopes: string[] = [];
   const receipts: string[] = [];
@@ -71,8 +76,10 @@ function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = 
   const binding = bindDesktop(
     {
       tools: skyDesktopTools,
-      invoke: async (name) => {
+      ...context,
+      invoke: async (name, _args, live) => {
         events.push(name);
+        if (context?.allowed !== undefined) live.input?.onInputCheck?.(context.allowed);
         return next.shift() ?? { kind: "windows", windows: [], omitted: 0 };
       },
       isLatest: (id) => id === held,
@@ -130,6 +137,82 @@ function directory() {
 }
 
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+
+test.skipIf(process.platform !== "darwin")(
+  "only delivered browser inputs followed by current Finder proof can claim an exported file",
+  async () => {
+    const { path } = directory();
+    const download = path("Inbox", "sample.png");
+    const originHash = "c".repeat(64);
+    const origins = new Map<string, number>();
+    let checks = 0;
+    const files = createDesktopFiles(
+      path("Ready"),
+      undefined,
+      {},
+      {
+        origins,
+        async read(windowId) {
+          expect(windowId).toBe(52);
+          checks++;
+          const parent = statSync(path("Inbox"), { bigint: true });
+          const info = statSync(download, { bigint: true });
+          return {
+            path: path("Inbox"),
+            dev: String(parent.dev),
+            ino: String(parent.ino),
+            name: "sample.png",
+            fileDev: String(info.dev),
+            fileIno: String(info.ino),
+            quarantinedAt: Number(info.birthtimeNs / 1_000_000_000n),
+            originHash,
+          };
+        },
+      },
+    )!;
+    cleanup.push(() => files.dispose());
+    const context = {
+      allowed: true,
+      fileContext(id: string) {
+        if (id === "browser") return { kind: "safari" as const, originHash };
+        if (id === "finder") return { kind: "finder" as const, windowId: 52, name: "sample.png" };
+      },
+    };
+    const p = fixture("on", files, false, context);
+    const claim: [string, object] = ["desktop_claim_revealed_file", { observation: "finder" }];
+    const click: [string, object] = ["desktop_click", { observation: "browser", x: 30, y: 31 }];
+    const done = {
+      kind: "action",
+      action: "desktop_click",
+      completed: true,
+      effect: "changed",
+    } as const;
+    p.next.push({ kind: "refused", code: "SnapshotStale", reason: "Check again." });
+    await p.batch(click);
+    p.next.push({ ...done, completed: false, effect: "unknown" });
+    await p.batch(click);
+    context.allowed = false;
+    p.next.push(done);
+    await p.batch(click);
+    expect(origins.size).toBe(0);
+    expect((await p.batch(claim))[0]).toMatchObject({ code: "DownloadUnavailable" });
+    expect(checks).toBe(0);
+    context.allowed = true;
+    p.next.push(done);
+    await p.batch(click);
+    expect(origins.has(originHash)).toBe(true);
+    writeFileSync(download, "synthetic");
+    const [revealed] = await p.batch(claim);
+    expect(revealed).toMatchObject({
+      kind: "metadata",
+      entry: { name: "sample.png", type: "file" },
+    });
+    expect(checks).toBe(2);
+    expect(JSON.stringify(revealed)).not.toContain(originHash);
+    expect(JSON.stringify(revealed)).not.toContain(path("Inbox"));
+    expect(p.receipts).toHaveLength(0);
+  },
+);
 function entry(result: unknown, name: string) {
   const found = (result as Listings).entries.find((x) => x.name === name);
   if (!found) throw new Error("Missing synthetic entry");

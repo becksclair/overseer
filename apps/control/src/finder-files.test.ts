@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DesktopAccess } from "./desktop-access.ts";
-import { openFinderFiles } from "./finder-files.ts";
+import { openFinderFiles, type FinderScope } from "./finder-files.ts";
 
 const roots: string[] = [];
 
@@ -79,6 +79,92 @@ const caller = {
   threadGeneration: 1,
   contextEpoch: 2,
 };
+
+mac(
+  "the Finder helper sees the observed window and deny rules, never a path from the model",
+  async () => {
+    const { env, identity, run, script, owner } = folder();
+    const external = folder();
+    const name = "Unnamed.excalidraw";
+    const leaf = join(external.identity.path, name);
+    const fileScope: FinderScope = {};
+    const initial = await openFinderFiles(env, { ...run, fileScope }, script);
+    expect(initial).toBeDefined();
+    initial!.recordBrowserInput!("c".repeat(64), Date.now() - 1);
+    writeFileSync(leaf, "synthetic");
+    const before = statSync(leaf, { bigint: true });
+    const proof = {
+      ...external.identity,
+      name,
+      fileDev: String(before.dev),
+      fileIno: String(before.ino),
+      quarantinedAt: Number(before.birthtimeNs / 1_000_000_000n),
+      originHash: "c".repeat(64),
+    };
+    function selected(answer: object) {
+      writeFileSync(
+        script,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'test "$#" = 7',
+          'test "$1" = finder-selection && test "$2" = --window-id && test "$3" = 88',
+          'test "$4" = --denied-bundles && test "$5" = com.example',
+          'test "$6" = --denied-titles && test "$7" = Confidential',
+          'test -z "${PRIVATE_CONTEXT:-}" || exit 3',
+          "printf '%s' '" + JSON.stringify(answer) + "'",
+        ].join("\n"),
+      );
+    }
+    selected(proof);
+    const claim = "desktop_claim_revealed_file";
+    const args = { observation: "view" };
+    const grant = (signal: AbortSignal) => ({
+      ...grantFor({ ...run, signal, current: () => true, speechEpoch: () => 0 }),
+      selection: () => ({ windowId: 88, name }),
+    });
+    const metadata = await initial!.invoke(claim, args, grant(run.signal));
+    if (metadata.kind !== "metadata") throw Error("missing selected file");
+    expect(metadata.entry.name).toBe(name);
+    expect(JSON.stringify(metadata)).not.toContain(external.identity.path);
+    for (const answer of [
+      { ...proof, extra: true },
+      { ...proof, originHash: undefined },
+      { status: "unavailable" },
+    ]) {
+      selected(answer);
+      expect(await initial!.invoke(claim, args, grant(run.signal))).toMatchObject({
+        code: "DownloadUnavailable",
+      });
+    }
+    selected(proof);
+    owner.abort();
+    const corrected = { ...run, signal: new AbortController().signal, fileScope };
+    const replacement = await openFinderFiles(env, corrected, script);
+    const next = grant(corrected.signal);
+    try {
+      const updated = await replacement!.invoke(claim, args, next);
+      if (updated.kind !== "metadata") throw Error("missing selection after replacement");
+      expect(updated.root?.name).toBe(identity.path.split("/").at(-1)!);
+      expect(updated.entry.handle).not.toBe(metadata.entry.handle);
+      expect(
+        await replacement!.invoke("desktop_entry_metadata", { entry: metadata.entry.handle }, next),
+      ).toMatchObject({ code: "StaleEntry" });
+    } finally {
+      replacement?.dispose();
+    }
+
+    const fresh = folder();
+    const unrelated = await openFinderFiles(fresh.env, fresh.run, fresh.script);
+    try {
+      expect(await unrelated!.invoke(claim, args, grant(fresh.run.signal))).toMatchObject({
+        code: "DownloadUnavailable",
+      });
+    } finally {
+      unrelated?.dispose();
+    }
+  },
+);
 
 function task() {
   const access = new DesktopAccess({

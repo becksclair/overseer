@@ -264,6 +264,83 @@ const box = (y: number, x = 10, width = 100, height = 10) => ({
 
 const offscreen = { bounds: { x: 0, y: 500, width: 9, height: 9, space: "stream_pixels" } };
 
+test("only the current Finder view can identify a single visible selected file", async () => {
+  service.windows[0]!.app_id = "com.apple.finder";
+  const file = element(0, "text", "ax_role=AXTextField", {
+    value: "Report.png",
+    state_flags: ["ax", "selected"],
+  });
+  service.elements = [file];
+  const first = await observe();
+  expect(desktop.fileContext?.(first.id, 0)).toEqual({
+    kind: "finder",
+    windowId: 7,
+    name: "Report.png",
+  });
+  expect(desktop.fileContext?.(first.id, 1)).toBeUndefined();
+  for (const other of [
+    [file, { ...file, element_index: 1, value: "second.png" }],
+    [{ ...file, state_flags: ["selected", "password"] }],
+    [{ ...file, state_flags: ["selected", "hidden"] }],
+    [{ ...file, state_flags: ["selected", "offscreen"] }],
+    [{ ...file, text: { content_suppressed: true } }],
+    [{ ...file, ...offscreen }],
+    [{ ...file, state_flags: [] }],
+  ]) {
+    service.elements = other;
+    expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+  }
+  expect(desktop.fileContext?.(first.id, 0)).toBeUndefined();
+  service.elements = [file];
+  service.windows[0]!.app_id = "com.example.Finder";
+  desktop.invalidate?.();
+  expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+});
+
+test("only Safari's visible HTTPS address can supply the private browser origin", async () => {
+  service.windows[0]!.app_id = "com.apple.Safari";
+  const chrome = [element(0, "window", ""), element(1, "tool_bar", "", { parent_index: 0 })];
+  const field = element(2, "text", "Smart Search field in a private window", {
+    parent_index: 1,
+    value: "https://Example.org:443/doc?q=private",
+  });
+  service.elements = [...chrome, field];
+  const result = await observe();
+  expect(desktop.fileContext?.(result.id, 0)).toEqual({
+    kind: "safari",
+    originHash: createHash("sha256").update("https://example.org").digest("hex"),
+  });
+  expect(desktop.fileContext?.(result.id, 1)).toBeUndefined();
+  for (const elements of [
+    [field, { ...field, element_index: 3 }],
+    [{ ...field, parent_index: 0 }],
+    [{ ...field, parent_index: 4 }],
+    [{ ...field, parent_index: 2 }],
+    [
+      element(2, "document", "", { parent_index: 1 }),
+      { ...field, element_index: 3, parent_index: 2 },
+    ],
+    [
+      element(2, "document", "", { parent_index: 0 }),
+      element(3, "tool_bar", "", { parent_index: 2 }),
+      { ...field, element_index: 4, parent_index: 3 },
+    ],
+    [{ ...field, value: "http://example.org" }],
+    [{ ...field, value: "https://other@example.org" }],
+    [{ ...field, state_flags: ["password"] }],
+    [{ ...field, text: { truncated: true } }],
+    [{ ...field, name: "Address" }],
+    [{ ...field, ...offscreen }],
+  ]) {
+    service.elements = [...chrome, ...elements];
+    expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+  }
+  service.elements = [...chrome, field];
+  service.windows[0]!.app_id = "com.example.Safari";
+  desktop.invalidate?.();
+  expect(desktop.fileContext?.((await observe()).id, 0)).toBeUndefined();
+});
+
 const entry = (index: number, extra: Json = {}) =>
   element(index, "list_item", `Entry ${index} ${"x".repeat(24)}`, {
     semantic_actions: ["focus", "activate", "select"],

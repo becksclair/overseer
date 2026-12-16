@@ -128,6 +128,7 @@ test("all file tools require strict raw arguments and opaque handles", () => {
     list,
     find,
     metadata,
+    "desktop_claim_revealed_file",
   ]);
   for (const tool of desktopFileTools) {
     expect(tool.validateRawArguments).toBe(true);

@@ -143,10 +143,13 @@ function darwin() {
           else closeSync(fd);
         }
       },
-      rename(from: string, to: string) {
-        // Both pathnames are rooted here, even if a previously listed subfolder moves.
+      // Only a second desktop root can use this descriptor. Never a path or a model handle.
+      sourceDescriptor: () => root,
+      rename(from: string, to: string, source?: { sourceDescriptor(): number }) {
+        // The destination is always beneath the original anchor. A browser export
+        // can contribute a single source under its independently opened directory.
         const result = symbols.renameatx_np(
-          root,
+          source ? source.sourceDescriptor() : root,
           cString(from),
           root,
           cString(to),

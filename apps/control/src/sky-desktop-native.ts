@@ -180,6 +180,7 @@ const reportedCopy = z.object({ image: z.object({ filename: z.string() }) });
 
 const elementSchema = z.object({
   element_index: z.int().min(0),
+  parent_index: z.int().min(0).nullish(),
   role: z.string(),
   name: z.string().nullish(),
   description: z.string().nullish(),

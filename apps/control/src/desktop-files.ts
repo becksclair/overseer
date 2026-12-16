@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { setImmediate } from "node:timers/promises";
+import { extname } from "node:path";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import type { Live } from "./sky-desktop-native.ts";
 import { openDesktopRoot, type DesktopRoot, type FileIdentity } from "./desktop-files-native.ts";
 import {
   desktopFileTools,
   isDesktopFileRead,
   parseDesktopFileCall,
+  visibleName,
   type DesktopFileCall,
 } from "./desktop-files-tools.ts";
 
@@ -20,7 +22,31 @@ type Cursor = {
   priorOmitted: number;
 };
 type Action = Extract<DesktopFileCall, { args: { source: string } }>;
-type Grant = Required<Live> & { toolCallId: string };
+type Grant = Required<Live> & {
+  toolCallId: string;
+  selection?(observation: string): { windowId: number; name: string } | undefined;
+};
+
+/** Private response from the signed Finder helper. No paths, IDs or hashes go on the wire. */
+export type RevealedFile = {
+  path: string;
+  dev: string;
+  ino: string;
+  name: string;
+  fileDev: string;
+  fileIno: string;
+  quarantinedAt: number;
+  originHash: string;
+};
+export type DownloadAccess = {
+  origins: Map<string, number>;
+  read(windowId: number, signal: AbortSignal): Promise<RevealedFile | undefined>;
+};
+type KnownFolders = {
+  knownFolders?: (Entry & { parent: string })[];
+  knownFoldersOmitted?: number;
+};
+type KnownSource = Entry & ({ parent: string } | { download: true });
 
 const PAGE_SIZE = 64;
 const WINDOW_SIZE = 128;
@@ -35,27 +61,31 @@ export const desktopFileRefusals = {
   DuplicateAction: "This action was already attempted. Check the current listing.",
   SpeechChanged: "Speech interrupted this step. Reconsider the request before continuing.",
   FileUnavailable: "The Mac could not complete this file request.",
+  DownloadUnavailable:
+    "I could not match this selection to a new export. Use Show in Finder on one file saved by Safari during this request and observe that window. Do not download again just to verify delivery.",
   FileLimit: "This request reached the limit for folder discovery.",
   UncertainChange: "A previous change could not be verified. Do not retry it.",
 };
 type Code = keyof typeof desktopFileRefusals;
 export type DesktopFilesResult =
-  | {
+  | (KnownFolders & {
       kind: "entries";
       root: Entry;
       folder: string;
       /** Name of the folder just checked. This label is not a handle or a path. */
       folderName: string;
       entries: Entry[];
-      knownFolders?: (Entry & { parent: string })[];
-      knownFoldersOmitted?: number;
-      knownSource?: Entry & { parent: string };
+      knownSource?: KnownSource;
       truncated: boolean;
       cursor?: string;
       omitted?: number;
       complete: boolean;
-    }
-  | { kind: "metadata"; entry: Entry & { sizeBytes?: number; modifiedMs: number } }
+    })
+  | (KnownFolders & {
+      kind: "metadata";
+      root?: Entry;
+      entry: Entry & { sizeBytes?: number; modifiedMs: number };
+    })
   | {
       kind: "action";
       action: Action["name"];
@@ -78,6 +108,7 @@ export type DesktopFiles = {
   readonly tools: typeof desktopFileTools;
   /** Host-only bookkeeping. Never accepted as a handle or sent to the model. */
   sourceKey(handle: string): string | undefined;
+  recordBrowserInput?(originHash: string, atMs: number): void;
   invoke(name: string, args: unknown, grant: Grant): Promise<DesktopFilesResult>;
   dispose(): void;
 };
@@ -135,6 +166,7 @@ export function createDesktopFiles(
   root: string,
   expected?: { dev: string; ino: string; birth?: string },
   outcome: FileOutcome = {},
+  downloads?: DownloadAccess,
 ): DesktopFiles | undefined {
   let directory: DesktopRoot | undefined;
   try {
@@ -148,14 +180,19 @@ export function createDesktopFiles(
           String(pinned.ino) === expected.ino &&
           (expected.birth === undefined || String(pinned.birth) === expected.birth)))
     )
-      return service(directory, pinned, outcome);
+      return service(directory, pinned, outcome, downloads);
   } catch {
     // Unsupported host, inaccessible folder or missing native primitive. No path diagnostics.
   }
   directory?.close();
 }
 
-function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutcome): DesktopFiles {
+function service(
+  directory: DesktopRoot,
+  pinned: FileIdentity,
+  outcome: FileOutcome,
+  downloads?: DownloadAccess,
+): DesktopFiles {
   const ended = new AbortController();
   const handles = new Map<string, Target>();
   const byIdentity = new Map<string, Target>();
@@ -163,6 +200,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
   const cursors = new Map<string, Cursor>();
   const attempts = new Set<string>();
   let lastCheckedFile: Target | undefined;
+  // Never register this parent in handles. Only a source file can leave this anchor.
+  let outside: { parent: Target; directory: DesktopRoot } | undefined;
   let written = Promise.resolve();
   let idle = written;
 
@@ -291,9 +330,15 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
 
   // Reopen every parent, including the host anchor. String-prefix and realpath checks
   // would accept a replacement directory or follow a link at the time of use.
+  function anchor(target: Target) {
+    return outside && (target === outside.parent || target.parent === outside.parent)
+      ? outside.directory
+      : directory;
+  }
+
   function refresh(target: Target): FileIdentity | undefined {
     if (target.parent && !refresh(target.parent)) return;
-    const now = directory.inspect(target.relative);
+    const now = anchor(target).inspect(target.relative);
     if (now && now !== "absent" && matches(now, target.identity)) return now;
   }
 
@@ -432,9 +477,53 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
       }
     }
 
+    const previous = await knownFolders(folder, issuedTargets, dispatchable, live);
+    if ("kind" in previous) return previous;
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+
+    let knownSource: KnownSource | undefined;
+    if (lastCheckedFile) {
+      const candidate = lastCheckedFile;
+      if (
+        candidate.parent &&
+        handles.get(candidate.entry.handle) === candidate &&
+        refresh(candidate)
+      ) {
+        if (!issuedTargets.includes(candidate)) {
+          knownSource =
+            candidate.parent === outside?.parent
+              ? { ...candidate.entry, download: true }
+              : { ...candidate.entry, parent: candidate.parent.entry.handle };
+        }
+      } else {
+        lastCheckedFile = undefined;
+      }
+    }
+
+    return {
+      kind: "entries",
+      ...previous,
+      ...(knownSource && { knownSource }),
+      root: root.entry,
+      folder: folder.entry.handle,
+      folderName: folder.entry.name,
+      entries,
+      truncated,
+      ...(nextCursor && { cursor: nextCursor }),
+      ...(totalOmitted > 0 && { omitted: totalOmitted }),
+      complete,
+    };
+  }
+
+  async function knownFolders(
+    folder: Target,
+    issuedTargets: Target[],
+    dispatchable: () => boolean,
+    live: () => boolean,
+  ): Promise<KnownFolders | ReturnType<typeof cancelled> | ReturnType<typeof refused>> {
     // Reissue up to one page of freshly revalidated prior folder references, ordered by utility:
     // direct ancestors, explicitly used/searched folders (MRU), then remaining live folders (MRU).
-    const currentHandles = new Set(entries.map((entry) => entry.handle));
+    const currentHandles = new Set(issuedTargets.map((t) => t.entry.handle));
     const currentRelatives = new Set(issuedTargets.map((target) => target.relative));
     const latestByRelative = new Map<string, Target>();
     for (const target of handles.values()) {
@@ -500,35 +589,131 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
       }
     }
 
-    let knownSource: (Entry & { parent: string }) | undefined;
-    if (lastCheckedFile) {
-      const candidate = lastCheckedFile;
-      if (
-        candidate.parent &&
-        handles.get(candidate.entry.handle) === candidate &&
-        refresh(candidate)
-      ) {
-        if (!currentHandles.has(candidate.entry.handle)) {
-          knownSource = { ...candidate.entry, parent: candidate.parent.entry.handle };
-        }
-      } else {
-        lastCheckedFile = undefined;
-      }
-    }
-
     return {
-      kind: "entries",
       ...(known.length > 0 && { knownFolders: known }),
       ...(knownFoldersOmitted > 0 && { knownFoldersOmitted }),
-      ...(knownSource && { knownSource }),
+    };
+  }
+
+  function downloadParent(proof: RevealedFile) {
+    if (!outside) {
+      const source = openDesktopRoot(proof.path);
+      if (!source) return;
+      try {
+        const identity = source.pinned();
+        if (
+          !identity ||
+          identity.type !== "folder" ||
+          identity.dev !== pinned.dev ||
+          sameObject(identity, pinned) ||
+          String(identity.dev) !== proof.dev ||
+          String(identity.ino) !== proof.ino
+        )
+          return;
+        const entry: Entry = { type: "folder", name: identity.name, handle: randomUUID() };
+        outside = { parent: { entry, relative: "", identity }, directory: source };
+      } finally {
+        if (!outside) source.close();
+      }
+    }
+    const identity = refresh(outside.parent);
+    if (identity && String(identity.dev) === proof.dev && String(identity.ino) === proof.ino)
+      return outside;
+  }
+
+  async function claim(
+    observation: string,
+    grant: Grant,
+    dispatchable: () => boolean,
+    live: () => boolean,
+  ): Promise<DesktopFilesResult> {
+    const unavailable = () => refused("DownloadUnavailable");
+    const selected = grant.selection?.(observation);
+    if (!downloads || !selected || !downloads.origins.size || !refresh(root)) return unavailable();
+    const unchanged = () => {
+      const current = grant.selection?.(observation);
+      return current?.windowId === selected.windowId && current.name === selected.name;
+    };
+    const { windowId, name } = selected;
+    const proof = await downloads.read(windowId, grant.signal);
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+    if (
+      !proof ||
+      !unchanged() ||
+      !visibleName(proof.name) ||
+      proof.name.normalize("NFC") !== name.normalize("NFC") ||
+      !/\.(?:png|jpe?g|webp|gif|pdf|excalidraw|json|txt|csv|md|docx|xlsx|pptx|odt|ods|odp)$/iu.test(
+        name,
+      )
+    )
+      return unavailable();
+    const start = downloads.origins.get(proof.originHash);
+    if (
+      start === undefined ||
+      proof.quarantinedAt < Math.floor(start / 1000) ||
+      proof.quarantinedAt > Math.floor(Date.now() / 1000)
+    )
+      return unavailable();
+    const from = downloadParent(proof);
+    const file = from?.directory.inspect(proof.name);
+    if (
+      !from ||
+      !file ||
+      file === "absent" ||
+      file.type !== "file" ||
+      file.size === 0n ||
+      file.name.normalize("NFC") !== proof.name.normalize("NFC") ||
+      String(file.dev) !== proof.fileDev ||
+      String(file.ino) !== proof.fileIno ||
+      file.birth < BigInt(start) * 1_000_000n ||
+      file.birth / 1_000_000n > BigInt(Date.now())
+    )
+      return unavailable();
+
+    // A file can appear before Safari finishes writing. Require a second
+    // independent selection and unchanged inode, size and timestamps.
+    await setTimeout(100, undefined, { signal: grant.signal });
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+    if (!unchanged()) return unavailable();
+    const folders = await knownFolders(root, [], dispatchable, live);
+    if ("kind" in folders) return folders;
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+    const again = await downloads.read(windowId, grant.signal);
+    if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+    if (
+      !again ||
+      !unchanged() ||
+      !refresh(root) ||
+      again.path !== proof.path ||
+      again.name !== proof.name ||
+      again.dev !== proof.dev ||
+      again.ino !== proof.ino ||
+      again.fileDev !== proof.fileDev ||
+      again.fileIno !== proof.fileIno ||
+      again.quarantinedAt !== proof.quarantinedAt ||
+      again.originHash !== proof.originHash ||
+      !refresh(from.parent)
+    )
+      return unavailable();
+    const after = from.directory.inspect(file.name);
+    if (!after || after === "absent" || !matches(file, after)) return unavailable();
+    const keep = new Set([root.entry.handle]);
+    for (const folder of folders.knownFolders ?? []) {
+      const target = handles.get(folder.handle);
+      if (target) protectChain(target, keep);
+    }
+    if (!lookup(file, from.parent) && !evict(1, keep)) return refused("FileLimit");
+    const target = issue(file, from.parent);
+    lastCheckedFile = target;
+    return {
+      kind: "metadata",
+      entry: {
+        ...target.entry,
+        modifiedMs: Number(file.modified / 1_000_000n),
+        sizeBytes: Number(file.size),
+      },
       root: root.entry,
-      folder: folder.entry.handle,
-      folderName: folder.entry.name,
-      entries,
-      truncated,
-      ...(nextCursor && { cursor: nextCursor }),
-      ...(totalOmitted > 0 && { omitted: totalOmitted }),
-      complete,
+      ...folders,
     };
   }
 
@@ -546,6 +731,12 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
     const target = call.args.folder === undefined ? source.parent : handles.get(call.args.folder);
     if (!target || target.identity.type !== "folder") return refused("StaleEntry");
     const name = call.name === "desktop_rename_file" ? call.args.new_name : source.identity.name;
+    if (
+      source.parent === outside?.parent &&
+      (!call.args.folder ||
+        extname(name).toLowerCase() !== extname(source.identity.name).toLowerCase())
+    )
+      return refused("InvalidArguments");
     const destination = child(target, name);
 
     if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
@@ -564,7 +755,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
     let completed = false;
     try {
       outcome.unconfirmed = true;
-      const error = directory.rename(source.relative, destination);
+      const error = directory.rename(source.relative, destination, anchor(source));
       if (error === 17 || error === 18) {
         // EEXIST or EXDEV. The kernel refused the change. Never copy as fallback.
         outcome.unconfirmed = false;
@@ -608,7 +799,7 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
           after.name.normalize("NFC") === name.normalize("NFC") &&
           after.size === before.size &&
           after.modified === before.modified &&
-          directory.inspect(source.relative) === "absent" &&
+          anchor(source).inspect(source.relative) === "absent" &&
           refresh(source.parent) &&
           refresh(target) &&
           live()
@@ -663,6 +854,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
       if (call.name === "desktop_move_file" || call.name === "desktop_rename_file")
         return await change(call, grant, dispatchable, live);
       if (!dispatchable()) return refused("SpeechChanged");
+      if (call.name === "desktop_claim_revealed_file")
+        return await claim(call.args.observation, grant, dispatchable, live);
       if (call.name === "desktop_entry_metadata") {
         const target = handles.get(call.args.entry);
         const info = target && refresh(target);
@@ -711,7 +904,20 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
   }
 
   return {
-    tools: desktopFileTools,
+    tools: downloads
+      ? desktopFileTools
+      : desktopFileTools.filter((t) => t.name !== "desktop_claim_revealed_file"),
+    recordBrowserInput(originHash, atMs) {
+      if (
+        downloads &&
+        !ended.signal.aborted &&
+        Number.isSafeInteger(atMs) &&
+        atMs > 0 &&
+        /^[0-9a-f]{64}$/u.test(originHash) &&
+        !downloads.origins.has(originHash)
+      )
+        downloads.origins.set(originHash, atMs);
+    },
     sourceKey(handle) {
       // Match the native readback's sameObject test across a metadata refresh.
       // A replacement in the same path must not settle the earlier refusal.
@@ -745,6 +951,8 @@ function service(directory: DesktopRoot, pinned: FileIdentity, outcome: FileOutc
       byIdentity.clear();
       cursors.clear();
       attempts.clear();
+      outside?.directory.close();
+      outside = undefined;
       directory.close();
     },
   };

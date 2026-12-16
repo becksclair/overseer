@@ -43,6 +43,13 @@ const schemas = {
     cursor,
   }),
   desktop_entry_metadata: z.strictObject({ entry: handle }),
+  desktop_claim_revealed_file: z.strictObject({
+    observation: z
+      .string()
+      .min(1)
+      .max(64)
+      .describe("Latest Finder observation with one new download selected."),
+  }),
   desktop_move_file: z.strictObject({
     source,
     folder: handle.describe("Destination folder handle."),
@@ -70,6 +77,8 @@ const descriptions: Record<Tool, string> = {
     'Find visible entries by part of a name in one folder, ignoring case. Use folder "root" to search the original Finder folder. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match when complete is false or omitted is set. If knownFoldersOmitted is set, recover unshown prior folders with a targeted desktop_find_entries call. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization.',
   desktop_entry_metadata:
     "Check one listed file or folder by its exact handle. Returns metadata only.",
+  desktop_claim_revealed_file:
+    "For a file you just saved from Safari, choose Show in Finder in the Downloads list and observe Finder. Claim that one selected export by observation. The returned file handle can be moved into the original folder tree with desktop_move_file or desktop_rename_file. Check its actual name and keep the extension. Never export again to check an existing download.",
   desktop_move_file:
     "Move a listed file without changing its name or replacing another entry. Use its existing name even if the spoken words differ in spelling, punctuation or case. A verified file_moved result already checks the same file at the named destination and its absence at the source. Report the result when that completes the request. Never repeat an uncertain move.",
   desktop_rename_file:
@@ -87,6 +96,7 @@ export function isDesktopFileRead(name: string) {
   return (
     name === "desktop_list_folder" ||
     name === "desktop_find_entries" ||
+    name === "desktop_claim_revealed_file" ||
     name === "desktop_entry_metadata"
   );
 }

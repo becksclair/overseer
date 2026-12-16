@@ -21,6 +21,7 @@ const fileNotice = {
   DuplicateAction: "I already tried that file change and didn't repeat it.",
   SpeechChanged: "I paused the file change when you spoke.",
   FileUnavailable: "I couldn't complete that file operation on your Mac.",
+  DownloadUnavailable: "I couldn't verify the selected download.",
   FileLimit: "I couldn't check the whole folder.",
   UncertainChange: "I couldn't verify the previous file change and didn't try it again.",
 } satisfies Record<Extract<DesktopFilesResult, { kind: "refused" }>["code"], string>;
@@ -773,6 +774,8 @@ export function bindDesktop(
               tool.description,
               reading ? readInstructions : desktopInstructions,
               files && fileInstructions,
+              files?.tools.some((entry) => entry.name === "desktop_claim_revealed_file") &&
+                exportInstructions,
             ]
               .filter(Boolean)
               .join(" "),
@@ -934,6 +937,7 @@ export function bindDesktop(
     const start = performance.now();
     if (name === OBSERVE) observed = true;
     if (kind === "action" && typeof handle === "string") group?.spent.add(handle);
+    let checkedAt: number | undefined;
     const live: Required<Live> = {
       signal,
       isCurrent: current,
@@ -941,18 +945,27 @@ export function bindDesktop(
         ready,
         dispatchable: run.dispatchable,
         speechEpoch: run.speechEpoch,
-        onInputCheck: (allowed) =>
+        onInputCheck: (allowed) => {
+          if (allowed) checkedAt ??= Date.now();
           desktopTelemetry({
             kind: "input_check",
             id,
             stepId,
             operation,
             status: allowed ? "ok" : "cancelled",
-          }),
+          });
+        },
       },
     };
     if (service) {
-      const result = await service.invoke(name, args, { ...live, toolCallId: stepId });
+      const result = await service.invoke(name, args, {
+        ...live,
+        toolCallId: stepId,
+        selection(observation) {
+          const context = native.fileContext?.(observation, run.speechEpoch());
+          return context?.kind === "finder" ? context : undefined;
+        },
+      });
       return fileResponse(
         result,
         args,
@@ -964,7 +977,20 @@ export function bindDesktop(
         group,
       );
     }
+    const browser =
+      files && typeof handle === "string" && canSave(name, args)
+        ? native.fileContext?.(handle, run.speechEpoch())
+        : undefined;
     const result = await native.invoke(name, args, live);
+    if (
+      browser?.kind === "safari" &&
+      checkedAt !== undefined &&
+      result.kind === "action" &&
+      result.completed &&
+      !signal.aborted &&
+      current()
+    )
+      files?.recordBrowserInput?.(browser.originHash, checkedAt);
     if (result.kind === "action") fileReport = undefined;
     // Reserve the read while the native capture is pending. A refusal with
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
@@ -983,6 +1009,17 @@ export function bindDesktop(
       filtered,
     );
   }
+}
+
+function canSave(name: string, args: unknown) {
+  const { key, operation } = args as { key?: unknown; operation?: unknown };
+  return (
+    name === "desktop_click" ||
+    (name === "desktop_element" && (operation === "activate" || operation === "perform")) ||
+    (name === "desktop_press_key" &&
+      typeof key === "string" &&
+      /^(?:return|enter|space|(?:cmd|command)\+(?:shift\+)?s)$/iu.test(key))
+  );
 }
 
 // A service refusal can explain an incomplete task, never prove the model's answer.
@@ -1029,6 +1066,9 @@ const readInstructions = [
 
 const fileInstructions =
   "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Match spoken spelling to the listed files. Ask if more than one file fits. Use desktop_move_file to keep the original filename. Use desktop_rename_file only for an explicitly requested name change. Do not click or copy first.";
+
+const exportInstructions =
+  "For a whole drawing, deselect objects before export. Check the preview includes the whole drawing. Save the editable document to disk separately from exporting an image. Use the app's command palette if a menu fails. Safari can assign different names. After each save, reveal the actual download, claim it and deliver it to the requested folder. To verify a reopen, use Open in a blank document of the same editor. Use the file chooser sidebar and visible folders to select the delivered editable file. Check its contents and editing controls.";
 
 export const desktopInstructions = [
   desktopScope,

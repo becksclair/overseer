@@ -141,6 +141,14 @@ export type SkyDesktop = {
   ): Promise<SkyDesktopResult>;
   /** Does the current handle match? Undefined checks that the service holds no snapshot. */
   isLatest(observationId: string | undefined): boolean;
+  /** Host only. A hint for a separate, live Finder check, never a file grant. */
+  fileContext?(
+    id: string,
+    epoch: number,
+  ):
+    | { kind: "finder"; windowId: number; name: string }
+    | { kind: "safari"; originHash: string }
+    | undefined;
   /** Another native driver may have changed Finder. */
   invalidate?: () => void;
   /** Withdraws running input and forgets the window. Later calls are cancelled. */
@@ -686,6 +694,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       return result;
     },
     isLatest: (id) => latest?.id === id,
+    fileContext: (id, epoch) =>
+      latest?.id === id && latest.speechEpoch === epoch ? fileContext(latest) : undefined,
     invalidate: () => {
       refusedGesture = undefined;
       keep(undefined);
@@ -985,6 +995,55 @@ function face(element: SkyElement) {
 function valueOf({ value, text, numeric_value, state_flags }: SkyElement) {
   if (text?.content_suppressed || state_flags.includes("password")) return;
   return text?.content ?? value ?? numeric_value?.current.toString();
+}
+
+/** Never take the browser origin from a page control with a matching label. */
+function inBrowserToolbar(field: SkyElement, elements: SkyElement[]) {
+  let toolbar = false;
+  let node = field;
+  while (node.parent_index != null) {
+    // The snapshot is in tree order. A bad or cyclic link breaks the proof.
+    if (node.parent_index >= node.element_index) return false;
+    node = elements[node.parent_index]!;
+    if (node.role === "document") return false;
+    if (node.role === "tool_bar") toolbar = true;
+  }
+  return toolbar && node.role === "window";
+}
+
+function fileContext({
+  window,
+  shot,
+}: Observed): ReturnType<NonNullable<SkyDesktop["fileContext"]>> {
+  if (window.hidden || !window.focused) return;
+  const finder = window.appId === "com.apple.finder";
+  if (!finder && window.appId !== "com.apple.Safari") return;
+  const [field, other] = shot.elements.filter(
+    (e) =>
+      e.role === "text" &&
+      (finder
+        ? e.state_flags.includes("selected")
+        : [e.name, e.description].some(
+            (label) => label && /^smart search field(?: in a private window)?$/iu.test(label),
+          )),
+  );
+  if (
+    !field ||
+    other ||
+    !visibleCenter(field, shot) ||
+    field.state_flags.includes("hidden") ||
+    field.text?.truncated
+  )
+    return;
+  const value = valueOf(field);
+  if (!value) return;
+  if (finder) return { kind: "finder", windowId: window.windowId, name: value };
+  if (!inBrowserToolbar(field, shot.elements)) return;
+  // Never save a URL. The matching quarantine record is read directly from the
+  // selected file, and includes the origins of both the blob and its creator.
+  const url = URL.parse(value);
+  if (!url || url.protocol !== "https:" || url.username || url.password) return;
+  return { kind: "safari", originHash: createHash("sha256").update(url.origin).digest("hex") };
 }
 
 /** The state each element operation must leave behind. */
