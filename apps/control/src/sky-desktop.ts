@@ -1351,7 +1351,7 @@ function canCheck({ window, shot }: Observed) {
     shot.capabilities.has("mac.press") &&
     window.focused &&
     !window.hidden &&
-    !shot.elements.some(({ role }) => role !== "window" && layers.has(role))
+    !shot.elements.some(({ role }) => role !== "window" && layerRoles.has(role))
   );
 }
 
@@ -1501,13 +1501,13 @@ function hasTwin(target: SkyElement, { elements }: Observed["shot"]) {
   );
 }
 
-const layers = new Set(["window", "dialog", "popover", "menu"]);
+const layerRoles = new Set(["window", "dialog", "popover", "menu"]);
 const textFields = new Set(["text", "combo_box"]);
 
 /** Whether another element says what a control would act on, or could be in its way. */
 function givesMeaning(item: SkyElement, target: SkyElement, shot: Observed["shot"]) {
   if (item === target) return false;
-  if (layers.has(item.role)) return true;
+  if (layerRoles.has(item.role)) return true;
   const { state_flags, semantic_actions } = item;
   if (state_flags.some((flag) => flag === "selected" || flag.startsWith("toggle_"))) return true;
   if (textFields.has(item.role) && semantic_actions.includes("set_value")) return true;

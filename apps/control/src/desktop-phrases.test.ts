@@ -115,6 +115,7 @@ function fakeMac() {
       return { kind: "confirmed", codes: [] };
     },
     accessibility: () => Promise.reject(new Error("Unexpected control input")),
+    sequence: () => Promise.reject(new Error("Unexpected sequence")),
     activate: () => Promise.reject(new Error("Unexpected activation")),
     launch: () => Promise.reject(new Error("Unexpected launch")),
   };
