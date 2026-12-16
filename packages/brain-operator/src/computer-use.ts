@@ -44,6 +44,7 @@ type Frame = Call & {
   image?: string;
   data?: unknown;
   fileStep?: FileStep & { captured: false };
+  enteredSaveName?: string;
   read?: string;
 };
 type Slot = { call: Call; stub: Record<string, unknown>; frame?: Frame; started?: boolean };
@@ -378,6 +379,12 @@ function editDigest(value: string) {
 const fileSuffix =
   /\.(?:png|jpe?g|gif|webp|svg|pdf|txt|csv|docx?|xlsx?|pptx?|md|rtf|excalidraw|drawio|swift|jsx?|tsx?|cpp|h|c|rb|go|kt)$/iu;
 
+function maskEdit(edits: Set<string>, value: string) {
+  edits.add(editDigest(value));
+  // Finder can hide the extension.
+  if (fileSuffix.test(value)) edits.add(editDigest(value.slice(0, value.lastIndexOf("."))));
+}
+
 function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
   if (
     typeof value !== "string" ||
@@ -388,6 +395,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
     /\d{5}|[a-z0-9_-]{24}|pass(?:word|phrase|code)|secret|bearer|token|api[ _-]?key|credential|ignore|instruction|untrusted_data/iu.test(
       value,
     ) ||
+    SECRET_TOKEN.test(value) ||
     edits.has(editDigest(value)) ||
     (value.includes(".") && edits.has(editDigest(value.slice(0, value.indexOf(".")))))
   )
@@ -397,6 +405,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
 }
 
 type FileStep = {
+  listedFiles?: string[];
   requestedFiles?: string[];
   checkedFileName?: string;
   input: string;
@@ -444,6 +453,7 @@ function fileResult(
   ids: Set<string>,
   edits: Set<string>,
   request?: string,
+  fileEdits = edits,
 ): { step: FileStep; evidence?: string } | undefined {
   const { name, arguments: args } = original;
   const input = name.slice("desktop_".length);
@@ -457,7 +467,7 @@ function fileResult(
   const row = data as Record<string, unknown>;
   if (row.kind === "refused") return { step: { input, effect: refusalEffect(row.code) } };
   const fileName = (value: string) =>
-    fileSuffix.test(value) ? displayName(value, ids, edits) : undefined;
+    fileSuffix.test(value) ? displayName(value, ids, fileEdits) : undefined;
   if (listing) {
     const { entries, truncated, omitted, omittedCount } = row;
     if (
@@ -477,7 +487,13 @@ function fileResult(
     const step: FileStep = {
       input,
       entryCount: entries.length,
-      folderName: displayName(row.folderName, ids, edits),
+      folderName: displayName(
+        row.folderName,
+        ids,
+        request && typeof row.folderName === "string" && namesLabel(request, row.folderName)
+          ? fileEdits
+          : edits,
+      ),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
       complete: typeof row.complete === "boolean" ? row.complete : undefined,
       continued: typeof args.cursor === "string" || undefined,
@@ -578,8 +594,8 @@ function fileResult(
       effect: "verified",
       proofKind,
       fileName: fileName(proof.name),
-      sourceFolderName: relocated ? displayName(proof.sourceFolderName, ids, edits) : undefined,
-      folderName: relocated ? displayName(proof.folderName, ids, edits) : undefined,
+      sourceFolderName: relocated ? displayName(proof.sourceFolderName, ids, fileEdits) : undefined,
+      folderName: displayName(proof.folderName, ids, fileEdits),
     },
   };
 }
@@ -754,6 +770,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
   Readback & {
     captured: boolean;
     control?: string;
+    enteredSaveName?: string;
   };
 type VerifiedInput = {
   input: string;
@@ -1370,39 +1387,68 @@ class StepHistory {
   constructor(readonly canPair: boolean) {}
 
   readonly #steps: PriorStep[] = [];
-  readonly #filenameInputs = new Map<string, string>();
-  readonly #listed = new Map<string, { step: FileStep; extensions: string[] }>();
+  // All edits remain masked in UI labels. For file evidence only, distinguish
+  // a proven name field from unstructured or unverified input. A later private
+  // edit can revoke an earlier displayable name, never the other way round.
+  readonly privateEdits = new Set<string>();
+  readonly #entered = new Set<string>();
+  readonly #listings = new Map<string, FileStep>();
   #lastCapturedApp?: string;
 
-  // Match a delivered filename edit literally, independently of the broader
-  // edit scrub. Never retain the edit itself or infer that it created a file.
-  rememberFilename({ original, data }: Frame, ids: Set<string>) {
+  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>) {
     const { name, arguments: args } = original;
     const value =
       name === "desktop_type_text"
         ? args.text
         : name === "desktop_set_value"
           ? args.value
-          : undefined;
-    if (typeof value !== "string" || !fileSuffix.test(value)) return;
-    const { effect } = reportedEffect(name, data);
-    if ((effect === "changed" || effect === "verified") && displayName(value, ids, new Set()))
-      this.#filenameInputs.set(digest(value), value.slice(value.lastIndexOf(".")).toLowerCase());
+          : args.new_name;
+    if (typeof value !== "string") return;
+    if (fileChange(fileStep?.proofKind)) return;
+    const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
+    const { effect, proofKind } = reportedEffect(name, data);
+    if (
+      this.canPair &&
+      effect === "verified" &&
+      proof?.fileNameField === true &&
+      ((name === "desktop_type_text" && proofKind === "text") ||
+        (name === "desktop_set_value" && proofKind === "value")) &&
+      displayName(value, ids, this.privateEdits)
+    ) {
+      this.#entered.add(digest(value));
+      return value;
+    }
+    maskEdit(this.privateEdits, value);
   }
 
-  // Supersede a check only with fresh evidence for that folder. A search,
-  // a partial page or a different folder cannot establish disappearance.
-  updateListings(frames: Frame[]) {
+  updateListings(frames: Frame[], ids: Set<string>) {
     if (frames.some((frame) => frame.image)) this.#lastCapturedApp = undefined;
-    if (!this.#filenameInputs.size) return;
-    if (frames.some(({ fileStep }) => fileChange(fileStep?.proofKind))) {
-      this.#listed.clear();
-      return;
-    }
+    // Keep the historical operation itself. A more recent complete listing or
+    // file change supersedes the older location check, never the caller's words.
+    const retire = (key: string, step: FileStep) => {
+      delete step.listedFiles;
+      delete step.checkedFileName;
+      delete step.requestedFiles;
+      this.#listings.delete(key);
+    };
     for (const { fileStep, data, original } of frames) {
+      if (!fileStep) continue;
       const row = data as Record<string, unknown> | undefined;
+      if (fileChange(fileStep.proofKind)) {
+        const { folderName, sourceFolderName } = fileStep;
+        for (const [key, prior] of this.#listings) {
+          if (
+            !folderName ||
+            !sourceFolderName ||
+            !prior.folderName ||
+            prior.folderName === folderName ||
+            prior.folderName === sourceFolderName
+          )
+            retire(key, prior);
+        }
+        continue;
+      }
       if (
-        !fileStep ||
         !completeFolder(fileStep, row) ||
         typeof row?.folder !== "string" ||
         !row.folder ||
@@ -1410,28 +1456,41 @@ class StepHistory {
       )
         continue;
       const key = digest(row.folder);
-      this.#listed.delete(key);
       // A fresh lookup of an exact root child can resolve a replacement.
-      // Its former handle no longer establishes presence there.
-      if (original.arguments.child !== undefined && fileStep.folderName)
-        for (const [previous, { step }] of this.#listed)
-          if (step.folderName === fileStep.folderName) this.#listed.delete(previous);
-      // Only a full literal match earns a presence fact. Keep its allowlisted
-      // extension so several outputs remain distinguishable without edit text.
-      const extensions = new Set<string>();
-      for (const entry of row.entries) {
-        if (entry.type !== "file") continue;
-        const suffix = this.#filenameInputs.get(digest(entry.name));
-        if (suffix) extensions.add(suffix);
+      for (const [previous, step] of this.#listings)
+        if (
+          previous === key ||
+          (original.arguments.child !== undefined &&
+            fileStep.folderName &&
+            step.folderName === fileStep.folderName)
+        )
+          retire(previous, step);
+      if (this.#entered.size) {
+        const names = row.entries.flatMap((entry) => {
+          if (entry.type !== "file" || !fileSuffix.test(entry.name)) return [];
+          const name = displayName(entry.name, ids, this.privateEdits);
+          if (!name) return [];
+          const stem = name.slice(0, name.lastIndexOf("."));
+          return this.#entered.has(digest(name)) || this.#entered.has(digest(stem)) ? [name] : [];
+        });
+        if (names.length) {
+          fileStep.listedFiles = names;
+          if (fileStep.checkedFileName && names.includes(fileStep.checkedFileName))
+            delete fileStep.checkedFileName;
+          if (fileStep.requestedFiles) {
+            const remaining = fileStep.requestedFiles.filter((name) => !names.includes(name));
+            fileStep.requestedFiles = remaining.length ? remaining : undefined;
+          }
+        }
       }
-      if (extensions.size) this.#listed.set(key, { step: fileStep, extensions: [...extensions] });
+      if (fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
+        this.#listings.set(key, fileStep);
     }
   }
 
   hasListedInput(frames: Frame[], history: string) {
     return (
-      history.includes('"listedInputFilenameExtensions":[') ||
-      [...this.#listed.values()].some(({ step }) => frames.some((frame) => frame.fileStep === step))
+      history.includes('"listedFiles":[') || frames.some(({ fileStep }) => fileStep?.listedFiles)
     );
   }
 
@@ -1552,7 +1611,7 @@ class StepHistory {
       );
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
-        "A listing confirmed file presence under an earlier entered name. Each marked extension represents an exact full name match. Trust that check unless changed or asked to recheck. It does not prove creation, contents or reopening. Continue unfinished export or delivery in the owning app, using current controls, or report the blocker." +
+        "Compare the caller’s requested names and destination with the Save field entries and actual listed names. A listing proves presence there only. An entered name may be wrong. Neither proves creation, contents or reopening. Trust checked facts unless changed or asked to recheck. Continue unfinished export or delivery in the owning app, or report the blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
     const checkedLocation = lookups?.checkedLocation();
@@ -1747,6 +1806,7 @@ class StepHistory {
     fits: (suffix: string) => boolean,
     matched?: PriorStep,
     listed?: PriorStep,
+    request?: string,
   ) {
     if (!this.#steps.length) return "";
     // A once-visible label can subsequently collide with a typed edit or token.
@@ -1756,12 +1816,17 @@ class StepHistory {
       if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
       return labels.get(s)!;
     };
+    const fileLabel = (label?: string) =>
+      label !== undefined && !!displayName(label, ids, this.privateEdits);
     const scrub = <
       T extends Readback & {
         control?: string;
+        enteredSaveName?: string;
+        listedFiles?: string[];
         requestedFiles?: string[];
         checkedFileName?: string;
         fileName?: string;
+        proofKind?: string;
         folderName?: string;
         sourceFolderName?: string;
       },
@@ -1769,14 +1834,23 @@ class StepHistory {
       step: T,
     ) => {
       const clean = { ...step };
-      if (!allowed(clean.fileName)) delete clean.fileName;
+      if (!fileLabel(clean.fileName)) delete clean.fileName;
+      if (!fileLabel(clean.enteredSaveName)) delete clean.enteredSaveName;
+      if (step.listedFiles) {
+        const names = step.listedFiles.filter(fileLabel);
+        clean.listedFiles = names.length ? names : undefined;
+      }
       if (step.requestedFiles) {
-        const names = step.requestedFiles.filter(allowed);
+        const names = step.requestedFiles.filter(fileLabel);
         clean.requestedFiles = names.length ? names : undefined;
       }
-      if (!allowed(clean.folderName)) delete clean.folderName;
-      if (!clean.folderName || !allowed(clean.checkedFileName)) delete clean.checkedFileName;
-      if (!allowed(clean.sourceFolderName)) delete clean.sourceFolderName;
+      const destination =
+        fileChange(clean.proofKind) ||
+        (request && clean.folderName && namesLabel(request, clean.folderName));
+      if (!(destination ? fileLabel(clean.folderName) : allowed(clean.folderName)))
+        delete clean.folderName;
+      if (!clean.folderName || !fileLabel(clean.checkedFileName)) delete clean.checkedFileName;
+      if (!fileLabel(clean.sourceFolderName)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
       if (step.selected && !step.selected.every(allowed)) {
@@ -1786,12 +1860,8 @@ class StepHistory {
       }
       return clean;
     };
-    const listedInputs = new Map<FileStep, string[]>();
-    for (const { step, extensions } of this.#listed.values()) listedInputs.set(step, extensions);
     const steps = this.#steps.map((step) => {
       const row = scrub(step);
-      const extensions = "entryCount" in step && listedInputs.get(step);
-      if (extensions) return { ...row, listedInputFilenameExtensions: extensions };
       if (step === matched) return { ...row, soleFileNameMatchesVisibleTitle: true };
       if (step === listed) return { ...row, soleFileNameMatchesListedTitle: true };
       return row;
@@ -1820,7 +1890,10 @@ class StepHistory {
       : [];
     const history = (depth: number) => ({
       lastCapturedApp:
-        listedInputs.size && allowed(this.#lastCapturedApp) ? this.#lastCapturedApp : undefined,
+        steps.some((step) => "listedFiles" in step && step.listedFiles?.length) &&
+        allowed(this.#lastCapturedApp)
+          ? this.#lastCapturedApp
+          : undefined,
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
       firstSelection,
       verifiedInputs: verifiedInputs.length ? verifiedInputs.slice(0, depth) : undefined,
@@ -2070,16 +2143,13 @@ export class ObservationRun {
     try {
       if (this.#desktop) {
         for (const key of actionKeys(pending.original)) this.#attempted.add(key);
-        // A refused claim may refer to a token absent from every result.
-        if (name === CLAIM_REVEALED_FILE) this.#rememberIds(pending.original.arguments);
+        // Even a refused operation can refer to an ID absent from every result.
+        this.#rememberIds(pending.original.arguments);
         // Exclude edits from every sibling's projected labels, regardless of result order.
         const { text, value, new_name } = pending.original.arguments;
         for (const edit of [text, value, new_name]) {
           if (typeof edit !== "string") continue;
-          this.#edits.add(editDigest(edit));
-          // Finder can hide the extension of a name the owner just supplied.
-          if (fileSuffix.test(edit))
-            this.#edits.add(editDigest(edit.slice(0, edit.lastIndexOf("."))));
+          maskEdit(this.#edits, edit);
         }
       }
       result = await this.binding.invoke(name, args, call);
@@ -2146,11 +2216,11 @@ export class ObservationRun {
     }
     const attempt = actionAttempt(frame.original, frame.data);
     if (!attempt) return;
-    this.#steps.rememberFilename(frame, this.#ids);
     const { windowApp, ...view } = readback(frame, next, this.#ids, this.#edits) ?? {};
     this.#steps.add(
       {
         ...attempt,
+        enteredSaveName: frame.enteredSaveName,
         control: frame.control,
         captured: !!frame.image,
         ...view,
@@ -2234,12 +2304,22 @@ export class ObservationRun {
 
       if (desktop && !correction) {
         for (const frame of frames) {
-          const file = fileResult(frame, this.#ids, this.#edits, currentRequest(ctx));
+          const file = fileResult(
+            frame,
+            this.#ids,
+            this.#edits,
+            currentRequest(ctx),
+            this.#steps?.privateEdits,
+          );
           if (!file) continue;
           frame.fileStep = { ...file.step, captured: false };
           frame.read = file.evidence;
         }
-        this.#steps?.updateListings(frames);
+        this.#steps?.updateListings(frames, this.#ids);
+        // Re-scrub earlier history before this response is sent. A listing
+        // in the same proposal cannot confirm a later edit.
+        for (const frame of frames)
+          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids);
       }
       const matched = this.#lookups?.matchingListing(frames, this.#ids, this.#edits);
       const failure = windowFailure(frames, this.#windowFailure);
@@ -2299,6 +2379,7 @@ export class ObservationRun {
                 !correction && this.#steps.canPair
                   ? this.#lookups?.listedFile(frames, this.#ids, this.#edits)
                   : undefined,
+                currentRequest(ctx),
               );
               latest.content += history;
               suffix = history;
@@ -2694,7 +2775,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|listedInputFilename|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

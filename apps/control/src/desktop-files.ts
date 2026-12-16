@@ -870,10 +870,8 @@ function service(
             proof: {
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
-              ...(call.args.folder !== undefined && {
-                sourceFolderName: source.parent.entry.name,
-                folderName: target.entry.name,
-              }),
+              folderName: target.entry.name,
+              ...(call.args.folder !== undefined && { sourceFolderName: source.parent.entry.name }),
               name: after.name,
               sourceAbsent: true,
             },

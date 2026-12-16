@@ -492,7 +492,7 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(await f.invoke(rename, { source: again, new_name: "résumé.txt" })).toMatchObject({
       kind: "action",
       effect: "verified",
-      proof: { kind: "file_renamed", sourceAbsent: true },
+      proof: { kind: "file_renamed", name: "résumé.txt", folderName: "Ready", sourceAbsent: true },
     });
     expect(f.identity(join(f.root, "Ready", "résumé.txt"))).toEqual(original);
     expect(f.identity(join(f.root, "alpha-copy.txt"))).toEqual(control);

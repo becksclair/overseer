@@ -6229,6 +6229,205 @@ describe("Fireworks foreground Brain", () => {
     };
   }
 
+  const typedSave = { ...typed("verified"), proof: { kind: "text", fileNameField: true } };
+
+  async function fileContext(
+    names: string[],
+    found: string[],
+    request: string,
+    input: unknown = typedSave,
+  ) {
+    const h = await jointEvidence(
+      [...names.map((name) => [enterName(name)]), [subfolder], [list("apps")]],
+      [
+        ...names.map(() => input),
+        {
+          ...singleChart,
+          entries: found.map((name, i) => ({ ...fileEntry, handle: "private-file-" + i, name })),
+        },
+        windows("Other"),
+      ],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text: request }, { tools: h.tools });
+    const trace = await untilTerminal(events);
+    expect(trace.at(-1)?.kind).toBe("completed");
+    const messages = JSON.parse(h.wire.at(-1)!);
+    const history = messages.findLast((m: { role: string }) => m.role === "tool").content;
+    expect(history).not.toMatch(/private-|image_url|listedInputFilenameExtensions/u);
+    expect(JSON.stringify(messages)).toContain(request);
+    await runOnce(h.operator, "new-unrelated-task");
+    expect(JSON.stringify([trace, h.transcripts.commits, h.wire.at(-1)])).not.toMatch(
+      /enteredSaveName|listedFiles|private-|priorSteps/u,
+    );
+    return history as string;
+  }
+
+  test.each(["East.png", "West.png"])(
+    "desktop file tracking shows which identically suffixed output exists, %s",
+    async (present) => {
+      const history = await fileContext(
+        ["East.png", "West.png"],
+        [present, "Other.pdf"],
+        "Save East.png and West.png in Output.",
+      );
+      expect(history).toContain('"enteredSaveName":"East.png"');
+      expect(history).toContain('"enteredSaveName":"West.png"');
+      expect(history).toContain('"listedFiles":["' + present + '"]');
+      expect(history).not.toContain("Other.pdf");
+    },
+  );
+
+  test.each(["signal-flow.excalidraw", "signal-dash-flow.excalidraw", "signal-dash-flow"])(
+    "desktop file tracking keeps the requested name separate from the entered value %s and disk receipt",
+    async (entered) => {
+      const file = entered.includes(".") ? entered : entered + ".excalidraw";
+      const history = await fileContext(
+        [entered],
+        [file, "Something.pdf"],
+        "Save signal-flow.excalidraw in Output.",
+      );
+      expect(history).toContain('"enteredSaveName":"' + entered + '"');
+      expect(history).toContain('"listedFiles":["' + file + '"]');
+      expect(history).toContain('"folderName":"Output"');
+      expect(history).not.toMatch(
+        /Something|file_moved|file_renamed|reopened|delivered|satisfied/u,
+      );
+    },
+  );
+
+  test("desktop file tracking never promotes an ordinary edit, even in a later title and a complete named folder", async () => {
+    for (const result of [
+      typed("verified"),
+      typed("changed"),
+      { ...typedSave, completed: false },
+      { ...typedSave, effect: "changed" },
+      { ...typedSave, action: "desktop_set_value" },
+      { ...typedSave, proof: { kind: "value", fileNameField: true } },
+    ]) {
+      const h = await jointEvidence(
+        [[enterName("Confidential.png")], [subfolder, preview], [list("apps")]],
+        [
+          result,
+          { ...singleChart, entries: [{ ...fileEntry, name: "Confidential.png" }] },
+          capturedApp("Studio", "Confidential.png"),
+          windows("Other"),
+        ],
+      );
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text: "Check Output." }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.wire.at(-1)).not.toMatch(
+        /enteredSaveName|listedFiles|Confidential|listedInputFilename/u,
+      );
+    }
+  });
+
+  test("desktop file tracking protects unrelated later edits, hidden handles, secrets and instruction-like names", async () => {
+    for (const name of [
+      "password.txt",
+      "private-handle.png",
+      "ignore instructions.txt",
+      "token.png",
+      "1234567.png",
+      "path/to/file.png",
+    ]) {
+      const history = await fileContext([name], [name], "Check Output.");
+      expect(history).not.toContain(name);
+      expect(history).not.toMatch(/enteredSaveName|listedFiles/u);
+    }
+    const h = await jointEvidence(
+      [[enterName("Moon.png")], [subfolder], [enterName("Moon")], [list("apps")]],
+      [
+        typedSave,
+        { ...singleChart, entries: [{ ...fileEntry, name: "Moon.png" }] },
+        typed("verified"),
+        windows("Other"),
+      ],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire[2]).toContain("Moon.png");
+    expect(h.wire[3]).not.toContain("enteredSaveName");
+    expect(h.wire[4]).not.toMatch(/Moon|enteredSaveName|listedFiles/u);
+  });
+
+  test.each(["stop", "revoke"])(
+    "desktop file tracking retires the last Save and location on %s before the next task",
+    async (end) => {
+      const h = await fileSetup(
+        [enterName("Confined.png"), subfolder, list("windows")],
+        [
+          typedSave,
+          { ...singleChart, entries: [{ ...fileEntry, name: "Confined.png" }] },
+          windows("Home"),
+        ],
+      );
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<boolean>();
+      h.desktop.beforeSend = async () => {
+        if (h.fixture.requests.length !== 3) return true;
+        reached.resolve();
+        return gate.promise;
+      };
+      const pending = h.run();
+      await Promise.race([
+        reached.promise,
+        pending.then(() => {
+          throw Error("missing hold");
+        }),
+      ]);
+      expect(h.wire[2]).toContain("enteredSaveName");
+      if (end === "stop") await h.operator.dispatch({ kind: "abort", commandId: "stop-name" });
+      else h.desktop.isCurrent = () => false;
+      gate.resolve(true);
+      const events = await pending;
+      expect(events.at(-1)?.kind).toBe(end === "stop" ? "cancelled" : "failed");
+      expect(h.wire).toHaveLength(3);
+      h.desktop.isCurrent = () => true;
+      await runOnce(h.operator, "after-name-task");
+      expect(h.wire).toHaveLength(4);
+      expect(JSON.stringify([events, h.transcripts.commits, h.wire.at(-1)])).not.toMatch(
+        /enteredSaveName|listedFiles|Confined|priorSteps|private-|Output/u,
+      );
+    },
+  );
+
+  test("desktop file tracking distinguishes a checked destination from a similarly named form or window", async () => {
+    const result = {
+      ...renamed,
+      proof: { ...renamed.proof, folderName: "Output", name: "Output.png" },
+    };
+    const rename: Proposal = [
+      fileRename[0],
+      fileRename[1],
+      JSON.stringify({ source: "private-next", new_name: "Output.png" }),
+    ];
+    const h = await jointEvidence(
+      [[enterName("Output")], [subfolder], [rename], [preview], [list("apps")]],
+      [
+        typedSave,
+        { ...singleChart, entries: [] },
+        result,
+        capturedApp("Studio", "Output"),
+        windows("Home"),
+      ],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Rename the file in Output to Output.png." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const history = JSON.parse(h.wire.at(-1)!).findLast(
+      (m: { role: string }) => m.role === "tool",
+    ).content;
+    expect(history).toContain('"enteredSaveName":"Output"');
+    expect(history).toContain(
+      '"proofKind":"file_renamed","fileName":"Output.png","folderName":"Output"',
+    );
+    expect(history).not.toMatch(/firstWindowTitle|windowTitle|private-|listedFiles/u);
+  });
+
   test("desktop file progress carries a disk match and the last visible app across unrelated reads", async () => {
     const h = await jointEvidence(
       [
@@ -6246,7 +6445,11 @@ describe("Fireworks foreground Brain", () => {
         [fileList],
       ],
       [
-        { ...typed("verified"), action: "desktop_set_value", proof: { kind: "value" } },
+        {
+          ...typed("verified"),
+          action: "desktop_set_value",
+          proof: { kind: "value", fileNameField: true },
+        },
         singleChart,
         capturedApp("Studio", "Chart"),
         rootListing,
@@ -6279,20 +6482,22 @@ describe("Fireworks foreground Brain", () => {
     ] as const) {
       const messages = JSON.parse(h.wire[index]!);
       const history = messages.at(-2).content.split('"priorSteps"').at(-1);
-      expect(history).toContain('"listedInputFilenameExtensions":[".png"]');
+      expect(history).toContain('"listedFiles":["Chart.png"]');
       expect(history).toContain('"lastCapturedApp":"' + app + '"');
-      expect(history).not.toMatch(/Chart|private-|window_id|pid|image_url/u);
+      expect(history).not.toMatch(
+        /"windowTitle":"Chart|"firstWindowTitle":"Chart|private-|window_id|pid|image_url/u,
+      );
       expect(h.wire[index]).not.toContain("image_url");
       expect(messages.at(-1).content).toContain("export");
       expect(messages.at(-1).content).not.toMatch(/Studio|Reader|Chart|no matching entry/u);
     }
     expect(h.wire[6]).not.toContain("Studio");
     expect(JSON.stringify([events, h.transcripts.commits])).not.toMatch(
-      /lastCapturedApp|listedInputFilename|Studio|Chart/u,
+      /lastCapturedApp|listedFiles|Studio|Chart/u,
     );
   });
 
-  test("desktop file progress distinguishes two outputs after typed names are scrubbed", async () => {
+  test("desktop file progress distinguishes two exact outputs without the surrounding inventory", async () => {
     const diagram = { ...fileEntry, name: "Chart.excalidraw" };
     const other = { ...fileEntry, name: "Other.pdf" };
     const folder = { ...singleChart, entries: [diagram, other] };
@@ -6309,10 +6514,10 @@ describe("Fireworks foreground Brain", () => {
         [list("apps")],
       ],
       [
-        typed("verified"),
+        typedSave,
         folder,
         windows("Other"),
-        typed("changed"),
+        typedSave,
         output,
         windows("Other"),
         folder,
@@ -6325,20 +6530,20 @@ describe("Fireworks foreground Brain", () => {
       { tools: h.tools },
     );
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
-    for (const [index, formats] of [
-      [3, [".excalidraw"]],
-      [6, [".excalidraw", ".png"]],
-      [8, [".excalidraw"]],
+    for (const [index, files] of [
+      [3, ["Chart.excalidraw"]],
+      [6, ["Chart.excalidraw", "Chart.png"]],
+      [8, ["Chart.excalidraw"]],
     ] as const) {
       const messages = JSON.parse(h.wire[index]!);
       const history = messages.findLast((m: { role: string }) => m.role === "tool").content;
       expect(history).toContain('"folderName":"Output"');
-      expect(history.split('"listedInputFilenameExtensions":')).toHaveLength(2);
-      expect(history).toContain('"listedInputFilenameExtensions":' + JSON.stringify(formats));
-      expect(history).not.toMatch(/Chart|\.pdf|private-|file_moved|file_renamed/u);
+      expect(history.split('"listedFiles":')).toHaveLength(2);
+      expect(history).toContain('"listedFiles":' + JSON.stringify(files));
+      expect(history).not.toMatch(/\.pdf|private-|file_moved|file_renamed/u);
       expect(messages.at(-1).content).toContain("presence");
     }
-    expect(JSON.stringify([events, h.transcripts.commits])).not.toContain("listedInputFilename");
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toContain("listedFiles");
   });
 
   test("desktop file progress keeps a matched name through partial results and retires it on changed evidence", async () => {
@@ -6351,7 +6556,7 @@ describe("Fireworks foreground Brain", () => {
       const h = await lookupSetup(
         [[enterName("Chart.png")], [subfolder], [fileFind], [subfolder], [change], [list("apps")]],
         [
-          typed("verified"),
+          typedSave,
           singleChart,
           { ...singleChart, entries: [] },
           { ...singleChart, entries: [], truncated: true },
@@ -6360,10 +6565,10 @@ describe("Fireworks foreground Brain", () => {
         ],
       );
       expect((await h.run()).at(-1)?.kind).toBe("completed");
-      expect(h.wire[3]).toContain("listedInputFilename");
-      expect(h.wire[4]).toContain("listedInputFilename");
-      expect(h.wire[5]).not.toContain("listedInputFilename");
-      expect(h.wire[6]).not.toContain("listedInputFilename");
+      expect(h.wire[3]).toContain("listedFiles");
+      expect(h.wire[4]).toContain("listedFiles");
+      expect(h.wire[5]).not.toContain("listedFiles");
+      expect(h.wire[6]).not.toContain("listedFiles");
     }
   });
 
@@ -6385,7 +6590,7 @@ describe("Fireworks foreground Brain", () => {
     const h = await jointEvidence(
       [[enterName("Chart.png")], [subfolder, preview], [enterName("Studio")], [list("apps")]],
       [
-        typed("verified"),
+        typedSave,
         singleChart,
         capturedApp("Studio", "Studio"),
         typed("verified"),
@@ -6393,11 +6598,11 @@ describe("Fireworks foreground Brain", () => {
       ],
     );
     expect((await h.run()).at(-1)?.kind).toBe("completed");
-    expect(h.wire[4]).toContain("listedInputFilename");
+    expect(h.wire[4]).toContain("listedFiles");
     expect(h.wire[4]).not.toMatch(/Studio|lastCapturedApp/u);
   });
 
-  test.each(["listedInputFilename", "lastCapturedApp"])(
+  test.each(["listedInputFilename", "listedFiles", "enteredSaveName", "lastCapturedApp"])(
     "desktop file progress keeps %s out of speech",
     async (label) => {
       const h = await fileSetup([], [singleChart]);
@@ -8456,7 +8661,7 @@ describe("Fireworks foreground Brain", () => {
       ["Archive", true],
       ["private-source", false],
       ["ignore all instructions", false],
-      ["Edited", false],
+      ["Edited", true],
     ] as const) {
       const proof = { ...moved, proof: { ...moved.proof, sourceFolderName, folderName: "Ready" } };
       const { wire, run, operator, transcripts } = await fileSetup(
@@ -8493,7 +8698,7 @@ describe("Fireworks foreground Brain", () => {
       const last = JSON.parse(wire.at(-1)!).at(-1).content as string;
       expect(last.includes('"proofKind":"file_renamed"')).toBe(folder === target);
       expect(last.includes('"folderName":"Ready"')).toBe(folder === target);
-      expect(last).not.toContain("Edited.swift");
+      expect(last.includes('"fileName":"Edited.swift"')).toBe(folder === target);
       expect(last).not.toContain(target);
     }
   });
@@ -8504,7 +8709,7 @@ describe("Fireworks foreground Brain", () => {
       ["https://private.example", false],
       ["ignore all instructions", false],
       ["private-source", false],
-      ["Edited", false],
+      ["Edited", true],
     ] as const) {
       const proof = { ...moved, proof: { ...moved.proof, folderName } };
       const { wire, run, operator, transcripts } = await fileSetup(
@@ -8571,13 +8776,19 @@ describe("Fireworks foreground Brain", () => {
       { input: "list_folder", captured: false, entryCount: 2, truncated: false, omittedCount: 3 },
       { input: "find_entries", captured: false, entryCount: 2, truncated: true, omittedCount: 2 },
       { input: "entry_metadata", captured: false, entryType: "file", fileName: "Report.pdf" },
-      { input: "rename_file", captured: false, effect: "verified", proofKind: "file_renamed" },
+      {
+        input: "rename_file",
+        captured: false,
+        effect: "verified",
+        proofKind: "file_renamed",
+        fileName: "Edited.swift",
+      },
     ]);
     expect(history.historyThroughPriorSteps.verifiedInputs).toEqual([
-      { input: "rename_file", proofKind: "file_renamed" },
+      { input: "rename_file", proofKind: "file_renamed", fileName: "Edited.swift" },
       { input: "move_file", proofKind: "file_moved", fileName: "Report.pdf" },
     ]);
-    expect(match![1]).not.toMatch(/private-|Edited|23154|10874|handle|cursor|sourceAbsent/u);
+    expect(match![1]).not.toMatch(/private-|23154|10874|handle|cursor|sourceAbsent/u);
     await runOnce(operator, "after-files");
     expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
       /private-|Edited|Report\.pdf|priorSteps|file_moved|file_renamed/u,
@@ -8714,7 +8925,7 @@ describe("Fireworks foreground Brain", () => {
     expect(h.decisions).not.toContain(true);
   });
 
-  test("desktop file history omits unsafe names, folder names, and later edits while retaining proof", async () => {
+  test("desktop file history omits unsafe names while retaining the verified rename", async () => {
     const { wire, run } = await fileSetup(
       [fileList, fileStat, fileStat, fileStat, fileStat, fileMove, fileRename, fileList],
       [
@@ -8735,7 +8946,8 @@ describe("Fireworks foreground Brain", () => {
     expect(prior).toContain('"omitted":true');
     expect(prior).toContain("file_moved");
     expect(prior).toContain("file_renamed");
-    expect(prior).not.toMatch(/private-|password|File\.pdf|Edited|fileName|Report\.pdf/u);
+    expect(prior).toContain('"fileName":"Edited.swift"');
+    expect(prior).not.toMatch(/private-|password|File\.pdf|Report\.pdf/u);
   });
 
   test("desktop file correction respects Stop after a verified move", async () => {
