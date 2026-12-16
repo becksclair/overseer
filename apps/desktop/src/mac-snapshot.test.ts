@@ -342,6 +342,52 @@ describe("mac-snapshot metadata-only window listing (list-windows)", () => {
     }
   });
 
+  test.skipIf(process.platform !== "darwin")(
+    "the Finder path bar identifies its folder even when the last item is a selection",
+    async () => {
+      // Exercise the same Foundation URL and path comparisons used in the signed helper.
+      // No Accessibility, screen or real file access.
+      const source = await Bun.file(
+        new URL("../native/mac-snapshot/SnapShot.swift", import.meta.url),
+      ).text();
+      const first = source.indexOf("func localFinderURL(");
+      const last = source.indexOf("func finderPathBar(");
+      expect(first).toBeGreaterThan(-1);
+      expect(last).toBeGreaterThan(first);
+      const program = [
+        "import Foundation",
+        source.slice(first, last),
+        'let root=URL(fileURLWithPath:"/",isDirectory:true)',
+        'let users=URL(fileURLWithPath:"/Users",isDirectory:true)',
+        'let folder=URL(fileURLWithPath:"/Users/Workshop",isDirectory:true)',
+        "let chain=[root,users,folder]",
+        'let selected=folder.appendingPathComponent("Synthetic Draft 0300.txt",isDirectory:false)',
+        'let sub=folder.appendingPathComponent("Inbox",isDirectory:true)',
+        'func check(_ urls:[URL]) -> String? { finderPathFolder(urls,title:"Workshop")?.path }',
+        "precondition(check(chain)==folder.path)",
+        "precondition(check(chain+[selected])==folder.path)",
+        "precondition(check(chain+[sub])==folder.path)",
+        'precondition(check(chain+[sub,sub.appendingPathComponent("deeper")])==nil)',
+        "precondition(check([users,folder])==nil)",
+        "precondition(check([root,folder])==nil)",
+        'precondition(check(chain+[folder.appendingPathComponent("Workshop",isDirectory:true)])==nil)',
+        'precondition(check([root,users,URL(string:"file://external/Users/Workshop/")!])==nil)',
+        'precondition(check([root,users,URL(string:"file:///Users/Workshop/?injected")!])==nil)',
+        'precondition(check([root,users,URL(string:"https://example.invalid/Users/Workshop/")!])==nil)',
+        'precondition(check([root,users,URL(string:"file:///Users/./Workshop/")!])==nil)',
+        'precondition(check([root,users,URL(fileURLWithPath:"/Users/Workshop",isDirectory:false)])==nil)',
+      ].join("\n");
+      const proc = Bun.spawn(["xcrun", "swift", "-"], {
+        stdin: new TextEncoder().encode(program),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [exit, diagnostic] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+      expect(exit, diagnostic).toBe(0);
+    },
+    30_000,
+  );
+
   test("listEligibleMacWindows passes policy flags and re-filters helper output fail-closed", async () => {
     const capturedCalls: Array<{ helper: string; args: string[] }> = [];
     const helperJson = JSON.stringify([

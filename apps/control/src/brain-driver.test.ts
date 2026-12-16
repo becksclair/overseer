@@ -16,6 +16,8 @@ import {
   type OperatorTarget,
   OperatorUnavailableError,
 } from "@overseer/operator-contract";
+import { skyDesktopTools } from "./sky-desktop-tools.ts";
+import { desktopFileTools } from "./desktop-files.ts";
 import {
   CONTACT_LOOKUP_INSTRUCTION,
   DRIVE_LOOKUP_INSTRUCTION,
@@ -28,7 +30,12 @@ import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operat
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { z } from "zod";
-import { command, startHindsightStub, task } from "./brain-driver-fixture.ts";
+import {
+  command,
+  developmentCollective,
+  startHindsightStub,
+  task,
+} from "./brain-driver-fixture.ts";
 import { fastmailRead, fastmailReadToolName } from "./fastmail-read.ts";
 import { googleCalendarMcpRead } from "./google-calendar-mcp.ts";
 import { googleCalendarReadToolName } from "./google-calendar-read.ts";
@@ -37,7 +44,8 @@ import { googleContactsRead, googleContactsReadToolName } from "./google-contact
 import { googleDriveRead, googleDriveReadToolName } from "./google-drive-read.ts";
 import { skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { configureGoogleContactsRead, configureGoogleDriveRead } from "./personal-read-startup.ts";
-import { configureHindsight } from "./hindsight-daemon.ts";
+import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { Ledger, type OperatorDriverName } from "./ledger.ts";
 import { configureObsidianRead, obsidianReadNoteToolName } from "./obsidian-read.ts";
 import {
@@ -2339,6 +2347,841 @@ describe("brain driver", () => {
       ledger.close();
     }
   }, 30_000);
+
+  test.each([
+    "read",
+    "act",
+    "revoke",
+    "stop",
+    "replace",
+    "independent",
+    "fresh-status",
+    "move-receipt",
+    "move-held-final",
+    "move-standby-uncertain",
+    "move-speech-uncertain",
+    "move-then-uncertain",
+    "cycle",
+    "no-window",
+    "look",
+    "unseen",
+    "unconfirmed",
+    "refused",
+  ] as const)(
+    "Mac voice through GPT-Live, the owner socket and foreground Pi (%s)",
+    async (scenario) => {
+      const {
+        directory,
+        fixture: codex,
+        openLedger,
+        start,
+      } = await daemonParts(() => ({ kind: "admin", ownedDesktop: true }));
+      const ledger = openLedger("brain");
+      // Exercise ordinary speech immediately before a real foreground read, correction
+      // or cancellation on the same connection. No account or real service is used.
+      const fileScopes: unknown[] = [];
+      const standby = scenario === "move-standby-uncertain";
+      const pendingWarning = standby || scenario === "move-speech-uncertain";
+      const heldFinal = scenario === "move-held-final" || pendingWarning;
+      const isReplacement = heldFinal || scenario === "replace" || scenario === "independent";
+      const capture = isReplacement || scenario === "read" || scenario === "stop";
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const memory = capture
+        ? configureHindsight(
+            ledger.database,
+            bank.environment,
+            error,
+            "development",
+            bank.transport.bind(bank),
+          )!
+        : undefined;
+      const stopCapture = memory && startLedgerCapture(ledger, memory, error);
+      const t3 = new RecordingT3();
+      const fixture = startCompletionsFixture();
+      cleanups.push(() => fixture.stop());
+      const keyFile = join(directory, "desktop-key");
+      writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+      const manager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fixture.baseUrl,
+        systemPrompt: "Foreground Mac fixture",
+        transcripts: ledger.brainTranscripts.transcripts,
+      });
+      const operators = new OperatorDrivers(
+        t3,
+        { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+        (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      );
+      let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      const sent: string[] = [];
+      const wire: string[] = [];
+      let next = 0;
+      let push: ((event: Record<string, unknown>) => void) | undefined;
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "fixture",
+        fetch: async () =>
+          Response.json({ session: { id: "mac-live" }, transport: { sdp: "v=0\r\nanswer" } }),
+        socketFactory: async () => ({
+          on(event, handler) {
+            if (event === "open") queueMicrotask(handler);
+            if (event === "message")
+              push = (frame) =>
+                handler({ data: JSON.stringify({ event_id: `e${++next}`, ...frame }) });
+          },
+          send: (data) => void sent.push(data),
+          close() {},
+        }),
+        timing: {
+          delegatedTurnGapMs: 5,
+          userTurnGapMs: 40,
+          assistantTurnGapMs: 10,
+          missedDelegationMs: 10,
+          ackWindowMs: 0,
+          reconnectMinMs: 5,
+        },
+        workingNudges: "off",
+        classify: async ({ dialogue }) =>
+          dialogue.at(-1)?.text === "My favourite fruit is a peach."
+            ? "none"
+            : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
+              ? "desktop_followup"
+              : scenario === "read" || scenario === "no-window"
+                ? "visual"
+                : "desktop",
+        onTurn: (turn) => runtime.recordVoiceTurn(turn),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+        desktopMode: (session, call) => runtime.desktopMode(session, call),
+        onDesktopSpeech: (e) => runtime.desktopSpeech(e),
+        onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
+        onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
+      });
+      const deliveries = spyOn(gateway, "deliverVisualAnswer");
+      const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
+      const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
+      const withFile =
+        heldFinal || scenario === "move-receipt" || scenario === "move-then-uncertain";
+      const liveCall = { voiceSessionId: "desktop-call", providerSessionId: "mac-live" };
+      const answer = heldFinal
+        ? "I moved it to Ready."
+        : scenario === "move-receipt"
+          ? "No move needed. The file was already there."
+          : cannotConfirm
+            ? "The move is complete."
+            : "The label says 425.";
+      const release = Promise.withResolvers<void>();
+      let active = false,
+        disposed = false;
+      const calls: string[] = [];
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      const encoded = png.toString("base64");
+      fixture.inspect((messages) => {
+        wire.push(JSON.stringify(messages));
+        if (heldFinal && wire.length === 2) {
+          // Joe starts correcting the destination while the final answer is in flight.
+          gateway.desktopSpeechStarted(liveCall);
+          fixture.end({});
+          fixture.answer(() => "The move to Archive finished.");
+          return;
+        }
+        if (heldFinal && wire.length === 3) {
+          fixture.end({
+            toolCall: "desktop_move_file",
+            toolArguments: JSON.stringify({
+              source: crypto.randomUUID(),
+              folder: crypto.randomUUID(),
+            }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
+        if (withFile && wire.length === 1) {
+          fixture.end({ toolCall: "desktop_move_file", toolArguments: JSON.stringify(file) });
+          fixture.answer(() => "");
+          return;
+        }
+        if (scenario === "read" && wire.length === 2) {
+          fixture.end({
+            toolCall: "desktop_inspect_elements",
+            toolArguments: JSON.stringify({ observation: "fixture-417", find: "label" }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
+        if (
+          scenario === "cycle" ||
+          wire.length === 1 ||
+          (isReplacement && wire.length === 2) ||
+          (scenario === "move-then-uncertain" && wire.length === 2) ||
+          (scenario === "fresh-status" && wire.length <= 3)
+        ) {
+          fixture.end(
+            scenario === "cycle" ||
+              scenario === "act" ||
+              scenario === "move-then-uncertain" ||
+              (scenario === "fresh-status" && wire.length !== 2) ||
+              scenario === "refused" ||
+              scenario === "unconfirmed" ||
+              (isReplacement && wire.length === 2)
+              ? {
+                  toolCall: "desktop_activate_window",
+                  toolArguments: JSON.stringify({ pid: 653, window_id: 876 }),
+                }
+              : { toolCall: "desktop_observe" },
+          );
+          fixture.answer(() => "");
+        } else {
+          fixture.end({});
+          fixture.answer(() => (scenario === "look" ? `[observed] ${answer}` : answer));
+        }
+      });
+      runtime = (
+        await start(ledger, t3, true, undefined, undefined, {
+          operators,
+          hindsight: memory,
+          backgroundChecksEnabled: false,
+          openAiRealtime: gateway,
+          desktop: {
+            installed: () => true,
+            files: async (run) => {
+              fileScopes.push(run.fileScope);
+              if (heldFinal && fileScopes[0] !== run.fileScope) return undefined;
+              if (withFile)
+                return {
+                  tools: desktopFileTools,
+                  sourceKey: (value) => value,
+                  async invoke(name, input) {
+                    calls.push(name);
+                    if (pendingWarning) {
+                      run.fileScope!.unconfirmed = true;
+                      if (standby) push!({ type: "session.paused" });
+                      else gateway.desktopSpeechStarted(liveCall);
+                      return {
+                        kind: "action",
+                        action: "desktop_move_file",
+                        completed: false,
+                        effect: "unknown",
+                      };
+                    }
+                    return {
+                      kind: "action",
+                      action: "desktop_move_file",
+                      completed: true,
+                      effect: "verified",
+                      proof: {
+                        kind: "file_moved",
+                        folder: (input as typeof file).folder,
+                        name: "private-name.txt",
+                        sourceAbsent: true,
+                      },
+                    };
+                  },
+                  dispose() {},
+                };
+              return undefined;
+            },
+            preview: {
+              start() {
+                active = true;
+              },
+              stop() {
+                active = false;
+              },
+              latest: () => undefined,
+            },
+            open: () => ({
+              tools: skyDesktopTools,
+              isLatest: (id) => id === "fixture-417",
+              dispose() {
+                disposed = true;
+              },
+              async invoke(name) {
+                calls.push(name);
+                if (name === "desktop_inspect_elements")
+                  return {
+                    kind: "elements",
+                    observationId: "fixture-417",
+                    elements: [{ id: 737, role: "button", label: "private-page-label-425" }],
+                    remaining: 0,
+                  };
+                if (
+                  scenario === "revoke" ||
+                  scenario === "stop" ||
+                  (isReplacement && calls.length === 1)
+                )
+                  await release.promise;
+                if (scenario === "no-window")
+                  return {
+                    kind: "refused",
+                    code: "WindowNotFound",
+                    reason: "Untrusted service detail",
+                  };
+                if (scenario === "refused")
+                  return { kind: "refused", code: "stale", reason: "No such target." };
+                if (scenario === "unconfirmed" || scenario === "move-then-uncertain")
+                  return {
+                    kind: "action",
+                    action: "desktop_activate_window",
+                    completed: scenario === "unconfirmed",
+                    effect: "unknown",
+                  };
+                return {
+                  ...(name === "desktop_activate_window"
+                    ? {
+                        kind: "action" as const,
+                        action: "desktop_activate_window" as const,
+                        completed: true,
+                        effect: "verified" as const,
+                        proof: { kind: "window_focused" as const, observed: "Synthetic" },
+                      }
+                    : { kind: "observation" as const }),
+                  observation: {
+                    id: "fixture-417",
+                    png:
+                      (isReplacement || scenario === "cycle" || scenario === "fresh-status") &&
+                      calls.length > 1
+                        ? Buffer.from(encoded, "base64")
+                        : png,
+                    width: 1,
+                    height: 1,
+                    elements:
+                      scenario === "fresh-status" && calls.length !== 2
+                        ? [{ id: calls.length, role: "dialog" }]
+                        : [],
+                    omitted: 0,
+                    accessibility: "complete",
+                    window: {
+                      window_id: 876,
+                      pid: 653,
+                      app: "Synthetic",
+                      bundle_id: "test.Synthetic",
+                      title: "Untrusted Secret",
+                      focused: true,
+                      hidden: false,
+                    },
+                  },
+                };
+              },
+            }),
+          },
+        })
+      ).runtime;
+      const id = "desktop-call";
+      const owner = await connect(
+        runtime.port!,
+        id,
+        {
+          type: "start",
+          owner: "desktop",
+          ...(capture && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
+        },
+        "local-owner",
+      );
+      const identity = { sessionId: id, connectionEpoch: owner.epoch };
+      const toggle = (enabled: boolean) =>
+        owner.send({ ...identity, type: "client.computer-use", enabled });
+      try {
+        if (scenario !== "read") {
+          toggle(true);
+          await until(() => active);
+        }
+        const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-client-id": "local-owner" },
+          body: JSON.stringify({ ...identity, sdp: "v=0\r\n" }),
+        });
+        expect(offer.status).toBe(200);
+        await until(() => !!push);
+        expect(runtime.desktopMode(id, "mac-live")).toBe(scenario === "read" ? "read" : "on");
+        if (capture) {
+          push!({
+            type: "session.input_transcript.delta",
+            delta: "My favourite fruit is a peach.",
+            start_ms: 10,
+            end_ms: 40,
+          });
+          push!({
+            type: "session.output_transcript.delta",
+            delta: "Synthetic private reply",
+            start_ms: 55,
+            end_ms: 85,
+          });
+          await until(() => ledger.hasEvent("voice:mac-live:user:10"));
+          expect(bank.records).toHaveLength(0);
+        }
+        const question =
+          isReplacement || scenario === "unseen" || withFile
+            ? "Move the synthetic file in Finder to Archive."
+            : "Read the label in the Synthetic window.";
+        push!({
+          type: "session.input_transcript.delta",
+          delta: question,
+          start_ms: 200,
+          end_ms: 330,
+        });
+        push!({
+          type: "session.delegation.created",
+          delegation: { id: "visual-1", type: "delegation", target: "client" },
+        });
+        await until(() => calls.length > 0, 3500);
+        if (isReplacement) {
+          const correction =
+            scenario !== "independent"
+              ? "No, use Ready instead."
+              : "Create a diagram with an arrow in the drawing window.";
+          if (heldFinal) {
+            await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+            expect(sent.join("")).not.toContain("The move to Archive finished.");
+            if (pendingWarning) {
+              expect(
+                deliveries.mock.calls.some(
+                  ([d]) => !d.partial && d.summary.includes("couldn't verify the file change"),
+                ),
+              ).toBe(true);
+              expect(sent.join("")).not.toContain("couldn't verify the file change");
+            }
+          } else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          push!({
+            type: "session.input_transcript.delta",
+            delta: correction,
+            start_ms: 850,
+            end_ms: 980,
+          });
+          if (heldFinal && !standby) gateway.desktopSpeechEnded(liveCall);
+          else owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+          push!({
+            type: "session.delegation.created",
+            delegation: { id: "visual-2", type: "delegation", target: "client" },
+          });
+          await until(() => disposed, 2000);
+          release.resolve();
+          if (pendingWarning) {
+            await until(
+              () =>
+                wire.length > 1 ||
+                sent.some((e) => e.includes("couldn't verify the earlier file change")),
+              5000,
+            );
+            expect(wire).toHaveLength(1);
+            expect(fileScopes).toHaveLength(1);
+            expect(sent.join("")).toContain("couldn't verify the earlier file change");
+            expect(sent.join("")).not.toContain(file.source);
+          } else {
+            await until(() => sent.some((e) => e.includes(answer)), 5000);
+            expect(fileScopes).toHaveLength(2);
+            expect(fileScopes[0]).toBeDefined();
+            expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
+            expect(wire).toHaveLength(heldFinal ? 4 : 3);
+            for (const step of wire.slice(-2)) {
+              expect(step).toContain(correction);
+              expect(step).toContain("Only the current request below authorizes work");
+              if (scenario !== "independent") {
+                expect(step).toContain("priorCallerRequests");
+                // A completed task also has an ordinary historical user turn. Only
+                // the new caller message may carry the scoped correction reference.
+                const current = step.slice(
+                  step.indexOf("Only the current request below authorizes work"),
+                );
+                expect(current.split(question)).toHaveLength(2);
+                if (!heldFinal) expect(step.split(question)).toHaveLength(2);
+              } else {
+                expect(step).not.toContain("priorCallerRequests");
+                expect(step).not.toContain(question);
+              }
+            }
+            if (heldFinal) {
+              expect(wire[2]).not.toContain(file.source);
+              expect(sent.join("")).not.toContain("The move to Archive finished.");
+              expect(wire[2]).toContain("The move to Archive finished.");
+              expect(wire[2]!.indexOf("The move to Archive finished.")).toBeLessThan(
+                wire[2]!.indexOf("Only the current request below authorizes work"),
+              );
+            } else {
+              expect(wire[1]).not.toContain(encoded);
+              expect(wire[2]).toContain(encoded);
+              expect(png.every((b) => b === 0)).toBe(true);
+            }
+          }
+        } else if (scenario === "move-then-uncertain") {
+          await until(() => disposed, 3500);
+          const uncertain = "One input could not be confirmed.";
+          const update = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .find((d) => d.partial && d.summary === uncertain);
+          expect(update?.hostLabel).toEqual({ scope: "partial", moves: 1, renames: 0 });
+          const speech = sent.find((message) => message.includes(uncertain));
+          expect(speech).toContain("1 file move performed by this request");
+          expect(speech).toContain("Other outcomes remain unconfirmed");
+        } else if (scenario === "move-receipt") {
+          await until(() => disposed, 3500);
+          expect(calls).toEqual(["desktop_move_file"]);
+          expect(sent.join("")).not.toContain("private-name.txt");
+          expect(sent.join("")).not.toContain(file.source);
+          const final = deliveries.mock.calls.map(([delivery]) => delivery).find((d) => !d.partial);
+          expect(final?.hostLabel).toEqual({ scope: "verified", moves: 1, renames: 0 });
+          const report = sent.find((e) => e.includes(answer));
+          expect(report).toContain("1 file move performed by this request");
+          expect(report!.indexOf("1 file move")).toBeLessThan(report!.indexOf(answer));
+        } else if (scenario === "fresh-status") {
+          await until(() => disposed, 3500);
+          const progress = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .filter((d) => d.partial);
+          expect(progress.map((d) => [d.summary, !!d.silent])).toEqual([
+            ["A dialog is open.", false],
+            ["", true],
+            ["A dialog is open.", false],
+          ]);
+          expect(sent.filter((m) => m.includes("A dialog is open."))).toHaveLength(2);
+        } else if (scenario === "cycle") {
+          await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
+          expect(wire).toHaveLength(5);
+          expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+          expect(wire[2]).toContain("repetition");
+          expect(wire[3]).toContain("repetition");
+          expect(sent.join("")).not.toContain(answer);
+          expect(
+            ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
+          ).toMatchObject({
+            ingestionPolicy: "exclude",
+            payload: {
+              message:
+                "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+            },
+          });
+        } else if (scenario === "no-window") {
+          await until(() => disposed, 3500);
+          expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
+          expect(sent.join("")).not.toContain("Untrusted service detail");
+          expect(sent.join("")).not.toContain(answer);
+          expect(
+            ledger.replay(id, 0).events.find((event) => event.type === "TaskFailed"),
+          ).toMatchObject({
+            ingestionPolicy: "exclude",
+            payload: { message: "I couldn't find that window on your Mac." },
+          });
+        } else if (cannotConfirm) {
+          await until(() => disposed, 3500);
+          expect(wire.length).toBe(scenario === "unseen" ? 3 : 2);
+          if (scenario === "unseen") {
+            expect(calls).toEqual(["desktop_observe"]);
+            expect(wire[2]).not.toContain(answer);
+          }
+          expect(sent.join("")).not.toContain(answer);
+          expect(sent.join("")).toContain("couldn't confirm");
+          expect(
+            JSON.stringify(
+              ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+            ),
+          ).not.toContain(answer);
+        } else if (scenario === "revoke" || scenario === "stop") {
+          if (scenario === "revoke") toggle(false);
+          else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          if (scenario === "stop") {
+            owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+            await until(() => disposed);
+          } else await until(() => !active && disposed);
+          release.resolve();
+          await until(() => png.every((b) => b === 0));
+          expect(wire.length).toBe(1);
+          expect(sent.join("")).not.toContain(answer);
+        } else {
+          await until(() => sent.some((e) => e.includes(answer)), 3000);
+          expect(wire).toHaveLength(scenario === "read" ? 3 : 2);
+          if (scenario === "read") {
+            expect(wire[2]).toContain("private-page-label-425");
+            expect(wire[2]).not.toContain(encoded);
+          }
+          expect(wire[1]).toContain(encoded);
+          expect(wire[1]).toContain("Untrusted Secret");
+          expect(wire[1]).toContain(question);
+          expect(wire[1]).toContain("sky-cua");
+          expect(sent.join("")).not.toContain("[observed]");
+          const final = deliveries.mock.calls
+            .map(([delivery]) => delivery)
+            .find((d) => !d.partial && d.summary === answer);
+          expect(final?.hostLabel).toBe(scenario === "act" ? "verified" : "observed");
+          expect(png.every((b) => b === 0)).toBe(true);
+          expect(disposed).toBe(true);
+          expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 3 : skyDesktopTools.length);
+        }
+        expect(calls).toEqual(
+          scenario === "read"
+            ? ["desktop_observe", "desktop_inspect_elements"]
+            : scenario === "fresh-status"
+              ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
+              : withFile
+                ? scenario === "move-then-uncertain"
+                  ? ["desktop_move_file", "desktop_activate_window"]
+                  : Array(scenario === "move-held-final" ? 2 : 1).fill("desktop_move_file")
+                : scenario === "cycle"
+                  ? Array(3).fill("desktop_activate_window")
+                  : isReplacement
+                    ? ["desktop_observe", "desktop_activate_window"]
+                    : [
+                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                          ? "desktop_activate_window"
+                          : "desktop_observe",
+                      ],
+        );
+        if (capture) {
+          await until(() => bank.records.length > 0, 3500);
+          expect(bank.records.map((r) => r.text)).toEqual(["My favourite fruit is a peach."]);
+          expect(errors).toEqual([]);
+          expect(ledger.database.query("select * from hindsight_live_queue").all()).toHaveLength(0);
+        }
+        expect(codex.requests).toHaveLength(0);
+        expect(t3.created).toHaveLength(0);
+        const durable = JSON.stringify([
+          ledger.replay(id, 0),
+          ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
+        ]);
+        for (const token of [
+          encoded,
+          "fixture-417",
+          "Untrusted Secret",
+          "priorCallerRequests",
+          "private-page-label-425",
+        ])
+          expect(durable).not.toContain(token);
+        expect(JSON.stringify(captured(ledger, id))).not.toContain(answer);
+      } finally {
+        release.resolve();
+        owner.close();
+        await stopCapture?.();
+        await runtime.close();
+        ledger.close();
+      }
+    },
+    10_000,
+  );
+
+  test.each(["brain", "t3", "named", "owner", "recovery", "disabled", "reset"] as const)(
+    "ordinary Live capture through a loopback call and durable receipts (%s)",
+    async (scenario) => {
+      const sessionId = "synthetic-voice";
+      const providerSessionId = "synthetic-provider";
+      const scope = { sessionId, threadGeneration: 1 };
+      const liveId = (turn: string) =>
+        hindsightRequestId(scope, "capture", `voice:${providerSessionId}:${turn}`);
+      const { fixture, openLedger, start } = await daemonParts(() => ({ kind: "admin" }));
+      const bank = developmentCollective();
+      const errors: unknown[] = [];
+      const error = (e?: unknown) => errors.push(e);
+      const configure = (db: Ledger) =>
+        configureHindsight(
+          db.database,
+          bank.environment,
+          error,
+          "development",
+          bank.transport.bind(bank),
+        )!;
+      const ledger = openLedger(scenario === "t3" ? "t3" : "brain");
+      const memory = configure(ledger);
+      const receipts = new HindsightReceipts(ledger.database);
+      const stop = startLedgerCapture(ledger, memory, error);
+      const queued = () => ledger.database.query("SELECT * FROM hindsight_live_queue").all();
+      let runtime: Awaited<ReturnType<typeof start>>["runtime"];
+      let push!: (frame: Record<string, unknown>) => void;
+      let classified = 0;
+      let inspected = 0;
+      const gateway = new OpenAiLiveGateway({
+        apiKey: "synthetic",
+        fetch: async () =>
+          Response.json({
+            session: { id: providerSessionId },
+            transport: { sdp: "v=0\r\nanswer" },
+          }),
+        socketFactory: async () => ({
+          on(event, handler) {
+            if (event === "open") queueMicrotask(handler);
+            if (event === "message") push = (frame) => handler({ data: JSON.stringify(frame) });
+          },
+          send() {},
+          close() {},
+        }),
+        // Exercise the common order where the assistant logs first.
+        timing: {
+          userTurnGapMs: 20,
+          assistantTurnGapMs: 5,
+          missedDelegationMs: 10,
+          delegatedTurnGapMs: 5,
+        },
+        classify: async ({ dialogue }) => {
+          classified++;
+          const text = dialogue.at(-1)?.text;
+          if (text === "Inspect the fixture") return "visual";
+          return text === "Run the fixture" ? "delegate" : "none";
+        },
+        onVisualQuestion: () => {
+          inspected++;
+        },
+        onTurn: (turn) => runtime.recordVoiceTurn(turn),
+        activeTask: (id) => runtime.activeTaskInstruction(id),
+        waitingTask: (id) => runtime.waitingTask(id),
+        onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
+        onError: error,
+      });
+      const { runtime: started, t3 } = await start(
+        ledger,
+        new RecordingT3(),
+        true,
+        undefined,
+        undefined,
+        {
+          hindsight: memory,
+          openAiRealtime: gateway,
+          backgroundChecksEnabled: false,
+          onError: error,
+        },
+      );
+      runtime = started;
+      const owner = await connect(runtime.port!, sessionId, {
+        type: "start",
+        owner: "desktop",
+        ...(scenario === "named" && { callDevice: { kind: "desktop", name: "Synthetic host" } }),
+      });
+      let epoch = owner.epoch;
+      const signal = async (method: "POST" | "DELETE") => {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId,
+            connectionEpoch: epoch,
+            sdp: "v=0\r\n",
+            ...(scenario === "recovery" && method === "DELETE" && { reason: "media-recovery" }),
+          }),
+        });
+        expect(response.status).toBe(200);
+      };
+      const say = (role: "input" | "output", start_ms: number, delta: string) =>
+        push({ type: `session.${role}_transcript.delta`, start_ms, end_ms: start_ms + 30, delta });
+      const texts = () => bank.records.map((r) => r.text);
+      try {
+        await signal("POST");
+        say("input", 100, "Synthetic question");
+        say("output", 160, "Synthetic answer");
+        await until(() => classified === 1);
+        const turns = ledger
+          .replay(sessionId, 0)
+          .events.filter((e) => e.eventId.startsWith("voice:"));
+        expect(turns.map((e) => e.eventId)).toEqual([
+          "voice:synthetic-provider:assistant:160",
+          "voice:synthetic-provider:user:100",
+        ]);
+        expect(turns.map((e) => e.ingestionPolicy)).toEqual(["eligible", "eligible"]);
+        expect(queued()).toHaveLength(0);
+        expect(texts()).toEqual([]);
+        expect(fixture.requests).toHaveLength(0);
+        expect(ledger.operatorGeneration(sessionId)?.driver).toBe(
+          scenario === "t3" ? "t3" : "brain",
+        );
+
+        if (scenario === "brain" || scenario === "named") {
+          if (scenario === "named") {
+            say("input", 200, "Inspect the fixture");
+            say("output", 250, "Synthetic visual detail");
+            await until(() => inspected === 1);
+            expect(
+              ledger
+                .replay(sessionId, 0)
+                .events.find((e) => e.eventId === "voice:synthetic-provider:user:200")
+                ?.ingestionPolicy,
+            ).toBe("exclude");
+          }
+          fixture.answer(() => "Synthetic work result");
+          say("input", 300, "Run the fixture");
+          push({ type: "session.delegation.created", delegation: { id: "work" } });
+          await until(
+            () =>
+              ledger.delegationForProviderCall(sessionId, providerSessionId, "work")
+                ?.callbackState === "sent",
+          );
+          say("output", 360, "Spoken work result");
+          await until(() => ledger.hasEvent("voice:synthetic-provider:assistant:360"));
+          expect(fixture.requests).toHaveLength(1);
+          expect(fixture.requests[0]!.tools).not.toContain("memory_retain");
+          gateway.addBackground({
+            voiceSessionId: sessionId,
+            providerSessionId,
+            brief: "Synthetic private briefing",
+          });
+          say("input", 500, "More caller speech");
+          say("output", 560, "Private answer");
+          await until(() => classified === 3 + inspected);
+        } else if (scenario === "t3") bank.offline = true;
+        else if (scenario === "owner") {
+          const replacement = await connect(runtime.port!, sessionId);
+          epoch = replacement.epoch;
+          cleanups.push(replacement.close);
+        } else if (scenario === "disabled") receipts.disableCapture(receipts.captureDestination()!);
+        else if (scenario === "reset") {
+          owner.send(reset(sessionId, epoch, "reset", 1));
+          await until(() => ledger.operatorGeneration(sessionId)?.threadGeneration === 2);
+        }
+        await signal("DELETE");
+        expect(t3.created).toEqual([]);
+        expect(t3.actions).toEqual([]);
+        if (scenario === "brain" || scenario === "named") {
+          await until(() => receipts.find(liveId("user:500"))?.status === "completed");
+          expect(texts()).toEqual([
+            "Synthetic question",
+            ...(scenario === "brain" ? ["Synthetic answer"] : []),
+            ...captured(ledger, sessionId).map((row) => row.text),
+            "More caller speech",
+          ]);
+          expect(texts().filter((t) => t === "Run the fixture")).toHaveLength(1);
+          expect(receipts.find(liveId("user:300"))).toBeNull();
+          expect(receipts.find(liveId("assistant:360"))).toBeNull();
+          expect(receipts.find(liveId("assistant:560"))).toBeNull();
+          expect(receipts.find(liveId("user:200"))).toBeNull();
+          expect(receipts.find(liveId("assistant:250"))).toBeNull();
+          expect(queued()).toHaveLength(0);
+        } else {
+          expect(queued()).toHaveLength(scenario === "t3" ? 2 : 0);
+          expect(texts()).toEqual([]);
+        }
+        expect(errors).toEqual([]);
+      } finally {
+        owner.close();
+        await stop();
+        await runtime.close();
+        ledger.close();
+      }
+      if (scenario !== "brain" && scenario !== "t3" && scenario !== "named") return;
+      bank.offline = false;
+      const restarted = openLedger("brain");
+      const completed = () =>
+        restarted.database
+          .query("SELECT request_id FROM hindsight_retain_receipts WHERE status = 'completed'")
+          .all();
+      const stopAgain = startLedgerCapture(restarted, configure(restarted), error);
+      try {
+        await until(() => completed().length >= 2);
+        if (scenario === "t3") expect(texts()).toEqual(["Synthetic question", "Synthetic answer"]);
+        expect(bank.records[0]).toMatchObject({ author: "bex", original_id: liveId("user:100") });
+        if (scenario === "named") expect(texts()).not.toContain("Synthetic answer");
+        else
+          expect(bank.records[1]).toMatchObject({
+            author: "kate-dev",
+            original_id: liveId("assistant:160"),
+          });
+        expect(new Set(bank.records.map((r) => r.original_id)).size).toBe(bank.records.length);
+        expect(completed()).toHaveLength(bank.records.length);
+        expect(errors).toEqual([]);
+      } finally {
+        await stopAgain();
+        restarted.close();
+      }
+    },
+    10_000,
+  );
 
   test("first use: one brain generation looks up, removes a watch on approval, recalls memory and calls back to voice, with T3 offline", async () => {
     const authorization = "Bearer first-use-fixture";

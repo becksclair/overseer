@@ -136,6 +136,7 @@ import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
+import { migrateHindsightLive } from "./hindsight-live.ts";
 import { migrateBrainEvidence } from "./learning/brain-evidence.ts";
 import { SCHEMA_VERSION } from "./ledger-schema.ts";
 
@@ -532,7 +533,7 @@ export type TaskDispatch = {
   connectionEpoch: number;
   instruction: string;
   ingestionPolicy: CommandEnvelope["ingestionPolicy"];
-  requiredLookup?: "contact" | "drive" | "window";
+  requiredLookup?: "contact" | "drive" | "window" | "desktop";
   transcriptTail?: TaskSteerTranscriptTail;
   state: TaskDispatchState;
   lastError?: string;
@@ -1172,6 +1173,11 @@ export class Ledger {
       this.transaction(() => {
         migrateBrainEvidence(this.database);
         this.database.exec("PRAGMA user_version = 55");
+      });
+    if (version < 56)
+      this.transaction(() => {
+        migrateHindsightLive(this.database);
+        this.database.exec("PRAGMA user_version = 56");
       });
   }
 
@@ -3439,6 +3445,7 @@ export class Ledger {
     hash: string,
     outcome: CommandOutcome,
     completedAt: string,
+    desktop = false,
   ): void {
     const generation = this.database
       .query<{ history_generation: number }, []>(
@@ -3448,11 +3455,12 @@ export class Ledger {
     if (generation === undefined) throw new Error("Missing authority state");
     const receiptState = outcome.status === "accepted" ? "succeeded" : outcome.status;
     // The full request hash fences retries. Keep the one-use selection out of durable history.
-    const stored =
-      command.type === "TaskSteer" &&
-      (command.payload.contactNamePrefix !== undefined ||
-        command.payload.driveLookup ||
-        command.payload.windowLookup)
+    const stored = desktop
+      ? { ...command, requiresDesktopDispatch: true }
+      : command.type === "TaskSteer" &&
+          (command.payload.contactNamePrefix !== undefined ||
+            command.payload.driveLookup ||
+            command.payload.windowLookup)
         ? {
             ...command,
             payload: { instruction: command.payload.instruction },
@@ -3824,7 +3832,8 @@ export class Ledger {
     {
       queued = false,
       transcriptTail: frozenTail,
-    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail } = {},
+      desktop = false,
+    }: { queued?: boolean; transcriptTail?: TaskSteerTranscriptTail; desktop?: boolean } = {},
   ): CommitResult {
     const command = parseCommandEnvelope(input);
     if (
@@ -3934,7 +3943,7 @@ export class Ledger {
         })),
       };
       const completedAt = new Date().toISOString();
-      this.insertCommandReceipt(command, hash, outcome, completedAt);
+      this.insertCommandReceipt(command, hash, outcome, completedAt, desktop);
       if (command.type === "TaskSteer") {
         const taskId = command.taskId ?? command.commandId;
         this.database
@@ -5820,8 +5829,7 @@ export class Ledger {
       throw new Error("Steering identity is required");
     if (!input.providerSessionId || !input.providerCallId)
       throw new Error("Steering provider correlation is required");
-    if (!input.instruction.trim() || input.instruction.length > 2000)
-      throw new Error("Steering instruction must contain 1-2000 characters");
+    if (!input.instruction.trim()) throw new Error("Steering instruction is required");
 
     return this.transaction(() => {
       const existing = this.delegationSteer(input.steerId);
@@ -6738,6 +6746,7 @@ export class Ledger {
                CASE WHEN json_extract(envelope_json, '$.requiresContactSelection') IS 1 THEN 'contact'
                     WHEN json_extract(envelope_json, '$.requiresDriveSelection') IS 1 THEN 'drive'
                     WHEN json_extract(envelope_json, '$.requiresWindowSelection') IS 1 THEN 'window'
+                    WHEN json_extract(envelope_json, '$.requiresDesktopDispatch') IS 1 THEN 'desktop'
                END AS lookup
         FROM command_receipts WHERE command_id = ?
       `)

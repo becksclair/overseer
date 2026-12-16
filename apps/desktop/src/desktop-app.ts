@@ -89,6 +89,7 @@ import {
 } from "@overseer/ui";
 import { createLateOutcomeClient } from "./late-outcome-client.ts";
 import { createSpeechPlaybackProbe } from "./speech-playback.ts";
+import { monitorDesktopSpeech, type DesktopSpeechMonitor } from "./desktop-speech.ts";
 import { createSyntheticMicrophone, type SyntheticMicrophone } from "./synthetic-microphone.ts";
 import { createVoiceBubbleClient } from "./voice-bubble-client.ts";
 import {
@@ -117,6 +118,11 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
+import {
+  bindComputerUseButton,
+  createComputerUseController,
+  parseComputerUseStateMessage,
+} from "./desktop-app-computer-use.ts";
 import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { operatorDriverForm } from "./operator-driver-form.ts";
@@ -353,6 +359,7 @@ let microphone: MediaStream | undefined;
 let remoteAudio: HTMLAudioElement | undefined;
 let audioContext: AudioContext | undefined;
 let micAnalyser: AnalyserNode | undefined;
+let desktopSpeech: DesktopSpeechMonitor | undefined;
 let outputAnalyser: AnalyserNode | undefined;
 let geminiCapture: AudioWorkletNode | undefined;
 let voiceProvider: "openai" | "gemini" = "openai";
@@ -957,6 +964,22 @@ const commandContent = element<HTMLElement>("#command-content");
 const commandInsert = element<HTMLButtonElement>("#command-insert");
 commandButton.hidden = !window.overseer.localCommands;
 
+const computerUseButton = bindComputerUseButton(
+  {
+    button: element<HTMLButtonElement>("#computer-use-toggle"),
+    description: element<HTMLElement>("#computer-use-description"),
+    live: element<HTMLElement>("#computer-use-live"),
+  },
+  () => computerUse.toggle(),
+);
+const computerUse = createComputerUseController({
+  supported: Boolean(window.overseer.localComputerUse),
+  ensureControl: () => ensureComposerControl(),
+  send: (message) => window.overseer.control.send(message),
+  onRender: (view) => computerUseButton.render(view),
+  onError: (message) => entry("error", message),
+});
+
 function commandScope() {
   const selected = selectedCatalogItem();
   if (
@@ -1061,6 +1084,7 @@ function updateComposerAvailability() {
   const hasText = taskInput.value.trim().length > 0;
   taskInput.disabled = !canCompose;
   commandButton.disabled = !commandScope();
+  computerUse.setSessionBlocked(Boolean(selectedCatalogItem()?.deletion));
   chooser.current();
   lookPicker.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
@@ -1178,6 +1202,7 @@ function selectedCatalogItem(): SessionCatalogItem | undefined {
 function setSessionSelection(selection: SessionSelection) {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
+  if (selection.sessionId !== sessionSelection.sessionId) computerUse.reset(true);
   sessionSelection = selection;
   persistSessionSelection(localStorage, selection);
   sessionCatalogRequestFence = invalidateSessionCatalogLookup(sessionCatalogRequestFence);
@@ -1653,6 +1678,7 @@ function handleControlEvent(event: EventEnvelope) {
   if (identity && event.sessionId !== identity.sessionId) return;
   if (event.type === "SessionOwnerChanged" && commandDialog.open) chooser.cancel();
   if (event.type === "SessionOwnerChanged" && lookDialog.open) lookPicker.cancel();
+  if (event.type === "SessionOwnerChanged") computerUse.reset(true);
   writeSessionCursor(localStorage, event.sessionId, event.sequence);
   void sendCommand("ClientAck", { throughSequence: event.sequence }).catch(() => {});
   const selected = selectedCatalogItem();
@@ -1785,6 +1811,7 @@ window.overseer.control.onMessage((raw) => {
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
       controlLost = false;
+      computerUse.bindConnection(identity);
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
@@ -1830,7 +1857,11 @@ window.overseer.control.onMessage((raw) => {
       receiveReminderCreate(reminderCreateControlMessageSchema.parse(message));
     else if (message.type === "reminder.move")
       receiveReminderMove(reminderMoveControlMessageSchema.parse(message));
-    else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
+    else if (message.type === "computer-use.state") {
+      const state = parseComputerUseStateMessage(message);
+      if (!state) throw new Error("Invalid computer-use.state message");
+      computerUse.receiveState(state);
+    } else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
     else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
@@ -1851,6 +1882,7 @@ window.overseer.control.onMessage((raw) => {
 window.overseer.control.onStatus(() => {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
+  computerUse.reset(true);
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
@@ -2016,6 +2048,7 @@ async function waitForControl() {
 
 async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
   identity = undefined;
+  computerUse.prepareConnect();
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
@@ -2092,6 +2125,7 @@ async function withLifecycleControl<T>(
     await deliveryMessageTask;
     await window.overseer.control.disconnect();
     identity = undefined;
+    computerUse.reset(true);
     updateComposerAvailability();
     voiceProvider = "openai";
   }
@@ -2129,6 +2163,7 @@ async function resetSelectedSession() {
     });
   });
   clearSessionCursor(localStorage, selected.sessionId);
+  computerUse.reset(true);
   clearWorkStatus();
   clearTimeline("Session reset. Press Start voice to continue with its new empty operator thread.");
   await refreshSessionCatalog();
@@ -2345,6 +2380,30 @@ async function startGeminiMedia(
   analyserFrame = requestAnimationFrame(updateOrbAudio);
 }
 
+function watchDesktopSpeech(source: AudioNode, sink: AudioNode, sessionId: string) {
+  const call = callGeneration;
+  const workletUrl =
+    location.protocol === "http:"
+      ? "/src/desktop-speech-worklet.ts"
+      : "./dist/desktop-speech-worklet.js";
+  desktopSpeech = monitorDesktopSpeech(source, sink, workletUrl, {
+    identity: () =>
+      running && call === callGeneration && !controlLost && identity?.sessionId === sessionId
+        ? identity
+        : undefined,
+    async send(edge) {
+      // Scripted runs compare these times with the recording and the Mac's own actions.
+      const trace = (step: string) =>
+        syntheticMicrophone?.record({ type: `overseer.desktop-speech.${edge.phase}.${step}` });
+      trace("heard");
+      const result = await window.overseer.control.send(edge);
+      trace(result.sent ? "sent" : "refused");
+      return result;
+    },
+  });
+  desktopSpeech.ready.catch(() => entry("error", "Computer Use can't hear when you start talking"));
+}
+
 async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   if (!identity) throw new Error("Control session is not ready");
   microphone = await openMicrophone();
@@ -2354,9 +2413,13 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   micAnalyser.fftSize = 512;
   const mutedMonitor = audioContext.createGain();
   mutedMonitor.gain.value = 0;
-  audioContext.createMediaStreamSource(microphone).connect(micAnalyser);
+  const microphoneSource = audioContext.createMediaStreamSource(microphone);
+  microphoneSource.connect(micAnalyser);
   micAnalyser.connect(mutedMonitor);
   mutedMonitor.connect(audioContext.destination);
+  // Computer Use needs the app's own daemon, so no other daemon is sent speech edges.
+  if (window.overseer.localCommands)
+    watchDesktopSpeech(microphoneSource, mutedMonitor, identity.sessionId);
 
   const currentPeer = new RTCPeerConnection();
   const currentEvents = createOpenAiEventChannel(currentPeer, dcid);
@@ -2414,6 +2477,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  desktopSpeech?.close();
+  desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";
   closeFarewell();
   liveSpeaking?.close();
@@ -2452,6 +2517,7 @@ async function stopSession() {
   }
   await window.overseer.control.disconnect();
   identity = undefined;
+  computerUse.reset(true);
   voiceProvider = "openai";
   updateComposerAvailability();
   interruptButton.disabled = true;

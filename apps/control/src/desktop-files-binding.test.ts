@@ -1,0 +1,839 @@
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { consumeComputerObservation, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
+import { DesktopAccess } from "./desktop-access.ts";
+import { bindDesktop } from "./desktop-binding.ts";
+import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
+import type { SkyDesktopResult } from "./sky-desktop.ts";
+import { skyDesktopTools } from "./sky-desktop-tools.ts";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => {
+  for (const end of cleanup.splice(0).toReversed()) await end();
+});
+const owner = {
+  sessionId: "mac",
+  ownerId: "operator",
+  connectionEpoch: 6,
+  threadGeneration: 4,
+  contextEpoch: 2,
+};
+const list = "desktop_list_folder";
+const move = "desktop_move_file";
+const rename = "desktop_rename_file";
+const find = "desktop_find_entries";
+const windows = "desktop_list_windows";
+const apple = ["desktop_activate_window", { pid: 45, window_id: 57 }] as [string, object];
+
+function fixture(mode: "on" | "read" = "on", service?: DesktopFiles, onlyRead = false) {
+  const next: SkyDesktopResult[] = [];
+  const scopes: string[] = [];
+  const receipts: string[] = [];
+  const events: string[] = [],
+    notices: string[] = [],
+    status: string[] = [];
+  const access = new DesktopAccess({
+    preview: {
+      start() {},
+      stop() {},
+      latest() {
+        return undefined;
+      },
+    },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  if (mode === "on") access.set(owner, true);
+  const run = access.begin(owner, "synthetic", mode)!;
+  cleanup.push(() => run.finish());
+  let held = "before";
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      invoke: async (name) => {
+        events.push(name);
+        return next.shift() ?? { kind: "windows", windows: [], omitted: 0 };
+      },
+      isLatest: (id) => id === held,
+      invalidate() {
+        events.push("invalidate");
+        held = "";
+      },
+      dispose() {
+        events.push("dispose");
+      },
+    },
+    run,
+    {
+      admitted: Promise.resolve(true),
+      current: () => true,
+      readOnly: onlyRead,
+      references: ["Move the brief to Archive."],
+      files: service,
+      progress: (text, silent) => {
+        if (!silent) status.push(text);
+      },
+      reportScope: (scope) => scopes.push(scope),
+      verifiedChange: (kind) => receipts.push(kind),
+      stopped: (text) => notices.push(text),
+    },
+  );
+  let id = 0;
+  function batch(...calls: [string, object][]) {
+    return Promise.all(
+      calls.map(async ([name, args], index) => {
+        const value = await binding.invoke(name, args, {
+          signal: run.signal,
+          toolCallId: "file-" + ++id,
+          desktopBatch: { index, size: calls.length },
+        });
+        return consumeComputerObservation(value, async (lease) => lease.data, "desktop");
+      }),
+    );
+  }
+  return { events, notices, status, binding, access, batch, run, next, scopes, receipts };
+}
+
+function directory() {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "overseer-private-folder-"));
+  cleanup.push(() => rmSync(root, { recursive: true }));
+  const path = (...parts: string[]) => join(root, ...parts);
+  for (const folder of ["Inbox", "Archive", "Ready", "Control"]) mkdirSync(path(folder));
+  writeFileSync(path("Inbox", "sample.txt"), "synthetic-source");
+  writeFileSync(path("Control", "sample.txt"), "control");
+  const { dev, ino } = statSync(root, { bigint: true });
+  const files = createDesktopFiles(root, { dev: String(dev), ino: String(ino) })!;
+  expect(files).toBeDefined();
+  cleanup.push(() => files.dispose());
+  return { path, files };
+}
+
+type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+function entry(result: unknown, name: string) {
+  const found = (result as Listings).entries.find((x) => x.name === name);
+  if (!found) throw new Error("Missing synthetic entry");
+  return found.handle;
+}
+
+test.skipIf(process.platform !== "darwin")(
+  "a repeated root listing after a Finder check guides the next lookup without spending a move",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const observe = (binding: typeof p.binding) =>
+      binding.tools.find((t) => t.name === "desktop_observe")!.description;
+    const [root] = await p.batch([list, { folder: "root" }]);
+    expect(root).not.toHaveProperty("repetition");
+    await p.batch([windows, { app: "Finder" }]);
+    const [again] = await p.batch([list, {}]);
+    expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
+    expect(again).not.toHaveProperty("reviewVerifiedChange");
+    expect(again).toHaveProperty("repeatedPage", true);
+    expect(again).toMatchObject({ entries: (root as Listings).entries });
+    expect(p.status).toEqual([]);
+    const [child] = await p.batch([list, { folder: entry(again, "Inbox") }]);
+    expect(child).not.toHaveProperty("repetition");
+    const [another] = await p.batch([find, { folder: "root", name: "Ready" }]);
+    expect(another).not.toHaveProperty("repetition");
+    writeFileSync(path("fresh.txt"), "new");
+    const [changed] = await p.batch([list, {}]);
+    expect(changed).not.toHaveProperty("repetition");
+    const [moved] = await p.batch([
+      move,
+      { folder: entry(changed, "Ready"), source: entry(child, "sample.txt") },
+    ]);
+    expect(moved).toMatchObject({ effect: "verified" });
+    expect(p.binding.tools[0]!.name).toBe(list);
+    expect(observe(p.binding)).toContain("desktop_list_folder");
+    expect(observe(fixture("on").binding)).not.toContain("desktop_list_folder");
+    expect(observe(fixture("on", files, true).binding)).not.toContain("desktop_list_folder");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a verified native move describes the immediate source and leaves earlier changes unclaimed",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const archive = entry(root, "Archive");
+    const ready = entry(root, "Ready");
+    const [current] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const [first] = await p.batch([
+      move,
+      { source: entry(current, "sample.txt"), folder: archive },
+    ]);
+    expect(first).toMatchObject({
+      proof: { sourceFolderName: "Inbox", folderName: "Archive", sourceAbsent: true },
+    });
+    const [later] = await p.batch([list, { folder: archive }]);
+    const [last] = await p.batch([move, { source: entry(later, "sample.txt"), folder: ready }]);
+    expect(last).toMatchObject({
+      proof: { sourceFolderName: "Archive", folderName: "Ready", sourceAbsent: true },
+      reportScope: expect.stringContaining("Do not infer"),
+    });
+    expect(JSON.stringify(last)).not.toContain("Inbox");
+    expect(p.receipts).toEqual(["file_moved", "file_moved"]);
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "rotating folder checks remember each page and empty search independently, including parallel lookups",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, { folder: "root" }]);
+    const inbox = entry(root, "Inbox");
+    const archive = entry(root, "Archive");
+    const ready = entry(root, "Ready");
+    const look = (folder: string): [string, object] => [list, { folder }];
+    const search = (name: string): [string, object] => [find, { folder: ready, name }];
+    const [a, b] = await p.batch(look(inbox), look(archive));
+    expect(a).toMatchObject({ folderName: "Inbox" });
+    expect(b).toMatchObject({ folderName: "Archive" });
+    expect(a).not.toHaveProperty("repetition");
+    expect(b).not.toHaveProperty("repetition");
+    const [firstMiss] = await p.batch(search("missing.txt"));
+    expect(firstMiss).not.toHaveProperty("repetition");
+    await p.batch([windows, { app: "Finder" }]);
+    const [empty, listed, otherMiss] = await p.batch(
+      look(archive),
+      look(inbox),
+      search("different.txt"),
+    );
+    expect(empty).toHaveProperty("repetition");
+    expect(listed).toHaveProperty("repetition");
+    expect(otherMiss).not.toHaveProperty("repetition");
+    const [sameMiss] = await p.batch(search("missing.txt"));
+    expect(sameMiss).toHaveProperty("repetition");
+    expect(JSON.stringify(sameMiss)).not.toContain("missing.txt");
+    writeFileSync(path("Inbox", "added.txt"), "added");
+    const [fresh, prior] = await p.batch(look(inbox), look(archive));
+    expect(fresh).not.toHaveProperty("repetition");
+    expect(prior).toHaveProperty("repetition");
+    const [moved] = await p.batch([move, { source: entry(fresh, "sample.txt"), folder: ready }]);
+    expect(moved).toMatchObject({
+      effect: "verified",
+      proof: { sourceFolderName: "Inbox", folderName: "Ready" },
+    });
+    const [after] = await p.batch(look(archive));
+    expect(after).not.toHaveProperty("repetition");
+    expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a verified move and a refused sibling retain distinct outcomes and progress",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Ready", "other.txt"), "untouched");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const [ok, blocked, skipped] = await p.batch(
+      [move, { source: entry(source, "sample.txt"), folder }],
+      [move, { source: entry(source, "other.txt"), folder }],
+      apple,
+    );
+    expect(ok).toMatchObject({ effect: "verified", proof: { sourceAbsent: true } });
+    expect(blocked).toMatchObject({ code: "DestinationExists" });
+    expect(skipped).toMatchObject({ code: "PriorStepIncomplete" });
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.status.join(" ")).toContain("reached its destination");
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("Nothing was replaced");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Inbox", "other.txt"), "utf8")).toBe("second");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("untouched");
+    await p.batch([list, { folder }]);
+    const [remaining] = await p.batch([list, { folder }]);
+    expect(remaining).toHaveProperty("repetition");
+    expect(remaining).not.toHaveProperty("reviewVerifiedChange");
+    expect(p.receipts).toEqual(["file_moved"]);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a successful new read settles a stale file lookup without hiding a later verified change",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
+    expect(denied).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    const [root] = await p.batch([list, {}]);
+    expect(root).toMatchObject({ kind: "entries" });
+    expect(p.binding.desktop!.canReport!()).toBe(true);
+    expect(p.scopes.at(-1)).toBe("observed");
+    expect(p.notices).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "repairing one collision leaves a skipped file pending until it also moves",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Inbox", "third.txt"), "third");
+    writeFileSync(path("Ready", "other.txt"), "control");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const a = entry(inbox, "sample.txt"),
+      b = entry(inbox, "other.txt"),
+      c = entry(inbox, "third.txt");
+    const [first, collision, skipped] = await p.batch(
+      [move, { source: a, folder }],
+      [move, { source: b, folder }],
+      [move, { source: c, folder }],
+    );
+    expect(first).toMatchObject({ effect: "verified" });
+    expect(collision).toMatchObject({ code: "DestinationExists" });
+    expect(skipped).toMatchObject({ code: "PriorStepIncomplete" });
+    const [repaired] = await p.batch([rename, { source: b, folder, new_name: "another.txt" }]);
+    expect(repaired).toMatchObject({
+      effect: "verified",
+      reportScope: expect.stringContaining("[observed]"),
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("didn't run");
+    expect(readFileSync(path("Inbox", "third.txt"), "utf8")).toBe("third");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("control");
+    expect((await p.batch([move, { source: c, folder }]))[0]).toMatchObject({ effect: "verified" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    expect(readFileSync(path("Ready", "third.txt"), "utf8")).toBe("third");
+  },
+);
+
+test.skipIf(process.platform !== "darwin").each(["metadata", "replacement", "unissued"] as const)(
+  "a later verified move settles only a refusal for the same file or a missed lookup (%s)",
+  async (change) => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const parent = entry(root, "Inbox"),
+      folder = entry(root, "Ready");
+    const [original] = await p.batch([list, { folder: parent }]);
+    const source = change === "unissued" ? crypto.randomUUID() : entry(original, "sample.txt");
+    const before = path("Inbox", "sample.txt");
+    if (change === "metadata") chmodSync(before, 0o400);
+    if (change === "replacement") {
+      renameSync(before, path("Inbox", "old.txt"));
+      writeFileSync(before, "new file");
+    }
+    const [stale] = await p.batch([move, { source, folder }]);
+    expect(stale).toMatchObject({ code: "StaleEntry" });
+    expect(existsSync(path("Ready", "sample.txt"))).toBe(false);
+    const [refreshed] = await p.batch([list, { folder: parent }]);
+    const fresh = entry(refreshed, "sample.txt");
+    expect(fresh).not.toBe(source);
+    expect((await p.batch([move, { source: fresh, folder }]))[0]).toMatchObject({
+      effect: "verified",
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe(change === "replacement" ? "partial" : "verified");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(change !== "replacement");
+    if (change === "replacement")
+      expect(readFileSync(path("Inbox", "old.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe(
+      change === "replacement" ? "new file" : "synthetic-source",
+    );
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "only resolving the blocked source clears a collision, even across intervening reads and writes",
+  async () => {
+    const { files, path } = directory();
+    writeFileSync(path("Inbox", "other.txt"), "second");
+    writeFileSync(path("Ready", "other.txt"), "control");
+    writeFileSync(path("Inbox", "third.txt"), "third");
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const folder = entry(root, "Ready");
+    const change = (name: string, new_name?: string) =>
+      p.batch([
+        new_name ? rename : move,
+        { source: entry(input, name), folder, ...(new_name && { new_name }) },
+      ]);
+    expect((await change("sample.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect((await change("other.txt"))[0]).toMatchObject({ code: "DestinationExists" });
+    await p.batch([list, {}]);
+    expect((await change("third.txt"))[0]).toMatchObject({
+      effect: "verified",
+      reportScope: expect.stringContaining("[observed]"),
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.at(-1)).toContain("Nothing was replaced");
+    expect((await change("other.txt", "second copy.txt"))[0]).toMatchObject({ effect: "verified" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    expect(readFileSync(path("Ready", "other.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Ready", "second copy.txt"), "utf8")).toBe("second");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a GUI refusal leaves file proof available for a partial report",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [source] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    p.next.push({ kind: "refused", code: "PermissionRequired", reason: "private" });
+    await p.batch(
+      [move, { source: entry(source, "sample.txt"), folder: entry(root, "Ready") }],
+      apple,
+    );
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.status.join(" ")).toContain("reached its destination");
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join(" ")).not.toContain("private");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a refused file lookup and a fresh GUI check can support a partial answer",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const [denied] = await p.batch([list, { folder: crypto.randomUUID() }]);
+    expect(denied).toMatchObject({ kind: "refused" });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    await p.batch([windows, {}]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("partial");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+  },
+);
+
+test
+  .skipIf(process.platform !== "darwin")
+  .each(["ButtonAlreadyPressed", "ButtonDeliveryUncertain"] as const)(
+  "a verified file move after %s preserves the actual button outcome",
+  async (code) => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const confirmed = code === "ButtonAlreadyPressed";
+    p.next.push(
+      {
+        kind: "action",
+        action: "desktop_click",
+        completed: confirmed,
+        effect: confirmed ? "unchanged" : "unknown",
+        ...(confirmed && { buttonStillVisible: true as const }),
+        observation: {
+          id: "before",
+          window: {
+            app: "Safari",
+            bundle_id: "com.apple.Safari",
+            pid: 1,
+            window_id: 42,
+            focused: true,
+            hidden: false,
+            title: "Drawing",
+          },
+          width: 3,
+          height: 2,
+          accessibility: "complete",
+          omitted: 0,
+          elements: [],
+          png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+        },
+      },
+      { kind: "refused", code, reason: "private" },
+    );
+    const click: [string, object] = ["desktop_click", { observation: "before", element: 0 }];
+    await p.batch(click);
+    expect((await p.batch(click))[0]).toMatchObject({ kind: "refused", code });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    const [root] = await p.batch([list, {}]);
+    const [input] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const [change] = await p.batch([
+      move,
+      { source: entry(input, "sample.txt"), folder: entry(root, "Ready") },
+    ]);
+    expect(change).toMatchObject({ effect: "verified" });
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(p.binding.desktop!.canReport!("effect")).toBe(confirmed);
+    if (confirmed) {
+      expect(p.scopes.at(-1)).toBe("verified");
+      await p.batch([list, {}]);
+      expect((await p.batch([list, {}]))[0]).toMatchObject({ reviewVerifiedChange: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "file discovery cannot settle or mask an unconfirmed GUI input",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    p.next.push({
+      kind: "action",
+      action: "desktop_press_key",
+      completed: false,
+      effect: "unknown",
+    });
+    await p.batch(["desktop_press_key", { observation: "before", key: "cmd+v" }]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    await p.batch([list, {}]);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    expect(p.scopes).toEqual([]);
+  },
+);
+
+test("a read or an unanchored action never acquires file tools", async () => {
+  const files: DesktopFiles = {
+    tools: [],
+    sourceKey: () => undefined,
+    invoke: async () => {
+      throw Error("unexpected file access");
+    },
+    dispose() {},
+  };
+  for (const p of [fixture("read", files), fixture("on", files, true), fixture()]) {
+    expect(p.binding.tools.some((tool) => tool.name === list)).toBe(false);
+    await expect(p.batch([list, {}])).rejects.toThrow("outside the live grant");
+  }
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "file tools prove the move into Ready, discard stale screen evidence and protect other folders",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const dest = entry(root, "Ready");
+    const [inbox] = await p.batch([find, { folder: entry(root, "Inbox"), name: "sample" }]);
+    expect(JSON.stringify(inbox)).toContain(dest);
+    expect(JSON.stringify(inbox)).not.toContain(path());
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    const source = entry(inbox, "sample.txt");
+    const [proof] = await p.batch([move, { source, folder: dest }]);
+    expect(proof).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: {
+        kind: "file_moved",
+        sourceAbsent: true,
+        folder: dest,
+        name: "sample.txt",
+        folderName: "Ready",
+      },
+      reportScope: expect.stringContaining("independently verified"),
+    });
+    expect(p.events).toEqual(["invalidate"]);
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    const [lookedAgain] = await p.batch([list, { folder: dest }]);
+    expect(lookedAgain).not.toHaveProperty("reportScope");
+    expect(lookedAgain).not.toHaveProperty("reviewVerifiedChange");
+    const [repeated] = await p.batch([list, { folder: dest }]);
+    expect(repeated).toMatchObject({
+      reviewVerifiedChange: true,
+      repetition: expect.stringContaining("verified file changes"),
+    });
+    expect(JSON.stringify((repeated as { repetition: string }).repetition)).not.toContain(
+      "sample.txt",
+    );
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.scopes.at(-1)).toBe("verified");
+    expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    const [stale] = await p.batch([move, { source, folder: dest }]);
+    expect(stale).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    // A retired handle is a failed lookup. Reading afresh settles that lookup.
+    const [found] = await p.batch([list, { folder: dest }]);
+    expect(found).toHaveProperty("reviewVerifiedChange", true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    p.access.set(owner, false);
+    await expect(p.batch([list, {}])).rejects.toThrow();
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a collision stops later siblings and cannot silently turn into a GUI move",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const source = entry(inbox, "sample.txt");
+    const [first, skipped] = await p.batch(
+      [move, { source, folder: entry(root, "Control") }],
+      apple,
+      [windows, {}],
+    );
+    expect(first).toMatchObject({ kind: "refused", code: "DestinationExists" });
+    expect(skipped).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+    expect(p.events).toEqual([windows]);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join("")).toContain("Nothing was replaced");
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    expect(readFileSync(path("Inbox", "sample.txt"), "utf8")).toBe("synthetic-source");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "file calls and window lookups overlap before a write, and a Stop withdraws it",
+  async () => {
+    const { files, path } = directory();
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const p = fixture("on", {
+      ...files,
+      async invoke(name, args, grant) {
+        if (name === find) {
+          started.resolve();
+          await gate.promise;
+        }
+        return files.invoke(name, args, grant);
+      },
+    });
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { folder: entry(root, "Inbox") }]);
+    const source = entry(inbox, "sample.txt");
+    const work = p.batch(
+      [find, { name: "Ready" }],
+      [windows, {}],
+      [move, { source, folder: entry(root, "Archive") }],
+    );
+    await Promise.race([started.promise, work]);
+    await Bun.sleep(2);
+    expect(p.events).toEqual([windows]);
+    p.access.speech(owner, "start");
+    gate.resolve();
+    p.access.speech(owner, "cancel");
+    await expect(work).rejects.toThrow();
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.status).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "uncertain native change stops every driver and cannot be replayed",
+  async () => {
+    const { files } = directory();
+    let attempts = 0;
+    const p = fixture("on", {
+      ...files,
+      async invoke() {
+        attempts++;
+        return { kind: "action", action: "desktop_move_file", effect: "unknown", completed: false };
+      },
+    });
+    const args = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
+    await expect(p.batch([move, args], apple)).rejects.toThrow();
+    await expect(p.batch(apple)).rejects.toThrow();
+    expect(p.events.filter((x) => x === apple[0])).toEqual([]);
+    expect(attempts).toBe(1);
+    expect(p.receipts).toEqual([]);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    expect(p.notices.join("")).toContain("couldn't verify");
+  },
+);
+
+test.skipIf(process.platform !== "darwin").each(["destination-first", "source-first"] as const)(
+  "Brain can use separate finds in one folder and remember the verified action after relisting (%s)",
+  async (order) => {
+    const { path, files } = directory();
+    const key = path(".test-key");
+    writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
+    writeFileSync(path("Brief 350.txt"), "synthetic-only");
+    const p = fixture("on", files);
+    const model = startCompletionsFixture();
+    cleanup.push(() => model.stop());
+    let source = "",
+      target = "",
+      confirmed = false,
+      privateHandle = false;
+    const steps =
+      order === "source-first" ? ["Brief 350.txt", "Ready"] : ["Ready", "Brief 350.txt"];
+    model.inspect((messages, tools) => {
+      const step = model.requests.length;
+      const last = messages.at(-1)?.content;
+      const current = typeof last === "string" ? last : "";
+      const call = (toolCall: string, args: object) => {
+        expect(tools.some((t) => t.function.name === toolCall)).toBe(true);
+        model.end({ toolCall, toolArguments: JSON.stringify(args) });
+        model.answer(() => "");
+      };
+      if (step <= 2) return call(find, { name: steps[step - 1] });
+      if (step === 3) {
+        source = current.match(/"handle":"([a-f0-9-]+)","name":"Brief 350\.txt"/u)?.[1] ?? "";
+        target = current.match(/"handle":"([a-f0-9-]+)","name":"Ready"/u)?.[1] ?? "";
+        if (source && target) return call(move, { source, folder: target });
+      }
+      if (step === 4 && current.includes('"sourceAbsent":true')) return call(list, {});
+      if (step === 5) {
+        confirmed =
+          current.includes('"proofKind":"file_moved"') && current.includes('"effect":"verified"');
+        privateHandle = current.includes(source);
+      }
+      model.end({});
+      model.answer(() => (confirmed ? "The brief reached Ready." : "I couldn't confirm the move."));
+    });
+    const manager = new BrainOperatorManager({
+      systemPrompt: "File fixture",
+      fireworksKeyFile: key,
+      fireworksTestBaseUrl: model.baseUrl,
+    });
+    cleanup.push(() => manager.close());
+    const operator = await manager.create("same-root", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const stream = await operator.events(AbortSignal.timeout(6000));
+    const result = await operator.dispatch(
+      { kind: "prompt", commandId: "place", text: "Put Brief 350.txt in Ready." },
+      { tools: p.binding },
+    );
+    expect(result.kind).toBe("accepted");
+    const events = [];
+    for await (const e of stream) {
+      events.push(e);
+      if (["completed", "failed", "cancelled"].includes(e.kind)) break;
+    }
+    expect(model.requests).toHaveLength(5);
+    expect(confirmed).toBe(true);
+    expect(privateHandle).toBe(false);
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(p.events).toEqual(["invalidate"]);
+    expect(existsSync(path("Brief 350.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "Brief 350.txt"), "utf8")).toBe("synthetic-only");
+    for (const secret of [source, target, path(), "synthetic-only"])
+      expect(JSON.stringify(events)).not.toContain(secret);
+  },
+);
+
+test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
+  "Brain file dispatch keeps references private, checks the corrected destination (%s)",
+  async (mode) => {
+    const { path, files } = directory();
+    const key = path(".test-key");
+    writeFileSync(key, "fw_synthetic\n", { mode: 0o600 });
+    const p = fixture("on", files);
+    const model = startCompletionsFixture();
+    cleanup.push(() => model.stop());
+    let target = "",
+      source = "",
+      from = "",
+      proof = false,
+      corrected = false;
+    model.inspect((messages, tools) => {
+      const wire = JSON.stringify(messages);
+      if (wire.includes("Move the brief to Archive.") && wire.includes("Use Ready instead"))
+        corrected = true;
+      const final = messages.at(-1)?.content;
+      const text = typeof final === "string" ? final : "";
+      // Use only arguments actually offered on the private wire. This fixture
+      // has no direct access to file handles or the tool adapter's state.
+      function get(name: string) {
+        const match = text.match(new RegExp('"handle":"([a-f0-9-]+)","name":"' + name + '"'));
+        if (!match?.[1]) throw new Error("Missing file reference");
+        return match[1];
+      }
+      const call = (toolCall: string, args: object) => {
+        if (!tools.some((t) => t.function.name === toolCall)) throw Error("Tool missing");
+        model.end({ toolCall, toolArguments: JSON.stringify(args) });
+        model.answer(() => "");
+      };
+      if (model.requests.length === 1) return call(list, {});
+      if (model.requests.length === 2) {
+        from = get("Inbox");
+        return call(find, { folder: from, name: "sample.txt" });
+      }
+      if (model.requests.length === 3) {
+        target = get("Ready");
+        source = get("sample.txt");
+        return call(move, { source, folder: target });
+      }
+      proof =
+        text.includes('"file_moved"') &&
+        text.includes('"sourceAbsent":true') &&
+        text.includes(target);
+      model.end({});
+      model.answer(() =>
+        mode === "report" ? "Moved the file into Ready." : "The source was " + source,
+      );
+    });
+    const manager = new BrainOperatorManager({
+      systemPrompt: "File fixture",
+      fireworksKeyFile: key,
+      fireworksTestBaseUrl: model.baseUrl,
+    });
+    cleanup.push(() => manager.close());
+    const operator = await manager.create("session", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const stream = await operator.events(AbortSignal.timeout(6000));
+    const result = await operator.dispatch(
+      { kind: "prompt", commandId: "replace", text: "Use Ready instead for sample.txt." },
+      { tools: p.binding },
+    );
+    expect(result.kind).toBe("accepted");
+    const events = [];
+    for await (const event of stream) {
+      events.push(event);
+      if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+    }
+    expect(corrected).toBe(true);
+    expect(model.requests).toHaveLength(4);
+    expect(proof).toBe(true);
+    expect(p.events).toEqual(["invalidate"]);
+    expect(existsSync(path("Inbox", "sample.txt"))).toBe(false);
+    expect(existsSync(path("Archive", "sample.txt"))).toBe(false);
+    expect(readFileSync(path("Ready", "sample.txt"), "utf8")).toBe("synthetic-source");
+    expect(readFileSync(path("Control", "sample.txt"), "utf8")).toBe("control");
+    for (const secret of [source, target, from, path(), "synthetic-source"])
+      expect(JSON.stringify(events)).not.toContain(secret);
+    expect(events.at(-1)?.kind).toBe(mode === "report" ? "completed" : "failed");
+  },
+);

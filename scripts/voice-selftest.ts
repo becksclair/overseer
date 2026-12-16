@@ -102,7 +102,7 @@ function options(argv: string[]) {
   };
 }
 
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((done, fail) => {
     const server = createServer();
     server.once("error", fail);
@@ -115,7 +115,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function until<T>(
+export async function until<T>(
   what: string,
   timeoutMs: number,
   probe: () => Promise<T | undefined> | T | undefined,
@@ -310,7 +310,7 @@ export function trimPauses(wav: Uint8Array, keepMs: number): Uint8Array {
 }
 
 /** A Chrome DevTools session on the desktop app's main page. */
-async function attach(debugPort: number) {
+export async function attach(debugPort: number) {
   const target = await until("the desktop window", 30_000, async () => {
     const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`).catch(() => undefined);
     const pages = response?.ok
@@ -339,19 +339,28 @@ async function attach(debugPort: number) {
     for (const { fail } of waiting.values()) fail(new Error("The desktop app page closed"));
     waiting.clear();
   });
+  const send = (method: string, params: Record<string, unknown>) => {
+    if (socket.readyState !== WebSocket.OPEN) throw new Error("The desktop app page closed");
+    const id = ++nextId;
+    return new Promise<any>((done, fail) => {
+      waiting.set(id, { done, fail });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  };
   return {
+    /** Click a point in the page with trusted mouse input, as the window system would. */
+    async click(x: number, y: number): Promise<void> {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        const params = { type, x, y, button: "left", clickCount: 1 };
+        const reply = await send("Input.dispatchMouseEvent", params);
+        if (reply.error) throw new Error(`Page click failed: ${reply.error.message}`);
+      }
+    },
     async evaluate<T>(expression: string): Promise<T> {
-      if (socket.readyState !== WebSocket.OPEN) throw new Error("The desktop app page closed");
-      const id = ++nextId;
-      const reply = await new Promise<any>((done, fail) => {
-        waiting.set(id, { done, fail });
-        socket.send(
-          JSON.stringify({
-            id,
-            method: "Runtime.evaluate",
-            params: { expression, awaitPromise: true, returnByValue: true },
-          }),
-        );
+      const reply = await send("Runtime.evaluate", {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
       });
       const details = reply.result?.exceptionDetails;
       if (reply.error || details)
@@ -405,7 +414,7 @@ const PARTNER_OFFER = `(async () => {
   const peer = (window.__partner = new RTCPeerConnection());
   for (const track of mic.heard.getAudioTracks()) peer.addTrack(track, mic.heard);
   peer.addEventListener("track", (event) => mic.join(event.streams[0] ?? new MediaStream([event.track])));
-  const channel = peer.createDataChannel("oai-events");
+  const channel = (window.__partnerEvents = peer.createDataChannel("oai-events"));
   channel.addEventListener("message", (message) => {
     try {
       const event = JSON.parse(message.data);
@@ -413,6 +422,7 @@ const PARTNER_OFFER = `(async () => {
         at: Date.now(),
         type: "partner." + event.type,
         ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
+        ...(event.usage ? { usage: event.usage } : {}),
       });
     } catch {}
   });
@@ -421,11 +431,12 @@ const PARTNER_OFFER = `(async () => {
 })()`;
 
 /** Start a GPT-Live session that plays the other side of the call, briefed by a scene. */
-async function startPartner(
+export async function startPartner(
   page: { evaluate<T>(expression: string): Promise<T> },
-  partner: { scene: string; voice: string; name?: string },
+  partner: { brief: string; voice: string; name?: string },
+  apiKey = process.env.OPENAI_API_KEY ?? "",
 ) {
-  const brief = (await readFile(partner.scene, "utf8")).trim();
+  const brief = partner.brief.trim();
   const scene = partner.name
     ? `Your name is ${partner.name}. Introduce yourself by that name.\n\n${brief}`
     : brief;
@@ -433,7 +444,7 @@ async function startPartner(
   const response = await fetch("https://api.openai.com/v1/live/sessions", {
     method: "POST",
     headers: {
-      authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ""}`,
+      authorization: `Bearer ${apiKey}`,
       "content-type": "application/json",
     },
     body: JSON.stringify({
@@ -619,7 +630,10 @@ async function main() {
           ? true
           : undefined,
       );
-      await startPartner(page, selected.partner);
+      await startPartner(page, {
+        ...selected.partner,
+        brief: await readFile(selected.partner.scene, "utf8"),
+      });
       console.log(`The partner (${selected.partner.voice}) joined the call`);
     }
     let seen = selected.partner ? [] : (await settle(0, 30_000)).entries;

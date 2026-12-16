@@ -1,0 +1,1317 @@
+import { describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { DesktopAccess } from "./desktop-access.ts";
+import {
+  createDesktopFiles,
+  desktopFileTools,
+  isDesktopFileRead,
+  type DesktopFiles,
+  type DesktopFilesResult,
+} from "./desktop-files.ts";
+import { openDesktopRoot } from "./desktop-files-native.ts";
+
+const list = "desktop_list_folder";
+const find = "desktop_find_entries";
+const metadata = "desktop_entry_metadata";
+const move = "desktop_move_file";
+const rename = "desktop_rename_file";
+const owner = {
+  sessionId: "mac",
+  ownerId: "owner",
+  connectionEpoch: 3,
+  threadGeneration: 2,
+  contextEpoch: 1,
+};
+type Grant = Parameters<DesktopFiles["invoke"]>[2];
+
+const identity = (path: string) => {
+  const { dev, ino } = statSync(path, { bigint: true });
+  return { dev: String(dev), ino: String(ino) };
+};
+
+function fixture() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-")));
+  const root = join(base, "Work");
+  const outside = join(base, "Elsewhere");
+  mkdirSync(root);
+  mkdirSync(outside);
+  mkdirSync(join(root, "Ready"));
+  mkdirSync(join(root, "Archive"));
+  writeFileSync(join(root, "alpha.txt"), "synthetic-only");
+  writeFileSync(join(root, "alpha-copy.txt"), "control");
+  const expected = identity(root);
+  const service = createDesktopFiles(root, expected)!;
+  const stop = new AbortController();
+  let next = 0;
+  const grant = (): Grant => ({
+    signal: stop.signal,
+    isCurrent: () => true,
+    toolCallId: String(++next),
+    input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+  });
+  const invoke = (name: string, args: unknown = {}, call = grant()) =>
+    service.invoke(name, args, call);
+  return {
+    base,
+    root,
+    outside,
+    expected,
+    identity,
+    service,
+    stop,
+    grant,
+    invoke,
+    [Symbol.dispose]() {
+      service?.dispose();
+      rmSync(base, { recursive: true });
+    },
+  };
+}
+
+function entries(result: DesktopFilesResult) {
+  if (result.kind !== "entries") throw new Error("Expected folder discovery");
+  return result;
+}
+function handle(result: DesktopFilesResult, name: string) {
+  const match = entries(result).entries.find((item) => item.name === name);
+  if (!match) throw new Error("Missing test handle");
+  return match.handle;
+}
+
+test("the first file lookup needs no handle and never offers a placeholder capability", () => {
+  const listing = desktopFileTools.find((tool) => tool.name === list)!;
+  const search = desktopFileTools.find((tool) => tool.name === find)!;
+  expect(listing.inputSchema.safeParse({}).success).toBe(true);
+  expect(search.inputSchema.safeParse({ name: "Inbox" }).success).toBe(true);
+  for (const placeholder of [
+    "00000000-0000-0000-0000-000000000000",
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",
+  ]) {
+    for (const tool of desktopFileTools) {
+      expect(JSON.stringify(tool.inputSchema.toJSONSchema({ io: "input" }))).not.toContain(
+        placeholder,
+      );
+    }
+    expect(listing.inputSchema.safeParse({ folder: placeholder }).success).toBe(false);
+    expect(listing.inputSchema.safeParse({ cursor: placeholder }).success).toBe(false);
+    expect(search.inputSchema.safeParse({ name: "Inbox", folder: placeholder }).success).toBe(
+      false,
+    );
+  }
+  expect(listing.description).toContain('{"folder":"root"}');
+});
+
+test("all file tools require strict raw arguments and opaque handles", () => {
+  expect(desktopFileTools.filter((t) => isDesktopFileRead(t.name)).map((t) => t.name)).toEqual([
+    list,
+    find,
+    metadata,
+  ]);
+  for (const tool of desktopFileTools) {
+    expect(tool.validateRawArguments).toBe(true);
+    expect(tool.inputSchema.safeParse({ path: "outside" }).success).toBe(false);
+  }
+  const listSchema = desktopFileTools.find((t) => t.name === list)!.inputSchema;
+  const findSchema = desktopFileTools.find((t) => t.name === find)!.inputSchema;
+  for (const badCursor of ["", "0", "../outside", "offset:64", "entry-064.txt"]) {
+    expect(listSchema.safeParse({ cursor: badCursor }).success).toBe(false);
+    expect(findSchema.safeParse({ name: "entry", cursor: badCursor }).success).toBe(false);
+  }
+  expect(listSchema.safeParse({ cursor: crypto.randomUUID() }).success).toBe(true);
+  expect(findSchema.safeParse({ name: "entry", cursor: crypto.randomUUID() }).success).toBe(true);
+  const schema = desktopFileTools.find((t) => t.name === rename)!.inputSchema;
+  for (const name of [
+    "",
+    ".",
+    "..",
+    ".hidden",
+    "../outside",
+    "a/b",
+    "a:b",
+    "a\\b",
+    "a\0b",
+    "a\nb",
+    "\ud800",
+    "é".repeat(130),
+  ])
+    expect(schema.safeParse({ source: crypto.randomUUID(), new_name: name }).success).toBe(false);
+});
+
+describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
+  test("the original folder selector is a read, never a source or destination handle", async () => {
+    using f = fixture();
+    const found = entries(await f.invoke(list, { folder: "root" }));
+    expect(found.folder).toEqual(found.root.handle);
+    expect(entries(await f.invoke(find, { folder: "root", name: "alpha" })).entries).toHaveLength(
+      2,
+    );
+    for (const folder of ["null", "/", "..", "home", "Inbox"]) {
+      expect(await f.invoke(list, { folder })).toMatchObject({
+        kind: "refused",
+        code: "InvalidArguments",
+      });
+    }
+    const source = handle(found, "alpha.txt");
+    expect(await f.invoke(move, { source, folder: "root" })).toMatchObject({
+      kind: "refused",
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(move, { source: "root", folder: handle(found, "Ready") })).toMatchObject({
+      kind: "refused",
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(list, { folder: crypto.randomUUID() })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(readFileSync(join(f.root, "alpha.txt"), "utf8")).toBe("synthetic-only");
+  });
+
+  test("the host pins a physical directory and matches the Finder identity", () => {
+    using f = fixture();
+    expect(f.service).toBeDefined();
+    for (const field of ["dev", "ino"])
+      expect(createDesktopFiles(f.root, { ...f.expected, [field]: "0" })).toBeUndefined();
+    symlinkSync(f.root, join(f.base, "shortcut"));
+    for (const path of [
+      "",
+      "/",
+      "relative",
+      join(f.base, "shortcut"),
+      join(f.base, "shortcut", "Ready"),
+      f.root + "/..",
+      f.root + "\0suffix",
+    ])
+      expect(createDesktopFiles(path)).toBeUndefined();
+  });
+
+  test("the enumeration descriptor must still name the confirmed directory", () => {
+    using f = fixture();
+    const native = openDesktopRoot(f.root)!;
+    try {
+      const original = native.inspect("Ready");
+      if (!original || original === "absent") throw new Error("Missing test folder");
+      const stream = native.names("Ready", original);
+      renameSync(join(f.root, "Ready"), join(f.outside, "old"));
+      mkdirSync(join(f.root, "Ready"));
+      expect(() => stream.next()).toThrow();
+    } finally {
+      native.close();
+    }
+  });
+
+  test("the rename syscall itself refuses path escape and symlink substitution", () => {
+    using f = fixture();
+    const native = openDesktopRoot(f.root)!;
+    try {
+      symlinkSync(f.outside, join(f.root, "link"));
+      for (const to of ["../Elsewhere/result", "link/result", join(f.outside, "result")])
+        expect(native.rename("alpha.txt", to)).not.toBe(0);
+      expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+      expect(readdirSync(f.outside)).toEqual([]);
+    } finally {
+      native.close();
+    }
+  });
+
+  test("discovery is bounded, nonrecursive and returns every ambiguous match without selecting one", async () => {
+    using f = fixture();
+    writeFileSync(join(f.root, "Ready", "alpha.txt"), "nested");
+    writeFileSync(join(f.root, "Résumé"), "synthetic");
+    const result = entries(await f.invoke(find, { name: "ALPHA" }));
+    expect(result.entries.map((e) => e.name).toSorted()).toEqual(["alpha-copy.txt", "alpha.txt"]);
+    expect(result.root).toMatchObject({ name: "Work", type: "folder", handle: result.folder });
+    expect(result.truncated).toBe(false);
+    expect(JSON.stringify(result)).not.toContain(f.root);
+    expect(JSON.stringify(result)).not.toContain("synthetic-only");
+    expect(entries(await f.invoke(find, { name: "re\u0301sume\u0301" })).entries).toHaveLength(1);
+    const entry = handle(result, "alpha.txt");
+    expect(await f.invoke(metadata, { entry })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "alpha.txt", type: "file", sizeBytes: 14 },
+    });
+    for (let i = 0; i < 80; i++) writeFileSync(join(f.root, "item-" + i), "");
+    const page = entries(await f.invoke(list));
+    expect(page.truncated).toBe(true);
+    expect(page.entries.length).toBeLessThanOrEqual(64);
+  });
+
+  test("ordinary moves cannot rewrite a spoken filename or accept a proposed spelling", async () => {
+    using f = fixture();
+    const before = join(f.root, "launch-brief.txt");
+    writeFileSync(before, "written by the owner");
+    const initial = await f.invoke(list);
+    const source = handle(initial, "launch-brief.txt");
+    const folder = handle(initial, "Archive");
+    const args = { source, folder, new_name: "Launch Brief.txt" };
+    expect(await f.invoke(move, args)).toMatchObject({ kind: "refused", code: "InvalidArguments" });
+    expect(readFileSync(before, "utf8")).toBe("written by the owner");
+    expect(readdirSync(join(f.root, "Archive"))).toEqual([]);
+    expect(
+      desktopFileTools.find((tool) => tool.name === move)!.inputSchema.safeParse(args).success,
+    ).toBe(false);
+    expect(await f.invoke(move, { source, folder })).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: { kind: "file_moved", name: "launch-brief.txt", sourceAbsent: true },
+    });
+    expect(readdirSync(join(f.root, "Archive"))).toEqual(["launch-brief.txt"]);
+  });
+
+  test("an explicit rename can change the folder in the same exclusive operation", async () => {
+    using f = fixture();
+    using foreign = fixture();
+    const original = f.identity(join(f.root, "alpha.txt"));
+    const root = await f.invoke(list);
+    const source = handle(root, "alpha.txt"),
+      folder = handle(root, "Ready");
+    const new_name = "Renamed.txt";
+    const mixed = await f.invoke(rename, {
+      source,
+      folder: handle(await foreign.invoke(list), "Ready"),
+      new_name,
+    });
+    expect(mixed).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(existsSync(join(f.root, new_name))).toBe(false);
+    const result = await f.invoke(rename, { source, folder, new_name });
+    expect(result).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: {
+        kind: "file_renamed",
+        name: new_name,
+        folder,
+        folderName: "Ready",
+        sourceAbsent: true,
+      },
+    });
+    expect(f.identity(join(f.root, "Ready", new_name))).toEqual(original);
+    expect(existsSync(join(f.root, new_name))).toBe(false);
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(false);
+  });
+
+  test("move and rename verify a fresh destination identity and absence at the source", async () => {
+    using f = fixture();
+    const original = f.identity(join(f.root, "alpha.txt"));
+    const control = f.identity(join(f.root, "alpha-copy.txt"));
+    const initial = await f.invoke(list);
+    const folder = handle(initial, "Ready");
+    const source = handle(initial, "alpha.txt");
+    expect(await f.invoke(move, { source, folder })).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      proof: {
+        kind: "file_moved",
+        folder,
+        folderName: "Ready",
+        name: "alpha.txt",
+        sourceAbsent: true,
+      },
+    });
+    expect(await f.invoke(metadata, { entry: source })).toMatchObject({ code: "StaleEntry" });
+    const nested = await f.invoke(list, { folder });
+    const again = handle(nested, "alpha.txt");
+    expect(await f.invoke(rename, { source: again, new_name: "résumé.txt" })).toMatchObject({
+      kind: "action",
+      effect: "verified",
+      proof: { kind: "file_renamed", sourceAbsent: true },
+    });
+    expect(f.identity(join(f.root, "Ready", "résumé.txt"))).toEqual(original);
+    expect(f.identity(join(f.root, "alpha-copy.txt"))).toEqual(control);
+    expect(readdirSync(join(f.root, "Archive"))).toEqual([]);
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(false);
+    expect(existsSync(join(f.root, "Ready", "alpha.txt"))).toBe(false);
+  });
+
+  test("existing names, folded aliases, and a late collision cannot be overwritten", async () => {
+    using f = fixture();
+    const destination = join(f.root, "Ready", "Résumé");
+    writeFileSync(destination, "unchanged");
+    const original = f.identity(destination);
+    const initial = await f.invoke(list);
+    const source = handle(initial, "alpha.txt");
+    const folder = handle(initial, "Ready");
+    for (const new_name of ["Résumé", "Re\u0301sume\u0301", "résumé"]) {
+      // On a case-sensitive volume the latter may really be a different name.
+      if (existsSync(join(f.root, "Ready", new_name)))
+        expect(await f.invoke(rename, { source, folder, new_name })).toMatchObject({
+          kind: "refused",
+          code: "DestinationExists",
+        });
+    }
+    const native = openDesktopRoot(f.root)!;
+    try {
+      expect(native.inspect("late")).toBe("absent");
+      writeFileSync(join(f.root, "late"), "control");
+      expect(native.rename("alpha.txt", "late")).toBe(17);
+    } finally {
+      native.close();
+    }
+    expect(f.identity(destination)).toEqual(original);
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+  });
+
+  test("no path arguments, unlisted source names, foreign handles, aliases, links or directory moves", async () => {
+    using f = fixture();
+    using other = fixture();
+    symlinkSync(f.outside, join(f.root, "external"));
+    symlinkSync(join(f.root, "Ready"), join(f.root, "internal"));
+    writeFileSync(join(f.outside, "control"), "control");
+    linkSync(join(f.outside, "control"), join(f.root, "linked"));
+    writeFileSync(join(f.root, ".hidden"), "hidden");
+    // Finder aliases are regular files with kIsAlias in the Finder flags.
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+      setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+    });
+    const alias = join(f.root, "Alias");
+    writeFileSync(alias, "");
+    const info = Buffer.alloc(32);
+    info.writeUInt16BE(0x8000, 8);
+    expect(
+      lib.symbols.setxattr(
+        Buffer.from(alias + "\0"),
+        Buffer.from("com.apple.FinderInfo\0"),
+        info,
+        32,
+        0,
+        0,
+      ),
+    ).toBe(0);
+    lib.close();
+    const initial = entries(await f.invoke(list));
+    expect(initial.entries.map((e) => e.name).toSorted()).toEqual([
+      "Archive",
+      "Ready",
+      "alpha-copy.txt",
+      "alpha.txt",
+    ]);
+    const source = handle(initial, "alpha.txt");
+    const folder = handle(initial, "Ready");
+    const foreign = handle(await other.invoke(list), "Ready");
+    for (const args of [
+      { source, folder: foreign },
+      { source: folder, folder },
+      { source, folder: source },
+      { source: "alpha.txt", folder },
+      { source, folder: f.outside },
+      { source, folder, new_name: "../out" },
+    ]) {
+      const result = await f.invoke(move, args);
+      expect(result.kind).toBe("refused");
+      expect(JSON.stringify(result)).not.toContain(f.base);
+    }
+    expect(readdirSync(f.outside)).toEqual(["control"]);
+  });
+
+  for (const swap of ["root", "folder", "link", "source", "modified", "case"] as const) {
+    test("rejects stale handles after changing " + swap + " during readiness", async () => {
+      using f = fixture();
+      const initial = await f.invoke(list);
+      const source = handle(initial, "alpha.txt");
+      const folder = handle(initial, "Ready");
+      const grant = f.grant();
+      grant.input.ready = async () => {
+        const path = join(f.root, "alpha.txt");
+        const ready = join(f.root, "Ready");
+        if (swap === "root") {
+          renameSync(f.root, join(f.outside, "old"));
+          mkdirSync(f.root);
+        } else if (swap === "source") {
+          renameSync(path, join(f.outside, "old"));
+          writeFileSync(path, "replacement");
+        } else if (swap === "modified") writeFileSync(path, "changed");
+        else if (swap === "case") renameSync(ready, join(f.root, "READY"));
+        else {
+          renameSync(ready, join(f.outside, "old"));
+          if (swap === "folder") mkdirSync(ready);
+          else symlinkSync(f.outside, ready);
+        }
+        return true;
+      };
+      expect(await f.invoke(move, { source, folder }, grant)).toMatchObject({
+        kind: "refused",
+        code: "StaleEntry",
+      });
+      expect(existsSync(join(f.outside, "alpha.txt"))).toBe(false);
+      expect(existsSync(join(f.root, "Ready", "alpha.txt"))).toBe(false);
+    });
+  }
+
+  test("a correction during a speech hold revokes Archive and the next run chooses Ready", async () => {
+    using f = fixture();
+    const access = new DesktopAccess({
+      preview: { start() {}, stop() {}, latest: () => undefined },
+      available: () => true,
+      invalidate() {},
+      interrupt() {},
+    });
+    access.attach(
+      owner,
+      () => true,
+      () => {},
+    );
+    access.set(owner, true);
+    const run = access.begin(owner, "first", "on")!;
+    const grant: Grant = {
+      signal: run.signal,
+      isCurrent: run.current,
+      input: run,
+      toolCallId: "before",
+    };
+    const first = await f.invoke(list, {}, grant);
+    const source = handle(first, "alpha.txt");
+    access.speech(owner, "start");
+    const pending = f.invoke(move, { source, folder: handle(first, "Archive") }, grant);
+    await setImmediate();
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+    access.speech(owner, "replace");
+    expect(await pending).toEqual({ kind: "cancelled", dispatched: false });
+    f.service.dispose();
+    const next = access.begin(owner, "correction", "on")!;
+    const service = createDesktopFiles(f.root, f.expected)!;
+    try {
+      const current: Grant = {
+        signal: next.signal,
+        isCurrent: next.current,
+        input: next,
+        toolCallId: "after",
+      };
+      const second = await service.invoke(list, {}, current);
+      expect(await service.invoke(metadata, { entry: source }, current)).toMatchObject({
+        code: "StaleEntry",
+      });
+      const result = await service.invoke(
+        move,
+        { source: handle(second, "alpha.txt"), folder: handle(second, "Ready") },
+        current,
+      );
+      expect(result).toMatchObject({ effect: "verified" });
+      expect(readdirSync(join(f.root, "Ready"))).toEqual(["alpha.txt"]);
+      expect(readdirSync(join(f.root, "Archive"))).toEqual([]);
+    } finally {
+      service.dispose();
+      next.finish();
+    }
+  });
+
+  for (const reason of ["Stop", "revoke", "epoch", "hold", "disconnect"] as const) {
+    test("checks " + reason + " at the final dispatch boundary", async () => {
+      using f = fixture();
+      const source = handle(await f.invoke(list), "alpha.txt");
+      let checks = 0;
+      const grant = f.grant();
+      grant.isCurrent = () => {
+        if (checks < 2) return true;
+        if (reason === "disconnect") throw new Error("disconnected");
+        return reason !== "revoke";
+      };
+      grant.input.dispatchable = () => {
+        if (++checks === 2) {
+          if (reason === "Stop") f.stop.abort();
+          if (reason === "epoch") grant.input.speechEpoch = () => 1;
+          if (reason === "hold") return false;
+        }
+        return true;
+      };
+      const result = await f.invoke(rename, { source, new_name: "changed" }, grant);
+      expect(checks).toBe(2);
+      expect(result.kind).toBe(reason === "epoch" || reason === "hold" ? "refused" : "cancelled");
+      expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+    });
+  }
+
+  test("Stop releases a hold even if readiness never resolves", async () => {
+    using f = fixture();
+    const source = handle(await f.invoke(list), "alpha.txt");
+    const grant = f.grant();
+    grant.input.ready = () => new Promise(() => {});
+    const pending = f.invoke(rename, { source, new_name: "changed" }, grant);
+    await setImmediate();
+    f.stop.abort();
+    expect(await pending).toEqual({ kind: "cancelled", dispatched: false });
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+  });
+
+  test("independent reads overlap and a queued input waits for both", async () => {
+    using f = fixture();
+    const source = handle(await f.invoke(list), "alpha.txt");
+    const gate = Promise.withResolvers<boolean>();
+    const slow = f.grant();
+    slow.input.ready = () => gate.promise;
+    const first = f.invoke(list, {}, slow);
+    const second = f.invoke(find, { name: "alpha" });
+    const write = f.invoke(rename, { source, new_name: "changed" });
+    const later = f.invoke(list);
+    expect(entries(await second).entries).toHaveLength(2);
+    expect(existsSync(join(f.root, "changed"))).toBe(false);
+    gate.resolve(true);
+    expect(handle(await first, "alpha.txt")).toBeTruthy();
+    expect(await write).toMatchObject({ effect: "verified" });
+    expect(handle(await later, "changed")).toBeTruthy();
+  });
+
+  test("concurrent duplicate attempts and earlier handles cannot repeat a completed input", async () => {
+    using f = fixture();
+    const source = handle(await f.invoke(list), "alpha.txt");
+    const alias = handle(await f.invoke(list), "alpha.txt");
+    const grant = f.grant();
+    const args = { source, new_name: "changed" };
+    const [first, duplicate, another] = await Promise.all([
+      f.invoke(rename, args, grant),
+      f.invoke(rename, args, grant),
+      f.invoke(rename, { source: alias, new_name: "again" }),
+    ]);
+    expect(first).toMatchObject({ effect: "verified" });
+    expect(duplicate).toMatchObject({ code: "DuplicateAction" });
+    expect(another).toMatchObject({ code: "StaleEntry" });
+    expect(existsSync(join(f.root, "changed"))).toBe(true);
+  });
+
+  for (const failure of ["destination", "parent", "source", "stop"] as const) {
+    test(
+      "no replay after an unverified effect when " + failure + " changes during readback",
+      async () => {
+        using f = fixture();
+        const initial = await f.invoke(list);
+        const source = handle(initial, "alpha.txt");
+        const folder = handle(initial, "Ready");
+        const grant = f.grant();
+        let dispatched = 0;
+        grant.input.onInputCheck = (allowed) => {
+          if (!allowed) return;
+          dispatched++;
+          const ready = join(f.root, "Ready");
+          const destination = join(ready, "alpha.txt");
+          if (failure === "parent") {
+            renameSync(ready, join(f.root, "Previous"));
+            mkdirSync(ready);
+            renameSync(join(f.root, "Previous", "alpha.txt"), destination);
+          } else if (failure === "destination") {
+            renameSync(destination, join(f.root, "Previous"));
+            writeFileSync(destination, "synthetic-only");
+          } else if (failure === "source") writeFileSync(join(f.root, "alpha.txt"), "replacement");
+          else f.stop.abort();
+        };
+        const result = await f.invoke(move, { source, folder }, grant);
+        expect(dispatched).toBe(1);
+        if (failure === "stop") expect(result).toEqual({ kind: "cancelled", dispatched: true });
+        else {
+          expect(result).toMatchObject({ kind: "action", completed: true, effect: "unknown" });
+          expect(await f.invoke(move, { source, folder }, grant)).toMatchObject({
+            code: "UncertainChange",
+          });
+          const refreshed = handle(await f.invoke(list), "Ready");
+          const fresh = handle(await f.invoke(list, { folder: refreshed }), "alpha.txt");
+          expect(await f.invoke(rename, { source: fresh, new_name: "again" })).toMatchObject({
+            code: "UncertainChange",
+          });
+        }
+        expect(dispatched).toBe(1);
+        expect(existsSync(join(f.root, "Ready", "alpha.txt"))).toBe(true);
+      },
+    );
+  }
+
+  test("finds 257th and 300th entries and pages list and find via cursor", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 300; i++) {
+      writeFileSync(join(f.root, `entry-${String(i).padStart(3, "0")}.txt`), "");
+    }
+
+    const found257 = entries(await f.invoke(find, { name: "entry-257" }));
+    expect(found257.truncated).toBe(false);
+    expect(found257.cursor).toBeUndefined();
+    expect(found257.entries.map((e) => e.name)).toEqual(["entry-257.txt"]);
+
+    const found300 = entries(await f.invoke(find, { name: "entry-300" }));
+    expect(found300.truncated).toBe(false);
+    expect(found300.cursor).toBeUndefined();
+    expect(found300.entries.map((e) => e.name)).toEqual(["entry-300.txt"]);
+
+    const listedNames: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    let lastHandle = "";
+    for (;;) {
+      const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+      pages++;
+      expect(JSON.stringify(page)).not.toContain(f.root);
+      listedNames.push(...page.entries.map((e) => e.name));
+      if (page.entries.some((e) => e.name === "entry-300.txt")) {
+        lastHandle = handle(page, "entry-300.txt");
+      }
+      if (!page.truncated) {
+        expect(page.cursor).toBeUndefined();
+        break;
+      }
+      expect(page.entries).toHaveLength(64);
+      expect(page.cursor).toBeTruthy();
+      cursor = page.cursor;
+    }
+    expect(pages).toBe(5);
+    expect(new Set(listedNames).size).toBe(304);
+    expect(listedNames).toHaveLength(304);
+    expect(listedNames).toContain("entry-257.txt");
+    expect(listedNames).toContain("entry-300.txt");
+    expect(await f.invoke(metadata, { entry: lastHandle })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "entry-300.txt", type: "file" },
+    });
+
+    const searchedNames: string[] = [];
+    let findCursor: string | undefined;
+    for (;;) {
+      const page = entries(
+        await f.invoke(
+          find,
+          findCursor ? { name: "ENTRY-", cursor: findCursor } : { name: "ENTRY-" },
+        ),
+      );
+      searchedNames.push(...page.entries.map((e) => e.name));
+      if (!page.truncated) {
+        expect(page.cursor).toBeUndefined();
+        break;
+      }
+      expect(page.cursor).toBeTruthy();
+      findCursor = page.cursor;
+    }
+    expect(new Set(searchedNames).size).toBe(300);
+    expect(searchedNames).toHaveLength(300);
+  });
+
+  test("64 visible items with hidden entries and symlinks is not falsely truncated", async () => {
+    using f = fixture();
+    const ready = handle(await f.invoke(list), "Ready");
+    for (let i = 1; i <= 64; i++) {
+      writeFileSync(join(f.root, "Ready", `file-${String(i).padStart(2, "0")}.txt`), "");
+    }
+    writeFileSync(join(f.root, "Ready", ".DS_Store"), "hidden");
+    symlinkSync(f.outside, join(f.root, "Ready", "zzz-link"));
+
+    const page = entries(await f.invoke(list, { folder: ready }));
+    expect(page.entries).toHaveLength(64);
+    expect(page.truncated).toBe(false);
+    expect(page.cursor).toBeUndefined();
+  });
+
+  test("cursors enforce binding, stale-parent invalidation, and mid-scan cancel", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 80; i++) {
+      writeFileSync(join(f.root, "Ready", `sub-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    const rootPage = await f.invoke(list);
+    const ready = handle(rootPage, "Ready");
+    const archive = handle(rootPage, "Archive");
+
+    const first = entries(await f.invoke(list, { folder: ready }));
+    expect(first.truncated).toBe(true);
+    const readyCursor = first.cursor!;
+
+    // Unknown, wrong-folder, and cross-tool cursors are refused.
+    expect(await f.invoke(list, { cursor: crypto.randomUUID() })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(list, { folder: archive, cursor: readyCursor })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(find, { folder: ready, name: "sub", cursor: readyCursor })).toMatchObject(
+      {
+        kind: "refused",
+        code: "StaleEntry",
+      },
+    );
+
+    // Omitting folder continues the cursor's bound subfolder cleanly.
+    const second = entries(await f.invoke(list, { cursor: readyCursor }));
+    expect(second.folder).toBe(ready);
+    expect(second.entries).toHaveLength(16);
+    expect(second.truncated).toBe(false);
+
+    // Replacing Ready on disk invalidates the cursor on continuation.
+    renameSync(join(f.root, "Ready"), join(f.outside, "old-ready"));
+    mkdirSync(join(f.root, "Ready"));
+    expect(await f.invoke(list, { cursor: readyCursor })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    // Mid-scan Stop and speech-epoch changes cancel or refuse promptly on a large folder.
+    for (let i = 1; i <= 260; i++) {
+      writeFileSync(join(f.root, "Archive", `scan-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    let stopChecks = 0;
+    const stopGrant = f.grant();
+    stopGrant.input.dispatchable = () => {
+      if (++stopChecks >= 3) f.stop.abort();
+      return !f.stop.signal.aborted;
+    };
+    expect(await f.invoke(list, { folder: archive }, stopGrant)).toEqual({
+      kind: "cancelled",
+      dispatched: false,
+    });
+
+    let epochChecks = 0;
+    const speechController = new AbortController();
+    const speechGrant: Grant = {
+      signal: speechController.signal,
+      isCurrent: () => true,
+      toolCallId: "speech-mid-scan",
+      input: {
+        ready: async () => true,
+        dispatchable: () => true,
+        speechEpoch: () => (++epochChecks >= 4 ? 1 : 0),
+      },
+    };
+    expect(await f.invoke(list, { folder: archive }, speechGrant)).toMatchObject({
+      kind: "refused",
+      code: "SpeechChanged",
+    });
+  });
+
+  test("repeated listings reuse handles past 16x and preserve stale parents", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 64; i++) {
+      writeFileSync(join(f.root, "Ready", `item-${String(i).padStart(2, "0")}.txt`), "v1-" + i);
+    }
+    const initialRoot = await f.invoke(list);
+    const ready = handle(initialRoot, "Ready");
+
+    const first = entries(await f.invoke(list, { folder: ready }));
+    expect(first.entries).toHaveLength(64);
+    const firstHandles = first.entries.map((e) => e.handle);
+
+    // Listing the same 64 items 20 times reuses all handles without hitting FileLimit on 16th+.
+    for (let round = 0; round < 20; round++) {
+      const again = entries(await f.invoke(list, { folder: ready }));
+      expect(again.entries.map((e) => e.handle)).toEqual(firstHandles);
+    }
+
+    // Find reuses the exact handle issued by list for an unchanged entry.
+    const found = entries(await f.invoke(find, { folder: ready, name: "item-01" }));
+    expect(found.entries[0]!.handle).toBe(handle(first, "item-01.txt"));
+
+    // Modifying one file mints a new handle for it while reusing the other 63 unchanged handles.
+    const oldItem01 = handle(first, "item-01.txt");
+    const oldItem02 = handle(first, "item-02.txt");
+    writeFileSync(join(f.root, "Ready", "item-01.txt"), "modified-content");
+    const afterModify = entries(await f.invoke(list, { folder: ready }));
+    const newItem01 = handle(afterModify, "item-01.txt");
+    expect(newItem01).not.toBe(oldItem01);
+    expect(handle(afterModify, "item-02.txt")).toBe(oldItem02);
+    expect(await f.invoke(metadata, { entry: oldItem01 })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    // Replacing the parent folder preserves stale parent validation even if a child inode moves over.
+    renameSync(join(f.root, "Ready"), join(f.outside, "stale-ready"));
+    mkdirSync(join(f.root, "Ready"));
+    renameSync(join(f.outside, "stale-ready", "item-02.txt"), join(f.root, "Ready", "item-02.txt"));
+
+    const refreshedRoot = entries(await f.invoke(list));
+    const newReady = handle(refreshedRoot, "Ready");
+    expect(newReady).not.toBe(ready);
+    expect(await f.invoke(list, { folder: ready })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+
+    const newReadyPage = entries(await f.invoke(list, { folder: newReady }));
+    const newItem02 = handle(newReadyPage, "item-02.txt");
+    expect(newItem02).not.toBe(oldItem02);
+    expect(await f.invoke(metadata, { entry: oldItem02 })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    expect(await f.invoke(metadata, { entry: newItem02 })).toMatchObject({
+      kind: "metadata",
+      entry: { name: "item-02.txt", type: "file" },
+    });
+  });
+
+  test("bounded eviction handles >1024 files while keeping destination folders", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 1100; i++) {
+      writeFileSync(join(f.root, "Archive", `bulk-${String(i).padStart(4, "0")}.txt`), "payload");
+    }
+    const rootPage = await f.invoke(list);
+    const archive = handle(rootPage, "Archive");
+    const ready = handle(rootPage, "Ready");
+
+    const seen = new Set<string>();
+    let firstFileHandle = "";
+    let lastFileHandle = "";
+    let cursor: string | undefined;
+    for (;;) {
+      const page = entries(
+        await f.invoke(list, cursor ? { folder: archive, cursor } : { folder: archive }),
+      );
+      for (const item of page.entries) {
+        seen.add(item.name);
+        if (item.name === "bulk-0001.txt") firstFileHandle = item.handle;
+        if (item.name === "bulk-1100.txt") lastFileHandle = item.handle;
+      }
+      if (!page.truncated) break;
+      cursor = page.cursor;
+    }
+
+    expect(seen.size).toBe(1100);
+    // Oldest file handle was evicted to keep handle memory bounded.
+    expect(await f.invoke(metadata, { entry: firstFileHandle })).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    // Destination folder handle survived file-handle eviction and completes a verified move.
+    expect(await f.invoke(move, { source: lastFileHandle, folder: ready })).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+      proof: { kind: "file_moved", folder: ready, name: "bulk-1100.txt", sourceAbsent: true },
+    });
+  });
+
+  test("a previously discovered folder which was replaced is never advertised as a usable reference", async () => {
+    using f = fixture();
+    const before = entries(await f.invoke(list));
+    const old = handle(before, "Ready");
+    renameSync(join(f.root, "Ready"), join(f.root, "FormerReady"));
+    mkdirSync(join(f.root, "Ready"));
+    const fresh = entries(await f.invoke(find, { name: "alpha.txt" }));
+    expect(fresh.knownFolders?.some((item) => item.handle === old) ?? false).toBe(false);
+    expect(fresh.knownFolders?.some((item) => item.name === "Archive")).toBe(true);
+    expect(await f.invoke(move, { source: handle(fresh, "alpha.txt"), folder: old })).toMatchObject(
+      { kind: "refused", code: "StaleEntry" },
+    );
+    expect(existsSync(join(f.root, "alpha.txt"))).toBe(true);
+  });
+
+  test("knownFolders keeps sibling folders on filtered finds and later pages; knownSource handles inverse order", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 70; i++) {
+      writeFileSync(join(f.root, `page-${String(i).padStart(3, "0")}.txt`), "");
+    }
+    writeFileSync(join(f.root, "Archive", "brief.txt"), "exact-source");
+
+    const rootPage = entries(await f.invoke(list));
+    const archive = handle(rootPage, "Archive");
+    const ready = handle(rootPage, "Ready");
+    // Root folders already in entries are not duplicated in knownFolders.
+    expect(rootPage.knownFolders).toBeUndefined();
+
+    // Same-root filtered find keeps previously discovered sibling folders in knownFolders.
+    const filtered = entries(await f.invoke(find, { name: "alpha" }));
+    expect(filtered.knownFolders).toEqual(
+      expect.arrayContaining([
+        { handle: archive, name: "Archive", type: "folder", parent: rootPage.root.handle },
+        { handle: ready, name: "Ready", type: "folder", parent: rootPage.root.handle },
+      ]),
+    );
+
+    // Later pages of the same folder also retain prior folder handles from page 1.
+    const page2 = entries(await f.invoke(list, { cursor: rootPage.cursor }));
+    expect(page2.knownFolders).toEqual(
+      expect.arrayContaining([
+        { handle: archive, name: "Archive", type: "folder", parent: rootPage.root.handle },
+        { handle: ready, name: "Ready", type: "folder", parent: rootPage.root.handle },
+      ]),
+    );
+    const page2KnownReady = page2.knownFolders!.find((item) => item.name === "Ready")!.handle;
+    const page2File = page2.entries.find((item) => item.type === "file")!;
+    expect(
+      await f.invoke(move, { source: page2File.handle, folder: page2KnownReady }),
+    ).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+
+    // Inverse order: substring find with 1 match must NOT implicitly set knownSource.
+    const subFind = entries(await f.invoke(find, { folder: archive, name: "bri" }));
+    expect(subFind.entries.map((e) => e.name)).toEqual(["brief.txt"]);
+    const afterSubFind = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterSubFind.knownSource).toBeUndefined();
+
+    // Unambiguous exact-filename find sets freshly revalidated knownSource on subsequent directory search.
+    const exactFind = entries(await f.invoke(find, { folder: archive, name: "BRIEF.TXT" }));
+    const briefHandle = handle(exactFind, "brief.txt");
+    const destSearch = entries(await f.invoke(find, { name: "Ready" }));
+    expect(destSearch.knownSource).toEqual({
+      handle: briefHandle,
+      name: "brief.txt",
+      type: "file",
+      parent: archive,
+    });
+
+    // If the file changes before the next directory search, stale knownSource is dropped.
+    writeFileSync(join(f.root, "Archive", "brief.txt"), "mutated-source");
+    const afterMutate = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterMutate.knownSource).toBeUndefined();
+
+    // Successful file metadata check also sets freshly revalidated knownSource.
+    const refreshedArchive = entries(await f.invoke(list, { folder: archive }));
+    const freshBrief = handle(refreshedArchive, "brief.txt");
+    expect(await f.invoke(metadata, { entry: freshBrief })).toMatchObject({ kind: "metadata" });
+    const afterMeta = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterMeta.knownSource).toEqual({
+      handle: freshBrief,
+      name: "brief.txt",
+      type: "file",
+      parent: archive,
+    });
+    expect(
+      await f.invoke(move, { source: afterMeta.knownSource!.handle, folder: ready }),
+    ).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+    // Completed move clears knownSource.
+    expect(entries(await f.invoke(list)).knownSource).toBeUndefined();
+  });
+
+  test("definite failed rename with verified unchanged readback does not poison run; uncertain readback stays terminal", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+    });
+    const setFlags = (path: string, value: number) =>
+      libc.symbols.chflags(Buffer.from(path + "\0"), value);
+
+    const readOnlyDir = join(f.root, "ReadOnly");
+    mkdirSync(readOnlyDir);
+    const lockedPath = join(f.root, "locked.txt");
+    writeFileSync(lockedPath, "locked-body");
+
+    try {
+      // Lock before listing so the handle reflects the immutable file's ctime and reaches rename().
+      expect(setFlags(lockedPath, 0x2)).toBe(0);
+      const initial = entries(await f.invoke(list));
+      const alpha = handle(initial, "alpha.txt");
+      const alphaCopy = handle(initial, "alpha-copy.txt");
+      const locked = handle(initial, "locked.txt");
+      const ready = handle(initial, "Ready");
+      const roHandle = handle(initial, "ReadOnly");
+
+      // 1. Permission denied on read-only destination (EACCES): verified unchanged -> FileUnavailable, not uncertain.
+      chmodSync(readOnlyDir, 0o500);
+      expect(await f.invoke(move, { source: alpha, folder: roHandle })).toMatchObject({
+        kind: "refused",
+        code: "FileUnavailable",
+      });
+      // Run is NOT poisoned; moving alpha.txt to writable Ready still succeeds.
+      expect(await f.invoke(move, { source: alpha, folder: ready })).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      });
+
+      // 2. Locked source file (UF_IMMUTABLE -> EPERM): verified unchanged -> FileUnavailable, not uncertain.
+      expect(
+        await f.invoke(rename, { source: locked, new_name: "renamed-locked.txt" }),
+      ).toMatchObject({
+        kind: "refused",
+        code: "FileUnavailable",
+      });
+      expect(existsSync(lockedPath)).toBe(true);
+      expect(existsSync(join(f.root, "renamed-locked.txt"))).toBe(false);
+
+      // Run is STILL not poisoned; another legitimate move succeeds.
+      expect(await f.invoke(move, { source: alphaCopy, folder: ready })).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      });
+
+      // 3. Nonzero errno where readback CANNOT confirm unchanged state (destination appeared) -> stays terminal.
+      const racedGrant = f.grant();
+      racedGrant.input.onInputCheck = (allowed) => {
+        if (allowed) writeFileSync(join(f.root, "raced-dest.txt"), "appeared");
+      };
+      expect(
+        await f.invoke(rename, { source: locked, new_name: "raced-dest.txt" }, racedGrant),
+      ).toMatchObject({
+        kind: "action",
+        completed: false,
+        effect: "unknown",
+      });
+      const readyList = entries(await f.invoke(list, { folder: ready }));
+      expect(
+        await f.invoke(rename, {
+          source: handle(readyList, "alpha.txt"),
+          new_name: "blocked-after-uncertain.txt",
+        }),
+      ).toMatchObject({
+        kind: "refused",
+        code: "UncertainChange",
+      });
+    } finally {
+      chmodSync(readOnlyDir, 0o700);
+      setFlags(lockedPath, 0);
+      libc.close();
+    }
+  });
+
+  test("reused toolCallId in a later batch allows a different source while blocking same ID and source", async () => {
+    using f = fixture();
+    const initial = entries(await f.invoke(list));
+    const sourceA = handle(initial, "alpha.txt");
+    const sourceB = handle(initial, "alpha-copy.txt");
+    const ready = handle(initial, "Ready");
+    const archive = handle(initial, "Archive");
+
+    const sharedGrant = (): Grant => ({
+      signal: f.stop.signal,
+      isCurrent: () => true,
+      toolCallId: "reused-call-1",
+      input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+    });
+
+    expect(await f.invoke(move, { source: sourceA, folder: ready }, sharedGrant())).toMatchObject({
+      kind: "action",
+      completed: true,
+      effect: "verified",
+    });
+    // Same toolCallId + same source remains blocked as DuplicateAction.
+    expect(await f.invoke(move, { source: sourceA, folder: archive }, sharedGrant())).toMatchObject(
+      {
+        kind: "refused",
+        code: "DuplicateAction",
+      },
+    );
+    // Same toolCallId + different source in a later batch succeeds.
+    expect(await f.invoke(move, { source: sourceB, folder: archive }, sharedGrant())).toMatchObject(
+      {
+        kind: "action",
+        completed: true,
+        effect: "verified",
+      },
+    );
+  });
+
+  test("omitted non-hidden unsafe or unrepresentable entries never imply complete results", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+      setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+    });
+
+    const hiddenByFlag = join(f.root, "bsd-hidden.txt");
+    writeFileSync(hiddenByFlag, "hidden");
+    writeFileSync(join(f.root, ".dot-hidden"), "hidden");
+
+    try {
+      expect(libc.symbols.chflags(Buffer.from(hiddenByFlag + "\0"), 0x8000)).toBe(0);
+
+      // Clean folder with only hidden entries reports complete: true and no omitted count.
+      const clean = entries(await f.invoke(list));
+      expect(clean.complete).toBe(true);
+      expect(clean.omitted).toBeUndefined();
+      expect(clean.entries.map((e) => e.name).toSorted()).toEqual([
+        "Archive",
+        "Ready",
+        "alpha-copy.txt",
+        "alpha.txt",
+      ]);
+
+      // Add 5 non-hidden unsafe/unrepresentable entries: hardlink, colon, 94-CJK (>255 bytes), symlink, alias.
+      writeFileSync(join(f.outside, "hardlink-backing.txt"), "backing");
+      linkSync(join(f.outside, "hardlink-backing.txt"), join(f.root, "linked-item.txt"));
+      const colonName = "budget:2026.txt";
+      writeFileSync(join(f.root, colonName), "colon");
+      const longCjk = "漢".repeat(94);
+      writeFileSync(join(f.root, longCjk), "cjk");
+      symlinkSync(f.outside, join(f.root, "sym-link"));
+      const aliasPath = join(f.root, "FinderAlias");
+      writeFileSync(aliasPath, "");
+      const aliasInfo = Buffer.alloc(32);
+      aliasInfo.writeUInt16BE(0x8000, 8);
+      expect(
+        libc.symbols.setxattr(
+          Buffer.from(aliasPath + "\0"),
+          Buffer.from("com.apple.FinderInfo\0"),
+          aliasInfo,
+          32,
+          0,
+          0,
+        ),
+      ).toBe(0);
+
+      const partial = entries(await f.invoke(list));
+      expect(partial.truncated).toBe(false);
+      expect(partial.omitted).toBe(5);
+      expect(partial.complete).toBe(false);
+      expect(partial.entries.map((e) => e.name).toSorted()).toEqual([
+        "Archive",
+        "Ready",
+        "alpha-copy.txt",
+        "alpha.txt",
+      ]);
+      // Privacy: omitted names and raw paths never leak.
+      const serialized = JSON.stringify(partial);
+      for (const secret of [
+        f.root,
+        colonName,
+        longCjk,
+        "linked-item.txt",
+        "sym-link",
+        "FinderAlias",
+      ])
+        expect(serialized).not.toContain(secret);
+
+      // Filtered find matching omitted entries reports omitted count and complete: false.
+      const findColon = entries(await f.invoke(find, { name: "budget" }));
+      expect(findColon.entries).toEqual([]);
+      expect(findColon.omitted).toBe(1);
+      expect(findColon.complete).toBe(false);
+
+      const findCjk = entries(await f.invoke(find, { name: "漢" }));
+      expect(findCjk.entries).toEqual([]);
+      expect(findCjk.omitted).toBe(1);
+      expect(findCjk.complete).toBe(false);
+
+      const findHardlink = entries(await f.invoke(find, { name: "linked-item" }));
+      expect(findHardlink.entries).toEqual([]);
+      expect(findHardlink.omitted).toBe(1);
+      expect(findHardlink.complete).toBe(false);
+
+      // Filtered find matching only normal entries stays complete: true.
+      const findNormal = entries(await f.invoke(find, { name: "alpha" }));
+      expect(findNormal.omitted).toBeUndefined();
+      expect(findNormal.complete).toBe(true);
+
+      // Pagination carries cumulative omissions through cursor and never reports complete: true.
+      for (let i = 1; i <= 80; i++) {
+        writeFileSync(join(f.root, `z-item-${String(i).padStart(3, "0")}.txt`), "");
+      }
+      const allNames: string[] = [];
+      let lastPage: ReturnType<typeof entries> | undefined;
+      let cursor: string | undefined;
+      for (;;) {
+        const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+        allNames.push(...page.entries.map((e) => e.name));
+        lastPage = page;
+        if (!page.truncated) break;
+        cursor = page.cursor;
+      }
+      expect(new Set(allNames).size).toBe(84);
+      expect(allNames).toHaveLength(84);
+      expect(lastPage!.omitted).toBe(5);
+      expect(lastPage!.complete).toBe(false);
+    } finally {
+      libc.symbols.chflags(Buffer.from(hiddenByFlag + "\0"), 0);
+      libc.close();
+    }
+  });
+
+  test("one exact hit on the last page does not select a source from a broader search", async () => {
+    using f = fixture();
+    const folder = handle(await f.invoke(list), "Ready");
+    const name = "draft.txt";
+    const dir = join(f.root, "Ready");
+    writeFileSync(join(dir, name), "exact");
+    for (let i = 0; i < 64; i++) writeFileSync(join(dir, `copy-${i}-${name}`), "other");
+
+    const first = entries(await f.invoke(find, { folder, name }));
+    expect(first.truncated).toBe(true);
+    const last = entries(await f.invoke(find, { folder, name, cursor: first.cursor }));
+    expect(last.entries.map((entry) => entry.name)).toEqual([name]);
+    expect(last.truncated).toBe(false);
+    const destination = entries(await f.invoke(find, { name: "Archive" }));
+    expect(destination.knownSource).toBeUndefined();
+  });
+
+  test("page 1 omission stays carried onto a clean final page and never claims complete", async () => {
+    using f = fixture();
+    const ready = handle(await f.invoke(list), "Ready");
+    symlinkSync(f.outside, join(f.root, "Ready", "a-only-on-page-1"));
+    for (let i = 1; i <= 80; i++) {
+      writeFileSync(join(f.root, "Ready", `item-${String(i).padStart(3, "0")}.txt`), "");
+    }
+
+    const page1 = entries(await f.invoke(list, { folder: ready }));
+    expect(page1.entries).toHaveLength(64);
+    expect(page1.truncated).toBe(true);
+    expect(page1.omitted).toBe(1);
+    expect(page1.complete).toBe(false);
+    expect(page1.cursor).toBeTruthy();
+
+    // Page 2 has zero new omissions on disk, yet carries page 1's omission and stays incomplete.
+    const page2 = entries(await f.invoke(list, { folder: ready, cursor: page1.cursor }));
+    expect(page2.entries).toHaveLength(16);
+    expect(page2.truncated).toBe(false);
+    expect(page2.cursor).toBeUndefined();
+    expect(page2.omitted).toBe(1);
+    expect(page2.complete).toBe(false);
+
+    // Retrying page 2 with the same cursor is idempotent and does not double-count omissions.
+    const retry = entries(await f.invoke(list, { folder: ready, cursor: page1.cursor }));
+    expect(retry.omitted).toBe(1);
+    expect(retry.complete).toBe(false);
+  });
+
+  test("900 folder pages cap knownFolders, keep focused destination, and recover via find", async () => {
+    using f = fixture();
+    for (let i = 1; i <= 900; i++) {
+      mkdirSync(join(f.root, `dir-${String(i).padStart(3, "0")}`));
+    }
+
+    // Explicitly search and focus Ready before paging through all 900 subfolders.
+    const readyFind = entries(await f.invoke(find, { name: "Ready" }));
+    const readyHandle = handle(readyFind, "Ready");
+
+    const seen = new Set<string>();
+    let lastPage: ReturnType<typeof entries> | undefined;
+    let cursor: string | undefined;
+    for (;;) {
+      const page = entries(await f.invoke(list, cursor ? { cursor } : {}));
+      expect(page.knownFolders?.length ?? 0).toBeLessThanOrEqual(64);
+      for (const item of page.entries) seen.add(item.name);
+      lastPage = page;
+      if (!page.truncated) break;
+      cursor = page.cursor;
+    }
+
+    expect(seen.size).toBe(904);
+    expect(lastPage!.truncated).toBe(false);
+    expect(lastPage!.complete).toBe(true);
+    expect(lastPage!.knownFolders).toHaveLength(64);
+    expect(lastPage!.knownFoldersOmitted).toBeGreaterThan(800);
+    // Earlier focused destination Ready survived all 15 pages inside capped knownFolders.
+    expect(lastPage!.knownFolders!.some((item) => item.handle === readyHandle)).toBe(true);
+    // An omitted earlier folder can be recovered directly via exact scoped lookup.
+    const recovered = entries(await f.invoke(find, { name: "dir-001" }));
+    expect(recovered.entries.map((e) => e.name)).toEqual(["dir-001"]);
+
+    // Later ambiguous file search clears prior knownSource so it is never offered as a choice.
+    const exactAlpha = entries(await f.invoke(find, { name: "alpha.txt" }));
+    expect(exactAlpha.entries.map((e) => e.name)).toEqual(["alpha.txt"]);
+    const ambiguous = entries(await f.invoke(find, { name: "alpha" }));
+    expect(ambiguous.entries).toHaveLength(2);
+    expect(ambiguous.knownSource).toBeUndefined();
+    const afterAmbiguous = entries(await f.invoke(find, { name: "Ready" }));
+    expect(afterAmbiguous.knownSource).toBeUndefined();
+  });
+});

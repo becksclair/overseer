@@ -8,7 +8,7 @@ import { collectiveSettings, type CollectiveFetch } from "./hindsight-collective
 import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
 import { HindsightMemory } from "./hindsight-memory.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
-import { HindsightReceipts } from "./hindsight-receipts.ts";
+import { HindsightReceipts, hindsightRequestId } from "./hindsight-receipts.ts";
 import { Ledger } from "./ledger.ts";
 import { overseerLedgerPath } from "./project-directory.ts";
 
@@ -462,7 +462,10 @@ test("the production companion can read shared and own results, a capture grant 
     value: {
       source: "hindsight",
       trust: "untrusted",
-      results: [{ text: "Synthetic shared result" }, { text: "Synthetic private result" }],
+      results: [
+        { domain: "shared", owner: null, text: "Synthetic shared result" },
+        { domain: "private:kate", owner: "kate", text: "Synthetic private result" },
+      ],
     },
   });
   source.commit("Synthetic message");
@@ -470,36 +473,6 @@ test("the production companion can read shared and own results, a capture grant 
     memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent),
   ).rejects.toThrow("Collective memory settings");
   expect(paths).toEqual(["identity", "recall", "identity"]);
-  await memory.close();
-});
-
-test("private capture fits the Collective byte limit without splitting a Unicode scalar", async () => {
-  using source = setup();
-  const operation_id = crypto.randomUUID();
-  let sent: string | undefined;
-  const memory = configureHindsight(
-    source.ledger.database,
-    development,
-    fail,
-    "development",
-    async (url, init) => {
-      if (url.endsWith("/identity")) return Response.json({ ...identity, role: "capture" });
-      if (url.endsWith("/retain")) {
-        const item = JSON.parse(String(init.body)).items[0];
-        sent = item.content;
-        return Response.json(
-          { bank_id: bank, operation_id, document_ids: [item.document_id] },
-          { status: 202 },
-        );
-      }
-      return Response.json({ bank_id: bank, operation_id, status: "completed", terminal: true });
-    },
-  )!;
-  const prefix = "歌".repeat(10922);
-  source.commit(prefix + "🌺");
-  await memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent);
-  expect(sent?.length).toBe(prefix.length);
-  expect(sent === prefix).toBe(true);
   await memory.close();
 });
 
@@ -526,5 +499,454 @@ test("a generation change during identity verification stops capture before rese
   );
   expect(requests).toBe(1);
   expect(source.receipts.cursor(scope)).toBe(0);
+  await memory.close();
+});
+
+type Item = {
+  document_id: string;
+  content: string;
+  metadata: { record: string; fingerprint: string };
+};
+
+function batchCapture(source: ReturnType<typeof setup>) {
+  const operation_id = crypto.randomUUID();
+  const batches: { key: string | null; items: Item[]; bank_id: string }[] = [];
+  const hooks = { offline: false, acknowledge: (ids: string[]) => ids, verify: () => {} };
+  const open = () =>
+    configureHindsight(
+      source.ledger.database,
+      development,
+      fail,
+      "development",
+      async (url, init) => {
+        if (url.endsWith("/identity")) {
+          hooks.verify();
+          if (hooks.offline) return new Response(null, { status: 503 });
+          return Response.json({ ...identity, role: "capture" });
+        }
+        if (url.endsWith("/retain")) {
+          const { items, bank_id } = JSON.parse(String(init.body));
+          batches.push({ key: new Headers(init.headers).get("idempotency-key"), items, bank_id });
+          const ids = items.map((item: Item) => item.document_id);
+          return Response.json(
+            { bank_id: bank, operation_id, document_ids: hooks.acknowledge(ids) },
+            { status: 202 },
+          );
+        }
+        return Response.json({ bank_id: bank, operation_id, status: "completed", terminal: true });
+      },
+    )!;
+  const capture = (memory: ReturnType<typeof open>) =>
+    memory.capture(scope, (_, after, limit) => source.read(after, limit), binding.isCurrent);
+  return { open, capture, hooks, batches };
+}
+
+test.each([
+  ["ASCII correction", "a".repeat(16_000) + "b".repeat(45), 1],
+  ["exact byte limit", "a".repeat(32_764) + "🌺", 1],
+  ["Unicode crossing", "歌".repeat(10922) + "🌺", 2],
+  ["multiple chunks", "a".repeat(65_536) + " correction", 3],
+] as const)("complete private capture with one receipt for %s", async (_, text, count) => {
+  using source = setup();
+  const { open, capture, hooks, batches } = batchCapture(source);
+  const memory = open();
+  source.commit(text);
+  hooks.offline = true;
+  expect(await capture(memory)).toBe("retry");
+  expect(source.receipts.cursor(scope)).toBe(0);
+  hooks.offline = false;
+  await Promise.all([capture(memory), capture(memory)]);
+  await memory.close();
+  const reopened = open();
+  await capture(reopened);
+  await reopened.close();
+
+  const id = hindsightRequestId(scope, "capture", "1");
+  expect(batches).toHaveLength(1);
+  const batch = batches[0]!;
+  expect(batch.key).toBe(id);
+  expect(batch.bank_id).toBe("kate-dev");
+  expect(batch.items).toHaveLength(count);
+  expect(new Set(batch.items.map((item) => item.document_id)).size).toBe(count);
+  expect(batch.items.map((item) => item.content).join("") === text).toBe(true);
+  for (const [index, item] of batch.items.entries()) {
+    expect(Buffer.byteLength(item.content)).toBeLessThanOrEqual(32_768);
+    expect(item.content).not.toContain("�");
+    const record = JSON.parse(item.metadata.record);
+    expect(record.text === item.content).toBe(true);
+    expect(record).toMatchObject({
+      author: "bex",
+      recipient: "kate-dev",
+      owner: "kate-dev",
+      observer: "kate-dev",
+      session: digest(JSON.stringify(scope)),
+      event_time: source.receipts.captureTime(scope, 1),
+      scope: "agent_private",
+    });
+    if (count > 1)
+      expect(record).toMatchObject({
+        turn_id: id,
+        part: String(index + 1),
+        parts: String(count),
+        turn_bytes: String(Buffer.byteLength(text)),
+        byte_offset: String(
+          Buffer.byteLength(
+            batch.items
+              .slice(0, index)
+              .map((part) => part.content)
+              .join(""),
+          ),
+        ),
+      });
+    expect(item.metadata.fingerprint).toBe(digest(item.metadata.record));
+    expect(item.document_id).toBe(
+      "collective-" + digest(JSON.stringify(["overseer", record.original_id])),
+    );
+  }
+  expect(source.receipts.cursor(scope)).toBe(1);
+  expect(source.receipts.find(id)).toMatchObject({
+    status: "completed",
+    documentId: batch.items[0]!.document_id,
+    contentDigest: digest(JSON.stringify(text)),
+  });
+});
+
+test.each(["incomplete", "reordered", "duplicate"])(
+  "%s batch acknowledgement is unconfirmed and never replays a prefix",
+  async (failure) => {
+    using source = setup();
+    const { open, capture, hooks, batches } = batchCapture(source);
+    const memory = open();
+    hooks.acknowledge = (ids) => {
+      if (failure === "reordered") return ids.toReversed();
+      if (failure === "duplicate") return [ids[0]!, ids[0]!];
+      return ids.slice(0, 1);
+    };
+    source.commit("word".repeat(10_000));
+    await capture(memory);
+    await memory.close();
+    const restarted = open();
+    await capture(restarted);
+    expect(batches).toHaveLength(1);
+    expect(source.receipts.find(hindsightRequestId(scope, "capture", "1"))?.status).toBe(
+      "retain-unconfirmed",
+    );
+    await restarted.close();
+  },
+);
+
+test("capture consent revoked during verification prevents a new batch or later backfill", async () => {
+  using source = setup();
+  const { open, capture, hooks, batches } = batchCapture(source);
+  const memory = open();
+  source.commit("word".repeat(10_000));
+  hooks.verify = () => source.receipts.configureCapture(null);
+  await capture(memory);
+  await memory.close();
+  hooks.verify = () => {};
+  const restarted = open();
+  await capture(restarted);
+  expect(batches).toHaveLength(0);
+  expect(source.receipts.cursor(scope)).toBe(1);
+  await restarted.close();
+});
+
+const query = "Synthetic notebook correction";
+const own = { domain: "private:kate-dev", owner: "kate-dev" };
+function recallFixture(source: ReturnType<typeof setup>, texts: string[]) {
+  const calls: unknown[] = [];
+  const response = {
+    bank_id: bank,
+    viewer: own.owner,
+    domains: [own.domain],
+    items: texts.map((text) => ({ ...own, text })),
+    truncated: false,
+    omitted: [] as { count: number; code: string }[],
+  };
+  const hooks = {
+    verify: () => {},
+    bank,
+    reply: (limit: number) => Response.json({ ...response, items: response.items.slice(0, limit) }),
+  };
+  const memory = configureHindsight(
+    source.ledger.database,
+    development,
+    fail,
+    "development",
+    async (url, init) => {
+      if (url.endsWith("/identity")) {
+        hooks.verify();
+        return Response.json({ ...identity, bank_id: hooks.bank, role: "companion" });
+      }
+      const request = JSON.parse(String(init.body));
+      calls.push(request);
+      return hooks.reply(request.limit);
+    },
+  )!;
+  return { memory, calls, response, hooks };
+}
+
+test("recall preserves ranked corrections after item sixteen and character four thousand", async () => {
+  using source = setup();
+  const texts = Array.from({ length: 40 }, (_, i) => "Synthetic " + i);
+  texts[16] = "x".repeat(3999) + "🌺 corrected notebook";
+  const { memory, calls, response } = recallFixture(source, texts);
+  response.truncated = true;
+  response.omitted = [{ code: "synthetic", count: 2 }];
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  expect(calls).toEqual([{ query, limit: 40 }]);
+  expect(result.kind).toBe("recall");
+  if (result.kind !== "recall") throw new Error("Missing recall");
+  expect(result.value.results).toEqual(response.items);
+  expect(result.value.page).toMatchObject({
+    partial: true,
+    more: false,
+    truncated: true,
+    omitted: 2,
+  });
+  await memory.close();
+});
+
+test("foreign ownership in the last ranked item invalidates the entire recall", async () => {
+  using source = setup();
+  const { memory, response } = recallFixture(source, Array(40).fill("Synthetic"));
+  response.items[39]!.owner = "kate";
+  expect(await memory.bind(binding).invoke("memory_recall", { query })).toMatchObject({
+    kind: "unavailable",
+  });
+  await memory.close();
+});
+
+test("recall pages fit the escaped Brain fence, recheck access and remain local to one dispatch", async () => {
+  using source = setup();
+  const text = '<"🌺\n'.repeat(12_000) + " final correction";
+  const { memory, calls, hooks } = recallFixture(source, [text, "later"]);
+  let active = true;
+  const bound = memory.bind({ ...binding, isCurrent: () => active });
+  const read = (continuation?: string, signal?: AbortSignal) =>
+    bound.invoke("memory_recall", { query, continuation }, undefined, signal);
+  const first = await read();
+  if (first.kind !== "recall") throw new Error("Missing first page");
+  const continuation = first.value.page?.continuation;
+  expect(continuation).toBeString();
+  expect(first.value.page).toMatchObject({ partial: true, more: true });
+  expect(await memory.bind(binding).invoke("memory_recall", { query, continuation })).toMatchObject(
+    { kind: "denied" },
+  );
+  expect(await bound.invoke("memory_recall", { query: "other", continuation })).toMatchObject({
+    kind: "denied",
+  });
+  hooks.bank = "foreign";
+  expect(await read(continuation)).toMatchObject({ kind: "unavailable" });
+  hooks.bank = bank;
+  const stop = new AbortController();
+  hooks.verify = () => stop.abort();
+  expect(await read(continuation, stop.signal)).toMatchObject({ kind: "denied" });
+  hooks.verify = () => {};
+  let page = first.value;
+  let joined = "";
+  for (;;) {
+    const data = JSON.stringify({ results: page.results, ...page.page }).replaceAll("<", "\\u003c");
+    const tag = "untrusted_data_" + "0".repeat(32);
+    expect(Buffer.byteLength(`<${tag} source="hindsight">${data}</${tag}>`)).toBeLessThanOrEqual(
+      64 * 1024,
+    );
+    for (const result of page.results) {
+      expect(result).toMatchObject(own);
+      expect(result.text).not.toContain("�");
+      joined += result.text;
+    }
+    if (!page.page?.more) break;
+    expect(page.page.continuation).toBeString();
+    const token = page.page.continuation;
+    const concurrent = await Promise.all([read(token), read(token)]);
+    expect(concurrent.filter((result) => result.kind === "denied")).toHaveLength(1);
+    const next = concurrent.find((result) => result.kind === "recall");
+    if (next?.kind !== "recall") throw new Error("Missing continuation");
+    page = next.value;
+  }
+  expect(page.page).toMatchObject({ partial: false, more: false, omitted: 0 });
+  expect(joined === text + "later").toBe(true);
+  expect(await read(continuation)).toMatchObject({ kind: "denied" });
+  active = false;
+  expect(await read()).toMatchObject({ kind: "denied" });
+  expect(calls).toEqual([{ query, limit: 40 }]);
+  await memory.close();
+});
+
+test("the recall tool explains how to continue a partial page", async () => {
+  using source = setup();
+  const { memory } = recallFixture(source, []);
+  const description = memory.bind(binding).tools[0]!.description;
+  expect(description).toMatch(/more.*true.*same query.*continuation/i);
+  await memory.close();
+});
+
+test("interleaved recall cursors advance independently and never replay", async () => {
+  using source = setup();
+  const { memory, calls, response } = recallFixture(source, []);
+  const bound = memory.bind(binding);
+  const read = async (term: string, continuation?: string) => {
+    const result = await bound.invoke("memory_recall", { query: term, continuation });
+    if (result.kind !== "recall") throw new Error("Missing independent page");
+    return result.value;
+  };
+  const begin = async (letter: string) => {
+    response.items = Array.from({ length: 3 }, (_, i) => ({
+      ...own,
+      text: letter.repeat(32767) + i,
+    }));
+    const first = await read(letter);
+    expect(first.page?.continuation).toBeString();
+    return first.page!.continuation!;
+  };
+  const a = await begin("A");
+  const b = await begin("B");
+  const second = await read("A", a);
+  expect(second.results[0]!.text.endsWith("A1")).toBe(true);
+  expect(await bound.invoke("memory_recall", { query: "A", continuation: a })).toMatchObject({
+    kind: "denied",
+  });
+  const other = await read("B", b);
+  expect(other.results[0]!.text.endsWith("B1")).toBe(true);
+  expect((await read("B", other.page!.continuation)).results[0]!.text.endsWith("B2")).toBe(true);
+  expect((await read("A", second.page!.continuation)).results[0]!.text.endsWith("A2")).toBe(true);
+  expect(calls).toHaveLength(2);
+  await memory.close();
+});
+
+test("a proven recall byte overflow permits one smaller scoped read with explicit truncation", async () => {
+  using source = setup();
+  const { memory, calls, hooks } = recallFixture(source, Array(40).fill('"'.repeat(32768)));
+  let identities = 0;
+  hooks.verify = () => {
+    identities++;
+  };
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  expect(calls).toEqual([
+    { query, limit: 40 },
+    { query, limit: expect.any(Number) },
+  ]);
+  expect((calls[1] as { limit: number }).limit).toBeLessThan(40);
+  expect(identities).toBe(2);
+  expect(result.kind).toBe("recall");
+  if (result.kind !== "recall") throw new Error("No smaller recall");
+  expect(result.value.page).toMatchObject({ partial: true, truncated: true, more: true });
+  await memory.close();
+});
+
+test.each(["stop", "changed grant", "second overflow", "malformed", "HTTP", "advertised size"])(
+  "bounded recall retry respects %s",
+  async (failure) => {
+    using source = setup();
+    const { memory, calls, hooks, response } = recallFixture(source, ["Synthetic"]);
+    const stop = new AbortController();
+    hooks.reply = () => {
+      if (failure === "malformed") return new Response("{");
+      if (failure === "HTTP") return new Response(null, { status: 413 });
+      if (failure === "advertised size")
+        return Response.json(response, { headers: { "content-length": String(3 * 1024 * 1024) } });
+      if (failure === "changed grant") hooks.bank = "other";
+      if (failure === "stop") stop.abort();
+      return new Response(new Uint8Array(2 * 1024 * 1024 + 1));
+    };
+    const result = await memory
+      .bind(binding)
+      .invoke("memory_recall", { query }, undefined, stop.signal);
+    expect(calls).toHaveLength(failure === "second overflow" ? 2 : 1);
+    expect(result.kind).toBe(
+      failure === "stop" ? "denied" : failure === "advertised size" ? "recall" : "unavailable",
+    );
+    await memory.close();
+  },
+);
+
+function envelope(body: string, metadata: Record<string, string>) {
+  const record = JSON.stringify({
+    system: "overseer",
+    original_id: "synthetic-internal",
+    session: "synthetic-session",
+    ...metadata,
+  });
+  return `SOURCE PROVENANCE\n${record}\nSynthetic byline.\nORIGINAL CONTENT\n${body}`;
+}
+
+test("a verbatim source part is still partial after the final local page and exposes no internal IDs", async () => {
+  using source = setup();
+  const body = "<".repeat(20_000) + " correction";
+  const { memory } = recallFixture(source, [
+    envelope(body, { turn_id: "synthetic-turn", part: "2", parts: "3", author: "bex" }),
+  ]);
+  const bound = memory.bind(binding);
+  let continuation: string | undefined;
+  let joined = "";
+  do {
+    const reply = await bound.invoke("memory_recall", { query, continuation });
+    if (reply.kind !== "recall") throw new Error("Missing page");
+    const result = reply.value.results[0]!;
+    expect(result).toMatchObject({ partial: true, part: 2, parts: 3, sourceRole: "user" });
+    expect(JSON.stringify(result).includes("synthetic-")).toBe(false);
+    expect(reply.value.page?.partial).toBe(true);
+    joined += result.text;
+    continuation = reply.value.page?.continuation;
+  } while (continuation);
+  expect(joined === body).toBe(true);
+  await memory.close();
+});
+
+test("verbatim recall keeps dates and attribution without internal identifiers", async () => {
+  using source = setup();
+  const first = { event_time: "2026-03-01T10:00:00Z", time_kind: "source", author: "bex" };
+  const later = { event_time: "2026-03-02T10:00:00+01:00", time_kind: "source", author: "Morgan" };
+  const { memory } = recallFixture(source, [
+    envelope("The flight is Thursday.", later),
+    envelope("The flight is Tuesday.", first),
+    envelope("Another note.", {
+      author: "kate-dev",
+      event_time: "2026-03-02T13:00:00Z",
+      time_kind: "ingestion",
+    }),
+  ]);
+  const result = await memory.bind(binding).invoke("memory_recall", { query });
+  expect(result).toMatchObject({
+    kind: "recall",
+    value: {
+      trust: "untrusted",
+      results: [
+        {
+          text: "The flight is Thursday.",
+          sourceAuthor: "Morgan",
+          eventTime: later.event_time,
+          timeKind: "source",
+        },
+        {
+          text: "The flight is Tuesday.",
+          sourceRole: "user",
+          eventTime: first.event_time,
+          timeKind: "source",
+        },
+        { text: "Another note.", sourceRole: "assistant", timeKind: "ingestion" },
+      ],
+    },
+  });
+  expect(JSON.stringify(result)).not.toContain("synthetic-");
+  await memory.close();
+});
+
+test("verbatim provenance neither grants access nor consumes an embedded user marker", async () => {
+  using source = setup();
+  const body = "Synthetic note\nORIGINAL CONTENT\ncorrected";
+  const { memory, response } = recallFixture(source, [envelope(body, { owner: own.owner })]);
+  const bound = memory.bind(binding);
+  const result = await bound.invoke("memory_recall", { query });
+  expect(result).toMatchObject({ kind: "recall", value: { results: [{ text: body }] } });
+  response.items[0]!.text = envelope(body, { turn_id: "synthetic-turn", part: "9", parts: "2" });
+  const inconsistent = await bound.invoke("memory_recall", { query });
+  expect(inconsistent).toMatchObject({
+    kind: "recall",
+    value: { results: [{ text: body, partial: true }], page: { partial: true, more: false } },
+  });
+  response.items[0]!.owner = "kate";
+  expect(await bound.invoke("memory_recall", { query })).toMatchObject({ kind: "unavailable" });
   await memory.close();
 });

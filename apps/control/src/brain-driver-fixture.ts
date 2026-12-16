@@ -83,3 +83,51 @@ export function startHindsightStub(beforeReply?: () => void) {
     stop: () => server.stop(true),
   };
 }
+
+/** In-process development peer. No default transport or inherited settings. */
+export function developmentCollective() {
+  const bank_id = crypto.randomUUID();
+  const records: { text: string; author: string; original_id: string }[] = [];
+  const operations = new Set<string>();
+  return {
+    records,
+    offline: false,
+    environment: {
+      OVERSEER_HINDSIGHT_DEV_BASE_URL: "https://synthetic.invalid",
+      OVERSEER_HINDSIGHT_DEV_PEER_ID: "kate-dev",
+      OVERSEER_HINDSIGHT_DEV_BANK_ID: bank_id,
+      OVERSEER_HINDSIGHT_DEV_COMPANION_TOKEN: "synthetic-companion",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE_TOKEN: "synthetic-capture",
+      OVERSEER_HINDSIGHT_DEV_CAPTURE: "1",
+    },
+    async transport(url: string, init: RequestInit) {
+      if (
+        this.offline ||
+        new Headers(init.headers).get("authorization") !== "Bearer synthetic-capture"
+      )
+        return new Response(null, { status: 503 });
+      if (url.endsWith("/identity"))
+        return Response.json({
+          bank_id,
+          peer_id: "kate-dev",
+          role: "capture",
+          scope: "development",
+          private_only: true,
+        });
+      if (url.endsWith("/retain")) {
+        const item = JSON.parse(String(init.body)).items[0];
+        records.push(JSON.parse(item.metadata.record));
+        const operation_id = crypto.randomUUID();
+        operations.add(operation_id);
+        return Response.json(
+          { bank_id, operation_id, document_ids: [item.document_id] },
+          { status: 202 },
+        );
+      }
+      const operation_id = url.split("/receipts/")[1];
+      if (!operation_id || !operations.delete(operation_id))
+        return new Response(null, { status: 404 });
+      return Response.json({ bank_id, operation_id, status: "completed", terminal: true });
+    },
+  };
+}

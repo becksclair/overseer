@@ -1,9 +1,10 @@
 import { FIREWORKS_BRAIN_MODEL, requestedModelSchema } from "@overseer/operator-contract";
+import { FOREGROUND_MODEL } from "./fireworks.ts";
 
 /** Project only provider request fields. Never retain the body, which includes conversation text. */
 export function requestedModel(body: unknown, modelId: string) {
   if (!body || typeof body !== "object" || !("model" in body) || body.model !== modelId) return;
-  if (modelId === FIREWORKS_BRAIN_MODEL) {
+  if (modelId === FIREWORKS_BRAIN_MODEL || (modelId === FOREGROUND_MODEL && "messages" in body)) {
     if (
       !("messages" in body) ||
       !Array.isArray(body.messages) ||

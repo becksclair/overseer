@@ -21,6 +21,12 @@ type HindsightReceipt = {
   status: "reserved" | RetainOutcome;
 };
 
+export function hindsightRequestId(scope: HindsightScope, origin: RetainOrigin, callId: string) {
+  return createHash("sha256")
+    .update(JSON.stringify([origin, scope.sessionId, scope.threadGeneration, callId]))
+    .digest("hex");
+}
+
 export function hindsightRetainRequest(
   scope: HindsightScope,
   origin: RetainOrigin,
@@ -29,9 +35,7 @@ export function hindsightRetainRequest(
   content: string,
   documentId = hindsightDocumentId,
 ): HindsightRetainRequest {
-  const id = createHash("sha256")
-    .update(JSON.stringify([origin, scope.sessionId, scope.threadGeneration, callId]))
-    .digest("hex");
+  const id = hindsightRequestId(scope, origin, callId);
   return {
     scope,
     origin,
@@ -75,7 +79,7 @@ export function migrateHindsightReceipts(database: Database) {
 }
 
 export class HindsightReceipts {
-  constructor(private readonly database: Database) {}
+  constructor(readonly database: Database) {}
 
   captureDestination() {
     return (

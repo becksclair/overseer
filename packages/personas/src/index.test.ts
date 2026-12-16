@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import {
   LIVE_RUNTIME_CONTRACT,
   OPENAI_LIVE_CALL_RULES,
+  OPENAI_LIVE_DESKTOP_RULES,
   MAX_PERSONA_PROMPT_BYTES,
   OPERATOR_RUNTIME_CONTRACT,
   PersonaRegistry,
@@ -159,6 +160,16 @@ describe("persona packages", () => {
       expect(cues).toContain(cue);
     expect(cues).not.toMatch(/\b(yes|no|yeah|gotcha|got it|ah, there)\b/i);
     expect(live).toMatch(/- When it lands, .*"ah, there"/);
+  });
+
+  test("Mac follow-ups keep listening sounds, progress and cancellations distinct", () => {
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("listening sound");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("last request");
+    expect(OPENAI_LIVE_DESKTOP_RULES).not.toContain("full request");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("only for the missing detail");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("verified progress");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("one read");
+    expect(OPENAI_LIVE_CALL_RULES).not.toContain("Computer Use");
   });
 
   test("gives an OpenAI Live call rules that name no tools", () => {

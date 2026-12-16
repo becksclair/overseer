@@ -202,6 +202,40 @@ export const requestedModelSchema = z.strictObject({
 });
 
 export type OperatorToolBinding = {
+  /** Live desktop grant for this dispatch only. The host can pause each inference for speech. */
+  desktop?: {
+    isCurrent: () => boolean;
+    beforeSend: () => Promise<boolean>;
+    /** Earlier owner requests on this grant. Context for a correction, never authority to act. */
+    references?: readonly string[];
+    /** A view can describe the current state without proving an input changed it. */
+    canReport?: (claim?: "observed" | "effect") => boolean;
+    /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
+    observationOnly?: () => boolean;
+    /** After full preflight, withhold a repeating first step and its siblings.
+     * If true, only a description of still-current evidence may follow. */
+    finishOnRepeat?: (name: string, args: unknown) => boolean;
+    onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
+    /** First rejection only. Never includes provider, argument, or result content. */
+    onRejected?: (
+      stage:
+        | "transport"
+        | "invalid_tool"
+        | "missing_tool"
+        | "unknown_tool"
+        | "missing_id"
+        | "malformed_id"
+        | "duplicate_id"
+        | "missing_observation"
+        | "invalid_output"
+        | "raw_arguments"
+        | "pi_validation"
+        | "call_binding"
+        | "authority"
+        | "host_invoke"
+        | "tool_result",
+    ) => void;
+  };
   /** Revalidate a live window grant before recording its result and delivering the answer. */
   verifyObservation?: () => Promise<boolean>;
   tools: readonly {
@@ -219,6 +253,8 @@ export type OperatorToolBinding = {
       signal?: AbortSignal;
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
+      /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
+      readonly desktopBatch?: { readonly index: number; readonly size: number };
       /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },
@@ -354,4 +390,8 @@ export function modelChoice(selection: OperatorModelSelection): OperatorModelCho
 /** Identifies the terminal event for an interrupt that found its target already idle. */
 export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-run`;
 
-export { computerObservation, consumeComputerObservation } from "./computer-observation.ts";
+export {
+  computerObservation,
+  consumeComputerObservation,
+  desktopObservation,
+} from "./computer-observation.ts";

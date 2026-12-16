@@ -4010,7 +4010,7 @@ describe("SQLite ledger", () => {
       providerSessionId: "rtc-1",
       providerCallId: "steer-call-1",
       connectionEpoch: epoch,
-      instruction: "Use the newer constraint.",
+      instruction: "New constraint. ".repeat(128) + "Keep this as a draft until I review it.",
     } as const;
     expect(ledger.commitDelegationSteer(input)).toEqual(
       expect.objectContaining({
@@ -4034,11 +4034,17 @@ describe("SQLite ledger", () => {
         .query<{ count: number }, []>("SELECT count(*) AS count FROM delegations")
         .get()?.count,
     ).toBe(1);
-    expect(ledger.claimDelegationSteer("steer-1")?.state).toBe("dispatching");
+    expect(ledger.claimDelegationSteer("steer-1")).toMatchObject({
+      state: "dispatching",
+      instruction: input.instruction,
+    });
     expect(ledger.transitionDelegationSteer("steer-1", "dispatching", "completed").state).toBe(
       "completed",
     );
-    expect(ledger.recoverDelegationSteers()[0]?.state).toBe("completed");
+    expect(ledger.recoverDelegationSteers()[0]).toMatchObject({
+      state: "completed",
+      instruction: input.instruction,
+    });
     ledger.close();
   });
 
@@ -4674,7 +4680,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
       .all();
   const fresh = schema();
   expect(fresh).toHaveLength(2);
-  expect(version()).toEqual({ user_version: 55 });
+  expect(version()).toEqual({ user_version: SCHEMA_VERSION });
 
   for (const sessionId of ["voice-1", "voice-2"]) {
     const epoch = startBoundSession(
@@ -4700,7 +4706,7 @@ test("schema 55 adds learning evidence to a schema 54 ledger and deletes it with
 
   ledger = new Ledger(path);
   try {
-    expect(version()).toEqual({ user_version: 55 });
+    expect(version()).toEqual({ user_version: SCHEMA_VERSION });
     expect(schema()).toEqual(fresh);
     expect(prior()).toEqual(before);
 

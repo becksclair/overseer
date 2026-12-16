@@ -1,0 +1,1884 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
+import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
+import { OpenAiLiveGateway, type TurnIntent, type VisualQuestion } from "@overseer/provider-openai";
+import {
+  consumeComputerObservation,
+  FIREWORKS_BRAIN_MODEL,
+  type OperatorEvent,
+  type OperatorToolBinding,
+} from "@overseer/operator-contract";
+import { DesktopAccess } from "./desktop-access.ts";
+import { bindDesktop } from "./desktop-binding.ts";
+import { parseSkyDesktopCall, skyDesktopTools } from "./sky-desktop-tools.ts";
+import type { SkyDesktop, SkyDesktopProof, SkyDesktopResult } from "./sky-desktop.ts";
+
+const cleanups: (() => void | Promise<void>)[] = [];
+const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+  if (previousTrace === undefined) delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+  else process.env.OVERSEER_DESKTOP_EVAL_TRACE = previousTrace;
+});
+
+/** The real binding, tool schemas and Brain against a loopback model. Nothing native is reached. */
+async function setup(
+  toolCall: string,
+  args: object,
+  bound?: OperatorToolBinding,
+  repeatMalformed = false,
+  script: [string, object][] = [[toolCall, args]],
+  answer: string | ((round: number) => string | [string, object]) = "The list is ready.",
+) {
+  const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
+  cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
+  const trace = join(profile, "trace.jsonl");
+  process.env.OVERSEER_DESKTOP_EVAL_TRACE = trace;
+  const keyFile = join(profile, "key");
+  writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+
+  const fixture = startCompletionsFixture();
+  cleanups.push(() => fixture.stop());
+  const wire: string[] = [];
+  fixture.inspect((messages, tools) => {
+    wire.push(JSON.stringify({ messages, tools }));
+    const next =
+      script[repeatMalformed ? 0 : fixture.requests.length - 1] ??
+      (typeof answer === "function" ? answer(fixture.requests.length - script.length) : answer);
+    fixture.end(
+      typeof next === "string" ? {} : { toolCall: next[0], toolArguments: JSON.stringify(next[1]) },
+    );
+    fixture.answer(() => (typeof next === "string" ? next : ""));
+  });
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Desktop fixture",
+    fireworksKeyFile: keyFile,
+    fireworksTestBaseUrl: fixture.baseUrl,
+  });
+  cleanups.push(() => manager.close());
+  const operator = await manager.create("session", 1, {
+    instanceId: FIREWORKS_PROVIDER,
+    model: FIREWORKS_BRAIN_MODEL,
+    options: [{ id: "reasoningEffort", value: "high" }],
+  });
+
+  const calls: unknown[] = [];
+  const native: SkyDesktop = {
+    tools: skyDesktopTools,
+    async invoke(name, received) {
+      calls.push(parseSkyDesktopCall(name, received));
+      return { kind: "windows", windows: [], omitted: 0 };
+    },
+    isLatest: () => true,
+    dispose() {},
+  };
+  const stop = new AbortController();
+  cleanups.push(() => stop.abort());
+  const failures: string[] = [];
+  const listing = bindDesktop(
+    native,
+    {
+      id: "private-run",
+      mode: "on",
+      signal: stop.signal,
+      current: () => true,
+      ready: async () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    {
+      readOnly: true,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+      stopped(message) {
+        failures.push(message);
+      },
+    },
+  );
+
+  const events: OperatorEvent[] = [];
+  const stream = await operator.events(AbortSignal.any([stop.signal, AbortSignal.timeout(5000)]));
+  const sent = await operator.dispatch(
+    { kind: "prompt", commandId: "look", text: "Which windows are open?" },
+    { tools: bound ?? listing },
+  );
+  expect(sent.kind).toBe("accepted");
+  for await (const event of stream) {
+    events.push(event);
+    if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+  }
+  const text = existsSync(trace) ? readFileSync(trace, "utf8") : "";
+  const rows = text
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  return { calls, events, rows, text, fixture, notices: failures, wire };
+}
+
+test.each([
+  [{}, undefined],
+  [{ app: null }, undefined],
+  [{ app: "" }, undefined],
+  [{ app: " \n" }, undefined],
+  [{ app: "Finder" }, "Finder"],
+  [{ app: " Finder " }, " Finder "],
+  [{ app: "null" }, "null"],
+  [{ app: "all" }, "all"],
+])("the Brain lists windows for %j", async (args, app) => {
+  const { calls, events, rows, text, fixture } = await setup("desktop_list_windows", args);
+  expect(fixture.requests.map((request) => request.parallelToolCalls)).toEqual([true, true]);
+  expect(calls).toEqual([{ name: "desktop_list_windows", args: { app } }]);
+  expect(events.at(-1)?.kind).toBe("completed");
+  expect(rows.filter(({ kind }) => kind === "failure")).toEqual([]);
+  expect(text).not.toContain("Finder");
+});
+
+test.each([
+  ["desktop_list_windows", { app: 42 }],
+  ["desktop_list_windows", { app: "private-".repeat(26) }],
+  ["desktop_list_windows", { app: null, extra: "private-extra" }],
+  // Dropping this filter would observe the focused window instead.
+  ["desktop_observe", { app: null }],
+  ["desktop_observe", { app: "" }],
+])("the Brain records only the stage when %s rejects %j", async (name, args) => {
+  const { calls, events, rows, text, fixture, notices } = await setup(name, args, undefined, true);
+  expect(notices).toEqual(["I couldn't prepare a valid Mac step, so I stopped before sending it."]);
+  expect(calls).toEqual([]);
+  expect(events.at(-1)?.kind).toBe("failed");
+  // The rejected proposal gets one private correction. Neither attempt reaches the Mac.
+  expect(fixture.requests).toHaveLength(2);
+  expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("private-extra");
+  const failures = rows.filter(({ kind }) => kind === "failure");
+  expect(failures).toEqual([
+    {
+      atMs: expect.any(Number),
+      kind: "failure",
+      status: "failed",
+      operation: "raw_arguments",
+      id: expect.stringMatching(/^[a-f0-9]{20}$/),
+    },
+  ]);
+  expect(text).not.toContain("private");
+});
+
+test("only the list tool accepts an empty filter, and its schema stays closed", () => {
+  const schemas = Object.fromEntries(skyDesktopTools.map((tool) => [tool.name, tool.inputSchema]));
+  const schema = schemas.desktop_list_windows!.toJSONSchema({ io: "input" });
+  expect(schema).toMatchObject({
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      app: {
+        description: "Omit to list all windows. Otherwise use part of an app name or bundle ID.",
+        anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }],
+      },
+    },
+  });
+  expect(schema.required ?? []).toEqual([]);
+  for (const { name } of skyDesktopTools)
+    if (name !== "desktop_list_windows")
+      expect(parseSkyDesktopCall(name, { app: null })).toBeUndefined();
+});
+
+test("resolving an ambiguous app spends no part of the one-image read", async () => {
+  const stop = new AbortController();
+  const png = new Uint8Array([5]);
+  let calls = 0;
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      isLatest: () => true,
+      dispose() {},
+      async invoke() {
+        if (++calls === 1)
+          return { kind: "refused", code: "AmbiguousApp", reason: "Choose one window." };
+        return { kind: "observation", observation: { id: "frame", png } } as SkyDesktopResult;
+      },
+    },
+    {
+      id: "read",
+      mode: "read",
+      signal: stop.signal,
+      current: () => true,
+      ready: async () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    { readOnly: true, admitted: Promise.resolve(true), current: () => true, progress() {} },
+  );
+  const observe = (args: object) =>
+    binding.invoke("desktop_observe", args, {
+      signal: stop.signal,
+      toolCallId: "observe-" + calls,
+    });
+  const first = await observe({ app: "Finder" });
+  await consumeComputerObservation(
+    first,
+    async (frame) => {
+      expect(frame.png).toBeUndefined();
+      expect(frame.data).toMatchObject({ code: "AmbiguousApp" });
+    },
+    "desktop",
+  );
+  const second = await observe({ pid: 5, window_id: 7 });
+  await consumeComputerObservation(
+    second,
+    async (frame) => {
+      expect(frame.png).toBe(png);
+    },
+    "desktop",
+  );
+  expect(png[0]).toBe(0);
+  await expect(Promise.resolve(observe({ pid: 5, window_id: 8 }))).rejects.toThrow(
+    "outside the live grant",
+  );
+  expect(calls).toBe(2);
+});
+
+type Action = Extract<SkyDesktopResult, { kind: "action" }>;
+const owner = {
+  sessionId: "session",
+  connectionEpoch: 1,
+  ownerId: "owner",
+  threadGeneration: 1,
+  contextEpoch: 1,
+};
+
+const draft = {
+  pid: 1,
+  window_id: 7,
+  app: "Notes",
+  bundle_id: "test.app",
+  title: "Draft",
+  focused: true,
+  hidden: false,
+};
+
+function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
+  const access = new DesktopAccess({
+    preview: { start() {}, stop() {}, latest: () => undefined },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  if (!readOnly) access.set(owner, true);
+  const run = access.begin(owner, "private-run", readOnly ? "read" : "on")!;
+  const state = {
+    latest: undefined as string | undefined,
+    stopped: [] as string[],
+    progress: [] as string[],
+    deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
+  };
+  const binding = bindDesktop(
+    { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
+    run,
+    {
+      admitted: Promise.resolve(true),
+      current: () => true,
+      readOnly,
+      progress(text, silent) {
+        if (state.deliver?.(text, silent) === false) return false;
+        if (!silent) state.progress.push(text);
+        return true;
+      },
+      stopped: (reason) => state.stopped.push(reason),
+    },
+  );
+  function batch(steps: [string, object][]) {
+    return steps.map(([name, args], index) =>
+      binding.invoke(name, args, {
+        signal: run.signal,
+        toolCallId: "step-" + index,
+        desktopBatch: { index, size: steps.length },
+      }),
+    );
+  }
+  return { binding, batch, access, state, run };
+}
+
+const inspectStep = async (token: unknown) =>
+  consumeComputerObservation(
+    token,
+    async (lease) => ({
+      current: lease.isCurrent(),
+      data: lease.data,
+    }),
+    "desktop",
+  );
+
+test("independent calls overlap and conflicting effects run in the proposed order", async () => {
+  const trace: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  let count = 0,
+    peak = 0;
+  const p = proposalFixture(async (name, args) => {
+    const app = (args as { app: string }).app;
+    trace.push(app);
+    peak = Math.max(peak, ++count);
+    if (app === "A" || app === "B") await gate.promise;
+    await Bun.sleep(4);
+    count--;
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+    p.state.latest = app;
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "changed",
+      observation: { id: app, window: {}, elements: [], png: new Uint8Array([1, 2, 3]) },
+    } as unknown as Action;
+  });
+  const calls = p.batch([
+    ["desktop_list_windows", { app: "A" }],
+    ["desktop_list_windows", { app: "B" }],
+    ["desktop_launch_app", { app: "C" }],
+    ["desktop_launch_app", { app: "D" }],
+  ]);
+  await Bun.sleep(12);
+  const started = trace.slice();
+  gate.resolve();
+  const results = await Promise.all(calls);
+  expect(started).toEqual(["A", "B"]);
+  expect(peak).toBe(2);
+  expect(trace).toEqual(["A", "B", "C", "D"]);
+  const views = await Promise.all(results.map(inspectStep));
+  expect(views.map((r) => r?.current)).toEqual([true, true, true, true]);
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+});
+
+test("one proposal can finish encoding a frame while a later sibling replaces the native snapshot", async () => {
+  const second = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const p = proposalFixture(async (_name, args) => {
+    const app = (args as { app: string }).app;
+    if (app === "second") {
+      p.state.latest = "";
+      second.resolve();
+      await gate.promise;
+    }
+    p.state.latest = app;
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "changed",
+      observation: { id: app, window: {}, elements: [], png: new Uint8Array([0, 2, 4]) },
+    } as unknown as Action;
+  });
+  const [first, other] = p.batch([
+    ["desktop_launch_app", { app: "first" }],
+    ["desktop_launch_app", { app: "second" }],
+  ]);
+  const valid = await consumeComputerObservation(
+    await first,
+    async (view) => {
+      await second.promise;
+      const during = view.isCurrent();
+      gate.resolve();
+      const last = await inspectStep(await other);
+      const after = view.isCurrent();
+      p.state.latest = "external";
+      return [during, after, last?.current, view.isCurrent()];
+    },
+    "desktop",
+  );
+  expect(valid).toEqual([true, true, true, false]);
+});
+
+test("preflighted siblings never issue an effect after uncertain input, a refusal, or Stop", async () => {
+  for (const first of ["unknown", "blocked", "stop"]) {
+    const trace: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const p = proposalFixture(async (name) => {
+      trace.push(name);
+      await gate.promise;
+      if (first === "blocked")
+        return { kind: "refused", code: "PermissionRequired", reason: "not allowed" };
+      return {
+        kind: "action",
+        action: "desktop_launch_app",
+        completed: false,
+        effect: "unchanged",
+      } as Action;
+    });
+    const results = Promise.allSettled(
+      p.batch([
+        ["desktop_launch_app", { bundle_id: "test.a" }],
+        ["desktop_activate_window", { pid: 35, window_id: 6 }],
+      ]),
+    );
+    await Bun.sleep(8);
+    if (first === "stop") p.access.speech(owner, "cancel");
+    gate.resolve();
+    const pair = await results;
+    expect(trace).toEqual(["desktop_launch_app"]);
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+    expect(p.state.stopped).toEqual(
+      first === "blocked" ? ["The Mac desktop service doesn't have the permission it needs."] : [],
+    );
+    if (first !== "stop") {
+      expect(pair[1]!.status).toBe("fulfilled");
+      const last = await inspectStep((pair[1] as PromiseFulfilledResult<unknown>).value);
+      expect(last?.data).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+      expect(await p.binding.desktop!.beforeSend()).toBe(true);
+      expect(p.state.progress).toEqual(
+        first === "unknown" ? ["One input could not be confirmed."] : [],
+      );
+    }
+  }
+});
+
+test("a later launch without a view retires the input handle but keeps the earlier picture as evidence", async () => {
+  for (const disabled of [true, false]) {
+    const p = proposalFixture(async (name) => {
+      if (name === "desktop_observe") {
+        p.state.latest = "old";
+        return {
+          kind: "observation",
+          observation: {
+            id: "old",
+            width: 42,
+            height: 16,
+            window: {
+              app: "Notes",
+              bundle_id: "test.a",
+              pid: 1,
+              window_id: 9,
+              title: "Example",
+              hidden: false,
+              focused: true,
+            },
+            elements: [],
+            omitted: 0,
+            accessibility: "complete",
+            png: new Uint8Array([5, 2]),
+          },
+        };
+      }
+      if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+      p.state.latest = undefined;
+      return disabled
+        ? { kind: "refused", code: "MacosAppLaunchDisabled", reason: "private reason" }
+        : { kind: "action", action: "desktop_launch_app", completed: true, effect: "unknown" };
+    });
+    const [frame, ...rest] = await Promise.all(
+      p.batch([
+        ["desktop_observe", { app: "Notes" }],
+        ["desktop_launch_app", { bundle_id: "test.a" }],
+        ["desktop_list_windows", {}],
+      ]),
+    );
+    const prior = await consumeComputerObservation(
+      frame,
+      async (view) => {
+        const current = view.isCurrent();
+        p.state.latest = "external";
+        return [current, view.isCurrent()];
+      },
+      "desktop",
+    );
+    expect(prior).toEqual([true, false]);
+    for (const step of rest) await inspectStep(step);
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+    expect(p.state.stopped).toEqual(
+      disabled ? ["Opening apps is disabled in the Mac desktop service."] : [],
+    );
+  }
+});
+
+test("a window list preserves the verified launch until the app has no window", async () => {
+  const p = proposalFixture(async (name) => {
+    if (name === "desktop_list_windows") return { kind: "windows", windows, omitted: 0 };
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "verified",
+      proof: { kind: "app_window", observed: "Notes" },
+    };
+  });
+  let windows = [draft];
+  const list: [string, object] = ["desktop_list_windows", {}];
+  await Promise.all(p.batch([["desktop_launch_app", { bundle_id: "test.app" }], list]));
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(p.state.progress).toEqual(["The app has a window open."]);
+  await Promise.all(p.batch([list]));
+  expect(p.binding.desktop!.canReport!()).toBe(true);
+  windows = [];
+  await Promise.all(p.batch([list]));
+  expect(p.binding.desktop!.canReport!()).toBe(false);
+});
+
+test("never-dispatched inputs have correlated refusals but no repetition history", async () => {
+  let sent = 0;
+  const p = proposalFixture(async () => {
+    sent++;
+    return { kind: "action", action: "desktop_press_key", completed: true, effect: "unchanged" };
+  });
+  const key: [string, object] = ["desktop_press_key", { observation: "before", key: "Cmd+C" }];
+  const replies = await Promise.all(p.batch(Array.from({ length: 6 }, () => key)));
+  const views = await Promise.all(replies.map(inspectStep));
+  expect(sent).toBe(1);
+  expect(views.slice(1).map((view) => (view?.data as { code: string } | undefined)?.code)).toEqual([
+    "StaleObservation",
+    ...Array(4).fill("PriorStepIncomplete"),
+  ]);
+  expect(p.binding.desktop!.canReport!()).toBe(false);
+  await Promise.all(p.batch([["desktop_press_key", { observation: "fresh", key: "Cmd+C" }]]));
+  expect(sent).toBe(2);
+});
+
+test.each([true, false])(
+  "the latest element page keeps the same private grant and provides no new image (read %s)",
+  async (reading) => {
+    let lookups = 0;
+    const p = proposalFixture(async (name, args) => {
+      if (name === "desktop_observe") {
+        lookups++;
+        p.state.latest = "held";
+        return {
+          kind: "observation",
+          observation: {
+            id: "held",
+            window: draft,
+            width: 10,
+            height: 10,
+            accessibility: "complete",
+            omitted: 1,
+            elements: [],
+            png: new Uint8Array(pixels),
+          },
+        };
+      }
+      if (name !== "desktop_inspect_elements") throw Error("Unexpected input");
+      if ("cursor" in (args as object))
+        return { kind: "refused", code: "UnknownCursor", reason: "Unknown continuation." };
+      return {
+        kind: "elements",
+        observationId: "held",
+        elements: [],
+        remaining: 0,
+      };
+    }, reading);
+    const read = "desktop_inspect_elements";
+    expect(p.binding.tools.some((tool) => tool.name === read)).toBe(true);
+    await inspectStep(await p.batch([["desktop_observe", { app: "Notes" }]])[0]);
+    const pages = await Promise.all(
+      p.batch([
+        [read, { observation: "held", cursor: "bad" }],
+        [read, { observation: "held" }],
+      ]),
+    );
+    const [bad, current] = await Promise.all(pages.map(inspectStep));
+    expect(bad!.data).toMatchObject({ kind: "refused", code: "UnknownCursor" });
+    expect(current).toMatchObject({
+      current: true,
+      data: { kind: "elements", observationId: "held" },
+    });
+    expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(reading);
+    if (reading)
+      await expect(Promise.resolve(p.batch([["desktop_observe", {}]])[0])).rejects.toThrow(
+        "outside the live grant",
+      );
+    const page = await p.batch([[read, { observation: "held" }]])[0];
+    p.state.latest = "replacement";
+    expect((await inspectStep(page))?.current).toBe(false);
+    expect(p.binding.desktop!.canReport!("observed")).toBe(false);
+    expect(p.state.progress).toHaveLength(0);
+    expect(lookups).toBe(1);
+    p.run.finish();
+  },
+);
+
+test("a bad inspection cursor never lets a later sibling send input", async () => {
+  const calls: string[] = [];
+  const p = proposalFixture(async (name) => {
+    calls.push(name);
+    return { kind: "refused", code: "UnknownCursor", reason: "Unknown continuation." };
+  });
+  const result = await Promise.all(
+    p.batch([
+      ["desktop_inspect_elements", { observation: "held", cursor: "bad" }],
+      ["desktop_press_key", { observation: "held", key: "cmd+s" }],
+    ]),
+  );
+  expect(calls).toEqual(["desktop_inspect_elements"]);
+  expect((await inspectStep(result[1]))?.data).toMatchObject({
+    kind: "refused",
+    code: "PriorStepIncomplete",
+  });
+});
+
+test("a page already in hand is invalid when the owner stops the task", async () => {
+  const p = proposalFixture(async () => ({
+    kind: "elements",
+    observationId: "held",
+    elements: [],
+    remaining: 0,
+  }));
+  p.state.latest = "held";
+  const page = await p.batch([["desktop_inspect_elements", { observation: "held" }]])[0];
+  p.access.speech(owner, "start");
+  p.access.speech(owner, "cancel");
+  expect((await inspectStep(page))?.current).toBe(false);
+});
+
+test("one-shot read instructions do not invite grouping multiple looks", () => {
+  const p = proposalFixture(async () => {
+    throw new Error("not called");
+  }, true);
+  const text = p.binding.tools.find((tool) => tool.name === "desktop_observe")?.description;
+  expect(text).toContain("Observe one window once");
+  expect(text).not.toContain("Group independent tools");
+});
+
+test("preflighted siblings cannot spend the same token twice or grant a second private view", async () => {
+  for (const readOnly of [false, true]) {
+    const names: string[] = [];
+    const p = proposalFixture(async (name) => {
+      names.push(name);
+      p.state.latest = "new";
+      return {
+        kind: readOnly ? "observation" : "action",
+        action: "desktop_click",
+        completed: true,
+        effect: "changed",
+        observation: { id: "new", window: {}, elements: [], png: new Uint8Array([21]) },
+      } as unknown as Action;
+    }, readOnly);
+    const step: [string, object] = readOnly
+      ? ["desktop_observe", { app: "Notes" }]
+      : ["desktop_click", { observation: "old", x: 1, y: 2 }];
+    const results = await Promise.all(p.batch([step, step]));
+    const outcomes = await Promise.all(results.map(inspectStep));
+    expect(names).toEqual([step[0]]);
+    expect(outcomes[1]?.data).toMatchObject({
+      kind: "refused",
+      code: readOnly ? "ReadLimit" : "StaleObservation",
+    });
+    expect(p.binding.desktop!.canReport!()).toBe(false);
+  }
+});
+
+/** The real binding and speech hold, with one synthetic action result. */
+function acting(
+  outcome: Pick<Action, "effect"> & Partial<Action>,
+  action: Action["action"] = "desktop_click",
+) {
+  const access = new DesktopAccess({
+    preview: { start() {}, stop() {}, latest: () => undefined },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  access.set(owner, true);
+  const run = access.begin(owner, "private-run", "on")!;
+  const state = { latest: true, authorized: true };
+  const said: string[] = [];
+  const hooks = { invoked() {} };
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      async invoke() {
+        hooks.invoked();
+        return {
+          kind: "action",
+          action,
+          completed: true,
+          ...outcome,
+          observation:
+            "observation" in outcome && !outcome.observation
+              ? undefined
+              : {
+                  id: "view",
+                  elements: [],
+                  ...outcome.observation,
+                  png: new Uint8Array([1, 2, 3]),
+                },
+        } as Action;
+      },
+      isLatest: () => state.latest,
+      dispose() {},
+    },
+    run,
+    {
+      readOnly: false,
+      admitted: Promise.resolve(true),
+      current: () => state.authorized,
+      progress(text, silent) {
+        if (!silent) said.push(text);
+      },
+    },
+  );
+  const call = new AbortController();
+  const act = (args = {}) =>
+    binding.invoke(action, args, { signal: call.signal, toolCallId: "step" });
+  const send = () => Promise.resolve(binding.desktop!.beforeSend());
+  const next = (result: typeof outcome) => {
+    outcome = result;
+  };
+  return { access, run, state, said, hooks, binding, call, act, send, next };
+}
+
+const proof = (kind: SkyDesktopProof["kind"], observed = "private-screen-text") => ({
+  kind,
+  observed,
+});
+const dialog = { id: "view", elements: [{ id: 0, role: "dialog", label: "private-label" }] };
+type Outcome = Pick<Action, "effect"> & Partial<Action>;
+
+test.each<[string, Outcome, string]>([
+  ["app", { effect: "verified", proof: proof("app_window") }, "The app has a window open."],
+  ["text", { effect: "verified", proof: proof("text") }, "Text that was typed is in its field."],
+  [
+    "value",
+    { effect: "verified", proof: proof("value") },
+    "A control now has the value it was set to.",
+  ],
+  ["toggle", { effect: "verified", proof: proof("state", "toggle_on") }, "An option was switched."],
+  ["selection", { effect: "verified", proof: proof("state", "selected") }, "An item is selected."],
+  ["closed window", { effect: "changed", proof: proof("window_closed") }, "A window closed."],
+  ["dialog", { effect: "changed", observation: dialog as never }, "A dialog is open."],
+  [
+    "unconfirmed input",
+    { effect: "unknown", completed: false, code: "private-code", note: "private-note" },
+    "One input could not be confirmed.",
+  ],
+])("a readback that proves a milestone reports it once: %s", async (_name, outcome, expected) => {
+  const { act, send, said } = acting(outcome);
+  for (let step = 0; step < 8; step++) {
+    await act({ x: step });
+    expect(await send()).toBe(true);
+  }
+  expect(said).toEqual([expected]);
+});
+
+test.each<[string, Outcome]>([
+  ["a change alone", { effect: "changed" }],
+  ["no visible change", { effect: "unchanged" }],
+  ["an unread effect", { effect: "unknown", observation: undefined }],
+  ["a claim without proof", { effect: "verified" }],
+  ["proof that does not hold", { effect: "changed", proof: proof("text") }],
+  ["window focus", { effect: "verified", proof: proof("window_focused") }],
+  ["control focus", { effect: "verified", proof: proof("state", "focused") }],
+  ["an unfamiliar state", { effect: "verified", proof: proof("state", "private-state") }],
+  [
+    "screen text that names a dialog",
+    {
+      effect: "changed",
+      observation: { id: "view", elements: [{ id: 0, role: "text", label: "dialog" }] } as never,
+    },
+  ],
+])("a noisy window says nothing for %s", async (_name, outcome) => {
+  const { act, send, said } = acting(outcome);
+  for (let step = 0; step < 12; step++) {
+    await act({ x: step });
+    await send();
+  }
+  expect(said).toEqual([]);
+});
+
+test("different milestones of one task are each reported, in order", async () => {
+  const work = acting({ effect: "changed" });
+  const steps: Outcome[] = [
+    { effect: "verified", proof: proof("app_window") },
+    { effect: "changed" },
+    { effect: "verified", proof: proof("text") },
+    { effect: "verified", proof: proof("app_window") },
+    { effect: "changed", observation: dialog as never },
+    { effect: "verified", proof: proof("text") },
+    { effect: "changed", proof: proof("window_closed") },
+  ];
+  for (const [x, outcome] of steps.entries()) {
+    work.next(outcome);
+    await work.act({ x });
+    await work.send();
+  }
+  expect(work.said).toEqual([
+    "The app has a window open.",
+    "Text that was typed is in its field.",
+    "A dialog is open.",
+    "A window closed.",
+  ]);
+});
+
+test("a dialog already reported does not hide what is proven inside it", async () => {
+  const work = acting({ effect: "changed", observation: dialog as never });
+  await work.act({ x: 1 });
+  await work.send();
+  work.next({ effect: "verified", proof: proof("text"), observation: dialog as never });
+  await work.act({ x: 2 });
+  await work.send();
+  expect(work.said).toEqual(["A dialog is open.", "Text that was typed is in its field."]);
+});
+
+test("Live status follows the latest readback independently of spoken dialog transitions", async () => {
+  const sent: { type: string; content: string }[] = [];
+  const socket = {
+    readyState: 1,
+    onopen: null as (() => void) | null,
+    onmessage: null as ((event: { data: string }) => void) | null,
+    send(raw: string) {
+      sent.push(JSON.parse(raw));
+    },
+    close() {},
+  };
+  let action: VisualQuestion | undefined;
+  let intent: TurnIntent = "desktop";
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "dummy",
+    fetch: async () =>
+      Response.json({ session: { id: "live_test" }, transport: { sdp: "v=0\r\n" } }),
+    socketFactory: async () => {
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+    timing: { userTurnGapMs: 8, missedDelegationMs: 8 },
+    desktopMode: () => "on",
+    snapshotConnectionEpoch: () => owner.connectionEpoch,
+    onDesktopRequest(request) {
+      action = request;
+    },
+    onDesktopSpeech({ phase }) {
+      if (action) p.access.speech(owner, phase);
+    },
+    onFunctionCall() {
+      throw new Error("Unexpected ordinary work");
+    },
+    classify: async () => intent,
+  });
+  cleanups.push(() => gateway.closeAll());
+  await gateway.createCall({
+    voiceSessionId: owner.sessionId,
+    sdp: "v=0\r\n",
+    callDevice: { kind: "desktop" },
+    persona: { effectiveLiveInstructions: "Test", voice: "marin" },
+  });
+  const speak = (delta: string) =>
+    socket.onmessage?.({ data: JSON.stringify({ type: "session.input_transcript.delta", delta }) });
+  speak("Open the export settings");
+  await Bun.sleep(30);
+  expect(action).toBeDefined();
+  intent = "status";
+  let elements = dialog.elements;
+  let index = 0;
+  let askDuringRead = false;
+  const p = proposalFixture(async (name) => {
+    const id = String(++index);
+    p.state.latest = id;
+    if (askDuringRead) speak("How is that going?");
+    const observation = {
+      id,
+      elements,
+      omitted: 0,
+      accessibility: "complete",
+      png: new Uint8Array([index]),
+      window: { window_id: 1, pid: 7 },
+    } as never;
+    return name === "desktop_observe"
+      ? { kind: "observation", observation }
+      : {
+          kind: "action",
+          action: "desktop_click",
+          completed: true,
+          effect: "changed",
+          observation,
+        };
+  });
+  p.state.deliver = (summary, silent) =>
+    gateway.deliverVisualAnswer({ ...action!, summary, partial: true, silent });
+  const step = async (name: string, visible: boolean, held = false, find?: string) => {
+    askDuringRead = held;
+    const before = sent.length;
+    elements = visible ? dialog.elements : [];
+    const [frame] = await Promise.all(p.batch([[name, { x: index, find }]]));
+    await inspectStep(frame);
+    expect(await p.binding.desktop!.beforeSend()).toBe(true);
+    const count = held ? before : sent.length;
+    if (!held) speak("Any progress?");
+    await Bun.sleep(30);
+    expect(sent).toHaveLength(count + 1);
+    const status = sent.at(-1)!.content;
+    expect(status).toContain(visible ? "A dialog is open." : "no verified progress");
+    if (!visible) expect(status).not.toContain("A dialog is open.");
+  };
+  await step("desktop_click", true);
+  await step("desktop_click", false);
+  await step("desktop_click", true);
+  await step("desktop_observe", true);
+  // Filtering can hide a dialog. Retire the claim without announcing a fresh opening.
+  await step("desktop_observe", false, false, "button");
+  await step("desktop_click", true);
+  await step("desktop_observe", false, true);
+  await step("desktop_click", true);
+  await step("desktop_observe", false);
+  await step("desktop_observe", true);
+  expect(p.state.progress).toEqual(Array(3).fill("A dialog is open."));
+  expect(JSON.stringify(sent)).not.toContain("private-label");
+});
+
+test("a sibling observation cannot lend its freshness to an older pending status", async () => {
+  const next = Promise.withResolvers<void>();
+  const p = proposalFixture(async (_name, args) => {
+    const id = (args as { app: string }).app;
+    if (id === "second") await next.promise;
+    p.state.latest = id;
+    return {
+      kind: "observation",
+      observation: {
+        id,
+        elements: id === "first" ? dialog.elements : [],
+        png: new Uint8Array([1]),
+      } as never,
+    };
+  });
+  const updates: string[] = [];
+  p.state.deliver = (text) => {
+    updates.push(text);
+    return true;
+  };
+  const [first, second] = p.batch([
+    ["desktop_observe", { app: "first" }],
+    ["desktop_observe", { app: "second" }],
+  ]);
+  await inspectStep(await first);
+  next.resolve();
+  await inspectStep(await second);
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(updates).toEqual([]);
+});
+
+test("a failed announcement can be retried on fresh proof without narrating each window", async () => {
+  let count = 0;
+  const p = proposalFixture(async () => {
+    p.state.latest = String(++count);
+    return {
+      kind: "action",
+      action: "desktop_launch_app",
+      completed: true,
+      effect: "verified",
+      proof: proof("app_window"),
+      observation: {
+        id: p.state.latest,
+        window: { window_id: count },
+        elements: [],
+        png: new Uint8Array([count]),
+      } as never,
+    };
+  });
+  p.state.deliver = () => count !== 1;
+  for (let i = 0; i < 6; i++) {
+    await Promise.all(p.batch([["desktop_launch_app", { app: String(i) }]]));
+    await p.binding.desktop!.beforeSend();
+  }
+  expect(p.state.progress).toEqual(["The app has a window open."]);
+});
+
+test("a second refused gesture on the same window suggests checking for an obstruction without announcing one", async () => {
+  const p = proposalFixture(async () => ({
+    kind: "refused",
+    code: "ActionRequiresPhysicalInput",
+    reason: "That input was refused.",
+    repeatedGesture: true,
+  }));
+  const [token] = await Promise.all(
+    p.batch([
+      [
+        "desktop_drag",
+        { observation: "private-observation", from_x: 23, from_y: 5, to_x: 77, to_y: 2 },
+      ],
+    ]),
+  );
+  const result = await inspectStep(token);
+  expect(result?.data).toMatchObject({
+    kind: "refused",
+    repetition: expect.stringContaining("obstruction"),
+  });
+  expect(JSON.stringify(result?.data)).not.toContain("private-observation");
+  expect(await p.binding.desktop!.beforeSend()).toBe(true);
+  expect(p.state.progress).toEqual([]);
+  expect(p.state.stopped).toEqual([]);
+});
+
+test("one refused operation does not imply the window is blocked", async () => {
+  const work = acting({ effect: "changed" });
+  for (const code of [
+    "StaleObservation",
+    "WindowNotFound",
+    "private-code",
+    "ActionRequiresPhysicalInput",
+    "ActionRequiresPhysicalInput",
+  ]) {
+    work.next({ kind: "refused", code, reason: "private-reason", observation: undefined } as never);
+    await work.act({ x: code });
+    await work.send();
+  }
+  expect(work.said).toEqual([]);
+  work.next({ effect: "verified", proof: proof("state", "toggle_on") });
+  await work.act({ x: 1 });
+  await work.send();
+  expect(work.said).toEqual(["An option was switched."]);
+});
+
+test("returning to the same screen is reported as a detour, once", async () => {
+  const work = acting({
+    effect: "changed",
+    observation: { id: "view", window: { window_id: 7 }, elements: [] } as never,
+  });
+  for (let step = 0; step < 4; step++) {
+    await work.act({ x: step % 2 });
+    await work.send();
+    expect(work.said).toHaveLength(step < 3 ? 0 : 1);
+  }
+  await work.act({ x: 0 });
+  await work.send();
+  expect(work.said).toEqual(["The same steps led back to the same screen."]);
+});
+
+test("a milestone lost before delivery can still be reported when it is proven again", async () => {
+  const work = acting({ effect: "verified", proof: proof("text") });
+  await work.act({ x: 1 });
+  work.state.latest = false;
+  await work.send();
+  expect(work.said).toEqual([]);
+  work.state.latest = true;
+  await work.send();
+  expect(work.said).toEqual([]);
+  await work.act({ x: 2 });
+  await work.send();
+  expect(work.said).toEqual(["Text that was typed is in its field."]);
+});
+
+const opened = { effect: "verified", proof: proof("app_window") } as const;
+
+test("the Brain delivers held progress once, after speech resumes", async () => {
+  const { access, hooks, binding, said } = acting(
+    { ...opened, observation: undefined },
+    "desktop_launch_app",
+  );
+  let held: string[] | undefined;
+  hooks.invoked = () => {
+    access.speech(owner, "start");
+    setTimeout(() => {
+      held = [...said];
+      access.speech(owner, "resume");
+    }, 100);
+  };
+  await setup("desktop_launch_app", { bundle_id: "com.example.App" }, binding);
+  expect(held).toEqual([]);
+  expect(said).toEqual(["The app has a window open."]);
+});
+
+test.each<[string, boolean, (held: ReturnType<typeof acting>) => void]>([
+  ["the run is replaced", false, ({ access }) => access.speech(owner, "replace")],
+  ["Computer Use is turned off", false, ({ access }) => access.set(owner, false)],
+  ["the call loses authority", false, ({ state }) => (state.authorized = false)],
+  ["the request is aborted", true, ({ call }) => call.abort()],
+  ["a newer capture replaces the view", true, ({ state }) => (state.latest = false)],
+])("held progress is dropped when %s", async (_name, sends, lose) => {
+  const held = acting(opened, "desktop_launch_app");
+  held.hooks.invoked = () => held.access.speech(owner, "start");
+  await held.act();
+  const sent = held.send();
+  await Bun.sleep(5);
+  expect(held.said).toEqual([]);
+
+  lose(held);
+  held.access.speech(owner, "resume");
+  expect(await sent).toBe(sends);
+  await held.send();
+  expect(held.said).toEqual([]);
+});
+
+/** Each native call produces a fresh handle, even when it leaves an identical screen. */
+function repeatDesktop() {
+  const view = { pid: 1, window_id: 7 };
+  let frame = 11;
+  let calls = 0;
+  let stops = 0;
+  const abort = new AbortController();
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      async invoke(name) {
+        calls++;
+        return {
+          kind: "action",
+          action: name,
+          completed: true,
+          effect: "changed",
+          observation: {
+            id: "after-" + calls,
+            window: view,
+            elements: [],
+            png: new Uint8Array([frame, 2, 3]),
+          },
+        } as unknown as Action;
+      },
+      isLatest: () => true,
+      dispose() {},
+    },
+    {
+      id: "loop-test",
+      mode: "on",
+      signal: abort.signal,
+      current: () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      ready: async () => true,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    {
+      readOnly: false,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+      stopped() {
+        stops++;
+      },
+    },
+  );
+  const step = async (pixel: number, key = false) => {
+    const observation = "before-" + calls;
+    const args = key ? { observation, key: "Cmd+Up" } : { observation, x: pixel, y: 20 };
+    const token = await binding.invoke(key ? "desktop_press_key" : "desktop_click", args, {
+      toolCallId: "step-" + calls,
+      signal: abort.signal,
+    });
+    return consumeComputerObservation(token, async ({ data }) => data, "desktop");
+  };
+  return {
+    step,
+    view,
+    change: () => {
+      frame++;
+    },
+    calls: () => calls,
+    stops: () => stops,
+    binding,
+  };
+}
+
+test("a repeating input sequence gets a warning, then stops before the fourth identical pass", async () => {
+  const { step, calls, stops, binding } = repeatDesktop();
+  const cycle = async () => {
+    await step(190);
+    await step(211);
+    await step(75);
+    return step(0, true);
+  };
+  expect(await cycle()).not.toHaveProperty("repetition");
+  expect(await cycle()).toHaveProperty("repetition");
+  expect(stops()).toBe(0);
+  await cycle();
+  await expect(step(190)).rejects.toThrow("repeated");
+  expect(calls()).toBe(12);
+  expect(stops()).toBe(1);
+  expect(binding.desktop!.canReport!()).toBe(false);
+});
+
+test("the same three-step menu route with changing pixels suggests replanning without blocking input", async () => {
+  const { step, change, calls, stops } = repeatDesktop();
+  const menu = async () => {
+    change();
+    await step(190);
+    await step(211);
+    return step(0, true);
+  };
+  expect(await menu()).not.toHaveProperty("repeatedRoute");
+  expect(await menu()).toHaveProperty("repeatedRoute", true);
+  await menu();
+  await menu();
+  expect(calls()).toBe(12);
+  expect(stops()).toBe(0);
+});
+
+test("a changed screen, different input or new target can still advance", async () => {
+  const { step, change, view, calls, stops } = repeatDesktop();
+  for (let i = 0; i < 6; i++) {
+    expect(await step(1)).not.toHaveProperty("repeatedRoute");
+    change();
+  }
+  for (let i = 1; i <= 6; i++) await step(i);
+  for (let i = 0; i < 6; i++) {
+    view.window_id++;
+    await step(50);
+  }
+  expect(calls()).toBe(18);
+  expect(stops()).toBe(0);
+});
+
+test("an alternative after a repeated route stays available", async () => {
+  const { step, calls, stops } = repeatDesktop();
+  await step(1);
+  await step(1);
+  await step(1);
+  await step(2);
+  expect(calls()).toBe(4);
+  expect(stops()).toBe(0);
+});
+
+test("returning to the same selection signals a replan despite pixel changes and extra copies", async () => {
+  let title = "",
+    selected = "",
+    i = 0;
+  const p = proposalFixture(async (name) => {
+    p.state.latest = String(++i);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(i),
+        window: {
+          pid: 12,
+          window_id: 43,
+          bundle_id: "com.apple.finder",
+          app: "Finder",
+          title,
+          hidden: false,
+          focused: true,
+        },
+        elements: [
+          { id: i, role: "row", states: ["selected"], label: selected, box: [20, i, 40, 20] },
+          { id: i + 500, role: "text", label: "volatile-" + i },
+        ],
+        png: new Uint8Array([33, i]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  const act = async (folder: string, target: string, key?: string) => {
+    title = folder;
+    selected = target;
+    const [frame] = await Promise.all(
+      p.batch([
+        key
+          ? ["desktop_press_key", { observation: "n" + i, key }]
+          : ["desktop_click", { observation: "n" + i, element: i }],
+      ]),
+    );
+    const view = await inspectStep(frame);
+    await p.binding.desktop!.beforeSend();
+    return view?.data;
+  };
+  const home = "Summer",
+    child = "Planning",
+    file = "Run sheet";
+  await act(home, child);
+  await act(child, file);
+  await act(child, file, "Cmd+C");
+  await act(home, child, "Command+Up");
+  await act(child, file);
+  await act(child, file, "Cmd+C");
+  await act(child, file, "cmd+c");
+  await act(home, child, "Cmd+Up");
+  const again = await act(child, file);
+  expect(again).toHaveProperty("repetition");
+  expect(JSON.stringify((again as { repetition: string }).repetition)).not.toContain(file);
+  // Matching titles and selections say nothing about the rest of the screen.
+  expect(p.state.progress).toEqual([]);
+  expect(p.state.progress.join(" ")).not.toContain(file);
+  expect(await act(home, "Reports")).not.toHaveProperty("repetition");
+  expect(await act("Reports", file)).not.toHaveProperty("repetition");
+  expect(p.state.stopped).toEqual([]);
+});
+
+test("returning between editors with different contents cannot create a spoken progress fact", async () => {
+  let step = 0;
+  const p = proposalFixture(async (name) => {
+    const n = ++step;
+    p.state.latest = String(n);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(n),
+        window: {
+          pid: 12,
+          window_id: (n % 2) + 1,
+          bundle_id: "com.example.editor",
+          app: "Editor",
+          title: n % 2 ? "Title A" : "Title B",
+          hidden: false,
+          focused: true,
+        },
+        elements: [],
+        png: new Uint8Array([33, n]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  for (const [i, text] of ["", "one", "", "two", ""].entries()) {
+    const [frame] = await Promise.all(
+      p.batch([
+        text
+          ? ["desktop_type_text", { observation: "n" + i, text }]
+          : ["desktop_activate_window", { window_id: 1 }],
+      ]),
+    );
+    const result = await inspectStep(frame);
+    if (i === 4) expect(result?.data).toHaveProperty("repetition");
+    await p.binding.desktop!.beforeSend();
+  }
+  expect(p.state.progress).toEqual([]);
+});
+
+test("a new selection in each window and an identical looking view in another window are progress", async () => {
+  let visits = 0;
+  const p = proposalFixture(async (name) => {
+    const n = visits++;
+    p.state.latest = String(n);
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: String(n),
+        window: {
+          pid: 12,
+          window_id: n < 12 ? 40 : n,
+          bundle_id: "com.example.editor",
+          app: "Editor",
+          title: n % 2 ? "Folder A" : "Folder B",
+          hidden: false,
+          focused: true,
+        },
+        elements: [
+          {
+            id: 2,
+            role: "row",
+            states: ["selected"],
+            label: n < 12 ? "Project " + Math.floor(n / 2) : "Same",
+            box: [20, 15, 40, 20],
+          },
+        ],
+        png: new Uint8Array([33, n]),
+        width: 500,
+        height: 300,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    } as Action;
+  });
+  for (let i = 0; i < 20; i++) {
+    const [frame] = await Promise.all(
+      p.batch([["desktop_click", { observation: "n" + i, element: 2 }]]),
+    );
+    expect((await inspectStep(frame))?.data).not.toHaveProperty("repetition");
+  }
+  expect(p.state.stopped).toEqual([]);
+});
+
+const other = { ...draft, pid: 2, window_id: 9, app: "Mail", bundle_id: "test.mail" };
+const behind = { ...draft, focused: false };
+const pixels = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+test("viewing another window cannot rearm a spoken dialog in the first", async () => {
+  const spoken: string[] = [];
+  const windows = [draft, other, draft, other, draft, draft, draft];
+  let step = 0;
+  const p = proposalFixture(async () => {
+    const window = windows[step]!;
+    const elements = window === draft && step !== 5 ? [{ id: 1, role: "dialog" }] : [];
+    p.state.latest = "view-" + ++step;
+    return {
+      kind: "action",
+      action: "desktop_click",
+      completed: true,
+      effect: "changed",
+      observation: {
+        id: p.state.latest,
+        elements,
+        omitted: 0,
+        accessibility: "complete",
+        window,
+        png: new Uint8Array([step]),
+      },
+    } as SkyDesktopResult;
+  });
+  p.state.deliver = (message, silent) => {
+    if (!silent) spoken.push(message);
+    return true;
+  };
+  for (const [x] of windows.entries()) {
+    await Promise.all(p.batch([["desktop_click", { x, y: 1 }]]));
+    await p.binding.desktop!.beforeSend();
+    expect(spoken.filter((line) => line === "A dialog is open.")).toHaveLength(x < 6 ? 1 : 2);
+  }
+});
+
+type Scene = [name: string, args: object, result: object];
+const frame = (window = draft) => ({ window });
+const look = (window = draft): Scene => [
+  "desktop_observe",
+  { app: window.app },
+  { kind: "observation", observation: frame(window) },
+];
+const listing = (windows: object[], app?: string, omitted = 0): Scene => [
+  "desktop_list_windows",
+  { app },
+  { kind: "windows", windows, omitted },
+];
+/** "last" stands for the handle of the newest view, as the model would copy it. */
+const press = (key: string, result: object): Scene => [
+  "desktop_press_key",
+  { observation: "last", key },
+  { kind: "action", action: "desktop_press_key", completed: true, ...result },
+];
+const closing = press("cmd+w", { effect: "changed", windows: [], proof: proof("window_closed") });
+const copying = press("cmd+c", { effect: "unchanged", observation: frame() });
+const unsure = press("cmd+w", { completed: false, effect: "unknown" });
+const activating: Scene = [
+  "desktop_activate_window",
+  { pid: 1, window_id: 7 },
+  {
+    kind: "action",
+    action: "desktop_activate_window",
+    completed: true,
+    effect: "verified",
+    proof: proof("window_focused"),
+    observation: frame(),
+  },
+];
+const refuse = (name: string, args: object, code: string, more = {}): Scene => [
+  name,
+  args,
+  { kind: "refused", code, reason: "private-reason", ...more },
+];
+const disabled = refuse("desktop_launch_app", { bundle_id: "test.app" }, "MacosAppLaunchDisabled");
+const noPermission = refuse(
+  "desktop_press_key",
+  { observation: "last", key: "cmd+w" },
+  "PermissionRequired",
+);
+
+/** The real binding over scripted native results. Each view gets a new handle, as the service does. */
+function evidence(readOnly = false) {
+  let next: object = {};
+  let views = 0;
+  const p = proposalFixture(async (name) => {
+    const result = structuredClone(next) as { observation?: object };
+    if (result.observation) {
+      p.state.latest = "view-" + ++views;
+      Object.assign(result.observation, {
+        id: p.state.latest,
+        width: 10,
+        height: 10,
+        elements: [],
+        omitted: 0,
+        accessibility: "complete",
+        png: new Uint8Array(pixels),
+      });
+    } else if (name !== "desktop_list_windows" && (next as Action).kind === "action")
+      p.state.latest = undefined;
+    return result as SkyDesktopResult;
+  }, readOnly);
+  async function play(scenes: Scene[]) {
+    const reports: boolean[] = [];
+    for (const [name, args, result] of scenes) {
+      next = result;
+      const handle = "observation" in args && { observation: "view-" + views };
+      await Promise.all(p.batch([[name, { ...args, ...handle }]]));
+      reports.push(p.binding.desktop!.canReport!());
+    }
+    return reports;
+  }
+  return { ...p, play, queue: (result: object) => (next = result) };
+}
+
+test.each<[string, Scene[], boolean[]]>([
+  ["a fresh view can show that the goal is already met", [look()], [true]],
+  ["a list can answer before any input", [listing([draft])], [true]],
+  [
+    "a pointless input unlocks nothing a view did not",
+    [look(), copying, look()],
+    [true, true, true],
+  ],
+  [
+    "a closed window survives lists that do not show it",
+    [look(), closing, listing([]), listing([other]), listing([], "Notes")],
+    [true, true, true, true, true],
+  ],
+  [
+    "a closed window that is listed again",
+    [look(), closing, listing([draft]), listing([]), look()],
+    [true, true, false, false, true],
+  ],
+  [
+    "looking for the window that just closed",
+    [
+      look(),
+      closing,
+      refuse("desktop_observe", { app: "Notes" }, "WindowNotFound", { windows: [other] }),
+    ],
+    [true, true, true],
+  ],
+  [
+    "not finding some other window",
+    [
+      look(),
+      closing,
+      refuse("desktop_observe", { app: "Music" }, "WindowNotFound", { windows: [other] }),
+    ],
+    [true, true, false],
+  ],
+  ["an active window that stays in front", [activating, listing([draft, other])], [true, true]],
+  [
+    "an active window that lost focus",
+    [activating, listing([behind]), look(behind)],
+    [true, false, true],
+  ],
+  ["an active window that disappeared", [activating, listing([other])], [true, false]],
+  [
+    "a list that could not have shown the window",
+    [activating, listing([], "Mail"), listing([other], undefined, 3)],
+    [true, true, true],
+  ],
+  [
+    "a filter that names the missing window's app",
+    [activating, listing([], "notes")],
+    [true, false],
+  ],
+  [
+    "an uncertain input needs a later look at its own window",
+    [look(), unsure, listing([draft]), look(other), look()],
+    [true, false, false, false, true],
+  ],
+  [
+    "an uncertain close is settled once the window is gone",
+    [look(), unsure, listing([other])],
+    [true, false, true],
+  ],
+  [
+    "a list after input is no evidence of its effect",
+    [look(), press("cmd+s", { effect: "unknown" }), listing([draft]), look()],
+    [true, false, false, true],
+  ],
+])("evidence: %s", async (_name, scenes, expected) => {
+  const { play, state } = evidence();
+  expect(await play(scenes)).toEqual(expected);
+  expect(state.progress.join()).not.toContain("private");
+});
+
+test.each<[string, Scene[], boolean, string[]]>([
+  [
+    "a list after a disabled launch",
+    [disabled, listing([other])],
+    false,
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  [
+    "an unrelated view after a disabled launch",
+    [disabled, look(other)],
+    false,
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  ["finding the app already open", [disabled, listing([draft])], true, []],
+  [
+    "a view after a denied input",
+    [look(), noPermission, look()],
+    false,
+    ["The Mac desktop service doesn't have the permission it needs."],
+  ],
+  ["another input that worked", [look(), noPermission, activating], true, []],
+])("a host refusal and %s", async (_name, scenes, reports, stopped) => {
+  const { play, state, binding } = evidence();
+  for (const scene of scenes.slice(0, -1)) await play([scene]);
+  state.stopped.length = 0;
+  await play(scenes.slice(-1));
+  expect(state.stopped).toEqual(stopped);
+  expect(binding.desktop!.canReport!()).toBe(reports);
+});
+
+test("evidence expires with its image, its owner or Stop", async () => {
+  for (const lose of ["image", "off", "stop"]) {
+    const { play, state, access, binding } = evidence();
+    expect(await play([look(), listing([draft])])).toEqual([true, true]);
+    await play([copying]);
+    expect(binding.desktop!.canReport!()).toBe(true);
+    if (lose === "image") state.latest = "external";
+    else if (lose === "off") access.set(owner, false);
+    else access.speech(owner, "cancel");
+    expect(binding.desktop!.canReport!()).toBe(false);
+  }
+});
+
+test("a missing closed window in a parallel lookup still supports a scoped answer", async () => {
+  let phase = 0;
+  const p = proposalFixture(async (name) => {
+    if (phase === 0) {
+      p.state.latest = "view-1";
+      return {
+        kind: "observation",
+        observation: {
+          id: "view-1",
+          window: draft,
+          width: 10,
+          height: 10,
+          elements: [],
+          omitted: 0,
+          accessibility: "complete",
+          png: new Uint8Array(pixels),
+        },
+      } as SkyDesktopResult;
+    }
+    if (phase === 1) {
+      p.state.latest = undefined;
+      return closing[2] as SkyDesktopResult;
+    }
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [other], omitted: 0 };
+    return {
+      kind: "refused",
+      code: "WindowNotFound",
+      reason: "No open window matches.",
+      windows: [other],
+    };
+  });
+  await Promise.all(p.batch([["desktop_observe", { app: "Notes" }]]));
+  phase++;
+  await Promise.all(p.batch([["desktop_press_key", { observation: "view-1", key: "cmd+w" }]]));
+  phase++;
+  await Promise.all(
+    p.batch([
+      ["desktop_observe", { app: "Notes" }],
+      ["desktop_list_windows", {}],
+    ]),
+  );
+  expect(p.binding.desktop!.canReport!("observed")).toBe(true);
+  expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+});
+
+test("an uncertain dispatch still blocks both scopes after a parallel refusal", async () => {
+  const { play, binding } = evidence();
+  await play([look(), unsure, disabled, look(other)]);
+  expect(binding.desktop!.canReport!("observed")).toBe(false);
+  expect(binding.desktop!.canReport!("effect")).toBe(false);
+});
+
+test.each([
+  "[observed]State",
+  "[observed]: State",
+  "**[observed]** State",
+  "_[OBSERVED]_ State [observed]still",
+])("the protocol marker in %s stays out of the final result", async (report) => {
+  const { binding, queue } = evidence();
+  queue(look()[2]);
+  const { events } = await setup(
+    "",
+    {},
+    binding,
+    false,
+    [["desktop_observe", { app: "Notes" }]],
+    report,
+  );
+  expect(events.at(-1)?.kind).toBe("completed");
+  expect(JSON.stringify(events)).toContain("State");
+  expect(JSON.stringify(events)).not.toMatch(/\[observed\]/iu);
+});
+
+test.each(["answer", "tool", "revoked", "stale", "unmarked"] as const)(
+  "a stopped repeat can give one limited answer and cannot take another step (%s)",
+  async (outcome) => {
+    const { binding, queue, state } = evidence();
+    queue(activating[2]);
+    let invoked = 0;
+    const invoke = binding.invoke;
+    binding.invoke = (...args) => {
+      invoked++;
+      return invoke(...args);
+    };
+    const host = binding.desktop!;
+    const ready = host.beforeSend;
+    let sends = 0;
+    host.beforeSend = async () => {
+      if (++sends === 5) {
+        if (outcome === "revoked") return false;
+        if (outcome === "stale") state.latest = "other-window";
+      }
+      return ready();
+    };
+    const report = "The window is open. I couldn't verify the rest.";
+    const script: [string, object][] = Array.from({ length: 4 }, () => [
+      activating[0],
+      activating[1],
+    ]);
+    const { events, fixture, wire } = await setup("", {}, binding, false, script, () => {
+      if (outcome === "tool") return ["desktop_activate_window", { pid: 1, window_id: 8 }];
+      return outcome === "unmarked" ? "Everything succeeded." : "[observed] " + report;
+    });
+    expect(invoked).toBe(3);
+    expect(sends).toBe(5);
+    expect(state.stopped).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain("Everything succeeded");
+    if (outcome !== "revoked" && outcome !== "stale") {
+      expect(fixture.requests).toHaveLength(5);
+      expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+      expect(wire.at(-1)).toContain("A repeated step was withheld");
+      expect(wire.at(-1)).not.toContain("tool_call_4");
+      expect(wire[1]).not.toContain("These controls look familiar");
+      expect(wire[2]).toContain("These controls look familiar");
+      expect(wire.at(-1)).not.toContain("These controls look familiar");
+    }
+    if (outcome === "answer") {
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify(events)).toContain(report);
+      expect(JSON.stringify(events)).not.toContain("[observed]");
+    } else expect(events.at(-1)?.kind).toBe("failed");
+  },
+);
+
+test.each(["corrected", "repeated", "action", "revoked"] as const)(
+  "a missing observation marker permits only a scoped text response: %s",
+  async (outcome) => {
+    const { binding, queue } = evidence();
+    queue(look()[2]);
+    let invoked = 0;
+    const invoke = binding.invoke;
+    binding.invoke = (...args) => {
+      invoked++;
+      return invoke(...args);
+    };
+    let checked = 0;
+    const desktop = binding.desktop!;
+    const before = desktop.beforeSend;
+    desktop.beforeSend = async () => (++checked === 3 && outcome === "revoked" ? false : before());
+    const first = "Unsupported claim about a private change.";
+    const last = "The document is visible. No save is confirmed.";
+    const { events, fixture, wire } = await setup(
+      "",
+      {},
+      binding,
+      false,
+      [["desktop_observe", { app: "Notes" }]],
+      (round) => {
+        if (round === 1 || outcome === "repeated") return first;
+        if (outcome === "action")
+          return ["desktop_press_key", { key: "cmd+s", observation: "view-1" }];
+        return "[observed] " + last;
+      },
+    );
+    expect(invoked).toBe(1);
+    expect(checked).toBe(3);
+    expect(fixture.requests).toHaveLength(outcome === "revoked" ? 2 : 3);
+    expect(wire.at(-1)).not.toContain(first);
+    expect(JSON.stringify(events)).not.toContain(first);
+    if (outcome !== "revoked") {
+      expect(wire.at(-1)).toContain("Answer from the current evidence only");
+      expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+    }
+    if (outcome === "corrected") {
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify(events)).toContain(last);
+    } else expect(events.at(-1)?.kind).toBe("failed");
+  },
+);
+
+test.each<[string, Scene[], string, string[]]>([
+  ["already done", [look()], "The note is already open.", []],
+  ["deny unconfirmed after fresh unrelated read", [look(), unsure, look(other)], "", []],
+  [
+    "mixed permission",
+    [look(), noPermission, look()],
+    "I can see the note. I can't interact with it.",
+    [],
+  ],
+  [
+    "verified then refused",
+    [activating, disabled, look()],
+    "Notes is open. I couldn't launch the other app.",
+    [],
+  ],
+  [
+    "closed but not saved",
+    [look(), closing, listing([])],
+    "The window is closed. I can't tell whether the note was saved.",
+    [],
+  ],
+  [
+    "copied but not moved",
+    [look(), copying],
+    "I pressed copy and saw no change. Nothing has been moved.",
+    [],
+  ],
+  ["active after a check", [activating, listing([draft])], "Notes is in front.", []],
+  [
+    "refused",
+    [disabled, listing([other])],
+    "",
+    ["Opening apps is disabled in the Mac desktop service."],
+  ],
+  ["contradicted", [look(), closing, listing([draft])], "", []],
+  ["uncertain", [look(), unsure], "", []],
+  ["unsubstantiated move", [look()], "", []],
+  ["unsubstantiated save", [look(), closing, listing([])], "", []],
+  ["unsubstantiated move after copy", [look(), copying, look()], "", []],
+])("the Brain's final answer: %s", async (_name, scenes, answer, stopped) => {
+  const { binding, state, queue } = evidence();
+  let step = 0;
+  let views = 0;
+  const script = scenes.map(([name, args, result]): [string, object] => {
+    const handle = "observation" in args && { observation: "view-" + views };
+    if ("observation" in result) views++;
+    return [name, { ...args, ...handle }];
+  });
+  const invoke = binding.invoke;
+  binding.invoke = (...call) => {
+    queue(scenes[step++]![2]);
+    return invoke(...call);
+  };
+  const { events, fixture } = await setup(
+    "",
+    {},
+    binding,
+    false,
+    script,
+    answer ? `[observed] ${answer}` : "All done.",
+  );
+  expect(JSON.stringify(events)).not.toContain("[observed]");
+  expect(step).toBe(scenes.length);
+  const repair = _name.startsWith("unsubstantiated");
+  expect(fixture.requests).toHaveLength(scenes.length + (repair ? 2 : 1));
+  expect(state.stopped).toEqual(stopped);
+  expect(events.at(-1)?.kind).toBe(answer ? "completed" : "failed");
+  if (answer) expect(JSON.stringify(events)).toContain(answer);
+  else expect(JSON.stringify(events)).not.toContain("All done.");
+  expect(JSON.stringify(events)).not.toContain("private-");
+});

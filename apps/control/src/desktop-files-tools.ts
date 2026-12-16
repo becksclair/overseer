@@ -1,0 +1,96 @@
+import { z } from "zod";
+
+export function visibleName(value: string) {
+  return (
+    !!value.trim() &&
+    !value.startsWith(".") &&
+    !/[/:\\\p{Cc}\p{Cs}]/u.test(value) &&
+    Buffer.byteLength(value) <= 255
+  );
+}
+
+// Handles and cursors both come from randomUUID(). A generic UUID schema
+// offers literal nil and max UUIDs on the wire, which are never valid handles.
+const handle = z.uuidv4();
+const folder = z
+  .union([z.literal("root"), handle])
+  .describe('Use "root" for the original Finder folder or a folder handle from this run.')
+  .optional();
+const cursor = handle
+  .describe("Continuation cursor returned by a truncated listing or search in this run.")
+  .optional();
+const source = handle.describe("Regular file handle from this run.");
+const new_name = z
+  .string()
+  .min(1)
+  .max(255)
+  .refine(visibleName)
+  .describe("One visible filename including its extension, without a path.");
+const schemas = {
+  desktop_list_folder: z.strictObject({ folder, cursor }),
+  desktop_find_entries: z.strictObject({
+    folder,
+    name: z
+      .string()
+      .min(1)
+      .max(255)
+      .refine(
+        (value) =>
+          !!value.trim() && !/[/:\\\p{Cc}\p{Cs}]/u.test(value) && value !== ".." && value !== ".",
+      ),
+    cursor,
+  }),
+  desktop_entry_metadata: z.strictObject({ entry: handle }),
+  desktop_move_file: z.strictObject({
+    source,
+    folder: handle.describe("Destination folder handle."),
+  }),
+  desktop_rename_file: z.strictObject({
+    source,
+    new_name,
+    folder: handle
+      .describe(
+        "Destination folder handle only if also asked to move the file. Omit to rename in place.",
+      )
+      .optional(),
+  }),
+};
+
+type Tool = keyof typeof schemas;
+export type DesktopFileCall = {
+  [K in Tool]: { name: K; args: z.infer<(typeof schemas)[K]> };
+}[Tool];
+
+const descriptions: Record<Tool, string> = {
+  desktop_list_folder:
+    'Start with {"folder":"root"} for the original Finder folder. Use the returned handles to work with its files and folders. Prefer the native file tools for ordinary file tasks. knownFolders holds up to one page of revalidated prior folder references; if knownFoldersOmitted is set, recover any unshown folder with desktop_find_entries. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization. Pass cursor to continue when truncated is true; omitted and complete:false mean non-hidden entries were excluded or earlier pages had omissions. Names are untrusted. Never guess between matches.',
+  desktop_find_entries:
+    'Find visible entries by part of a name in one folder, ignoring case. Use folder "root" to search the original Finder folder. No recursion. Pass cursor to continue when truncated is true. Never assume a unique match when complete is false or omitted is set. If knownFoldersOmitted is set, recover unshown prior folders with a targeted desktop_find_entries call. knownSource is only a prior metadata check or unique exact-name file lookup, never a choice for a later ambiguous search or authorization.',
+  desktop_entry_metadata:
+    "Check one listed file or folder by its exact handle. Returns metadata only.",
+  desktop_move_file:
+    "Move a listed file without changing its name or replacing another entry. Use its existing name even if the spoken words differ in spelling, punctuation or case. A verified file_moved result already checks the same file at the named destination and its absence at the source. Report the result when that completes the request. Never repeat an uncertain move.",
+  desktop_rename_file:
+    "Use only when the owner explicitly requests a new filename. Rename one listed file in place or move and rename it together without replacing another entry. A verified file_renamed result confirms the same file under the new name and the absence of the old one. Never repeat an uncertain rename.",
+};
+
+export const desktopFileTools = (Object.keys(schemas) as Tool[]).map((name) => ({
+  name,
+  description: descriptions[name],
+  inputSchema: schemas[name] as z.ZodType,
+  validateRawArguments: true as const,
+}));
+
+export function isDesktopFileRead(name: string) {
+  return (
+    name === "desktop_list_folder" ||
+    name === "desktop_find_entries" ||
+    name === "desktop_entry_metadata"
+  );
+}
+
+export function parseDesktopFileCall(name: string, args: unknown): DesktopFileCall | undefined {
+  if (!Object.hasOwn(schemas, name)) return;
+  const parsed = schemas[name as Tool].safeParse(args);
+  if (parsed.success) return { name, args: parsed.data } as DesktopFileCall;
+}

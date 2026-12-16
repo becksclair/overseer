@@ -45,7 +45,7 @@ export function completionsAmbientSettings(environment: NodeJS.ProcessEnv = proc
 }
 
 /**
- * A fetch that only reaches `baseUrl`'s chat completions endpoint, never follows a redirect, and
+ * A fetch that reaches a single pinned endpoint, never follows a redirect, and
  * sends only the trusted key. The OpenAI SDK under Pi adds headers from the environment after auth
  * is resolved (`OPENAI_CUSTOM_HEADERS`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`), which could replace
  * the key or name another account, so the headers are rebuilt here from an allowlist.
@@ -56,6 +56,16 @@ export function pinnedCompletionsFetch(
   route: {
     label: string;
     fields: ReadonlySet<string>;
+    /** The isolated Terra arm translates Pi's validated turn for OpenAI Responses. */
+    responses?: {
+      encode: (body: Record<string, unknown>) => unknown;
+      decode: (response: Response) => Promise<Response>;
+    };
+    measure?: (
+      body: string,
+      send: () => Promise<Response>,
+      signal?: AbortSignal,
+    ) => Promise<Response>;
     validate?: (body: Record<string, unknown>) => void;
   },
   /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
@@ -75,9 +85,13 @@ export function pinnedCompletionsFetch(
     if (typeof init?.body !== "string") throw new Error(`${route.label} request body is not JSON`);
     const sent = JSON.parse(init.body) as Record<string, unknown>;
     route.validate?.(sent);
-    const body = JSON.stringify(
-      Object.fromEntries(Object.entries(sent).filter(([field]) => route.fields.has(field))),
+    const fields = Object.fromEntries(
+      Object.entries(sent).filter(([field]) => route.fields.has(field)),
     );
+    if (route.responses && endpoint.href !== "https://api.openai.com/v1/chat/completions")
+      throw new Error("Unrecognized Responses endpoint");
+    const upstream = route.responses ? new URL("https://api.openai.com/v1/responses") : url;
+    const body = JSON.stringify(route.responses ? route.responses.encode(fields) : fields);
     const signal = init.signal ?? undefined;
     const key = await apiKey(signal);
     if (!key || !API_KEY.test(key)) throw new Error(`no usable ${route.label} key`);
@@ -91,17 +105,19 @@ export function pinnedCompletionsFetch(
       accept: "text/event-stream",
       "content-type": "application/json",
     });
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body,
-      signal: signal ?? null,
-      redirect: "error",
-      // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
-      proxy: false,
-      verbose: false,
-      tls: { rejectUnauthorized: true },
-    } as RequestInit);
+    const send = () =>
+      fetch(upstream, {
+        method: "POST",
+        headers,
+        body,
+        signal: signal ?? null,
+        redirect: "error",
+        // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
+        proxy: false,
+        verbose: false,
+        tls: { rejectUnauthorized: true },
+      } as RequestInit);
+    const response = await (route.measure ? route.measure(body, send, signal) : send());
     // An error body can echo the request; the SDK logs it, so only the status passes through.
     if (!response.ok) {
       await response.body?.cancel();
@@ -110,7 +126,7 @@ export function pinnedCompletionsFetch(
         { status: response.status },
       );
     }
-    return response;
+    return route.responses ? route.responses.decode(response) : response;
   }) as typeof fetch;
 }
 

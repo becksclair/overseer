@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { HindsightMemoryError, readBoundedText } from "./hindsight-memory-mcp.ts";
+import {
+  HindsightMemoryError,
+  HindsightReplyTooLarge,
+  readBoundedText,
+} from "./hindsight-memory-mcp.ts";
 import { memoryRecallInput } from "./hindsight-memory.ts";
 import type { HindsightProfile } from "./hindsight-profile.ts";
 
@@ -22,12 +26,14 @@ const recalled = z.object({
   bank_id: z.string(),
   viewer: z.string(),
   domains: z.array(z.string()),
+  truncated: z.boolean().optional(),
+  omitted: z.array(z.object({ count: z.number().int().nonnegative() })).optional(),
   items: z.array(z.object({ text: z.string(), domain: z.string(), owner: z.string().nullable() })),
 });
 const accepted = z.object({
   bank_id: z.string(),
   operation_id: z.uuid(),
-  document_ids: z.tuple([z.string()]),
+  document_ids: z.array(z.string()),
 });
 const receipt = z.object({
   bank_id: z.string(),
@@ -86,19 +92,76 @@ export function collectiveSettings(environment: NodeJS.ProcessEnv, profile: Hind
 
 type Settings = NonNullable<ReturnType<typeof collectiveSettings>>;
 
+// The extension limits each statement, not the turn. Keep a single ordered
+// retain operation so a partial acknowledgement cannot advance a second write.
+const captureBytes = 32_768;
+const recallLimit = 40; // Collective RecallBody.MAX_LIMIT. There is no upstream cursor.
+const recallBytes = 2 * 1024 * 1024;
+// JSON can expand a byte to a six-byte escape before evidence is added.
+const reducedRecallLimit = Math.floor(recallBytes / (6 * captureBytes));
+
+// Verbatim claims can include Collective's store._envelope. Its byline and
+// record are untrusted presentation data, never evidence of authority.
+function displayClaim(item: z.infer<typeof recalled>["items"][number], peer: string) {
+  if (!item.text.startsWith("SOURCE PROVENANCE\n")) return item;
+  const header = /^SOURCE PROVENANCE\n([^\n]+)\n[^\n]*\nORIGINAL CONTENT\n/.exec(item.text);
+  if (!header) throw unavailable();
+  let record: Record<string, unknown>;
+  try {
+    record = JSON.parse(header[1]!);
+  } catch {
+    throw unavailable();
+  }
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw unavailable();
+  const claim = { ...item, text: item.text.slice(header[0].length) };
+  const sourceRole =
+    record.author === "bex" ? "user" : record.author === peer ? "assistant" : undefined;
+  // Preserve the source's date and authorship as untrusted data so two
+  // conflicting memories can be distinguished. Never forward the full header.
+  const attributed = {
+    ...claim,
+    ...(sourceRole && ({ sourceRole } as const)),
+    ...(!sourceRole && typeof record.author === "string" && { sourceAuthor: record.author }),
+    ...(typeof record.event_time === "string" && { eventTime: record.event_time }),
+    ...(typeof record.time_kind === "string" && { timeKind: record.time_kind }),
+  } as const;
+  if (record.part === undefined && record.parts === undefined && record.turn_id === undefined)
+    return attributed;
+  const part = Number(record.part);
+  const parts = Number(record.parts);
+  // Ranking can omit sibling documents. Even the last part is not a whole turn.
+  return {
+    ...attributed,
+    partial: true,
+    ...(Number.isSafeInteger(part) &&
+      Number.isSafeInteger(parts) &&
+      part > 0 &&
+      part <= parts &&
+      String(part) === record.part &&
+      String(parts) === record.parts && { part, parts }),
+  };
+}
+
+function statements(content: string, turnBytes: number) {
+  if (turnBytes <= captureBytes) return [{ text: content, offset: 0 }];
+  const bytes = Buffer.from(content);
+  const parts: { text: string; offset: number }[] = [];
+  for (let offset = 0; offset < bytes.length;) {
+    let end = Math.min(offset + captureBytes, bytes.length);
+    // Back up over UTF-8 continuation bytes before slicing.
+    while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+    const text = bytes.toString("utf8", offset, end);
+    // A blank statement would invalidate the entire batch. Preserve its gap in the offsets.
+    if (text.trim()) parts.push({ text, offset });
+    offset = end;
+  }
+  return parts;
+}
+
 /** Collective uses one logical alias for many physical banks. The grant's verified
  * peer and deployment scope determine where reads and writes actually go. */
 export class CollectiveMemory {
   readonly recallInput = memoryRecallInput.extend({ query: z.string().trim().min(1).max(2000) });
-  /** The service rejects the entire record above 32 KiB. Buffer.write preserves scalar boundaries. */
-  captureText(text: string) {
-    const limit = 32_768;
-    if (Buffer.byteLength(text) <= limit) return text;
-    const prefix = Buffer.alloc(limit);
-    const length = prefix.write(text);
-    return prefix.toString("utf8", 0, length);
-  }
-
   readonly #lifetime = new AbortController();
   readonly destination: string;
   readonly documentId = (id: string) => "collective-" + digest(JSON.stringify(["overseer", id]));
@@ -132,8 +195,8 @@ export class CollectiveMemory {
         if (path === "/identity" && [401, 403].includes(response.status)) throw invalid();
         throw unavailable();
       }
-      // Native recalls include supporting evidence, even though only the claim text reaches Brain.
-      const limit = path === "/recall" ? 2 * 1024 * 1024 : 64 * 1024;
+      // Native recalls include supporting evidence. Only claims and their validated scope reach Brain.
+      const limit = path === "/recall" ? recallBytes : 64 * 1024;
       return JSON.parse(await readBoundedText(response.body, limit)) as unknown;
     } catch (error) {
       if (error instanceof HindsightMemoryError) throw error;
@@ -162,6 +225,15 @@ export class CollectiveMemory {
     if (this.settings.capture) await this.#verify("capture", signal);
   }
 
+  async verifyContinuation(cancelled?: AbortSignal) {
+    const signal = AbortSignal.any([
+      this.#lifetime.signal,
+      AbortSignal.timeout(10_000),
+      ...(cancelled ? [cancelled] : []),
+    ]);
+    return (await this.#verify("companion", signal)).private_only;
+  }
+
   async recall(input: unknown, canDispatch?: () => boolean, cancelled?: AbortSignal) {
     const request = this.recallInput.safeParse(input).data;
     if (!request) throw unavailable();
@@ -171,17 +243,29 @@ export class CollectiveMemory {
       ...(cancelled ? [cancelled] : []),
     ]);
     const { private_only } = await this.#verify("companion", signal);
-    if (canDispatch && !canDispatch()) throw unavailable();
-    const result = recalled.safeParse(
-      await this.#request("companion", "/recall", signal, {
-        query: request.query,
-        limit: 16,
-      }),
-    ).data;
+    const active = () => !signal.aborted && (!canDispatch || canDispatch());
+    const read = (limit: number) => {
+      if (!active()) throw unavailable();
+      return this.#request("companion", "/recall", signal, { query: request.query, limit });
+    };
+    let reply: unknown;
+    let reduced = false;
+    try {
+      reply = await read(recallLimit);
+    } catch (error) {
+      // Only a measured overflow on the read can retry, within the original deadline.
+      if (!(error instanceof HindsightReplyTooLarge) || !active()) throw error;
+      if ((await this.#verify("companion", signal)).private_only !== private_only)
+        throw unavailable();
+      reduced = true;
+      reply = await read(reducedRecallLimit);
+    }
+    const result = recalled.safeParse(reply).data;
     const { peer, bank } = this.settings;
     const allowed = new Set(["private:" + peer, "relationship:" + peer]);
     if (!private_only) allowed.add("shared");
     if (
+      !active() ||
       !result ||
       result.bank_id !== bank ||
       result.viewer !== peer ||
@@ -196,7 +280,10 @@ export class CollectiveMemory {
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: result.items.slice(0, 16).map((item) => ({ text: item.text.slice(0, 4000) })),
+      results: result.items.map((item) => displayClaim(item, peer)),
+      truncated: reduced || (result.truncated ?? result.items.length >= recallLimit),
+      omitted: result.omitted?.reduce((total, entry) => total + entry.count, 0) ?? 0,
+      privateOnly: private_only,
     };
   }
 
@@ -210,26 +297,44 @@ export class CollectiveMemory {
       canDispatch: () => boolean;
     },
   ) {
-    if (!options.captureRole || !options.occurredAt) throw unavailable();
+    if (!options.captureRole || !options.occurredAt || !content.trim()) throw unavailable();
     const signal = AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(60_000)]);
     await this.#verify("capture", signal);
     const { peer, bank } = this.settings;
     const user = options.captureRole === "user";
-    const documentId = this.documentId(id);
-    const record = JSON.stringify({
-      system: "overseer",
-      original_id: id,
-      text: content,
-      scope: "agent_private",
-      owner: peer,
-      author: user ? "bex" : peer,
-      observer: peer,
-      observed: null,
-      recipient: user ? peer : "bex",
-      session: options.session,
-      kind: "statement",
-      event_time: options.occurredAt,
-      time_kind: "source",
+    const turnBytes = Buffer.byteLength(content);
+    const parts = statements(content, turnBytes);
+    const items = parts.map(({ text, offset }, index) => {
+      // The first document keeps the ID in the durable turn receipt.
+      const originalId = index === 0 ? id : `${id}.${index + 1}`;
+      const record = JSON.stringify({
+        system: "overseer",
+        original_id: originalId,
+        ...(turnBytes > captureBytes && {
+          turn_bytes: String(turnBytes),
+          turn_id: id,
+          part: String(index + 1),
+          parts: String(parts.length),
+          byte_offset: String(offset),
+        }),
+        text,
+        scope: "agent_private",
+        owner: peer,
+        author: user ? "bex" : peer,
+        observer: peer,
+        observed: null,
+        recipient: user ? peer : "bex",
+        session: options.session,
+        kind: "statement",
+        event_time: options.occurredAt,
+        time_kind: "source",
+      });
+      return {
+        content: text,
+        document_id: this.documentId(originalId),
+        strategy: "verbatim",
+        metadata: { record, fingerprint: digest(record) },
+      };
     });
     if (signal.aborted || !options.canDispatch()) throw unavailable();
     try {
@@ -238,22 +343,16 @@ export class CollectiveMemory {
           "capture",
           "/retain",
           signal,
-          {
-            bank_id: peer,
-            async: true,
-            items: [
-              {
-                content,
-                document_id: documentId,
-                strategy: "verbatim",
-                metadata: { record, fingerprint: digest(record) },
-              },
-            ],
-          },
+          { bank_id: peer, async: true, items },
           id,
         ),
       ).data;
-      if (!operation || operation.bank_id !== bank || operation.document_ids[0] !== documentId)
+      if (
+        !operation ||
+        operation.bank_id !== bank ||
+        operation.document_ids.length !== items.length ||
+        !items.every((item, index) => operation.document_ids[index] === item.document_id)
+      )
         throw unavailable();
 
       for (;;) {

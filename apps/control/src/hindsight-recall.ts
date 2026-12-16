@@ -1,0 +1,147 @@
+import { CollectiveMemory } from "./hindsight-collective.ts";
+import type { HindsightMemory } from "./hindsight-memory.ts";
+
+type Claim = {
+  text: string;
+  context?: string;
+  domain?: string;
+  owner?: string | null;
+  partial?: boolean;
+  part?: number;
+  parts?: number;
+  sourceRole?: "user" | "assistant";
+  sourceAuthor?: string;
+  eventTime?: string;
+  timeKind?: string;
+};
+type Snapshot = {
+  results: Claim[];
+  truncated?: boolean;
+  omitted?: number;
+  privateOnly?: boolean;
+};
+type Cursor = {
+  query: string;
+  snapshot: Snapshot;
+  index: number;
+  offset: number;
+};
+type Fragment = Claim & { result: number; offset: number; more: boolean };
+export type RecallPage = {
+  source: "hindsight";
+  trust: "untrusted";
+  results: (Claim | Fragment)[];
+  page?: {
+    partial: boolean;
+    more: boolean;
+    continuation?: string;
+    truncated: boolean;
+    omitted: number;
+  };
+};
+
+// The binding has no model token allowance. Bound each serialized page, including
+// Brain's fence and escaping, and keep the remainder in this dispatch only.
+const pageBytes = 64 * 1024;
+const tag = "untrusted_data_" + "0".repeat(32);
+const fenceBytes = Buffer.byteLength(`<${tag} source="hindsight"></${tag}>`);
+function bytes(data: unknown) {
+  return Buffer.byteLength(JSON.stringify(data).replaceAll("<", "\\u003c"));
+}
+
+// A single claim (or its stock MCP qualification) may exceed the whole page.
+// Deliver context first and split only at Unicode scalar boundaries.
+function fragment(claim: Claim, index: number, offset: number, budget: number) {
+  const { text, context = "", ...provenance } = claim;
+  const length = context.length + text.length;
+  const part = (end: number): Fragment => ({
+    ...provenance,
+    result: index + 1,
+    offset,
+    more: end < length,
+    ...(offset < context.length && { context: context.slice(offset, end) }),
+    text: text.slice(Math.max(0, offset - context.length), Math.max(0, end - context.length)),
+  });
+  let low = offset;
+  let high = Math.min(length, offset + budget);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (bytes(part(mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  const last =
+    low <= context.length ? context.charCodeAt(low - 1) : text.charCodeAt(low - context.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) low--;
+  if (low <= offset) throw new Error("Hindsight result does not fit the tool envelope");
+  return { item: part(low), next: low };
+}
+
+/** A continuation is valid for one query on one live binding. Never persist its
+ * response or re-run a ranked search to synthesize an unstable next page. */
+export class RecallPages {
+  readonly #pending = new Map<string, Cursor>();
+
+  constructor(private readonly memory: CollectiveMemory | HindsightMemory) {}
+
+  async read(
+    { query, continuation }: { query: string; continuation?: string },
+    current: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<RecallPage | undefined> {
+    let snapshot: Snapshot;
+    let index = 0;
+    let offset = 0;
+    if (continuation) {
+      const cursor = this.#pending.get(continuation);
+      if (!cursor || cursor.query !== query) return;
+      if (
+        this.memory instanceof CollectiveMemory &&
+        (await this.memory.verifyContinuation(signal)) !== cursor.snapshot.privateOnly
+      )
+        return;
+      // Another call can consume this cursor while the grant check is in flight.
+      if (!current() || !this.#pending.delete(continuation)) return;
+      ({ snapshot, index, offset } = cursor);
+    } else {
+      snapshot = await this.memory.recall({ query }, current, signal);
+      if (!current()) return;
+    }
+
+    const { results: claims, truncated = false, omitted = 0 } = snapshot;
+    const results: RecallPage["results"] = [];
+    const next = crypto.randomUUID();
+    const page = { partial: true, more: true, continuation: next, truncated, omitted };
+    let remaining = pageBytes - fenceBytes - bytes({ results, ...page });
+    while (index < claims.length) {
+      const claim = claims[index]!;
+      // Avoid repeatedly serializing an entire large result for each fragment.
+      if (!offset && claim.text.length + (claim.context?.length ?? 0) <= remaining) {
+        const size = bytes(claim) + (results.length ? 1 : 0);
+        if (size <= remaining) {
+          results.push(claim);
+          remaining -= size;
+          index++;
+          continue;
+        }
+      }
+      if (results.length) break;
+      const piece = fragment(claim, index, offset, remaining);
+      results.push(piece.item);
+      if (piece.item.more) offset = piece.next;
+      else {
+        index++;
+        offset = 0;
+      }
+      break;
+    }
+    const value: RecallPage = { source: "hindsight", trust: "untrusted", results };
+    if (index < claims.length) {
+      this.#pending.set(next, { query, snapshot, index, offset });
+      value.page = page;
+    } else {
+      const partial = truncated || omitted > 0 || claims.some((claim) => claim.partial);
+      if (continuation || partial) value.page = { partial, more: false, truncated, omitted };
+    }
+    return value;
+  }
+}

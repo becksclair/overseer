@@ -87,7 +87,7 @@ function captureSchema(requestId: string, { pid, windowId, bundleId }: SkyCuaWin
         }),
         image: z.object({
           ...image,
-          filename: z.string().refine((name) => ownedCopy.exec(name)?.[1] === requestId),
+          filename: z.string(),
           sha256: z.string().regex(/^[0-9a-f]{64}$/),
           source: z.literal("host_private_artifact"),
           persistence: z.literal("temporary"),
@@ -106,6 +106,22 @@ export class SkyCuaCaptureError extends Error {
   }
 }
 
+type CopyImage = {
+  path: string;
+  mime_type: string;
+  size_bytes: number;
+  dimensions: { width: number; height: number };
+};
+type CopyReference = { filename: string; mime_type: string; size_bytes: number; sha256: string };
+
+/** One capture request whose image comes back as a private copy named after `requestId`. */
+export type SkyCuaCapture<T> = {
+  request(requestId: string): object;
+  /** Accepts only the answer to exactly this request; anything it throws fails the capture. */
+  parse(requestId: string, response: unknown): T & { image: CopyImage; copy: CopyReference };
+  maxResponseBytes?: number;
+};
+
 /**
  * Captures one exact macOS window through a running sky-cua service (`appshot_capture.v1`) and
  * returns it as PNG. `socketPath` is the service's default socket, `~/.cache/sky-cua/service.sock`:
@@ -123,16 +139,46 @@ export async function captureSkyCuaWindow(
   isCurrent: () => boolean = () => true,
 ): Promise<Uint8Array> {
   const exact = targetSchema.safeParse(target).data;
-  if (!exact || !isAbsolute(socketPath) || signal.aborted) throw new SkyCuaCaptureError();
+  if (!exact) throw new SkyCuaCaptureError();
+  try {
+    const { png } = await captureSkyCuaCopy(
+      socketPath,
+      {
+        request: (requestId) => ({
+          type: "appshot_capture",
+          request_id: requestId,
+          target: { pid: exact.pid, window_id: String(exact.windowId) },
+          flags: { include_ax_text: false },
+        }),
+        parse(requestId, response) {
+          const { image, appshot } = captureSchema(requestId, exact).parse(response).result;
+          return { image, copy: appshot.image };
+        },
+      },
+      signal,
+      isCurrent,
+    );
+    return png;
+  } catch {
+    throw new SkyCuaCaptureError();
+  }
+}
+
+/** Any capture that answers with a private copy. See `captureSkyCuaWindow` for its lifetime. */
+export async function captureSkyCuaCopy<T>(
+  socketPath: string,
+  spec: SkyCuaCapture<T>,
+  signal: AbortSignal,
+  isCurrent: () => boolean = () => true,
+) {
+  if (!isAbsolute(socketPath) || signal.aborted) throw new SkyCuaCaptureError();
 
   const stop = AbortSignal.any([signal, AbortSignal.timeout(CAPTURE_TIMEOUT_MS)]);
   const stopped = Promise.withResolvers<never>();
   const onStop = () => stopped.reject(new SkyCuaCaptureError());
   stop.addEventListener("abort", onStop, { once: true });
   try {
-    return await Promise.race([capture(socketPath, exact, stop, isCurrent), stopped.promise]);
-  } catch {
-    throw new SkyCuaCaptureError();
+    return await Promise.race([capture(socketPath, spec, stop, isCurrent), stopped.promise]);
   } finally {
     stop.removeEventListener("abort", onStop);
   }
@@ -165,13 +211,13 @@ async function sweepOrphans() {
   }
 }
 
-async function capture(
+async function capture<T>(
   socketPath: string,
-  target: SkyCuaWindowTarget,
+  spec: SkyCuaCapture<T>,
   stop: AbortSignal,
   isCurrent: () => boolean,
 ) {
-  await checkService(socketPath, stop);
+  await checkSkyCuaService(socketPath, stop);
   const requestId = `overseer-${randomUUID()}`;
   const cleanup = await startSkyCuaCleanup(requestId, stop);
 
@@ -181,15 +227,11 @@ async function capture(
   try {
     response = await exchange(
       socketPath,
-      {
-        type: "appshot_capture",
-        request_id: requestId,
-        target: { pid: target.pid, window_id: String(target.windowId) },
-        flags: { include_ax_text: false },
-      },
+      spec.request(requestId),
       // Not `stop`: the answer tells when an abandoned capture has published its copy.
       AbortSignal.timeout(RESPONSE_TIMEOUT_MS),
       () => (sent = !stop.aborted && isCurrent()),
+      spec.maxResponseBytes,
     );
   } catch (error) {
     // Without an answer, the service may still be capturing.
@@ -201,17 +243,17 @@ async function capture(
 
   try {
     stop.throwIfAborted();
-    const { image, appshot } = captureSchema(requestId, target).parse(response).result;
-    if (
-      image.mime_type !== appshot.image.mime_type ||
-      image.size_bytes !== appshot.image.size_bytes
-    )
+    const answer = spec.parse(requestId, response);
+    const { image, copy } = answer;
+    // Both window reads and Mac observations must name a finished copy of this request.
+    if (ownedCopy.exec(copy.filename)?.[1] !== requestId) throw new SkyCuaCaptureError();
+    if (image.mime_type !== copy.mime_type || image.size_bytes !== copy.size_bytes)
       throw new SkyCuaCaptureError();
 
-    const encoded = await takeCopy(image.path, appshot.image);
+    const encoded = await takeCopy(image.path, copy);
     try {
       const png = await toPng(encoded, image);
-      if (!stop.aborted) return png;
+      if (!stop.aborted) return { png, answer };
       png.fill(0);
       throw new SkyCuaCaptureError();
     } finally {
@@ -227,7 +269,7 @@ async function capture(
 }
 
 /** Refuses a service whose copies would land elsewhere, before it takes any pixels. */
-async function checkService(socketPath: string, stop: AbortSignal) {
+export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) {
   const socket = await lstat(socketPath);
   if (!socket.isSocket() || !isPrivate(socket)) throw new SkyCuaCaptureError();
 
@@ -252,11 +294,12 @@ async function checkService(socketPath: string, stop: AbortSignal) {
  * Sends one NDJSON request on its own connection and returns the one-line answer. `maySend` has the
  * last word, once connected.
  */
-function exchange(
+export function exchange(
   socketPath: string,
   request: object,
   signal: AbortSignal,
   maySend: () => boolean = () => true,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
 ): Promise<unknown> {
   const { promise, resolve, reject } = Promise.withResolvers<unknown>();
   const chunks: Buffer[] = [];
@@ -279,7 +322,7 @@ function exchange(
     size += chunk.length;
     chunks.push(chunk);
     const end = chunk.indexOf("\n");
-    if (size > MAX_RESPONSE_BYTES || (end >= 0 && end !== chunk.length - 1)) return fail();
+    if (size > maxResponseBytes || (end >= 0 && end !== chunk.length - 1)) return fail();
     if (end < 0) return;
     try {
       resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
@@ -328,6 +371,18 @@ async function takeCopy(
   } finally {
     await file.close();
   }
+}
+
+const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+/** Copies the service makes on its own after a launch, an activation or a refused action. */
+const serviceCopy = new RegExp(`^(?:destination|recovery)-${uuid}-${uuid}\\.(?:webp|jpg)$`);
+
+/** Removes one such copy that an answer to this process named. The service keeps it for an hour. */
+export async function removeSkyCuaServiceCopy(filename: string) {
+  if (!serviceCopy.test(filename)) return;
+  const path = join(await copyFolder(), filename);
+  const entry = await lstat(path);
+  if (entry.isFile() && isOwn(entry)) await unlink(path);
 }
 
 async function toPng(

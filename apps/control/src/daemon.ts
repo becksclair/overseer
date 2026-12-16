@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { parseEnv } from "node:util";
 import { homedir } from "node:os";
@@ -20,7 +21,7 @@ import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
 import { hindsightProfile } from "./hindsight-profile.ts";
-import { configureHindsight, startHindsightCapture } from "./hindsight-daemon.ts";
+import { configureHindsight, startLedgerCapture } from "./hindsight-daemon.ts";
 import { configureObsidianRead } from "./obsidian-read.ts";
 import {
   configureFastmailRead,
@@ -35,6 +36,10 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { createSkyDesktop } from "./sky-desktop.ts";
+import { openFinderFiles } from "./finder-files.ts";
+import { createDesktopPreview } from "./desktop-preview.ts";
+import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
@@ -417,6 +422,9 @@ async function startDaemon(
         | "handleOpenAiFunctionCall"
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
+        | "desktopMode"
+        | "desktopSpeech"
+        | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
         | "waitingTask"
@@ -445,6 +453,10 @@ async function startDaemon(
       await voice.handleOpenAiFunctionCall(call);
     },
     onSidebandReconnected: (call) => voice?.handleOpenAiSidebandReconnected(call),
+    desktopMode: (sessionId, providerSessionId) => voice?.desktopMode(sessionId, providerSessionId),
+    onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
+    onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
+    onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);
@@ -547,6 +559,17 @@ async function startDaemon(
       console.error("Could not clean up expired window observations");
     });
   const runtime = await createOperatorRuntime({
+    // A packaged Mac never falls back to the separate snapshot model, even when
+    // this configuration or an existing generation cannot use the foreground route.
+    desktop: localDesktop
+      ? {
+          installed: () =>
+            !!brain.foreground && existsSync(join(homedir(), ".local/bin/sky-cua-client")),
+          open: () => createSkyDesktop(process.env),
+          files: (run) => openFinderFiles(process.env, run),
+          preview: createDesktopPreview(),
+        }
+      : undefined,
     resolveWindowCapture:
       localDesktop && brain.foreground ? () => macWindowObservation(process.env) : undefined,
     operators,
@@ -608,7 +631,7 @@ async function startDaemon(
     createGeminiEphemeralToken,
     geminiEnabled: gemini,
     brainCredentialsConfigured: Boolean(brain.foreground || process.env.OVERSEER_BRAIN_CREDENTIALS),
-    brainProvider: brain.foreground,
+    brainProvider: brain.foreground === "fireworks" ? brain.foreground : undefined,
     backgroundChecksEnabled: process.env.OVERSEER_BACKGROUND_CHECKS !== "0",
     taskEffort: subagents?.foreground && {
       selection: subagents.foreground,
@@ -663,16 +686,7 @@ async function startDaemon(
     else obsidian = read;
   });
   const stopHindsight = hindsight?.captureEnabled
-    ? startHindsightCapture({
-        database: ledger.database,
-        feed: ledger.brainTranscripts,
-        hindsight,
-        isCurrent: ({ sessionId, threadGeneration }) => {
-          const generation = ledger.operatorGeneration(sessionId);
-          return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
-        },
-        onError: () => console.error("Hindsight capture failed"),
-      })
+    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {

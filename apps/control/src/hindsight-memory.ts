@@ -7,6 +7,7 @@ export const memoryRecallInput = z.strictObject({
   query: z.string().trim().min(1).max(4_000),
 });
 export const MAX_MEMORY_CONTENT = 16_000;
+const captureInput = z.strictObject({ content: z.string().refine((value) => !!value.trim()) });
 export const memoryRetainInput = z.strictObject({
   content: z
     .string()
@@ -126,16 +127,13 @@ export class HindsightMemory {
     return {
       source: "hindsight" as const,
       trust: "untrusted" as const,
-      results: result.results.slice(0, 16).map(({ text, context_ref, context }) => {
+      results: result.results.map(({ text, context_ref, context }) => {
         const contexts = result.contexts;
         const qualification =
           contexts && context_ref && Object.hasOwn(contexts, context_ref)
             ? contexts[context_ref]
             : context;
-        const boundedText = text.slice(0, 4_000);
-        return qualification
-          ? { text: boundedText, context: qualification.slice(0, 1_000) }
-          : { text: boundedText };
+        return qualification ? { text, context: qualification } : { text };
       }),
     };
   }
@@ -147,7 +145,7 @@ export class HindsightMemory {
     options: { captureRole?: "user" | "assistant"; canDispatch?: () => boolean } = {},
   ) {
     const id = memoryRetainRequestId.safeParse(requestId).data;
-    const request = memoryRetainInput.safeParse(input).data;
+    const request = (options.captureRole ? captureInput : memoryRetainInput).safeParse(input).data;
     if (!id || !request)
       throw new HindsightMemoryError("input", "Provide a retain request ID and nonempty content.");
     const documentId = hindsightDocumentId(id);

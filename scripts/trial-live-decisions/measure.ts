@@ -86,7 +86,7 @@ export async function measure(
     standaloneMs: post.at - end,
     boundaryMs: post.start - end,
     trigger: final.intent ?? "missing",
-    // Upper bound at the existing turn boundary, with a matching confident
+    // Upper bound at the existing turn boundary, with a matching valid
     // prediction already cached. Missing or divergent results save no POST here.
     savedMs:
       final.intent === post.intent &&

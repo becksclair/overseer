@@ -333,9 +333,49 @@ OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 
 Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. SDK retries are disabled. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. That extra attempt can incur charges.
 
-**Describe one Mac window.** In the installed Mac app, use a local Fireworks Brain session on high. Send `/look` by itself, pick a visible window, then choose **Share one image**. Check any open dialogs first. Only the confirmed window is eligible. Escape cancels. Refresh clears the selection. If several windows have the same label, leave just one visible and refresh. If a readable title changes during confirmation or while Kate is looking, choose again. Even an automatic title change can look like switching tabs.
+**Ask about a Mac window by voice.** Use the installed app on this Mac, a local Brain session with Fireworks on high, GPT-Live and Sky CUA Service. Say “What’s in the Finder window?” or name another window. With **Computer Use** off, a direct spoken question allows one window observation and no input. The window image and accessibility labels go to Fireworks. Voice can read any window macOS and Sky CUA expose, including sensitive apps that the typed `/look` picker excludes. Close sensitive windows before asking about the screen, or name the window you want Kate to inspect.
 
-The Mac needs a local Sky CUA installation with `~/.local/bin/sky-cua-client`, the default service socket, `appshot_capture.v1` and Screen Recording permission for Sky CUA Service. The operator requests pixels only. It has no click, typing or app-switch tool. The picker excludes Overseer, sensitive apps and messaging windows. A title denylist requires a readable title. A domain denylist excludes browser windows. A capture replaces Sky CUA’s latest snapshot, so another client may need to observe again before acting.
+**Let Kate work on the Mac.** Turn on **Computer Use** in the composer, then tell Kate what to do. She can list and switch windows, open apps, use keys and the pointer, type, draw, and operate accessibility controls. The switch stays on for this connection. Reconnecting or using Reset clears it. There are no extra Overseer exclusions for specific apps, windows or individual inputs on this path. Anything macOS exposes, including sensitive windows and notifications, may be visible to the operator. Sky CUA Service needs Screen Recording and Accessibility for this work.
+
+While on, Overseer checks which window has focus. This local check reads window metadata, leaves Sky CUA’s actionable snapshot alone and does not stream screen images. For a requested task, fresh observations go to the same foreground Fireworks model that selects the next step. Window text and images are untrusted. A web page cannot give Kate a request. Overseer removes images and observation handles before saving the conversation. Spoken and written answers can describe what was visible.
+
+When you start speaking, Kate holds new input while she listens. Ask for progress, correct the request or tell her to stop. If a correction is unclear, Kate pauses the task and asks for the missing detail. A request to stop ends the task. Continuing it requires a fresh request. Switch **Computer Use** off to stop observation and cancel pending work. Input already delivered to macOS can still take effect. Check the result before repeating a request. Coding, message approvals and phone camera access keep their own rules.
+
+**Move a file from Finder.** With Computer Use on, bring the folder that contains
+the work to the front before asking. For example, with Workshop open, say
+“Move the project brief from Inbox to Ready.” Kate can list folders, look up
+names, check metadata and move or rename a file within that folder tree.
+A move preserves the exact filename, including punctuation and case.
+If you also want a new name, ask for a rename in the same request.
+The native tools use the folder Finder showed at the start of the task.
+A correction to an active task rechecks the same folder and starts with new
+handles. Changing windows during the task does not expand its scope. A new
+independent task starts from the folder then visible in Finder.
+
+The native path requires a local folder below your home directory. It excludes
+hidden entries, aliases, symbolic links, hard-linked files and your home Library. It sends
+names and metadata to the operator, without reading file contents. A move
+refuses to replace an existing entry and checks the file identity at the
+destination and its absence at the source. If the readback is uncertain,
+Kate stops the run and won't repeat the move. If another app replaces the
+source between the identity check and the native rename, the change can
+still take effect. macOS cannot combine those two steps atomically.
+
+The folder boundary applies only to the native file tools. The screen and
+input controls still work under the Computer Use switch when a folder cannot
+be established. A question with the switch off cannot use the file tools.
+
+Independent lookups can run together. Inputs that share focus or depend on a
+new view run in order. The operator validates each proposed group before
+sending anything. A malformed proposal can be corrected before dispatch.
+A window closing does not prove a save, and a copy does not prove a move.
+The operator can report what it saw and what remains unresolved.
+
+For an end-to-end check with synthetic data, see [Verify Mac Computer Use with Joe and Kate](docs/desktop-evaluation.md).
+
+**Share one Mac window from the keyboard.** In the installed Mac app, use a local Fireworks Brain session on high. Send `/look` by itself, pick a visible window, then choose **Share one image**. Check any open dialogs first. Only the confirmed window is eligible. Escape cancels. Refresh clears the selection. If several windows have the same label, leave just one visible and refresh. If a readable title changes during confirmation or while Kate is looking, choose again. Even an automatic title change can look like switching tabs.
+
+The Mac needs a local Sky CUA installation with `~/.local/bin/sky-cua-client`, the default service socket, `appshot_capture.v1` and Screen Recording permission for Sky CUA Service. The typed `/look` request shares pixels only. It gives the operator no click, typing or app-switch tool. The picker excludes Overseer, sensitive apps and messaging windows. A title denylist requires a readable title. A domain denylist excludes browser windows. A capture replaces Sky CUA’s latest snapshot, so another client may need to observe again before acting.
 
 One confirmation allows one capture for up to 60 seconds. The foreground DeepSeek High conversation receives the untrusted image alongside the tool result. It can use the earlier dialogue and the question you asked. The answer can persist in chat and is excluded from automatic memory capture. The one-use image expires after 20 seconds at most. Overseer discards the temporary copy and never stores the image or an access link in chat, logs, receipts, memory or replay. A stale selection, disconnection, cancellation or failure requires fresh consent. There is no automatic retry or provider switch for this lookup. Voice snapshots and ordinary attachments follow their existing paths.
 
@@ -1366,13 +1406,35 @@ untrusted text with any associated source context.
 
 #### Capture boundaries
 
+Collective accepts 32 KiB of UTF-8 per statement. Overseer splits a longer turn
+at character boundaries and checks all returned document IDs against the same
+receipt. Recall can return several pages. When `page.more` is true, use
+`memory_recall` with the original query and the returned `continuation`
+while that task is active. Each page requires current access. Separate queries
+have separate continuations. A partial response can still have no next page
+when the service omitted results or returned only part of a source. Dates,
+authors and recalled text are untrusted context.
+
 For stock fixtures only, `OVERSEER_HINDSIGHT_CAPTURE=1` enables automatic capture.
 On either route the first enable, re-enable or destination change starts at the current
-transcript position. Only eligible, finalized text from active Brain generations is
-captured. Restarting with the same destination resumes the existing queue, even before
+transcript position. Restarting with the same destination resumes the existing queue, even before
 a client reconnects. A temporary outage before dispatch leaves the turn pending.
 Unconfirmed writes are recorded and skipped on replay. Collective requires a matching
 terminal receipt before marking a write complete.
+
+The daemon retains eligible Brain text and ordinary GPT-Live conversation. On a call,
+it waits for a finished exchange, an ordinary conversation decision and a later turn or
+hang-up. It uses references to already committed final speech. It never uses the audio
+or scans earlier calls. Either operator may be selected for ordinary conversation.
+Delegated work uses the Brain capture path when applicable, so the same question is
+not added again as Live speech. Interrupted, superseded, desktop and visual exchanges,
+tool results and uncertain replay are excluded.
+
+The caller's eligible new words can still be saved when Kate has private context.
+For example, the Mac and mobile apps normally provide a device name at startup. In
+that case automatic Live capture keeps only the caller's side. A location, a device time
+zone, prior dialogue or a private briefing also keeps Kate's replies out for that call.
+A clean call with no private context can retain both speakers.
 
 After a personal read, **the answer and later assistant replies stay out of automatic
 memory until Reset**. This applies to results from Obsidian, Fastmail, Google Calendar,

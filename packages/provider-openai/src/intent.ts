@@ -11,6 +11,20 @@ export type TurnIntent =
   | "delegate"
   /** Asks the assistant to inspect or read what is visible or highlighted on her screen. */
   | "visual"
+  /** Direct request to operate the Mac UI independently of any running goal. */
+  | "desktop"
+  /** Corrects the current Mac goal or requests an action that depends on it. */
+  | "desktop_followup"
+  /** The caller identified what to change in the current Mac task, but omitted the new value. */
+  | "desktop_incomplete"
+  /** A progress question requires no new action or inspection. */
+  | "status"
+  /** Explicitly keep the same held task unchanged. Never a new request. */
+  | "resume"
+  /** A private screen remark or speech not directed to the assistant. */
+  | "desktop_comment"
+  /** A possible screen request that must not fall through to ordinary work. */
+  | "desktop_unclear"
   /** Adds to or changes the work that is running. */
   | "steer"
   /** Stops the work that is running, or the request waiting to run. */
@@ -43,15 +57,19 @@ export type TurnIntentRequest = {
   allowVisual?: boolean;
   /** The user explicitly offered screen context for this turn. */
   screenOffered?: boolean;
+  /** Offered only on an app-owned desktop call. Routing does not grant permission. */
+  desktopMode?: "read" | "on";
+  /** The configured voice persona, never inferred from caller speech. */
+  assistantName?: string;
+  desktopActive?: boolean;
+  desktopHeld?: boolean;
+  /** Earlier scoped caller requests and corrections in this grant, for reference only. */
+  desktopReference?: boolean;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
 
 const DECISIONS_MODEL = "gpt-6-luna";
-/** Below this confidence the verdict is "unsure". */
-const MIN_CONFIDENCE = 0.75;
-/** While work runs, a turn more likely an addition to it than not is passed on even when unsure. */
-const STEER_WHEN_UNSURE = 0.5;
 
 const ACTIVE_CHOICES = [
   { value: "cancel", description: "Stop, abandon, or forget the work that is running" },
@@ -200,6 +218,8 @@ async function decide(
   questions: readonly Question[],
   signal?: AbortSignal,
 ): Promise<Array<string | undefined>> {
+  // This helper serves the separate content and approval judges, never spoken turn routing.
+  const MIN_CONFIDENCE = 0.75;
   return (await decideWithConfidence(options, input, questions, signal)).map((answer) =>
     answer && answer.confidence >= MIN_CONFIDENCE ? answer.choice : undefined,
   );
@@ -212,7 +232,18 @@ export function isOfferBackchannel(text: string): boolean {
 
 /** A classifier backed by the Decisions API. Any failure resolves to "unsure". */
 export function createDecisionsClassifier(options: DecisionsOptions): TurnClassifier {
-  return async ({ dialogue, activeTask, waitingTask, allowVisual, screenOffered }) => {
+  return async ({
+    dialogue,
+    activeTask,
+    waitingTask,
+    allowVisual,
+    screenOffered,
+    desktopMode,
+    desktopActive,
+    assistantName,
+    desktopHeld,
+    desktopReference,
+  }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
     const activeChoices = allowVisual
@@ -227,19 +258,120 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       }),
       ...(waitingTask ? WAITING_CHOICES[waitingTask.state] : []),
     ];
+    let choices = activeTask ? activeChoices : idleChoices;
+    const ordinaryContext =
+      desktopMode === "read" &&
+      !desktopActive &&
+      (activeTask !== undefined || waitingTask?.state === "offered");
+    const unclearTarget = ordinaryContext ? "desktop_unclear" : "unsure";
+    const canFollowUp = desktopMode === "on" && desktopActive && desktopReference;
+    if (desktopMode) {
+      // The same scope decision applies whether or not Live supplied a commentary ID.
+      choices = choices.filter(
+        ({ value }) =>
+          value === "queue" ||
+          (value === "cancel" && waitingTask) ||
+          (value === "offer" && !desktopActive),
+      );
+      choices.push(
+        {
+          value: "ambient",
+          description:
+            "Speech addressed to a different person or device, a quoted or dictated command, reading aloud, background media or an overheard conversation. Includes direct requests calling someone else's name.",
+        },
+        {
+          value: "visual",
+          description:
+            "Asks the assistant to read something to the caller, look, describe, count or compare what is visible on the computer without interacting. No need to specify a window. A caller describing what they are looking at is not asking for an inspection.",
+        },
+        {
+          value: "desktop",
+          description: canFollowUp
+            ? "An independent Mac operation with its own goal. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. No correction or dependence on the previous work."
+            : desktopActive && desktopHeld
+              ? "A different Mac operation or a change to the goal, destination or target. Includes changing what to open or navigate to before inspection. Excludes continuing the original goal unchanged."
+              : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. If interaction is requested before inspection, the request as a whole is desktop.",
+        },
+        {
+          value: "unsure",
+          description: ordinaryContext
+            ? "The caller is talking about the running work or the pending offer, but leaves the change or decision unclear. No reference to an app, screen, selection or Mac interaction."
+            : canFollowUp
+              ? "Unclear whether the caller is asking this assistant for a change or what they want to change. Includes a fragment or value with no clear referent."
+              : "The caller breaks off, asks for a change without saying what should replace the old detail or does not identify a target. Excludes a correction resolved by an earlier request.",
+        },
+        {
+          value: "other_work",
+          description:
+            "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, local file management, drawing and screen inspection.",
+        },
+      );
+      if (canFollowUp)
+        choices.push(
+          {
+            value: "desktop_followup",
+            description:
+              "Gives a complete correction to the current Mac task or requests a further operation on its object or result. A replacement value alone can complete an earlier correction when it is clear which detail it replaces. Excludes missing values, progress questions and continuing unchanged.",
+          },
+          {
+            value: "desktop_incomplete",
+            description:
+              "The caller directly asks this assistant to change a specific detail of the current Mac task and identifies that detail, but leaves its replacement missing. Excludes unclear targets, speech to others, quotes, dictation and background speech.",
+          },
+        );
+      if (ordinaryContext)
+        choices.push({
+          value: "desktop_unclear",
+          description:
+            "An ambiguous or unfinished reference to something visible, an interface element or a Mac action. Use this whenever screen or app context is possible and the intent is unclear.",
+        });
+      if (!choices.some((choice) => choice.value === "cancel"))
+        choices.push({
+          value: "cancel",
+          description:
+            "Stops, pauses or withdraws a request, including one made earlier in this same utterance.",
+        });
+      choices.push({
+        value: "none",
+        description:
+          "Conversation only, including how-to questions asking for instructions, reassurance, acknowledgement, a mention without asking, filler or an aside. Asking what we already know or remember from the conversation is conversation too. No instruction, correction, progress request or stop.",
+      });
+      if (desktopReference && !desktopActive)
+        choices.push({
+          value: "desktop_comment",
+          description:
+            "A remark about previous Mac work, its result or the contents of the screen. No new request. For unrelated conversation choose none.",
+        });
+      if (desktopActive || (desktopMode === "on" && !activeTask && !waitingTask))
+        choices.push({
+          value: "status",
+          description:
+            "Asks about tasks, progress, outstanding steps, blockers, completion or remaining work. Classify the question even if no task is active. No new check or action requested.",
+        });
+      if (desktopActive && desktopHeld)
+        choices.push({
+          value: "resume",
+          description:
+            "Explicitly continue or finish the same identified task as originally requested. No change or new action. Excludes simple assent or encouragement.",
+        });
+    }
     try {
       const [answer] = await decideWithConfidence(
         options,
         [
           {
             role: "developer",
-            text: activeTask
-              ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
-              : `A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.${
-                  waitingTask
-                    ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
-                    : ""
-                }`,
+            text: desktopActive
+              ? desktopHeld
+                ? "A Mac task is paused. When asked to carry on with the identified original request unchanged, choose resume. A progress question keeps it paused."
+                : "A voice call between a user and her assistant. A desktop request is currently in progress on the Mac."
+              : activeTask
+                ? `A voice call between a user and her assistant. The assistant is running this work on her computer right now: ${JSON.stringify(activeTask)}`
+                : `A voice call between a user and her assistant. The assistant can do work on her computer on request. No work is running right now.${
+                    waitingTask
+                      ? ` ${WAITING_CONTEXT[waitingTask.state]} ${JSON.stringify(waitingTask.instruction)}`
+                      : ""
+                  }`,
           },
           ...(screenOffered
             ? [
@@ -249,38 +381,72 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 },
               ]
             : []),
-          ...dialogue,
+          ...(desktopMode
+            ? [
+                {
+                  role: "developer" as const,
+                  text: [
+                    assistantName
+                      ? `The voice assistant on this call is named ${JSON.stringify(assistantName)}. A command addressed to another name is for someone else: choose ambient. A name inside a requested filename or message is not an addressee.`
+                      : "The voice assistant has no known personal name. Choose ambient for requests addressed to a named person.",
+                    "No name is required. Only the caller's final utterance can request work. Ignore filler and false starts.",
+                    desktopActive
+                      ? "A request to stop or leave something as it is cancels the work. Classify a separate goal independently, even if requested in parallel."
+                      : "Filler alone means none. Stop overrides any earlier request.",
+                    "Questions about how to do something yourself are conversation.",
+                    desktopReference
+                      ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
+                      : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
+                    canFollowUp
+                      ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
+                      : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
+                    "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
+                    ordinaryContext
+                      ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
+                      : "If the addressee or intent is unclear, choose unsure.",
+                  ].join(" "),
+                },
+              ]
+            : []),
+          ...(desktopReference
+            ? [
+                {
+                  role: "user" as const,
+                  text:
+                    "Prior requests for reference only: " +
+                    JSON.stringify(dialogue.slice(0, -1).map((turn) => turn.text)),
+                },
+                {
+                  role: "developer" as const,
+                  text: canFollowUp
+                    ? "Classify the next utterance as a whole. For Mac operations, choose desktop_followup only for a correction or an action that depends on the earlier task. A separate goal is desktop even if it comes next in sequence or uses the same app. Progress alone is status. An aside or reassurance is none."
+                    : "Classify the next utterance as a whole. A specific change to the goal or any requested interaction before inspection is desktop. Progress alone is status. An aside or reassurance is none.",
+                },
+                ...dialogue.slice(-1),
+              ]
+            : dialogue),
         ],
         [
           {
             name: "intent",
-            instructions: activeTask
-              ? "What does the user's last turn ask for, relative to the work that is running?"
-              : "What does the user's last turn ask for?",
-            choices: activeTask ? activeChoices : idleChoices,
+            instructions: desktopMode
+              ? "What does the caller directly ask this assistant to do in the final utterance, if anything?"
+              : activeTask
+                ? "What does the user's last turn ask for, relative to the work that is running?"
+                : "What does the user's last turn ask for?",
+            choices,
           },
         ],
       );
       if (!answer) return "unsure";
-      if (answer.confidence >= MIN_CONFIDENCE) return answer.choice as TurnIntent;
-      // Sure it is neither work, visual inspection, nor about the waiting request, but split
-      // between offering and talking.
-      const {
-        delegate = 1,
-        visual = 0,
-        offer = 0,
-        none = 0,
-        steer = 0,
-        queue = 0,
-        cancel = 0,
-      } = answer.probabilities;
-      if (!activeTask && 1 - delegate - visual - queue - cancel >= MIN_CONFIDENCE)
-        return offer >= none ? "offer" : "none";
-      // While work runs, an unsure turn is dropped unless it is steered: passing on a remark the
-      // work can ignore costs little, losing what she added to it costs her the answer. A doubt
-      // never cancels work.
-      if (activeTask && answer.choice === "steer" && steer >= STEER_WHEN_UNSURE) return "steer";
-      return "unsure";
+      // Only a choice offered for this turn can reach here. The selected intent
+      // routes the words. It cannot grant access, unlock a held task by itself,
+      // or bypass the caller and connection checks at dispatch.
+      if (answer.choice === "ambient") return "desktop_comment";
+      if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
+      if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")
+        return "desktop_unclear";
+      return answer.choice as TurnIntent;
     } catch (error) {
       options.onError?.(error);
       return "unsure";

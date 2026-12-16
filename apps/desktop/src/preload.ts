@@ -23,6 +23,7 @@ async function problemReportReply(
 }
 
 const localCommands = process.argv.includes("--overseer-local-commands");
+const localComputerUse = process.platform === "darwin" && localCommands;
 
 contextBridge.exposeInMainWorld("overseer", {
   updates: {
@@ -99,6 +100,7 @@ contextBridge.exposeInMainWorld("overseer", {
       ipcRenderer.invoke("history-deletion-retry", clientId, deletionOperationId),
   },
   localCommands,
+  localComputerUse,
   commands: {
     list: () => ipcRenderer.invoke("desktop-commands"),
     preview: (id: string) => ipcRenderer.invoke("desktop-commands", id),

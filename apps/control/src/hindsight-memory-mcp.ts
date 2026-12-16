@@ -34,6 +34,12 @@ export class HindsightMemoryError extends Error {
   }
 }
 
+export class HindsightReplyTooLarge extends HindsightMemoryError {
+  constructor() {
+    super("unavailable", "Hindsight response exceeded the byte limit.");
+  }
+}
+
 class HttpError extends HindsightMemoryError {
   constructor(readonly status: number) {
     super("unavailable", `Hindsight MCP responded with HTTP ${status}.`);
@@ -62,7 +68,7 @@ async function* decodedChunks(body: ReadableStream<Uint8Array>, limit: number) {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > limit) throw invalidReply();
+      if (bytes > limit) throw new HindsightReplyTooLarge();
       yield decoder.decode(value, { stream: true });
     }
     yield decoder.decode();

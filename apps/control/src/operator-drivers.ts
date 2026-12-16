@@ -5,8 +5,8 @@ import {
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
-  FIREWORKS_PROVIDER,
-  FIREWORKS_BRAIN_MODEL,
+  FOREGROUND_PROVIDER,
+  FOREGROUND_MODEL,
   BrainOperatorManager,
   type BrainTranscripts,
   OllamaCloudChildManager,
@@ -97,13 +97,13 @@ export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): O
 export type BrainDriver = {
   manager: BrainOperatorManager;
   model: string;
-  foreground?: typeof FIREWORKS_PROVIDER;
+  foreground?: typeof FOREGROUND_PROVIDER;
 };
 
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
 export function fireworksKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
-  if (environment.OVERSEER_BRAIN_MODEL !== FIREWORKS_BRAIN_MODEL) {
+  if (environment.OVERSEER_BRAIN_MODEL !== FOREGROUND_MODEL) {
     if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
     return undefined;
   }
@@ -162,7 +162,7 @@ export function brainFromEnvironment(
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return fireworksKeyFile
-    ? { manager, model: DEFAULT_BRAIN_MODEL, foreground: FIREWORKS_PROVIDER }
+    ? { manager, model: DEFAULT_BRAIN_MODEL, foreground: FOREGROUND_PROVIDER }
     : { manager, model: environment.OVERSEER_BRAIN_MODEL || DEFAULT_BRAIN_MODEL };
 }
 
@@ -281,10 +281,10 @@ export class OperatorDrivers implements OperatorManagerContract {
       return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
     // Only the Codex route inherits a T3 effort. Fireworks always requests high.
     const brainModel: OperatorModelSelection =
-      this.#brainProvider === FIREWORKS_PROVIDER
+      this.#brainProvider === FOREGROUND_PROVIDER
         ? {
-            instanceId: FIREWORKS_PROVIDER,
-            model: FIREWORKS_BRAIN_MODEL,
+            instanceId: FOREGROUND_PROVIDER,
+            model: FOREGROUND_MODEL,
             options: [{ id: "reasoningEffort", value: "high" }],
           }
         : {

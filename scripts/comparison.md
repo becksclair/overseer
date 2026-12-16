@@ -52,8 +52,15 @@ Stock exposes polled assistant text which can include commentary. Missing native
 stay null. Check final correctness, reply count, route, reads and fixture integrity
 separately.
 
+Stage 3 voice accuracy passed on 2026-12-15. Compare the audible answer with
+the tool result and verify a single matching read. Acknowledgments and natural
+wait cues are expected. Flag wrong, contradictory or repeated counts. The two
+nonzero checks and all four recorded zero follow-ups gave the right count.
+The strict one-word diagnostic scored 0/4 on the follow-ups because each had
+extra speech. Keep this score separate from accuracy. It does not block release.
+
 Voice times start at the end of the same synthetic clip in each arm. The callback
-duration starts at delegation. An audio match requires a matched callback and recognition
+duration starts at delegation. A strict audio match requires a matched callback and recognition
 of the expected count alone in both the final segment and the whole post-callback window.
 Earlier sustained audio blocks a clean match even if recognition misses it. A separated
 count can still have a diagnostic `finalCountMs`. The scorer withholds timing when

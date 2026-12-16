@@ -49,7 +49,7 @@ const MARKERS: Record<string, string> = {
  * recording. Closing a line whenever the other side speaks would cut her lines at every
  * backchannel instead.
  */
-const PAUSE_MS = 2_500;
+export const PAUSE_MS = 2_500;
 
 /**
  * Joins transcript pieces into lines per speaker, in the order they started. A control event

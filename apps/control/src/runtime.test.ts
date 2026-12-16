@@ -536,7 +536,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }> = [];
   readonly outputs: Array<{
@@ -557,7 +557,7 @@ class FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }) {
     if (this.activeSessions.has(input.voiceSessionId)) throw new Error("call already active");
@@ -635,7 +635,7 @@ class DeferredCreateOpenAiRealtime extends FakeOpenAiRealtime {
     voiceSessionId: string;
     sdp: string;
     settings?: VoiceSettings;
-    persona: { effectiveLiveInstructions: string; voice: string };
+    persona: { effectiveLiveInstructions: string; voice: string; assistantName?: string };
     contextSnapshot: ContextSnapshot;
   }) {
     this.enteredCreate = true;
@@ -966,7 +966,9 @@ describe("local context at call startup", () => {
       operatorReply(
         worker,
         "weather-result",
-        "ExampleWeather reported 12 °C and clear skies at 12:00 UTC.",
+        "ExampleWeather reported 12 °C and clear skies at 12:00 UTC. " +
+          "Notes. ".repeat(80) +
+          "Later observation corrected it to rain.",
       );
       operatorFinish(worker, "weather-finished");
       // Yield to the completed operator turn before requesting the foreground draft.
@@ -985,6 +987,7 @@ describe("local context at call startup", () => {
       if (delegated?.kind !== "prompt") throw new Error("Missing foreground operator prompt");
       expect(delegated.deviceContext).toContain("Test Borough");
       expect(delegated.deviceContext).toContain("clear skies");
+      expect(delegated.deviceContext).toContain("Later observation corrected it to rain.");
       expect(delegated.deviceContext).not.toContain("123.4");
       expect((await first.signal("DELETE")).ok).toBeTrue();
       const next = await fixture.begin("resume");
@@ -1087,19 +1090,19 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("weather leaves all five ordinary checks available and yields immediately to a check arriving during its rewrite", async () => {
+  test("weather yields immediately to a caller check, coalesces overlapping demand, and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => observation("ExampleWeather measured 15 °C."),
     });
     const { runtime, gateway, manager, operator } = fixture;
-    const prepare = (id: string) =>
+    const prepare = (id: string, instruction = id) =>
       runtime.handleOpenAiFunctionCall({
         voiceSessionId: "voice-1",
         providerSessionId: "rtc_voice_1",
         providerCallId: id,
         name: "prepare_context",
-        instruction: id,
+        instruction,
       });
     try {
       const call = await fixture.begin();
@@ -1120,13 +1123,17 @@ describe("local context at call startup", () => {
         text: expect.stringContaining("ExampleWeather"),
       });
       await prepare("ordinary-1");
-      await prepare("overlapping-ordinary");
+      // Identical repeat while waiting is deduplicated; newer distinct requests coalesce to the latest.
+      await prepare("ordinary-1-dup", "ordinary-1");
+      await prepare("stale-overlapping");
+      await prepare("ordinary-2");
       // The weather worker never replies. The ordinary check must interrupt it.
       await until(() => worker.actions.some((action) => action.kind === "abort"));
       expect(gateway.backgrounds[0]!.brief).toContain("ExampleWeather measured 15 °C.");
       const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
-      for (let i = 1; i <= 5; i++) {
-        if (i > 1) await prepare(`ordinary-${i}`);
+      // ordinary-1 runs first, then coalesced ordinary-2 drains automatically; 3..6 follow past five.
+      for (let i = 1; i <= 6; i++) {
+        if (i >= 3) await prepare(`ordinary-${i}`);
         await until(() => prompts().length === i + 2);
         const action = prompts()[i + 1];
         expect(action?.kind === "prompt" && action.text).toContain(`ordinary-${i}`);
@@ -1134,11 +1141,11 @@ describe("local context at call startup", () => {
         operatorFinish(worker, `done-${i}`);
         await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
       }
-      await prepare("ordinary-sixth");
-      // The handler launches the lookup in the background. Let admitted work reach dispatch.
+      // Stale completed input with a new call ID is skipped instead of re-running.
+      await prepare("ordinary-1-stale", "ordinary-1");
       await Bun.sleep(0);
-      expect(prompts()).toHaveLength(7);
-      expect(gateway.backgrounds).toHaveLength(6);
+      expect(prompts()).toHaveLength(8);
+      expect(gateway.backgrounds).toHaveLength(7);
     } finally {
       await fixture.close();
     }
@@ -1446,7 +1453,7 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("startup WhatsApp unread leaves all five ordinary checks available and yields immediately to a caller check", async () => {
+  test("startup WhatsApp unread yields immediately to a caller check and allows more than five distinct checks", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => undefined,
@@ -1476,7 +1483,7 @@ describe("local context at call startup", () => {
       await prepare("ordinary-1");
       await until(() => worker.actions.some((action) => action.kind === "abort"));
       const prompts = () => worker.actions.filter((action) => action.kind === "prompt");
-      for (let i = 1; i <= 5; i++) {
+      for (let i = 1; i <= 6; i++) {
         if (i > 1) await prepare(`ordinary-${i}`);
         await until(() => prompts().length === i + 1);
         const action = prompts()[i];
@@ -1485,10 +1492,8 @@ describe("local context at call startup", () => {
         operatorFinish(worker, `done-${i}`);
         await until(() => gateway.backgrounds.some(({ brief }) => brief === `facts-${i}`));
       }
-      await prepare("ordinary-sixth");
-      await Bun.sleep(0);
-      expect(prompts()).toHaveLength(6);
-      expect(gateway.backgrounds).toHaveLength(5);
+      expect(prompts()).toHaveLength(7);
+      expect(gateway.backgrounds).toHaveLength(6);
     } finally {
       await fixture.close();
     }
@@ -1524,11 +1529,12 @@ describe("local context at call startup", () => {
       const secondWorker = [...manager.operators.values()].find(
         (item) => item !== operator && item !== firstWorker,
       )!;
-      operatorReply(secondWorker, "big-unread", "A".repeat(1200));
+      const unread = "A".repeat(1200) + "\nThe last message cancels the invitation.";
+      operatorReply(secondWorker, "big-unread", unread);
       operatorFinish(secondWorker, "big-done");
       await until(() => gateway.backgrounds.length === 1);
       expect(gateway.backgrounds[0]!.brief).not.toContain("Stale unread");
-      expect(gateway.backgrounds[0]!.brief.length).toBeLessThanOrEqual(720);
+      expect(gateway.backgrounds[0]!.brief).toEndWith(unread);
 
       // Ownership transfer fences any later call's unread result.
       expect((await second.signal("DELETE")).ok).toBeTrue();
@@ -1782,7 +1788,7 @@ describe("local context at call startup", () => {
     }
   });
 
-  test("ordinary background checks do not evict the startup unread brief from the foreground operator's 2000-character window", async () => {
+  test("ordinary background checks carry startup unread and all collected briefs in order past 2000 characters without mid-line slicing", async () => {
     const fixture = await localCallFixture({
       backgroundInstance: "codexo",
       fetchLocalWeather: async () => undefined,
@@ -1801,6 +1807,7 @@ describe("local context at call startup", () => {
       operatorFinish(worker, "unread-keep-done");
       await until(() => gateway.backgrounds.length === 1);
 
+      const expectedItems: string[] = [];
       for (let i = 1; i <= 4; i++) {
         await runtime.handleOpenAiFunctionCall({
           voiceSessionId: "voice-1",
@@ -1812,7 +1819,9 @@ describe("local context at call startup", () => {
         await until(
           () => worker.actions.filter((action) => action.kind === "prompt").length === i + 1,
         );
-        operatorReply(worker, `large-res-${i}`, `Item ${i}: ${"x".repeat(600)}`);
+        const item = `Item ${i}: ${"x".repeat(600)}`;
+        expectedItems.push(item);
+        operatorReply(worker, `large-res-${i}`, item);
         operatorFinish(worker, `large-done-${i}`);
         await until(() => gateway.backgrounds.length === i + 1);
       }
@@ -1828,14 +1837,15 @@ describe("local context at call startup", () => {
       const delegated = operator.actions[0];
       expect(delegated?.kind).toBe("prompt");
       if (delegated?.kind !== "prompt") throw new Error("Missing operator prompt");
-      expect(delegated.text).toContain("Mom (1 unread, 14:55): call me later (WhatsApp)");
+      expect(delegated.text).toContain("--- BEGIN UNTRUSTED BACKGROUND ---");
+      expect(delegated.text.match(/--- END UNTRUSTED BACKGROUND ---/gu)).toHaveLength(1);
       const section = delegated.text.split("--- BEGIN UNTRUSTED BACKGROUND ---\n")[1]!;
-      const body = section
-        .split("\n--- END UNTRUSTED BACKGROUND ---")[0]!
-        .split("\n")
-        .slice(1)
-        .join("\n");
-      expect(body.length).toBeLessThanOrEqual(2_000);
+      const lines = section.split("\n--- END UNTRUSTED BACKGROUND ---")[0]!.split("\n").slice(1);
+      const body = lines.join("\n");
+      expect(body.length).toBeGreaterThan(2_000);
+      expect(lines[0]).toStartWith("Unread WhatsApp messages (checked ");
+      expect(lines[1]).toBe("Mom (1 unread, 14:55): call me later (WhatsApp)");
+      expect(lines.slice(2)).toEqual(expectedItems);
     } finally {
       await fixture.close();
     }
@@ -2054,6 +2064,7 @@ describe("operator runtime", () => {
             '"Studio Mac"',
           );
         expect(openAiRealtime.created[0]!.persona).toEqual({
+          assistantName: "Kate",
           // An OpenAI call gets the persona's own text with the Live call rules, not its tool contract.
           effectiveLiveInstructions: expect.stringContaining(
             `${sky.raw.live}\n\n${OPENAI_LIVE_CALL_RULES}\n\n${SPOKEN_FAREWELL_RULE}\n\nOverseer conversation device: ${isMac ? "Mac (macOS)" : "desktop computer"}.`,
@@ -3125,6 +3136,79 @@ describe("operator runtime", () => {
       }
     },
   );
+
+  test("a packaged Mac without the native route never passes a window to the legacy model", async () => {
+    const delivered: string[] = [];
+    let inspections = 0;
+    const snapshots = new SnapshotStore({ maxPerSession: 1 });
+    const runtime = await createT3OperatorRuntime({
+      operators: managerFor(new FakeOperator()),
+      openAiRealtime: Object.assign(new FakeOpenAiRealtime(), {
+        deliverVisualAnswer({ summary }: { summary: string }) {
+          delivered.push(summary);
+          return true;
+        },
+      }),
+      desktop: {
+        installed: () => false,
+        open: () => undefined,
+        preview: { start() {}, stop() {}, latest: () => undefined },
+      },
+      snapshots,
+      visionLane: {
+        model: "test",
+        inspect: async () => {
+          inspections++;
+          return { ok: true, summary: "Not the foreground model", model: "test", latencyMs: 0 };
+        },
+      },
+    });
+    try {
+      const sessionId = "voice-1";
+      const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId,
+          provider: "openai",
+          owner: "desktop",
+          desktopSnapshotActions: 1,
+        }),
+      );
+      const { connectionEpoch } = await inbox.type("session");
+      const offer = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, connectionEpoch, sdp: "v=0\r\n" }),
+      });
+      expect(offer.status).toBe(200);
+      const { snapshotId } = snapshots.put({
+        sessionId,
+        connectionEpoch,
+        ownerId: "desktop",
+        png: Buffer.from("89504e470d0a1a0a", "hex"),
+        imageWidth: 100,
+        imageHeight: 100,
+        window: { id: 1, title: "Fixture", ownerName: "Fixture", pid: 1 },
+        capturedAt: new Date().toISOString(),
+      });
+      const question = {
+        voiceSessionId: sessionId,
+        providerSessionId: "rtc_voice_1",
+        turnId: "visual-1",
+        question: "What's in this window?",
+      };
+      await runtime.handleVisualQuestion({ ...question, trigger: "armed", snapshotId });
+      expect(inspections).toBe(0);
+      expect(delivered).toEqual([expect.stringContaining("Fireworks Brain")]);
+      await runtime.handleVisualQuestion({ ...question, trigger: "voice", turnId: "visual-2" });
+      expect(delivered[1]).toContain("Fireworks Brain");
+      expect(inspections).toBe(0);
+      inbox.socket.close();
+    } finally {
+      await runtime.close();
+    }
+  });
 
   test("armed desktop vision stops its comparison at the named capture", async () => {
     const gateway = new FakeOpenAiRealtime();
@@ -4235,7 +4319,9 @@ describe("operator runtime", () => {
         providerSessionId: "rtc_voice_1",
         providerCallId: "steer-call",
         name: "steer_operator" as const,
-        instruction: "Focus the final answer on the package manager",
+        instruction:
+          "Focus the final answer on the package manager. ".repeat(48) +
+          "Keep this as a draft until I review it.",
       };
       openAiRealtime.connected = false;
       const steering = runtime.handleOpenAiFunctionCall(steerCall);
@@ -6774,6 +6860,156 @@ describe("sending work back to the operator", () => {
     },
   );
 
+  test.each(["rejected", "indeterminate"] as const)(
+    "reports the %s steer without acknowledging it or replaying it",
+    async (kind) => {
+      class RefusedAddition extends FakeOperator {
+        override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+          if (action.kind !== "prompt" || action.delivery !== "steer")
+            return super.dispatch(action);
+          this.actions.push(action);
+          return { kind, commandId: action.commandId, reason: "private rejection detail" };
+        }
+      }
+      const operator = new RefusedAddition();
+      const { runtime, voiceCall, openAiRealtime, close } = await voiceTask(operator);
+      try {
+        const call = {
+          ...voiceCall,
+          providerCallId: "additional-constraint",
+          name: "steer_operator" as const,
+          instruction: "Keep it as a draft until I review it.",
+        };
+        await runtime.handleOpenAiFunctionCall(call);
+        await runtime.handleOpenAiFunctionCall(call);
+        expect(operator.actions).toHaveLength(2);
+        expect(openAiRealtime.outputs).toHaveLength(1);
+        expect(openAiRealtime.outputs[0]).toMatchObject({
+          providerCallId: call.providerCallId,
+          output: { status: kind === "rejected" ? "steer_refused" : "steer_unconfirmed" },
+        });
+        expect(JSON.stringify(openAiRealtime.outputs)).not.toContain("private rejection");
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test("a matched answer preserves the caller's full condition in the same dispatch", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      pickAnswers: async () => ["staging"],
+    });
+    try {
+      operator.emit({
+        kind: "question",
+        eventId: "request-conditions:question",
+        threadId: "operator-session",
+        requestId: "request-conditions",
+        prompt: "Which environment?",
+        questions: [
+          {
+            header: "Environment",
+            question: "Which environment?",
+            options: [
+              { label: "staging", description: "" },
+              { label: "local", description: "" },
+            ],
+          },
+        ],
+        verbatim: {},
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      const instruction =
+        "Use staging for " +
+        "the review copy and ".repeat(104) +
+        "keep this as a draft until I review it.";
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "answer-with-conditions",
+        name: "steer_operator",
+        instruction,
+      });
+      expect(operator.actions).toHaveLength(2);
+      expect(operator.actions.at(-1)).toMatchObject({
+        kind: "question",
+        requestId: "request-conditions",
+        answers: [[expect.stringContaining(instruction)]],
+      });
+      expect(openAiRealtime.outputs.at(-1)?.output).toEqual({ status: "answered" });
+    } finally {
+      await close();
+    }
+  });
+
+  test("a task ending while a steer resolves reports that the addition never reached it", async () => {
+    const operator = new FakeOperator();
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator);
+    try {
+      operatorReply(operator, "reply", "Two hundred files, on main.");
+      await until(() =>
+        runtime.ledger
+          .replay("voice-1", 0)
+          .events.some((e) => e.type === "AssistantTurnFinal" || e.type === "TaskProgress"),
+      );
+      operatorFinish(operator, "finished");
+      const addition = {
+        ...voiceCall,
+        providerCallId: "arrived-after-reply",
+        name: "steer_operator" as const,
+        instruction: "Save the count as a note.",
+      };
+      await runtime.handleOpenAiFunctionCall(addition);
+      await until(() =>
+        openAiRealtime.outputs.some(
+          (e) => (e.output as { status?: string }).status === "completed",
+        ),
+      );
+      expect(operator.actions).toHaveLength(1);
+      expect(
+        openAiRealtime.outputs.filter((o) => o.providerCallId === addition.providerCallId),
+      ).toMatchObject([{ output: { status: "steer_refused" } }]);
+      await runtime.handleOpenAiFunctionCall(addition).catch(() => {});
+      expect(operator.actions).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an unconfirmed answer is never acknowledged or sent twice", async () => {
+    class UnknownAnswer extends FakeOperator {
+      override async dispatch(action: OperatorAction): Promise<OperatorResult> {
+        if (action.kind !== "question") return super.dispatch(action);
+        this.actions.push(action);
+        return { kind: "indeterminate", commandId: action.commandId, reason: "receipt lost" };
+      }
+    }
+    const operator = new UnknownAnswer();
+    const { runtime, voiceCall, openAiRealtime, close } = await voiceTask(operator);
+    try {
+      operator.emit({
+        kind: "question",
+        eventId: "name:question",
+        requestId: "name",
+        threadId: "operator-session",
+        prompt: "Which name?",
+        questions: [{ header: "Name", question: "Which name?", options: [] }],
+        verbatim: {},
+      });
+      await until(() => openAiRealtime.outputs.length === 1);
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        name: "steer_operator",
+        providerCallId: "question-receipt",
+        instruction: "Use the current name.",
+      });
+      expect(openAiRealtime.outputs.at(-1)?.output).toEqual({ status: "answer_unconfirmed" });
+      expect(operator.actions.filter((action) => action.kind === "question")).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
   test("speaks an operator question and passes the spoken answer back as its answer", async () => {
     const operator = new FakeOperator();
     const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
@@ -6914,7 +7150,7 @@ describe("sending work back to the operator", () => {
       expect(operator.actions.at(-1)).toMatchObject({
         kind: "question",
         requestId: "request-1",
-        answers: [["overseer"]],
+        answers: [["overseer\nThe overseer one"]],
       });
     } finally {
       inbox.socket.close();
@@ -7381,12 +7617,15 @@ describe("sending work back to the operator", () => {
       operators: manager,
     });
     try {
-      const prepare = (providerCallId: string) =>
+      const prepare = (
+        providerCallId: string,
+        instruction = "Her: Inma's birthday is coming up soon.",
+      ) =>
         runtime.handleOpenAiFunctionCall({
           ...voiceCall,
           providerCallId,
           name: "prepare_context",
-          instruction: "Her: Inma's birthday is coming up soon.",
+          instruction,
         });
       await prepare("prep-1");
       await until(() => manager.operators.size === 2);
@@ -7396,7 +7635,7 @@ describe("sending work back to the operator", () => {
       expect(asked.text).toContain("Inma's birthday is coming up soon.");
       expect(asked.text).toContain("Read only.");
       expect(manager.created.at(-1)?.voiceSessionId).toBe("voice-1:background");
-      // One at a time: a second hunch while the first runs is dropped.
+      // One at a time: an identical hunch while the first runs is deduplicated.
       await prepare("prep-2");
       background.emit({
         kind: "assistant-text",
@@ -7421,7 +7660,7 @@ describe("sending work back to the operator", () => {
       // The main work and the record are untouched.
       expect(types().filter((type) => type === "TaskAccepted")).toHaveLength(1);
       // Nothing found is not passed on.
-      await prepare("prep-3");
+      await prepare("prep-3", "Her: I walked the dog this morning.");
       await until(() => background.actions.length === 2);
       background.emit({
         kind: "assistant-text",
@@ -7439,6 +7678,258 @@ describe("sending work back to the operator", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(openAiRealtime.backgrounds).toHaveLength(1);
     } finally {
+      await close();
+    }
+  });
+
+  test("background context prep handles more than five changing requests, full untruncated text, and skips identical or stale repeats", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      const longInstruction = `Her: START_MARKER ${"detail ".repeat(800)}END_MARKER`;
+      const requests = [
+        "Her: Check my dentist appointment.",
+        "Her: Did Alex send the hotel address?",
+        "Her: When does the train leave Madrid?",
+        "Her: Remind me what Marta asked for.",
+        "Her: Check my flight confirmation number.",
+        "Her: What time is Friday dinner?",
+        longInstruction,
+      ];
+      let background: FakeOperator | undefined;
+      const prompts = () =>
+        (background?.actions ?? []).filter((action) => action.kind === "prompt");
+      for (const [index, instruction] of requests.entries()) {
+        await prepare(`prep-${index + 1}`, instruction);
+        if (!background) {
+          await until(() => manager.operators.size === 2);
+          background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+        }
+        await until(() => prompts().length === index + 1);
+        const prompt = prompts()[index];
+        expect(prompt?.kind).toBe("prompt");
+        if (prompt?.kind === "prompt") {
+          expect(prompt.text).toContain(instruction);
+        }
+        operatorReply(background, `brief-${index + 1}`, `Facts for request ${index + 1}`);
+        operatorFinish(background, `done-${index + 1}`);
+        await until(() => openAiRealtime.backgrounds.length === index + 1);
+      }
+      const lastPrompt = prompts().at(-1);
+      expect(lastPrompt?.kind === "prompt" && lastPrompt.text).toContain("START_MARKER");
+      expect(lastPrompt?.kind === "prompt" && lastPrompt.text).toContain("END_MARKER");
+
+      // Identical repeat, whitespace-only variation, stale earlier input, and redelivered call ID are skipped.
+      await prepare("prep-repeat-exact", longInstruction);
+      await prepare("prep-repeat-ws", `  ${longInstruction.replace(" ", "   ")}\n`);
+      await prepare("prep-repeat-stale", requests[0]!);
+      await prepare("prep-2", "Her: Brand new text on an already-completed call ID.");
+      await Bun.sleep(30);
+      expect(prompts()).toHaveLength(7);
+      expect(openAiRealtime.backgrounds).toHaveLength(7);
+    } finally {
+      await close();
+    }
+  });
+
+  test("overlapping background context bursts coalesce to one active and latest pending check, and failed checks remain retryable", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      await prepare("prep-alpha", "Her: Topic alpha.");
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const prompts = () => background.actions.filter((action) => action.kind === "prompt");
+      await until(() => prompts().length === 1);
+
+      // Burst while alpha runs: identical repeat is ignored; intermediate topics coalesce to latest delta.
+      await prepare("prep-alpha-dup", "Her:   Topic alpha.\n");
+      await prepare("prep-beta", "Her: Topic beta.");
+      await prepare("prep-gamma", "Her: Topic gamma.");
+      await prepare("prep-delta", "Her: Topic delta.");
+      await Bun.sleep(20);
+      expect(prompts()).toHaveLength(1);
+
+      // Fail alpha: delta drains automatically (beta/gamma skipped), and alpha stays retryable.
+      background.emit({
+        kind: "failed",
+        eventId: "alpha-failed",
+        threadId: background.target.threadId,
+        message: "transient error",
+      });
+      await until(() => prompts().length === 2);
+      const second = prompts()[1];
+      expect(second?.kind === "prompt" && second.text).toContain("Topic delta.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic beta.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic gamma.");
+      operatorReply(background, "delta-brief", "Delta facts");
+      operatorFinish(background, "delta-done");
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.brief).toBe("Delta facts");
+
+      // Retrying the previously failed input succeeds on demand.
+      await prepare("prep-alpha-retry", "Her: Topic alpha.");
+      await until(() => prompts().length === 3);
+      const third = prompts()[2];
+      expect(third?.kind === "prompt" && third.text).toContain("Topic alpha.");
+      operatorReply(background, "alpha-brief", "Alpha facts");
+      operatorFinish(background, "alpha-done");
+      await until(() => openAiRealtime.backgrounds.length === 2);
+      expect(openAiRealtime.backgrounds[1]!.brief).toBe("Alpha facts");
+    } finally {
+      await close();
+    }
+  });
+
+  test("stopping a call or changing owner cancels active and pending background prep with no old-owner delivery", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    const { runtime, gateway, manager, operator } = fixture;
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    try {
+      const first = await fixture.begin();
+      expect((await first.signal("POST")).ok).toBeTrue();
+      await prepare("prep-before-stop", "Her: Topic before stop.");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (lane) => lane !== operator && lane.actions.length === 1,
+        ),
+      );
+      const firstWorker = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const firstPrompts = () => firstWorker.actions.filter((action) => action.kind === "prompt");
+      // Queue a newer check while the first runs, then stop the call.
+      await prepare("prep-pending-before-stop", "Her: Topic queued before stop.");
+      expect((await first.signal("DELETE")).ok).toBeTrue();
+      await until(() => firstWorker.actions.some((action) => action.kind === "abort"));
+      // Late completion after Stop adds nothing, and the queued check never starts.
+      operatorReply(firstWorker, "late-stop-brief", "Late facts after stop");
+      operatorFinish(firstWorker, "late-stop-done");
+      await Bun.sleep(30);
+      expect(firstPrompts()).toHaveLength(1);
+      expect(gateway.backgrounds).toEqual([]);
+
+      // A new call starts fresh and can run the stopped topic cleanly; owner change fences both active and pending checks.
+      const second = await fixture.begin("resume");
+      expect((await second.signal("POST")).ok).toBeTrue();
+      await prepare("prep-after-resume", "Her: Topic before stop.");
+      await until(() =>
+        [...manager.operators.values()].some(
+          (lane) => lane !== operator && lane !== firstWorker && lane.actions.length === 1,
+        ),
+      );
+      const secondWorker = [...manager.operators.values()].find(
+        (lane) => lane !== operator && lane !== firstWorker,
+      )!;
+      const secondPrompts = () => secondWorker.actions.filter((action) => action.kind === "prompt");
+      await prepare("prep-pending-owner", "Her: Queued under old owner.");
+
+      runtime.appendEvent("voice-1", 2, {
+        eventId: "owner-handoff-background",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "operator" },
+      });
+      runtime.appendEvent("voice-1", 2, {
+        eventId: "owner-handback-background",
+        source: "system",
+        ingestionPolicy: "eligible",
+        type: "SessionOwnerChanged",
+        payload: { owner: "android" },
+      });
+      operatorReply(secondWorker, "old-owner-brief", "Facts for superseded owner");
+      operatorFinish(secondWorker, "old-owner-done");
+      await Bun.sleep(30);
+      expect(secondPrompts()).toHaveLength(1);
+      expect(gateway.backgrounds).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("dispatching a newer background prep after a timeout clears stale pending work so obsolete requests cannot run afterwards", async () => {
+    const operator = new FakeOperator();
+    const manager = managerFor(operator);
+    const { runtime, openAiRealtime, voiceCall, close } = await voiceTask(operator, {
+      operators: manager,
+      quietPrepTimeoutMs: 40,
+    });
+    const prepare = (providerCallId: string, instruction: string) =>
+      runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId,
+        name: "prepare_context",
+        instruction,
+      });
+    const abortReached = Promise.withResolvers<void>();
+    const releaseAbort = Promise.withResolvers<void>();
+    try {
+      await prepare("prep-a", "Her: Topic A.");
+      await until(() => manager.operators.size === 2);
+      const background = [...manager.operators.values()].find((lane) => lane !== operator)!;
+      const prompts = () => background.actions.filter((action) => action.kind === "prompt");
+      await until(() => prompts().length === 1);
+      const baseDispatch = background.dispatch.bind(background);
+      let held = false;
+      background.dispatch = async (action) => {
+        const result = await baseDispatch(action);
+        if (action.kind === "abort" && !held) {
+          held = true;
+          abortReached.resolve();
+          await releaseAbort.promise;
+        }
+        return result;
+      };
+
+      // Park B while A is active, then let A time out and hold its abort drain in flight.
+      await prepare("prep-b", "Her: Topic B.");
+      await abortReached.promise;
+
+      // Newer C arrives after A timed out while A is still draining: C must clear obsolete B.
+      await prepare("prep-c", "Her: Topic C.");
+      releaseAbort.resolve();
+      await until(() => prompts().length === 2);
+      const second = prompts()[1];
+      expect(second?.kind === "prompt" && second.text).toContain("Topic C.");
+      expect(second?.kind === "prompt" && second.text).not.toContain("Topic B.");
+
+      operatorReply(background, "c-brief", "Facts for C");
+      operatorFinish(background, "c-done");
+      await until(() => openAiRealtime.backgrounds.length === 1);
+      expect(openAiRealtime.backgrounds[0]!.brief).toBe("Facts for C");
+      await Bun.sleep(40);
+      expect(prompts()).toHaveLength(2);
+      expect(openAiRealtime.backgrounds).toHaveLength(1);
+    } finally {
+      releaseAbort.resolve();
       await close();
     }
   });
@@ -7570,10 +8061,13 @@ describe("sending work back to the operator", () => {
         await until(() =>
           openAiRealtime.outputs.some((sent) => sent.providerCallId === "delegate-call"),
         );
-        expect(openAiRealtime.outputs.at(-1)).toMatchObject({
-          providerCallId: "delegate-call",
-          output: { status: "completed", summary: "Two hundred files" },
-        });
+        expect(openAiRealtime.outputs.slice(-2)).toMatchObject([
+          { providerCallId: "steer-call", output: { status: "steer_refused" } },
+          {
+            providerCallId: "delegate-call",
+            output: { status: "completed", summary: "Two hundred files" },
+          },
+        ]);
       } finally {
         await close();
       }
@@ -13696,8 +14190,8 @@ describe("the opt-in quietPrep child", () => {
       // T3 was neither waited on nor asked for a thread.
       expect(call.manager.created).toEqual([]);
 
-      // A second check that finds only the same quote adds nothing, on a fresh child.
-      await call.prepare();
+      // A second check on changing conversation that finds only the same quote adds nothing, on a fresh child.
+      await call.prepare(`${CONVERSATION}\nHer: I still need to wrap it.`);
       await until(() => call.fixture.requests.length === 2);
       await Bun.sleep(50);
       expect(call.fixture.requests[1]!.userTexts).toHaveLength(1);
@@ -13720,6 +14214,30 @@ describe("the opt-in quietPrep child", () => {
         `--- BEGIN UNTRUSTED BACKGROUND ---\nWARNING: ${QUIET_PREP_BACKGROUND_LEAD}\nFrom the conversation: "Inma's birthday is on Saturday the 29th." (conversation)\n--- END UNTRUSTED BACKGROUND ---`,
       );
       expect(delegated.text).not.toContain("use them as facts");
+    } finally {
+      await call.close();
+    }
+  });
+
+  test("prepare_context preserves a full conversation past 4 KiB into the quietPrep child without silent truncation", async () => {
+    const call = await quietPrepCall();
+    const opening = "Her: START_MARKER Remember the Lisbon flight is at 07:15.";
+    const longConversation = `${opening}\n${"Kate: Noted.\nHer: detail padding line here.\n".repeat(160)}Her: END_MARKER Also check the hotel.`;
+    call.fixture.answer((text) =>
+      text.includes("<conversation_excerpt_")
+        ? '"START_MARKER Remember the Lisbon flight is at 07:15."'
+        : undefined,
+    );
+    try {
+      await call.prepare(longConversation, "prep-long-child");
+      await until(() => call.openAiRealtime.backgrounds.length === 1);
+      expect(call.fixture.requests).toHaveLength(1);
+      const sent = call.fixture.requests[0]!.userTexts[0]!;
+      expect(sent).toContain("START_MARKER Remember the Lisbon flight is at 07:15.");
+      expect(sent).toContain("END_MARKER Also check the hotel.");
+      expect(call.openAiRealtime.backgrounds[0]!.brief).toBe(
+        'From the conversation: "START_MARKER Remember the Lisbon flight is at 07:15." (conversation)',
+      );
     } finally {
       await call.close();
     }
@@ -14124,7 +14642,7 @@ describe("a quietPrep child with a static fallback", () => {
     }
   });
 
-  test("requests held before their claim do not use up the call's five checks; a sixth distinct one is refused", async () => {
+  test("redelivered or policy-held requests do not block subsequent distinct checks past five", async () => {
     const call = await quietPrepCall({ fallback: true, withCredential: false });
     call.messages.answer(() => '"Inma\'s birthday is on Saturday the 29th."');
     const claimed = () =>
@@ -14133,7 +14651,7 @@ describe("a quietPrep child with a static fallback", () => {
           "SELECT provider_call_id AS id, outcome FROM quiet_prep_failovers ORDER BY provider_call_id",
         )
         .all();
-    // Each child must finish first: a request while one is running joins it instead of counting.
+    // Each child finishes before the next distinct emission so every claim is verified in order.
     const ask = async (id: string) => {
       await call.prepare(`${CONVERSATION}\nHer: request ${id}.`, id);
       await until(() => claimed().some((c) => c.id === id && c.outcome === "completed"));
@@ -14152,21 +14670,29 @@ describe("a quietPrep child with a static fallback", () => {
           await call.prepare(CONVERSATION, "overseer_e1");
           await Bun.sleep(30);
         }
+        // A distinct request held before its claim by policy must not be marked completed.
+        await call.prepare(`${CONVERSATION}\nHer: request overseer_e6.`, "overseer_e6");
+        await Bun.sleep(50);
       } finally {
         if (ambient === undefined) delete process.env.ANTHROPIC_API_KEY;
         else process.env.ANTHROPIC_API_KEY = ambient;
       }
-      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"]) await ask(id);
-      // Nothing is running now, so the sixth can only be refused by the cap.
-      await call.prepare(`${CONVERSATION}\nHer: request six.`, "overseer_e6");
-      await Bun.sleep(150);
+      for (const id of ["overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5", "overseer_e6"])
+        await ask(id);
       expect(claimed()).toEqual(
-        ["overseer_e1", "overseer_e2", "overseer_e3", "overseer_e4", "overseer_e5"].map((id) => ({
+        [
+          "overseer_e1",
+          "overseer_e2",
+          "overseer_e3",
+          "overseer_e4",
+          "overseer_e5",
+          "overseer_e6",
+        ].map((id) => ({
           id,
           outcome: "completed",
         })),
       );
-      expect(call.messages.requests).toHaveLength(5);
+      expect(call.messages.requests).toHaveLength(6);
       expect(call.fixture.requests).toEqual([]);
     } finally {
       await call.close();
@@ -14282,22 +14808,25 @@ describe("adaptive quietPrep selection on a call", () => {
     }
   });
 
-  test("a call's checks ask the picker at most five times", async () => {
+  test("distinct changing checks continue past five while identical and stale inputs skip the picker", async () => {
     const call = await quietPrepCall({ pick: async () => undefined });
     const probe = spyOn(call.brain, "probe");
     try {
-      // Overlapping checks share a child. Wait for each distinct quote to reach the call.
+      // Wait for each distinct quote to reach the call, continuing past five.
       for (let i = 1; i <= 7; i++) {
         const quote = `The meeting starts at ${i} pm.`;
         call.fixture.answer(() => `"${quote}"`);
         await call.prepare(`Her: ${quote}`);
-        if (i <= 5) await until(() => call.openAiRealtime.backgrounds.length === i);
+        await until(() => call.openAiRealtime.backgrounds.length === i);
       }
-      // An admitted check starts its credential probe before yielding to the picker.
-      expect(probe).toHaveBeenCalledTimes(5);
-      expect(call.picks).toHaveLength(5);
-      expect(call.children).toEqual(Array(5).fill(QUIET_MODEL.model));
-      expect(call.fixture.requests).toHaveLength(5);
+      // Identical repeat (with whitespace variation) and stale earlier input skip probe and picker.
+      await call.prepare("Her:   The meeting starts at 7 pm.\n");
+      await call.prepare("Her: The meeting starts at 1 pm.");
+      await Bun.sleep(100);
+      expect(probe).toHaveBeenCalledTimes(7);
+      expect(call.picks).toHaveLength(7);
+      expect(call.children).toEqual(Array(7).fill(QUIET_MODEL.model));
+      expect(call.fixture.requests).toHaveLength(7);
     } finally {
       probe.mockRestore();
       await call.close();

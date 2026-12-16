@@ -176,30 +176,28 @@ test("a correct final zero cannot hide a prior answer or a wait cue", () => {
   expect(scoreAudio(blocks, 1600, 0, () => "0").outcome).toBe("unverified");
 });
 
-test("an inherited memory setting blocks even a disposable trial before sign-in", () => {
-  for (const name of [
-    "HINDSIGHT_TEST",
-    "OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN",
-    "OVERSEER_HINDSIGHT_DEV_BASE_URL",
-    "OVERSEER_HINDSIGHT_MCP_URL",
-    "COLLECTIVE_TOKEN",
-    "T3_CAPTURE_SOURCE",
-  ]) {
-    const result = Bun.spawnSync(
-      [process.execPath, "--no-env-file", join(import.meta.dir, "comparison.ts"), "--live", "text"],
-      {
-        env: {
-          HOME: "/nonexistent",
-          OVERSEER_FIREWORKS_KEY_FILE: "unused",
-          [name]: "synthetic-marker",
-        },
-        stdout: "pipe",
-        stderr: "pipe",
+test.each([
+  "HINDSIGHT_TEST",
+  "OVERSEER_HINDSIGHT_PRODUCTION_COMPANION_TOKEN",
+  "OVERSEER_HINDSIGHT_DEV_BASE_URL",
+  "OVERSEER_HINDSIGHT_MCP_URL",
+  "COLLECTIVE_TOKEN",
+  "T3_CAPTURE_SOURCE",
+])("an inherited %s blocks even a disposable trial before sign-in", (name) => {
+  const result = Bun.spawnSync(
+    [process.execPath, "--no-env-file", join(import.meta.dir, "comparison.ts"), "--live", "text"],
+    {
+      env: {
+        HOME: "/nonexistent",
+        OVERSEER_FIREWORKS_KEY_FILE: "unused",
+        [name]: "synthetic-marker",
       },
-    );
-    expect(result.exitCode).toBe(1);
-    expect(result.stdout.length).toBe(0);
-    expect(result.stderr.toString()).toContain("comparison-stock.ts");
-    expect(result.stderr.toString()).not.toContain("synthetic-marker");
-  }
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout.length).toBe(0);
+  expect(result.stderr.toString()).toContain("comparison-stock.ts");
+  expect(result.stderr.toString()).not.toContain("synthetic-marker");
 });

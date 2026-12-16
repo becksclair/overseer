@@ -83,7 +83,7 @@ async function writeIcon(appRoot: string): Promise<void> {
 }
 
 /** Compile overseerd and copy its shipped assets into an app bundle's Contents directory. */
-export async function buildBundledDaemon(contents: string): Promise<string> {
+export async function buildBundledDaemon(contents: string, desktopEval = false): Promise<string> {
   const executable = join(contents, "Helpers/overseerd");
   await mkdir(dirname(executable), { recursive: true });
   run([
@@ -94,6 +94,7 @@ export async function buildBundledDaemon(contents: string): Promise<string> {
     "--env=disable",
     "--no-compile-autoload-dotenv",
     "--no-compile-autoload-bunfig",
+    ...(desktopEval ? ["--feature", "DESKTOP_COMPARISON"] : []),
     "--outfile",
     executable,
     "apps/control/src/main.ts",
@@ -142,7 +143,12 @@ export async function verifyArchivedHelper(
   }
 }
 
-export async function buildMacApp(outputRoot: string, publishable = false): Promise<string> {
+export async function buildMacApp(
+  outputRoot: string,
+  publishable = false,
+  desktopEval = false,
+): Promise<string> {
+  if (desktopEval && publishable) throw new Error("A desktop evaluation build cannot be published");
   if (process.platform !== "darwin") throw new Error("Overseer.app can only be built on macOS");
   const updatesOrigin = publishable
     ? readReleaseConfig("OVERSEER_UPDATES_ORIGIN").OVERSEER_UPDATES_ORIGIN
@@ -195,7 +201,11 @@ export async function buildMacApp(outputRoot: string, publishable = false): Prom
   // Identity: rename the executable and set what macOS shows and asks permission for.
   const contents = join(appRoot, "Contents");
   const helpers = join(contents, "Helpers");
-  const daemon = await buildBundledDaemon(contents);
+  const daemon = await buildBundledDaemon(contents, desktopEval);
+  if (desktopEval)
+    await writeFile(join(contents, "Resources/overseerd/desktop-eval"), "synthetic-only\n", {
+      flag: "wx",
+    });
   await rename(
     join(payload, "dist", "Overseer Location.app"),
     join(helpers, "Overseer Location.app"),
@@ -263,5 +273,6 @@ if (import.meta.main) {
   await buildMacApp(
     resolve(projectRoot, output ?? "dist/mac"),
     process.argv.includes("--publishable"),
+    process.argv.includes("--desktop-eval"),
   );
 }

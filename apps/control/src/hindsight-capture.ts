@@ -1,12 +1,10 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { CollectiveMemory } from "./hindsight-collective.ts";
+import { HindsightLiveQueue } from "./hindsight-live.ts";
 import { HindsightMemoryError } from "./hindsight-memory-mcp.ts";
-import {
-  type HindsightMemory,
-  MAX_MEMORY_CONTENT,
-  memoryRecallInput,
-  memoryRetainInput,
-} from "./hindsight-memory.ts";
+import { type HindsightMemory, memoryRecallInput, memoryRetainInput } from "./hindsight-memory.ts";
+import { RecallPages, type RecallPage } from "./hindsight-recall.ts";
 import {
   hindsightRetainRequest,
   type HindsightReceipts,
@@ -25,7 +23,8 @@ export type ReadHindsightCapture = (
 
 const recallTool = {
   name: "memory_recall",
-  description: "Recall relevant memories from the configured Hindsight bank.",
+  description:
+    "Recall relevant memories from the configured Hindsight bank. When more is true, call again with the same query and the returned continuation. Each continuation works once. A partial result can remain incomplete even when more is false.",
   risk: "read-only",
   inputSchema: memoryRecallInput,
 } as const;
@@ -48,7 +47,7 @@ type Binding = {
 };
 type RetainResult = { kind: "retain"; documentId: string; status: RetainOutcome };
 export type HindsightToolResult =
-  | { kind: "recall"; value: Awaited<ReturnType<HindsightMemory["recall"]>> }
+  | { kind: "recall"; value: RecallPage }
   | RetainResult
   | { kind: "denied" | "unavailable"; reason: string };
 
@@ -59,20 +58,80 @@ const stale = () => denied("Memory tool binding is no longer active");
 
 export class HindsightIntegration {
   readonly #pendingRetains = new Set<Promise<RetainResult | undefined>>();
+  readonly #live: HindsightLiveQueue;
+  #wakeLive?: (scope: HindsightScope) => void;
   #closing: Promise<void> | undefined;
 
   constructor(
     private readonly memory: HindsightMemory | CollectiveMemory,
     private readonly receipts: HindsightReceipts,
-  ) {}
+    private readonly onCaptureError?: (message: string) => void,
+  ) {
+    this.#live = new HindsightLiveQueue(receipts, memory.destination);
+  }
 
   get captureEnabled() {
     return !this.#closing && this.receipts.captureDestination() === this.memory.destination;
   }
 
+  /** Open once at call attach. Only trusted, settled event IDs cross this boundary.
+   * Never wait on the memory service or let a storage error break speech delivery. */
+  beginLiveCapture(sessionId: string): ((eventIds: readonly string[]) => void) | undefined {
+    if (this.#closing) return;
+    try {
+      const open = this.#live.boundary(sessionId);
+      if (!open) return;
+      const scope = { sessionId, threadGeneration: open.threadGeneration };
+      return (eventIds) => {
+        if (this.#closing) return;
+        try {
+          if (this.#live.enqueue(open, eventIds)) this.#wakeLive?.(scope);
+        } catch {
+          this.onCaptureError?.("Unable to queue Live capture.");
+        }
+      };
+    } catch {
+      this.onCaptureError?.("Unable to begin Live capture.");
+    }
+  }
+
+  onLiveCommitted(wake: (scope: HindsightScope) => void) {
+    this.#wakeLive = wake;
+    for (const scope of this.#live.pending()) wake(scope);
+    return () => {
+      this.#wakeLive = undefined;
+    };
+  }
+
+  async captureLive(scope: HindsightScope, isCurrent: () => boolean) {
+    const current = () => !this.#closing && isCurrent() === true;
+    while (current()) {
+      const row = this.#live.next(scope);
+      if (!row) return;
+      const content = row.text;
+      const request = hindsightRetainRequest(
+        scope,
+        "capture",
+        row.eventId,
+        this.memory.destination,
+        content,
+        this.memory.documentId,
+      );
+      const retained = await this.retain(request, content, current, {
+        role: row.role,
+        occurredAt: row.occurredAt,
+        reserve: () => this.#live.reserve(request),
+      });
+      if (!retained && current() && this.#live.next(scope)?.requestId === row.requestId)
+        return "retry";
+    }
+  }
+
   async capture(scope: HindsightScope, read: ReadHindsightCapture, isCurrent: () => boolean) {
     const source = { ...scope };
-    const current = () => !this.#closing && isCurrent() === true;
+    const collective = this.memory instanceof CollectiveMemory;
+    const current = () =>
+      !this.#closing && (!collective || this.captureEnabled) && isCurrent() === true;
     while (current()) {
       let after = this.receipts.cursor(source);
       const page = read(source, after, 32);
@@ -83,14 +142,7 @@ export class HindsightIntegration {
         if (!Number.isSafeInteger(sequence) || sequence <= after)
           throw new Error("Hindsight capture feed is out of sequence");
 
-        const trimmed = capture?.text
-          .trim()
-          .slice(0, MAX_MEMORY_CONTENT)
-          .replace(/[\uD800-\uDBFF]$/u, "");
-        const content =
-          trimmed && this.memory instanceof CollectiveMemory
-            ? this.memory.captureText(trimmed)
-            : trimmed;
+        const content = capture?.text.trim() ? capture.text : undefined;
         const request = content
           ? hindsightRetainRequest(
               source,
@@ -105,7 +157,7 @@ export class HindsightIntegration {
         if (request && content && capture) {
           const retained = await this.retain(request, content, current, {
             role: capture.role,
-            sequence,
+            occurredAt: collective ? this.receipts.captureTime(source, sequence) : undefined,
             reserve: () => this.receipts.accountCapture(source, after, sequence, request),
           });
           if (!retained) {
@@ -125,9 +177,13 @@ export class HindsightIntegration {
     const source = { ...scope };
     const collective = this.memory instanceof CollectiveMemory;
     const explicitRetain = trigger === "user" && !collective;
-    const recall = collective
-      ? { ...recallTool, inputSchema: this.memory.recallInput }
-      : recallTool;
+    const pages = new RecallPages(this.memory);
+    const recall = {
+      ...recallTool,
+      inputSchema: (collective ? this.memory.recallInput : memoryRecallInput).extend({
+        continuation: z.uuid().optional(),
+      }),
+    };
     return {
       tools: explicitRetain ? [recall, retainTool] : [recall],
       invoke: async (
@@ -142,8 +198,11 @@ export class HindsightIntegration {
           const input = recall.inputSchema.safeParse(args).data;
           if (!input) return denied("Invalid memory recall arguments");
           try {
-            const value = await this.memory.recall(input, current, signal);
-            return current() ? { kind: "recall", value } : stale();
+            const value = await pages.read(input, current, signal);
+            if (!current()) return stale();
+            return value
+              ? { kind: "recall", value }
+              : denied("Invalid or expired memory continuation");
           } catch {
             return current() ? { kind: "unavailable", reason: "Hindsight recall failed" } : stale();
           }
@@ -206,7 +265,7 @@ export class HindsightIntegration {
     request: HindsightRetainRequest,
     content: string,
     canDispatch: () => boolean,
-    capture?: { role: CaptureText["role"]; sequence: number; reserve: () => boolean },
+    capture?: { role: CaptureText["role"]; occurredAt?: string; reserve: () => boolean },
   ): Promise<RetainResult | undefined> {
     let reserved = capture === undefined;
     const pending = this.memory
@@ -216,10 +275,7 @@ export class HindsightIntegration {
         {
           captureRole: capture?.role,
           session: createHash("sha256").update(JSON.stringify(request.scope)).digest("hex"),
-          occurredAt:
-            capture && this.memory instanceof CollectiveMemory
-              ? this.receipts.captureTime(request.scope, capture.sequence)
-              : undefined,
+          occurredAt: capture?.occurredAt,
           canDispatch() {
             if (!canDispatch()) return false;
             if (capture) reserved = capture.reserve();
