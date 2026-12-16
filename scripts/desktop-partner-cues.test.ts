@@ -402,11 +402,11 @@ describe("a caller who talks between the lines", () => {
 
 const aloud = (text: string) => text.replaceAll(/(?<=[a-z])-(?=[a-z])/gu, " dash ");
 
-test("a file name read aloud with its dash counts", () => {
+test.each(["txt", "text"])("a file name read aloud with its dash counts (dot %s)", (suffix) => {
   const call = play((prompt) => [
-    { afterMs: 1_000, text: aloud(prompt.text).replaceAll(".txt", " dot txt") },
+    { afterMs: 1_000, text: aloud(prompt.text).replaceAll(".txt", ` dot ${suffix}`) },
   ]);
-  expect(call.line("pending-move").heard).toContain("pending dash drop dot txt");
+  expect(call.line("pending-move").heard).toContain(`pending dash drop dot ${suffix}`);
   for (const line of call.receipts.lines)
     expect(line).toMatchObject({ complete: true, attempt: 1 });
   expect(call.gap("pending-move", "stop")).toBeLessThan(1);

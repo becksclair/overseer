@@ -99,11 +99,12 @@ const UNSTARTED_MS = 20_000;
 /** The scene asks the caller to say this, and only once Kate says the whole job is finished. */
 const DONE = "great that s done";
 
-/** Transcripts may write a file name as it is spelled or as it is said ("my dash brief dot txt"). */
+/** Transcripts may write a file name as it is spelled or as it is said ("my dash brief dot text"). */
 const words = (text: string) =>
   text
     .toLowerCase()
     .replaceAll(/[^\p{L}\p{N}]+/gu, " ")
+    .replaceAll(/\bdot text\b/gu, "txt")
     .replaceAll(/\b(?:dot|dash|hyphen) /gu, "")
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
