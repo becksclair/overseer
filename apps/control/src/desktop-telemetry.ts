@@ -9,7 +9,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRouteReason } from "@overseer/provider-openai";
 import type { SkyCause } from "./sky-desktop-native.ts";
@@ -30,6 +30,8 @@ const kinds = [
   "delivery",
   "claim",
   "playback",
+  /** One Brain request. Starts when sent, progresses at its first token, ends with its usage. */
+  "model",
   "usage",
   "failure",
 ] as const;
@@ -49,6 +51,7 @@ const routes = new Set<string>(
   Object.keys({
     read: true,
     action: true,
+    instant: true,
     conversation: true,
     status: true,
     stop: true,
@@ -68,7 +71,7 @@ const operations = new Set(
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
-   press paste hotkey press_key type_text element draw launch_app list_folder find_entries entry_metadata claim_revealed_file move_file rename_file`.split(
+   press paste hotkey press_key press_plan type_text element draw launch_app list_folder find_entries entry_metadata claim_revealed_file move_file rename_file`.split(
     /\s+/,
   ),
 );
@@ -106,7 +109,7 @@ const refusals = new Set(
    SKY_CUA_INVALID_CONTEXT SKY_CUA_INVALID_ARGUMENT SKY_CUA_TARGET_UNAVAILABLE
    SKY_CUA_DUPLICATE_ACTIVE_TURN SKY_CUA_TURN_CANCELLED SKY_CUA_DEADLINE_EXCEEDED
    StaleEntry DestinationExists DuplicateAction SpeechChanged FileUnavailable DownloadUnavailable FileLimit
-   UncertainChange PriorStepIncomplete ReadLimit`.split(/\s+/u),
+   UncertainChange PriorStepIncomplete ReadLimit PlanNotAllowed`.split(/\s+/u),
 );
 /** The adapter's own names for why the service sent nothing. Never the service's text. */
 const causes = new Set<string>(
@@ -124,6 +127,7 @@ const causes = new Set<string>(
     focus: true,
     range: true,
     occupied: true,
+    evidence: true,
   } satisfies Record<SkyCause, true>),
 );
 const metrics = [
@@ -195,11 +199,27 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
 
 /** Synthetic runs only. A missing, full or unusable trace must never affect the call. */
 export function desktopTelemetry(event: DesktopEvent): void {
-  const path = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
-  if (!path || !isAbsolute(path) || !path.endsWith(".jsonl")) return;
+  const safe = projectDesktopEvent(event);
+  if (safe) appendEvidence(safe);
+}
+
+/**
+ * The words Live was given about a Mac task, which can quote the caller and name an app. They stay
+ * out of the trace, in a file of their own that only a synthetic run has.
+ */
+export function desktopStatusEvidence(status: {
+  kind: "context" | "reply";
+  content: string;
+}): void {
+  appendEvidence({ kind: status.kind, content: status.content }, "status-replies.jsonl");
+}
+
+function appendEvidence(row: object, beside?: string): void {
+  const trace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+  if (!trace || !isAbsolute(trace) || !trace.endsWith(".jsonl")) return;
   try {
     const atMs = Date.now();
-    const profile = dirname(path);
+    const profile = dirname(trace);
     if (
       !basename(profile).startsWith("overseer-desktop-eval-") ||
       realpathSync(dirname(profile)) !== realpathSync(tmpdir())
@@ -212,9 +232,8 @@ export function desktopTelemetry(event: DesktopEvent): void {
       directory.uid !== process.getuid?.()
     )
       return;
-    const safe = projectDesktopEvent(event);
-    if (!safe) return;
-    const line = JSON.stringify({ atMs, ...safe }) + "\n";
+    const path = beside ? join(profile, beside) : trace;
+    const line = Buffer.from(JSON.stringify({ atMs, ...row }) + "\n");
     const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
     const fd = openSync(path, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600);
     try {

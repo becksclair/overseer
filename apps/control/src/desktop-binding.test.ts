@@ -143,6 +143,16 @@ test.each([
   expect(calls).toEqual([{ name: "desktop_list_windows", args: { app } }]);
   expect(events.at(-1)?.kind).toBe("completed");
   expect(rows.filter(({ kind }) => kind === "failure")).toEqual([]);
+  const turns = rows.filter(({ kind }) => kind === "model" || kind === "usage");
+  expect(turns.map(({ kind, status, attempt }) => [kind, status, attempt])).toEqual([
+    ["model", "start", 1],
+    ["model", "progress", 1],
+    ["usage", undefined, undefined],
+    ["model", "start", 2],
+    ["model", "progress", 2],
+    ["usage", undefined, undefined],
+  ]);
+  expect(new Set(turns.map(({ id }) => id)).size).toBe(1);
   expect(text).not.toContain("Finder");
 });
 
@@ -302,6 +312,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
     blocked: [] as ("drag" | "input" | undefined)[],
     progress: [] as string[],
     deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
+    places: [] as unknown[],
   };
   const binding = bindDesktop(
     { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
@@ -317,6 +328,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
       },
       stopped: (reason) => state.stopped.push(reason),
       blockedInput: (input) => state.blocked.push(input),
+      workingIn: (place) => state.places.push(place),
     },
   );
   function batch(steps: [string, object][]) {
@@ -723,6 +735,68 @@ test("a bad inspection cursor never lets a later sibling send input", async () =
   });
 });
 
+test.each([
+  ["a whole plan", { verified: [1, 2] }, false],
+  [
+    "a stopped plan",
+    {
+      verified: [1],
+      stopped: { step: 2, code: "SnapshotStale", reason: "Changed." },
+      notPressed: [2],
+    },
+    true,
+  ],
+])(
+  "%s decides whether a later sibling may act and what can be claimed",
+  async (_, plan, stopped) => {
+    const calls: string[] = [];
+    const p = proposalFixture(async (name) => {
+      calls.push(name);
+      p.state.latest = "after";
+      return {
+        kind: "action",
+        action: name as Action["action"],
+        completed: true,
+        effect: "changed",
+        ...(name === "desktop_press_plan" && { plan }),
+        observation: {
+          id: "after",
+          png: new Uint8Array([1]),
+          elements: [],
+          window: draft,
+          width: 1,
+          height: 1,
+          omitted: 0,
+          accessibility: "complete",
+        },
+      };
+    });
+    p.state.latest = "held";
+    const steps = [
+      { element: 1, expect: { title: "One" } },
+      { element: 2, expect: { title: "Two" } },
+    ];
+    const result = await Promise.all(
+      p.batch([
+        ["desktop_press_plan", { observation: "held", steps }],
+        ["desktop_launch_app", { bundle_id: "test.other" }],
+      ]),
+    );
+    expect(calls).toEqual(["desktop_press_plan", ...(stopped ? [] : ["desktop_launch_app"])]);
+
+    // Sent by itself, a plan that stopped halfway is no more finished.
+    const host = p.binding.desktop!;
+    p.state.latest = "held";
+    await Promise.all(p.batch([["desktop_press_plan", { observation: "held", steps }]]));
+    expect(host.canReport!("effect")).toBe(!stopped);
+    expect(host.canFinish!()).toBe(!stopped);
+    expect(host.canReport!("observed")).toBe(true);
+    expect((await inspectStep(result[1]))?.data).toMatchObject(
+      stopped ? { kind: "refused", code: "PriorStepIncomplete" } : { kind: "action" },
+    );
+  },
+);
+
 test("a page already in hand is invalid when the owner stops the task", async () => {
   const p = proposalFixture(async () => ({
     kind: "elements",
@@ -986,6 +1060,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   speak("Open the export settings");
   await Bun.sleep(30);
   expect(action).toBeDefined();
+  action!.onDesktopStep!("action");
   intent = "status";
   let elements = dialog.elements;
   let index = 0;
@@ -1014,19 +1089,20 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   });
   p.state.deliver = (summary, silent) =>
     gateway.deliverVisualAnswer({ ...action!, summary, partial: true, silent });
+  const spoken = () => sent.filter(({ type }) => type === "session.commentary.append");
   const step = async (name: string, visible: boolean, held = false, find?: string) => {
     askDuringRead = held;
-    const before = sent.length;
+    const before = spoken().length;
     elements = visible ? dialog.elements : [];
     const [frame] = await Promise.all(p.batch([[name, { x: index, find }]]));
     await inspectStep(frame);
     expect(await p.binding.desktop!.beforeSend()).toBe(true);
-    const count = held ? before : sent.length;
+    const count = held ? before : spoken().length;
     if (!held) speak("Any progress?");
     await Bun.sleep(30);
-    expect(sent).toHaveLength(count + 1);
-    const status = sent.at(-1)!.content;
-    expect(status).toContain(visible ? "A dialog is open." : "no verified progress");
+    expect(spoken()).toHaveLength(count + 1);
+    const status = spoken().at(-1)!.content;
+    expect(status).toContain(visible ? "A dialog is open." : "Nothing is verified yet");
     if (!visible) expect(status).not.toContain("A dialog is open.");
   };
   await step("desktop_click", true);
@@ -1042,6 +1118,36 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   await step("desktop_observe", true);
   expect(p.state.progress).toEqual([]);
   expect(JSON.stringify(sent)).not.toContain("private-label");
+});
+
+const excalidraw: SkyDesktop["invoke"] = async (name) => {
+  if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+  if (name === "desktop_press_key") return { kind: "cancelled" } as never;
+  return {
+    kind: "observation",
+    observation: {
+      id: "seen",
+      elements: [],
+      png: new Uint8Array([1]),
+      window: { pid: 7, window_id: 1, app: "Excalidraw", title: "private-title" },
+    } as never,
+  };
+};
+
+test("a step reports only the app it was seen working in, and a read-only look reports none", async () => {
+  const p = proposalFixture(excalidraw);
+  p.state.latest = "seen";
+  await Promise.all(p.batch([["desktop_list_windows", {}]]));
+  expect(p.state.places).toEqual([]);
+  await Promise.all(p.batch([["desktop_observe", {}]]));
+  expect(p.state.places).toEqual([{ app: "Excalidraw" }]);
+  await expect(Promise.all(p.batch([["desktop_press_key", { key: "s" }]]))).rejects.toThrow();
+  expect(p.state.places).toHaveLength(1);
+
+  const look = proposalFixture(excalidraw, true);
+  look.state.latest = "seen";
+  await Promise.all(look.batch([["desktop_observe", {}]]));
+  expect(look.state.places).toEqual([]);
 });
 
 test("a sibling observation cannot lend its freshness to an older pending status", async () => {

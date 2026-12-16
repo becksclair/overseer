@@ -39,7 +39,7 @@ import { createVisionLane } from "./vision-lane.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
-import { desktopTelemetry } from "./desktop-telemetry.ts";
+import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
@@ -423,7 +423,9 @@ async function startDaemon(
         | "handleOpenAiSidebandReconnected"
         | "handleVisualQuestion"
         | "desktopMode"
+        | "desktopWaiting"
         | "desktopSpeech"
+        | "allowDesktopPhrase"
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -457,6 +459,13 @@ async function startDaemon(
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
     onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
+    desktopWaiting: (sessionId) => voice?.desktopWaiting(sessionId),
+    onDesktopStatus: desktopStatusEvidence,
+    // Off unless OVERSEER_DESKTOP_PHRASES=1: runs a few exact spoken commands without the Brain.
+    allowDesktopPhrase:
+      process.env.OVERSEER_DESKTOP_PHRASES === "1"
+        ? (request) => voice?.allowDesktopPhrase(request) ?? false
+        : undefined,
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);

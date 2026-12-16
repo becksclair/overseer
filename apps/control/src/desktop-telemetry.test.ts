@@ -10,8 +10,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
+  desktopStatusEvidence,
   desktopTelemetry,
   desktopTraceLimit,
   projectDesktopEvent,
@@ -73,6 +74,25 @@ test("synthetic trace is opt-in, private and built from a closed vocabulary", ()
   });
 });
 
+test("the words of a status stay beside a synthetic trace, and nowhere without one", () => {
+  withProfile((path) => {
+    const words = join(dirname(path), "status-replies.jsonl");
+    const status = { kind: "reply", content: "Working in Notes on “private request”." } as const;
+    delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+    desktopStatusEvidence(status);
+    expect(existsSync(words)).toBeFalse();
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = path;
+    desktopTelemetry({ kind: "route", operation: "status" });
+    desktopStatusEvidence(status);
+    expect(readFileSync(path, "utf8")).not.toContain("private");
+    expect(JSON.parse(readFileSync(words, "utf8"))).toEqual({
+      atMs: expect.any(Number),
+      ...status,
+    });
+    expect(statSync(words).mode & 0o777).toBe(0o600);
+  });
+});
+
 test("rejects links, ordinary profiles and full files without interrupting the caller", () => {
   withProfile((path) => {
     const target = path + ".fixture";
@@ -113,6 +133,7 @@ test("routing evidence keeps only fixed decisions and hold transitions on the pr
     "ordinary",
     "read",
     "action",
+    "instant",
     "stop",
   ])
     expect(projectDesktopEvent({ kind: "route", operation }, true)).toEqual({
@@ -197,4 +218,17 @@ test("names a rejection stage only on a failure, also on replay", () => {
   }
   for (const operation of ["raw_arguments: private", "toString", "private"])
     expect(projectDesktopEvent({ kind: "failure", operation })).not.toHaveProperty("operation");
+});
+
+test("a model request keeps only its turn number and phase, including on replay", () => {
+  for (const status of ["start", "progress"] as const) {
+    const event: DesktopEvent = { kind: "model", status, attempt: 2 };
+    for (const replay of [false, true])
+      expect(
+        projectDesktopEvent(
+          { ...event, operation: "private", text: "private" } as DesktopEvent,
+          replay,
+        ),
+      ).toEqual(event);
+  }
 });

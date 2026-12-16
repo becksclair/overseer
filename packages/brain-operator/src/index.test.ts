@@ -3195,7 +3195,7 @@ describe("Fireworks foreground Brain", () => {
     const encoded = second.toString("base64");
     const state = { current: true, final: "The title now reads Done." };
     const isCurrent = () => state.current;
-    const desktop = {
+    const desktop: NonNullable<OperatorToolBinding["desktop"]> = {
       isCurrent,
       beforeSend: async () => {
         gates.push(fixture.requests.length);
@@ -3232,7 +3232,7 @@ describe("Fireworks foreground Brain", () => {
         return desktopObservation({ ...frames[calls.length - 1]!, isCurrent });
       },
     };
-    fixture.inspect((messages) => {
+    const answer = (messages: unknown[]) => {
       const index = wire.length;
       const body = JSON.stringify(messages);
       wire.push(body);
@@ -3277,7 +3277,8 @@ describe("Fireworks foreground Brain", () => {
       return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
         headers: { "content-type": "text/event-stream" },
       });
-    });
+    };
+    fixture.inspect(answer);
     const run = async () => {
       const events = await subscribe(operator);
       expect((await operator.dispatch(prompt, { tools })).kind).toBe("accepted");
@@ -3287,6 +3288,7 @@ describe("Fireworks foreground Brain", () => {
       ...harness,
       tools,
       desktop,
+      answer,
       calls,
       wire,
       usage,
@@ -3341,6 +3343,121 @@ describe("Fireworks foreground Brain", () => {
     }
     expect(rejections).toEqual([]);
     expect(called).toEqual(Array(4).fill("desktop_list_windows"));
+  });
+
+  test("desktop reports each model request as sent, then its first token, then its usage", async () => {
+    const { desktop, fixture, run } = await desktopSetup();
+    const seen: unknown[][] = [];
+    desktop.onModel = (event) => seen.push([event.phase, event.turn, fixture.requests.length]);
+    const onUsage = desktop.onUsage;
+    desktop.onUsage = (entry) => {
+      seen.push(["usage"]);
+      onUsage?.(entry);
+    };
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    expect(seen.map(([phase, turn]) => [phase, turn])).toEqual(
+      [1, 2, 3, 4].flatMap((turn) => [
+        ["sent", turn],
+        ["first_token", turn],
+        ["usage", undefined],
+      ]),
+    );
+    expect(JSON.stringify(seen)).not.toContain("private");
+  });
+
+  test("desktop reports no first token for a failed request and no send for a withheld one", async () => {
+    const refused = await desktopSetup();
+    const seen: string[] = [];
+    refused.desktop.onModel = (event) => seen.push(event.phase);
+    refused.fixture.inspect(() => new Response("private", { status: 429 }));
+    expect((await refused.run()).at(-1)?.kind).toBe("failed");
+    expect(seen).toEqual(["sent"]);
+
+    const held = await desktopSetup();
+    held.desktop.onModel = (event) => seen.push(event.phase);
+    held.desktop.beforeSend = async () => false;
+    expect((await held.run()).at(-1)?.kind).toBe("failed");
+    expect(held.fixture.requests).toHaveLength(0);
+    expect(seen).toEqual(["sent"]);
+  });
+
+  test("desktop resends a request refused as overloaded and runs each step once", async () => {
+    const { desktop, fixture, calls, gates, rejections, run, answer } = await desktopSetup();
+    const seen: unknown[][] = [];
+    desktop.onModel = (event) => seen.push([event.phase, event.turn]);
+    const refused = new Set([1, 4, 5]);
+    fixture.inspect((messages) =>
+      refused.has(fixture.requests.length)
+        ? new Response("private overload", { status: 503 })
+        : answer(messages),
+    );
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(JSON.stringify(events)).not.toContain("private overload");
+    expect(calls.map((call) => (call as { name: string }).name)).toEqual([
+      "desktop_list_windows",
+      "desktop_observe",
+      "desktop_type_text",
+    ]);
+    expect(fixture.requests).toHaveLength(7);
+    // The speech hold is asked again before every resend.
+    expect(gates).toHaveLength(7);
+    expect(rejections).toEqual([]);
+    // A resend stays inside its step, so the step's timing includes the wait.
+    expect(seen).toEqual(
+      [1, 2, 3, 4].flatMap((turn) => [
+        ["sent", turn],
+        ["first_token", turn],
+      ]),
+    );
+  });
+
+  test("desktop gives up after two resends and never runs a step from a refused request", async () => {
+    const { fixture, calls, rejections, run } = await desktopSetup();
+    fixture.inspect(() => new Response("private overload", { status: 503 }));
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify(events)).not.toContain("private overload");
+    expect(fixture.requests).toHaveLength(3);
+    expect(calls).toHaveLength(0);
+    expect(rejections).toEqual([["transport"]]);
+  });
+
+  test.each(["stop", "lost grant", "hold"])(
+    "desktop does not resend an overloaded request after %s",
+    async (kind) => {
+      const { desktop, operator, state, fixture, calls, run } = await desktopSetup();
+      fixture.inspect(() => {
+        if (kind === "lost grant") state.current = false;
+        if (kind === "hold") desktop.beforeSend = async () => false;
+        if (kind === "stop")
+          setTimeout(() => void operator.dispatch({ kind: "abort", commandId: "stop" }), 20);
+        return new Response("overloaded", { status: 503 });
+      });
+      expect((await run()).at(-1)?.kind).toBe(kind === "stop" ? "cancelled" : "failed");
+      // Longer than the first wait, so a resend that slipped through would show up.
+      await Bun.sleep(400);
+      expect(fixture.requests).toHaveLength(1);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  test("desktop does not resend once an answer has started", async () => {
+    const { fixture, calls, run } = await desktopSetup();
+    const chunk = {
+      model: servedModel,
+      choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }],
+    };
+    const error = { error: { type: "Service Overloaded", code: 503 } };
+    fixture.inspect(
+      () =>
+        new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(error)}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(1);
+    expect(calls).toHaveLength(0);
   });
 
   test("desktop continues list, observe and action on the same Brain, each result once", async () => {
@@ -3447,7 +3564,7 @@ describe("Fireworks foreground Brain", () => {
     expect(codex.requests).toHaveLength(0);
   });
 
-  type Attempt = [string, Record<string, string | number>, Record<string, unknown>?];
+  type Attempt = [string, Record<string, string | number | object[]>, Record<string, unknown>?];
 
   async function prepareSequence(steps: Attempt[]) {
     const harness = await desktopSetup();
@@ -3457,7 +3574,8 @@ describe("Fireworks foreground Brain", () => {
     const schema = operatorModelSelectionSchema
       .pick({})
       .strict()
-      .extend(Object.fromEntries([...fields].map((field) => [field, scalar.optional()])));
+      .extend(Object.fromEntries([...fields].map((field) => [field, scalar.optional()])))
+      .extend({ steps: operatorModelSelectionSchema.pick({}).loose().array().optional() });
     tools.tools = [...new Set(steps.map(([name]) => name))].map((name) => ({
       name: "desktop_" + name,
       description: name,
@@ -4137,6 +4255,67 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
       /buttonStillVisible|private-note|private-flag-value/u,
     );
+  });
+
+  test("desktop remembers which controls a plan pressed, and where it stopped", async () => {
+    const { observation } = observedView("Preview");
+    const labels = ["Plus", "private-handle", "Summary"];
+    const view = {
+      observation: {
+        ...observation,
+        elements: labels.map((label, id) => ({ id, role: "button", label, box: [id, 1, 9, 9] })),
+      },
+    };
+    const steps = labels.map((_, element) => ({ element, expect: { title: "private-title" } }));
+    const plan = {
+      verified: [1],
+      stopped: { step: 2, code: "SnapshotStale", reason: "private-why" },
+      notPressed: [2, 3],
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, view],
+      ["press_plan", { observation: "private-handle", steps }, { ...view, plan }],
+      ["press_key", { key: "Return" }, view],
+      ["observe", {}, view],
+    ]);
+    const row = history.at(-1)![1];
+    expect(row).toMatchObject({
+      input: "press_plan",
+      effect: "changed",
+      controls: ["Plus", null, "Summary"],
+      verifiedPresses: [1],
+      stoppedAtPress: 2,
+      notPressed: [2, 3],
+    });
+    expect(JSON.stringify(history)).not.toContain("private-");
+  });
+
+  test("desktop remembers which presses of a plan were verified, without their titles", async () => {
+    const view = observedView("Preview");
+    const steps = [{ element: 1, expect: { title: "private-titles" } }];
+    const { history } = await actionSequence([
+      [
+        "press_plan",
+        { steps },
+        {
+          ...view,
+          effect: "unknown",
+          completed: false,
+          plan: { verified: [1, "private-step"], uncertain: [2] },
+        },
+      ],
+      [
+        "press_plan",
+        { steps },
+        { ...view, effect: "changed", plan: { verified: [1], stopped: { reason: "private-why" } } },
+      ],
+      ["observe", {}, view],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "press_plan", effect: "unknown", verifiedPresses: [1], uncertainPresses: [2] },
+      { input: "press_plan", effect: "changed", verifiedPresses: [1] },
+    ]);
+    expect(JSON.stringify(history)).not.toContain("private-");
   });
 
   test("desktop retains all visible selected filenames in order, including safe long and source names", async () => {
@@ -5471,123 +5650,144 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
-  type RepairArgs = Record<string, string | number | { x: number; y: number }[]>;
-  const repairs: [string, string, RepairArgs, RepairArgs, ("distinct" | "deliberate" | "drag")?][] =
+  type RepairArgs = Record<string, string | number | Record<string, string | number>[]>;
+  type RepairMode = "distinct" | "deliberate" | "drag" | "plan";
+  const repairs: [string, string, RepairArgs, RepairArgs, RepairMode?][] = [
+    ["save", "press_key", { key: "Cmd+S" }, { key: "Command+S" }],
     [
-      ["save", "press_key", { key: "Cmd+S" }, { key: "Command+S" }],
-      [
-        "shift and repeats",
-        "press_key",
-        { key: "Shift+Cmd+S", times: 2 },
-        { key: "s+ShiftL+RIGHT_COMMAND+Super+Shift", times: 2 },
-      ],
-      [
-        "sided modifiers",
-        "press_key",
-        { key: "Ctrl+Fn+Opt+F12" },
-        { key: "F_12 + Alt + Control_R + Left Function", times: 1 },
-      ],
-      ["modifiers alone", "press_key", { key: "Ctrl+Cmd" }, { key: "META+control+Control" }],
-      ["plus", "press_key", { key: "Cmd++" }, { key: "Command+Plus" }],
-      ["punctuation", "press_key", { key: "Shift+;" }, { key: "Semi_colon+Shift_R" }],
-      ["hyphen", "press_key", { key: "-" }, { key: "Hyphen" }],
-      ["keypad", "press_key", { key: "KP_Add" }, { key: "NumPad-Plus" }],
-      ["keypad decimal", "press_key", { key: "Keypad_Decimal" }, { key: "KP." }],
-      [
-        "scroll",
-        "scroll",
-        { x: 5, y: 7, direction: "down" },
-        { x: 5, y: 7, direction: "down", notches: 3 },
-      ],
-      ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
-      [
-        "retargeted repeat intent",
-        "click",
-        { element: 4 },
-        { x: 52, y: 20, repeat_for: "verified_no_effect" },
-      ],
-      [
-        "click repeat intent",
-        "click",
-        { element: 4 },
-        { element: 4, repeat_for: "verified_no_effect" },
-      ],
-      [
-        "button activation intent",
-        "element",
-        { element: 1, operation: "activate" },
-        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
-      ],
-      [
-        "intentional activation",
-        "element",
-        { element: 1, operation: "activate" },
-        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
-        "deliberate",
-      ],
-      [
-        "ignored action",
-        "element",
-        { element: 3, operation: "focus" },
-        { element: 3, operation: "focus", action: "private-ignored" },
-      ],
-      [
-        "reordered points",
-        "draw",
-        {
-          points: [
-            { x: 1, y: 2 },
-            { x: 3, y: 4 },
-          ],
-        },
-        {
-          points: [
-            { y: 2, x: 1 },
-            { y: 4, x: 3 },
-          ],
-        },
-      ],
-      [
-        "single stroke",
-        "draw",
-        {
-          points: [
-            { x: 1, y: 2 },
-            { x: 3, y: 4 },
-          ],
-        },
-        { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
-        "drag",
-      ],
-      ["changed modifier", "press_key", { key: "Cmd+S" }, { key: "Shift+Command+S" }, "distinct"],
-      ["different keypad", "press_key", { key: "Enter" }, { key: "KP_Enter" }, "distinct"],
-      ["Unicode case", "press_key", { key: "É" }, { key: "é" }, "distinct"],
-      ["literal punctuation", "press_key", { key: "!" }, { key: "Shift+1" }, "distinct"],
-      [
-        "different action",
-        "element",
-        { element: 3, operation: "perform", action: "private-a" },
-        { element: 3, operation: "perform", action: "private-b" },
-        "distinct",
-      ],
-      ["explicit repeat", "press_key", { key: "Cmd+S" }, { key: "Command+S" }, "deliberate"],
-    ];
+      "shift and repeats",
+      "press_key",
+      { key: "Shift+Cmd+S", times: 2 },
+      { key: "s+ShiftL+RIGHT_COMMAND+Super+Shift", times: 2 },
+    ],
+    [
+      "sided modifiers",
+      "press_key",
+      { key: "Ctrl+Fn+Opt+F12" },
+      { key: "F_12 + Alt + Control_R + Left Function", times: 1 },
+    ],
+    ["modifiers alone", "press_key", { key: "Ctrl+Cmd" }, { key: "META+control+Control" }],
+    ["plus", "press_key", { key: "Cmd++" }, { key: "Command+Plus" }],
+    ["punctuation", "press_key", { key: "Shift+;" }, { key: "Semi_colon+Shift_R" }],
+    ["hyphen", "press_key", { key: "-" }, { key: "Hyphen" }],
+    ["keypad", "press_key", { key: "KP_Add" }, { key: "NumPad-Plus" }],
+    ["keypad decimal", "press_key", { key: "Keypad_Decimal" }, { key: "KP." }],
+    [
+      "scroll",
+      "scroll",
+      { x: 5, y: 7, direction: "down" },
+      { x: 5, y: 7, direction: "down", notches: 3 },
+    ],
+    ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
+    [
+      "retargeted repeat intent",
+      "click",
+      { element: 4 },
+      { x: 52, y: 20, repeat_for: "verified_no_effect" },
+    ],
+    [
+      "click repeat intent",
+      "click",
+      { element: 4 },
+      { element: 4, repeat_for: "verified_no_effect" },
+    ],
+    [
+      "button activation intent",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+    ],
+    [
+      "expected result",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", expect: "private-title" },
+    ],
+    [
+      "planned press",
+      "press_plan",
+      {
+        steps: [
+          { element: 2, expect: "private-a" },
+          { element: 1, expect: "private-b" },
+        ],
+      },
+      { element: 1, operation: "activate" },
+      "plan",
+    ],
+    [
+      "intentional activation",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+      "deliberate",
+    ],
+    [
+      "ignored action",
+      "element",
+      { element: 3, operation: "focus" },
+      { element: 3, operation: "focus", action: "private-ignored" },
+    ],
+    [
+      "reordered points",
+      "draw",
+      {
+        points: [
+          { x: 1, y: 2 },
+          { x: 3, y: 4 },
+        ],
+      },
+      {
+        points: [
+          { y: 2, x: 1 },
+          { y: 4, x: 3 },
+        ],
+      },
+    ],
+    [
+      "single stroke",
+      "draw",
+      {
+        points: [
+          { x: 1, y: 2 },
+          { x: 3, y: 4 },
+        ],
+      },
+      { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
+      "drag",
+    ],
+    ["changed modifier", "press_key", { key: "Cmd+S" }, { key: "Shift+Command+S" }, "distinct"],
+    ["different keypad", "press_key", { key: "Enter" }, { key: "KP_Enter" }, "distinct"],
+    ["Unicode case", "press_key", { key: "É" }, { key: "é" }, "distinct"],
+    ["literal punctuation", "press_key", { key: "!" }, { key: "Shift+1" }, "distinct"],
+    [
+      "different action",
+      "element",
+      { element: 3, operation: "perform", action: "private-a" },
+      { element: 3, operation: "perform", action: "private-b" },
+      "distinct",
+    ],
+    ["explicit repeat", "press_key", { key: "Cmd+S" }, { key: "Command+S" }, "deliberate"],
+  ];
   test.each(repairs)(
     "desktop repair checks native equivalence for %s",
     async (_, tool, before, after, mode = undefined) => {
       const { fixture, tools, run, transcripts, rejections } = await desktopSetup();
       const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
       const blank = operatorModelSelectionSchema.pick({}).strict();
-      const points = blank.extend({ x: scalar, y: scalar }).array();
+      const lists: Record<string, unknown> = {
+        points: blank.extend({ x: scalar, y: scalar }).array(),
+        steps: blank.extend({ element: scalar, expect: scalar }).array(),
+      };
       const fields = Object.keys({ ...before, ...after });
       const schema = blank.extend({
         observation: scalar,
         ...Object.fromEntries(
-          fields.map((field) => [field, (field === "points" ? points : scalar).optional()]),
+          fields.map((field) => [field, ((lists[field] as typeof scalar) ?? scalar).optional()]),
         ),
       });
       const first = "desktop_" + tool;
-      const second = mode === "drag" ? "desktop_drag" : first;
+      const second = mode === "drag" ? "desktop_drag" : mode === "plan" ? "desktop_element" : first;
       tools.tools = [...new Set([first, second])].map((name) => ({
         name,
         description: name,
@@ -7425,10 +7625,81 @@ describe("Fireworks foreground Brain", () => {
         [openDrafts, drafts("East.svg")],
       ],
     ],
+    [
+      "a folder path was typed between the name and its Save",
+      [
+        ...saveBoth.slice(0, 2),
+        [enterPath, typed("verified")],
+        saveBoth[2]!,
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
+    [
+      "a click and a home folder path came between the name and its Save",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        [enterName("~/Output"), typed("changed")],
+        saveBoth[2]!,
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
   ])("desktop keeps the credit for its Saves when %s", async (_, steps) => {
     const { note } = await finishRun(steps);
     expect(note(-1)).toContain("say that you saved");
   });
+
+  test.each<[string, [Proposal, unknown][]]>([
+    ["another name", [[enterName("Other"), typed("changed")]]],
+    [
+      "another name after a folder path",
+      [
+        [enterPath, typed("verified")],
+        [enterName("Other"), typed("changed")],
+      ],
+    ],
+    ["a path in the name field itself", [[enterPath, typedSave]]],
+    ["a path to another file", [[enterName("/private/Output/Other.svg"), typed("verified")]]],
+  ])("desktop withholds the credit for a name replaced by %s", async (_, replacement) => {
+    // The unreported click may already have saved the first name.
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 2),
+      [pressSave, unreported],
+      ...replacement,
+      saveBoth[2]!,
+      [subfolder, outputs("East.svg")],
+    ]);
+    expect(note(-1)).not.toContain("say that you saved");
+  });
+
+  test("desktop gives no credit after a folder path until the exact name is newly listed", async () => {
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 2),
+      [enterPath, typed("verified")],
+      saveBoth[2]!,
+      [subfolder, outputs("Other.svg")],
+    ]);
+    expect(note(-1)).not.toContain("say that you saved");
+  });
+
+  test.each([
+    ["outside the chosen folder", { sourceOutsideRoot: true }, true],
+    ["unknown", {}, false],
+  ])(
+    "desktop credits a Save after moving in a file whose source is %s",
+    async (_, source, credited) => {
+      const proof = { ...moved.proof, folder: drafts().folder, folderName: "Drafts", ...source };
+      const { note } = await finishRun([
+        ...saveBoth.slice(0, 4),
+        [
+          [fileMove[0], fileMove[1], `{"source":"private-source","folder":"${drafts().folder}"}`],
+          { ...moved, proof },
+        ],
+        [subfolder, outputs("East.svg")],
+      ]);
+      expect(note(-1).includes("say that you saved")).toBe(credited);
+    },
+  );
 
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {
     const replaced = { ...east, entries: [{ ...east.entries[0]!, handle: "private-replacement" }] };
@@ -11057,6 +11328,26 @@ describe("Fireworks foreground Brain", () => {
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     expect(h.wire.at(-1)).toContain("entry_metadata");
     expect(h.wire.at(-1)).not.toMatch(/modifiedAt|23154/u);
+  });
+
+  test("desktop keeps a file's date read after the input in the same batch", async () => {
+    const later = {
+      ...metadata,
+      entry: { ...metadata.entry, sizeBytes: 31, modifiedAt: "2026-12-16T19:05:00+01:00" },
+    };
+    const h = await jointEvidence(
+      [
+        [fileStat, enterName("Report.pdf"), ["private-later", fileStat[1], fileStat[2]]],
+        [list("last")],
+        [list("again")],
+      ],
+      [metadata, typedSave, later, windows("Editor"), windows("Editor")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(prompt, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire.at(-1)).toContain("2026-12-16T19:05:00+01:00");
+    expect(h.wire.at(-1)).not.toMatch(/19:03:37|23154/u);
   });
 
   test("desktop revealed file history keeps only safe metadata and refusal status", async () => {

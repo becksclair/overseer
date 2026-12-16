@@ -1184,6 +1184,27 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     expect(searchedNames).toHaveLength(300);
   });
 
+  test("a final check finds each requested file whatever page it is on", async () => {
+    using f = fixture();
+    const ready = join(f.root, "Ready");
+    for (let i = 0; i < 70; i++) writeFileSync(join(ready, `entry-${i}.txt`), "");
+    writeFileSync(join(ready, "a-first.png"), "picture");
+    writeFileSync(join(ready, "zz-drawing.png"), "picture");
+    writeFileSync(join(ready, "zz-empty.png"), "");
+    mkdirSync(join(ready, "zz-folder.png"));
+    symlinkSync(join(ready, "zz-drawing.png"), join(ready, "zz-link.png"));
+    const unready = ["zz-empty.png", "zz-folder.png", "zz-link.png", "ZZ-Drawing.png", "zz-no.png"];
+    const page = entries(
+      await f.invoke(list, {
+        child: "Ready",
+        finish_with: ["a-first.png", "zz-drawing.png", ...unready],
+      }),
+    );
+    expect(page).toMatchObject({ truncated: true, complete: false });
+    expect(page.entries.map(({ name }) => name)).not.toContain("zz-drawing.png");
+    expect(page.notReady).toEqual(unready);
+  });
+
   test("64 visible items with hidden entries and symlinks is not falsely truncated", async () => {
     using f = fixture();
     const ready = handle(await f.invoke(list), "Ready");

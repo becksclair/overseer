@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, open, stat } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   ApiKeyAuth,
   Credential,
@@ -67,9 +68,14 @@ export function pinnedCompletionsFetch(
       signal?: AbortSignal,
     ) => Promise<Response>;
     validate?: (body: Record<string, unknown>) => void;
+    /**
+     * Waits before resending the same request after HTTP 503, when the provider refused it as
+     * overloaded and sent no answer. Nothing else is resent. `ready` can hold or stop a resend.
+     */
+    overload?: { delaysMs: readonly number[]; ready?: () => Promise<boolean> };
   },
-  /** Asked after the key read, with nothing awaited before the send: false sends nothing. */
-  admit?: () => boolean,
+  /** Asked after the key read, with nothing awaited before each send: false sends nothing. */
+  admit?: (resend: boolean) => boolean,
 ): typeof fetch {
   const endpoint = new URL(`${baseUrl.replace(/\/+$/u, "")}/chat/completions`);
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
@@ -93,40 +99,45 @@ export function pinnedCompletionsFetch(
     const upstream = route.responses ? new URL("https://api.openai.com/v1/responses") : url;
     const body = JSON.stringify(route.responses ? route.responses.encode(fields) : fields);
     const signal = init.signal ?? undefined;
-    const key = await apiKey(signal);
-    if (!key || !API_KEY.test(key)) throw new Error(`no usable ${route.label} key`);
-    // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
-    if (completionsAmbientSettings().length > 0)
-      throw new Error(`an ambient setting would change the ${route.label} request`);
-    if (admit?.() === false) throw new Error("the child is no longer wanted");
-    // Every header is set here; none of the SDK's, which ambient settings can shape, is sent.
-    const headers = new Headers({
-      authorization: `Bearer ${key}`,
-      accept: "text/event-stream",
-      "content-type": "application/json",
-    });
-    const send = () =>
-      fetch(upstream, {
-        method: "POST",
-        headers,
-        body,
-        signal: signal ?? null,
-        redirect: "error",
-        // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
-        proxy: false,
-        verbose: false,
-        tls: { rejectUnauthorized: true },
-      } as RequestInit);
-    const response = await (route.measure ? route.measure(body, send, signal) : send());
-    // An error body can echo the request; the SDK logs it, so only the status passes through.
-    if (!response.ok) {
+    for (let attempt = 0; ; attempt++) {
+      const key = await apiKey(signal);
+      if (!key || !API_KEY.test(key)) throw new Error(`no usable ${route.label} key`);
+      // Checked again after the awaited lookup, so a setting made meanwhile still stops the send.
+      if (completionsAmbientSettings().length > 0)
+        throw new Error(`an ambient setting would change the ${route.label} request`);
+      if (admit?.(attempt > 0) === false) throw new Error("the child is no longer wanted");
+      // Every header is set here; none of the SDK's, which ambient settings can shape, is sent.
+      const headers = new Headers({
+        authorization: `Bearer ${key}`,
+        accept: "text/event-stream",
+        "content-type": "application/json",
+      });
+      const send = () =>
+        fetch(upstream, {
+          method: "POST",
+          headers,
+          body,
+          signal: signal ?? null,
+          redirect: "error",
+          // Straight to the pinned host with verified TLS, whatever proxy or tracing the process sets.
+          proxy: false,
+          verbose: false,
+          tls: { rejectUnauthorized: true },
+        } as RequestInit);
+      const response = await (route.measure ? route.measure(body, send, signal) : send());
+      if (response.ok) return route.responses ? route.responses.decode(response) : response;
+      // An error body can echo the request; the SDK logs it, so only the status passes through.
       await response.body?.cancel();
-      return Response.json(
-        { error: { message: `${route.label} request failed` } },
-        { status: response.status },
-      );
+      const wait = response.status === 503 ? route.overload?.delaysMs[attempt] : undefined;
+      if (wait === undefined)
+        return Response.json(
+          { error: { message: `${route.label} request failed` } },
+          { status: response.status },
+        );
+      await delay(wait, undefined, { signal });
+      if ((await route.overload?.ready?.()) === false)
+        throw new Error("the child is no longer wanted");
     }
-    return route.responses ? route.responses.decode(response) : response;
   }) as typeof fetch;
 }
 

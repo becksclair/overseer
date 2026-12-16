@@ -88,3 +88,46 @@ for (const [id, other, checkpoint] of [
     ).rejects.toThrow("Unexpected Fireworks Brain request");
   });
 }
+
+test("a plain Brain question survives an overloaded router, and only that refusal is resent", async () => {
+  const key = join(await freshTestDirectory("fireworks-overload-"), "key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const fixture = startCompletionsFixture();
+  const statuses = [503, 503];
+  fixture.inspect(() => {
+    const status = statuses.shift();
+    if (status) return new Response("private refusal", { status });
+  });
+  const ask = async () => {
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Synthetic overload test",
+      fireworksKeyFile: key,
+      fireworksTestBaseUrl: fixture.baseUrl,
+    });
+    const sent = fixture.requests.length;
+    try {
+      const operator = await manager.create("test", 1, {
+        instanceId: "fireworks",
+        model: latest,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      const events = await operator.events();
+      await operator.dispatch({ kind: "prompt", text: "Question", commandId: "test" });
+      for await (const event of events)
+        if (["completed", "failed", "cancelled"].includes(event.kind))
+          return [event.kind, fixture.requests.length - sent];
+    } finally {
+      await manager.close();
+    }
+  };
+  try {
+    expect(await ask()).toEqual(["completed", 3]);
+    expect(new Set(fixture.requests.map((request) => request.model))).toEqual(new Set([latest]));
+    for (const status of [400, 401, 402, 429, 500, 502]) {
+      statuses.push(status);
+      expect(await ask()).toEqual(["failed", 1]);
+    }
+  } finally {
+    fixture.stop();
+  }
+});

@@ -37,7 +37,13 @@ const AUTH_HEADER = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{16,}/iu;
 const SECRET_TOKEN =
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\b(?:fw_(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|OPENSSH)-----/u;
 
-type Call = { localId: string; original: ToolCall; control?: string };
+type Call = {
+  localId: string;
+  original: ToolCall;
+  control?: string;
+  /** The controls of a press plan in order. Null where no label is safe to keep. */
+  controls?: (string | null)[];
+};
 type Frame = Call & {
   text: string;
   label: string;
@@ -146,6 +152,13 @@ function declined(answer: AssistantMessage) {
 
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
+
+/** Reasoning, text or a tool call has begun. Opening and usage chunks carry none of them. */
+const hasToken = (delta: Record<string, unknown> | undefined) =>
+  !!delta &&
+  (["content", "reasoning_content", "reasoning"].some((key) => !!delta[key]) ||
+    (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0));
+
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 function desktopRead(name: string) {
@@ -175,12 +188,20 @@ function actionKeys({ name, arguments: args }: ToolCall) {
   const { observation, ...input } = args;
   const keys = [digest(actionIdentity(name, input))];
   if (typeof observation === "string") keys.push(digest(observation));
+  // A single press must not repeat one that a plan already made.
+  if (name === "desktop_press_plan" && Array.isArray(input.steps))
+    for (const step of input.steps) {
+      const press = { element: step?.element, operation: "activate" };
+      keys.push(digest(actionIdentity("desktop_element", press)));
+    }
   return keys;
 }
 
 function actionIdentity(name: string, input: Record<string, unknown>) {
   // An intentional repeat must be a new proposal, never a preflight repair.
   if (name === "desktop_click" || name === "desktop_element") delete input.repeat_for;
+  // What a press should show doesn't make it another press.
+  if (name === "desktop_element") delete input.expect;
   if (name === "desktop_press_key") {
     if (typeof input.key === "string") input.key = chordIdentity(input.key);
     input.times ??= 1;
@@ -808,19 +829,31 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   let observedSelectedCount = 0;
 
   if (Array.isArray(elements)) {
-    const targets = next.filter(
-      ({ call }) =>
-        typeof id === "string" &&
-        !!id &&
-        call.original.arguments.observation === id &&
-        Number.isSafeInteger(call.original.arguments.element),
-    );
+    const targets = next.flatMap(({ call }) => {
+      const { observation, element, steps } = call.original.arguments;
+      if (typeof id !== "string" || !id || observation !== id) return [];
+      const plan = call.original.name === "desktop_press_plan" && Array.isArray(steps);
+      if (plan) call.controls = steps.map(() => null);
+      return (plan ? steps : [{ element }]).flatMap((step, index) =>
+        Number.isSafeInteger(step?.element)
+          ? [
+              {
+                element: step.element as number,
+                name(label: string) {
+                  if (plan) call.controls![index] = label;
+                  else call.control = label;
+                },
+              },
+            ]
+          : [],
+      );
+    });
     for (const { item, states } of visible) {
       const row = /^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role);
       const selection = row && states.includes("selected");
       if (selection) observedSelectedCount++;
       const targeted =
-        targets.some(({ call }) => call.original.arguments.element === item.id) &&
+        targets.some(({ element }) => element === item.id) &&
         elements.filter((e) => e?.id === item.id).length === 1 &&
         (row ||
           /^(?:AX)?(?:button|menu_?item|check_?box|radio_?button|tab|pop_?up_?button)$/iu.test(
@@ -829,9 +862,7 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
       if (!selection && !targeted) continue;
       const label = displayName(item.label, ids, edits);
       if (!label) continue;
-      if (targeted)
-        for (const { call } of targets)
-          if (call.original.arguments.element === item.id) call.control = label;
+      if (targeted) for (const { element, name } of targets) if (element === item.id) name(label);
       if (selection) selected.push(label);
     }
   }
@@ -911,6 +942,21 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
           "perform",
         ].find((op) => op === args.operation),
       };
+    case "press_plan": {
+      const { plan } = (data ?? {}) as {
+        plan?: Partial<Record<"verified" | "uncertain" | "notPressed" | "stopped", unknown>>;
+      };
+      const stopped = count((plan?.stopped as { step?: unknown } | undefined)?.step, 0, 4);
+      const presses = (list: unknown) =>
+        Array.isArray(list) ? list.filter((at) => count(at, 0, 4)) : [];
+      return {
+        ...step,
+        verifiedPresses: presses(plan?.verified),
+        ...(plan?.uncertain !== undefined && { uncertainPresses: presses(plan.uncertain) }),
+        ...(stopped && { stoppedAtPress: stopped }),
+        ...(plan?.notPressed !== undefined && { notPressed: presses(plan.notPressed) }),
+      };
+    }
     case "observe":
     case "inspect_elements":
     case "list_windows":
@@ -929,6 +975,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
   Readback & {
     captured: boolean;
     control?: string;
+    controls?: (string | null)[];
     enteredSaveName?: string;
     filePanelSubmitted?: "save" | "open";
   };
@@ -1684,8 +1731,8 @@ class StepHistory {
   >();
   #lastCapturedApp?: string;
 
-  // `batch` holds this delivery's file steps, which are not in the history yet.
-  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>, batch: FileStep[]) {
+  // `earlier` holds the file steps before this one in its delivery, which are not in the history yet.
+  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>, earlier: FileStep[]) {
     const { name, arguments: args } = original;
     const { effect, proofKind } = reportedEffect(name, data);
     const ran = effect !== "refused" && effect !== "skipped";
@@ -1693,7 +1740,7 @@ class StepHistory {
       this.#saveSettled = false;
       // It may have written any file, so an older date or size is no longer a fact about one.
       if (name !== "desktop_activate_window" && name !== "desktop_scroll")
-        for (const step of [...this.#steps, ...batch]) withoutFileFacts(step);
+        for (const step of [...this.#steps, ...earlier]) withoutFileFacts(step);
       this.#maybeSaved ||= maySubmit(original);
     }
     this.#attribute(fileStep, data as Record<string, unknown> | undefined);
@@ -1750,8 +1797,10 @@ class StepHistory {
     this.privateEdits.add(full);
     if (stem) this.privateEdits.add(stem);
     if (!ran) return;
-    // This text may have replaced the name in an open sheet.
-    this.#dropPendingSave();
+    // This text may have replaced the name in an open sheet. A folder path only says where to save,
+    // unless it went into the name field itself.
+    if (!/^[/~]/u.test(value) || fileSuffix.test(value.trim()) || proof?.fileNameField === true)
+      this.#dropPendingSave();
     // Drop a full name or a stem that could now echo a private edit. Distinct
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
@@ -1814,18 +1863,21 @@ class StepHistory {
       if (!fileStep) continue;
       const row = data as Record<string, unknown> | undefined;
       if (fileChange(fileStep.proofKind)) {
-        const destination = digest((row!.proof as { folder: string }).folder);
+        const proof = row!.proof as { folder: string; sourceOutsideRoot?: unknown };
+        const destination = digest(proof.folder);
         // A rename without a destination stays in its own folder. A move
         // can also invalidate the old location, including a replaced handle.
+        // No listing shows a location outside the root.
         const relocated = original.arguments.folder !== undefined;
         for (const [prior, { folder: key }] of this.#listings) {
           if (
             key === destination ||
             (fileStep.folderName && prior.folderName === fileStep.folderName) ||
             (relocated &&
-              (!fileStep.sourceFolderName ||
-                !prior.folderName ||
-                prior.folderName === fileStep.sourceFolderName))
+              (!prior.folderName ||
+                (fileStep.sourceFolderName
+                  ? prior.folderName === fileStep.sourceFolderName
+                  : proof.sourceOutsideRoot !== true)))
           )
             retire(prior);
         }
@@ -2399,6 +2451,7 @@ class StepHistory {
     const scrub = <
       T extends Readback & {
         control?: string;
+        controls?: (string | null)[];
         enteredSaveName?: string;
         listedFiles?: string[];
         newlyListedFiles?: string[];
@@ -2455,6 +2508,8 @@ class StepHistory {
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
+      if (step.controls)
+        clean.controls = step.controls.map((label) => (label && allowed(label) ? label : null));
       if (step.selected && !step.selected.every(allowed)) {
         const selected = step.selected.filter(allowed);
         clean.selected = selected.length ? selected : undefined;
@@ -2876,6 +2931,7 @@ export class ObservationRun {
         enteredSaveName: frame.enteredSaveName,
         filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
         control: frame.control,
+        controls: frame.controls?.some(Boolean) ? frame.controls : undefined,
         captured: !!frame.image,
         ...view,
       },
@@ -2991,9 +3047,11 @@ export class ObservationRun {
         this.#steps?.updateListings(frames, this.#ids, fileLabels);
         // Re-scrub earlier history before this response is sent. A listing
         // in the same proposal cannot confirm a later edit.
-        const batch = frames.flatMap(({ fileStep }) => fileStep ?? []);
-        for (const frame of frames)
-          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids, batch);
+        const earlier: FileStep[] = [];
+        for (const frame of frames) {
+          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids, earlier);
+          if (frame.fileStep) earlier.push(frame.fileStep);
+        }
         if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
         else if (
           !this.#unfinished &&
@@ -3019,6 +3077,7 @@ export class ObservationRun {
       const matched = this.#lookups?.matchingListing(evidence, this.#ids, this.#edits);
       const failure = windowFailure(evidence, this.#windowFailure);
       let sent = false;
+      let begun = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
       let boundary: number | undefined;
@@ -3140,9 +3199,17 @@ export class ObservationRun {
             }
           }
         },
-        admit: () => {
-          if (sent || signal.aborted || !this.current()) return false;
+        ready: async () =>
+          this.current() &&
+          (!desktop || (await abortable(() => desktop.beforeSend(), signal)) === true),
+        admit: (resend: boolean) => {
+          // One send for this step, or one resend of a request the provider refused.
+          if (sent !== resend || signal.aborted || !this.current()) return false;
           sent = true;
+          // After the synchronous send, so recording the time cannot delay it.
+          // A resend belongs to the same step, so its wait counts toward the first token.
+          if (desktop?.onModel && !resend)
+            queueMicrotask(() => desktop.onModel?.({ phase: "sent", turn: wireStep }));
           return true;
         },
       };
@@ -3162,6 +3229,10 @@ export class ObservationRun {
             !Array.isArray(event.choices)
           )
             return;
+          if (!begun && event.choices.some((choice) => hasToken(choice?.delta))) {
+            begun = true;
+            desktop.onModel?.({ phase: "first_token", turn: wireStep });
+          }
           const deltas = event.choices[0]?.delta?.tool_calls;
           if (!Array.isArray(deltas)) return;
           for (const delta of deltas) {

@@ -98,7 +98,7 @@ export type DesktopFilesResult =
       cursor?: string;
       omitted?: number;
       complete: boolean;
-      /** Requested final names that this listing doesn't show as files with contents. */
+      /** Requested final names that aren't files with contents in this folder, on any page. */
       notReady?: string[];
     })
   | (KnownFolders & {
@@ -118,6 +118,8 @@ export type DesktopFilesResult =
         folder: string;
         folderName?: string;
         sourceFolderName?: string;
+        /** A claimed download came from a folder that is never named. */
+        sourceOutsideRoot?: true;
         name: string;
         sourceAbsent: true;
       };
@@ -572,6 +574,18 @@ function service(
     }
 
     if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
+    // A requested file can be on a later page. The refresh below confirms the folder for this too.
+    const notReady = finish?.filter((name) => {
+      const item = directory.inspectEntry(child(folder, name));
+      return !(
+        typeof item === "object" &&
+        item.type === "file" &&
+        item.dev === pinned.dev &&
+        item.name === name &&
+        // A browser can create the name before it has written anything.
+        item.size > 0n
+      );
+    });
     const endIdentity = refresh(folder);
     if (!endIdentity) {
       deleteCachedListing(folder);
@@ -698,13 +712,7 @@ function service(
       ...(nextCursor && { cursor: nextCursor }),
       ...(totalOmitted > 0 && { omitted: totalOmitted }),
       complete,
-      ...(finish && {
-        // A browser can create the name before it has written anything.
-        notReady: finish.filter(
-          (name) =>
-            !found.some((item) => item.type === "file" && item.name === name && item.size > 0n),
-        ),
-      }),
+      ...(notReady && { notReady }),
     };
   }
 
@@ -1021,7 +1029,9 @@ function service(
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
               folderName: target.entry.name,
-              ...(call.args.folder !== undefined && { sourceFolderName: source.parent.entry.name }),
+              ...(source.parent === outside?.parent
+                ? { sourceOutsideRoot: true as const }
+                : call.args.folder !== undefined && { sourceFolderName: source.parent.entry.name }),
               name: after.name,
               sourceAbsent: true,
             },

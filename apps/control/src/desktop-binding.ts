@@ -206,6 +206,7 @@ const observedInputs = new Set([
   "desktop_draw",
   "desktop_scroll",
   "desktop_element",
+  "desktop_press_plan",
 ]);
 const physicalCauses = new Set<SkyCause | undefined>(["front", "dialog"]);
 
@@ -435,6 +436,8 @@ function requestDigest(name: string, args: unknown) {
   const entries = Object.entries(args ?? {})
     .filter(([key, value]) => {
       if (value === undefined || key === "observation" || key === "repeat_for") return false;
+      // What a press should show doesn't change the press.
+      if (name === "desktop_element" && key === "expect") return false;
       // Expected names don't change which folder is read.
       if (name === "desktop_list_folder" && key === "finish_with") return false;
       if (name === "desktop_click")
@@ -641,6 +644,13 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         });
       else if (!effective && !observation)
         unsettled.push({ sent: true, fact: wanted, view: "any" });
+      // The presses before it hold, but the plan as a whole was not carried out.
+      const stopped = result.plan?.stopped;
+      if (stopped)
+        unsettled.push({
+          notice: refusalNotice(stopped.code),
+          ...(stopped.code !== "PermissionRequired" && { view: target ?? "any" }),
+        });
       return effective;
     },
   };
@@ -704,6 +714,8 @@ export function bindDesktop(
     verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
     /** Each step just before it reaches the Mac or its files. An action may still be refused. */
     onStep?: (step: "read" | "action") => void;
+    /** Where a step was just seen working. The app's name is untrusted and proves no result. */
+    workingIn?: (place: { app: string } | "files") => void;
     /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
     blockedInput?: (input?: "drag" | "input") => void;
     stopped?: (message: string) => void;
@@ -820,6 +832,7 @@ export function bindDesktop(
       throw new Error("Desktop work is no longer current");
     }
 
+    if (!reading) options.workingIn?.("files");
     if (result.kind !== "refused" && (!group || refusedRead?.group !== group))
       refusedRead = undefined;
     if (result.kind === "action") {
@@ -938,13 +951,15 @@ export function bindDesktop(
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
+      if (!reading && view?.window?.app) options.workingIn?.({ app: view.window.app });
       // A refused step can itself carry a fresh image. A list made alongside
       // an action is independent of its proof, and cannot prove the action by itself.
       if (
         group &&
         ((result.kind === "refused" &&
           !(reading && operation === "inspect_elements" && result.code === "UnknownCursor")) ||
-          (result.kind === "action" && (!result.completed || result.effect === "unknown")))
+          (result.kind === "action" &&
+            (!result.completed || result.effect === "unknown" || !!result.plan?.stopped)))
       )
         group.blocked = true;
       if (group && result.kind === "refused") group.refusal ??= refusalNotice(result.code);
@@ -1141,6 +1156,13 @@ export function bindDesktop(
         )
           options.stopped?.("I couldn't prepare a valid Mac step, so I stopped before sending it.");
       },
+      onModel: ({ phase, turn }) =>
+        desktopTelemetry({
+          kind: "model",
+          id,
+          attempt: turn,
+          status: phase === "sent" ? "start" : "progress",
+        }),
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
     },
     async invoke(name, args, call) {
@@ -1355,6 +1377,7 @@ export function bindDesktop(
         name === "desktop_drag" ||
         name === "desktop_draw" ||
         name === "desktop_press_key" ||
+        name === "desktop_press_plan" ||
         name === "desktop_launch_app"
       )
         files?.invalidateListings?.();

@@ -53,6 +53,30 @@ const repeat_for = z
     "Omit normally. After ButtonAlreadyPressed, use requested_repeat only for an additional requested press, or verified_no_effect only after independently establishing that nothing happened. A still-open button or an empty target folder cannot establish this.",
   );
 
+const unused = <T>(value: T | null | undefined) => value ?? undefined;
+
+/** What a press must change, as one of three forms. Flat, so any provider can express it. */
+const expectation = z
+  .strictObject({
+    title: optionalText(256).describe("The window's whole new title."),
+    element: element.nullish().transform(unused).describe("The element whose state changes."),
+    value: optionalText(256).describe("That element's whole new text or number."),
+    selected: z
+      .boolean()
+      .nullish()
+      .transform(unused)
+      .describe(
+        "Its new selected state, for a tab or a row. Not for a checkbox, radio button or switch.",
+      ),
+  })
+  .refine(
+    ({ title, element: at, value, selected }) =>
+      at === undefined
+        ? value === undefined && selected === undefined
+        : title === undefined && (value === undefined) !== (selected === undefined),
+    { message: "Give only title, or element with either value or selected." },
+  );
+
 const schemas = {
   desktop_list_windows: z.strictObject({
     // Not for desktop_observe, where dropping `app` would choose another window.
@@ -156,6 +180,12 @@ const schemas = {
         .max(100)
         .optional()
         .describe('For "perform": a name from the element\'s actions.'),
+      expect: expectation
+        .nullish()
+        .transform(unused)
+        .describe(
+          "For a press whose exact result you already know. It is then confirmed faster. Omit it if unsure, because another result leaves the press unconfirmed.",
+        ),
       offset: textUnits.describe(
         'For "select_text" only: where the selection starts in the element\'s full value, from 0. ' +
           "Count UTF-16 code units, as in JavaScript strings, so most emoji count as 2.",
@@ -171,6 +201,21 @@ const schemas = {
           : (offset ?? length ?? undefined) === undefined,
       { message: "Give offset and length together, only for select_text." },
     ),
+  desktop_press_plan: z.strictObject({
+    observation,
+    steps: z
+      .array(
+        z.strictObject({
+          element,
+          expect: expectation.refine(
+            ({ title, element: at }) => title !== undefined || at !== undefined,
+            { message: "Give the expected result." },
+          ),
+        }),
+      )
+      .min(2)
+      .max(4),
+  }),
 };
 
 export type SkyDesktopToolName = keyof typeof schemas;
@@ -209,6 +254,13 @@ const descriptions: Record<SkyDesktopToolName, string> = {
     "clicking when the element offers the operation. select_text selects part of the text in a " +
     "field that is focused and lists that action, and changes no text. For report.txt, offset 0 and " +
     "length 6 select the name without its extension. Typing then replaces only the selection.",
+  desktop_press_plan:
+    "Press two to four controls of one observation in order, each with the exact result you expect. " +
+    "Only for an observation with canPlan. It stops at the first press that is not verified and " +
+    "returns one new observation with the steps verified, uncertain and not pressed. Only for " +
+    "labelled buttons, checkboxes, radio buttons and tabs that are already listed and easy to undo. " +
+    "Never include a press that sends, submits, saves, deletes, buys, approves or closes anything, " +
+    "and never repeat an uncertain step.",
 };
 
 export const skyDesktopTools = (Object.keys(schemas) as SkyDesktopToolName[]).map((name) => ({

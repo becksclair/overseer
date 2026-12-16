@@ -10,7 +10,9 @@ import {
 /**
  * The sky-cua macOS service contract that desktop input needs, checked against 0.12.11 and 0.12.14:
  * `mac_appshot` and `mac_action` for exact-window input, `execute_action` for the Accessibility
- * operations that `mac_action` lacks. A snapshot's capabilities tell the two releases apart.
+ * operations that `mac_action` lacks. A snapshot's capabilities tell the two releases apart, and
+ * also say whether the service can check a press by its effect (`mac.effect.v1`) or run a short
+ * sequence of them (`mac.sequence.v1`). Those two follow the fixtures of 0.12.15.
  *
  * The service acts only on its newest snapshot. Any capture by any client replaces it, so an action
  * can be refused as stale although this process did nothing.
@@ -66,7 +68,8 @@ export type SkyShot = {
  * - `not_sent`: this process withdrew the request, or never reached the service.
  */
 export type SkyOutcome =
-  | { kind: "confirmed"; codes: string[]; pid?: number }
+  /** `verified`: the service read the requested effect back. */
+  | { kind: "confirmed"; codes: string[]; pid?: number; verified?: true }
   | { kind: "refused" | "stale" | "unknown"; code: string; cause?: SkyCause }
   | { kind: "not_sent" };
 
@@ -87,6 +90,13 @@ export type MacOperation =
   | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right" }
   | { kind: "set_value"; element_index: number; value: string }
   | { kind: "type_text"; text: string };
+/** What one press must change. The service checks that it was not so before. */
+export type SkyEffect =
+  | { kind: "window_title"; expected: string }
+  | { kind: "value"; element_index: number; expected: string }
+  | { kind: "selected"; element_index: number; expected: boolean };
+/** Positions in the sequence. Those in neither list were not pressed. */
+export type SkySequenceOutcome = { verified: number; uncertain: number[]; code?: string };
 export type AxOperation = { action: string; elementIndex: number; arguments: object };
 
 /** An error answer. Only its code is kept: messages can name windows, titles and paths. */
@@ -105,6 +115,10 @@ const INPUT_TIMEOUT_MS = INPUT_DEADLINE_MS + 5_000;
 /** Covers the service's waits for its desktop lane, its cursor and a launched window. */
 const DETACHED_TIMEOUT_MS = 45_000;
 const LATE_ANSWER_MS = 90_000;
+/** The service accepts at most 5 seconds for a whole sequence. */
+const SEQUENCE_MS = 4_500;
+/** How soon speech or a lost grant reaches a running sequence. One press takes far longer. */
+const SEQUENCE_WATCH_MS = 5;
 /** Lets the app draw before the service accepts the readback capture. */
 const SETTLE_MS = 80;
 
@@ -160,6 +174,7 @@ const causes = {
   range: /^Select whole composed characters within the observed text/,
   occupied:
     /^(?:another element now occupies the observed point|cannot confirm the target at the observed point)/,
+  evidence: /^macOS (?:effect evidence|selection) unavailable/,
 };
 export type SkyCause = keyof typeof causes;
 
@@ -175,6 +190,13 @@ const outcomeSchema = z.object({
   code: z.string(),
   message: z.string().optional(),
   diagnostics,
+});
+/** Evidence of one checked press. It never holds what was read. */
+const verifiedReceipt = z.object({
+  outcome: z.literal("verified"),
+  possible_write: z.literal(true),
+  revision: z.int().positive(),
+  reads: z.int().positive(),
 });
 const reportedCopy = z.object({ image: z.object({ filename: z.string() }) });
 
@@ -195,6 +217,7 @@ const elementSchema = z.object({
     })
     .nullish(),
   numeric_value: z.object({ current: z.number() }).nullish(),
+  supports_editable_text: z.boolean().optional(),
   state_flags: z.array(z.string()),
   semantic_actions: z.array(z.string()),
   bounds: z
@@ -415,6 +438,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     shot: Pick<SkyShot, "appshotId" | "snapshotId" | "capabilities">,
     operation: MacOperation,
     live: Live,
+    effect?: SkyEffect,
   ): Promise<SkyOutcome> {
     const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
     const sentContext = context(shot.appshotId);
@@ -429,7 +453,9 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
           window: { window_id: String(target.windowId), pid: target.pid },
           snapshot_id: shot.snapshotId,
           operation,
-          post_action_sleep_ms: SETTLE_MS,
+          ...(effect && { effect }),
+          // A checked press already waited for what it changes.
+          post_action_sleep_ms: effect ? 0 : SETTLE_MS,
         },
         stop,
         () => (sent = checkInput(stop, live)),
@@ -460,9 +486,97 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         turn_id: z.literal(sentContext.turn_id),
         snapshot_id: z.literal(shot.snapshotId),
         outcome: outcomeSchema,
+        effect: z.unknown().optional(),
       })
       .safeParse(response).data;
-    return answer ? settled(answer.outcome) : { kind: "unknown", code: "InvalidAnswer" };
+    if (!answer) return { kind: "unknown", code: "InvalidAnswer" };
+    const outcome = settled(answer.outcome);
+    if (!effect || outcome.kind !== "confirmed") return outcome;
+    const proven =
+      answer.outcome.code === "Completed" && verifiedReceipt.safeParse(answer.effect).success;
+    return proven ? { ...outcome, verified: true } : { kind: "unknown", code: "InvalidAnswer" };
+  }
+
+  /**
+   * Presses several buttons that each change the window's title, as one request. The service checks
+   * every press by its title. When `live` ends, it stops before the next press.
+   */
+  async function sequence(
+    target: SkyWindow,
+    shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+    steps: { element: number; name: string; title: string }[],
+    live: Live,
+  ): Promise<SkySequenceOutcome> {
+    const stop = AbortSignal.any([live.signal, AbortSignal.timeout(INPUT_TIMEOUT_MS)]);
+    const withdraw = new AbortController();
+    const sentContext = context(shot.appshotId);
+    const all = steps.map((_, index) => index);
+    let sent = false;
+    let response: unknown;
+    const watch = setInterval(() => {
+      if (!live.isCurrent()) withdraw.abort();
+    }, SEQUENCE_WATCH_MS);
+    try {
+      response = await exchange(
+        socketPath,
+        {
+          type: "mac_sequence",
+          context: sentContext,
+          plan: {
+            window: { window_id: String(target.windowId), pid: target.pid },
+            snapshot_id: shot.snapshotId,
+            deadline_unix_ms: Date.now() + SEQUENCE_MS,
+            background_only: false,
+            reversible_presses: [...new Set(steps.map(({ name }) => name))],
+            steps: steps.map(({ element, title }, index) => ({
+              id: index + 1,
+              element_index: element,
+              effect: { kind: "window_title", expected: title },
+            })),
+          },
+        },
+        stop,
+        () => (sent = checkInput(stop, live)),
+        undefined,
+        withdraw.signal,
+      );
+    } catch {
+      return { verified: 0, uncertain: sent ? all : [], code: "NoAnswer" };
+    } finally {
+      clearInterval(watch);
+    }
+    const code = refusal(response);
+    if (code) return { verified: 0, uncertain: beforeInput.has(code) ? [] : all, code };
+    const receipt = z
+      .object({
+        type: z.literal("mac_sequence"),
+        session_id: z.literal(sessionId),
+        turn_id: z.literal(sentContext.turn_id),
+        snapshot_id: z.literal(shot.snapshotId),
+        receipt: z.object({
+          stop: z.enum(["complete", "refused", "cancelled", "deadline", "unknown"]),
+          verified: z.array(z.object({ id: z.int(), effect: verifiedReceipt })),
+          last_possible_write: z.int().nullish(),
+          skipped: z.array(z.int()),
+        }),
+      })
+      .safeParse(response).data?.receipt;
+    // Every step must be in exactly one place, in order. Otherwise nothing is known.
+    const verified = receipt?.verified.length ?? 0;
+    const written = receipt?.last_possible_write ?? 0;
+    const uncertain = written > verified ? [verified] : [];
+    const ids = [
+      ...(receipt?.verified.map(({ id }) => id) ?? []),
+      ...(uncertain.length ? [written] : []),
+      ...(receipt?.skipped ?? []),
+    ];
+    const sound =
+      ids.length === all.length &&
+      ids.every((id, index) => id === index + 1) &&
+      written >= verified &&
+      (receipt?.stop === "complete") === (verified === all.length) &&
+      (receipt?.stop === "unknown") === uncertain.length > 0;
+    return sound ? { verified, uncertain } : { verified: 0, uncertain: all, code: "InvalidAnswer" };
   }
 
   /**
@@ -527,6 +641,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     listWindows,
     capture,
     input,
+    sequence,
     /** An Accessibility operation on one element of the snapshot. */
     accessibility: (shot: Pick<SkyShot, "appshotId" | "snapshotId">, op: AxOperation, live: Live) =>
       detached(
