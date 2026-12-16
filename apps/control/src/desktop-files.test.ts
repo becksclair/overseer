@@ -220,6 +220,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
       expect(hiddenRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
       if (hiddenRefused.kind !== "refused") throw new Error("Expected refusal");
       expect(hiddenRefused.reason).toContain('{"folder":"root"}');
+      expect(hiddenRefused.reason).toContain("No visible child folder matched");
       expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0)).toBe(0);
       rmSync(hiddenRootChild, { recursive: true });
 

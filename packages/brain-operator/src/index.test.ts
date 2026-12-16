@@ -6208,6 +6208,48 @@ describe("Fireworks foreground Brain", () => {
   const rootListing = { ...complete, folderName: "Workspace" };
   const shot = { kind: "observation", ...observedView("Chart.png") };
 
+  test.each(["move", "rename", "unverified"] as const)(
+    "desktop report preserves prior file proof without endorsing pending work (%s)",
+    async (operation) => {
+      const verified = operation !== "unverified";
+      const receipt =
+        operation === "move" ? moved : verified ? renamed : { ...renamed, effect: "unknown" };
+      const h = await lookupSetup(
+        [[operation === "move" ? fileMove : fileRename], [subfolder], [subfolder]],
+        [receipt, singleChart],
+      );
+      h.tools.desktop!.finishOnRepeat = () => h.wire.length === 3;
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+      expect(h.calls).toHaveLength(2);
+      const note = JSON.parse(h.wire.at(-1)!).at(-1).content;
+      expect(note.includes("A verified file operation was performed")).toBe(verified);
+      expect(note).toContain("None of that proposal ran");
+      expect(note).not.toMatch(/private-|Edited\.swift|Report\.pdf|Chart\.png/u);
+    },
+  );
+
+  test("desktop corrects a child plus a folder handle in a read batch without dispatching any sibling", async () => {
+    const invalid: Proposal = [
+      "private-mixed",
+      fileList[1],
+      '{"child":"Confidential","folder":"private-destination"}',
+    ];
+    const h = await jointEvidence(
+      [[subfolder], [preview], [invalid, list("window-read")]],
+      [singleChart, shot],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(2);
+    const note = JSON.parse(h.wire.at(-1)!).at(-1).content;
+    expect(note).toContain("Never combine child with a folder handle");
+    expect(note).toContain("current image");
+    expect(note).not.toMatch(/Confidential|private-|Chart\.png/u);
+    expect(h.fixture.requests.at(-1)?.tools).toBeGreaterThan(0);
+  });
+
   async function jointEvidence(batches: Proposal[][], results: unknown[]) {
     const h = await lookupSetup(batches, results);
     h.tools.invoke = async (_, __, call) => {

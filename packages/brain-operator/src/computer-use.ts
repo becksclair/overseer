@@ -60,7 +60,8 @@ type InvalidCursor = {
   // Digest only. A malformed call never becomes eligible for execution.
   lookup?: string;
 };
-type Correction = Rejection | InvalidCursor | "report" | "stalled";
+type ProposalIssue = Rejection | InvalidCursor | { childAndHandle: true };
+type Correction = ProposalIssue | "report" | "stalled";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
 const visualReport =
@@ -71,6 +72,9 @@ const matchedListingNote =
 
 const unsupportedNote =
   "The Mac reported an input unsupported in that context. Scope the refusal to that attempt. Do not infer missing permissions, an app-wide limitation or success.";
+
+const verifiedChangeNote =
+  "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes.";
 
 type WindowFailure = "permission" | "unavailable";
 
@@ -94,10 +98,15 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
     );
   if (correction === "report")
     return (
-      "Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools." +
+      "Answer from the current evidence only. Begin with [observed]. Report what you see and what remains unconfirmed. Attribute a change to yourself only with explicit proof of that operation. Do not call tools." +
       visual
     );
   const reason = typeof correction === "string" ? correction : "raw_arguments";
+  if (typeof correction === "object" && "childAndHandle" in correction)
+    return (
+      "Adapter proposalCorrection (raw_arguments). None of the rejected proposal ran. Never combine child with a folder handle. Use child alone for a direct subfolder of the original Finder folder or folder alone for a returned handle. If the evidence already answers the request, answer now. Never repeat an earlier effect." +
+      visual
+    );
   const hint =
     typeof correction === "string"
       ? ""
@@ -1570,6 +1579,15 @@ class StepHistory {
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
+  hasFileChange(frames: Frame[]) {
+    return (
+      Array.from(this.#proofs.values()).some(({ proofKind }) => fileChange(proofKind)) ||
+      frames.some(
+        ({ fileStep }) => fileStep?.effect === "verified" && fileChange(fileStep.proofKind),
+      )
+    );
+  }
+
   // A read or a skipped input cannot demonstrate that the unsupported
   // operation ran. A subsequent input may have changed the situation.
   unsupportedInput(frames: Frame[]) {
@@ -1599,9 +1617,7 @@ class StepHistory {
     failure?: WindowFailure,
   ) {
     const reads = new Set<ReturnType<typeof lookupKind>>();
-    let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
-      fileChange(proofKind),
-    );
+    const performed = this.hasFileChange(frames);
     let verified = true,
       verifiedControl = false,
       completeListings = true,
@@ -1620,7 +1636,6 @@ class StepHistory {
       const outcome = step ?? actionAttempt(frame.original, frame.data);
       verified &&= outcome?.effect === "verified";
       verifiedControl ||= !step && outcome?.effect === "verified";
-      performed ||= step?.effect === "verified" && fileChange(step.proofKind);
       const kind = lookupKind(frame, step);
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
@@ -1648,9 +1663,7 @@ class StepHistory {
           row.completed === true) ||
           (frame.original.name === "desktop_observe" && row.kind === "observation"));
     }
-    const change = performed
-      ? "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes."
-      : "";
+    const change = performed ? verifiedChangeNote : "";
     if (checked && performed)
       return (
         change +
@@ -2531,7 +2544,11 @@ export class ObservationRun {
                 }
               } else if (reportOnly) {
                 let extra =
-                  hasMatch && fits(history + matchedListingNote) ? matchedListingNote : "";
+                  this.#steps.hasFileChange(frames) && fits(history + verifiedChangeNote)
+                    ? verifiedChangeNote
+                    : "";
+                if (hasMatch && fits(history + extra + matchedListingNote))
+                  extra += matchedListingNote;
                 if (
                   this.#steps.unsupportedInput(frames) &&
                   fits(history + extra + " " + unsupportedNote)
@@ -2716,8 +2733,10 @@ export class ObservationRun {
           // never execute a guessed page or salvage a malformed input.
           if (
             typeof issue === "object" &&
+            "invalidCursor" in issue &&
             issue.lookup &&
             typeof correction === "object" &&
+            "invalidCursor" in correction &&
             correction.lookup === issue.lookup &&
             this.#lookups &&
             frames.length
@@ -2800,7 +2819,7 @@ export class ObservationRun {
     return { ...call, arguments: args };
   }
 
-  #preflight(calls: ToolCall[], ctx: TranscriptContext): Rejection | InvalidCursor | undefined {
+  #preflight(calls: ToolCall[], ctx: TranscriptContext): ProposalIssue | undefined {
     if (!calls.length) return "missing_tool";
     const ids = new Set<string>();
     const declarations = getCurrentTools(ctx.messages);
@@ -2816,6 +2835,15 @@ export class ObservationRun {
       if (call.argumentsError) return "raw_arguments";
       const parsed = tool.inputSchema.safeParse(call.arguments);
       if (!parsed.success) {
+        if (
+          call.name === "desktop_list_folder" &&
+          typeof call.arguments?.child === "string" &&
+          typeof call.arguments.folder === "string" &&
+          call.arguments.folder !== "root" &&
+          call.arguments.cursor === undefined &&
+          parsed.error.issues.every((error) => error.path.length === 0)
+        )
+          return { childAndHandle: true };
         if (
           (call.name === "desktop_list_folder" || call.name === "desktop_find_entries") &&
           parsed.error.issues.some((issue) => issue.path[0] === "cursor")

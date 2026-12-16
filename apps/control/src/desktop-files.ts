@@ -120,7 +120,7 @@ export type DesktopFiles = {
 };
 
 const rootNameAsChildRefusal =
-  'That name matches the original Finder folder itself, which is still accessible; it has no child folder with that name. Use {"folder":"root"} to list the root, not child.';
+  'That name matches the original Finder folder, which is still accessible. No visible child folder matched. Use {"folder":"root"} to list the original folder.';
 
 function refused(code: Code, reason = desktopFileRefusals[code]) {
   return { kind: "refused" as const, code, reason };
