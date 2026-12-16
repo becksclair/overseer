@@ -98,7 +98,7 @@ function navigationState(view: SkyDesktopObservation) {
     .digest("hex");
 }
 
-const volatileStates = /^(?:focused|hovered?)$/iu;
+const volatileStates = /^(?:focused|hover(?:ed)?)$/iu;
 
 // Advisory structural digest of one view: ignores incidental pixels, ephemeral
 // element indices and hover/focus while preserving window identity, viewport,
@@ -178,29 +178,10 @@ function structuralActionDigest(
 ) {
   const record = (args ?? {}) as Record<string, unknown>;
   if (target && record.observation === target.id && target.window !== nextWindow) return;
-  const entries: [string, unknown][] = [];
-  for (const [key, value] of Object.entries(record)) {
-    if (value === undefined || key === "observation" || key === "repeat_for") continue;
-    if (name === "desktop_click") {
-      if ((key === "button" && value === "left") || (key === "clicks" && value === 1)) continue;
-    } else if (name === "desktop_press_key") {
-      if (key === "times" && value === 1) continue;
-    } else if (name === "desktop_scroll") {
-      if (key === "notches" && value === 3) continue;
-    }
-    if (key === "element") {
-      if (typeof value !== "number" || !target || record.observation !== target.id) return;
-      const resolved = target.targets.get(value);
-      if (!resolved) return;
-      entries.push(["element", resolved]);
-      continue;
-    }
-    entries.push([key, value]);
-  }
-  entries.sort(([a], [b]) => a.localeCompare(b));
-  return createHash("sha256")
-    .update(JSON.stringify([name, entries]))
-    .digest("hex");
+  if (record.element === undefined) return requestDigest(name, record);
+  if (typeof record.element !== "number" || !target || record.observation !== target.id) return;
+  const resolved = target.targets.get(record.element);
+  if (resolved) return requestDigest(name, { ...record, element: resolved });
 }
 
 const editorInputs = new Set(["desktop_type_text", "desktop_press_key", "desktop_set_value"]);

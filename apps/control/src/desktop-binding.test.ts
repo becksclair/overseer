@@ -2190,7 +2190,7 @@ function controlCycleFixture(options?: {
   const sceneFor = (phase: "canvas" | "menu" | "dialog", pass: number) => {
     if (options?.onPhase) return options.onPhase(phase, pass);
     const shift = pass * 5;
-    const volatile = pass % 2 === 0 ? ["focused"] : ["hovered"];
+    const volatile = pass % 2 === 0 ? ["focused"] : ["hover"];
     if (phase === "canvas")
       return {
         window: browser,
