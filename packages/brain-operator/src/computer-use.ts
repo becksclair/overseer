@@ -78,7 +78,7 @@ const verifiedChangeNote =
 
 /** The host saw the name entered, its Save submitted and the file appear after that. */
 const savedNote =
-  " Each file you saved newly appeared after its own Save. You made it in this task, so say that you saved it, never that it was already there. This shows delivery, not contents.";
+  " Each file under newlyListedFiles newly appeared after its own Save. You made it in this task, so say that you saved it, never that it was already there. This shows delivery, not contents. It says nothing about a file that is not listed there.";
 
 type WindowFailure = "permission" | "unavailable";
 
@@ -106,7 +106,7 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   // the whole request, so let it decline without spending a proposal.
   if (correction === "complete")
     return (
-      "A folder check found every file you saved." +
+      "The folder checks found each file whose Save was confirmed." +
       savedNote +
       " Compare the current request with everything established so far. If every requested part is covered, write only the final message to the owner, beginning with [observed]. Do not check again. If any requested part remains undone or was never seen, reply with only [unfinished] to continue working. No tools in this reply." +
       prose +
@@ -418,6 +418,12 @@ function readEvidence({ original, data }: Frame) {
     repetition: undefined,
     reportScope: undefined,
   });
+}
+
+/** Two folders can list the same contents, so a folder read is only known where it was read. */
+function readPlace({ data }: Frame, read: string) {
+  const folder = (data as { folder?: unknown } | undefined)?.folder;
+  return typeof folder === "string" ? digest([folder, read]) : read;
 }
 
 /** The same mistake again, whatever call IDs or snapshot it names. */
@@ -1623,6 +1629,10 @@ class StepHistory {
   readonly #unattributed = new Map<string, Set<string>>();
   // Any later window input may open or replace another Save.
   #saveSettled = false;
+  // A Save under a name nobody verified leaves a file no listing can confirm.
+  #unnamedSave = false;
+  // A name saved twice before either file was seen fits both locations.
+  #ambiguousSave = false;
   // Compare exact local identities between complete reads. Never put an
   // inventory of unrelated names or a reusable handle in the history.
   readonly #listings = new Map<
@@ -1648,9 +1658,11 @@ class StepHistory {
           : undefined;
     if (typeof value !== "string") {
       const panel = submittedPanel(name, data);
-      if (panel === "save" && this.#pendingSave) {
-        this.#submitted.set(...this.#pendingSave);
-        this.#saveSettled = true;
+      if (panel === "save") {
+        if (this.#pendingSave) {
+          this.#submitted.set(...this.#pendingSave);
+          this.#saveSettled = true;
+        } else this.#unnamedSave = true;
       }
       if (panel) this.#pendingSave = undefined;
       return;
@@ -1664,7 +1676,11 @@ class StepHistory {
       keys.full === full || keys.stem === full || keys.full === stem;
     if (ran)
       for (const [label, keys] of this.#submitted)
-        if (overlaps(keys)) this.#submitted.delete(label);
+        if (overlaps(keys)) {
+          // A copy already seen cannot stand in for the next Save of that name.
+          if (!this.#retireAppearances(label)) this.#ambiguousSave = true;
+          this.#submitted.delete(label);
+        }
     if (
       this.canPair &&
       effect === "verified" &&
@@ -1686,6 +1702,18 @@ class StepHistory {
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
       if (overlaps(keys)) this.#entered.delete(labelKey);
+  }
+
+  #retireAppearances(label: string) {
+    let seen = false;
+    for (const [{ newlyListedFiles }, { folder }] of this.#listings)
+      for (const name of newlyListedFiles ?? []) {
+        if (digest(name) !== label) continue;
+        seen = true;
+        const earlier = this.#unattributed.get(folder) ?? new Set();
+        this.#unattributed.set(folder, earlier.add(editDigest(name)));
+      }
+    return seen;
   }
 
   // Searches and partial pages count too. Only a complete listing can show
@@ -1835,8 +1863,8 @@ class StepHistory {
     }
   }
 
-  // Every name submitted in a Save so far newly appeared after it. Says nothing
-  // about contents, or about outputs the request still needs.
+  // Every Save so far had a verified name, and that name newly appeared after it.
+  // Says nothing about contents, or about outputs the request still needs.
   saved() {
     const found = new Set<string>();
     for (const [{ newlyListedFiles }, { folder }] of this.#listings)
@@ -1844,14 +1872,15 @@ class StepHistory {
         if (!this.#unattributed.get(folder)?.has(editDigest(name))) found.add(digest(name));
     return (
       !this.#pendingSave &&
+      !this.#unnamedSave &&
       this.#submitted.size > 0 &&
       [...this.#submitted.keys()].every((name) => found.has(name))
     );
   }
 
-  // The same, with no window input since the last Save.
+  // The same, with no window input since the last Save and no doubt which Save a file is from.
   settled() {
-    return this.#saveSettled && this.saved();
+    return this.#saveSettled && !this.#ambiguousSave && this.saved();
   }
 
   // Every named output must be new to its folder and follow its own Save, with
@@ -2778,7 +2807,9 @@ export class ObservationRun {
 
   #known(frame: Frame) {
     const read = frame.read ?? readEvidence(frame);
-    return priorListing(frame) || (read !== undefined && this.#evidence.has(read));
+    return (
+      priorListing(frame) || (read !== undefined && this.#evidence.has(readPlace(frame, read)))
+    );
   }
 
   // Judge a delivered batch once, before its first reply. Its own correction sees the same
@@ -2797,8 +2828,9 @@ export class ObservationRun {
       const read = frame.read ?? readEvidence(frame);
       if (read !== undefined) {
         frame.read = read;
-        if (this.#evidence.has(read)) continue;
-        this.#evidence.add(read);
+        const repeated = this.#evidence.has(read);
+        this.#evidence.add(read).add(readPlace(frame, read));
+        if (repeated) continue;
       } else {
         const { effect } = file ?? reportedEffect(frame.original.name, frame.data);
         if (effect !== "changed" && effect !== "verified") continue;
@@ -2890,10 +2922,10 @@ export class ObservationRun {
             ({ original, data }) =>
               desktopRead(original.name) && (data as { kind?: string })?.kind !== "refused",
           ) &&
-          // Either the model named its final outputs, or everything it saved is
-          // there and its latest checks only repeated what it already knew.
-          (this.#steps?.delivered(frames) ||
-            (this.#steps?.settled() && frames.every((frame) => this.#known(frame)))) &&
+          // Everything saved is there. Either the model also named its final outputs,
+          // or its latest checks only repeated what it already knew.
+          this.#steps?.settled() &&
+          (this.#steps.delivered(frames) || frames.every((frame) => this.#known(frame))) &&
           !requestedPolling(ctx) &&
           desktop.canFinish?.()
         )

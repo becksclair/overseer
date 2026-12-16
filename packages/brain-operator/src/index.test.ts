@@ -7238,6 +7238,83 @@ describe("Fireworks foreground Brain", () => {
     expect(h.fixture.requests.every(({ tools }) => tools > 0)).toBe(true);
   });
 
+  const drafts = (...names: string[]) => ({
+    ...outputs(...names),
+    folder: "private-drafts-folder",
+    folderName: "Drafts",
+  });
+  const openDrafts: Proposal = [subfolder[0], subfolder[1], JSON.stringify({ child: "Drafts" })];
+  const unchanged: [Proposal, unknown][] = [
+    [list("first"), windows("Editor")],
+    [list("second"), windows("Editor")],
+  ];
+  test.each<[string, [Proposal | Proposal[], ...unknown[]][]]>([
+    [
+      "an earlier output never appeared",
+      [
+        ...saveBoth.slice(0, 3),
+        [subfolder, outputs()],
+        ...saveBoth.slice(4),
+        [finish("East.png"), outputs("East.png")],
+      ],
+    ],
+    [
+      "one Save had no verified name",
+      [
+        ...saveBoth.slice(0, 4),
+        [pressSave, submitted],
+        ...saveBoth.slice(4),
+        [subfolder, both],
+        ...unchanged,
+      ],
+    ],
+    [
+      "the same name was saved again somewhere unseen",
+      [
+        [subfolder, outputs()],
+        [openDrafts, drafts()],
+        ...saveBoth.slice(1, 3),
+        [openDrafts, drafts("East.svg")],
+        ...saveBoth.slice(1, 3),
+        [subfolder, outputs()],
+        ...unchanged,
+      ],
+    ],
+    [
+      "a repeated name was first saved somewhere unchecked",
+      [
+        [openDrafts, drafts()],
+        ...saveBoth.slice(1, 3),
+        ...saveBoth.slice(1, 3),
+        [openDrafts, drafts("East.svg")],
+        ...unchanged,
+      ],
+    ],
+    [
+      "a first look at another folder with the same contents",
+      [
+        [openDrafts, drafts()],
+        ...saveBoth.slice(1, 3),
+        [openDrafts, drafts("East.svg")],
+        [fileList, { ...rootListing, entries: [], folder: "private-one", folderName: "One" }],
+        [fileList, { ...rootListing, entries: [], folder: "private-two", folderName: "Two" }],
+      ],
+    ],
+  ])("desktop does not offer to finish when %s", async (_, steps) => {
+    const { h } = await finishRun(steps);
+    expect(h.fixture.requests.every(({ tools }) => tools > 0)).toBe(true);
+  });
+
+  test("desktop credits only the listed files when another Save had no verified name", async () => {
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 4),
+      [pressSave, submitted],
+      [subfolder, outputs("East.svg")],
+    ]);
+    expect(note(-1)).not.toContain("say that you saved");
+    expect(note(-1)).not.toContain("adds nothing");
+  });
+
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {
     const replaced = { ...east, entries: [{ ...east.entries[0]!, handle: "private-replacement" }] };
     const { final, previous } = await laterFileHistory([

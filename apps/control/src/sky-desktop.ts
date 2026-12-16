@@ -239,7 +239,7 @@ const reasons: Record<string, string> = {
 };
 /** The dialog may be the very thing to use. Keys reach it only once its window is in front. */
 const dialogBehind =
-  "This window is behind another one, so nothing was sent to it or its dialog. Call desktop_activate_window with the pid and window_id in activate, then repeat the input on the new observation.";
+  "This window is behind another one, so nothing was sent to it or its dialog. If a separate dialog window is in front, use that one first. Otherwise call desktop_activate_window with the pid and window_id in activate, then repeat the input on the new observation.";
 /** More useful than the code alone. Each says what to check next, and that nothing was sent. */
 const causeReasons: Record<SkyCause, string> = {
   covered:

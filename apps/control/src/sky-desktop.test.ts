@@ -2956,7 +2956,7 @@ describe("sky-cua 0.12.14", () => {
       causes: ["dialog"],
       result: {
         kind: "refused",
-        reason: expect.stringContaining("desktop_activate_window"),
+        reason: expect.stringMatching(/separate dialog window.*desktop_activate_window/u),
         activate: { pid: 43, window_id: 8 },
       },
     });
@@ -2973,6 +2973,17 @@ describe("sky-cua 0.12.14", () => {
       result: { kind: "refused", reason: expect.stringContaining("dialog blocks") },
     });
     expect(told.result).not.toHaveProperty("activate");
+  });
+
+  test("a window that lost the front is named so it can be activated", async () => {
+    service.act = () =>
+      refusal("ActionUnsupportedForEnvironment", "macOS window 7 lost focus before physical input");
+    const { id } = await observe({ app: "Paint" });
+    expect(await invoke("desktop_press_key", { observation: id, key: "Meta+S" })).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("desktop_activate_window"),
+      activate: { pid: 43, window_id: 8 },
+    });
   });
 
   describe("the host-only refusal cause", () => {
