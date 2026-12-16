@@ -12,6 +12,7 @@ import {
   type Live,
   type MacOperation,
   type SkyCause,
+  type SkyEffect,
   type SkyElement,
   type SkyNative,
   type SkyOutcome,
@@ -66,8 +67,19 @@ export type SkyDesktopObservation = {
   /** Says what the list leaves out, when it leaves anything out. */
   note?: string;
   accessibility: SkyShot["accessibility"];
+  /** The service can check presses in this window, so `desktop_press_plan` may use it. */
+  canPlan?: true;
   /** Owned by the caller, who erases it after use. */
   png: Uint8Array;
+};
+/** Steps of one plan by number, from 1. */
+export type SkyDesktopPlan = {
+  verified: number[];
+  /** These may have taken effect. None of them may be repeated. */
+  uncertain?: number[];
+  /** Why the first step that was not pressed was held back, without any input. */
+  stopped?: { step: number; code: string; reason: string };
+  notPressed?: number[];
 };
 /** `window_closed` states only that the window is gone, so its effect stays `changed` or `unknown`. */
 export type SkyDesktopProof = {
@@ -107,6 +119,8 @@ export type SkyDesktopResult =
       proof?: SkyDesktopProof;
       /** The service's code when `completed` is false. */
       code?: string;
+      /** Only for `desktop_press_plan`. `effect` is `verified` only when every step was. */
+      plan?: SkyDesktopPlan;
       note?: string;
       /** The same button is still visible. This says nothing about an external effect. */
       buttonStillVisible?: true;
@@ -185,11 +199,24 @@ type Observed = {
 type Place = { find?: string; element: number; offset: number };
 type ObservedAction = Exclude<
   Extract<SkyDesktopCall, { args: { observation: string } }>,
-  { name: "desktop_inspect_elements" }
+  { name: "desktop_inspect_elements" | "desktop_press_plan" }
 >;
-type Step = { input: MacOperation } | { accessibility: AxOperation };
+type PlannedPress = SkyDesktopArguments<"desktop_press_plan">["steps"][number];
+type Expectation = PlannedPress["expect"];
+type Step = { input: MacOperation; effect?: SkyEffect } | { accessibility: AxOperation };
+/** An input that was sent, with the call and snapshot it was sent for. */
+type Sent = {
+  call: ObservedAction;
+  before: Observed;
+  outcome: SkyOutcome;
+  delivered: number;
+  button?: string;
+  /** What the service read back, if it checked the effect. */
+  proof?: SkyDesktopProof;
+};
 type Plan = { steps: Step[] } | { code: string; reason?: string };
 type ImageSize = { width: number; height: number };
+type Refused = Extract<SkyDesktopResult, { kind: "refused" }>;
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
   Extract<SkyDesktopResult, { kind: "action" }>,
@@ -212,6 +239,9 @@ const MAX_WINDOWS = 100;
 const MAX_ELEMENT_CHARS = 16_000;
 const MAX_LABEL_CHARS = 200;
 
+/** The most elements a window may have for the service to run a sequence in it. */
+const MAX_SEQUENCE_ELEMENTS = 96;
+
 const reasons: Record<string, string> = {
   InvalidArguments: "These arguments do not fit the tool.",
   StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
@@ -221,6 +251,7 @@ const reasons: Record<string, string> = {
     "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
   UnknownElement: "The observation has no such element.",
+  PlanNotAllowed: "This cannot run as a plan, so nothing was pressed. Use single steps instead.",
   ButtonDeliveryUncertain:
     "The service did not confirm delivery. This press may already have taken effect. Do not repeat it or switch input methods. Check for the result and explain what remains uncertain.",
   ButtonAlreadyPressed:
@@ -408,6 +439,16 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
     onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
+    const sent = await send(call, live, onCause);
+    return "outcome" in sent ? settle(sent, live) : sent;
+  }
+
+  /** Delivers the input, or says why nothing more was sent. */
+  async function send(
+    call: ObservedAction,
+    live: Live,
+    onCause?: (cause: SkyCause) => void,
+  ): Promise<SkyDesktopResult | Sent> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     let plan = planned(call, before);
@@ -433,7 +474,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       if (base.speechEpoch === (live.input?.speechEpoch() ?? 0)) {
         outcome =
           "input" in step
-            ? await native.input(base.window, base.shot, step.input, issued)
+            ? await native.input(base.window, base.shot, step.input, issued, step.effect)
             : await native.accessibility(base.shot, step.accessibility, issued);
         if (outcome.kind === "confirmed") {
           delivered = ++index;
@@ -478,7 +519,6 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       keep(undefined);
     }
 
-    const completed = outcome.kind === "confirmed";
     if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
     const because = "cause" in outcome && outcome.cause;
@@ -524,7 +564,19 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     }
 
     refusedGesture = undefined;
-    const judged = await judge(aimed, base, completed, live);
+    const [step] = plan.steps;
+    const proof =
+      outcome.kind === "confirmed" && outcome.verified && step && "input" in step && step.effect
+        ? receiptProof(step.effect)
+        : undefined;
+    return { call: aimed, before: base, outcome, delivered, button, proof };
+  }
+
+  /** Reads the window back after an input, and reports what became of it. */
+  async function settle(sent: Sent, live: Live): Promise<SkyDesktopResult> {
+    const { call, outcome, button } = sent;
+    const completed = outcome.kind === "confirmed";
+    const judged = await judge(call, sent.before, completed, live, sent.proof);
     if (!isLive(live)) {
       judged.observation?.png.fill(0);
       keep(undefined);
@@ -573,16 +625,147 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       return "ButtonAlreadyPressed";
   }
 
+  /**
+   * Presses the steps in order and stops at the first that is not verified. The speech hold and the
+   * grant are checked before every press. Between presses it looks again, for itself only.
+   */
+  async function pressPlan(
+    { args: { observation, steps } }: Extract<SkyDesktopCall, { name: "desktop_press_plan" }>,
+    live: Live,
+    onCause?: (cause: SkyCause) => void,
+  ): Promise<SkyDesktopResult> {
+    const before = latest;
+    if (!before || before.id !== observation) return refused("StaleObservation");
+    const denied = planDenied(steps, before);
+    if (denied) return refused("PlanNotAllowed", { reason: denied });
+
+    const together = await pressSequence(steps, before, live);
+    if (together && "kind" in together) return together;
+    let done = together?.verified ?? 0;
+    let last = together?.last;
+    let uncertain = together?.uncertain ?? [];
+    let stopped: Refused | undefined;
+    while (done < steps.length && !uncertain.length) {
+      let step: PlannedPress | undefined = steps[done]!;
+      let seen = before;
+      if (together || last) {
+        const fresh = await see(before.window, live).catch(() => undefined);
+        if (!isLive(live)) {
+          fresh?.png.fill(0);
+          return cancelled(!!last);
+        }
+        step = fresh && followed(steps, done, before, fresh.observed);
+        if (!fresh || !step) {
+          stopped = fresh
+            ? refused("SnapshotStale", { observation: view(fresh.observed, fresh.png) })
+            : refused("ServiceUnavailable");
+          break;
+        }
+        fresh.png.fill(0);
+        seen = fresh.observed;
+      }
+      const sent = await send(pressOf(step, seen), live, last ? undefined : onCause).catch(
+        (error) => {
+          // A failed recheck sent nothing, but it must not hide the presses before it.
+          if (!last) throw error;
+          if (!isLive(live)) return cancelled(true);
+          return refused(error instanceof SkyRefusal ? error.code : "ServiceUnavailable");
+        },
+      );
+      if (!("outcome" in sent)) {
+        if (sent.kind === "cancelled") return cancelled(!!last || sent.dispatched);
+        if (sent.kind !== "refused") return sent;
+        stopped = sent;
+        break;
+      }
+      last = sent;
+      if (sent.proof) done++;
+      else uncertain = [done];
+    }
+    if (!last) {
+      if (!together || stopped!.observation) return stopped!;
+      // The model never saw the snapshot that this was refused on.
+      const { observed, png } = await readBack(before.window, live);
+      return { ...stopped!, ...(observed && png && { observation: view(observed, png) }) };
+    }
+
+    const numbers = steps.map((_, index) => index + 1);
+    const notPressed = numbers.slice(done + uncertain.length);
+    const plan: SkyDesktopPlan = {
+      verified: numbers.slice(0, done),
+      ...(uncertain.length && { uncertain: uncertain.map((index) => index + 1) }),
+      ...(stopped && { stopped: { step: done + 1, code: stopped.code, reason: stopped.reason } }),
+      ...(notPressed.length && { notPressed }),
+    };
+    const shown = { kind: "action" as const, action: "desktop_press_plan" as const, plan };
+    if (stopped?.observation)
+      return { ...shown, completed: true, effect: "changed", observation: stopped.observation };
+    const settled = await settle(last, live);
+    if (settled.kind !== "action") return settled;
+    const { proof, ...result } = settled;
+    if (!uncertain.length && !stopped) return { ...settled, ...shown };
+    return {
+      ...result,
+      ...shown,
+      completed: !uncertain.length,
+      effect: uncertain.length || !result.observation ? "unknown" : "changed",
+      ...(proof?.kind === "window_closed" && { proof }),
+      ...(uncertain.length && { note: reasons.ButtonDeliveryUncertain }),
+    };
+  }
+
+  /** One request for the whole plan, where the service allows it. Undefined when it was not tried. */
+  async function pressSequence(steps: PlannedPress[], before: Observed, live: Live) {
+    const titles = sequenceOf(steps, before);
+    if (!titles) return;
+    const { window, shot } = before;
+    // Each press is remembered under the title it was made at.
+    const buttons = steps.map((step, index) =>
+      buttonKey(pressOf(step, before), {
+        ...before,
+        shot: { ...shot, title: titles[index - 1]?.title ?? shot.title },
+      }),
+    );
+    if (buttons.some((button) => button && pressed.has(button))) return;
+    const issued = await inputGrant(live);
+    if (!issued) return cancelled(false);
+    if (before.speechEpoch !== (live.input?.speechEpoch() ?? 0)) return;
+
+    keep(undefined);
+    const {
+      verified,
+      uncertain,
+      code = "Unknown",
+    } = await native.sequence(window, shot, titles, issued);
+    if (!isLive(live)) return cancelled(verified > 0 || uncertain.length > 0);
+    for (const index of uncertain) {
+      const button = buttons[index];
+      if (button) pressed.set(button, "uncertain");
+    }
+    const at = uncertain[0] ?? verified - 1;
+    const last: Sent | undefined = steps[at] && {
+      call: pressOf(steps[at], before),
+      before,
+      delivered: 1,
+      ...(uncertain.length
+        ? { outcome: { kind: "unknown", code } }
+        : { outcome: { kind: "confirmed", codes: [] }, proof: titleProof }),
+    };
+    return { verified, uncertain, last };
+  }
+
   /** Reads the window back until it shows an effect, at most twice. */
   async function judge(
     call: SkyDesktopCall,
     before: Observed,
     completed: boolean,
     live: Live,
+    /** The service already checked the effect, so one look is enough. */
+    receipt?: SkyDesktopProof,
   ): Promise<Judged> {
     const knownBefore = known;
     let last = await readBack(before.window, live);
-    let proof = last.observed && prove(call, before.shot, last.observed.shot);
+    let proof = receipt ?? (last.observed && prove(call, before.shot, last.observed.shot));
     // A new title means the window now shows something else, which may not have drawn yet.
     if (
       last.observed &&
@@ -728,6 +911,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         case "desktop_activate_window":
         case "desktop_launch_app":
           return await bring(call, live, onCause);
+        case "desktop_press_plan":
+          return await pressPlan(call, live, onCause);
         default:
           return await act(call, live, onCause);
       }
@@ -819,7 +1004,7 @@ function refused(
       "reason" | "repeatedGesture" | "activate" | "observation" | "windows" | "windowsOmitted"
     >
   > = {},
-) {
+): Refused {
   return { kind: "refused" as const, code, reason: reasons[code] ?? unavailable, ...extra };
 }
 
@@ -872,7 +1057,8 @@ function choose(
 const input = (operation: MacOperation): Step => ({ input: operation });
 
 /** Resolves a call against the observation the model chose from, before any input. */
-function planned(call: ObservedAction, { shot }: Observed): Plan {
+function planned(call: ObservedAction, observed: Observed): Plan {
+  const { shot } = observed;
   const inside = ({ x, y }: { x: number; y: number }) => x < shot.width && y < shot.height;
   const aimed = (
     { x, y, element }: { x?: number; y?: number; element?: number },
@@ -938,22 +1124,24 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
       return { steps: [input({ kind: "set_value", element_index: element, value })] };
     }
     case "desktop_element": {
-      const { element, operation, action, offset, length } = call.args;
-      const observed = shot.elements[element];
-      if (!observed) return { code: "UnknownElement" };
+      const { element, operation, action, offset, length, expect } = call.args;
+      const target = shot.elements[element];
+      if (!target || (expect?.element !== undefined && !shot.elements[expect.element]))
+        return { code: "UnknownElement" };
       if (operation === "select_text") {
         if (typeof offset !== "number" || typeof length !== "number")
           return { code: "InvalidArguments" };
-        if (!canSelectText(observed, shot.capabilities))
+        if (!canSelectText(target, shot.capabilities))
           return { code: "ActionUnsupportedForEnvironment" };
-        if (!observed.state_flags.includes("focused"))
+        if (!target.state_flags.includes("focused"))
           return { code: "ActionUnsupportedForEnvironment", reason: causeReasons.focus };
         return { steps: [input({ kind: "select_text", element_index: element, offset, length })] };
       }
       if (operation === "perform" && /^select[ _-]?text$/iu.test(action?.trim() ?? ""))
         return { code: "ActionUnsupportedForEnvironment", reason: namedTextSelection };
-      const exact = controlOperation(call.args, observed, shot.capabilities);
-      if (exact) return { steps: [input(exact)] };
+      const exact = controlOperation(call.args, target, shot.capabilities);
+      const effect = expect && exact?.kind === "press" ? effectOf(expect, observed) : undefined;
+      if (exact) return { steps: [{ input: exact, effect }] };
       return {
         steps: [
           {
@@ -1053,7 +1241,13 @@ function recheck(call: ObservedAction, before: Observed, after: Observed) {
   if (!("element" in call.args) || call.args.element === undefined) return;
   const element = sameControl(call.args.element, before.shot, after.shot)?.element_index;
   if (element === undefined) return;
-  const aimed = { ...call, args: { ...call.args, element } } as ObservedAction;
+  const args = { ...call.args, element };
+  if ("expect" in args && args.expect?.element !== undefined) {
+    const evidence = sameEvidence(args.expect.element, before.shot, after.shot);
+    if (!evidence) return;
+    args.expect = { ...args.expect, element: evidence.element_index };
+  }
+  const aimed = { ...call, args } as ObservedAction;
   const plan = planned(aimed, after);
   if ("steps" in plan) return { call: aimed, plan };
 }
@@ -1061,13 +1255,19 @@ function recheck(call: ObservedAction, before: Observed, after: Observed) {
 /**
  * This control in a newer snapshot, if nothing that gives it its meaning changed: its window, any
  * dialog or menu, the control itself, what surrounds or covers it, and the window's selections and
- * text. Other pixels and controls may differ.
+ * text. Other pixels and controls may differ. Inside a plan, the presses before it may have changed
+ * the title, their own controls, and any selection or text.
  */
-function sameControl(index: number, before: Observed["shot"], after: Observed["shot"]) {
+function sameControl(
+  index: number,
+  before: Observed["shot"],
+  after: Observed["shot"],
+  plan?: { title: string; touched: number[] },
+) {
   const target = before.elements[index];
   if (
     !target ||
-    before.title !== after.title ||
+    (plan?.title ?? before.title) !== after.title ||
     before.bounds !== after.bounds ||
     before.width !== after.width ||
     before.height !== after.height ||
@@ -1077,7 +1277,9 @@ function sameControl(index: number, before: Observed["shot"], after: Observed["s
 
   const wanted = placeOf(target, before);
   const [found, another] = after.elements.filter((element) => placeOf(element, after) === wanted);
-  if (!wanted || !found || another || face(found) !== face(target)) return;
+  if (!wanted || !found || another) return;
+  const touched = new Set(plan?.touched.map((at) => spotOf(before.elements[at]!)));
+  if (!touched.has(spotOf(target)) && face(found) !== face(target)) return;
   if (!found.state_flags.includes("enabled") || isConcealed(found)) return;
   if (found.text?.content_suppressed || found.text?.truncated || !visibleCenter(found, after))
     return;
@@ -1085,8 +1287,184 @@ function sameControl(index: number, before: Observed["shot"], after: Observed["s
   // Its place alone does not tell it from another one like it, so nothing else may have changed.
   const distinct = isNamed(target) && !hasTwin(target, before) && !hasTwin(found, after);
   const rest = (control: SkyElement, shot: Observed["shot"]) =>
-    shot.elements.filter((item) => !distinct || givesMeaning(item, control, shot)).map(face);
+    plan
+      ? shot.elements
+          .filter((item) => item.role !== "window" && !touched.has(spotOf(item)))
+          .filter((item) => !distinct || isBeside(item, control, shot))
+          .map((item) => labelIn(item, shot))
+      : shot.elements.filter((item) => !distinct || givesMeaning(item, control, shot)).map(face);
   return isDeepStrictEqual(rest(target, before), rest(found, after)) ? found : undefined;
+}
+
+/** The element that shows a press's effect, if it still shows the same as before. */
+function sameEvidence(index: number, before: Observed["shot"], after: Observed["shot"]) {
+  const target = before.elements[index]!;
+  const wanted = placeOf(target, before);
+  const [found, another] = after.elements.filter((element) => placeOf(element, after) === wanted);
+  return wanted && !another && found && face(found) === face(target) ? found : undefined;
+}
+
+/**
+ * The next step of a plan in a newer snapshot, after the steps before it were verified. Undefined
+ * when its control or its evidence is not where the model saw it, or cannot be checked.
+ */
+function followed(steps: PlannedPress[], done: number, before: Observed, after: Observed) {
+  const { element, expect } = steps[done]!;
+  const past = steps.slice(0, done);
+  const changed = past.length
+    ? {
+        title: past.findLast((step) => step.expect.title)?.expect.title ?? before.shot.title,
+        touched: past.flatMap((step) => [step.element, step.expect.element ?? step.element]),
+      }
+    : undefined;
+  const control = sameControl(element, before.shot, after.shot, changed);
+  if (!control) return;
+  const step = { element: control.element_index, expect: { ...expect } };
+  if (expect.element !== undefined) {
+    // An earlier step may have changed what it shows. The service checks the new state first.
+    const spot = (item: SkyElement, shot: Observed["shot"]) =>
+      JSON.stringify([
+        item.parent_index == null ? null : placeOf(shot.elements[item.parent_index]!, shot),
+        spotOf(item),
+      ]);
+    const wanted = spot(before.shot.elements[expect.element]!, before.shot);
+    const [found, another] = after.shot.elements.filter(
+      (item) => spot(item, after.shot) === wanted,
+    );
+    if (!found || another) return;
+    step.expect.element = found.element_index;
+  }
+  return effectOf(step.expect, after) && step;
+}
+
+function pressOf({ element, expect }: PlannedPress, { id }: Observed): ObservedAction {
+  const args = { observation: id, element, operation: "activate" as const, expect };
+  return { name: "desktop_element", args };
+}
+
+/** The service checks a press only in a focused window without a dialog or menu. */
+function canCheck({ window, shot }: Observed) {
+  return (
+    shot.capabilities.has("mac.effect.v1") &&
+    shot.capabilities.has("mac.press") &&
+    window.focused &&
+    !window.hidden &&
+    !shot.elements.some(({ role }) => role !== "window" && layers.has(role))
+  );
+}
+
+/** The service compares 1 to 256 bytes. */
+function fitsEffect(text: string | null | undefined): text is string {
+  const size = Buffer.byteLength(text ?? "");
+  return size > 0 && size <= 256;
+}
+
+/** The effect to check, if the service can check it and it does not hold yet. */
+function effectOf(expect: Expectation, observed: Observed): SkyEffect | undefined {
+  if (!canCheck(observed)) return;
+  const { title, element, value, selected } = expect;
+  const { shot } = observed;
+  if (title !== undefined)
+    return fitsEffect(title) && fitsEffect(shot.title) && title !== shot.title
+      ? { kind: "window_title", expected: title }
+      : undefined;
+  const shown = element === undefined ? undefined : shot.elements[element];
+  if (!shown || element === undefined || isConcealed(shown) || shown.text?.content_suppressed)
+    return;
+  if (selected !== undefined)
+    return isSelected(shown) === selected
+      ? undefined
+      : { kind: "selected", element_index: element, expected: selected };
+
+  const editable = shown.supports_editable_text || shown.semantic_actions.includes("set_value");
+  const readable = !!shown.numeric_value || (shown.role === "text" && !editable);
+  const now = shown.value ?? shown.name;
+  if (!readable || !fitsEffect(value) || !fitsEffect(now) || value === now) return;
+  return { kind: "value", element_index: element, expected: value };
+}
+
+/** Like `text selection`, it names what was checked and never repeats it. */
+const titleProof: SkyDesktopProof = { kind: "state", observed: "window title" };
+function receiptProof(effect: SkyEffect): SkyDesktopProof {
+  if (effect.kind === "window_title") return titleProof;
+  if (effect.kind === "value") return { kind: "state", observed: "control value" };
+  return { kind: "state", observed: effect.expected ? "selected" : "not selected" };
+}
+
+const plannable = new Set(["button", "checkbox", "radio_button", "tab"]);
+/**
+ * Words on controls that can commit, destroy or spend something. A plan has no look in between, so
+ * it leaves them to single steps. The operator is told the same, for labels in other languages.
+ */
+const consequential = new RegExp(
+  `\\b(?:${[
+    "send|submit|post|publish|share|reply|forward|call|dial|join|invite",
+    "save|export|download|upload|import|replace|overwrite|merge|sync",
+    "delet|remov|eras|trash|discard|clear|empty|reset|revert|restore|eject|unpair|clos|quit|leav",
+    "buy|purchas|pay|payment|order|check ?out|subscrib|unsubscrib|donat|transfer|withdraw|book",
+    "approv|accept|reject|declin|deny|agree|allow|authoriz|authoris|grant|confirm|sign|log ?(?:in|out)",
+    "install|uninstall|updat|upgrad|restart|shut ?down|ok|okay|yes|done|finish|appl|proceed|continue",
+  ].join("|")})(?:e|y|s|es|ed|ing|al|t|ted|ting)?\\b`,
+  "iu",
+);
+
+/** Why these steps may not run as one plan. Nothing was sent. */
+function planDenied(steps: PlannedPress[], observed: Observed) {
+  const { shot } = observed;
+  if (!canCheck(observed))
+    return "Presses cannot be checked here, so nothing was pressed. Plans need an observation with canPlan. Use single steps.";
+  for (const [index, { element, expect }] of steps.entries()) {
+    const step = `Nothing was pressed. Step ${index + 1}`;
+    const control = shot.elements[element];
+    if (!control || (expect.element !== undefined && !shot.elements[expect.element]))
+      return `${step} names an element that this observation does not have.`;
+    const press = { observation: "", element, operation: "activate" as const, expect };
+    if (
+      !plannable.has(control.role) ||
+      !isNamed(control) ||
+      !visibleCenter(control, shot) ||
+      controlOperation(press, control, shot.capabilities)?.kind !== "press"
+    )
+      return `${step} is not a labelled, enabled and visible button, checkbox, radio button or tab.`;
+    const words = [control.name, control.description]
+      .join(" ")
+      .replaceAll(/(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/gu, " ")
+      .replaceAll("_", " ");
+    if (consequential.test(words))
+      return `${step} may send, save, delete, buy, approve or close something. Press it by itself.`;
+  }
+  if (!effectOf(steps[0]!.expect, observed))
+    return "Nothing was pressed. The result expected from step 1 already holds or cannot be checked.";
+}
+
+/** The plan as one service request: ordinary buttons that each change the title, and no editor. */
+function sequenceOf(steps: PlannedPress[], { shot }: Observed) {
+  const { elements } = shot;
+  if (
+    !shot.capabilities.has("mac.sequence.v1") ||
+    shot.accessibility !== "complete" ||
+    elements.length > MAX_SEQUENCE_ELEMENTS ||
+    elements.some(
+      (item) =>
+        item.role === "document" ||
+        item.supports_editable_text ||
+        (textFields.has(item.role) && item.semantic_actions.includes("set_value")),
+    )
+  )
+    return;
+  const sequence: { element: number; name: string; title: string }[] = [];
+  let previous: string | undefined = shot.title;
+  for (const { element, expect } of steps) {
+    const { role, name, bounds } = elements[element]!;
+    const { title } = expect;
+    const twins = elements.filter((item) => item.role === role && item.name === name);
+    if (role !== "button" || !bounds || !fitsEffect(name) || !name.trim() || twins.length > 1)
+      return;
+    if (!fitsEffect(title) || title === previous) return;
+    sequence.push({ element, name, title });
+    previous = title;
+  }
+  return sequence;
 }
 
 /** Its position, and what it and everything it is in are called. Undefined in a bad tree. */
@@ -1094,7 +1472,8 @@ function placeOf(element: SkyElement, { elements }: Observed["shot"]) {
   const place: unknown[] = [element.bounds];
   let node = element;
   for (;;) {
-    place.push([node.role, node.name, node.description]);
+    // The title is compared on its own, because a plan may change it.
+    place.push([node.role, node.role === "window" ? undefined : node.name, node.description]);
     if (node.parent_index == null) return JSON.stringify(place);
     // The snapshot is in tree order. A bad or cyclic link proves nothing.
     if (node.parent_index >= node.element_index) return;
@@ -1124,13 +1503,17 @@ const layers = new Set(["window", "dialog", "popover", "menu"]);
 const textFields = new Set(["text", "combo_box"]);
 
 /** Whether another element says what a control would act on, or could be in its way. */
-function givesMeaning(item: SkyElement, target: SkyElement, { elements }: Observed["shot"]) {
+function givesMeaning(item: SkyElement, target: SkyElement, shot: Observed["shot"]) {
   if (item === target) return false;
   if (layers.has(item.role)) return true;
   const { state_flags, semantic_actions } = item;
   if (state_flags.some((flag) => flag === "selected" || flag.startsWith("toggle_"))) return true;
   if (textFields.has(item.role) && semantic_actions.includes("set_value")) return true;
+  return isBeside(item, target, shot);
+}
 
+/** Whether it covers the target, or is on its line or in its group. */
+function isBeside(item: SkyElement, target: SkyElement, { elements }: Observed["shot"]) {
   const above = (parent: SkyElement, child: SkyElement) => {
     let node = child;
     // The snapshot is in tree order, so this ends even with a bad link.
@@ -1142,10 +1525,22 @@ function givesMeaning(item: SkyElement, target: SkyElement, { elements }: Observ
   };
   // What it is in was already compared by name.
   if (above(item, target)) return false;
-  // Whatever covers it, and the rest of its row.
   if (onOneLine(item, target)) return true;
   const group = target.parent_index == null ? undefined : elements[target.parent_index]!;
   return !!group && group.role !== "window" && group.role !== "document" && above(group, item);
+}
+
+function spotOf({ role, bounds }: SkyElement) {
+  return JSON.stringify([role, bounds?.x, bounds?.y]);
+}
+
+/** What it is, without the states that another press can change. */
+function labelIn(element: SkyElement, shot: Observed["shot"]) {
+  const { role, name, description, bounds, semantic_actions } = element;
+  // A window can repeat its title in a label, which then grows with it.
+  if (role === "text" && (name === shot.title || valueOf(element) === shot.title)) return "title";
+  const fixed = role === "text" && !semantic_actions.includes("set_value");
+  return JSON.stringify([role, name, description, bounds, fixed ? valueOf(element) : undefined]);
 }
 
 function onOneLine({ bounds: a }: SkyElement, { bounds: b }: SkyElement) {
@@ -1779,7 +2174,8 @@ function attached(windows: SkyWindow[]) {
   };
 }
 
-function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
+function view(observed: Observed, png: Uint8Array, find?: string) {
+  const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
   const listed = listElements(shot, find);
   return {
@@ -1789,6 +2185,7 @@ function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
     height,
     ...listed,
     accessibility,
+    ...(canCheck(observed) && { canPlan: true as const }),
     png,
   };
 }

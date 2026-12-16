@@ -175,12 +175,20 @@ function actionKeys({ name, arguments: args }: ToolCall) {
   const { observation, ...input } = args;
   const keys = [digest(actionIdentity(name, input))];
   if (typeof observation === "string") keys.push(digest(observation));
+  // A single press must not repeat one that a plan already made.
+  if (name === "desktop_press_plan" && Array.isArray(input.steps))
+    for (const step of input.steps) {
+      const press = { element: step?.element, operation: "activate" };
+      keys.push(digest(actionIdentity("desktop_element", press)));
+    }
   return keys;
 }
 
 function actionIdentity(name: string, input: Record<string, unknown>) {
   // An intentional repeat must be a new proposal, never a preflight repair.
   if (name === "desktop_click" || name === "desktop_element") delete input.repeat_for;
+  // What a press should show doesn't make it another press.
+  if (name === "desktop_element") delete input.expect;
   if (name === "desktop_press_key") {
     if (typeof input.key === "string") input.key = chordIdentity(input.key);
     input.times ??= 1;
@@ -911,6 +919,16 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
           "perform",
         ].find((op) => op === args.operation),
       };
+    case "press_plan": {
+      const { plan } = (data ?? {}) as { plan?: { verified?: unknown; uncertain?: unknown } };
+      const presses = (list: unknown) =>
+        Array.isArray(list) ? list.filter((at) => count(at, 0, 4)) : [];
+      return {
+        ...step,
+        verifiedPresses: presses(plan?.verified),
+        ...(plan?.uncertain !== undefined && { uncertainPresses: presses(plan.uncertain) }),
+      };
+    }
     case "observe":
     case "inspect_elements":
     case "list_windows":

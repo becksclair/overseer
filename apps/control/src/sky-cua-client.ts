@@ -296,7 +296,8 @@ export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) 
 
 /**
  * Sends one NDJSON request on its own connection and returns the one-line answer. `maySend` has the
- * last word, once connected.
+ * last word, once connected. `withdraw` closes only the sending side, for a request that the
+ * service then stops and still answers.
  */
 export function exchange(
   socketPath: string,
@@ -304,6 +305,7 @@ export function exchange(
   signal: AbortSignal,
   maySend: () => boolean = () => true,
   maxResponseBytes = MAX_RESPONSE_BYTES,
+  withdraw?: AbortSignal,
 ): Promise<unknown> {
   const { promise, resolve, reject } = Promise.withResolvers<unknown>();
   const chunks: Buffer[] = [];
@@ -336,9 +338,12 @@ export function exchange(
   });
   signal.addEventListener("abort", fail, { once: true });
   if (signal.aborted) fail();
+  const onWithdraw = () => void socket.end();
+  withdraw?.addEventListener("abort", onWithdraw, { once: true });
 
   return promise.finally(() => {
     signal.removeEventListener("abort", fail);
+    withdraw?.removeEventListener("abort", onWithdraw);
     socket.destroy();
     // Even a pixel-only answer names the window's title.
     for (const chunk of chunks) chunk.fill(0);
