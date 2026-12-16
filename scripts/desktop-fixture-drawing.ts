@@ -437,7 +437,9 @@ export function verifyExcalidrawScene(
       if (boxIdx >= 0 && !usedBoxIndices.has(boxIdx)) {
         matchedBoxIdx = boxIdx;
         matchedRaw = node.raw;
-        break;
+        // A different capitalization can explain a failure, but it should
+        // not hide a later exact match associated with an eligible box.
+        if (!exactCase || labelWords(node.raw) === labelWords(label)) break;
       }
     }
     if (matchedBoxIdx >= 0) {

@@ -378,6 +378,14 @@ describe("verifyExcalidrawScene", () => {
     expect(res.labelCaseMismatches).toEqual(["Intake", "Ship"]);
   });
 
+  test("an exact-case label takes precedence over an earlier folded match", () => {
+    const scene = sampleValidExcalidrawScene();
+    scene.elements.unshift({ ...scene.elements[1]!, id: "folded", text: "intake" });
+    const exact = verifyExcalidrawScene(scene, ["Intake", "Ship"], { exactCase: true });
+    expect(exact.ok).toBe(true);
+    expect(exact.labelCaseMismatches).toEqual([]);
+  });
+
   test("an exact case requirement still allows a label to wrap inside its box", () => {
     const wrapped = JSON.stringify(sampleValidExcalidrawScene()).replaceAll(
       "Intake",
