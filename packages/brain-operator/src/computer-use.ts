@@ -1841,18 +1841,21 @@ class StepHistory {
       if (!fileStep) continue;
       const row = data as Record<string, unknown> | undefined;
       if (fileChange(fileStep.proofKind)) {
-        const destination = digest((row!.proof as { folder: string }).folder);
+        const proof = row!.proof as { folder: string; sourceOutsideRoot?: unknown };
+        const destination = digest(proof.folder);
         // A rename without a destination stays in its own folder. A move
         // can also invalidate the old location, including a replaced handle.
+        // No listing shows a location outside the root.
         const relocated = original.arguments.folder !== undefined;
         for (const [prior, { folder: key }] of this.#listings) {
           if (
             key === destination ||
             (fileStep.folderName && prior.folderName === fileStep.folderName) ||
             (relocated &&
-              (!fileStep.sourceFolderName ||
-                !prior.folderName ||
-                prior.folderName === fileStep.sourceFolderName))
+              (!prior.folderName ||
+                (fileStep.sourceFolderName
+                  ? prior.folderName === fileStep.sourceFolderName
+                  : proof.sourceOutsideRoot !== true)))
           )
             retire(prior);
         }

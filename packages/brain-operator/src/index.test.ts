@@ -7567,6 +7567,25 @@ describe("Fireworks foreground Brain", () => {
     expect(note(-1)).not.toContain("say that you saved");
   });
 
+  test.each([
+    ["outside the chosen folder", { sourceOutsideRoot: true }, true],
+    ["unknown", {}, false],
+  ])(
+    "desktop credits a Save after moving in a file whose source is %s",
+    async (_, source, credited) => {
+      const proof = { ...moved.proof, folder: drafts().folder, folderName: "Drafts", ...source };
+      const { note } = await finishRun([
+        ...saveBoth.slice(0, 4),
+        [
+          [fileMove[0], fileMove[1], `{"source":"private-source","folder":"${drafts().folder}"}`],
+          { ...moved, proof },
+        ],
+        [subfolder, outputs("East.svg")],
+      ]);
+      expect(note(-1).includes("say that you saved")).toBe(credited);
+    },
+  );
+
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {
     const replaced = { ...east, entries: [{ ...east.entries[0]!, handle: "private-replacement" }] };
     const { final, previous } = await laterFileHistory([

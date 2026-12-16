@@ -173,8 +173,11 @@ mac.each([move, rename])("a confirmed browser download is a single source for %s
       name: leaf,
       sourceAbsent: true,
       folderName: "Assets",
+      sourceOutsideRoot: true,
     },
   });
+  // As with its metadata, nothing outside the chosen folder is named.
+  expect(JSON.stringify(moved)).not.toContain("Downloads");
   expect(existsSync(f.file)).toBe(false);
   expect(statSync(join(f.destination, leaf), { bigint: true }).ino).toBe(f.info.ino);
   expect(readFileSync(join(f.downloads, "unrelated.txt"), "utf8")).toBe("untouched");

@@ -118,6 +118,8 @@ export type DesktopFilesResult =
         folder: string;
         folderName?: string;
         sourceFolderName?: string;
+        /** A claimed download came from a folder that is never named. */
+        sourceOutsideRoot?: true;
         name: string;
         sourceAbsent: true;
       };
@@ -1027,7 +1029,9 @@ function service(
               kind: call.name === "desktop_move_file" ? "file_moved" : "file_renamed",
               folder: target.entry.handle,
               folderName: target.entry.name,
-              ...(call.args.folder !== undefined && { sourceFolderName: source.parent.entry.name }),
+              ...(source.parent === outside?.parent
+                ? { sourceOutsideRoot: true as const }
+                : call.args.folder !== undefined && { sourceFolderName: source.parent.entry.name }),
               name: after.name,
               sourceAbsent: true,
             },
