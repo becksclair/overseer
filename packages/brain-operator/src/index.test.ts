@@ -6274,6 +6274,100 @@ describe("Fireworks foreground Brain", () => {
 
   const typedSave = { ...typed("verified"), proof: { kind: "text", fileNameField: true } };
 
+  test("desktop keeps a dictated reopen target and its actual parent in a two-format picker", async () => {
+    const text =
+      "In Brave reopen signal dash flow dot Excalidraw from the Drawings folder inside Studio Room in Excalidraw. Tell me the labels and the arrow direction from the reopened drawing. Do not edit it.";
+    const root = { ...singleChart.root, name: "Studio Room" };
+    const folder = {
+      ...singleChart,
+      root,
+      folderName: "Drawings",
+      entries: [
+        { ...fileEntry, name: "signal-flow.excalidraw" },
+        { ...fileEntry, handle: "private-png", name: "signal-flow.png" },
+      ],
+    };
+    const frame = capturedApp("Browser", "Canvas");
+    const picker = {
+      ...frame,
+      observation: {
+        ...frame.observation,
+        elements: [{ role: "dialog", label: "private-picker", box: [7, 9, 300, 240] }],
+      },
+    };
+    const child: Proposal = ["private-files", fileList[1], '{"child":"Drawings"}'];
+    const h = await jointEvidence(
+      [[fileList], [child], [preview], [list("apps")]],
+      [{ ...rootListing, root, folderName: root.name }, folder, picker, windows("Other")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const messages = JSON.parse(h.wire[3]!);
+    const history = messages
+      .findLast((m: { role: string }) => m.role === "tool")
+      .content.split('"priorSteps"')
+      .at(-1);
+    expect(history).toContain('"finderRoot":true');
+    expect(history).toContain('"directChildOf":"Studio Room"');
+    expect(history).toContain('"requestedFiles":["signal-flow.excalidraw"]');
+    expect(history).not.toMatch(
+      /signal-flow\.png|private-|listedFiles|window_id|submitted|opened/u,
+    );
+    const note = messages.at(-1).content;
+    expect(note).toContain("inside the dialog");
+    expect(note).toContain("select the file");
+    expect(note).not.toMatch(/signal-flow|Studio Room|Drawings|private-/u);
+    expect(JSON.stringify(h.transcripts.commits)).not.toMatch(
+      /finderRoot|directChildOf|requestedFiles/u,
+    );
+    expect(h.calls).toEqual([fileList[0], child[0], preview[0], "private-apps"]);
+  });
+
+  test("desktop marks only the verified caller-named Finder root, never a similarly named child", async () => {
+    const root = { ...singleChart.root, name: "Studio" };
+    const child: Proposal = ["private-files", fileList[1], '{"child":"Studio"}'];
+    for (const [result, call, text, marked] of [
+      [{ ...rootListing, root, folderName: root.name }, fileList, "List Studio.", true],
+      [{ ...singleChart, root, folderName: root.name }, child, "List Studio.", false],
+      [{ ...rootListing, root, folderName: "Other" }, fileList, "List Other.", false],
+      [
+        { ...rootListing, root, folderName: root.name },
+        fileList,
+        "List the current folder.",
+        false,
+      ],
+      [
+        { ...rootListing, root: { ...root, name: "secret" }, folderName: "secret" },
+        fileList,
+        "List secret.",
+        false,
+      ],
+    ] as const) {
+      const h = await jointEvidence([[call], [preview]], [result, shot]);
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      const history = JSON.parse(h.wire[2]!).findLast(
+        (m: { role: string }) => m.role === "tool",
+      ).content;
+      expect(history.includes('"finderRoot":true')).toBe(marked);
+    }
+  });
+
+  test("desktop offers a fresh view after a refused file read without hunting for selectors", async () => {
+    const h = await jointEvidence(
+      [[preview], [fileList, subfolder]],
+      [
+        capturedApp("Viewer"),
+        rootListing,
+        { kind: "refused", code: "StaleEntry", reason: "private-reason" },
+      ],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(JSON.parse(h.wire[2]!).at(-1).content).toContain("desktop_observe({})");
+  });
+
   test("desktop file work can refresh the selected window after a folder-only turn", async () => {
     const h = await jointEvidence(
       [[preview], [subfolder], [list("apps")], [preview], [subfolder]],
@@ -7126,6 +7220,7 @@ describe("Fireworks foreground Brain", () => {
     "lastCapturedApp",
     "filePanelSubmitted",
     "directChildOf",
+    "finderRoot",
     "newlyListedFiles",
   ])("desktop file progress keeps %s out of speech", async (label) => {
     const h = await fileSetup([], [singleChart]);
@@ -8742,6 +8837,8 @@ describe("Fireworks foreground Brain", () => {
     ],
     ["Rename Report.pdf to week dash two dot docx.", ["week-two.docx"]],
     ["Call it budget under score draft dot md.", ["budget_draft.md"]],
+    ["Open budget dash draft dot PNG from Archive.", ["budget-draft.png"]],
+    ["In Viewer reopen Budget dash Draft dot PNG from Archive.", ["Budget-Draft.png"]],
     // A negative or a change of mind affects only the name it is about.
     ["Don't move the original, just save it as budget dash draft dot png.", ["budget-draft.png"]],
     ["Use budget, no, save it as budget dash draft dot png.", ["budget-draft.png"]],
@@ -8755,6 +8852,11 @@ describe("Fireworks foreground Brain", () => {
     // The start, separator or format is uncertain.
     "Save it as quarterly budget dash draft dot PNG.",
     "Open budget dash draft dot PNG.",
+    "Do not reopen budget dash draft dot PNG from Archive.",
+    "Reopen quarterly budget dash draft dot PNG from Archive.",
+    "Reopen budget dash draft dot PNG from Archive. Wait, load another one.",
+    "Keep the dialog open budget dash draft dot PNG from Archive.",
+    "Reopen budget dash draft dot PNG from Archive with the word dash.",
     "Save it as good as new dash draft dot PNG.",
     "Rename the letter to mom dash draft dot PNG to Final.",
     "Save it as budget dash flow chart dot PNG.",
@@ -9076,6 +9178,7 @@ describe("Fireworks foreground Brain", () => {
       expect(owner.content[0].text).toContain(check);
       expect(owner.content[0].text).toContain("incomplete or filtered");
       expect(owner.content[0].text).toContain('{"child":"name"}');
+      expect(owner.content[0].text).toContain('{"folder":"root"}');
       expect(owner.content.at(-1).text).toBe(prompt.text);
     }
     await runOnce(t.operator, "next-dispatch");

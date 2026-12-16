@@ -37,6 +37,10 @@ const introduced =
   /\b(?:as|called|named|titled|(?:call|name|title) (?:it|this|that))$|\b(?:re)?name\b(?:(?!\bto\b).)*\bto$/iu;
 const alreadyStarted = /\bas(?:\s+\S+){0,2}\s+as$/iu;
 
+// In a request to open a file from a location, the verb and the source
+// delimit the name. Don't interpret "open" inside a title or a longer phrase.
+const opening = /^(?:in\s+[\p{L}\p{M}\p{N} -]+\s+)?(?:please\s+)?(?:re)?open$/iu;
+
 /**
  * File names that dictated English spells out, such as "north dash east dot PNG".
  * Reads only the given text. Returns nothing for a name whose start, marks, format
@@ -61,7 +65,11 @@ export function dictatedFileNames(request: string): string[] {
       !fileSuffix.test(suffix) ||
       excluded.test(clause) ||
       alreadyStarted.test(clause) ||
-      !introduced.test(clause) ||
+      (!introduced.test(clause) &&
+        !(
+          opening.test(clause.trimStart()) &&
+          /^\s+from\s+\S/iu.test(text.slice(index + whole.length))
+        )) ||
       // Still the old name, as in "rename the letter to mom … to Final".
       (/\bto$/iu.test(clause) && /^\s+to\b/iu.test(text.slice(index + whole.length)))
     )

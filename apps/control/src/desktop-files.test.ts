@@ -207,6 +207,7 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
         expect(refused.reason).toContain("original Finder folder");
         expect(refused.reason).toContain("still accessible");
         expect(refused.reason).toContain('{"folder":"root"}');
+        expect(refused.reason).toContain("direct subfolder");
         const serialized = JSON.stringify(refused);
         for (const secret of [f.base, f.root, "Work", "Ready", "Archive", "alpha.txt"]) {
           expect(serialized).not.toContain(secret);

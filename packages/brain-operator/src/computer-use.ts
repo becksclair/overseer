@@ -456,6 +456,7 @@ type FileStep = {
   listedFiles?: string[];
   /** Exact entered names newly seen between complete reads of the same folder. */
   newlyListedFiles?: string[];
+  finderRoot?: true;
   directChildOf?: string;
   requestedFiles?: string[];
   checkedFileName?: string;
@@ -549,9 +550,19 @@ function fileResult(
           : undefined,
       omitted: typeof omitted === "boolean" ? omitted : undefined,
     };
-    if (args.child !== undefined && step.folderName && request) {
-      const parent = displayName((row.root as { name?: unknown }).name, ids, edits, { request });
-      if (parent && namesLabel(request, parent)) step.directChildOf = parent;
+    if (step.folderName && request && name === "desktop_list_folder") {
+      const root = row.root as { name?: unknown; handle?: unknown } | undefined;
+      const parent = displayName(root?.name, ids, edits, { request });
+      if (parent && namesLabel(request, parent)) {
+        if (args.child !== undefined) step.directChildOf = parent;
+        else if (
+          parent === step.folderName &&
+          typeof row.folder === "string" &&
+          row.folder &&
+          row.folder === root?.handle
+        )
+          step.finderRoot = true;
+      }
     }
     // A named folder's sole file answers a location question even when the
     // owner didn't know its name. Otherwise retain only explicitly named files.
@@ -1786,7 +1797,7 @@ class StepHistory {
       !verified &&
       !performed &&
       !failure &&
-      !reads.has("other")
+      frames.every((frame) => desktopRead(frame.original.name))
         ? " If you need the same window again, use desktop_observe({}) for a fresh view and check its identity. A document title is not an app name."
         : "";
     const notice = (text: string) => ({
@@ -1829,7 +1840,7 @@ class StepHistory {
     )
       return notice(
         filing +
-          "If this is the needed file picker, stay inside the dialog. Do not cancel to check the destination. Check uncertain parent folders in the location menu or use Go to Folder for a known location. A separate folder listing cannot change the picker. Keep matching fields. Once the name and location match, confirm once. A field change alone does not save or open a file. Never approve an unrequested replacement or permission.",
+          "If this is the needed file picker, stay inside the dialog. Folder and window reads cannot navigate it. Follow the verified folder names in the picker. Resolve an uncertain parent there or use Go to Folder for a known location. To open, select the file in the requested folder. Keep matching fields. Once the name and location match, confirm once. A field change alone does not save or open a file. Never approve an unrequested replacement or permission.",
       );
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
@@ -2055,6 +2066,7 @@ class StepHistory {
         enteredSaveName?: string;
         listedFiles?: string[];
         newlyListedFiles?: string[];
+        finderRoot?: true;
         directChildOf?: string;
         requestedFiles?: string[];
         checkedFileName?: string;
@@ -2086,6 +2098,7 @@ class StepHistory {
       }
       if (!displayName(clean.folderName, ids, edits, { request, verified: receipt }))
         delete clean.folderName;
+      if (!clean.folderName) delete clean.finderRoot;
       if (!clean.folderName || !displayName(clean.directChildOf, ids, edits, { request }))
         delete clean.directChildOf;
       if (!clean.folderName || !fileLabel(clean.checkedFileName)) delete clean.checkedFileName;
@@ -2794,7 +2807,7 @@ export class ObservationRun {
             const text =
               "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
               (this.#steps.canPair
-                ? ' Check prerequisites first. Batch named subfolders via desktop_list_folder {"child":"name"} with independent window reads. Report confirmed absence there with [observed], never from incomplete or filtered checks.'
+                ? ' Check prerequisites first. Batch independent reads. Finder folder {"folder":"root"}, direct subfolder {"child":"name"}. Report absence with [observed], never from incomplete or filtered checks.'
                 : this.#names.includes("desktop_list_folder")
                   ? " Check prerequisites first. Batch independent reads. Report confirmed absence there with [observed], never from incomplete or filtered checks."
                   : "") +
@@ -3070,7 +3083,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
