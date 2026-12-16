@@ -11144,6 +11144,26 @@ describe("Fireworks foreground Brain", () => {
     expect(h.wire.at(-1)).not.toMatch(/modifiedAt|23154/u);
   });
 
+  test("desktop keeps a file's date read after the input in the same batch", async () => {
+    const later = {
+      ...metadata,
+      entry: { ...metadata.entry, sizeBytes: 31, modifiedAt: "2026-12-16T19:05:00+01:00" },
+    };
+    const h = await jointEvidence(
+      [
+        [fileStat, enterName("Report.pdf"), ["private-later", fileStat[1], fileStat[2]]],
+        [list("last")],
+        [list("again")],
+      ],
+      [metadata, typedSave, later, windows("Editor"), windows("Editor")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(prompt, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire.at(-1)).toContain("2026-12-16T19:05:00+01:00");
+    expect(h.wire.at(-1)).not.toMatch(/19:03:37|23154/u);
+  });
+
   test("desktop revealed file history keeps only safe metadata and refusal status", async () => {
     const h = await claimSetup(
       [fileClaim, fileClaim, fileClaim, fileClaim, fileClaim, list("last")],

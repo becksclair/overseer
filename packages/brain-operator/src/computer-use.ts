@@ -1709,8 +1709,8 @@ class StepHistory {
   >();
   #lastCapturedApp?: string;
 
-  // `batch` holds this delivery's file steps, which are not in the history yet.
-  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>, batch: FileStep[]) {
+  // `earlier` holds the file steps before this one in its delivery, which are not in the history yet.
+  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>, earlier: FileStep[]) {
     const { name, arguments: args } = original;
     const { effect, proofKind } = reportedEffect(name, data);
     const ran = effect !== "refused" && effect !== "skipped";
@@ -1718,7 +1718,7 @@ class StepHistory {
       this.#saveSettled = false;
       // It may have written any file, so an older date or size is no longer a fact about one.
       if (name !== "desktop_activate_window" && name !== "desktop_scroll")
-        for (const step of [...this.#steps, ...batch]) withoutFileFacts(step);
+        for (const step of [...this.#steps, ...earlier]) withoutFileFacts(step);
       this.#maybeSaved ||= maySubmit(original);
     }
     this.#attribute(fileStep, data as Record<string, unknown> | undefined);
@@ -3016,9 +3016,11 @@ export class ObservationRun {
         this.#steps?.updateListings(frames, this.#ids, fileLabels);
         // Re-scrub earlier history before this response is sent. A listing
         // in the same proposal cannot confirm a later edit.
-        const batch = frames.flatMap(({ fileStep }) => fileStep ?? []);
-        for (const frame of frames)
-          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids, batch);
+        const earlier: FileStep[] = [];
+        for (const frame of frames) {
+          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids, earlier);
+          if (frame.fileStep) earlier.push(frame.fileStep);
+        }
         if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
         else if (
           !this.#unfinished &&
