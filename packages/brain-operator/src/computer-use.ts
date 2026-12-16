@@ -1679,9 +1679,10 @@ export class ObservationRun {
         )
           throw this.#failure("call_binding");
         // Never start a sibling or present the withheld batch as executed.
-        const finish: ((calls: ToolCall[], noProgress?: boolean) => boolean) | undefined =
-          desktop.finishOnRepeat;
-        if (frames.length && finish?.call(desktop, calls, this.#lookups?.repeats(calls, frames))) {
+        if (
+          frames.length &&
+          desktop.finishOnRepeat?.(calls, this.#lookups?.repeats(calls, frames))
+        ) {
           attemptRecord?.({ rejection: "repeated_step" });
           return this.stream(ctx, options, "stalled");
         }
