@@ -3297,6 +3297,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 current,
                 progress: (text, silent) => answer(text, true, silent),
                 onStep: q.onDesktopStep,
+                workingIn: q.onDesktopPlace,
                 blockedInput(input) {
                   if (spokenDesktop?.run !== run || input === blockedInput) return;
                   blockedInput = input;
@@ -5706,6 +5707,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         endOffer(connection);
     },
     desktopMode,
+    /** What the running Mac request is waiting for the caller to decide. */
+    desktopWaiting(sessionId: string) {
+      const task = slot.task;
+      if (task?.sessionId !== sessionId || spokenDesktop?.run.id !== task.commandId) return;
+      return ledger.pendingTaskRequest(sessionId, task.taskId)?.kind;
+    },
     desktopSpeech,
     allowDesktopPhrase,
     handleDesktopRequest: (question: VisualQuestion) => spokenDesktopRequest(question, false),

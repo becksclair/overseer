@@ -312,6 +312,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
     blocked: [] as ("drag" | "input" | undefined)[],
     progress: [] as string[],
     deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
+    places: [] as unknown[],
   };
   const binding = bindDesktop(
     { tools: skyDesktopTools, invoke, isLatest: (id) => id === state.latest, dispose() {} },
@@ -327,6 +328,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
       },
       stopped: (reason) => state.stopped.push(reason),
       blockedInput: (input) => state.blocked.push(input),
+      workingIn: (place) => state.places.push(place),
     },
   );
   function batch(steps: [string, object][]) {
@@ -1047,6 +1049,7 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   speak("Open the export settings");
   await Bun.sleep(30);
   expect(action).toBeDefined();
+  action!.onDesktopStep!("action");
   intent = "status";
   let elements = dialog.elements;
   let index = 0;
@@ -1075,19 +1078,20 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   });
   p.state.deliver = (summary, silent) =>
     gateway.deliverVisualAnswer({ ...action!, summary, partial: true, silent });
+  const spoken = () => sent.filter(({ type }) => type === "session.commentary.append");
   const step = async (name: string, visible: boolean, held = false, find?: string) => {
     askDuringRead = held;
-    const before = sent.length;
+    const before = spoken().length;
     elements = visible ? dialog.elements : [];
     const [frame] = await Promise.all(p.batch([[name, { x: index, find }]]));
     await inspectStep(frame);
     expect(await p.binding.desktop!.beforeSend()).toBe(true);
-    const count = held ? before : sent.length;
+    const count = held ? before : spoken().length;
     if (!held) speak("Any progress?");
     await Bun.sleep(30);
-    expect(sent).toHaveLength(count + 1);
-    const status = sent.at(-1)!.content;
-    expect(status).toContain(visible ? "A dialog is open." : "no verified progress");
+    expect(spoken()).toHaveLength(count + 1);
+    const status = spoken().at(-1)!.content;
+    expect(status).toContain(visible ? "A dialog is open." : "Nothing is verified yet");
     if (!visible) expect(status).not.toContain("A dialog is open.");
   };
   await step("desktop_click", true);
@@ -1103,6 +1107,36 @@ test("Live status follows the latest readback and never volunteers a dialog", as
   await step("desktop_observe", true);
   expect(p.state.progress).toEqual([]);
   expect(JSON.stringify(sent)).not.toContain("private-label");
+});
+
+const excalidraw: SkyDesktop["invoke"] = async (name) => {
+  if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+  if (name === "desktop_press_key") return { kind: "cancelled" } as never;
+  return {
+    kind: "observation",
+    observation: {
+      id: "seen",
+      elements: [],
+      png: new Uint8Array([1]),
+      window: { pid: 7, window_id: 1, app: "Excalidraw", title: "private-title" },
+    } as never,
+  };
+};
+
+test("a step reports only the app it was seen working in, and a read-only look reports none", async () => {
+  const p = proposalFixture(excalidraw);
+  p.state.latest = "seen";
+  await Promise.all(p.batch([["desktop_list_windows", {}]]));
+  expect(p.state.places).toEqual([]);
+  await Promise.all(p.batch([["desktop_observe", {}]]));
+  expect(p.state.places).toEqual([{ app: "Excalidraw" }]);
+  await expect(Promise.all(p.batch([["desktop_press_key", { key: "s" }]]))).rejects.toThrow();
+  expect(p.state.places).toHaveLength(1);
+
+  const look = proposalFixture(excalidraw, true);
+  look.state.latest = "seen";
+  await Promise.all(look.batch([["desktop_observe", {}]]));
+  expect(look.state.places).toEqual([]);
 });
 
 test("a sibling observation cannot lend its freshness to an older pending status", async () => {

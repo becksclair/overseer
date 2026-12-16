@@ -98,6 +98,13 @@ credit for cutting work off. `interruptedInputByTranscript` keeps the older
 condition for comparison with earlier takes. It passes no run. Never rescore an
 earlier take.
 
+`statusAnswers` judges what Kate said to each question about the drawing. The
+run fails if she said there was nothing to report while that request was under
+way. `statusReplies` holds the exact words the app gave her about Mac work, as
+silent `context` or as the `reply` to a question, so a bad answer can be traced
+to its timing or its content. The app writes them only beside a synthetic run's
+trace. The trace, the log and the timeline never hold them.
+
 Monitor both sessions and every Brain request. The default scene limit is 140
 requests. For multiple tasks, `--max-requests 240` allows up to 240 across the
 call while each task stays capped at 140. Calls without an identifiable task

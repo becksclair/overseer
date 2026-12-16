@@ -10,8 +10,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
+  desktopStatusEvidence,
   desktopTelemetry,
   desktopTraceLimit,
   projectDesktopEvent,
@@ -70,6 +71,25 @@ test("synthetic trace is opt-in, private and built from a closed vocabulary", ()
     expect(rows[0].stepId).not.toBe(rows[1].id);
     expect(rows[1].operation).toBe("verify");
     expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+});
+
+test("the words of a status stay beside a synthetic trace, and nowhere without one", () => {
+  withProfile((path) => {
+    const words = join(dirname(path), "status-replies.jsonl");
+    const status = { kind: "reply", content: "Working in Notes on “private request”." } as const;
+    delete process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+    desktopStatusEvidence(status);
+    expect(existsSync(words)).toBeFalse();
+    process.env.OVERSEER_DESKTOP_EVAL_TRACE = path;
+    desktopTelemetry({ kind: "route", operation: "status" });
+    desktopStatusEvidence(status);
+    expect(readFileSync(path, "utf8")).not.toContain("private");
+    expect(JSON.parse(readFileSync(words, "utf8"))).toEqual({
+      atMs: expect.any(Number),
+      ...status,
+    });
+    expect(statSync(words).mode & 0o777).toBe(0o600);
   });
 });
 

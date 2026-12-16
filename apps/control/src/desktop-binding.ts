@@ -707,6 +707,8 @@ export function bindDesktop(
     verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
     /** Each step just before it reaches the Mac or its files. An action may still be refused. */
     onStep?: (step: "read" | "action") => void;
+    /** Where a step was just seen working. The app's name is untrusted and proves no result. */
+    workingIn?: (place: { app: string } | "files") => void;
     /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
     blockedInput?: (input?: "drag" | "input") => void;
     stopped?: (message: string) => void;
@@ -823,6 +825,7 @@ export function bindDesktop(
       throw new Error("Desktop work is no longer current");
     }
 
+    if (!reading) options.workingIn?.("files");
     if (result.kind !== "refused" && (!group || refusedRead?.group !== group))
       refusedRead = undefined;
     if (result.kind === "action") {
@@ -941,6 +944,7 @@ export function bindDesktop(
     try {
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
+      if (!reading && view?.window?.app) options.workingIn?.({ app: view.window.app });
       // A refused step can itself carry a fresh image. A list made alongside
       // an action is independent of its proof, and cannot prove the action by itself.
       if (
