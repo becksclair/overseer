@@ -7052,7 +7052,16 @@ describe("Fireworks foreground Brain", () => {
               ...tool,
               inputSchema: blank.extend({ app: scalar.nullish(), skip: scalar.nullish() }),
             }
-          : tool,
+          : tool.name === preview[1]
+            ? {
+                ...tool,
+                inputSchema: blank.extend({
+                  app: scalar.optional(),
+                  pid: scalar.optional(),
+                  window_id: scalar.optional(),
+                }),
+              }
+            : tool,
       ),
       {
         name: launchAfterView[1],
@@ -7063,6 +7072,144 @@ describe("Fireworks foreground Brain", () => {
     ];
     return h;
   }
+
+  const soleTarget = {
+    pid: 43,
+    window_id: 56,
+    app: "Reader",
+    bundle_id: "local.reader",
+    title: "Agenda",
+    hidden: false,
+  };
+  const singleton = { kind: "windows", omitted: 0, windows: [soleTarget] };
+  const direct: Proposal = ["private-direct", preview[1], '{"pid":43,"window_id":56}'];
+  const allWindows = windowList({ app: null, skip: null });
+
+  test("desktop direct refusal links the exact sole listed window to the failed view without inferring absence", async () => {
+    for (const result of [denial, unavailableView]) {
+      const file = childList("Output");
+      const h = await blockedLookup(
+        [[file], [allWindows, fileStat], [direct, file], [list("fresh")], [launchAfterView]],
+        [singleChart, singleton, metadata, result, singleChart, fullWindows, denial],
+      );
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      const note = JSON.parse(h.wire[3]!).at(-1);
+      expect(note.role).toBe("system");
+      expect(note.content).toContain("sole window");
+      expect(note.content).toContain("no usable view");
+      expect(note.content).toContain("[observed]");
+      expect(note.content).toContain("reopen");
+      expect(note.content.includes("required permission")).toBe(result === denial);
+      expect(note.content).not.toMatch(/Output|Chart|Reader|Agenda|private-|43|56/u);
+      expect(h.wire[4]).not.toContain("sole window");
+      expect(h.calls).toEqual([
+        file[0],
+        allWindows[0],
+        fileStat[0],
+        direct[0],
+        file[0],
+        "private-fresh",
+        launchAfterView[0],
+      ]);
+      expect(h.decisions).not.toContain(true);
+      expect(h.leaked(events)).toBe(false);
+    }
+  });
+
+  test("desktop direct refusal uses a corrected parallel discovery once, never a rejected cursor", async () => {
+    const child = childList("Output");
+    const h = await blockedLookup(
+      [[allWindows, childList("Output", { cursor: ";" })], [child, allWindows], [direct]],
+      [singleChart, singleton, denial],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire[1]).toContain("invalid cursor");
+    expect(h.calls).toEqual([child[0], allWindows[0], direct[0]]);
+    expect(h.wire[3]).toContain("sole window");
+    expect(h.fixture.requests.at(-1)?.tools).toBeGreaterThan(0);
+  });
+
+  test("desktop direct refusal excludes ambiguous lists, alternatives, polling and mismatched observations", async () => {
+    const other: Proposal = ["private-other", preview[1], '{"pid":43,"window_id":57}'];
+    const extra: Proposal = [
+      "private-other",
+      preview[1],
+      '{"pid":43,"window_id":56,"app":"Reader"}',
+    ];
+    for (const [first, result, next, outcome, polling] of [
+      [windowList({ app: "Reader" }), singleton, direct, denial],
+      [windowList({ skip: 1 }), singleton, direct, denial],
+      [allWindows, { ...singleton, omitted: 1 }, direct, denial],
+      [allWindows, { ...singleton, next: 1 }, direct, denial],
+      [allWindows, { ...singleton, windows: [] }, direct, denial],
+      [allWindows, { ...singleton, windows: [soleTarget, soleTarget] }, direct, denial],
+      [allWindows, { ...singleton, windows: [{ ...soleTarget, hidden: true }] }, direct, denial],
+      [allWindows, singleton, other, denial],
+      [allWindows, singleton, extra, denial],
+      [allWindows, singleton, direct, { ...denial, windows: [soleTarget] }],
+      [allWindows, singleton, direct, { ...denial, windowsOmitted: 1 }],
+      [allWindows, singleton, direct, { kind: "refused", code: "WindowNotFound" }],
+      [allWindows, singleton, direct, denial, true],
+    ] as const) {
+      const h = await blockedLookup(
+        [[childList("Output"), first], [next]],
+        [singleChart, result, outcome],
+      );
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        polling ? { ...prompt, text: "Keep checking until a view is available." } : prompt,
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(3);
+      expect(h.wire.join("")).not.toContain("sole window");
+    }
+  });
+
+  test("desktop direct refusal preserves new siblings and partial folder checks", async () => {
+    for (const [sibling, data] of [
+      [launchAfterView, denial],
+      [allWindows, singleton],
+      [fileStat, metadata],
+      [subfolder, { ...singleChart, complete: false, truncated: true }],
+      [childList("Output"), { ...singleChart, entries: [] }],
+      [
+        childList("Output"),
+        { ...singleChart, entries: [{ ...singleChart.entries[0], handle: "private-replacement" }] },
+      ],
+    ] as const) {
+      const h = await blockedLookup(
+        [
+          [childList("Output"), allWindows],
+          [direct, sibling],
+        ],
+        [singleChart, singleton, denial, data],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire[2]).not.toContain("sole window");
+      expect(h.calls.slice(-2)).toEqual([direct[0], sibling[0]]);
+    }
+  });
+
+  test("desktop direct refusal scopes an empty child to the checked source and permits independent work", async () => {
+    const empty = { ...singleChart, entries: [] };
+    for (const result of [
+      empty,
+      { ...empty, omittedCount: 1 },
+      { ...empty, truncated: true },
+      { ...empty, folderName: "Other" },
+    ]) {
+      const h = await blockedLookup(
+        [[childList("Output"), windowList({ app: "Reader" })], [fileList]],
+        [result, { ...singleton, windows: [] }, rootListing],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire[1]!.includes("sibling folders")).toBe(result === empty);
+      expect(h.wire[1]).not.toContain("no usable view");
+      expect(h.calls.at(-1)).toBe(fileList[0]);
+    }
+  });
 
   test("desktop blocked view withholds a stale regrouping after a skipped launch without counting it as attempted", async () => {
     const h = await blockedLookup(
