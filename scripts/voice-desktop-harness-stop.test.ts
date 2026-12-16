@@ -23,9 +23,12 @@ const directory = mkdtempSync(join(tmpdir(), "overseer-joe-stop-"));
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 const never = () => new Promise<never>(() => undefined);
 
-const options = (...more: string[]) =>
-  parseOptions(`--app /a --partner /b --fixture /c --keys - --evidence /d`.split(" ").concat(more))
-    .limits;
+const required = [
+  ..."--app /a --partner /b --fixture /c --keys - --evidence /d".split(" "),
+  "--sky-cua-manifest-sha256",
+  "d".repeat(64),
+];
+const options = (...more: string[]) => parseOptions([...required, ...more]).limits;
 
 test("requests are always limited, and cost only when asked", () => {
   expect(options()).toEqual({ maxRequests: 140, maxUsd: undefined });
@@ -76,11 +79,10 @@ const used = (inputTokens: number, outputTokens: number) => ({
 describe("the budget", () => {
   const idle = { voiceMs: 0, decisions: 0, working: false };
   test("only explicit synthetic comparison arms adjust the estimate, never the default", () => {
-    const args = "--app /a --partner /b --fixture /c --keys - --evidence /d".split(" ");
-    expect(parseOptions(args).arm).toBeUndefined();
-    expect(() => parseOptions([...args, "--compare", "automatic"])).toThrow();
+    expect(parseOptions(required).arm).toBeUndefined();
+    expect(() => parseOptions([...required, "--compare", "automatic"])).toThrow();
     for (const arm of ["terra", "deepseek"] as const) {
-      const o = parseOptions([...args, "--compare", arm]);
+      const o = parseOptions([...required, "--compare", arm]);
       expect(o.arm).toBe(arm);
       const b = budget(files([used(100_000, 5_000)]), o.limits, o.arm);
       expect(b.check(0, idle)).toBeUndefined();
