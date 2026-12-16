@@ -7510,9 +7510,61 @@ describe("Fireworks foreground Brain", () => {
         [openDrafts, drafts("East.svg")],
       ],
     ],
+    [
+      "a folder path was typed between the name and its Save",
+      [
+        ...saveBoth.slice(0, 2),
+        [enterPath, typed("verified")],
+        saveBoth[2]!,
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
+    [
+      "a click and a home folder path came between the name and its Save",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        [enterName("~/Output"), typed("changed")],
+        saveBoth[2]!,
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
   ])("desktop keeps the credit for its Saves when %s", async (_, steps) => {
     const { note } = await finishRun(steps);
     expect(note(-1)).toContain("say that you saved");
+  });
+
+  test.each<[string, [Proposal, unknown][]]>([
+    ["another name", [[enterName("Other"), typed("changed")]]],
+    [
+      "another name after a folder path",
+      [
+        [enterPath, typed("verified")],
+        [enterName("Other"), typed("changed")],
+      ],
+    ],
+    ["a path in the name field itself", [[enterPath, typedSave]]],
+    ["a path to another file", [[enterName("/private/Output/Other.svg"), typed("verified")]]],
+  ])("desktop withholds the credit for a name replaced by %s", async (_, replacement) => {
+    // The unreported click may already have saved the first name.
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 2),
+      [pressSave, unreported],
+      ...replacement,
+      saveBoth[2]!,
+      [subfolder, outputs("East.svg")],
+    ]);
+    expect(note(-1)).not.toContain("say that you saved");
+  });
+
+  test("desktop gives no credit after a folder path until the exact name is newly listed", async () => {
+    const { note } = await finishRun([
+      ...saveBoth.slice(0, 2),
+      [enterPath, typed("verified")],
+      saveBoth[2]!,
+      [subfolder, outputs("Other.svg")],
+    ]);
+    expect(note(-1)).not.toContain("say that you saved");
   });
 
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {

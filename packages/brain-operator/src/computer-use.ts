@@ -1775,8 +1775,10 @@ class StepHistory {
     this.privateEdits.add(full);
     if (stem) this.privateEdits.add(stem);
     if (!ran) return;
-    // This text may have replaced the name in an open sheet.
-    this.#dropPendingSave();
+    // This text may have replaced the name in an open sheet. A folder path only says where to save,
+    // unless it went into the name field itself.
+    if (!/^[/~]/u.test(value) || fileSuffix.test(value.trim()) || proof?.fileNameField === true)
+      this.#dropPendingSave();
     // Drop a full name or a stem that could now echo a private edit. Distinct
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
