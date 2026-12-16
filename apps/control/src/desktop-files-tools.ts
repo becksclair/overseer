@@ -31,15 +31,15 @@ const new_name = z
 const schemas = {
   desktop_list_folder: z
     .strictObject({
-      folder,
-      cursor,
       child: z
         .string()
         .refine(visibleName)
         .describe(
-          "Exact name of one visible folder immediately inside the original Finder folder. First page only, no path or handle.",
+          "List this exact visible subfolder of the original Finder folder directly. No prior listing, path or handle needed. First page only.",
         )
         .optional(),
+      folder,
+      cursor,
     })
     .refine(
       (args) =>

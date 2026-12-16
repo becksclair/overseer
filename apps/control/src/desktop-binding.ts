@@ -1158,10 +1158,10 @@ const readInstructions = [
 ].join(" ");
 
 const fileInstructions =
-  "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Match spoken spelling to the listed files. Ask if more than one file fits. Use desktop_move_file to keep the original filename. Use desktop_rename_file only for an explicitly requested name change. Do not click or copy first.";
+  "For files use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder through navigation and corrections. Match spoken spelling to listed files. Ask if ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
 
 const exportInstructions =
-  "Save an editable document to disk separately from exporting its image. For a whole drawing, deselect objects and check the whole preview. If a Save As dialog opens, finish it even if the page says saved. Enter the requested name, keeping the format's extension. Expand the dialog and use its sidebar and visible folders to select the exact destination. Check the parent too. Verify the files there. To reopen, use the editor's Open command and choose the delivered editable file. A restored tab proves nothing. Check the loaded contents and editing controls. Never discard unsaved work.";
+  "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export in that dialog and check the preview. In Save As, confirm the filename, extension and destination including its parent, then save even if the page already says saved. Check each resulting file there. To reopen, use the editor's Open command and choose the delivered file. The current canvas is no proof of reopening. Check loaded contents and editing controls. Never discard unsaved work.";
 
 const downloadInstructions =
   "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";

@@ -100,12 +100,12 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
   test("independent reads issue normal checked handles without first listing unrelated siblings", async () => {
     using f = fixture();
     writeFileSync(join(f.root, "Ready", "brief.txt"), "example");
-    const [from, to] = (
-      await Promise.all([
-        f.invoke(list, { child: "Ready" }),
-        f.invoke(list, { folder: "root", child: "Archive" }),
-      ])
-    ).map(entries);
+    const [first, second] = await Promise.all([
+      f.invoke(list, { child: "Ready" }),
+      f.invoke(list, { folder: "root", child: "Archive" }),
+    ]);
+    const from = entries(first);
+    const to = entries(second);
     expect(from).toMatchObject({
       folderName: "Ready",
       complete: true,
@@ -113,12 +113,12 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     });
     expect(to).toMatchObject({ folderName: "Archive", complete: true, entries: [] });
     expect(JSON.stringify([from, to])).not.toContain("alpha");
-    expect(from!.folder).not.toBe(from!.root.handle);
-    const source = handle(from!, "brief.txt");
-    expect(await f.invoke(move, { source, folder: to!.folder })).toMatchObject({
+    expect(from.folder).not.toBe(from.root.handle);
+    const source = handle(from, "brief.txt");
+    expect(await f.invoke(move, { source, folder: to.folder })).toMatchObject({
       effect: "verified",
     });
-    expect(handle(await f.invoke(list), "Ready")).toBe(from!.folder);
+    expect(handle(await f.invoke(list), "Ready")).toBe(from.folder);
     expect(readFileSync(join(f.root, "Archive", "brief.txt"), "utf8")).toBe("example");
   });
 
@@ -221,6 +221,9 @@ test
     writeFileSync(join(f.root, "alpha.txt"), "synthetic-only");
     const fresh = createDesktopFiles(f.root, f.expected, again)!;
     try {
+      const byName = entries(await fresh.invoke(list, { child: "Archive" }, f.grant()));
+      expect(byName.folder).not.toBe(folder);
+      expect(byName.entries[0]!.earlierChange === true).toBe(event === "unchanged");
       const current = entries(await fresh.invoke(list, {}, f.grant()));
       expect(current.entries.find((e) => e.name === "Archive")?.earlierDestination).toBe(true);
       const ready = handle(current, "Ready");
@@ -233,6 +236,7 @@ test
         await fresh.invoke(list, { folder: handle(current, "Archive") }, f.grant()),
       );
       const item = saved.entries[0]!;
+      expect(item.handle).toBe(byName.entries[0]!.handle);
       expect(item.earlierChange === true).toBe(event === "unchanged");
       expect(item.handle).not.toBe(source);
       const change = await fresh.invoke(move, { source: item.handle, folder: ready }, f.grant());

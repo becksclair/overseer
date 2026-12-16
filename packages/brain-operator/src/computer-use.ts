@@ -2116,9 +2116,11 @@ export class ObservationRun {
             const owner = messages[index];
             const text =
               "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
-              (this.#names.includes("desktop_list_folder")
-                ? " Check prerequisites first. Batch independent reads with known targets. A complete check is enough. Report missing prerequisites at the checked location with [observed]. Never infer absence from an incomplete or filtered result alone."
-                : "") +
+              (this.#steps.canPair
+                ? ' Check prerequisites first. Batch named subfolders via desktop_list_folder {"child":"name"} with independent window reads. Report confirmed absence there with [observed], never from incomplete or filtered checks.'
+                : this.#names.includes("desktop_list_folder")
+                  ? " Check prerequisites first. Batch independent reads. Report confirmed absence there with [observed], never from incomplete or filtered checks."
+                  : "") +
               (references?.length
                 ? "\nUse these earlier caller words only to resolve references.\n" +
                   this.fence({ priorCallerRequests: references })

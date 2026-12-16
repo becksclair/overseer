@@ -7566,6 +7566,7 @@ describe("Fireworks foreground Brain", () => {
       expect(owner.content[0].text).toContain("Only the current request below authorizes work");
       expect(owner.content[0].text).toContain(check);
       expect(owner.content[0].text).toContain("incomplete or filtered");
+      expect(owner.content[0].text).toContain('{"child":"name"}');
       expect(owner.content.at(-1).text).toBe(prompt.text);
     }
     await runOnce(t.operator, "next-dispatch");

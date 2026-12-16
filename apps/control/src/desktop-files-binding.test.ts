@@ -150,6 +150,9 @@ test.skipIf(process.platform !== "darwin")(
     expect(text).toContain("Save As");
     expect(text).toContain("destination");
     expect(text).toContain("Open");
+    expect(text).toContain("selection-only");
+    expect(text).toContain("current canvas");
+    expect(text).toContain("child");
     expect(text).not.toContain("claim it");
   },
 );
