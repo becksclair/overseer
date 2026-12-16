@@ -96,6 +96,98 @@ function handle(result: DesktopFilesResult, name: string) {
   return match.handle;
 }
 
+describe.if(process.platform === "darwin")("named child of the original Finder folder", () => {
+  test("independent reads issue normal checked handles without first listing unrelated siblings", async () => {
+    using f = fixture();
+    writeFileSync(join(f.root, "Ready", "brief.txt"), "example");
+    const [from, to] = (
+      await Promise.all([
+        f.invoke(list, { child: "Ready" }),
+        f.invoke(list, { folder: "root", child: "Archive" }),
+      ])
+    ).map(entries);
+    expect(from).toMatchObject({
+      folderName: "Ready",
+      complete: true,
+      entries: [{ name: "brief.txt" }],
+    });
+    expect(to).toMatchObject({ folderName: "Archive", complete: true, entries: [] });
+    expect(JSON.stringify([from, to])).not.toContain("alpha");
+    expect(from!.folder).not.toBe(from!.root.handle);
+    const source = handle(from!, "brief.txt");
+    expect(await f.invoke(move, { source, folder: to!.folder })).toMatchObject({
+      effect: "verified",
+    });
+    expect(handle(await f.invoke(list), "Ready")).toBe(from!.folder);
+    expect(readFileSync(join(f.root, "Archive", "brief.txt"), "utf8")).toBe("example");
+  });
+
+  test("only one exact visible folder name resolves, without links, paths, hidden entries or fallback", async () => {
+    using f = fixture();
+    mkdirSync(join(f.root, ".hidden"));
+    mkdirSync(join(f.root, "root"));
+    symlinkSync(f.outside, join(f.root, "Linked"));
+    writeFileSync(join(f.outside, "never-read.txt"), "private");
+    for (const child of [
+      "",
+      " ",
+      ".hidden",
+      ".",
+      "..",
+      "../Elsewhere",
+      "/tmp",
+      "Ready/..",
+      "Ready\\",
+      "Ready:",
+      "Ready\0more",
+      "a".repeat(256),
+    ]) {
+      expect(await f.invoke(list, { child })).toMatchObject({ code: "InvalidArguments" });
+    }
+    for (const child of ["ready", "Absent", "Linked", "alpha.txt"]) {
+      expect(await f.invoke(list, { child })).toMatchObject({ code: "StaleEntry" });
+    }
+    const original = entries(await f.invoke(list));
+    const literal = entries(await f.invoke(list, { child: "root" }));
+    expect(literal.folder).toBe(handle(original, "root"));
+    expect(await f.invoke(list, { child: "Ready", folder: literal.folder })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    expect(await f.invoke(find, { child: "Ready", name: "alpha" })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    expect(
+      await f.invoke(move, { source: handle(original, "alpha.txt"), child: "Ready" }),
+    ).toMatchObject({ code: "InvalidArguments" });
+  });
+
+  test("a cursor keeps the original directory, and a replacement needs fresh handles", async () => {
+    using f = fixture();
+    const dir = join(f.root, "Ready");
+    for (let i = 0; i < 68; i++) writeFileSync(join(dir, "item" + i), "");
+    const first = entries(await f.invoke(list, { child: "Ready" }));
+    expect(first.truncated).toBe(true);
+    const cursor = first.cursor!;
+    expect(await f.invoke(list, { child: "Ready", cursor })).toMatchObject({
+      code: "InvalidArguments",
+    });
+    const last = entries(await f.invoke(list, { cursor }));
+    expect(last.folder).toBe(first.folder);
+    expect(first.entries.length + last.entries.length).toBe(68);
+    renameSync(dir, join(f.root, "Previous"));
+    mkdirSync(dir);
+    expect(await f.invoke(list, { cursor })).toMatchObject({ code: "StaleEntry" });
+    const fresh = entries(await f.invoke(list, { child: "Ready" }));
+    expect(fresh.folder).not.toBe(first.folder);
+    expect(
+      await f.invoke(move, { source: first.entries[0]!.handle, folder: fresh.folder }),
+    ).toMatchObject({ code: "StaleEntry" });
+    expect(readdirSync(dir)).toEqual([]);
+    f.stop.abort();
+    expect(await f.invoke(list, { child: "Ready" })).toMatchObject({ kind: "cancelled" });
+  });
+});
+
 test
   .if(process.platform === "darwin")
   .each(["unchanged", "changed", "replaced", "renamed", "other root"])(

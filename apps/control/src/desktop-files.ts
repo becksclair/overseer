@@ -383,6 +383,20 @@ function service(
     if (now && now !== "absent" && matches(now, target.identity)) return now;
   }
 
+  function protectedHandles() {
+    const keep = new Set<string>([root.entry.handle]);
+    for (const saved of cursors.values()) protectChain(saved.folder, keep);
+    for (const focused of focusedFolders) {
+      const target = handles.get(focused);
+      if (target) protectChain(target, keep);
+      else focusedFolders.delete(focused);
+    }
+    if (lastCheckedFile && handles.get(lastCheckedFile.entry.handle) === lastCheckedFile) {
+      protectChain(lastCheckedFile, keep);
+    }
+    return keep;
+  }
+
   async function discover(
     folder: Target,
     query: string | undefined,
@@ -459,17 +473,8 @@ function service(
 
     if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
     if (!refresh(folder)) return refused("StaleEntry");
-    const keep = new Set<string>([root.entry.handle]);
+    const keep = protectedHandles();
     protectChain(folder, keep);
-    for (const saved of cursors.values()) protectChain(saved.folder, keep);
-    for (const focused of focusedFolders) {
-      const target = handles.get(focused);
-      if (target) protectChain(target, keep);
-      else focusedFolders.delete(focused);
-    }
-    if (lastCheckedFile && handles.get(lastCheckedFile.entry.handle) === lastCheckedFile) {
-      protectChain(lastCheckedFile, keep);
-    }
     let needed = 0;
     for (const item of found) {
       const existing = lookup(item, folder);
@@ -923,6 +928,21 @@ function service(
         };
       }
       const query = "name" in call.args ? fold(call.args.name) : undefined;
+      if (call.name === "desktop_list_folder" && call.args.child !== undefined) {
+        // Resolve just this component through the pinned directory, with
+        // the same visibility, device and exact-name checks as a listing.
+        if (!refresh(root)) return refused("StaleEntry");
+        const item = directory.inspectEntry(call.args.child);
+        if (
+          typeof item !== "object" ||
+          item.type !== "folder" ||
+          item.dev !== pinned.dev ||
+          item.name !== call.args.child
+        )
+          return refused("StaleEntry");
+        if (!lookup(item, root) && !evict(1, protectedHandles())) return refused("FileLimit");
+        return await discover(issue(item, root), undefined, undefined, 0, dispatchable, live);
+      }
       const cursorToken = call.args.cursor;
       const savedCursor = cursorToken ? cursors.get(cursorToken) : undefined;
       if (cursorToken && !savedCursor) return refused("StaleEntry");
