@@ -212,9 +212,12 @@ export type OperatorToolBinding = {
     canReport?: (claim?: "observed" | "effect") => boolean;
     /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
     observationOnly?: () => boolean;
-    /** After full preflight, withhold a batch that would repeat at dispatch.
-     * If true, only a description of still-current evidence may follow. */
-    finishOnRepeat?: (calls: readonly { name: string; arguments: unknown }[]) => boolean;
+    /** After preflight the operator can flag a repeated check that returned no new evidence.
+     * The host still decides whether to withhold the batch and allow a description only. */
+    finishOnRepeat?: (
+      calls: readonly { name: string; arguments: unknown }[],
+      noProgress?: boolean,
+    ) => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (

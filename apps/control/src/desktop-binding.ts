@@ -788,8 +788,9 @@ export function bindDesktop(
         current() &&
         reportScope("observed") === "observed" &&
         !reportScope("effect"),
-      finishOnRepeat(calls) {
-        if (reading || reportingAfterRepeat || proposal?.remaining || !current()) return false;
+      finishOnRepeat(calls, noProgress) {
+        if (reading || reportingAfterRepeat || proposal?.remaining || !current() || !calls.length)
+          return false;
         // All leading reads start together. A file lookup cannot change the
         // window history, so a first input after only file reads is decidable
         // too. After a window read or input, perform() needs the new state.
@@ -799,9 +800,10 @@ export function bindDesktop(
           firstInput >= 0 && reads.every((call) => isDesktopFileRead(call.name))
             ? calls.slice(0, firstInput + 1)
             : reads;
+        if (!reportScope("observed")) return false;
         if (
-          !initial.some((call) => repetition.blocks(requestDigest(call.name, call.arguments))) ||
-          !reportScope("observed")
+          !noProgress &&
+          !initial.some((call) => repetition.blocks(requestDigest(call.name, call.arguments)))
         )
           return false;
         reportingAfterRepeat = true;

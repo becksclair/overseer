@@ -321,6 +321,25 @@ const inspectStep = async (token: unknown) =>
     "desktop",
   );
 
+test("unchanged lookup evidence can finish only with current reportable state", async () => {
+  const { binding, batch, state } = proposalFixture(async () => ({
+    kind: "windows",
+    windows: [],
+    omitted: 0,
+  }));
+  const host = binding.desktop!;
+  const checks = [{ name: "desktop_list_windows", arguments: { app: "Finder" } }];
+  expect(host.finishOnRepeat!(checks, true)).toBe(false);
+  await Promise.all(batch([["desktop_list_windows", { app: "Finder" }]]));
+  expect(host.finishOnRepeat!(checks)).toBe(false);
+  expect(host.finishOnRepeat!(checks, true)).toBe(true);
+  expect(host.finishOnRepeat!(checks, true)).toBe(false);
+  expect(host.canReport!("effect")).toBe(false);
+  expect(host.canReport!("observed")).toBe(true);
+  expect(state.stopped).toHaveLength(1);
+  await expect(Promise.all(batch([["desktop_list_windows", {}]]))).rejects.toThrow("live grant");
+});
+
 test("a repeat anywhere in concurrent discovery can report before any sibling starts", async () => {
   const looked = { name: "desktop_list_windows", arguments: { app: "Finder" } };
   const folder = { name: "desktop_list_folder", arguments: { folder: "root" } };

@@ -3208,6 +3208,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   if (spokenDesktop?.run !== run) return;
                   if (kind === "file_moved") moves++;
                   else renames++;
+                  // A speech hold can stop the next model send. Keep the receipt
+                  // available for a Stop answer even if no progress text follows.
+                  answer("", true, true);
                 },
                 reportScope(scope) {
                   if (spokenDesktop?.run === run) spokenDesktop.hostLabel = scope;

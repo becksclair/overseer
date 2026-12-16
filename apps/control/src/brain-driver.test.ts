@@ -2820,6 +2820,12 @@ describe("brain driver", () => {
         } else if (scenario === "move-receipt") {
           await until(() => disposed, 3500);
           expect(calls).toEqual(["desktop_move_file"]);
+          expect(deliveries.mock.calls[0]?.[0]).toMatchObject({
+            partial: true,
+            silent: true,
+            summary: "",
+            hostLabel: { scope: "partial", moves: 1, renames: 0 },
+          });
           expect(sent.join("")).not.toContain("private-name.txt");
           expect(sent.join("")).not.toContain(file.source);
           const final = deliveries.mock.calls.map(([delivery]) => delivery).find((d) => !d.partial);
