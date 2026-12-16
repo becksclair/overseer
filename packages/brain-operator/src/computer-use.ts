@@ -76,6 +76,10 @@ const unsupportedNote =
 const verifiedChangeNote =
   "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes.";
 
+/** The host saw the name entered, its Save submitted and the file appear after that. */
+const savedNote =
+  " Each file you saved newly appeared after its own Save. You made it in this task, so say that you saved it, never that it was already there. This shows delivery, not contents.";
+
 type WindowFailure = "permission" | "unavailable";
 
 function windowNote(failure: WindowFailure) {
@@ -102,7 +106,9 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
   // the whole request, so let it decline without spending a proposal.
   if (correction === "complete")
     return (
-      "The last folder check found every final filename you listed. Each newly appeared after its own Save. This shows delivery, not contents. Compare the current request with everything established so far. If every requested part is covered, write only the final message to the owner, beginning with [observed]. Do not check again. If any requested part remains undone or was never seen, reply with only [unfinished] to continue working. No tools in this reply." +
+      "A folder check found every file you saved." +
+      savedNote +
+      " Compare the current request with everything established so far. If every requested part is covered, write only the final message to the owner, beginning with [observed]. Do not check again. If any requested part remains undone or was never seen, reply with only [unfinished] to continue working. No tools in this reply." +
       prose +
       visual
     );
@@ -1306,7 +1312,9 @@ class LookupHistory {
         row.activeWindow === undefined &&
         // A refused file change left the disk alone, so asking again with the
         // same file and the same facts is a repeat, like any refused lookup.
-        (!actionKeys(frame.original).length || fileOperation(frame.original.name))
+        // Speech interrupts a step without saying anything about the file.
+        (!actionKeys(frame.original).length ||
+          (fileOperation(frame.original.name) && row.code !== "SpeechChanged"))
       )
         result = digest(["refused", row.code, row.windows, row.windowsOmitted]);
       // Pixels alone cannot earn a repair, but new canvas content must
@@ -1610,8 +1618,8 @@ class StepHistory {
   // Entering a name again starts another Save and withdraws the earlier credit.
   readonly #submitted = new Map<string, EnteredName>();
   #pendingSave?: [label: string, keys: EnteredName];
-  // A file listed before its own Save came from something else.
-  readonly #unattributed = new Set<string>();
+  // By folder, files seen before their own Save. They came from something else.
+  readonly #unattributed = new Map<string, Set<string>>();
   // Any later window input may open or replace another Save.
   #saveSettled = false;
   // Compare exact local identities between complete reads. Never put an
@@ -1630,8 +1638,7 @@ class StepHistory {
     const { effect, proofKind } = reportedEffect(name, data);
     const ran = effect !== "refused" && effect !== "skipped";
     if (ran && !desktopRead(name) && !fileOperation(name)) this.#saveSettled = false;
-    for (const listed of fileStep?.newlyListedFiles ?? [])
-      if (!this.#submitted.has(digest(listed))) this.#unattributed.add(digest(listed));
+    this.#attribute(fileStep, data as Record<string, unknown> | undefined);
     const value =
       name === "desktop_type_text"
         ? args.text
@@ -1678,6 +1685,24 @@ class StepHistory {
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
       if (overlaps(keys)) this.#entered.delete(labelKey);
+  }
+
+  // Searches and partial pages count too. Only a complete listing can show
+  // that such a file has gone.
+  #attribute(step: FileStep | undefined, row: Record<string, unknown> | undefined) {
+    if (step?.entryCount === undefined || typeof row?.folder !== "string") return;
+    if (!Array.isArray(row.entries)) return;
+    const folder = digest(row.folder);
+    const before = this.#unattributed.get(folder) ?? new Set();
+    const seen = row.entries.flatMap(({ type, name }) => {
+      if (type !== "file" || typeof name !== "string") return [];
+      const key = editDigest(name);
+      return before.has(key) || !this.#submitted.has(digest(name)) ? [key] : [];
+    });
+    this.#unattributed.set(
+      folder,
+      new Set(completeFolder(step, row) ? seen : [...before, ...seen]),
+    );
   }
 
   updateListings(frames: Frame[], ids: Set<string>, request?: string) {
@@ -1809,6 +1834,25 @@ class StepHistory {
     }
   }
 
+  // Every name submitted in a Save so far newly appeared after it. Says nothing
+  // about contents, or about outputs the request still needs.
+  saved() {
+    const found = new Set<string>();
+    for (const [{ newlyListedFiles }, { folder }] of this.#listings)
+      for (const name of newlyListedFiles ?? [])
+        if (!this.#unattributed.get(folder)?.has(editDigest(name))) found.add(digest(name));
+    return (
+      !this.#pendingSave &&
+      this.#submitted.size > 0 &&
+      [...this.#submitted.keys()].every((name) => found.has(name))
+    );
+  }
+
+  // The same, with no window input since the last Save.
+  settled() {
+    return this.#saveSettled && this.saved();
+  }
+
   // Every named output must be new to its folder and follow its own Save, with
   // no window input after the last one. This supports delivery only, never
   // contents or the rest of the request.
@@ -1820,6 +1864,11 @@ class StepHistory {
       checks.every(({ original, fileStep, data }) => {
         const names = original.arguments.finish_with;
         const row = data as Record<string, unknown> | undefined;
+        // The original folder also answers to its own name, which may have
+        // meant a missing subfolder. Leave that for the model to compare.
+        if (original.arguments.child !== undefined && listedChild(original, row) === undefined)
+          return false;
+        const earlier = this.#unattributed.get(digest(row?.folder ?? ""));
         return (
           Array.isArray(names) &&
           completeFolder(fileStep, row) &&
@@ -1829,7 +1878,7 @@ class StepHistory {
             (name) =>
               fileStep?.newlyListedFiles?.includes(name) &&
               this.#submitted.has(digest(name)) &&
-              !this.#unattributed.has(digest(name)),
+              !earlier?.has(editDigest(name)),
           )
         );
       })
@@ -1984,11 +2033,15 @@ class StepHistory {
           (failure ? " " + windowNote(failure) : "") +
           (matched === "visible" ? matchedListingNote : ""),
       );
+    const saved = this.saved();
     const filing = inputListed
-      ? (inputListed === "new"
-          ? "A listed name was absent from an earlier complete listing of this folder. "
-          : "") +
-        "Compare each requested name and destination with what was actually listed. Report exact matches as present. If an output is there and no replacement is needed, do not save it again. For another format, use its own export control. A listing proves presence, not creation, contents or reopening. "
+      ? (saved
+          ? savedNote.trim() + " "
+          : inputListed === "new"
+            ? "A listed name was absent from an earlier complete listing of this folder, so it is new since this task began. Describe it as new, never as already there or left alone. "
+            : "") +
+        "Compare each requested name and destination with what was actually listed. Report exact matches as present. If an output is there and no replacement is needed, do not save it again. For another format, use its own export control. " +
+        (saved ? "" : "A listing proves presence, not creation, contents or reopening. ")
       : "";
     if (!failure && frames.length === 1) {
       const { original, data } = frames[0]!;
@@ -2017,7 +2070,11 @@ class StepHistory {
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
         filing +
-          "If that covers the request, answer now with [observed]. Further listings or metadata cannot establish authorship. Otherwise do only the missing work or report the specific blocker." +
+          "If that covers the request, answer now with [observed]. " +
+          (saved
+            ? "Checking the folders again adds nothing. "
+            : "Further listings or metadata cannot establish authorship. ") +
+          "Otherwise do only the missing work or report the specific blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
     const checkedLocation = lookups?.checkedLocation();
@@ -2051,9 +2108,16 @@ class StepHistory {
             ? ", metadata checks or extra searches of a completely listed folder cannot open a file or add a missing entry."
             : " cannot open a file."),
       );
+    const foldersChecked =
+      completeListings &&
+      frames.every(({ data }) => (data as { kind?: string } | undefined)?.kind !== "refused");
     if (readOnlyView)
       return notice(
-        "Only reads have run. The folder checks in priorSteps are complete, so prerequisites are checked. If the request needs work in this window, start it now. This view and its element IDs are usable only in this reply, and another lookup would discard them. If asked to open or reopen a file, do that from its requested location or explicitly say you did not and why. For a question about the current view, answer now from this image." +
+        "Only reads have run. " +
+          (foldersChecked
+            ? "The folder checks so far are complete, so prerequisites are checked. If the request needs work in this window, start it now. This view and its element IDs are usable only in this reply, and another lookup would discard them. "
+            : "") +
+          "If asked to open or reopen a file, do that from its requested location or explicitly say you did not and why. For a question about the current view, answer now from this image." +
           (matched === "visible" ? matchedListingNote : ""),
       );
     if (matched === "visible") return notice(matchedListingNote.trim());
@@ -2711,6 +2775,11 @@ export class ObservationRun {
     );
   }
 
+  #known(frame: Frame) {
+    const read = frame.read ?? readEvidence(frame);
+    return priorListing(frame) || (read !== undefined && this.#evidence.has(read));
+  }
+
   // Judge a delivered batch once, before its first reply. Its own correction sees the same
   // frames again and must not earn another.
   #creditProgress(frames: Frame[]) {
@@ -2815,11 +2884,15 @@ export class ObservationRun {
         if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
         else if (
           !this.#unfinished &&
-          this.#steps?.delivered(frames) &&
+          frames.length &&
           frames.every(
             ({ original, data }) =>
               desktopRead(original.name) && (data as { kind?: string })?.kind !== "refused",
           ) &&
+          // Either the model named its final outputs, or everything it saved is
+          // there and its latest checks only repeated what it already knew.
+          (this.#steps?.delivered(frames) ||
+            (this.#steps?.settled() && frames.every((frame) => this.#known(frame)))) &&
           !requestedPolling(ctx) &&
           desktop.canFinish?.()
         )
@@ -2931,6 +3004,12 @@ export class ObservationRun {
                   fits(history + extra + " " + unsupportedNote)
                 )
                   extra += " " + unsupportedNote;
+                if (
+                  correction !== "complete" &&
+                  this.#steps.saved() &&
+                  fits(history + extra + savedNote)
+                )
+                  extra += savedNote;
                 messages.at(-1).content += extra;
               }
             }

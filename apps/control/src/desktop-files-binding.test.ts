@@ -160,6 +160,33 @@ function directory() {
 
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
 
+test.each([
+  [true, "Open a subfolder by its name as child"],
+  [false, "not of this one"],
+])(
+  "a reused listing says how to open its subfolders (original folder: %s)",
+  async (isRoot, advice) => {
+    const p = fixture("on", {
+      tools: desktopFileTools,
+      sourceKey: () => undefined,
+      reuseListing: () => ({
+        kind: "prior_listing",
+        historical: true,
+        isRoot,
+        folderName: "Archive",
+        entries: [{ name: "2025", type: "folder" }],
+      }),
+      async invoke() {
+        throw new Error("Not reused");
+      },
+      dispose() {},
+    });
+    p.hooks.allowPriorListing = true;
+    const [history] = await p.batch([list, {}], [windows, {}]);
+    expect(history).toMatchObject({ note: expect.stringContaining(advice) });
+  },
+);
+
 test("an incidental folder check reuses only historical facts, never a tool argument or fresh report", async () => {
   const invoked: string[] = [];
   let valid = true;

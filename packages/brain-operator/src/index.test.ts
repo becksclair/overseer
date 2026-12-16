@@ -5971,6 +5971,18 @@ describe("Fireworks foreground Brain", () => {
     expect(h.calls.filter((id) => id.startsWith("move-")).length).toBeLessThan(4);
   });
 
+  test("desktop a move that speech interrupted twice can still run", async () => {
+    const move: Proposal = [
+      "move",
+      "desktop_move_file",
+      '{"source":"private-source","folder":"private-root"}',
+    ];
+    const spoke = { kind: "refused", code: "SpeechChanged", reason: "private-message" };
+    const h = await lookupSetup([[move], [move], [move]], [spoke, spoke, spoke]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(3);
+  });
+
   test("desktop history keeps the named subfolder after its listing leaves the context", async () => {
     const root = { handle: "private-root", name: "Studio Room", type: "folder" };
     const top = {
@@ -6770,6 +6782,7 @@ describe("Fireworks foreground Brain", () => {
     for (const index of [3, 4, 5]) {
       const notice = JSON.parse(h.wire[index]!).at(-1).content;
       expect(notice).toContain("absent from an earlier complete listing");
+      expect(notice).toContain("never as already there");
       expect(notice).toContain("answer now");
       expect(notice).not.toMatch(/East|Studio|Chart|private-/u);
     }
@@ -6995,6 +7008,65 @@ describe("Fireworks foreground Brain", () => {
     expect(said).toContain("No reopen.");
   });
 
+  test("desktop offers to finish once checks after the last Save only repeat themselves", async () => {
+    const steps: [Proposal | Proposal[], ...unknown[]][] = [
+      ...saveBoth,
+      [subfolder, both],
+      [list("first"), windows("Editor")],
+      [list("second"), windows("Editor")],
+      [list("third"), windows("Editor")],
+    ];
+    const { h, note } = await finishRun(steps);
+    expect(h.calls).toHaveLength(9);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(note(7)).toContain("say that you saved it");
+    expect(note(7)).not.toContain("cannot establish authorship");
+    expect(note(-1)).toContain("say that you saved it");
+    expect(note(-1)).toContain("[unfinished]");
+
+    // One Save still on its way leaves the work open.
+    const open = await finishRun([
+      ...steps.slice(0, 6),
+      [subfolder, outputs("East.svg")],
+      ...steps.slice(7),
+    ]);
+    expect(open.note(-1)).not.toContain("say that you saved it");
+    expect(open.note(-1)).not.toContain("[unfinished]");
+
+    // A stopped run still says whose files they are.
+    const stopped = await finishRun(steps, undefined, false);
+    expect(stopped.h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(stopped.note(-1)).toContain("A repeated step was withheld");
+    expect(stopped.note(-1)).toContain("say that you saved it");
+  });
+
+  test("desktop credits a save beside a source of the same name in another folder", async () => {
+    const source = { ...both, folder: "private-source-folder", folderName: "Source" };
+    const { h } = await finishRun([
+      saveBoth[0]!,
+      [subfolder, source],
+      ...saveBoth.slice(1),
+      [finalCheck, both],
+    ]);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+  });
+
+  test.each([
+    ["checked", singleChart, true],
+    ["refused", { kind: "refused", code: "StaleEntry", reason: "private-message" }, false],
+    ["partial", { ...singleChart, complete: false, omitted: 1 }, false],
+  ])("desktop calls a view ready to work in only beside a %s folder", async (_, folder, ready) => {
+    const h = await jointEvidence(
+      [[fileList], [subfolder, preview]],
+      [rootListing, folder, { kind: "observation", ...observedView("Editor") }],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text: "Draw a map in Output." }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const note = JSON.stringify(JSON.parse(h.wire[2]!).at(-1));
+    expect(note.includes("prerequisites are checked")).toBe(ready);
+  });
+
   type Case = [
     label: string,
     steps: [Proposal | Proposal[], ...unknown[]][],
@@ -7084,6 +7156,29 @@ describe("Fireworks foreground Brain", () => {
     [
       "a file listed before its own Save",
       [...saveBoth.slice(0, 5), [subfolder, both], saveBoth[5]!, [finalCheck, both]],
+      {},
+    ],
+    [
+      "a file found by a search before its own Save",
+      [...saveBoth.slice(0, 5), [fileFind, both], saveBoth[5]!, [finalCheck, both]],
+      {},
+    ],
+    [
+      "a file on a partial page before its own Save",
+      [
+        ...saveBoth.slice(0, 5),
+        [subfolder, { ...both, complete: false, omitted: 1 }],
+        saveBoth[5]!,
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    [
+      "a final check that reached the original folder by its own name",
+      [
+        ...saveBoth,
+        [finalCheck, { ...both, folder: both.root.handle, root: { ...both.root, name: "Output" } }],
+      ],
       {},
     ],
     ["a refused sibling", [...saveBoth, [[finalCheck, preview], both, denial]], {}],

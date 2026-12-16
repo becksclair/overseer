@@ -265,6 +265,22 @@ const box = (y: number, x = 10, width = 100, height = 10) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
 
+/** Two unlabelled rows whose neighbours look alike. */
+const twinRows = (first: number, y: number) => [
+  element(first, "check_box", "", { state_flags: ["ax", "toggle_on"], ...box(y) }),
+  element(first + 1, "check_box", "", {
+    state_flags: ["ax", "toggle_off"],
+    semantic_actions: ["toggle"],
+    ...box(y + 20),
+  }),
+  element(first + 2, "text", "", { value: "Paid", ...box(y + 40) }),
+  element(first + 3, "text", "", {
+    value: "Due",
+    semantic_actions: ["set_value"],
+    ...box(y + 60),
+  }),
+];
+
 const boxAt = (x: number, y: number, width: number, height: number) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
@@ -1195,6 +1211,23 @@ describe("input", () => {
     expect(
       await invoke("desktop_type_text", { observation: typed.observation!.id, text: " there" }),
     ).toMatchObject({ effect: "changed" });
+  });
+
+  test("a list that slides its next row into place proves nothing about the changed row", async () => {
+    // The app ignores the input while the list moves down by one row.
+    service.act = () => {
+      const loaded = [element(0, "image", "New", box(0)), element(1, "text", "Loaded", box(0))];
+      service.elements = [...loaded, ...twinRows(2, 20)];
+    };
+    for (const [tool, args] of [
+      ["desktop_element", { element: 1, operation: "toggle" }],
+      ["desktop_set_value", { element: 3, value: "Paid" }],
+    ] as const) {
+      service.elements = twinRows(0, 0);
+      const { id } = await observe();
+      const { proof } = expectAction(await invoke(tool, { observation: id, ...args }));
+      expect(proof).toBeUndefined();
+    }
   });
 
   test("operates controls through Accessibility and verifies their state", async () => {
@@ -2909,6 +2942,32 @@ describe("sky-cua 0.12.14", () => {
     expect(JSON.stringify(result)).not.toContain("Private");
     expect(JSON.stringify(result)).not.toContain(message);
     expect(desktop.isLatest(id)).toBe(true);
+  });
+
+  test("a dialog on a window that isn't in front says to activate that window", async () => {
+    service.act = () =>
+      refusal(
+        "ActionRequiresPhysicalInput",
+        "a macOS dialog blocks the requested control; observe and target the dialog",
+      );
+    const { id } = await observe({ app: "Paint" });
+    const behind = await withCause("desktop_press_key", { observation: id, key: "Meta+Shift+G" });
+    expect(behind).toMatchObject({
+      causes: ["dialog"],
+      result: { kind: "refused", reason: expect.stringContaining("desktop_activate_window") },
+    });
+
+    service.windows[1]!.focused = true;
+    service.windows[0]!.focused = false;
+    const front = await observe({ app: "Paint" });
+    const told = await withCause("desktop_press_key", {
+      observation: front.id,
+      key: "Meta+Shift+G",
+    });
+    expect(told).toMatchObject({
+      causes: ["dialog"],
+      result: { kind: "refused", reason: expect.stringContaining("dialog blocks") },
+    });
   });
 
   describe("the host-only refusal cause", () => {

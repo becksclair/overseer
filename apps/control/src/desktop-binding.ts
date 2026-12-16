@@ -1299,7 +1299,12 @@ export function bindDesktop(
               folderName: earlier.folderName,
               isRoot: earlier.isRoot,
               entries: earlier.entries,
-              note: "Complete and unchanged since your earlier check, so there is no need to list it again. Open a subfolder by its name as child. Only to move or rename a file here, call desktop_list_folder alone for its handle.",
+              // Only direct subfolders of the original folder resolve by name.
+              note:
+                "Complete and unchanged since your earlier check, so there is no need to list it again. " +
+                (earlier.isRoot
+                  ? "Open a subfolder by its name as child. Only to move or rename a file here, call desktop_list_folder alone for its handle."
+                  : "Only to open a subfolder here, or to move or rename a file, call desktop_list_folder alone for its handle. A name as child means a subfolder of the original folder, not of this one."),
             },
             isCurrent: () => !signal.aborted && current() && proposal === group,
           });

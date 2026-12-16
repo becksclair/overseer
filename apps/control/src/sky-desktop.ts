@@ -235,6 +235,9 @@ const reasons: Record<string, string> = {
   AccessibilityCoverageLimited:
     "The service could not tell this window or its dialog apart from others, so it sent nothing. Bring the window to the front, then act on the new observation.",
 };
+/** The dialog may be the very thing to use. Keys reach it only once its window is in front. */
+const dialogBehind =
+  "This window is behind another one, so nothing was sent to it or its dialog. Use desktop_activate_window on this same window, then repeat the input on the new observation.";
 /** More useful than the code alone. Each says what to check next, and that nothing was sent. */
 const causeReasons: Record<SkyCause, string> = {
   covered:
@@ -469,7 +472,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
     const because = "cause" in outcome && outcome.cause;
-    const reason = because ? { reason: causeReasons[because] } : {};
+    const behind = because === "dialog" && !base.window.focused;
+    const reason = because ? { reason: behind ? dialogBehind : causeReasons[because] } : {};
     if (because && !delivered && outcome.kind !== "unknown") onCause?.(because);
     // The window looks the same, so another observation would not clear the path either.
     if (outcome.kind === "stale" && because === "path")
@@ -1129,8 +1133,11 @@ function prove(
   if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
 
   const previous = before.elements[call.args.element]!;
-  const element = sameControl(previous, after);
-  if (!element) return;
+  const element =
+    call.name === "desktop_set_value" && saveSheetOf(previous, before)
+      ? sameField(previous, after)
+      : after.elements[previous.element_index];
+  if (!element || !sameElement(previous, element)) return;
   if (call.name === "desktop_set_value") {
     const value = valueOf(element);
     const wanted = call.args.value;
@@ -1595,8 +1602,11 @@ function sameElement(a: SkyElement, b: SkyElement) {
   return a.role === b.role && named && a.bounds?.x === b.bounds?.x && a.bounds?.y === b.bounds?.y;
 }
 
-/** The same control after a readback. A list that loads above it moves its id, never its place. */
-function sameControl(previous: SkyElement, after: Observed["shot"]) {
+/**
+ * A save sheet's name field after a readback. A list that loads above it moves its id, never its
+ * place. Elsewhere a list can slide its next row into that place, so only the id will do.
+ */
+function sameField(previous: SkyElement, after: Observed["shot"]) {
   const element = after.elements[previous.element_index];
   if (element && sameElement(previous, element)) return element;
   if (!previous.bounds) return;
