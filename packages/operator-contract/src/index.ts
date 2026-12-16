@@ -212,6 +212,9 @@ export type OperatorToolBinding = {
     canReport?: (claim?: "observed" | "effect") => boolean;
     /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
     observationOnly?: () => boolean;
+    /** After full preflight, withhold a repeating first step and its siblings.
+     * If true, only a description of still-current evidence may follow. */
+    finishOnRepeat?: (name: string, args: unknown) => boolean;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (

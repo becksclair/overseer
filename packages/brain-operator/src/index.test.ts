@@ -5808,6 +5808,39 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([wire.at(-1), transcripts.commits])).not.toContain(check);
   });
 
+  test("desktop guidance keeps actual file changes distinct from already-satisfied goals", async () => {
+    const note = "A verified file operation was performed";
+    const p = await fileSetup(
+      [fileList, fileMove, fileList, fileStat],
+      [entries, moved, entries, metadata],
+    );
+    await p.run();
+    expect(p.wire.map((v) => v.includes(note))).toEqual([false, false, true, true, true]);
+    const q = await fileSetup(
+      [fileMove, fileList],
+      [{ ...moved, proof: { ...moved.proof, sourceAbsent: false } }, entries],
+    );
+    await q.run();
+    expect(q.wire.join("")).not.toContain(note);
+    await runOnce(p.operator, "next-dispatch");
+    expect(JSON.stringify([p.wire.at(-1), p.transcripts.commits])).not.toContain(note);
+  });
+
+  test("desktop guidance after a repeated directory page is fixed, scoped and outside the data", async () => {
+    const repeat = { ...entries, repeatedPage: true, repetition: "private-page-instruction" };
+    const t = await fileSetup(
+      [fileList, fileFind, fileList],
+      [entries, repeat, { ...repeat, entries: null }],
+    );
+    await t.run();
+    const check = "The Mac returned a page you already checked.";
+    expect(t.wire.map((v) => v.includes(check))).toEqual([false, false, true, false]);
+    const note = t.wire[2]!.split(check)[1]!;
+    expect(note).toContain("report what is missing");
+    expect(note).not.toContain("private-page-instruction");
+    expect(t.wire.join("")).not.toContain("A verified file operation was performed");
+  });
+
   test("desktop repeated file lookups do not promote a mismatched proof or a correction", async () => {
     const check = "Desktop host check.";
     const repeat = { ...entries, reviewVerifiedChange: true };
@@ -5955,7 +5988,7 @@ describe("Fireworks foreground Brain", () => {
     expect(wire[3]).toContain("file_moved");
     const result = JSON.parse(wire.at(-1)!).at(-1).content as string;
     const match = result.match(
-      /\n<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorSteps":.*\})<\/untrusted_data_[a-f0-9]{32}>$/u,
+      /\n<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorSteps":.*\})<\/untrusted_data_[a-f0-9]{32}>\nA verified file operation/u,
     );
     expect(match).toBeTruthy();
     const history = JSON.parse(match![1]!);
@@ -6029,7 +6062,9 @@ describe("Fireworks foreground Brain", () => {
       ],
     );
     expect((await run()).at(-1)?.kind).toBe("completed");
-    const prior = JSON.parse(wire.at(-1)!).at(-1).content.split("\n").at(-1);
+    // Check the whole history and host guidance after the current listing.
+    const message = JSON.parse(wire.at(-1)!).at(-1).content as string;
+    const prior = message.slice(message.lastIndexOf("\n<untrusted_data_"));
     expect(prior).toContain('"omitted":true');
     expect(prior).toContain("file_moved");
     expect(prior).toContain("file_renamed");
@@ -6208,6 +6243,44 @@ describe("Fireworks foreground Brain", () => {
     expect(fixture.requests).toHaveLength(3);
     expect(rejections).toEqual([["malformed_id"]]);
   });
+
+  test.each([false, true])(
+    "desktop blocks all siblings of a repeated first step only after full preflight (repair %s)",
+    async (repair) => {
+      const { fixture, tools, run, calls, wire, transcripts } = await desktopSetup();
+      const host = tools.desktop!;
+      const checks: string[] = [];
+      host.finishOnRepeat = (name) => {
+        checks.push(name);
+        return true;
+      };
+      host.canReport = (claim) => claim === "observed";
+      fixture.inspect((messages) => {
+        wire.push(JSON.stringify(messages));
+        if (wire.length === 1)
+          return desktopProposal(["private-first", "desktop_list_windows", "{}"]);
+        const first: Proposal = ["private-repeat", "desktop_list_windows", "{}"];
+        if (wire.length === 2 && repair)
+          return desktopProposal(first, ["private-bad", "desktop_type_text", "{}"]);
+        if (wire.length === (repair ? 3 : 2))
+          return desktopProposal(first, [
+            "private-withheld",
+            "desktop_type_text",
+            JSON.stringify({ observation: "private-token", text: "private-edit" }),
+          ]);
+        fixture.answer(() => "[observed] I could not confirm the document.");
+      });
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(calls).toHaveLength(1);
+      expect(checks).toEqual(["desktop_list_windows"]);
+      expect(fixture.requests).toHaveLength(repair ? 4 : 3);
+      expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+      expect(wire.at(-1)).not.toContain("private-withheld");
+      expect(wire.at(-1)).not.toContain("private-edit");
+      expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");
+    },
+  );
 
   test("desktop earns one correction from a batch, not one for each failed reply to it", async () => {
     const { fixture, run, calls, rejections } = await repairSetup(

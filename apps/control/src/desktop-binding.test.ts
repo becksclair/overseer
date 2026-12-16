@@ -1201,6 +1201,22 @@ test("a repeating input sequence gets a warning, then stops before the fourth id
   expect(binding.desktop!.canReport!()).toBe(false);
 });
 
+test("the same three-step menu route with changing pixels suggests replanning without blocking input", async () => {
+  const { step, change, calls, stops } = repeatDesktop();
+  const menu = async () => {
+    change();
+    await step(190);
+    await step(211);
+    return step(0, true);
+  };
+  expect(await menu()).not.toHaveProperty("repeatedRoute");
+  expect(await menu()).toHaveProperty("repeatedRoute", true);
+  await menu();
+  await menu();
+  expect(calls()).toBe(12);
+  expect(stops()).toBe(0);
+});
+
 test("a changed screen, different input or new target can still advance", async () => {
   const { step, change, view, calls, stops } = repeatDesktop();
   for (let i = 0; i < 6; i++) {
@@ -1697,6 +1713,57 @@ test.each([
   expect(JSON.stringify(events)).toContain("State");
   expect(JSON.stringify(events)).not.toMatch(/\[observed\]/iu);
 });
+
+test.each(["answer", "tool", "revoked", "stale", "unmarked"] as const)(
+  "a stopped repeat can give one limited answer and cannot take another step (%s)",
+  async (outcome) => {
+    const { binding, queue, state } = evidence();
+    queue(activating[2]);
+    let invoked = 0;
+    const invoke = binding.invoke;
+    binding.invoke = (...args) => {
+      invoked++;
+      return invoke(...args);
+    };
+    const host = binding.desktop!;
+    const ready = host.beforeSend;
+    let sends = 0;
+    host.beforeSend = async () => {
+      if (++sends === 5) {
+        if (outcome === "revoked") return false;
+        if (outcome === "stale") state.latest = "other-window";
+      }
+      return ready();
+    };
+    const report = "The window is open. I couldn't verify the rest.";
+    const script: [string, object][] = Array.from({ length: 4 }, () => [
+      activating[0],
+      activating[1],
+    ]);
+    const { events, fixture, wire } = await setup("", {}, binding, false, script, () => {
+      if (outcome === "tool") return ["desktop_activate_window", { pid: 1, window_id: 8 }];
+      return outcome === "unmarked" ? "Everything succeeded." : "[observed] " + report;
+    });
+    expect(invoked).toBe(3);
+    expect(sends).toBe(5);
+    expect(state.stopped).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain("Everything succeeded");
+    if (outcome !== "revoked" && outcome !== "stale") {
+      expect(fixture.requests).toHaveLength(5);
+      expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+      expect(wire.at(-1)).toContain("A repeated step was withheld");
+      expect(wire.at(-1)).not.toContain("tool_call_4");
+      expect(wire[1]).not.toContain("You have repeated a sequence");
+      expect(wire[2]).toContain("You have repeated a sequence");
+      expect(wire.at(-1)).not.toContain("You have repeated a sequence");
+    }
+    if (outcome === "answer") {
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(JSON.stringify(events)).toContain(report);
+      expect(JSON.stringify(events)).not.toContain("[observed]");
+    } else expect(events.at(-1)?.kind).toBe("failed");
+  },
+);
 
 test.each(["corrected", "repeated", "action", "revoked"] as const)(
   "a missing observation marker permits only a scoped text response: %s",

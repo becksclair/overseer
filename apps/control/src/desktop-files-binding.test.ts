@@ -149,6 +149,7 @@ test.skipIf(process.platform !== "darwin")(
     const [again] = await p.batch([list, {}]);
     expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
     expect(again).not.toHaveProperty("reviewVerifiedChange");
+    expect(again).toHaveProperty("repeatedPage", true);
     expect(again).toMatchObject({ entries: (root as Listings).entries });
     expect(p.status).toEqual([]);
     const [child] = await p.batch([list, { folder: entry(again, "Inbox") }]);

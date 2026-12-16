@@ -2747,7 +2747,8 @@ describe("brain driver", () => {
           expect(sent.filter((m) => m.includes("A dialog is open."))).toHaveLength(2);
         } else if (scenario === "cycle") {
           await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
-          expect(wire).toHaveLength(4);
+          expect(wire).toHaveLength(5);
+          expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
           expect(wire[2]).toContain("repetition");
           expect(wire[3]).toContain("repetition");
           expect(sent.join("")).not.toContain(answer);

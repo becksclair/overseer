@@ -104,7 +104,7 @@ function navigationState(view: SkyDesktopObservation) {
  */
 function watchRepetition() {
   const maxPeriod = 8;
-  const recent: { request: string; result: string }[] = [];
+  const recent: { request: string; result: string; controls: string }[] = [];
   const path: string[] = [];
   let repeated: string | undefined;
 
@@ -126,13 +126,13 @@ function watchRepetition() {
     return false;
   }
 
-  function cycle(copies: number) {
+  function cycle(copies: number, comparison: "result" | "controls" = "result") {
     for (let width = 1; width <= maxPeriod && copies * width <= recent.length; width++) {
       const start = recent.length - width * copies;
       if (
         recent.slice(start + width).every((step, index) => {
           const previous = recent[start + index]!;
-          return step.request === previous.request && step.result === previous.result;
+          return step.request === previous.request && step[comparison] === previous[comparison];
         })
       )
         return recent[start]!.request;
@@ -141,6 +141,10 @@ function watchRepetition() {
 
   return {
     blocks: (request: string) => repeated === request,
+    reset() {
+      recent.length = path.length = 0;
+      repeated = undefined;
+    },
     record(request: string, result: SkyDesktopResult) {
       const view = "observation" in result ? result.observation : undefined;
       // Handles are intentionally different in every frame. Include the window identity so
@@ -148,16 +152,19 @@ function watchRepetition() {
       const hash = createHash("sha256");
       if (view) {
         hash.update(JSON.stringify([view.window, view.elements]));
-        hash.update(view.png);
       } else {
         hash.update(JSON.stringify(result));
       }
-      recent.push({ request, result: hash.digest("hex") });
+      // A menu can repaint between identical visits. This comparison can
+      // suggest another approach, never block an input or assert a fact.
+      const controls = hash.copy().digest("hex");
+      if (view) hash.update(view.png);
+      recent.push({ request, controls, result: hash.digest("hex") });
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
       const revisited = result.kind === "windows" ? false : returned(view);
       const exact = repeated !== undefined || cycle(2) !== undefined;
-      return { exact, replan: exact || revisited };
+      return { exact, replan: exact || revisited || cycle(2, "controls") !== undefined };
     },
   };
 }
@@ -437,6 +444,7 @@ export function bindDesktop(
       ? [...files.tools, ...native.tools]
       : native.tools;
   const repetition = watchRepetition();
+  let reportingAfterRepeat = false;
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
   const reported = new Set<string>();
   let observed = false;
@@ -494,7 +502,12 @@ export function bindDesktop(
   // input and cannot erase proof of a different step in the same request.
   function reportScope(claim?: "observed" | "effect") {
     if (evidence.awaitingReadback()) return;
-    const partial = !!fileRefusal() || !!proposal?.blocked || evidence.hasRefusal();
+    if (reportingAfterRepeat && claim !== "observed") return;
+    const partial =
+      !!fileRefusal() ||
+      !!proposal?.blocked ||
+      evidence.hasRefusal() ||
+      (reportingAfterRepeat && verifiedFile);
     if (partial && (reading || claim !== "observed")) return;
     // A report phrased as an observation can still describe a file change
     // we independently verified. An unresolved sibling always takes priority.
@@ -551,6 +564,7 @@ export function bindDesktop(
       fileReport = "effect";
       verifiedFile = true;
       options.verifiedChange?.(result.proof.kind);
+      repetition.reset();
       if (source) refusedChanges.delete(source);
       const text =
         result.proof.kind === "file_moved"
@@ -597,6 +611,7 @@ export function bindDesktop(
         ...result,
         ...scope,
         ...(repeated && {
+          repeatedPage: true,
           ...(fileReport === "effect" &&
             reportScope("effect") === "verified" && { reviewVerifiedChange: true }),
           repetition: verifiedFile
@@ -721,6 +736,7 @@ export function bindDesktop(
       const data = {
         ...result,
         ...observationOnly(),
+        ...(replan && { repeatedRoute: true }),
         ...((replan || refusedGesture) && {
           repetition: refusedGesture
             ? "The Mac refused another drag in this window. Before changing coordinates again, check for an obstruction, including a dialog outside this window. If blocked, report the refusal and only causes you can verify."
@@ -760,6 +776,22 @@ export function bindDesktop(
         current() &&
         reportScope("observed") === "observed" &&
         !reportScope("effect"),
+      finishOnRepeat(name, args) {
+        if (
+          reading ||
+          reportingAfterRepeat ||
+          proposal?.remaining ||
+          !current() ||
+          !repetition.blocks(requestDigest(name, args)) ||
+          !reportScope("observed")
+        )
+          return false;
+        // The same guard still runs in perform for direct callers and
+        // repetitions first reached in the middle of a batch.
+        reportingAfterRepeat = true;
+        stoppedRepeating();
+        return true;
+      },
       canReport: (claim) => {
         if (proposal?.remaining) return false;
         const scope = reportScope(claim);
@@ -806,8 +838,17 @@ export function bindDesktop(
     },
   };
 
+  function stoppedRepeating(stepId?: string) {
+    progress = undefined;
+    desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
+    options.stopped?.(
+      "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
+    );
+  }
+
   async function perform(name: string, args: unknown, call: HostStep, group?: Proposal) {
     if (
+      reportingAfterRepeat ||
       !call.signal ||
       !tools.some((t) => t.name === name) ||
       !(await options.admitted) ||
@@ -864,11 +905,7 @@ export function bindDesktop(
     const request = requestDigest(name, args);
     if (repetition.blocks(request)) {
       evidence.end();
-      progress = undefined;
-      desktopTelemetry({ kind: "failure", id, stepId, operation: "replan", status: "blocked" });
-      options.stopped?.(
-        "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
-      );
+      stoppedRepeating(stepId);
       throw new Error("Desktop inputs repeated without progress");
     }
     if (retry === operation)

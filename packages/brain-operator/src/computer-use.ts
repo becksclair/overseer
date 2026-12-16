@@ -639,6 +639,10 @@ type VerifiedInput = {
   operation?: string;
 };
 
+function fileChange(kind?: string) {
+  return kind === "file_moved" || kind === "file_renamed";
+}
+
 // Only projections which already went to this dispatch's provider are eligible.
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
@@ -651,22 +655,43 @@ class StepHistory {
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
-  // Only after the binding confirms that each read returned an unchanged
-  // page, and this dispatch actually delivered an independently proven effect.
-  reviewFileChange(frames: Frame[], ids: Set<string>, edits: Set<string>) {
-    return (
-      frames.every(
-        (frame) =>
-          frame.data &&
-          typeof frame.data === "object" &&
-          "reviewVerifiedChange" in frame.data &&
-          frame.data.reviewVerifiedChange === true &&
-          fileResult(frame, ids, edits)?.step.entryCount !== undefined,
-      ) &&
-      Array.from(this.#proofs.values()).some(
-        ({ proofKind }) => proofKind === "file_moved" || proofKind === "file_renamed",
-      )
+  // Return only fixed guidance. Page flags come from the binding, never from
+  // labels or the provider. A lookup alone cannot establish that a change ran.
+  guidance(frames: Frame[], ids: Set<string>, edits: Set<string>) {
+    let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
+      fileChange(proofKind),
     );
+    let checked = true,
+      repeatedPage = false,
+      repeatedRoute = false;
+    for (const frame of frames) {
+      const row = frame.data as Record<string, unknown> | undefined;
+      const step = fileResult(frame, ids, edits)?.step;
+      performed ||= step?.effect === "verified" && fileChange(step.proofKind);
+      const listing = step?.entryCount !== undefined;
+      checked &&= listing && row?.reviewVerifiedChange === true;
+      repeatedPage ||= listing && row?.repeatedPage === true;
+      repeatedRoute ||= !step && row?.repeatedRoute === true;
+    }
+    const change = performed
+      ? "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes."
+      : "";
+    if (checked && performed)
+      return (
+        change +
+        "\nDesktop host check. These lookups returned the same pages again. A file change already passed independent checks at the source and destination. Compare the verified steps with the current request. If the request is complete, answer now. Otherwise do only what remains or report a concrete blocker."
+      );
+    if (repeatedPage)
+      return (
+        change +
+        "\nThe Mac returned a page you already checked. Use a different source of evidence or report what is missing from the checked location. Respect any omissions and remaining pages."
+      );
+    if (repeatedRoute)
+      return (
+        change +
+        "\nYou have repeated a sequence or revisited a view. Compare the result with the whole request. Check whether a preview includes only a selection. Change the approach instead of reopening the same controls. If blocked, report verified progress and the specific obstacle."
+      );
+    return change;
   }
 
   add(step: PriorStep, single: boolean) {
@@ -1137,13 +1162,14 @@ export class ObservationRun {
   async stream(
     ctx: TranscriptContext,
     options?: SimpleStreamOptions,
-    correction?: Rejection | "report",
+    correction?: Rejection | "report" | "stalled",
   ): Promise<ReturnType<typeof createAssistantMessageEventStream>> {
     this.#stage = "authority";
     const signal = this.#grants.length
       ? AbortSignal.any(this.#grants.map((grant) => grant.signal))
       : options?.signal;
     let attemptRecord: DesktopAdapterRecord | undefined;
+    const reportOnly = correction === "report" || correction === "stalled";
     try {
       const { models, model } = this.route;
       const desktop = this.#desktop;
@@ -1182,10 +1208,12 @@ export class ObservationRun {
         },
         validate: (body: Record<string, unknown>) => {
           prefix = validateRequest(body, this.#names, this.#prefix, frames, !!this.#steps);
-          if (correction === "report" && Array.isArray(body.tools)) {
+          if (reportOnly && Array.isArray(body.tools)) {
             body.tool_choice = "none";
             body.tools[0].function.description +=
-              " Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
+              correction === "stalled"
+                ? " A repeated step was withheld. None of that proposal ran. No more tools. Begin with [observed]. Report only verified progress, the current evidence and what is missing or still blocked. Do not claim completion."
+                : " Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
           } else if (correction && Array.isArray(body.tools)) {
             body.tools[0].function.description +=
               " Adapter proposalCorrection (" +
@@ -1197,12 +1225,10 @@ export class ObservationRun {
             if (frames.length && this.#steps) {
               const history = this.#steps.project(this.#ids, this.#edits, this.fence, fits);
               latest.content += history;
-              if (!correction && this.#steps.reviewFileChange(frames, this.#ids, this.#edits)) {
-                // Fixed host text outside the untrusted history. Never displace
-                // actual evidence, spend another request or force completion.
-                const check =
-                  "\nDesktop host check. These lookups returned the same pages again. A file change already passed independent checks at the source and destination. Compare the verified steps with the current request. If the request is complete, answer now. Otherwise do only what remains or report a concrete blocker.";
-                if (fits(history + check)) latest.content += check;
+              if (!correction) {
+                // Never displace evidence to fit an advisory.
+                const check = this.#steps.guidance(frames, this.#ids, this.#edits);
+                if (check && fits(history + check)) latest.content += check;
               }
             }
           }
@@ -1336,7 +1362,7 @@ export class ObservationRun {
       this.#stage = "invalid_output";
       if (desktop && !correction) this.#creditProgress(frames);
       // A report repair cannot authorize another tool, even if a provider disregards tool_choice.
-      if (correction === "report" && (answer.stopReason !== "stop" || calls.length))
+      if (reportOnly && (answer.stopReason !== "stop" || calls.length))
         throw this.#failure("invalid_output");
       if (desktop && answer.stopReason === "toolUse") {
         const reason = conflict ?? this.#preflight(calls, ctx);
@@ -1363,6 +1389,11 @@ export class ObservationRun {
           )
         )
           throw this.#failure("call_binding");
+        // Only a blocked first step permits an early report. Never start a
+        // sibling or feed the withheld proposal back as if it had run.
+        const first = calls[0];
+        if (frames.length && first && desktop.finishOnRepeat?.(first.name, first.arguments))
+          return this.stream(ctx, options, "stalled");
       }
       const content = this.#content(answer, calls, frames, correction === undefined);
       if (content === "report") {
