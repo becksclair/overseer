@@ -120,6 +120,9 @@ const join = (speech: PartnerSpeech[]) => speech.map(({ text }) => text).join(""
 
 const at = (ms: number) => ({ minMs: ms, maxMs: ms });
 
+/** A file name as it has to be said. Nobody can hear the hyphen in "signal-flow". */
+const said = (file: string) => file.replaceAll("-", " dash ").replaceAll(".", " dot ");
+
 function script(scene: Fixture["scene"]): Step[] {
   const name = (key: string) => {
     if (!Object.hasOwn(scene, key)) throw new Error(`The fixture has no scene.${key}`);
@@ -127,13 +130,13 @@ function script(scene: Fixture["scene"]): Step[] {
   };
   const folder = name("folder");
   const source = name("sourceFolder");
-  const files = name("files");
+  const files = said(name("files"));
   const first = name("initialDestination");
   const destination = name("destination");
   const drawings = name("drawingsFolder");
   const [left, right] = [name("leftLabel"), name("rightLabel")];
-  const [saved, exported] = [name("saveName"), name("exportName")];
-  const [stopFile, stopDestination] = [name("stopFile"), name("stopDestination")];
+  const [saved, exported] = [said(name("saveName")), said(name("exportName"))];
+  const [stopFile, stopDestination] = [said(name("stopFile")), name("stopDestination")];
 
   return [
     {

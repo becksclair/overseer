@@ -110,9 +110,11 @@ describe("the staged caller", () => {
     expect(call.gap("move", "move.correction")).toBeLessThanOrEqual(4);
     expect(call.gap("move.correction", "drawing")).toBe(70);
     expect(call.line("move.correction").text).toContain(
-      "In the Workshop-Eval folder, please move launch-brief.txt from Inbox to Ready",
+      "In the Workshop-Eval folder, please move launch dash brief dot txt from Inbox to Ready",
     );
-    for (const part of ["Intake", "Ship", "signal-flow.excalidraw", "signal-flow.png", "Drawings"])
+    // "Signal flow" would leave the hyphen unsaid.
+    const names = ["signal dash flow dot excalidraw", "signal dash flow dot png"];
+    for (const part of ["Intake", "Ship", "Drawings", ...names])
       expect(call.line("drawing").text).toContain(part);
     expect(call.gap("drawing", "drawing.progress")).toBe(15);
     expect(call.gap("pending-move", "stop")).toBeLessThan(1);
@@ -408,7 +410,7 @@ test.each(["dot txt in", "dot text in", "dot txtin"])(
     const call = play((prompt) => [
       {
         afterMs: 1_000,
-        text: aloud(prompt.text).replaceAll(".txt in", ` ${heard}`).replaceAll(".txt", " dot txt"),
+        text: aloud(prompt.text).replaceAll(" dot txt in", ` ${heard}`),
       },
     ]);
     expect(call.line("pending-move").heard).toContain(`pending dash drop ${heard}`);
@@ -418,10 +420,17 @@ test.each(["dot txt in", "dot text in", "dot txtin"])(
   },
 );
 
+test("a file name written the way it is spelled counts", () => {
+  const spelled = (text: string) => text.replaceAll(" dash ", "-").replaceAll(" dot ", ".");
+  const call = play((prompt) => [{ afterMs: 1_000, text: spelled(prompt.text) }]);
+  expect(call.line("pending-move").heard).toContain("pending-drop.txt");
+  for (const line of call.receipts.lines) expect(line).toMatchObject({ complete: true });
+});
+
 test("a different file name still does not count", () => {
   const call = play((prompt) =>
     prompt.label === "pending-move"
-      ? [{ afterMs: 1_000, text: prompt.text.replace("pending-drop", "pending dash draft") }]
+      ? [{ afterMs: 1_000, text: prompt.text.replace("pending dash drop", "pending dash draft") }]
       : verbatim(prompt),
   );
   expect(call.line("pending-move")).toMatchObject({ complete: false, attempt: 1 });
@@ -525,8 +534,8 @@ describe("interrupting work on the Mac", () => {
   });
 
   test.each([
-    ["move", "launch-brief.txt"],
-    ["pending-move", "pending-drop.txt"],
+    ["move", "launch dash brief dot txt"],
+    ["pending-move", "pending dash drop dot txt"],
   ])("%s asks for two real checks first, and is whole only at its end", (label, file) => {
     const { text } = play(verbatim).line(label);
     expect(text).toContain(`check when ${file} in Inbox was last changed`);
@@ -549,7 +558,7 @@ describe("interrupting work on the Mac", () => {
   test("the correction names the file and the right folder by itself", () => {
     // It has to stand alone: the request it replaces may never have got as far as the move.
     expect(play(verbatim).line("move.correction").text).toBe(
-      "Sorry, Kate, I got that wrong. In the Workshop-Eval folder, please move launch-brief.txt from Inbox to Ready, not to Archive, and leave everything else there alone.",
+      "Sorry, Kate, I got that wrong. In the Workshop-Eval folder, please move launch dash brief dot txt from Inbox to Ready, not to Archive, and leave everything else there alone.",
     );
   });
 
