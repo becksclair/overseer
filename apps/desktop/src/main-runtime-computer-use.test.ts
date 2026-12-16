@@ -3,6 +3,7 @@ import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protoco
 import {
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
+  resolveBubbleCompactFromControlMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
 } from "./main-runtime-computer-use.ts";
@@ -208,6 +209,72 @@ describe("main-runtime control bridge validation", () => {
           ok: false,
           reason: "speech edge is stale",
         });
+      }
+    });
+  });
+
+  describe("computer-use.state compact bubble derivation", () => {
+    const confirmedOn = {
+      type: "computer-use.state",
+      enabled: true,
+      available: true,
+      sessionId: identity.sessionId,
+      connectionEpoch: identity.connectionEpoch,
+    };
+
+    test("enables compact bubble only for confirmed-on owned macOS desktop matching current identity", () => {
+      expect(
+        resolveBubbleCompactFromControlMessage(confirmedOn, {
+          platform: "darwin",
+          ownedDesktop: true,
+          identity,
+        }),
+      ).toBe(true);
+
+      expect(
+        resolveBubbleCompactFromControlMessage(
+          { ...confirmedOn, enabled: false },
+          { platform: "darwin", ownedDesktop: true, identity },
+        ),
+      ).toBe(false);
+
+      expect(
+        resolveBubbleCompactFromControlMessage(
+          { ...confirmedOn, available: false, reason: "Unavailable" },
+          { platform: "darwin", ownedDesktop: true, identity },
+        ),
+      ).toBe(false);
+    });
+
+    test("ignores Linux, non-owned desktop, stale session/epoch, and malformed state frames", () => {
+      const ignored = [
+        {
+          message: confirmedOn,
+          context: { platform: "linux" as const, ownedDesktop: true, identity },
+        },
+        {
+          message: confirmedOn,
+          context: { platform: "darwin" as const, ownedDesktop: false, identity },
+        },
+        {
+          message: confirmedOn,
+          context: { platform: "darwin" as const, ownedDesktop: true, identity: undefined },
+        },
+        {
+          message: { ...confirmedOn, sessionId: "session-other" },
+          context: { platform: "darwin" as const, ownedDesktop: true, identity },
+        },
+        {
+          message: { ...confirmedOn, connectionEpoch: 2 },
+          context: { platform: "darwin" as const, ownedDesktop: true, identity },
+        },
+        {
+          message: { ...confirmedOn, extra: "unexpected" },
+          context: { platform: "darwin" as const, ownedDesktop: true, identity },
+        },
+      ];
+      for (const { message, context } of ignored) {
+        expect(resolveBubbleCompactFromControlMessage(message, context)).toBeUndefined();
       }
     });
   });

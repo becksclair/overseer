@@ -1,6 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import type { InputRegionController, InputRegionResult } from "electron-wayland-clickthrough";
-import { createVoiceBubbleHost } from "./voice-bubble-host.ts";
+import {
+  BUBBLE_HEIGHT,
+  BUBBLE_WIDTH,
+  COMPACT_BUBBLE_HEIGHT,
+  COMPACT_BUBBLE_SNAPSHOT_HEIGHT,
+  COMPACT_BUBBLE_WIDTH,
+  createVoiceBubbleHost,
+  resolveBubbleBounds,
+  type BubbleBounds,
+} from "./voice-bubble-host.ts";
+
+function intersects(a: BubbleBounds, b: BubbleBounds): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
 
 function fixture(bootstrapStatus = "ready") {
   const calls: string[] = [];
@@ -126,5 +139,113 @@ describe("voice bubble host", () => {
     expect(host.visible()).toBe(false);
     expect(calls).toContain("dispose");
     expect(calls.at(-1)).toBe("dispose");
+  });
+
+  test("positions compact bubble window bounds in bottom-right clear of centered macOS sheets", () => {
+    // 1440x900 display with menu bar (25px) and Dock (75px) -> workArea bottom at y=825.
+    const workArea = { x: 0, y: 25, width: 1440, height: 800 };
+    const saveSheet = { x: 280, y: 200, width: 880, height: 452 }; // bottom y=652
+    const exportModal = { x: 206, y: 240, width: 1028, height: 448 }; // bottom y=688
+
+    const compactBounds = resolveBubbleBounds(workArea, {
+      compact: true,
+      snapshotVisible: false,
+    });
+    expect(compactBounds).toEqual({
+      x: 1116,
+      y: 765,
+      width: COMPACT_BUBBLE_WIDTH,
+      height: COMPACT_BUBBLE_HEIGHT,
+    });
+    expect(intersects(compactBounds, saveSheet)).toBe(false);
+    expect(intersects(compactBounds, exportModal)).toBe(false);
+
+    const compactWithSnapshot = resolveBubbleBounds(workArea, {
+      compact: true,
+      snapshotVisible: true,
+    });
+    expect(compactWithSnapshot).toEqual({
+      x: 1116,
+      y: 729,
+      width: COMPACT_BUBBLE_WIDTH,
+      height: COMPACT_BUBBLE_SNAPSHOT_HEIGHT,
+    });
+    expect(intersects(compactWithSnapshot, saveSheet)).toBe(false);
+    expect(intersects(compactWithSnapshot, exportModal)).toBe(false);
+
+    // Clamps cleanly inside tiny work areas.
+    const tiny = resolveBubbleBounds(
+      { x: 10, y: 30, width: 240, height: 60 },
+      { compact: true, snapshotVisible: true },
+    );
+    expect(tiny.x).toBeGreaterThanOrEqual(10);
+    expect(tiny.y).toBeGreaterThanOrEqual(30);
+    expect(tiny.width).toBe(240);
+    expect(tiny.height).toBe(60);
+
+    // Off / Linux default geometry is unchanged even when snapshot is visible.
+    expect(resolveBubbleBounds(workArea, { compact: false, snapshotVisible: true })).toEqual({
+      x: 965,
+      y: 427,
+      width: BUBBLE_WIDTH,
+      height: BUBBLE_HEIGHT,
+    });
+  });
+
+  test("switches compact layout on and off mid-call without stealing focus or breaking hide/auto-hide", async () => {
+    const { host, calls, getBounds } = fixture();
+    const workArea = { x: 0, y: 25, width: 1440, height: 800 };
+
+    await host.enter(workArea, false);
+    await host.setRegions([{ x: 4, y: 4, width: 300, height: 40 }]);
+    expect(host.visible()).toBe(true);
+    expect(getBounds()).toEqual({ x: 965, y: 427, width: 451, height: 374 });
+
+    const beforeSwitch = calls.length;
+    host.setLayout({ compact: true });
+    expect(getBounds()).toEqual({ x: 1116, y: 765, width: 312, height: 48 });
+    expect(host.visible()).toBe(true);
+    expect(calls.slice(beforeSwitch)).toEqual(["bounds:312x48"]);
+
+    // Snapshot row expands and contracts compact bounds cleanly with no focus steal.
+    const beforeSnap = calls.length;
+    host.setLayout({ snapshotVisible: true });
+    expect(getBounds()).toEqual({ x: 1116, y: 729, width: 312, height: 84 });
+    host.setLayout({ snapshotVisible: false });
+    expect(getBounds()).toEqual({ x: 1116, y: 765, width: 312, height: 48 });
+    expect(calls.slice(beforeSnap)).toEqual(["bounds:312x84", "bounds:312x48"]);
+
+    // User-hidden stays hidden across mid-call compact off/on transitions.
+    expect(host.hide()).toEqual({ available: true });
+    expect(host.visible()).toBe(false);
+    const beforeHiddenSwitch = calls.length;
+    host.setLayout({ compact: false });
+    host.setLayout({ compact: true });
+    expect(host.visible()).toBe(false);
+    expect(calls.slice(beforeHiddenSwitch)).toEqual(["bounds:451x374", "bounds:312x48"]);
+    expect(calls.slice(beforeHiddenSwitch)).not.toContain("show");
+    expect(calls.slice(beforeHiddenSwitch)).not.toContain("show-inactive");
+
+    // Auto-hide while main window focused is preserved when compact switches off.
+    expect(host.show()).toEqual({ available: true });
+    host.setMainWindowFocused(true);
+    expect(host.visible()).toBe(false);
+    const beforeFocusedSwitch = calls.length;
+    host.setLayout({ compact: false });
+    expect(host.visible()).toBe(false);
+    expect(getBounds()).toEqual({ x: 965, y: 427, width: 451, height: 374 });
+    expect(calls.slice(beforeFocusedSwitch)).toEqual(["bounds:451x374"]);
+  });
+
+  test("enters directly in compact bounds when Mac Computer Use is already on before call start", async () => {
+    const { host, calls, getBounds } = fixture();
+    const workArea = { x: 0, y: 25, width: 1440, height: 800 };
+
+    host.setLayout({ compact: true });
+    expect(calls).toEqual([]);
+
+    await host.enter(workArea, false);
+    expect(getBounds()).toEqual({ x: 1116, y: 765, width: 312, height: 48 });
+    expect(calls).not.toContain("bounds:451x374");
   });
 });

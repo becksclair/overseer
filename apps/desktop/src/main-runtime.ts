@@ -82,6 +82,7 @@ import {
 import {
   CLIENT_COMPUTER_USE_TYPE,
   CLIENT_DESKTOP_SPEECH_TYPE,
+  resolveBubbleCompactFromControlMessage,
   validateClientComputerUseMessage,
   validateClientDesktopSpeechMessage,
 } from "./main-runtime-computer-use.ts";
@@ -165,6 +166,7 @@ const warpTrials = withWebRtcWarpTrials(fieldTrials);
 if (warpTrials !== fieldTrials) app.commandLine.appendSwitch("force-fieldtrials", warpTrials);
 
 const controlSockets = new Map<number, ControlSocketRecord>();
+const bubbleByWindow = new Map<number, VoiceBubbleController>();
 const snapshotUiByWindow = new Map<
   number,
   {
@@ -403,6 +405,7 @@ function closeControl(webContentsId: number) {
   if (record.socket.readyState < WebSocketClient.CLOSING)
     record.socket.close(1000, "client closed");
   snapshotUiByWindow.get(webContentsId)?.reset();
+  bubbleByWindow.get(webContentsId)?.setCompact(false);
 }
 
 function closeGemini(webContentsId: number) {
@@ -905,6 +908,8 @@ function createWindow() {
       closeControl(ownerWebContentsId);
     },
   });
+  bubbleByWindow.set(ownerWebContentsId, bubbleController);
+  window.once("closed", () => bubbleByWindow.delete(ownerWebContentsId));
   const snapshotShortcut = process.env.OVERSEER_SNAPSHOT_SHORTCUT || "CommandOrControl+Alt+Shift+S";
   if (process.platform === "darwin" && snapshotShortcut !== "off") {
     try {
@@ -1231,6 +1236,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         livePersona: message.livePersona,
       };
       record.openaiDataChannelId = message.openaiDataChannelId;
+      bubbleByWindow.get(event.sender.id)?.setCompact(false);
       geminiCoordinator.controlConnected(
         event.sender.id,
         message.sessionId,
@@ -1240,6 +1246,21 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         record.pendingGeminiSessionRaw = raw;
         return;
       }
+    }
+    if (message?.type === "computer-use.state") {
+      const compact = resolveBubbleCompactFromControlMessage(message, {
+        platform: process.platform,
+        ownedDesktop: record.ownedDesktop,
+        identity: record.identity,
+      });
+      if (compact !== undefined) bubbleByWindow.get(event.sender.id)?.setCompact(compact);
+    }
+    if (
+      message?.type === "event" &&
+      (message.event?.type === "SessionOwnerChanged" || message.event?.type === "SessionReset") &&
+      message.event?.sessionId === record.identity?.sessionId
+    ) {
+      bubbleByWindow.get(event.sender.id)?.setCompact(false);
     }
     if (message?.type === "gemini.tool.result") {
       geminiCoordinator.acceptControlMessage(event.sender, message);
@@ -1285,6 +1306,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     if (isCurrentControlRecord(controlSockets.get(event.sender.id), record)) {
       controlSockets.delete(event.sender.id);
       snapshotUiByWindow.get(event.sender.id)?.reset();
+      bubbleByWindow.get(event.sender.id)?.setCompact(false);
       if (record.identity)
         geminiCoordinator.controlDisconnected(event.sender.id, record.identity.connectionEpoch);
       if (!event.sender.isDestroyed())

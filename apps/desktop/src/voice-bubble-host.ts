@@ -11,6 +11,11 @@ export interface BubbleBounds {
   height: number;
 }
 
+export interface BubbleLayout {
+  compact: boolean;
+  snapshotVisible: boolean;
+}
+
 export interface BubbleWindow {
   hide(): void;
   isDestroyed(): boolean;
@@ -28,16 +33,55 @@ export interface VoiceBubbleHost {
   exit(): Promise<{ available: boolean; reason?: string }>;
   hide(): { available: boolean; reason?: string };
   show(): { available: boolean; reason?: string };
+  setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds): void;
   setMainWindowFocused(focused: boolean): void;
   setRegions(rectangles: readonly InputRectangle[]): Promise<InputRegionResult>;
   dispose(): Promise<InputRegionResult>;
   active(): boolean;
   visible(): boolean;
+  layout(): BubbleLayout;
 }
 
-const BUBBLE_WIDTH = 451;
-const BUBBLE_HEIGHT = 374;
-const BUBBLE_MARGIN = 24;
+export const BUBBLE_WIDTH = 451;
+export const BUBBLE_HEIGHT = 374;
+export const BUBBLE_MARGIN = 24;
+
+export const COMPACT_BUBBLE_WIDTH = 312;
+export const COMPACT_BUBBLE_HEIGHT = 48;
+export const COMPACT_BUBBLE_SNAPSHOT_HEIGHT = 84;
+export const COMPACT_BUBBLE_MARGIN = 12;
+
+export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout): BubbleBounds {
+  if (!layout.compact) {
+    return {
+      x: workArea.x + workArea.width - BUBBLE_WIDTH - BUBBLE_MARGIN,
+      y: workArea.y + workArea.height - BUBBLE_HEIGHT - BUBBLE_MARGIN,
+      width: BUBBLE_WIDTH,
+      height: BUBBLE_HEIGHT,
+    };
+  }
+  const width = Math.min(COMPACT_BUBBLE_WIDTH, Math.max(1, workArea.width));
+  const targetHeight = layout.snapshotVisible
+    ? COMPACT_BUBBLE_SNAPSHOT_HEIGHT
+    : COMPACT_BUBBLE_HEIGHT;
+  const height = Math.min(targetHeight, Math.max(1, workArea.height));
+  return {
+    x: Math.max(workArea.x, workArea.x + workArea.width - width - COMPACT_BUBBLE_MARGIN),
+    y: Math.max(workArea.y, workArea.y + workArea.height - height - COMPACT_BUBBLE_MARGIN),
+    width,
+    height,
+  };
+}
+
+function sameBounds(left: BubbleBounds | undefined, right: BubbleBounds): boolean {
+  return (
+    left !== undefined &&
+    left.x === right.x &&
+    left.y === right.y &&
+    left.width === right.width &&
+    left.height === right.height
+  );
+}
 
 function unavailable(reason: string) {
   return { available: false, reason };
@@ -52,6 +96,10 @@ export function createVoiceBubbleHost(
   let mainWindowFocused = true;
   let bubbleVisible = false;
   let regionsReady = false;
+  let compact = false;
+  let snapshotVisible = false;
+  let lastWorkArea: BubbleBounds | undefined;
+  let appliedBounds: BubbleBounds | undefined;
   let regionOperation: Promise<void> = Promise.resolve();
 
   function enqueueRegionOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -61,6 +109,13 @@ export function createVoiceBubbleHost(
       () => undefined,
     );
     return result;
+  }
+
+  function applyBounds(workArea: BubbleBounds) {
+    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible });
+    if (sameBounds(appliedBounds, nextBounds)) return;
+    appliedBounds = nextBounds;
+    window.setBounds(nextBounds);
   }
 
   function syncVisibility() {
@@ -91,12 +146,9 @@ export function createVoiceBubbleHost(
     mainWindowFocused = focused;
     explicitlyHidden = false;
     regionsReady = false;
-    window.setBounds({
-      x: workArea.x + workArea.width - BUBBLE_WIDTH - BUBBLE_MARGIN,
-      y: workArea.y + workArea.height - BUBBLE_HEIGHT - BUBBLE_MARGIN,
-      width: BUBBLE_WIDTH,
-      height: BUBBLE_HEIGHT,
-    });
+    lastWorkArea = { ...workArea };
+    appliedBounds = undefined;
+    applyBounds(lastWorkArea);
     bubbleActive = true;
     syncVisibility();
     return { available: true };
@@ -107,6 +159,8 @@ export function createVoiceBubbleHost(
     bubbleActive = false;
     regionsReady = false;
     explicitlyHidden = false;
+    lastWorkArea = undefined;
+    appliedBounds = undefined;
     window.setFocusable(false);
     window.hide();
     bubbleVisible = false;
@@ -136,6 +190,14 @@ export function createVoiceBubbleHost(
     return { available: true };
   }
 
+  function setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds) {
+    if (next.compact !== undefined) compact = next.compact;
+    if (next.snapshotVisible !== undefined) snapshotVisible = next.snapshotVisible;
+    if (workArea) lastWorkArea = { ...workArea };
+    if (!bubbleActive || window.isDestroyed() || !lastWorkArea) return;
+    applyBounds(lastWorkArea);
+  }
+
   function setMainWindowFocused(focused: boolean) {
     mainWindowFocused = focused;
     syncVisibility();
@@ -158,6 +220,8 @@ export function createVoiceBubbleHost(
   function dispose() {
     bubbleActive = false;
     regionsReady = false;
+    lastWorkArea = undefined;
+    appliedBounds = undefined;
     if (!window.isDestroyed()) {
       window.setFocusable(false);
       window.hide();
@@ -171,10 +235,12 @@ export function createVoiceBubbleHost(
     exit,
     hide,
     show,
+    setLayout,
     setMainWindowFocused,
     setRegions,
     dispose,
     active: () => bubbleActive,
     visible: () => bubbleVisible,
+    layout: () => ({ compact, snapshotVisible }),
   };
 }
