@@ -25,6 +25,7 @@ export function parseOptions(argv: string[]) {
     "--keys",
     "--evidence",
     "--sky-cua-client",
+    "--sky-cua-manifest-sha256",
     "--max-s",
     "--max-requests",
     "--compare",
@@ -62,6 +63,9 @@ export function parseOptions(argv: string[]) {
     throw new Error("--compare must be terra or deepseek");
   const keys = values.get("--keys");
   if (keys !== "-") path("--keys");
+  const skyCuaManifestSha256 = values.get("--sky-cua-manifest-sha256");
+  if (!skyCuaManifestSha256 || !/^[a-f0-9]{64}$/u.test(skyCuaManifestSha256))
+    throw new Error("--sky-cua-manifest-sha256 needs the verified release manifest digest");
   return {
     live,
     ...(arm && ({ arm } as const)),
@@ -73,6 +77,7 @@ export function parseOptions(argv: string[]) {
     keys: keys!,
     evidence: path("--evidence"),
     skyCuaClient: values.has("--sky-cua-client") ? path("--sky-cua-client") : undefined,
+    skyCuaManifestSha256,
     maxSeconds,
     limits: { maxRequests, maxUsd },
   };

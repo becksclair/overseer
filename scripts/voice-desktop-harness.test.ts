@@ -260,10 +260,18 @@ const required = [
   ["--fixture", "/guest/manifest.json"],
   ["--keys", "-"],
   ["--evidence", "/guest/evidence"],
+  ["--sky-cua-manifest-sha256", "d".repeat(64)],
 ].flat();
 const keys = { openai: "sk-dummy-openai-key", fireworks: "fw_dummyfireworks" };
 
 describe("starting a run", () => {
+  test("requires a trusted Sky CUA package identity even for the dry run", () => {
+    expect(() => parseOptions(required.slice(0, -2))).toThrow("--sky-cua-manifest-sha256");
+    expect(() => parseOptions([...required.slice(0, -1), "0.12.14"])).toThrow(
+      "--sky-cua-manifest-sha256",
+    );
+    expect(parseOptions(required).skyCuaManifestSha256).toBe("d".repeat(64));
+  });
   test("only checks unless asked to go live, and bounds the call", () => {
     expect(parseOptions(required)).toMatchObject({
       live: false,

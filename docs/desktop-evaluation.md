@@ -15,7 +15,15 @@ and [Joe’s scene](../.agents/skills/verify-overseer-voice/scenes/desktop-joe.m
    in the guest or use the compiled equivalent. Preserve the manifest. It records
    the source and control hashes, folder names and expected drawing. Put Finder
    on the fixture root and open a blank, signed-out Excalidraw canvas.
-3. Before recording, verify Sky CUA Service permissions and read both windows with
+3. Use the latest tagged standalone Darwin ARM64 distribution. Run Sky CUA's
+   `scripts/verify_darwin_release.py` against its archive and source tag, then install
+   that archive into the disposable guest. The default local build can be older.
+   Pass `--sky-cua-manifest-sha256` with the SHA-256 of **RELEASE.json from that
+   verified archive** to both the dry and live harness. Compare `report.skyCua`
+   to the release version, client and service digests. Check the Mac capabilities
+   and `skyCuaPeerRechecked`. The harness checks the kernel's process identity
+   and loaded code hash on its private socket before and after the call.
+   Before recording, verify Sky CUA Service permissions and read both windows with
    the same service and profile. Check the guest agent, real app launch, relaunch
    and the browser’s site-specific download setting. Look behind the front window
    for other dialogs. Do not grant unrelated permissions or change global defaults.

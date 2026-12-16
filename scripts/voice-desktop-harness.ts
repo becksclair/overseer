@@ -10,6 +10,7 @@
  *
  * Usage: voice-desktop-harness --app </abs/Overseer.app> --partner </abs/scene.md>
  *          --fixture </abs/manifest.json> --keys <-|/abs/keys.json> --evidence </abs/new-folder>
+ *          --sky-cua-manifest-sha256 <verified RELEASE.json digest>
  *          [--partner-name Joe] [--partner-voice vesper] [--max-s 720] [--sky-cua-client </abs/path>]
  *          [--max-requests 140] [--max-usd <n>] [--live]
  *
@@ -66,6 +67,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
 import { partnerCueEvent, partnerCues } from "./desktop-partner-cues.ts";
+import { verifySkyPackage, verifySkyService } from "./desktop-qa/sky-cua.ts";
 import {
   checkTones,
   clientCapture,
@@ -461,6 +463,7 @@ async function main() {
   let page: Page | undefined;
   let app: ReturnType<typeof Bun.spawn> | undefined;
   let logging: Promise<unknown> | undefined;
+  let sky: Awaited<ReturnType<typeof verifySkyService>> | undefined;
   let droppedLogLines = 0;
   let decisions = 0;
   let failure: unknown;
@@ -579,15 +582,17 @@ async function main() {
       await realpath(selected.skyCuaClient ?? join(homedir(), ".local/bin/sky-cua-client")),
       client,
     );
+    const distribution = await verifySkyPackage(client, selected.skyCuaManifestSha256);
     const health = JSON.parse(output([client, "health"], environment));
     if (health?.ok !== true || health.service_socket !== join(home, ".cache/sky-cua/service.sock"))
       throw new Error("sky-cua did not start a service in the temporary home");
+    sky = await verifySkyService(health.service_socket, distribution);
     const readiness = Object.fromEntries(
       Object.entries(JSON.parse(output([client, "doctor"], environment))?.readiness ?? {}).filter(
         ([, value]) => typeof value === "boolean",
       ),
     );
-    report.skyCua = { readiness };
+    report.skyCua = { ...sky.receipt, readiness };
     if (readiness.can_capture_screen !== true)
       throw new Error("sky-cua cannot capture this guest's screen; grant it Screen Recording");
 
@@ -984,6 +989,13 @@ async function main() {
       });
   }
 
+  if (sky) {
+    const peer = sky;
+    await collect("sky-cua-peer", async () => {
+      await peer.recheck();
+      report.skyCuaPeerRechecked = true;
+    });
+  }
   if (stop.reason) failure ??= new Error(`The run was stopped: ${stop.reason}`);
   if (partial && !clientSaved) report.recordingPartial = "recording-partial.wav";
   writeReport(true);
