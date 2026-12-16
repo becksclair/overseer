@@ -453,8 +453,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   ): Promise<SkyDesktopResult | Sent> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
-    let plan = planned(call, before);
-    if ("code" in plan) return refused(plan.code, plan.reason ? { reason: plan.reason } : {});
+    const chosen = planned(call, before);
+    if ("code" in chosen)
+      return refused(chosen.code, chosen.reason ? { reason: chosen.reason } : {});
+    let plan = chosen;
     let button = buttonKey(call, before);
     const spent = spentPress(call, button);
     if (spent) return refused(spent);
@@ -513,7 +515,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       }
       base = fresh.observed;
       aimed = moved?.call ?? call;
-      plan = moved?.plan ?? plan;
+      // A screen that went back to how it was has its old element numbers again.
+      plan = moved?.plan ?? chosen;
       button = buttonKey(aimed, base);
       const repeated = spentPress(aimed, button);
       if (repeated && !delivered) return refused(repeated, { observation: view(base, fresh.png) });

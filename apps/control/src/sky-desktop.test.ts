@@ -3338,6 +3338,51 @@ describe("stale observations", () => {
       },
     );
 
+    test.each([
+      ["desktop_element", { element: 2, operation: "activate" }],
+      ["desktop_set_value", { element: 3, value: "Bye" }],
+    ] as const)(
+      "%s reaches its own control when the window moves and then goes back",
+      async (name, args) => {
+        for (const first of ["capture", "speech"]) {
+          service.elements = form();
+          service.screen = screens[0];
+          service.requests.length = 0;
+          const { id } = await observe();
+          if (first === "capture") service.newest = "someone-else";
+          unrelated();
+          let epoch = first === "speech" ? 1 : 0;
+          let grants = 0;
+          const result = await desktop.invoke(
+            name,
+            { observation: id, ...args },
+            {
+              isCurrent: () => true,
+              input: {
+                dispatchable: () => true,
+                speechEpoch: () => epoch,
+                // The first check finds the numbering moved. Then the caller speaks, and it is back.
+                async ready() {
+                  if (++grants === 2) {
+                    service.elements = form();
+                    service.screen = screens[0];
+                    epoch++;
+                  }
+                  return true;
+                },
+              },
+            },
+          );
+          expect(result).toMatchObject({ kind: "action", completed: true });
+          expect(delivered().map(({ operation }) => operation.element_index)).toEqual([
+            args.element,
+          ]);
+          desktop.dispose();
+          desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
+        }
+      },
+    );
+
     test.each<[string, () => void]>([
       ["moved", () => void (named("Send").bounds.x += 1)],
       ["renamed", () => void (named("Send").name = "Delete")],
