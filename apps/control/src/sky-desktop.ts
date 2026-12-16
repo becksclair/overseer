@@ -74,6 +74,11 @@ export type SkyDesktopProof = {
   kind: "value" | "text" | "state" | "window_focused" | "window_closed" | "app_window";
   /** What the fresh readback showed, at most 200 characters. Untrusted screen text. */
   observed: string;
+  /**
+   * The call's whole text is now exactly the name in a native save sheet. Take the name from the
+   * call, because `observed` can be cut. It does not say that a file was saved, or grant anything.
+   */
+  fileNameField?: true;
 };
 export type SkyDesktopResult =
   /** `omitted` counts every matching window not listed here, skipped ones too. `next` continues. */
@@ -954,7 +959,7 @@ function canSelectText(element: SkyElement, capabilities: ReadonlySet<string>) {
     capabilities.has("mac.select_text") &&
     semantic_actions.includes("select_text") &&
     state_flags.includes("enabled") &&
-    !state_flags.some((flag) => ["hidden", "invisible", "offscreen", "password"].includes(flag)) &&
+    !isConcealed(element) &&
     !text?.content_suppressed &&
     !text?.truncated &&
     typeof text?.content === "string"
@@ -1096,7 +1101,13 @@ function prove(
       const [was, now] = [plain(valueOf(previous) ?? ""), plain(valueOf(element) ?? "")];
       return now.split(typed).length > was.split(typed).length;
     });
-    return field && { kind: "text", observed: clip(valueOf(field) ?? "") };
+    if (!field) return;
+    const named = namesFile(call, field.element_index, before, after);
+    return {
+      kind: "text",
+      observed: clip(valueOf(field) ?? ""),
+      ...(named && { fileNameField: true }),
+    };
   }
   const aim = selectingAim(call, before);
   if (aim)
@@ -1112,7 +1123,9 @@ function prove(
     if (value === undefined) return;
     const number = wanted.trim() ? Number(wanted) : Number.NaN;
     const same = plain(value) === plain(wanted) || element.numeric_value?.current === number;
-    return same ? { kind: "value", observed: clip(value) } : undefined;
+    if (!same) return;
+    const named = namesFile(call, call.args.element, before, after);
+    return { kind: "value", observed: clip(value), ...(named && { fileNameField: true }) };
   }
   if (call.args.operation === "select_text") {
     const { offset, length } = call.args;
@@ -1135,6 +1148,149 @@ function prove(
   const expected = expectedStates[call.args.operation];
   if (expected && element.state_flags.includes(expected))
     return { kind: "state", observed: expected };
+}
+
+/** Whether a verified input left exactly its own text as the name in one unchanged save sheet. */
+function namesFile(
+  call: Extract<SkyDesktopCall, { name: "desktop_set_value" | "desktop_type_text" }>,
+  index: number,
+  before: Observed["shot"],
+  after: Observed["shot"],
+) {
+  const typed = call.name === "desktop_type_text";
+  const wanted = typed ? call.args.text : call.args.value;
+  const field = after.elements[index]!;
+  if (!wanted || /\p{Cc}/u.test(wanted) || valueOf(field) !== wanted) return false;
+
+  const [was, now] = [before, after].map((shot) => saveSheetOf(shot.elements[index]!, shot));
+  if (!was || !now || was.element_index !== now.element_index || !sameElement(was, now))
+    return false;
+  // A value is set on a chosen element. Typing goes wherever the focus is.
+  return !typed || [before, after].every((shot) => holdsOnlyFocus(shot.elements[index]!, shot));
+}
+
+/**
+ * The native save sheet whose name field this is. Every part has to fit: a sheet called "save" in
+ * a window and outside any web page, one "Save As:" directly left of the field, and one Save and
+ * one Cancel button. Other wordings and languages are not recognized.
+ */
+function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | undefined {
+  if (shot.accessibility !== "complete") return;
+  const sheets = nativeSheets(shot.elements);
+  const index = sheets[field.element_index];
+  const sheet = index === undefined ? undefined : shot.elements[index];
+  if (sheet?.role !== "dialog" || !isCalled(sheet, /^save$/iu)) return;
+  if (isConcealed(sheet) || !visibleCenter(sheet, shot)) return;
+
+  const value = valueOf(field);
+  const contradictory =
+    field.value != null && field.text?.content != null && field.value !== field.text.content;
+  const unnamed = [field.name, field.description].every(
+    (name) => !name || name === value || name === "ax_role=AXTextField" || saveAs.test(name),
+  );
+  if (
+    field.role !== "text" ||
+    !unnamed ||
+    contradictory ||
+    field.text?.truncated ||
+    field.text?.content_suppressed ||
+    !field.state_flags.includes("enabled") ||
+    !field.semantic_actions.includes("set_value") ||
+    !isWhole(field, shot)
+  )
+    return;
+
+  const inside = shot.elements.filter(
+    (element) => element !== field && sheets[element.element_index] === index,
+  );
+  const only = (role: string, name: RegExp) => {
+    const [found, another] = inside.filter(
+      (element) =>
+        element.role === role &&
+        !element.semantic_actions.includes("set_value") &&
+        isCalled(element, name),
+    );
+    return found && !another && isWhole(found, shot) ? found : undefined;
+  };
+  const label = only("text", saveAs);
+  const save = only("button", /^save$/iu);
+  const cancel = only("button", /^cancel$/iu);
+  if (!label || !save || !cancel) return;
+  const shown = valueOf(label);
+  if ((shown && !saveAs.test(shown)) || !labels(label, field, inside)) return;
+  // The sheet disables Save while the name is empty.
+  if (!cancel.state_flags.includes("enabled")) return;
+  if (value && !save.state_flags.includes("enabled")) return;
+  return sheet;
+}
+
+const saveAs = /^save as:?$/iu;
+
+/** For each element, its innermost dialog, or -1 without one. Undefined in a page or a bad tree. */
+function nativeSheets(elements: SkyElement[]) {
+  const sheets: (number | undefined)[] = [];
+  for (const { element_index, parent_index, role } of elements) {
+    const root = role === "window" ? -1 : undefined;
+    // The snapshot is in tree order. A bad or cyclic link breaks the proof.
+    const above =
+      parent_index == null ? root : parent_index < element_index ? sheets[parent_index] : undefined;
+    const native = above !== undefined && role !== "document";
+    sheets.push(native ? (role === "dialog" ? element_index : above) : undefined);
+  }
+  return sheets;
+}
+
+/** Whether a label is on the field's own row, directly left of it, with no other text there. */
+function labels(label: SkyElement, field: SkyElement, others: SkyElement[]) {
+  const [left, right] = [label.bounds!, field.bounds!];
+  const gap = right.x - (left.x + left.width);
+  const middles = left.y + left.height / 2 - (right.y + right.height / 2);
+  if (gap < 0 || gap > right.height || Math.abs(middles) > right.height / 4) return false;
+  return !others.some((other) => {
+    const { bounds } = other;
+    if (other === label || isConcealed(other) || bounds?.space !== "stream_pixels") return false;
+    return (
+      (other.role === "text" || other.semantic_actions.includes("set_value")) &&
+      bounds.y < right.y + right.height &&
+      bounds.y + bounds.height > right.y &&
+      bounds.x < right.x + right.width &&
+      bounds.x + bounds.width > left.x
+    );
+  });
+}
+
+/** Whether nothing but the field and what contains it reports the focus. */
+function holdsOnlyFocus(field: SkyElement, { elements }: Observed["shot"]) {
+  const holders = new Set([field]);
+  // `nativeSheets` already found this chain to be sound.
+  for (let node = field; node.parent_index != null; holders.add(node))
+    node = elements[node.parent_index]!;
+  const focused = elements.filter(({ state_flags }) => state_flags.includes("focused"));
+  return focused.includes(field) && focused.every((element) => holders.has(element));
+}
+
+/** Whether its name and description both say this. The service can put the role in their place. */
+function isCalled({ name, description }: SkyElement, wanted: RegExp) {
+  const given = [name, description].filter((text) => text && !/^ax_role=AX\w+$/u.test(text));
+  return given.length > 0 && given.every((text) => wanted.test(text!));
+}
+
+function isConcealed({ state_flags }: SkyElement) {
+  return state_flags.some((flag) =>
+    ["hidden", "invisible", "offscreen", "password"].includes(flag),
+  );
+}
+
+/** Whether all of it lies in the image. */
+function isWhole(element: SkyElement, shot: ImageSize) {
+  const { bounds } = element;
+  if (!bounds || isConcealed(element) || !visibleCenter(element, shot)) return false;
+  return (
+    bounds.x >= 0 &&
+    bounds.y >= 0 &&
+    bounds.x + bounds.width <= shot.width &&
+    bounds.y + bounds.height <= shot.height
+  );
 }
 
 /** An activation names its element. A click reaches whatever is at its point. */

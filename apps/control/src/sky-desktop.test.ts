@@ -105,6 +105,8 @@ async function startService(socketPath: string) {
       Object.assign(window, { focused: index === 0, hidden: false }),
     ) as Json[],
     screen: screens[0] as Buffer,
+    size: { width: 200, height: 100 },
+    complete: true,
     elements: [
       element(0, "button", "Send", { semantic_actions: ["click", "activate"] }),
       element(1, "text", "Subject", {
@@ -203,7 +205,7 @@ async function startService(socketPath: string) {
       result: {
         request_id: request.request_id,
         application: { name: "Fixture", ...window },
-        image: { ...image, path: join(copies, filename), dimensions: { width: 200, height: 100 } },
+        image: { ...image, path: join(copies, filename), dimensions: fake.size },
         ax_status: "available",
         capture_scope: "window",
         capture_backend: "screen_capture_kit",
@@ -219,7 +221,7 @@ async function startService(socketPath: string) {
             snapshot_id: fake.newest,
             session_id: request.context.session_id,
           },
-          coverage: { semantics_complete: true },
+          coverage: { semantics_complete: fake.complete },
           image: {
             ...image,
             filename,
@@ -260,6 +262,10 @@ function expectAction(result: SkyDesktopResult) {
 }
 
 const box = (y: number, x = 10, width = 100, height = 10) => ({
+  bounds: { x, y, width, height, space: "stream_pixels" },
+});
+
+const boxAt = (x: number, y: number, width: number, height: number) => ({
   bounds: { x, y, width, height, space: "stream_pixels" },
 });
 
@@ -1776,6 +1782,324 @@ describe("input", () => {
     expect(JSON.stringify(refusal)).not.toContain("Private");
     service.act = () => undefined;
     expectAction(await invoke("desktop_press_key", { observation: id, key: "Tab" }));
+  });
+});
+
+describe("the name field of a native save sheet", () => {
+  const size = { width: 1440, height: 792 };
+  const name = "quarterly-signal-map.excalidraw";
+  const editable = ["focus", "set_value", "showmenu", "confirm"];
+  const pressable = ["click", "focus", "activate"];
+  let parts: Record<string, Json>;
+
+  beforeEach(async () => {
+    service.size = size;
+    service.screen = Buffer.from(
+      await pixel.resize(size.width, size.height).webp({ quality: 10 }).bytes(),
+    );
+    service.act = ({ value, text }) => void (parts.field!.value = value ?? text);
+  });
+
+  /** Adds a control in tree order. Its parent is named, so a later change cannot misplace it. */
+  function add(key: string, parent: string | null, role: string, label: string, extra: Json = {}) {
+    parts[key] = element(service.elements.length, role, label, {
+      parent_index: parent && parts[parent]!.element_index,
+      ...extra,
+    });
+    service.elements.push(parts[key]);
+  }
+
+  /** The control boxes come from an observed Brave sheet. The page behind it is synthetic. */
+  function compact() {
+    parts = {};
+    service.elements = [];
+    add("window", null, "window", "Drawing", boxAt(0, 0, 1440, 792));
+    add("page", "window", "document", "Drawing", boxAt(0, 88, 1440, 704));
+    add("pageText", "page", "text", "Behind the sheet", boxAt(560, 340, 300, 20));
+    add("sheet", "window", "dialog", "save", boxAt(535, 291, 370, 210));
+    add("whereLabel", "sheet", "text", "Where:", boxAt(574, 415, 54, 18));
+    const where = { value: "Downloads", semantic_actions: pressable };
+    add("where", "sheet", "combo_box", "Where:", { ...where, ...boxAt(634, 411, 200, 26) });
+    add("expand", "sheet", "button", "", {
+      ...boxAt(840, 411, 26, 26),
+      semantic_actions: [...pressable, "expand"],
+    });
+    add("message", "sheet", "text", "", boxAt(554, 310, 181, 18));
+    add("label", "sheet", "text", "Save As:", boxAt(574, 342, 54, 18));
+    add("field", "sheet", "text", "ax_role=AXTextField", {
+      ...boxAt(634, 338, 232, 26),
+      value: "signal-dash-flow.excalidraw",
+      state_flags: ["ax", "enabled", "focused"],
+      semantic_actions: editable,
+    });
+    add("tagsLabel", "sheet", "text", "Tags:", boxAt(574, 378, 54, 18));
+    add("tags", "sheet", "text", "", { ...boxAt(634, 374, 232, 27), semantic_actions: editable });
+    add("cancel", "sheet", "button", "Cancel", {
+      ...boxAt(728, 456, 76, 26),
+      semantic_actions: pressable,
+    });
+    add("save", "sheet", "button", "Save", {
+      ...boxAt(810, 456, 76, 26),
+      semantic_actions: pressable,
+    });
+  }
+
+  function expanded() {
+    compact();
+    const move = (key: string, ...place: Parameters<typeof boxAt>) =>
+      Object.assign(parts[key]!, boxAt(...place));
+    move("sheet", 320, 120, 800, 600);
+    move("message", 340, 132, 181, 18);
+    move("cancel", 944, 680, 76, 26);
+    move("save", 1026, 680, 76, 26);
+    add("split", "sheet", "pane", "", boxAt(320, 450, 800, 220));
+    add("sidebar", "split", "tree", "Sidebar", boxAt(320, 450, 160, 220));
+    add("favorite", "sidebar", "text", "Documents", boxAt(340, 460, 120, 18));
+    add("files", "split", "table", "Files", boxAt(480, 490, 640, 180));
+    add("file", "files", "text", "", { value: "old.excalidraw", ...boxAt(500, 500, 300, 18) });
+    add("search", "split", "text", "Search", {
+      ...boxAt(900, 455, 200, 26),
+      semantic_actions: editable,
+    });
+    add("folder", "sheet", "button", "New Folder", {
+      ...boxAt(340, 680, 100, 26),
+      semantic_actions: pressable,
+    });
+  }
+
+  async function set(key = "field", value = name) {
+    const { id } = await observe();
+    return expectAction(
+      await invoke("desktop_set_value", {
+        observation: id,
+        element: parts[key]!.element_index,
+        value,
+      }),
+    );
+  }
+  async function type(text = name) {
+    const { id } = await observe();
+    return expectAction(await invoke("desktop_type_text", { observation: id, text }));
+  }
+
+  describe.each([
+    ["compact", compact],
+    ["expanded", expanded],
+  ])("%s", (_kind, open) => {
+    beforeEach(open);
+
+    test("a set name is marked", async () => {
+      expect((await set()).proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+    });
+
+    test("a typed name that replaced the old one is marked", async () => {
+      expect((await type()).proof).toEqual({ kind: "text", observed: name, fileNameField: true });
+    });
+
+    test("no other field is marked", async () => {
+      for (const key of ["tags", ...(parts.search ? ["search"] : [])]) {
+        service.act = ({ value, text }) => void (parts[key]!.value = value ?? text);
+        expect((await set(key)).proof).toEqual({ kind: "value", observed: name });
+        parts[key]!.value = null;
+        parts.field!.state_flags = ["ax", "enabled"];
+        parts[key]!.state_flags = ["ax", "enabled", "focused"];
+        expect((await type()).proof).toEqual({ kind: "text", observed: name });
+      }
+    });
+  });
+
+  test("an empty name can be filled while Save is still disabled", async () => {
+    compact();
+    parts.field!.value = "";
+    parts.save!.state_flags = ["ax"];
+    service.act = ({ text }) => {
+      parts.field!.value = text;
+      parts.save!.state_flags = ["ax", "enabled"];
+    };
+    expect((await type()).proof?.fileNameField).toBe(true);
+  });
+
+  test("a long name stays marked although its shown proof is cut", async () => {
+    compact();
+    const long = `${"a".repeat(240)}.txt`;
+    const { proof } = await set("field", long);
+    expect(proof).toEqual({
+      kind: "value",
+      observed: `${"a".repeat(200)}…`,
+      fileNameField: true,
+    });
+  });
+
+  /** Each leaves the action itself verified, so only the mark is lost. */
+  const unproven: [string, () => void][] = [
+    ["no sheet", () => (parts.sheet!.role = "pane")],
+    ["another sheet", () => (parts.sheet!.name = "export settings")],
+    ["a sheet outside a window", () => (parts.window!.role = "pane")],
+    ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+    [
+      "a document in the sheet",
+      () => {
+        parts.message!.role = "document";
+        parts.field!.parent_index = parts.message!.element_index;
+      },
+    ],
+    ["a missing parent", () => (parts.field!.parent_index = null)],
+    ["a forward parent", () => (parts.field!.parent_index = parts.save!.element_index)],
+    ["a cyclic parent", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+    ["no label", () => (parts.label!.name = null)],
+    ["another label", () => (parts.label!.name = "Password:")],
+    ["a longer label", () => (parts.label!.name = "Save As: password")],
+    ["a label with other text", () => (parts.label!.value = "Password:")],
+    ["an editable label", () => (parts.label!.semantic_actions = editable)],
+    ["a page label", () => (parts.label!.parent_index = parts.page!.element_index)],
+    ["a contradictory label", () => (parts.label!.description = "Password:")],
+    ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+    ["a hidden label", () => parts.label!.state_flags.push("hidden")],
+    ["a label above", () => Object.assign(parts.label!, boxAt(634, 316, 54, 18))],
+    ["a label on the next row", () => Object.assign(parts.label!, boxAt(574, 354, 54, 18))],
+    ["a label on the right", () => Object.assign(parts.label!, boxAt(870, 342, 30, 18))],
+    ["a distant label", () => Object.assign(parts.label!, boxAt(540, 342, 54, 18))],
+    ["two labels", () => add("twin", "sheet", "text", "Save As:", boxAt(574, 440, 54, 18))],
+    [
+      "a second text on the row",
+      () => add("other", "sheet", "text", "Tags:", boxAt(600, 342, 20, 18)),
+    ],
+    ["a field that names itself", () => (parts.field!.name = "Password")],
+    ["a field described otherwise", () => (parts.field!.description = "Tags")],
+    ["a secure field", () => (parts.field!.name = "ax_role=AXSecureTextField")],
+    ["another role", () => (parts.field!.role = "combo_box")],
+    ["a hidden field", () => parts.field!.state_flags.push("hidden")],
+    ["an invisible field", () => parts.field!.state_flags.push("invisible")],
+    ["an offscreen field", () => parts.field!.state_flags.push("offscreen")],
+    ["a disabled field", () => (parts.field!.state_flags = ["ax", "focused"])],
+    ["a field without a box", () => (parts.field!.bounds = null)],
+    ["a cut-off field", () => (service.size = { ...size, width: 800 })],
+    ["a field that cannot be set", () => (parts.field!.semantic_actions = ["focus"])],
+    ["truncated text", () => (parts.field!.text = { truncated: true })],
+    ["no Save button", () => (parts.save!.name = "Upload")],
+    ["a disabled Save button", () => (parts.save!.state_flags = ["ax"])],
+    ["two Save buttons", () => add("twin", "sheet", "button", "Save", boxAt(640, 456, 76, 26))],
+    ["a disabled Cancel button", () => (parts.cancel!.state_flags = ["ax"])],
+    ["no Cancel button", () => (parts.cancel!.role = "text")],
+    ["a page's buttons", () => (parts.save!.parent_index = parts.page!.element_index)],
+  ];
+
+  test.each(unproven)("%s is not marked", async (what, change) => {
+    compact();
+    change();
+    if (what === "a cut-off field")
+      service.screen = Buffer.from(await pixel.resize(800, 792).webp({ quality: 10 }).bytes());
+    for (const act of [set, type]) {
+      parts.field!.value = "old.txt";
+      const { effect, proof } = await act();
+      expect(effect).toBe("verified");
+      expect(proof).toEqual({ kind: act === set ? "value" : "text", observed: name });
+    }
+  });
+
+  test.each([
+    ["the sheet", () => (parts.sheet!.name = "open")],
+    ["the label", () => (parts.label!.name = "Tags:")],
+    ["the Save button", () => (parts.save!.name = "Send")],
+  ])("%s must match before and after", async (_what, change) => {
+    compact();
+    service.act = ({ value }) => {
+      parts.field!.value = value;
+      change();
+    };
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+
+    // The sheet that is right now was something else when the action was chosen.
+    compact();
+    const right = structuredClone(service.elements);
+    change();
+    service.act = ({ value }) => {
+      right[parts.field!.element_index]!.value = value;
+      service.elements = right;
+    };
+    expect((await set()).proof?.fileNameField).toBeUndefined();
+  });
+
+  test("a moved sheet is another sheet", async () => {
+    compact();
+    service.act = ({ value }) => {
+      parts.field!.value = value;
+      parts.sheet!.bounds = { ...parts.sheet!.bounds, x: 500 };
+    };
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test("typing needs one clear focus", async () => {
+    for (const key of ["tags", "pageText", "save"]) {
+      compact();
+      parts[key]!.state_flags.push("focused");
+      expect((await type()).proof).toEqual({ kind: "text", observed: name });
+    }
+    compact();
+    // Containers of the focused field can report the focus as well.
+    for (const key of ["window", "sheet"]) parts[key]!.state_flags.push("focused");
+    expect((await type()).proof?.fileNameField).toBe(true);
+  });
+
+  test("only the whole name counts", async () => {
+    compact();
+    service.act = ({ text }) => void (parts.field!.value += text);
+    expect(await type(" copy")).toMatchObject({ effect: "verified" });
+    expect((await type(" copy")).proof?.fileNameField).toBeUndefined();
+
+    // These are equal enough for the action's own proof.
+    service.act = () => void (parts.field!.value = "cafe\u0301");
+    expect((await set("field", "caf\u00e9")).proof).toEqual({
+      kind: "value",
+      observed: "cafe\u0301",
+    });
+    service.act = () => {
+      parts.field!.value = "35";
+      parts.field!.numeric_value = { current: 35 };
+    };
+    expect((await set("field", "35.0")).proof).toEqual({ kind: "value", observed: "35" });
+  });
+
+  test.each(["", "two\nlines", "tab\tbed"])("%j is not a file name", async (value) => {
+    compact();
+    expect((await set("field", value)).proof).toEqual({ kind: "value", observed: value });
+  });
+
+  test("a contradictory readback is not marked", async () => {
+    compact();
+    service.act = ({ value }) => void (parts.field!.text = { content: value });
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test.each([
+    ["mismatched", () => (parts.field!.value = "other.txt")],
+    ["missing", () => (parts.field!.value = null)],
+    ["withheld", () => (parts.field!.text = { content_suppressed: true })],
+    ["protected", () => parts.field!.state_flags.push("password")],
+  ])("a %s readback proves nothing", async (_what, change) => {
+    for (const act of [set, type]) {
+      compact();
+      service.act = () => void change();
+      expect((await act()).proof).toBeUndefined();
+    }
+  });
+
+  test("an incomplete tree is not marked", async () => {
+    compact();
+    service.complete = false;
+    expect((await set()).proof).toEqual({ kind: "value", observed: name });
+  });
+
+  test("other actions in the sheet are not marked", async () => {
+    compact();
+    parts.field!.state_flags = ["ax", "enabled"];
+    service.act = () => void parts.field!.state_flags.push("focused");
+    const { id } = await observe();
+    const focus = { observation: id, element: parts.field!.element_index, operation: "focus" };
+    expect(expectAction(await invoke("desktop_element", focus)).proof).toEqual({
+      kind: "state",
+      observed: "focused",
+    });
   });
 });
 
