@@ -11,6 +11,7 @@ import {
   type AxOperation,
   type Live,
   type MacOperation,
+  type SkyCause,
   type SkyElement,
   type SkyNative,
   type SkyOutcome,
@@ -198,7 +199,41 @@ const reasons: Record<string, string> = {
   MacosAppLaunchDisabled: "The owner has not enabled opening apps in the desktop service.",
   DesktopBusy: "Another desktop request is running.",
   InvalidRequest: "The desktop service does not accept this input.",
+  AccessibilityCoverageLimited:
+    "The service could not tell this window or its dialog apart from others, so it sent nothing. Bring the window to the front, then act on the new observation.",
 };
+/** More useful than the code alone. Each says what to check next, and that nothing was sent. */
+const causeReasons: Record<SkyCause, string> = {
+  covered:
+    "Something covers that point, so nothing was sent. List the windows and deal with the one in front, or choose a point that is not covered.",
+  path: "Something is in the way of that path, so nothing was sent. Look for a dialog, panel or window in front of it before trying other coordinates.",
+  dialog:
+    "A dialog blocks that control, so nothing was sent. Observe again and deal with the dialog first.",
+  front:
+    "The window did not stay in front, so nothing was sent. Use desktop_activate_window, then act on the new observation.",
+  page: "In a covered page, both points must lie inside one visible document. Nothing was sent. Use desktop_activate_window, then act on the new observation.",
+  element:
+    "This control did not accept that operation through Accessibility, so nothing was sent. Choose another operation from its actions.",
+  protected:
+    "The service could not confirm that this field is unprotected, so nothing was sent. Do not try another input method. Ask the owner to enter it.",
+  modifier:
+    "Secure input is on or a modifier key is held down, so nothing was sent. Ask the owner to release the key or finish the secure entry.",
+  shortcut:
+    "The app does not offer this shortcut as one enabled menu command, so nothing was sent. Look for the command in the app's menus.",
+  selection:
+    "The text selection changed, so nothing was sent. Observe again and click once in the text to leave a single insertion point.",
+  focus:
+    "The keyboard focus moved or is not in this window, so nothing was sent. Observe again and focus the field before typing.",
+  occupied:
+    "Something else is now at that point, so nothing was sent. Observe again and choose from what is there.",
+};
+/** The input would reach something other than what was observed, even if the window looks the same. */
+const recipientChanged = new Set<SkyCause | undefined>([
+  "focus",
+  "occupied",
+  "protected",
+  "selection",
+]);
 const unavailable = "The desktop service could not do this.";
 const badKey =
   "The desktop service does not know this key or chord. Join key names with +, with at most one " +
@@ -206,6 +241,9 @@ const badKey =
 const quietKey =
   "Every key was delivered, and no visible change followed. Some shortcuts never show one, and " +
   "others take longer. Observe again before repeating it.";
+const unfocusedInput =
+  "The input went to a window that is not focused, and nothing visible changed. A covered page can " +
+  "show an effect late. Observe again and check the result before repeating it.";
 
 /**
  * Native desktop Computer Use through the installed sky-cua service, or nothing when it is not
@@ -356,6 +394,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           continue;
         }
         if (outcome.kind !== "stale" || delivered || rebased) break;
+        if (recipientChanged.has(outcome.cause)) break;
         rebased = true;
       }
       // After a partial delivery even losing the window is not a refusal.
@@ -387,7 +426,12 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const completed = outcome.kind === "confirmed";
     if (!isLive(live)) return cancelled(delivered > 0 || outcome.kind === "unknown");
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
-    if (!delivered && outcome.kind === "stale") return refused("StaleObservation");
+    const because = "cause" in outcome && outcome.cause;
+    const reason = because ? { reason: causeReasons[because] } : {};
+    // The window looks the same, so another observation would not clear the path either.
+    if (outcome.kind === "stale" && because === "path")
+      outcome = { kind: "refused", code: "ActionRequiresPhysicalInput" };
+    if (!delivered && outcome.kind === "stale") return refused("StaleObservation", reason);
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       keep({ ...base, id: before.id, pages: before.pages });
@@ -398,10 +442,13 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         const target = JSON.stringify([appId, pid, windowId, outcome.code]);
         const repeated = refusedGesture === target;
         refusedGesture = target;
-        return refused(outcome.code, repeated ? { repeatedGesture: true } : {});
+        return refused(outcome.code, {
+          ...reason,
+          ...(repeated && { repeatedGesture: true }),
+        });
       }
       const unknownKey = call.name === "desktop_press_key" && outcome.code === "InvalidRequest";
-      return refused(outcome.code, unknownKey ? { reason: badKey } : {});
+      return refused(outcome.code, unknownKey ? { reason: badKey } : reason);
     }
 
     refusedGesture = undefined;
@@ -417,19 +464,32 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     ) {
       pressed.set(button, completed ? "confirmed" : "uncertain");
     }
-    const quiet =
-      call.name === "desktop_press_key" && judged.effect === "unchanged" && !judged.windows;
+    const codes = "codes" in outcome ? outcome.codes : [];
+    if (
+      call.name === "desktop_press_key" &&
+      codes.includes("ShortcutEffectVerified") &&
+      judged.effect !== "unknown" &&
+      !judged.proof
+    ) {
+      // The service read the editor's selection back. The image need not show it.
+      judged.effect = "verified";
+      judged.proof = { kind: "state", observed: "text selection" };
+    }
+    const quiet = judged.effect === "unchanged" && !judged.windows && !judged.note;
+    const quietNote =
+      call.name === "desktop_press_key"
+        ? quietKey
+        : codes.includes("ProcessTargetedInput") && unfocusedInput;
     return {
       kind: "action" as const,
       action: call.name,
       completed,
       ...judged,
       ...("code" in outcome && { code: outcome.code }),
-      ...(quiet && { note: quietKey }),
-      ...("codes" in outcome &&
-        outcome.codes.includes("ScrollBoundaryReached") && {
-          note: "This area cannot scroll further in that direction.",
-        }),
+      ...(quiet && quietNote && { note: quietNote }),
+      ...(codes.includes("ScrollBoundaryReached") && {
+        note: "This area cannot scroll further in that direction.",
+      }),
     };
   }
 
@@ -790,7 +850,10 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
     }
     case "desktop_element": {
       const { element, operation, action } = call.args;
-      if (!shot.elements[element]) return { code: "UnknownElement" };
+      const observed = shot.elements[element];
+      if (!observed) return { code: "UnknownElement" };
+      const exact = controlOperation(call.args, observed, shot.capabilities);
+      if (exact) return { steps: [input(exact)] };
       return {
         steps: [
           {
@@ -803,6 +866,40 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
         ],
       };
     }
+  }
+}
+
+/**
+ * The same operation as `mac_action`, when the service has it and the observation offered it. The
+ * service then rechecks the control it observed, and withdraws the operation if the caller leaves.
+ */
+function controlOperation(
+  { element, operation, action = "" }: SkyDesktopArguments<"desktop_element">,
+  { state_flags, semantic_actions }: SkyElement,
+  capabilities: ReadonlySet<string>,
+): MacOperation | undefined {
+  if (!state_flags.includes("enabled") || state_flags.includes("offscreen")) return;
+  const offers = (name: string) => semantic_actions.includes(name);
+  const named = operation === "perform" ? action.toLowerCase().replace(/^ax/, "") : operation;
+  switch (named) {
+    case "toggle":
+      // Named by "perform", this is an app's own action rather than a press.
+      if (operation !== "toggle" || !offers("toggle")) return;
+    // falls through
+    case "press":
+    case "click":
+    case "activate":
+      if (!capabilities.has("mac.press") || !offers("click")) return;
+      return { kind: "press", element_index: element };
+    case "show_menu":
+    case "showmenu":
+      if (!capabilities.has("mac.perform_action") || !offers("showmenu")) return;
+      return { kind: "perform_action", element_index: element, action: "show_menu" };
+    case "pick":
+    case "increment":
+    case "decrement":
+      if (!capabilities.has("mac.perform_action") || !offers(named)) return;
+      return { kind: "perform_action", element_index: element, action: named };
   }
 }
 
@@ -828,7 +925,7 @@ function sameScreen(a: Observed["shot"], b: Observed["shot"]) {
 }
 
 function face(element: SkyElement) {
-  const { role, name, description, bounds, state_flags, semantic_actions } = element;
+  const { role, name, description, bounds, state_flags, semantic_actions, text } = element;
   return JSON.stringify([
     role,
     name,
@@ -837,6 +934,9 @@ function face(element: SkyElement) {
     bounds,
     state_flags,
     semantic_actions,
+    // Typing replaces the selection, which a covered window may not have drawn yet.
+    text?.caret_offset,
+    text?.selections,
   ]);
 }
 
@@ -1108,7 +1208,8 @@ function eligible(elements: SkyElement[], find: string | undefined) {
     const shown = valueOf(element);
     // Some controls take their label from their value.
     const value = shown === label ? undefined : shown;
-    const actions = element.semantic_actions;
+    // Selecting a range of text needs an offset and a length, which no tool takes.
+    const actions = element.semantic_actions.filter((action) => action !== "select_text");
     if (!label && !value && !actions.length) return [];
     if (
       wanted &&

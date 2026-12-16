@@ -8,8 +8,9 @@ import {
 } from "./sky-cua-client.ts";
 
 /**
- * The sky-cua 0.12.11 macOS service contract that desktop input needs: `mac_appshot` and
- * `mac_action` for exact-window input, `execute_action` for Accessibility operations.
+ * The sky-cua macOS service contract that desktop input needs, checked against 0.12.11 and 0.12.14:
+ * `mac_appshot` and `mac_action` for exact-window input, `execute_action` for the Accessibility
+ * operations that `mac_action` lacks. A snapshot's capabilities tell the two releases apart.
  *
  * The service acts only on its newest snapshot. Any capture by any client replaces it, so an action
  * can be refused as stale although this process did nothing.
@@ -55,6 +56,8 @@ export type SkyShot = {
   accessibility: "complete" | "partial" | "unavailable";
   appshotId: string;
   snapshotId: string;
+  /** Those of the service that holds this snapshot, such as `mac.press`. */
+  capabilities: ReadonlySet<string>;
 };
 /**
  * - `refused`: the service answered before any input.
@@ -64,13 +67,20 @@ export type SkyShot = {
  */
 export type SkyOutcome =
   | { kind: "confirmed"; codes: string[]; pid?: number }
-  | { kind: "refused" | "stale" | "unknown"; code: string }
+  | { kind: "refused" | "stale" | "unknown"; code: string; cause?: SkyCause }
   | { kind: "not_sent" };
 
 export type MacOperation =
   | { kind: "click"; x: number; y: number; mouse_button: "left" | "right"; click_count: number }
   | { kind: "drag"; from_x: number; from_y: number; to_x: number; to_y: number }
   | { kind: "move"; x: number; y: number }
+  /** Accessibility on one observed control, with no physical fallback. */
+  | { kind: "press"; element_index: number }
+  | {
+      kind: "perform_action";
+      element_index: number;
+      action: "show_menu" | "pick" | "increment" | "decrement";
+    }
   | { kind: "press_key"; key: string }
   | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right" }
   | { kind: "set_value"; element_index: number; value: string }
@@ -114,9 +124,54 @@ const beforeInput = new Set([
   "SKY_CUA_DEADLINE_EXCEEDED",
 ]);
 
+/** Window ownership is checked before input here. Elsewhere this code can follow a write. */
+const ownershipBeforeInput = new Set<MacOperation["kind"]>([
+  "click",
+  "drag",
+  "move",
+  "press",
+  "perform_action",
+  "press_key",
+  "type_text",
+]);
+
+/**
+ * Why the service sent nothing, recognized by its own fixed texts. The text itself is dropped,
+ * because it can continue with window titles and other private details.
+ */
+const causes = {
+  covered: /^the pointer would miss macOS window /,
+  path: /^the macOS gesture path is obstructed /,
+  dialog: /^a macOS dialog blocks the requested control/,
+  front: /^macOS window \d+ (?:could not be brought to the front|lost focus before physical input)/,
+  page: /^background gestures require points inside one visible Chromium document/,
+  element: /^macOS Accessibility [\w ]+ was unavailable for the selected element/,
+  protected:
+    /^(?:Cannot verify that the (?:keyboard recipient|macOS editor) is unprotected|set_value requires an unprotected editor|editor protection changed or is unverified)/,
+  modifier: /^Secure input is active or a keyboard modifier is already held/,
+  shortcut: /^Cannot establish a unique enabled macOS text shortcut/,
+  selection:
+    /^(?:editor selection changed|shortcut focus, selection or binding changed|shortcut recipient or selection changed)/,
+  focus:
+    /^(?:no focused keyboard recipient|window lost keyboard focus|keyboard focus left the observed (?:window|target)|keyboard recipient changed during validation|Keyboard recipient changed\.|macOS input focus changed before dispatch)/,
+  occupied:
+    /^(?:another element now occupies the observed point|cannot confirm the target at the observed point)/,
+};
+export type SkyCause = keyof typeof causes;
+
+function causeOf(message: string | undefined) {
+  if (!message) return;
+  return (Object.keys(causes) as SkyCause[]).find((cause) => causes[cause].test(message));
+}
+
 const diagnostics = z.array(z.object({ code: z.string() }));
 const errorSchema = z.object({ type: z.literal("error"), code: z.string() });
-const outcomeSchema = z.object({ success: z.boolean(), code: z.string(), diagnostics });
+const outcomeSchema = z.object({
+  success: z.boolean(),
+  code: z.string(),
+  message: z.string().optional(),
+  diagnostics,
+});
 const reportedCopy = z.object({ image: z.object({ filename: z.string() }) });
 
 const elementSchema = z.object({
@@ -126,7 +181,12 @@ const elementSchema = z.object({
   description: z.string().nullish(),
   value: z.string().nullish(),
   text: z
-    .object({ content: z.string().nullish(), content_suppressed: z.boolean().optional() })
+    .object({
+      content: z.string().nullish(),
+      content_suppressed: z.boolean().optional(),
+      caret_offset: z.int().nullish(),
+      selections: z.array(z.object({ start_offset: z.int(), end_offset: z.int() })).optional(),
+    })
     .nullish(),
   numeric_value: z.object({ current: z.number() }).nullish(),
   state_flags: z.array(z.string()),
@@ -215,11 +275,12 @@ function refusal(response: unknown) {
   return code === undefined ? undefined : /^\w{1,64}$/.test(code) ? code : "Internal";
 }
 
-/** The service's fixed text for a snapshot that is not its newest, checked before any input. */
-function isOldSnapshot(response: unknown) {
-  const { message } = z.object({ message: z.string() }).safeParse(response).data ?? {};
-  return message === "obtain a current macOS AppShot for this session and exact window";
+function messageOf(response: unknown) {
+  return z.object({ message: z.string() }).safeParse(response).data?.message;
 }
+
+/** The service's fixed texts for a snapshot that is not its newest, checked before any input. */
+const oldSnapshot = /^obtain (?:a current macOS AppShot for this session|the latest macOS AppShot)/;
 
 export type SkyNative = ReturnType<typeof skyNative>;
 
@@ -296,7 +357,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 
   /** Becomes the service's newest snapshot. Pixels and labels come from one exact window. */
   async function capture(target: SkyWindow, { signal, isCurrent }: Live): Promise<SkyShot> {
-    const { png, answer } = await captureSkyCuaCopy(
+    const { png, answer, capabilities } = await captureSkyCuaCopy(
       socketPath,
       {
         maxResponseBytes: MAX_TREE_BYTES,
@@ -338,13 +399,14 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
             : "partial",
       appshotId: appshot.appshot_id,
       snapshotId: appshot.action_snapshot.snapshot_id,
+      capabilities,
     };
   }
 
   /** Closing the connection withdraws the input, even half-way through a gesture or a text. */
   async function input(
     target: SkyWindow,
-    shot: Pick<SkyShot, "appshotId" | "snapshotId">,
+    shot: Pick<SkyShot, "appshotId" | "snapshotId" | "capabilities">,
     operation: MacOperation,
     live: Live,
   ): Promise<SkyOutcome> {
@@ -370,8 +432,21 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
     }
     const code = refusal(response);
-    // A value write whose element vanished reports the same code as an old snapshot.
-    if (code) return failed(code, operation.kind !== "set_value" || isOldSnapshot(response));
+    if (code) {
+      const message = messageOf(response);
+      if (
+        code === "AccessibilityCoverageLimited" &&
+        shot.capabilities.has("mac.press") &&
+        ownershipBeforeInput.has(operation.kind)
+      )
+        return { kind: "refused", code };
+      // A value write whose element vanished reports the same code as an old snapshot.
+      const staleIsBeforeInput =
+        operation.kind !== "set_value" ||
+        oldSnapshot.test(message ?? "") ||
+        causeOf(message) === "protected";
+      return failed(code, staleIsBeforeInput, message);
+    }
     const answer = z
       .object({
         type: z.literal("mac_action"),
@@ -385,7 +460,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
   }
 
   /**
-   * Requests the 0.12.11 service finishes even when its caller leaves. The caller still stops
+   * Requests the service finishes even when its caller leaves. The caller still stops
    * waiting at once; the answer is read later, only to remove the copy it may name.
    */
   async function detached(request: object, live: Live): Promise<SkyOutcome> {
@@ -423,7 +498,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
       stop.removeEventListener("abort", onStop);
     }
     const code = refusal(response);
-    if (code) return failed(code, true);
+    if (code) return failed(code, true, messageOf(response));
     const done = z
       .union([
         z.object({ type: z.literal("app_shot_required") }),
@@ -478,10 +553,12 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 function settled(outcome: z.infer<typeof outcomeSchema>): SkyOutcome {
   if (outcome.success)
     return { kind: "confirmed", codes: outcome.diagnostics.map(({ code }) => code) };
-  return failed(outcome.code, false);
+  return failed(outcome.code, false, outcome.message);
 }
 
-function failed(code: string, staleIsBeforeInput: boolean): SkyOutcome {
-  if (code === "SnapshotStale" && staleIsBeforeInput) return { kind: "stale", code };
-  return { kind: beforeInput.has(code) ? "refused" : "unknown", code };
+function failed(code: string, staleIsBeforeInput: boolean, message?: string): SkyOutcome {
+  const stale = code === "SnapshotStale" && staleIsBeforeInput;
+  if (!stale && !beforeInput.has(code)) return { kind: "unknown", code };
+  const cause = causeOf(message);
+  return { kind: stale ? "stale" : "refused", code, ...(cause && { cause }) };
 }

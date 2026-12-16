@@ -217,7 +217,7 @@ async function capture<T>(
   stop: AbortSignal,
   isCurrent: () => boolean,
 ) {
-  await checkSkyCuaService(socketPath, stop);
+  const capabilities = await checkSkyCuaService(socketPath, stop);
   const requestId = `overseer-${randomUUID()}`;
   const cleanup = await startSkyCuaCleanup(requestId, stop);
 
@@ -253,7 +253,7 @@ async function capture<T>(
     const encoded = await takeCopy(image.path, copy);
     try {
       const png = await toPng(encoded, image);
-      if (!stop.aborted) return { png, answer };
+      if (!stop.aborted) return { png, answer, capabilities };
       png.fill(0);
       throw new SkyCuaCaptureError();
     } finally {
@@ -268,7 +268,10 @@ async function capture<T>(
   }
 }
 
-/** Refuses a service whose copies would land elsewhere, before it takes any pixels. */
+/**
+ * Refuses a service whose copies would land elsewhere, before it takes any pixels. Returns what the
+ * service can do. Its health reports no release version.
+ */
 export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) {
   const socket = await lstat(socketPath);
   if (!socket.isSocket() || !isPrivate(socket)) throw new SkyCuaCaptureError();
@@ -288,6 +291,7 @@ export async function checkSkyCuaService(socketPath: string, stop: AbortSignal) 
   await copyFolder().catch((error: unknown) => {
     if (!isMissing(error)) throw error;
   });
+  return new Set(health.capabilities);
 }
 
 /**

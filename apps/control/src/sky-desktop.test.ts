@@ -84,7 +84,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** The parts of the sky-cua 0.12.11 service that the driver relies on, over synthetic windows. */
+/** The parts of the sky-cua service that the driver relies on, over synthetic windows. */
 async function startService(socketPath: string) {
   const fake = {
     socketPath,
@@ -112,6 +112,7 @@ async function startService(socketPath: string) {
     ] as Json[],
     /** The service's one newest snapshot, whoever captured it. */
     newest: "",
+    capabilities: ["appshot_capture.v1"],
     capture: (_request: Json): Answer | Promise<Answer> => undefined,
     /** Applies an action. Returning an answer replaces the successful one. */
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
@@ -133,7 +134,7 @@ async function startService(socketPath: string) {
           ok: true,
           service_socket: socketPath,
           protocol_version: 1,
-          capabilities: ["appshot_capture.v1"],
+          capabilities: fake.capabilities,
           desktop_env: {},
           browser_env: {
             SKY_CUA_CODEX_BROWSER_SOCKET_PATH: join(root, "sky-cua/codex-browser.sock"),
@@ -1613,6 +1614,235 @@ describe("stale observations", () => {
       code: "StaleObservation",
     });
     expect(service.actions()).toHaveLength(2);
+  });
+});
+
+const refusal = (code: string, message: string) => ({ type: "error", code, message });
+/** A successful native input whose outcome carries one diagnostic. */
+const report = (code: string) => () => {
+  const { context, snapshot_id } = service.requests.at(-1)!;
+  return {
+    type: "mac_action",
+    session_id: context.session_id,
+    turn_id: context.turn_id,
+    snapshot_id,
+    outcome: { ...completed, diagnostics: [{ code, message: "Private" }] },
+  };
+};
+const accessibilityRequests = () =>
+  service.requests.filter(({ type }) => type === "execute_action");
+
+describe("sky-cua 0.12.14", () => {
+  beforeEach(() => {
+    service.capabilities = ["appshot_capture.v1", "mac.press", "mac.perform_action"];
+  });
+
+  test("a retired snapshot is refused before a value write, never left uncertain", async () => {
+    service.act = () => refusal("SnapshotStale", "obtain the latest macOS AppShot");
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_set_value", { observation: id, element: 1, value: "x" }),
+    ).toMatchObject({ kind: "refused", code: "StaleObservation" });
+    expect(service.actions()).toHaveLength(2);
+  });
+
+  test("a value write that lost its element stays uncertain", async () => {
+    service.act = () =>
+      refusal("SnapshotStale", "macOS Accessibility AXValue failed: invalid element");
+    expect(await attempt("desktop_set_value", { element: 1, value: "x" })).toMatchObject({
+      completed: false,
+      effect: "unknown",
+    });
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test.each([
+    [{ operation: "activate" }, ["click", "activate"], { kind: "press" }],
+    [{ operation: "toggle" }, ["click", "toggle"], { kind: "press" }],
+    [{ operation: "perform", action: "AXPress" }, ["click"], { kind: "press" }],
+    [{ operation: "show_menu" }, ["showmenu"], { kind: "perform_action", action: "show_menu" }],
+    [
+      { operation: "perform", action: "increment" },
+      ["increment"],
+      { kind: "perform_action", action: "increment" },
+    ],
+  ])("acts on the exact observed control for %j", async (args, semantic_actions, operation) => {
+    service.elements[0]!.semantic_actions = semantic_actions;
+    await attempt("desktop_element", { element: 0, ...args });
+    expect(service.actions()).toEqual([{ element_index: 0, ...operation }]);
+    expect(accessibilityRequests()).toHaveLength(0);
+  });
+
+  test.each([
+    ["an older service", {}, ["appshot_capture.v1"]],
+    ["a control out of view", { state_flags: ["ax", "enabled", "offscreen"] }, undefined],
+    ["a control that is not reported enabled", { state_flags: ["ax"] }, undefined],
+    ["a press the observation did not offer", { semantic_actions: ["activate"] }, undefined],
+  ])("keeps the earlier Accessibility route for %s", async (_, change, capabilities) => {
+    if (capabilities) service.capabilities = capabilities;
+    Object.assign(service.elements[0]!, change);
+    await attempt("desktop_element", { element: 0, operation: "activate" });
+    expect(service.actions()).toHaveLength(0);
+    expect(accessibilityRequests()).toHaveLength(1);
+  });
+
+  test("a refused press never takes another route", async () => {
+    service.act = () => refusal("ActionUnsupportedForEnvironment", "Private");
+    const { id } = await observe();
+    expect(
+      await invoke("desktop_element", { observation: id, element: 0, operation: "activate" }),
+    ).toMatchObject({ kind: "refused" });
+    expect(service.actions()).toHaveLength(1);
+    expect(accessibilityRequests()).toHaveLength(0);
+  });
+
+  test("stopping withdraws a press that the service has not finished", async () => {
+    const stop = new AbortController();
+    const withdrawn = Promise.withResolvers<void>();
+    service.act = async (_, peer) => {
+      peer.once("close", () => withdrawn.resolve());
+      stop.abort();
+      await withdrawn.promise;
+      return "hang_up";
+    };
+    const { id } = await observe();
+    const args = { observation: id, element: 0, operation: "activate" };
+    expect(await invoke("desktop_element", args, stop.signal)).toEqual({
+      kind: "cancelled",
+      dispatched: true,
+    });
+    await withdrawn.promise;
+  });
+
+  test.each([
+    [
+      "ActionRequiresPhysicalInput",
+      "the pointer would miss macOS window 7 at (1, 2), so physical input was not sent; Private",
+      "covers that point",
+    ],
+    [
+      "ActionRequiresPhysicalInput",
+      "a macOS dialog blocks the requested control; observe and target the dialog",
+      "dialog blocks",
+    ],
+    [
+      "ActionRequiresPhysicalInput",
+      "macOS window 7 could not be brought to the front within 900 ms, Private",
+      "desktop_activate_window",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "background gestures require points inside one visible Chromium document",
+      "covered page",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "Cannot verify that the keyboard recipient is unprotected.",
+      "another input method",
+    ],
+    [
+      "ActionUnsupportedForEnvironment",
+      "Secure input is active or a keyboard modifier is already held.",
+      "modifier key",
+    ],
+  ])("%s explains its cause without the service's text: %s", async (code, message, advice) => {
+    service.act = () => refusal(code, message);
+    const { id } = await observe();
+    const result = await click(id);
+    expect(result).toMatchObject({
+      kind: "refused",
+      code,
+      reason: expect.stringContaining(advice),
+    });
+    expect(JSON.stringify(result)).not.toContain("Private");
+    expect(JSON.stringify(result)).not.toContain(message);
+    expect(desktop.isLatest(id)).toBe(true);
+  });
+
+  test.each([
+    ["keyboard recipient changed during validation", "keyboard focus"],
+    ["shortcut recipient or selection changed", "single insertion point"],
+    ["another element now occupies the observed point", "at that point"],
+  ])("input whose recipient changed is not sent again: %s", async (message, advice) => {
+    service.act = () => refusal("SnapshotStale", message);
+    const { id } = await observe();
+    expect(await invoke("desktop_type_text", { observation: id, text: "hi" })).toMatchObject({
+      kind: "refused",
+      code: "StaleObservation",
+      reason: expect.stringContaining(advice),
+    });
+    expect(service.actions()).toHaveLength(1);
+    expect(desktop.isLatest(id)).toBe(false);
+  });
+
+  test("typing is not sent again once the text selection moved on an identical image", async () => {
+    const text = { content: "Hello", caret_offset: 5, selections: [] };
+    service.elements[1]!.text = text;
+    const { id } = await observe();
+    service.newest = "someone-else";
+    service.elements[1]!.text = { ...text, selections: [{ start_offset: 0, end_offset: 5 }] };
+    expect(await invoke("desktop_type_text", { observation: id, text: "x" })).toMatchObject({
+      kind: "refused",
+      code: "SnapshotStale",
+    });
+    expect(service.actions()).toHaveLength(1);
+  });
+
+  test("an obstructed drag counts as a refused gesture instead of an old observation", async () => {
+    service.act = () =>
+      refusal(
+        "SnapshotStale",
+        "the macOS gesture path is obstructed or its target changed, observe again",
+      );
+    const { id } = await observe();
+    const drag = { observation: id, from_x: 1, from_y: 1, to_x: 9, to_y: 9 };
+    const first = await invoke("desktop_drag", drag);
+    expect(first).toMatchObject({
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      reason: expect.stringContaining("in the way"),
+    });
+    expect(first).not.toHaveProperty("repeatedGesture");
+    expect(service.actions()).toHaveLength(2);
+    expect(desktop.isLatest(id)).toBe(true);
+    expect(await invoke("desktop_drag", { ...drag, to_x: 20 })).toMatchObject({
+      repeatedGesture: true,
+    });
+  });
+
+  test("an ambiguous window is a refusal only where the service proves nothing was sent", async () => {
+    service.act = () => refusal("AccessibilityCoverageLimited", "Private");
+    const { id } = await observe();
+    expect(await click(id)).toMatchObject({ kind: "refused" });
+    expect(
+      await invoke("desktop_scroll", { observation: id, x: 1, y: 1, direction: "down" }),
+    ).toMatchObject({ kind: "action", effect: "unknown" });
+    service.capabilities = ["appshot_capture.v1"];
+    expect(await click((await observe()).id)).toMatchObject({ kind: "action", effect: "unknown" });
+  });
+
+  test("a selection the service read back is verified", async () => {
+    service.act = report("ShortcutEffectVerified");
+    const result = await attempt("desktop_press_key", { key: "Cmd+A" });
+    expect(result).toMatchObject({
+      effect: "verified",
+      proof: { kind: "state", observed: "text selection" },
+    });
+    expect(result.note).toBeUndefined();
+  });
+
+  test("a quiet click in an unfocused window warns that the page can lag", async () => {
+    service.act = report("ProcessTargetedInput");
+    const result = await attempt("desktop_click", { x: 1, y: 1 });
+    expect(result).toMatchObject({ completed: true, effect: "unchanged" });
+    expect(result.note).toContain("not focused");
+    expect(JSON.stringify(result)).not.toContain("Private");
+  });
+
+  test("offers only actions that the tools can perform", async () => {
+    service.elements[1]!.semantic_actions = ["set_value", "select_text"];
+    const { elements } = await observe();
+    expect(elements[1]!.actions).toEqual(["set_value"]);
   });
 });
 
