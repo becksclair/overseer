@@ -62,6 +62,19 @@ test("the verified Pi turn reaches Responses with the same scope, image and call
     ],
   });
 });
+test("the report-only request keeps the host instruction after the observed image and offers no tools", () => {
+  const stop = { role: "system", content: "Report only." };
+  const encoded = terraResponses.encode({
+    ...request,
+    tools: [],
+    tool_choice: "none",
+    messages: [...request.messages, stop],
+  });
+  expect(encoded).not.toHaveProperty("tools");
+  expect(encoded).toHaveProperty("tool_choice", "none");
+  expect(encoded).toHaveProperty("parallel_tool_calls", true);
+  expect((encoded.input as unknown[]).at(-1)).toEqual(stop);
+});
 test("unsupported formats and unrelated endpoints fail before a provider send", async () => {
   for (const delta of [
     { model: "gpt-6.1-terra-other" },

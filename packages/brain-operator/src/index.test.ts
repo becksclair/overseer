@@ -3920,6 +3920,7 @@ describe("Fireworks foreground Brain", () => {
     for (const step of wire) {
       expect(step).toContain("Only the current request below authorizes work");
       expect(step).not.toContain("priorCallerRequests");
+      expect(step).not.toContain("Check prerequisites first.");
     }
     expect(JSON.stringify(transcripts.commits)).not.toContain(
       "Only the current request below authorizes work",
@@ -5074,7 +5075,7 @@ describe("Fireworks foreground Brain", () => {
     async (_kind, index, id, secondName, reason) => {
       const { fixture, run, calls, rejections, transcripts } = await desktopSetup();
       let repair: string | undefined;
-      fixture.inspect((_, definitions) => {
+      fixture.inspect((messages, definitions) => {
         const name = "desktop_list_windows";
         if (fixture.requests.length === 1)
           return desktopChunks(
@@ -5094,8 +5095,14 @@ describe("Fireworks foreground Brain", () => {
               },
             ],
           );
-        if (definitions[0]?.function.description.includes("proposalCorrection")) {
-          repair = definitions[0].function.description;
+        const feedback = messages.at(-1);
+        if (
+          feedback?.role === "system" &&
+          typeof feedback.content === "string" &&
+          feedback.content.includes("proposalCorrection")
+        ) {
+          expect(JSON.stringify(definitions)).not.toContain("proposalCorrection");
+          repair = feedback.content;
           return desktopProposal(["private-fixed", name, "{}"]);
         }
         fixture.answer(() => "Done.");
@@ -5383,7 +5390,15 @@ describe("Fireworks foreground Brain", () => {
     ]);
     expect(usage).toHaveLength(5);
     expect(rejections).toEqual([]);
-    expect(wire[2]).toBe(wire[3]);
+    // The repair follows both images. All evidence is byte-identical.
+    const expected = JSON.parse(wire[3]!);
+    expect(expected.pop()).toEqual({
+      role: "system",
+      content:
+        "Adapter proposalCorrection (malformed_id). None of the rejected proposal ran. Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.",
+    });
+    expect(wire[2]).toBe(JSON.stringify(expected));
+    expect(wire[4]).not.toContain("proposalCorrection");
     expect(wire[2]).toContain("private-proof");
     expect(wire[2]).toContain("private-spent");
     expect(wire[2]!.match(/image_url":\{/gu)).toHaveLength(2);
@@ -5760,9 +5775,10 @@ describe("Fireworks foreground Brain", () => {
     const harness = await repairSetup(proposals, results);
     const scalar = operatorModelSelectionSchema.shape.instanceId;
     const blank = operatorModelSelectionSchema.pick({}).strict();
+    const cursor = scalar.uuidv4().optional();
     const schemas = [
-      blank.extend({ folder: scalar.optional() }),
-      blank.extend({ name: scalar }),
+      blank.extend({ folder: scalar.optional(), cursor }),
+      blank.extend({ name: scalar, cursor }),
       blank.extend({ entry: scalar }),
       blank.extend({ source: scalar, folder: scalar, new_name: scalar.optional() }),
       blank.extend({ source: scalar, folder: scalar.optional(), new_name: scalar }),
@@ -5911,10 +5927,259 @@ describe("Fireworks foreground Brain", () => {
     await t.run();
     const check = "The Mac returned a page you already checked.";
     expect(t.wire.map((v) => v.includes(check))).toEqual([false, false, true, false]);
-    const note = t.wire[2]!.split(check)[1]!;
+    const { role, content: note } = JSON.parse(t.wire[2]!).at(-1);
+    expect(role).toBe("system");
     expect(note).toContain("report what is missing");
+    expect(note).toContain("An empty continuation");
+    expect(note).toContain("name search");
     expect(note).not.toContain("private-page-instruction");
     expect(t.wire.join("")).not.toContain("A verified file operation was performed");
+  });
+
+  test("desktop makes space for checked evidence before optional file guidance", async () => {
+    // At the pinned route's input boundary the complete result still fits,
+    // but appending either the file reminder or a correction would spend reply space.
+    const empty = { ...entries, entries: [], complete: true };
+    const large = { ...empty, padding: "q".repeat(400850) };
+    const t = await fileSetup([fileList, fileList], [large, empty]);
+    expect((await t.run()).at(-1)?.kind).toBe("completed");
+    expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
+    expect(JSON.parse(t.wire[1]!).at(-1)).toMatchObject({
+      role: "tool",
+      content: expect.stringContaining(large.padding),
+    });
+    expect(JSON.parse(t.wire[2]!).at(-1)).toMatchObject({
+      role: "system",
+      content: expect.stringContaining("complete folder listing"),
+    });
+    const invalid = await fileSetup([fileList, badId], [large]);
+    expect((await invalid.run()).at(-1)?.kind).toBe("failed");
+    expect(invalid.rejections).toEqual([["transport"]]);
+    expect(invalid.calls).toEqual(["private-list"]);
+    expect(invalid.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192]);
+  });
+
+  test("desktop pairs independent folder and window checks before one replaces the other", async () => {
+    const look: Proposal = ["private-view", "desktop_observe", '{"app":"private-app"}'];
+    const views = { kind: "observation", ...observedView("private-title") };
+    const again = { ...entries, repeatedPage: true };
+    const empty = { ...entries, entries: [], complete: true, repeatedPage: true };
+    const results = [
+      windows("private-window"),
+      entries,
+      windows("private-window"),
+      views,
+      again,
+      empty,
+      moved,
+      again,
+    ];
+    const t = await fileSetup(
+      [list("start"), fileList, list("again"), look, fileList, fileList, fileMove, fileList],
+      results,
+    );
+    t.tools.invoke = async (name, _, call) => {
+      t.calls.push(call.toolCallId);
+      return desktopObservation({
+        data: results[t.calls.length - 1],
+        ...(name === "desktop_observe" && { png: pngBytes() }),
+        isCurrent: () => true,
+      });
+    };
+    const events = await t.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    const pair = "desktop_list_folder and desktop_observe together";
+    expect(t.wire.map((body) => body.includes(pair))).toEqual([
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+    const snapshot = JSON.parse(t.wire[4]!);
+    expect(snapshot.at(-2).content.at(-1).type).toBe("image_url");
+    expect(snapshot.at(-1).role).toBe("system");
+    expect(snapshot.at(-1).content).not.toContain("private-");
+    expect(t.wire[5]).not.toContain("image_url");
+    expect(t.wire[6]).toContain("complete folder listing");
+    expect(t.wire[8]).toContain("A verified file operation was performed");
+    await runOnce(t.operator, "next-dispatch");
+    expect(JSON.stringify([events, t.wire.at(-1), t.transcripts.commits])).not.toContain(pair);
+  });
+
+  test("desktop never suggests a paired read without a valid listing and both tools", async () => {
+    const a = await fileSetup(
+      [fileList, list("read")],
+      [{ ...entries, entries: null }, windows("A")],
+    );
+    const b = await fileSetup([fileList, list("read")], [entries, windows("B")]);
+    b.tools.tools = b.tools.tools.filter((tool) => tool.name !== "desktop_observe");
+    for (const t of [a, b]) {
+      expect((await t.run()).at(-1)?.kind).toBe("completed");
+      expect(t.calls).toHaveLength(2);
+      expect(t.wire.join("")).not.toContain("desktop_list_folder and desktop_observe together");
+    }
+  });
+
+  test("desktop recalls a refused window step through folder checks only until fresh access", async () => {
+    const look: Proposal = ["private-look", "desktop_observe", '{"app":"private-app"}'];
+    const listWindows: Proposal = ["private-list-windows", "desktop_list_windows", "{}"];
+    const refused = { kind: "refused", code: "PermissionRequired", reason: "private-reason" };
+    const repeat = { ...entries, repeatedPage: true };
+    const t = await fileSetup(
+      [fileList, look, listWindows, fileList, fileList, look, fileList, fileStat, fileList],
+      [
+        entries,
+        refused,
+        { kind: "windows", windows: [] },
+        repeat,
+        entries,
+        { kind: "observation" },
+        repeat,
+        refused,
+        repeat,
+      ],
+    );
+    const events = await t.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    const text = "The Mac refused an earlier window step.";
+    expect(t.wire.map((s) => s.includes(text))).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+    ]);
+    const note = JSON.parse(t.wire[4]!).at(-1);
+    expect(note.role).toBe("system");
+    expect(note.content).toContain(text);
+    expect(note.content).toContain("[observed]");
+    expect(note.content).toContain("File names and sizes cannot tell you");
+    expect(note.content).not.toContain("private-");
+    expect(t.calls).toHaveLength(9);
+    expect(t.leaked(events)).toBe(false);
+    await runOnce(t.operator, "after-window-check");
+    expect(JSON.stringify([events, t.wire.at(-1), t.transcripts.commits])).not.toContain(text);
+  });
+
+  test("desktop distinguishes a skipped launch and file change from an actual window refusal", async () => {
+    const launch: Proposal = [
+      "private-launch",
+      "desktop_launch_app",
+      '{"bundle_id":"private-app"}',
+    ];
+    const skipped = { kind: "refused", code: "PriorStepIncomplete", reason: "private-skip" };
+    const t = await fileSetup(
+      [],
+      [
+        entries,
+        { kind: "refused", code: "DestinationExists" },
+        skipped,
+        skipped,
+        { ...entries, repeatedPage: true },
+      ],
+    );
+    t.tools.tools = [
+      ...t.tools.tools,
+      {
+        name: launch[1],
+        description: launch[1],
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ bundle_id: operatorModelSelectionSchema.shape.instanceId }),
+        validateRawArguments: true,
+      },
+    ];
+    const proposals: Proposal[][] = [[fileList], [fileMove, launch, fileRename], [fileList]];
+    t.fixture.inspect((messages) => {
+      t.wire.push(JSON.stringify(messages));
+      const proposal = proposals[t.fixture.requests.length - 1];
+      if (proposal) return desktopProposal(...proposal);
+      t.fixture.answer(() => "Done.");
+    });
+    const events = await t.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(t.calls).toHaveLength(5);
+    const final = JSON.parse(t.wire.at(-1)!);
+    expect(final.at(-1).role).toBe("system");
+    expect(final.at(-1).content).not.toContain("The Mac refused an earlier window step.");
+    expect(final.at(-1).content).toContain("a page you already checked");
+    const result = final.at(-2).content as string;
+    const history = result.match(
+      /<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorSteps":.*\})<\/untrusted_data_/u,
+    );
+    const context = JSON.parse(history![1]!);
+    expect(context.priorSteps.slice(-3)).toMatchObject([
+      { input: "move_file", effect: "refused" },
+      { input: "launch_app", effect: "skipped" },
+      { input: "rename_file", effect: "skipped" },
+    ]);
+    expect(JSON.stringify(context.historyThroughPriorSteps)).not.toContain("skipped");
+    expect(t.leaked(events)).toBe(false);
+  });
+
+  test("desktop places file prerequisites beside the current request only while file tools are offered", async () => {
+    const t = await fileSetup([fileList], [entries]);
+    const events = await t.run();
+    const check = "Check prerequisites first.";
+    expect(events.at(-1)?.kind).toBe("completed");
+    for (const step of t.wire) {
+      const owner = JSON.parse(step).findLast((m: { role: string }) => m.role === "user");
+      expect(owner.content[0].text).toContain("Only the current request below authorizes work");
+      expect(owner.content[0].text).toContain(check);
+      expect(owner.content[0].text).toContain("incomplete or filtered");
+      expect(owner.content.at(-1).text).toBe(prompt.text);
+    }
+    await runOnce(t.operator, "next-dispatch");
+    expect(JSON.stringify([events, t.wire.at(-1), t.transcripts.commits])).not.toContain(check);
+  });
+
+  test("desktop recognizes a complete empty listing only in the checked folder, never a search, a continuation or a partial read", async () => {
+    const page: Proposal = [
+      "private-page",
+      fileList[1],
+      JSON.stringify({ cursor: crypto.randomUUID() }),
+    ];
+    const empty = { ...entries, complete: true, entries: [], folderName: "private-folder" };
+    const responses = [
+      empty,
+      { ...empty, complete: false },
+      { ...empty, truncated: true },
+      { ...empty, omitted: 1 },
+      { ...empty, omittedCount: 1 },
+      { ...empty, cursor: "private-next" },
+      { ...empty, entries: [fileEntry] },
+      { ...empty, kind: "refused" },
+      { ...empty, entries: [{ title: "private-invalid" }] },
+      empty,
+      empty,
+      metadata,
+    ];
+    const t = await fileSetup(
+      [...responses.slice(0, -3).map(() => fileList), page, fileFind, fileStat],
+      responses,
+    );
+    const events = await t.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(t.calls).toHaveLength(responses.length);
+    const check = "A complete folder listing returned no visible entries.";
+    expect(t.wire.filter((v) => v.includes(check))).toHaveLength(1);
+    const { role, content: note } = JSON.parse(t.wire[1]!).at(-1);
+    expect(role).toBe("system");
+    expect(note).toContain(check);
+    expect(note).toContain("destination");
+    expect(note).not.toContain("private-");
+    expect(t.leaked(events)).toBe(false);
   });
 
   test("desktop repeated file lookups do not promote a mismatched proof or a correction", async () => {
@@ -5928,6 +6193,71 @@ describe("Fireworks foreground Brain", () => {
     await b.run();
     expect(b.wire.filter((v) => v.includes(check))).toHaveLength(1);
     expect(b.wire.at(-1)).not.toContain(check);
+  });
+
+  test.each(["desktop_list_folder", "desktop_find_entries"])(
+    "desktop identifies an invalid cursor for %s without replaying the rejected proposal",
+    async (name) => {
+      const bad: Proposal = [
+        "private-proposal",
+        name,
+        JSON.stringify({
+          ...(name === fileFind[1] && { name: "private-fragment" }),
+          cursor: "null",
+        }),
+      ];
+      const next = name === fileFind[1] ? fileFind : fileList;
+      const t = await fileSetup([fileList, bad, next], [entries, entries]);
+      const events = await t.run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(t.calls).toEqual([fileList[0], next[0]]);
+      const corrected = JSON.parse(t.wire[2]!);
+      const { role, content: result } = corrected.pop();
+      expect(role).toBe("system");
+      expect(result).toMatch(/^Adapter proposalCorrection \(raw_arguments\)/u);
+      expect(JSON.stringify(corrected)).toBe(t.wire[1]!);
+      expect(result).toContain(name + " had an invalid cursor");
+      expect(result).toContain("Omit cursor");
+      expect(t.wire[2]).not.toMatch(/private-proposal|private-fragment/u);
+      expect(t.wire.at(-1)).not.toContain("proposalCorrection");
+      expect(t.leaked(events)).toBe(false);
+    },
+  );
+
+  test("desktop preserves complete, continued and repeated file checks as history without a cursor", async () => {
+    const cursor = crypto.randomUUID();
+    const page: Proposal = ["private-page", fileList[1], JSON.stringify({ cursor })];
+    const t = await fileSetup(
+      [fileList, page, page, fileFind, fileStat],
+      [
+        { ...entries, complete: false, truncated: true, cursor },
+        { ...entries, complete: true, entries: [] },
+        { ...entries, complete: true, entries: [], repeatedPage: true },
+        { ...entries, complete: false, entries: [], omitted: 1 },
+        metadata,
+      ],
+    );
+    const events = await t.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    const result = JSON.parse(t.wire.at(-1)!).at(-1).content as string;
+    const history = result.match(
+      /<untrusted_data_[a-f0-9]{32} source="sky-cua">(\{"priorSteps":.*\})<\/untrusted_data_/u,
+    );
+    const rows = JSON.parse(history![1]!).priorSteps;
+    expect(rows[0]).toMatchObject({ complete: false, truncated: true });
+    expect(rows[1]).toMatchObject({ complete: true, continued: true, entryCount: 0 });
+    expect(rows[1].repeatedPage).toBeUndefined();
+    expect(rows[2]).toMatchObject({
+      complete: true,
+      continued: true,
+      repeatedPage: true,
+      entryCount: 0,
+    });
+    expect(rows[3]).toMatchObject({ complete: false, entryCount: 0, omittedCount: 1 });
+    expect(rows[3].continued).toBeUndefined();
+    expect(result).not.toContain(cursor);
+    expect(result).not.toContain("private-query");
+    expect(t.leaked(events)).toBe(false);
   });
 
   test("desktop file history connects folder checks without inventory, arguments or capabilities", async () => {
@@ -6326,8 +6656,8 @@ describe("Fireworks foreground Brain", () => {
       const { fixture, tools, run, calls, wire, transcripts } = await desktopSetup();
       const host = tools.desktop!;
       const checks: string[] = [];
-      host.finishOnRepeat = (name) => {
-        checks.push(name);
+      host.finishOnRepeat = (steps) => {
+        checks.push(...steps.map((step) => step.name));
         return true;
       };
       host.canReport = (claim) => claim === "observed";
@@ -6349,9 +6679,12 @@ describe("Fireworks foreground Brain", () => {
       const events = await run();
       expect(events.at(-1)?.kind).toBe("completed");
       expect(calls).toHaveLength(1);
-      expect(checks).toEqual(["desktop_list_windows"]);
+      expect(checks).toEqual(["desktop_list_windows", "desktop_type_text"]);
       expect(fixture.requests).toHaveLength(repair ? 4 : 3);
       expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
+      const last = JSON.parse(wire.at(-1)!).at(-1);
+      expect(last.role).toBe("system");
+      expect(last.content).toContain("Write only a message beginning with [observed]");
       expect(wire.at(-1)).not.toContain("private-withheld");
       expect(wire.at(-1)).not.toContain("private-edit");
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");

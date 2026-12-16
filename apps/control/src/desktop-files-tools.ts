@@ -17,7 +17,9 @@ const folder = z
   .describe('Use "root" for the original Finder folder or a folder handle from this run.')
   .optional();
 const cursor = handle
-  .describe("Continuation cursor returned by a truncated listing or search in this run.")
+  .describe(
+    "Omit cursor entirely on the first page. Only pass the cursor from this same truncated listing or search. Never send null or an invented cursor.",
+  )
   .optional();
 const source = handle.describe("Regular file handle from this run.");
 const new_name = z
