@@ -3232,7 +3232,7 @@ describe("Fireworks foreground Brain", () => {
         return desktopObservation({ ...frames[calls.length - 1]!, isCurrent });
       },
     };
-    fixture.inspect((messages) => {
+    const answer = (messages: unknown[]) => {
       const index = wire.length;
       const body = JSON.stringify(messages);
       wire.push(body);
@@ -3277,7 +3277,8 @@ describe("Fireworks foreground Brain", () => {
       return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
         headers: { "content-type": "text/event-stream" },
       });
-    });
+    };
+    fixture.inspect(answer);
     const run = async () => {
       const events = await subscribe(operator);
       expect((await operator.dispatch(prompt, { tools })).kind).toBe("accepted");
@@ -3287,6 +3288,7 @@ describe("Fireworks foreground Brain", () => {
       ...harness,
       tools,
       desktop,
+      answer,
       calls,
       wire,
       usage,
@@ -3377,6 +3379,85 @@ describe("Fireworks foreground Brain", () => {
     expect((await held.run()).at(-1)?.kind).toBe("failed");
     expect(held.fixture.requests).toHaveLength(0);
     expect(seen).toEqual(["sent"]);
+  });
+
+  test("desktop resends a request refused as overloaded and runs each step once", async () => {
+    const { desktop, fixture, calls, gates, rejections, run, answer } = await desktopSetup();
+    const seen: unknown[][] = [];
+    desktop.onModel = (event) => seen.push([event.phase, event.turn]);
+    const refused = new Set([1, 4, 5]);
+    fixture.inspect((messages) =>
+      refused.has(fixture.requests.length)
+        ? new Response("private overload", { status: 503 })
+        : answer(messages),
+    );
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(JSON.stringify(events)).not.toContain("private overload");
+    expect(calls.map((call) => (call as { name: string }).name)).toEqual([
+      "desktop_list_windows",
+      "desktop_observe",
+      "desktop_type_text",
+    ]);
+    expect(fixture.requests).toHaveLength(7);
+    // The speech hold is asked again before every resend.
+    expect(gates).toHaveLength(7);
+    expect(rejections).toEqual([]);
+    // A resend stays inside its step, so the step's timing includes the wait.
+    expect(seen).toEqual(
+      [1, 2, 3, 4].flatMap((turn) => [
+        ["sent", turn],
+        ["first_token", turn],
+      ]),
+    );
+  });
+
+  test("desktop gives up after two resends and never runs a step from a refused request", async () => {
+    const { fixture, calls, rejections, run } = await desktopSetup();
+    fixture.inspect(() => new Response("private overload", { status: 503 }));
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify(events)).not.toContain("private overload");
+    expect(fixture.requests).toHaveLength(3);
+    expect(calls).toHaveLength(0);
+    expect(rejections).toEqual([["transport"]]);
+  });
+
+  test.each(["stop", "lost grant", "hold"])(
+    "desktop does not resend an overloaded request after %s",
+    async (kind) => {
+      const { desktop, operator, state, fixture, calls, run } = await desktopSetup();
+      fixture.inspect(() => {
+        if (kind === "lost grant") state.current = false;
+        if (kind === "hold") desktop.beforeSend = async () => false;
+        if (kind === "stop")
+          setTimeout(() => void operator.dispatch({ kind: "abort", commandId: "stop" }), 20);
+        return new Response("overloaded", { status: 503 });
+      });
+      expect((await run()).at(-1)?.kind).toBe(kind === "stop" ? "cancelled" : "failed");
+      // Longer than the first wait, so a resend that slipped through would show up.
+      await Bun.sleep(400);
+      expect(fixture.requests).toHaveLength(1);
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  test("desktop does not resend once an answer has started", async () => {
+    const { fixture, calls, run } = await desktopSetup();
+    const chunk = {
+      model: servedModel,
+      choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }],
+    };
+    const error = { error: { type: "Service Overloaded", code: 503 } };
+    fixture.inspect(
+      () =>
+        new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(error)}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
+    expect((await run()).at(-1)?.kind).toBe("failed");
+    expect(fixture.requests).toHaveLength(1);
+    expect(calls).toHaveLength(0);
   });
 
   test("desktop continues list, observe and action on the same Brain, each result once", async () => {

@@ -3173,11 +3173,16 @@ export class ObservationRun {
             }
           }
         },
-        admit: () => {
-          if (sent || signal.aborted || !this.current()) return false;
+        ready: async () =>
+          this.current() &&
+          (!desktop || (await abortable(() => desktop.beforeSend(), signal)) === true),
+        admit: (resend: boolean) => {
+          // One send for this step, or one resend of a request the provider refused.
+          if (sent !== resend || signal.aborted || !this.current()) return false;
           sent = true;
           // After the synchronous send, so recording the time cannot delay it.
-          if (desktop?.onModel)
+          // A resend belongs to the same step, so its wait counts toward the first token.
+          if (desktop?.onModel && !resend)
             queueMicrotask(() => desktop.onModel?.({ phase: "sent", turn: wireStep }));
           return true;
         },

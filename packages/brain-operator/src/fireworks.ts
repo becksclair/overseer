@@ -47,6 +47,8 @@ const label = terra ? "OpenAI" : "Fireworks";
 const ENDPOINT = terra ? "https://api.openai.com/v1" : "https://api.fireworks.ai/inference/v1";
 // Route caps, deliberately below the limits of the hosted model.
 const MAX_OUTPUT = 8192;
+// Fireworks refuses some requests in short bursts while a router is overloaded.
+const OVERLOAD_DELAYS_MS = [250, 750];
 const tokenLimit = terra ? ("max_completion_tokens" as const) : ("max_tokens" as const);
 const fields = new Set([
   "model",
@@ -165,7 +167,9 @@ export function fireworksRoute(
     wireStep?: number;
     onAttempt?: (record: DesktopAdapterRecord, index: number) => void;
     validate: (body: Record<string, unknown>) => void;
-    admit: () => boolean;
+    admit: (resend: boolean) => boolean;
+    /** Asked before an overloaded request is sent again. */
+    ready?: () => Promise<boolean>;
   }) =>
     pinnedCompletionsFetch(
       baseUrl,
@@ -175,6 +179,7 @@ export function fireworksRoute(
         label,
         fields: observation?.desktop ? desktopFields : fields,
         responses: evaluation?.responses,
+        overload: terra ? undefined : { delaysMs: OVERLOAD_DELAYS_MS, ready: observation?.ready },
         measure:
           evaluation &&
           observation?.desktop &&
