@@ -155,6 +155,7 @@ export async function verifySkyService(endpoint: string, distribution: Distribut
   )
     throw new Error("Sky CUA service lacks required Mac capabilities or has the wrong socket");
   return {
+    endpoint,
     receipt: {
       ...identity,
       pid,
@@ -166,4 +167,34 @@ export async function verifySkyService(endpoint: string, distribution: Distribut
     },
     recheck: checkPeer,
   };
+}
+
+// Removing a socket doesn't stop the singleton behind it. The harness launches one
+// in a fresh home per take. Never signal the service used by the normal client.
+export async function stopGuestService(
+  service: Awaited<ReturnType<typeof verifySkyService>>,
+  home: string,
+) {
+  const { pid } = service.receipt;
+  if (
+    !/^\/private\/tmp\/ovj-[a-zA-Z0-9_-]+$/u.test(home) ||
+    service.endpoint !== join(home, ".cache/sky-cua/service.sock") ||
+    pid <= 1 ||
+    pid === process.pid
+  )
+    throw new Error("Not a private harness service");
+  // No yield between checking the socket, generation and loaded code and sending TERM.
+  service.recheck();
+  process.kill(pid, "SIGTERM");
+  const deadline = performance.now() + 3000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw error;
+    }
+    if (performance.now() >= deadline) throw new Error("Private Sky CUA service did not exit");
+    await Bun.sleep(25);
+  }
 }

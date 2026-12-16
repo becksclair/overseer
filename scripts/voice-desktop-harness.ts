@@ -67,7 +67,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { writeConnectionPreference } from "../apps/desktop/src/connection-preference.ts";
 import { partnerCueEvent, partnerCues } from "./desktop-partner-cues.ts";
-import { verifySkyPackage, verifySkyService } from "./desktop-qa/sky-cua.ts";
+import { stopGuestService, verifySkyPackage, verifySkyService } from "./desktop-qa/sky-cua.ts";
 import {
   checkTones,
   clientCapture,
@@ -544,6 +544,7 @@ async function main() {
   const stop = stopControl(() => {
     // Out of time. The daemon hangs up by itself once the app is gone.
     app?.kill("SIGKILL");
+    if (sky) void stopGuestService(sky, home).catch(() => {});
     failure ??= new Error("The run was stopped");
     collectionErrors.push("deadline");
     let code = 1;
@@ -994,6 +995,9 @@ async function main() {
     await collect("sky-cua-peer", async () => {
       await peer.recheck();
       report.skyCuaPeerRechecked = true;
+      sky = undefined;
+      await stopGuestService(peer, home);
+      report.skyCuaServiceExited = true;
     });
   }
   if (stop.reason) failure ??= new Error(`The run was stopped: ${stop.reason}`);

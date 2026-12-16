@@ -23,6 +23,7 @@ and [Joe’s scene](../.agents/skills/verify-overseer-voice/scenes/desktop-joe.m
    to the release version, client and service digests. Check the Mac capabilities
    and `skyCuaPeerRechecked`. The harness checks the kernel's process identity
    and loaded code hash on its private socket before and after the call.
+   Confirm `skyCuaServiceExited` before using the guest for another call.
    Before recording, verify Sky CUA Service permissions and read both windows with
    the same service and profile. Check the guest agent, real app launch, relaunch
    and the browser’s site-specific download setting. Look behind the front window
