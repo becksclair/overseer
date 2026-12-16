@@ -43,6 +43,10 @@
  * stays if recording.wav could not be saved. Exit 3 is a run stopped early with its recording and
  * report saved, and 1 any other failure.
  *
+ * Start it from inside /Users/admin/sky-box/<SKY_BOX_RUN_ID>, with that variable and SKY_BOX=1 set.
+ * When Sky Box reports a system alert in that run, the dry run is blocked and a live run stops the
+ * same way, with the reason "system-alert". That is a fault of the guest and scores nobody.
+ *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
  *     scripts/voice-desktop-harness.ts --outfile dist/voice-desktop-harness
@@ -114,8 +118,11 @@ import {
   receiptsOf,
   STOP_MS,
   stopControl,
+  stopMessage,
+  systemAlert,
   unconfirmed,
   untilStopped,
+  watchAlert,
   WATCH_SESSIONS,
   withDaemonClose,
   wavMs,
@@ -440,6 +447,7 @@ async function rehearse() {
 async function main() {
   const selected = parseOptions(process.argv.slice(2));
   assertReady();
+  const alertPresent = systemAlert(process.env, process.cwd());
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
@@ -565,7 +573,13 @@ async function main() {
       report.shutdown = stop.steps;
       report.partialRecordingFailed = partial!.failed;
     }
-    if (stop.reason) report.stop = { reason: stop.reason, at: stop.at };
+    if (stop.reason)
+      report.stop = {
+        reason: stop.reason,
+        at: stop.at,
+        ...(stop.reason === "system-alert" && { kind: "infrastructure" }),
+      };
+    report.systemAlertSeenAt = alert.seenAt;
     if (collectionErrors.length) report.collectionErrors = collectionErrors;
     if (failure !== undefined)
       report.error = redact(
@@ -605,12 +619,15 @@ async function main() {
   const signalled = () => stop.request("signal");
   process.on("SIGINT", signalled);
   process.on("SIGTERM", signalled);
+  const alert = watchAlert(alertPresent, stop);
   const wall = setTimeout(
     () => stop.request("wall-limit"),
     STARTUP_MS + (selected.maxSeconds + 30) * 1_000,
   );
 
   try {
+    alert.look();
+    stop.check();
     for (const path of [daemonDirectory, recordings, temporary]) await mkdir(path, { mode: 0o700 });
     const traceDirectory = await mkdtemp(join(temporary, "overseer-desktop-eval-"));
     trace = join(traceDirectory, "trace.jsonl");
@@ -650,6 +667,8 @@ async function main() {
 
     if (selected.live) {
       phase = "launch";
+      // The checks above block, so the timer may not have run.
+      alert.look();
       stop.check();
       spending = budget({ trace, ledger: database }, selected.limits, selected.arm);
       await writeFile(keyFile, terra ? keys.openai : keys.fireworks, { mode: 0o600, flag: "wx" });
@@ -928,6 +947,7 @@ async function main() {
 
   // Every step from here has its own limit, and a stop has one for them all.
   clearTimeout(wall);
+  alert.end();
 
   const collect = async (what: string, work: () => Promise<void> | void) => {
     try {
@@ -1052,6 +1072,7 @@ async function main() {
         joinedAtMs,
         audio: heardAudio(report),
         stopFileUntouched: stopFileUntouched(),
+        shutdownAtMs: stop.reason === "system-alert" ? stop.at : undefined,
       });
     });
   }
@@ -1066,7 +1087,9 @@ async function main() {
       report.skyCuaServiceExited = true;
     });
   }
-  if (stop.reason) failure ??= new Error(`The run was stopped: ${stop.reason}`);
+  // Sky Box may report an alert a little after it appeared. Nothing is left to cut short by now.
+  alert.look();
+  if (stop.reason) failure ??= new Error(stopMessage(stop.reason));
   if (partial && !clientSaved) report.recordingPartial = "recording-partial.wav";
   writeReport(true);
   if (clientSaved) partial?.remove();

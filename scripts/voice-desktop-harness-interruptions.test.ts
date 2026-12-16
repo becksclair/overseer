@@ -197,6 +197,19 @@ describe("judging the correction and Stop", () => {
       });
   });
 
+  test("a cancellation by the driver's own shutdown is no credit to the caller", () => {
+    const cut = (shutdownAtMs: number) => interruptions({ ...good(), shutdownAtMs });
+    // Between the hold and the app's answer.
+    const { correction, stop } = cut(T0 + 54_050);
+    expect(correction.passed).toBeTrue();
+    expect(stop).toMatchObject({
+      passed: false,
+      cutOff: false,
+      reason: "the app did not confirm that the work was cancelled",
+    });
+    expect(cut(T0 + 60_000)).toEqual(interruptions(good()));
+  });
+
   test("nothing may be sent after Stop, by any later request", () => {
     const { stop } = changed((call) => {
       const other = of("other");

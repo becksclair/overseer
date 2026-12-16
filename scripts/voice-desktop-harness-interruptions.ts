@@ -157,6 +157,8 @@ type Call = {
   audio: HeardAudio | undefined;
   /** What `stopFileWatch` said at the end. */
   stopFileUntouched: boolean;
+  /** When the driver itself began to shut the work down. A cancellation from then on is its own. */
+  shutdownAtMs?: number;
 };
 
 /** The correction and the Stop, each on its own evidence. Neither stands in for the other. */
@@ -245,9 +247,14 @@ function judge(call: Call, asked: string, said: string): Interruption {
     ({ kind, status, atMs }) =>
       kind === "decision" && status === "start" && atMs < (hold?.atMs ?? 0),
   );
+  const shutdownMs = (call.shutdownAtMs ?? Infinity) - audio.startedAtMs;
   const confirmed = own.some(
     ({ kind, status, atMs }) =>
-      kind === "cancellation" && status === "cancelled" && hold !== undefined && atMs >= hold.atMs,
+      kind === "cancellation" &&
+      status === "cancelled" &&
+      hold !== undefined &&
+      atMs >= hold.atMs &&
+      atMs < shutdownMs,
   );
   // After Stop nothing may be sent at all. After a correction the new request goes on.
   const inputAfter = acted.some(

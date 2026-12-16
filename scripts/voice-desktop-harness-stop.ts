@@ -2,7 +2,8 @@
  * How a packaged desktop voice run (voice-desktop-harness.ts) ends, on time or early: what it may
  * spend, one stop with a deadline, and closing both provider sessions with proof that they closed.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { join, sep } from "node:path";
 import { partnerWork, type PartnerLineReceipt } from "./desktop-partner-cues.ts";
 import {
   ledgerSpend,
@@ -164,7 +165,64 @@ export type StopReason =
   | "request-limit"
   | "cost-limit"
   | "usage-unreadable"
+  | "system-alert"
   | "error";
+
+export const stopMessage = (reason: StopReason) =>
+  `The run was stopped: ${reason}${
+    reason === "system-alert"
+      ? " (infrastructure: Sky Box saw a system alert in this guest run; clear it and repeat the off-camera preflight)"
+      : ""
+  }`;
+
+/** Where Sky Box stages each run in the guest, in a folder named by the run's ID. */
+const GUEST_RUNS = "/Users/admin/sky-box";
+
+/**
+ * Says whether Sky Box has seen a system alert in this run. While it records, it leaves an empty
+ * file in the run's folder, and clears it in its own off-camera preflight. This only looks for the
+ * name: it never reads or removes the file.
+ *
+ * The ID is set by hand when the harness is started by hand, and a wrong one would watch a folder
+ * where no alert ever shows. So the harness must be started from inside the folder the ID names.
+ */
+export function systemAlert(
+  env: Record<string, string | undefined>,
+  cwd: string,
+  root = GUEST_RUNS,
+): () => boolean {
+  const id = env.SKY_BOX_RUN_ID ?? "";
+  if (!/^[0-9a-f]{32}$/u.test(id))
+    throw new Error("SKY_BOX_RUN_ID is not a Sky Box run ID (32 lowercase hex digits)");
+  const run = join(root, id);
+  if (attempt(() => realpathSync(run)) !== run || !`${cwd}${sep}`.startsWith(`${run}${sep}`))
+    throw new Error("Start the harness from inside this run's own folder in the Sky Box guest");
+  const marker = join(run, ".sky-box-system-alert");
+  return () => attempt(() => lstatSync(marker)) !== undefined;
+}
+
+/**
+ * Stops the run when the alert shows. `look` also notes it in a run that is already stopping, whose
+ * first reason stays.
+ */
+export function watchAlert(present: () => boolean, stop: Pick<Stop, "request">, everyMs = 250) {
+  let seenAt: number | null = null;
+  const look = () => {
+    if (seenAt !== null || !present()) return;
+    seenAt = Date.now();
+    stop.request("system-alert");
+  };
+  const timer = setInterval(look, everyMs);
+  return {
+    look,
+    end: () => clearInterval(timer),
+    /** When this driver first saw it, which can be after it appeared. */
+    get seenAt() {
+      return seenAt;
+    },
+  };
+}
+
 type Step = { name: string; result: "ok" | "failed" | "timed-out" | "skipped"; ms: number };
 
 /**
@@ -180,7 +238,7 @@ export function stopControl(onDeadline: () => void, deadlineMs = STOP_MS) {
   let first: { reason: StopReason; at: number } | undefined;
   let signals = 0;
   const check = () => {
-    if (first) throw new Error(`The run was stopped: ${first.reason}`);
+    if (first) throw new Error(stopMessage(first.reason));
   };
   return {
     steps,
@@ -201,7 +259,7 @@ export function stopControl(onDeadline: () => void, deadlineMs = STOP_MS) {
       if (first) return;
       first = { reason, at: Date.now() };
       setTimeout(onDeadline, deadlineMs);
-      stopped.reject(new Error(`The run was stopped: ${reason}`));
+      stopped.reject(new Error(stopMessage(reason)));
     },
     /** Runs one step for at most `ms`. It never throws, so the steps after it always run. */
     async step(name: string, ms: number, work: () => Promise<unknown>): Promise<Step["result"]> {

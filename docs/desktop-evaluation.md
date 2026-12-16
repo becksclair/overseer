@@ -110,6 +110,16 @@ and save its audio. Allow 75 seconds before forcing either process to exit.
 Exit 3 means the run stopped early and saved the report and client recording.
 If only `recording-partial.wav` survives, use it for listening, never timing.
 
+Start the harness from inside `/Users/admin/sky-box/<SKY_BOX_RUN_ID>`, with
+`SKY_BOX=1` and that run ID set. The adapter sets them only for commands it
+launches itself. While Sky Box records, it leaves `.sky-box-system-alert` in
+that folder if it sees a system alert. The harness then ends the conversation,
+turns Computer Use off and closes the run as it does on SIGTERM. `report.stop`
+has the reason `system-alert` and the kind `infrastructure`. Score neither Kate
+nor the caller's Stop from that take. A dry run reports the same blocker. Clear
+the alert and repeat Sky Box's off-camera preflight. Never delete the file by
+hand. `systemAlertSeenAt` also records an alert seen after another stop had begun.
+
 Measure voice usage on each session separately. Count cumulative voice seconds
 once and sum per-inference Brain usage. Keep missing close receipts unconfirmed.
 Only the provider's own `session.closed` confirms a close. `closedOn` says whether
