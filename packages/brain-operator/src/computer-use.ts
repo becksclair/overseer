@@ -405,7 +405,9 @@ function displayName(
     // runs, service tokens and unstructured long labels out of the projection.
     if (
       !file ||
-      !/^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+$/u.test(chunk) ||
+      !/^(?:[A-Z]?[a-z]+|[A-Z]{2,6})(?:[-_](?:[A-Z]?[a-z]+\d{0,4}|[A-Z]{2,6}|\d{1,4}))+$/u.test(
+        chunk,
+      ) ||
       /[a-z]{24}/iu.test(chunk) ||
       isOpaqueBlob(chunk)
     )
@@ -1423,7 +1425,7 @@ class StepHistory {
   // the exact Save field value even if a web form previously echoed its stem.
   // An unrelated later private edit masks colliding names again.
   readonly privateEdits = new Set<string>();
-  readonly #entered = new Map<string, Set<string>>();
+  readonly #entered = new Map<string, { full: string; stem?: string }>();
   readonly #listings = new Map<FileStep, string>();
   #lastCapturedApp?: string;
 
@@ -1438,8 +1440,10 @@ class StepHistory {
     if (typeof value !== "string") return;
     const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
     const { effect, proofKind } = reportedEffect(name, data);
-    const masked = new Set<string>();
-    maskEdit(masked, value);
+    const full = editDigest(value);
+    const stem = fileSuffix.test(value)
+      ? editDigest(value.slice(0, value.lastIndexOf(".")))
+      : undefined;
     if (
       this.canPair &&
       effect === "verified" &&
@@ -1448,14 +1452,17 @@ class StepHistory {
         (name === "desktop_set_value" && proofKind === "value")) &&
       displayName(value, ids, this.privateEdits, { verified: true })
     ) {
-      this.#entered.set(digest(value), masked);
+      this.#entered.set(digest(value), { full, stem });
       return value;
     }
-    for (const token of masked) {
-      this.privateEdits.add(token);
-      for (const [labelKey, keys] of this.#entered)
-        if (keys.has(token)) this.#entered.delete(labelKey);
-    }
+    this.privateEdits.add(full);
+    if (stem) this.privateEdits.add(stem);
+    if (effect === "refused" || effect === "skipped") return;
+    // Drop a full name or a stem that could now echo a private edit. Distinct
+    // complete filenames can share a stem without replacing each other.
+    for (const [labelKey, keys] of this.#entered)
+      if (keys.full === full || keys.stem === full || keys.full === stem)
+        this.#entered.delete(labelKey);
   }
 
   updateListings(frames: Frame[], ids: Set<string>, request?: string) {
@@ -1529,7 +1536,7 @@ class StepHistory {
           )
             return [];
           const name = displayName(entry.name, ids, this.privateEdits, {
-            verified: exact,
+            verified: true,
             request,
           });
           if (!name) return [];
@@ -1904,7 +1911,11 @@ class StepHistory {
       if (!fileLabel(clean.fileName, receipt)) delete clean.fileName;
       if (!fileLabel(clean.enteredSaveName)) delete clean.enteredSaveName;
       if (step.listedFiles) {
-        const names = step.listedFiles.filter((value) => fileLabel(value));
+        // updateListings only associated unambiguous or requested names with
+        // the proven stem. Recheck that the proof still applies after edits.
+        const names = step.listedFiles.filter((value) =>
+          fileLabel(value, this.#entered.has(digest(value.slice(0, value.lastIndexOf("."))))),
+        );
         clean.listedFiles = names.length ? names : undefined;
       }
       if (step.requestedFiles) {
@@ -1986,6 +1997,9 @@ class StepHistory {
               .filter(
                 (step) =>
                   step.enteredSaveName ||
+                  ("entryType" in step && step.fileName) ||
+                  (step.effect === "unknown" &&
+                    (step.input === "rename_file" || step.input === "move_file")) ||
                   ("entryCount" in step &&
                     (step.checkedFileName || step.requestedFiles || step.listedFiles)) ||
                   ("proofKind" in step && fileChange(step.proofKind)),
@@ -2388,20 +2402,29 @@ export class ObservationRun {
       if (signal.aborted || !this.current() || completionsAmbientSettings().length)
         throw unavailable();
 
+      const request = currentRequest(ctx);
+      const possibleFileNames = this.#names.includes("desktop_list_folder")
+        ? dictatedReadings(request, this.#ids)
+        : [];
+      // Interpret dictation only for matching safe file labels. The literal
+      // request, tool arguments, UI masking and permission checks never change.
+      const fileLabels = possibleFileNames.length
+        ? [request, ...possibleFileNames].join("\n")
+        : request;
       if (desktop && !correction) {
         for (const frame of frames) {
           const file = fileResult(
             frame,
             this.#ids,
             this.#edits,
-            currentRequest(ctx),
+            fileLabels,
             this.#steps?.privateEdits,
           );
           if (!file) continue;
           frame.fileStep = { ...file.step, captured: false };
           frame.read = file.evidence;
         }
-        this.#steps?.updateListings(frames, this.#ids, currentRequest(ctx));
+        this.#steps?.updateListings(frames, this.#ids, fileLabels);
         // Re-scrub earlier history before this response is sent. A listing
         // in the same proposal cannot confirm a later edit.
         for (const frame of frames)
@@ -2465,7 +2488,7 @@ export class ObservationRun {
                 !correction && this.#steps.canPair
                   ? this.#lookups?.listedFile(frames, this.#ids, this.#edits)
                   : undefined,
-                currentRequest(ctx),
+                fileLabels,
               );
               latest.content += history;
               suffix = history;
@@ -2509,7 +2532,6 @@ export class ObservationRun {
             // Last in line for space, after evidence, corrections and other guidance.
             // It joins the host text before the owner's words, which stay unchanged.
             if (dictatedName && boundary !== undefined) {
-              const possibleFileNames = dictatedReadings(currentRequest(ctx), this.#ids);
               const readings = possibleFileNames.length
                 ? dictatedReadingsNote + this.fence({ possibleFileNames })
                 : "";

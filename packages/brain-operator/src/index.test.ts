@@ -6282,6 +6282,88 @@ describe("Fireworks foreground Brain", () => {
   const east = { ...singleChart, entries: [{ ...fileEntry, name: "East.png" }] };
   const skippedEdit = { kind: "refused", code: "StaleObservation" };
 
+  test("desktop keeps a private filename out of a later listing even when a native stem matched earlier", async () => {
+    const { final } = await laterFileHistory(
+      [
+        [enterName("Moon"), typedSave],
+        [enterName("moon.png"), typed("changed")],
+        [subfolder, { ...singleChart, entries: [{ ...fileEntry, name: "Moon.png" }] }],
+        [preview, capturedApp("Studio", "Moon.png")],
+      ],
+      "Save the picture in Output.",
+    );
+    expect(final).not.toMatch(/moon|enteredSaveName|listedFiles/iu);
+  });
+
+  test.each(["changed", "refused"])(
+    "desktop keeps a verified dictated sibling through %s work on another extension",
+    async (status) => {
+      const name = "signal-flow.excalidraw";
+      const png = "signal-flow.png";
+      const { final } = await laterFileHistory(
+        [
+          [enterName(name), typedSave],
+          [subfolder, { ...singleChart, entries: [{ ...fileEntry, name }] }],
+          [enterName(png), status === "refused" ? skippedEdit : typed("changed")],
+          [preview, capturedApp("Studio", name)],
+        ],
+        "Save as signal dash flow dot Excalidraw and export as signal dash flow dot PNG in Output.",
+      );
+      expect(final).toContain('"enteredSaveName":"signal-flow.excalidraw"');
+      expect(final).toContain('"listedFiles":["signal-flow.excalidraw"]');
+      expect(final).not.toContain('"enteredSaveName":"signal-flow.png"');
+      expect(final).not.toMatch(/windowTitle|firstWindowTitle/u);
+    },
+  );
+
+  test("desktop keeps explicit dictated locations after an ordinary form, without crediting its input", async () => {
+    const { final } = await laterFileHistory(
+      [
+        [enterName("signal-flow"), typed("changed")],
+        [
+          subfolder,
+          {
+            ...singleChart,
+            entries: ["signal-flow.excalidraw", "signal-flow.png", "unasked.png"].map(
+              (name, i) => ({ type: "file", name, handle: "private-signal" + i }),
+            ),
+          },
+        ],
+      ],
+      "Save as signal dash flow dot Excalidraw and export as signal dash flow dot PNG in Output.",
+    );
+    expect(final).toContain('"requestedFiles":["signal-flow.excalidraw","signal-flow.png"]');
+    expect(final).not.toMatch(/unasked|enteredSaveName|listedFiles/u);
+  });
+
+  test.each(["signal-dash-flow", "signal-dash-flow.excalidraw"])(
+    "desktop keeps the proven actual spelling %s through a refused repeat",
+    async (typedName) => {
+      const actual = "signal-dash-flow.excalidraw";
+      const { final } = await laterFileHistory(
+        [
+          [enterName("signal-dash-flow"), typed("changed")],
+          [enterName(typedName), typedSave],
+          [subfolder, { ...singleChart, entries: [{ ...fileEntry, name: actual }] }],
+          [enterName(typedName), skippedEdit],
+        ],
+        "Save as signal dash flow dot Excalidraw in Output.",
+      );
+      expect(final).toContain('"enteredSaveName":"' + typedName + '"');
+      expect(final).toContain('"listedFiles":["' + actual + '"]');
+    },
+  );
+
+  test.each([
+    "architecture-overview-diagram-v2.png",
+    "API-gateway-overview-diagram.png",
+    "budget-forecast-2026-12-16.pdf",
+  ])("desktop keeps a descriptive file name like %s across edits", async (name) => {
+    const history = await fileContext([name], [name], "Save " + name + " in Output.");
+    expect(history).toContain('"enteredSaveName":"' + name + '"');
+    expect(history).toContain('"listedFiles":["' + name + '"]');
+  });
+
   test("desktop file tracking keeps file evidence through retries and searches, never the UI echoes", async () => {
     const { final } = await laterFileHistory([
       [enterName("East.png"), skippedEdit],
@@ -6405,6 +6487,30 @@ describe("Fireworks foreground Brain", () => {
       expect(history).toContain('"enteredSaveName":"East.png"');
       expect(history).toContain('"enteredSaveName":"West.png"');
       expect(history).toContain('"listedFiles":["East.png"]');
+    }
+  });
+
+  test("desktop file tracking keeps checked metadata beside uncertain changes under pressure", async () => {
+    const filler: [Proposal, unknown][] = Array.from({ length: 40 }, (_, i) => [
+      enterName("item" + i),
+      typed("verified"),
+    ]);
+    const { previous, final } = await laterFileHistory(
+      [
+        [fileStat, metadata],
+        [
+          fileRename,
+          { kind: "action", action: "desktop_rename_file", completed: true, effect: "unknown" },
+        ],
+        ...filler,
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000) }],
+      ],
+      "Check Report.pdf in Output and rename the draft.",
+    );
+    expect(previous()).toContain("omittedStepCount");
+    for (const history of [previous(), final]) {
+      expect(history).toContain('"fileName":"Report.pdf"');
+      expect(history).toMatch(/"input":"rename_file",\s*"effect":"unknown"/u);
     }
   });
 
@@ -8271,6 +8377,8 @@ describe("Fireworks foreground Brain", () => {
     "Save it exactly as budget dash draft dot PNG.",
     "Save it as budget dash draft dot PNG, no, make that an underscore.",
     "Save it as budget dash draft dot PNG. Actually, call it Plan.",
+    "Save it as budget dash draft dot PNG. Wait, make it budget dash final dot PNG.",
+    "Save it as budget dash draft dot PNG. Make it budget dash final dot PNG.",
     "Do not save it as budget dash draft dot PNG.",
   ])("dictated file names are not guessed from %s", (request) => {
     expect(dictatedFileNames(request)).toEqual([]);

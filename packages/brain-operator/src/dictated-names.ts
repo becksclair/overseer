@@ -28,7 +28,7 @@ const spelling =
 const aboutWords = /\b(?:word|words)\b/u;
 
 const correction =
-  /\b(?:actually|scratch that|strike that|change that|make that|i mean|i meant|correction|rather|instead|sorry)\b|(?:^|[.,;!?])\s*no(?:[,.!]|\s+(?:wait|not|make|it|i)\b)/giu;
+  /\b(?:actually|scratch that|strike that|change that|make (?:it|that)|wait|i mean|i meant|correction|rather|instead|sorry)\b|(?:^|[.,;!?])\s*no(?:[,.!]|\s+(?:wait|not|make|it|i)\b)/giu;
 const excluded = /\b(?:not|never|without|avoid|exactly|dont)\b|n['’]t\b/iu;
 
 // Only words that introduce a name fix where it starts. An earlier "as" or "to"
