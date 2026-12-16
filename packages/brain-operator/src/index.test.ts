@@ -6405,6 +6405,147 @@ describe("Fireworks foreground Brain", () => {
   const east = { ...singleChart, entries: [{ ...fileEntry, name: "East.png" }] };
   const skippedEdit = { kind: "refused", code: "StaleObservation" };
 
+  test.each([
+    ["save", "changed", true, true],
+    ["open", "changed", true, true],
+    ["save", "unknown", true, false],
+    ["save", "changed", false, false],
+    ["private-button", "changed", true, false],
+  ] as const)(
+    "desktop remembers panel submission separately from the outcome (%s %s %s)",
+    async (panel, effect, completed, visible) => {
+      const click: Proposal = [
+        "private-confirm",
+        "desktop_click",
+        '{"observation":"private-observation","element":"42"}',
+      ];
+      const result = {
+        kind: "action",
+        action: "desktop_click",
+        effect,
+        completed,
+        filePanelSubmitted: panel,
+      };
+      const h = await jointEvidence([[click], [list("apps")]], [result, windows("Viewer")]);
+      const field = operatorModelSelectionSchema.shape.instanceId;
+      h.tools.tools = [
+        ...h.tools.tools,
+        {
+          name: click[1],
+          description: "Click",
+          inputSchema: operatorModelSelectionSchema
+            .pick({})
+            .strict()
+            .extend({ observation: field, element: field }),
+          validateRawArguments: true,
+        },
+      ];
+      const trace = await h.run();
+      expect(trace.at(-1)?.kind).toBe("completed");
+      const history = JSON.parse(h.wire[2]!).findLast(
+        (m: { role: string }) => m.role === "tool",
+      ).content;
+      expect(history.includes('"filePanelSubmitted":"' + panel + '"')).toBe(visible);
+      expect(history).not.toMatch(/verifiedInputs|proofKind|private-/u);
+      if (visible) {
+        const notice = JSON.parse(h.wire[1]!).at(-1).content;
+        expect(notice).toContain(
+          panel === "save" ? "Check the requested destination" : "Check the loaded document",
+        );
+        expect(notice).not.toMatch(/private-|42/u);
+      }
+      expect(JSON.stringify([trace, h.transcripts.commits])).not.toContain("filePanelSubmitted");
+    },
+  );
+
+  test("desktop compares a new output with the earlier complete folder and keeps the distinction on recheck", async () => {
+    const root = { ...east.root, name: "Studio" };
+    const child: Proposal = ["private-child", fileList[1], '{"child":"Output"}'];
+    const before = { ...singleChart, root };
+    const after = {
+      ...before,
+      entries: [...before.entries, { ...fileEntry, handle: "private-png", name: "East.png" }],
+    };
+    const h = await jointEvidence(
+      [[child], [enterName("East.png")], [subfolder], [subfolder], [list("apps")]],
+      [before, typedSave, after, after, windows("Other")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save East.png in Output inside Studio." },
+      { tools: h.tools },
+    );
+    const trace = await untilTerminal(events);
+    expect(trace.at(-1)?.kind).toBe("completed");
+    const messages = JSON.parse(h.wire.at(-1)!);
+    const history = messages.findLast((m: { role: string }) => m.role === "tool").content;
+    expect(history).toContain('"directChildOf":"Studio"');
+    expect(history).toContain('"listedFiles":["East.png"]');
+    expect(history).toContain('"newlyListedFiles":["East.png"]');
+    expect(history).not.toMatch(/Chart.png|private-|filePanelSubmitted/u);
+    for (const index of [3, 4, 5]) {
+      const notice = JSON.parse(h.wire[index]!).at(-1).content;
+      expect(notice).toContain("absent from an earlier complete listing");
+      expect(notice).toContain("answer now");
+      expect(notice).not.toMatch(/East|Studio|Chart|private-/u);
+    }
+    await runOnce(h.operator, "unrelated");
+    expect(JSON.stringify([trace, h.transcripts.commits, h.wire.at(-1)])).not.toMatch(
+      /newlyListedFiles|directChildOf|enteredSaveName/u,
+    );
+  });
+
+  test.each([
+    ["pre-existing", east],
+    ["prior name variant", { ...east, entries: [{ ...fileEntry, name: "EAST.png" }] }],
+    ["omitted", { ...singleChart, omittedCount: 1 }],
+    ["partial", { ...singleChart, complete: false }],
+    ["cursor", { ...singleChart, cursor: "private-cursor" }],
+    ["different root", { ...singleChart, root: { ...singleChart.root, handle: "private-other" } }],
+  ] as const)("desktop doesn't infer an appearance from a %s listing", async (_, before) => {
+    const { final } = await laterFileHistory([
+      [subfolder, before],
+      [enterName("East.png"), typedSave],
+      [subfolder, east],
+    ]);
+    expect(final).toContain('"listedFiles":["East.png"]');
+    expect(final).not.toMatch(/newlyListedFiles|directChildOf/u);
+  });
+
+  test("desktop retires a changed or removed output without losing unrelated facts", async () => {
+    const replaced = { ...east, entries: [{ ...east.entries[0]!, handle: "private-replacement" }] };
+    const { final, previous } = await laterFileHistory([
+      [subfolder, { ...east, entries: [] }],
+      [enterName("East.png"), typedSave],
+      [subfolder, east],
+      [list("first"), windows("Other")],
+      [subfolder, replaced],
+      [list("next"), windows("Window")],
+      [subfolder, singleChart],
+    ]);
+    expect(previous(4)).toContain('"newlyListedFiles":["East.png"]');
+    expect(previous(6)).toContain('"listedFiles":["East.png"]');
+    expect(previous(6)).not.toContain("newlyListedFiles");
+    expect(final).not.toMatch(/listedFiles|newlyListedFiles/u);
+  });
+
+  test("desktop masks an unrelated private form value even after a new output is listed", async () => {
+    const moon = { ...east, entries: [{ ...fileEntry, name: "Moon.png" }] };
+    const { final, previous } = await laterFileHistory(
+      [
+        [subfolder, { ...east, entries: [] }],
+        [enterName("Moon.png"), typedSave],
+        [subfolder, moon],
+        [list("first"), windows("Other")],
+        [enterName("Moon"), typed("changed")],
+        [preview, capturedApp("Studio", "Moon.png")],
+      ],
+      "Export this drawing in Output.",
+    );
+    expect(previous(4)).toContain('"newlyListedFiles":["Moon.png"]');
+    expect(final).not.toMatch(/Moon|newlyListedFiles|enteredSaveName|listedFiles/u);
+  });
+
   test("desktop keeps a private filename out of a later listing even when a native stem matched earlier", async () => {
     const { final } = await laterFileHistory(
       [
@@ -6983,6 +7124,9 @@ describe("Fireworks foreground Brain", () => {
     "listedFiles",
     "enteredSaveName",
     "lastCapturedApp",
+    "filePanelSubmitted",
+    "directChildOf",
+    "newlyListedFiles",
   ])("desktop file progress keeps %s out of speech", async (label) => {
     const h = await fileSetup([], [singleChart]);
     h.fixture.inspect(() => {

@@ -322,6 +322,21 @@ function refusalEffect(code: unknown) {
   return code === "PriorStepIncomplete" ? "skipped" : "refused";
 }
 
+// A submitted file sheet identifies the input, never its filesystem outcome.
+function submittedPanel(name: string, data: unknown) {
+  if ((name !== "desktop_click" && name !== "desktop_element") || !data || typeof data !== "object")
+    return;
+  const { kind, action, completed, effect, filePanelSubmitted } = data as Record<string, unknown>;
+  if (
+    kind === "action" &&
+    action === name &&
+    completed === true &&
+    effect === "changed" &&
+    (filePanelSubmitted === "save" || filePanelSubmitted === "open")
+  )
+    return filePanelSubmitted;
+}
+
 function reportedEffect(name: string, data: unknown) {
   if (!data || typeof data !== "object") return { effect: "unknown" };
   const { kind, code, action, completed, effect, proof } = data as Record<string, unknown>;
@@ -436,6 +451,9 @@ function displayName(
 
 type FileStep = {
   listedFiles?: string[];
+  /** Exact entered names newly seen between complete reads of the same folder. */
+  newlyListedFiles?: string[];
+  directChildOf?: string;
   requestedFiles?: string[];
   checkedFileName?: string;
   input: string;
@@ -528,6 +546,10 @@ function fileResult(
           : undefined,
       omitted: typeof omitted === "boolean" ? omitted : undefined,
     };
+    if (args.child !== undefined && step.folderName && request) {
+      const parent = displayName((row.root as { name?: unknown }).name, ids, edits, { request });
+      if (parent && namesLabel(request, parent)) step.directChildOf = parent;
+    }
     // A named folder's sole file answers a location question even when the
     // owner didn't know its name. Otherwise retain only explicitly named files.
     if (request) {
@@ -812,6 +834,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
     captured: boolean;
     control?: string;
     enteredSaveName?: string;
+    filePanelSubmitted?: "save" | "open";
   };
 type VerifiedInput = {
   input: string;
@@ -1448,7 +1471,15 @@ class StepHistory {
   // An unrelated later private edit masks colliding names again.
   readonly privateEdits = new Set<string>();
   readonly #entered = new Map<string, { full: string; stem?: string }>();
-  readonly #listings = new Map<FileStep, string>();
+  // Compare exact local identities between complete reads. Never put an
+  // inventory of unrelated names or a reusable handle in the history.
+  readonly #listings = new Map<
+    FileStep,
+    {
+      folder: string;
+      inventory?: { root: string; names: Set<string>; additions: Set<string> };
+    }
+  >();
   #lastCapturedApp?: string;
 
   recordEdit({ original, data }: Frame, ids: Set<string>) {
@@ -1493,6 +1524,7 @@ class StepHistory {
     // file change supersedes the older location check, never the caller's words.
     const retire = (step: FileStep) => {
       delete step.listedFiles;
+      delete step.newlyListedFiles;
       delete step.checkedFileName;
       delete step.requestedFiles;
       this.#listings.delete(step);
@@ -1505,7 +1537,7 @@ class StepHistory {
         // A rename without a destination stays in its own folder. A move
         // can also invalidate the old location, including a replaced handle.
         const relocated = original.arguments.folder !== undefined;
-        for (const [prior, key] of this.#listings) {
+        for (const [prior, { folder: key }] of this.#listings) {
           if (
             key === destination ||
             (fileStep.folderName && prior.folderName === fileStep.folderName) ||
@@ -1527,18 +1559,39 @@ class StepHistory {
         continue;
       const key = digest(row.folder);
       if (!completeFolder(fileStep, row)) {
-        if (fileStep.requestedFiles) this.#listings.set(fileStep, key);
+        if (fileStep.requestedFiles) this.#listings.set(fileStep, { folder: key });
         continue;
       }
+      const root = (row.root as { handle?: unknown } | undefined)?.handle;
+      const inventory =
+        typeof root === "string" && root && this.canPair
+          ? {
+              root: digest(root),
+              names: new Set(row.entries.map((entry) => editDigest(entry.name))),
+              additions: new Set<string>(),
+            }
+          : undefined;
+      let earlier: typeof inventory;
       // A fresh lookup of an exact root child can resolve a replacement.
-      for (const [step, previous] of this.#listings)
+      for (const [step, previous] of this.#listings) {
         if (
-          previous === key ||
+          inventory &&
+          previous.folder === key &&
+          previous.inventory?.root === inventory.root &&
+          !frames.some((frame) => frame.fileStep === step)
+        ) {
+          earlier = previous.inventory;
+          if (step.folderName === fileStep.folderName)
+            fileStep.directChildOf ??= step.directChildOf;
+        }
+        if (
+          previous.folder === key ||
           (original.arguments.child !== undefined &&
             fileStep.folderName &&
             step.folderName === fileStep.folderName)
         )
           retire(step);
+      }
       if (this.#entered.size) {
         const files = row.entries.filter(
           (entry) => entry.type === "file" && fileSuffix.test(entry.name),
@@ -1562,6 +1615,13 @@ class StepHistory {
             request,
           });
           if (!name) return [];
+          if (earlier && inventory && typeof entry.handle === "string" && entry.handle) {
+            const identity = digest([name, entry.handle]);
+            if (!earlier.names.has(editDigest(name)) || earlier.additions.has(identity)) {
+              inventory.additions.add(identity);
+              (fileStep.newlyListedFiles ??= []).push(name);
+            }
+          }
           return [name];
         });
         if (names.length) {
@@ -1574,15 +1634,19 @@ class StepHistory {
           }
         }
       }
-      if (fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
-        this.#listings.set(fileStep, key);
+      if (inventory || fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
+        this.#listings.set(fileStep, { folder: key, inventory });
     }
   }
 
-  hasListedInput(frames: Frame[], history: string) {
-    return (
-      history.includes('"listedFiles":[') || frames.some(({ fileStep }) => fileStep?.listedFiles)
-    );
+  listedInput(frames: Frame[], history: string) {
+    if (
+      history.includes('"newlyListedFiles":[') ||
+      frames.some(({ fileStep }) => fileStep?.newlyListedFiles)
+    )
+      return "new";
+    if (history.includes('"listedFiles":[') || frames.some(({ fileStep }) => fileStep?.listedFiles))
+      return "present";
   }
 
   #firstWindowTitle?: string;
@@ -1624,7 +1688,7 @@ class StepHistory {
   guidance(
     frames: Frame[],
     onlyReads: boolean,
-    inputListed: boolean,
+    inputListed: "new" | "present" | undefined,
     previousApp: boolean,
     lookups: LookupHistory | undefined,
     matched: "visible" | "listed" | undefined,
@@ -1724,8 +1788,23 @@ class StepHistory {
           (matched === "visible" ? matchedListingNote : ""),
       );
     const filing = inputListed
-      ? "Compare the requested filenames and destination with the Save fields and actual listings. If an output is already there under the right name and you have no reason to replace it, do not save it again. For another format, use its own export control. Correct only actual mismatches. A listing proves presence, not creation, contents or reopening. "
+      ? (inputListed === "new"
+          ? "A listed name was absent from an earlier complete listing of this folder. "
+          : "") +
+        "Compare each requested name and destination with what was actually listed. Report exact matches as present. If an output is there and no replacement is needed, do not save it again. For another format, use its own export control. A listing proves presence, not creation, contents or reopening. "
       : "";
+    if (!failure && frames.length === 1) {
+      const { original, data } = frames[0]!;
+      const panel = submittedPanel(original.name, data);
+      if (panel === "save")
+        return notice(
+          "Save was submitted. Check the requested destination for the exact output once. A dismissed panel alone proves no save. Do not submit the same file again to check.",
+        );
+      if (panel === "open")
+        return notice(
+          "Open was submitted. Check the loaded document against the selection and the request. If the view answers the question, answer now with [observed]. Inventory checks cannot tell you what opened.",
+        );
+    }
     // Dialog labels are untrusted. A visible role can only suggest where to
     // work. It cannot identify a Save, confirm the destination or authorize it.
     if (
@@ -1736,12 +1815,12 @@ class StepHistory {
     )
       return notice(
         filing +
-          "If this is the needed file picker, navigate inside the dialog. Listing folders or windows cannot change its location. Use its controls or Go to Folder for a known destination. Keep matching fields. Check the name and folder before confirming once. A field change alone does not save or open a file. Never approve an unrequested replacement or permission.",
+          "If this is the needed file picker, stay inside the dialog. Do not cancel to check the destination. Check uncertain parent folders in the location menu or use Go to Folder for a known location. A separate folder listing cannot change the picker. Keep matching fields. Once the name and location match, confirm once. A field change alone does not save or open a file. Never approve an unrequested replacement or permission.",
       );
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
         filing +
-          "Continue unfinished work in the owning app, answer if complete or report the blocker." +
+          "If that covers the request, answer now with [observed]. Further listings or metadata cannot establish authorship. Otherwise do only the missing work or report the specific blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
     const checkedLocation = lookups?.checkedLocation();
@@ -1961,6 +2040,8 @@ class StepHistory {
         control?: string;
         enteredSaveName?: string;
         listedFiles?: string[];
+        newlyListedFiles?: string[];
+        directChildOf?: string;
         requestedFiles?: string[];
         checkedFileName?: string;
         fileName?: string;
@@ -1982,6 +2063,8 @@ class StepHistory {
           fileLabel(value, this.#entered.has(digest(value.slice(0, value.lastIndexOf("."))))),
         );
         clean.listedFiles = names.length ? names : undefined;
+        const fresh = step.newlyListedFiles?.filter((name) => names.includes(name));
+        clean.newlyListedFiles = fresh?.length ? fresh : undefined;
       }
       if (step.requestedFiles) {
         const names = step.requestedFiles.filter((value) => fileLabel(value));
@@ -1989,6 +2072,8 @@ class StepHistory {
       }
       if (!displayName(clean.folderName, ids, edits, { request, verified: receipt }))
         delete clean.folderName;
+      if (!clean.folderName || !displayName(clean.directChildOf, ids, edits, { request }))
+        delete clean.directChildOf;
       if (!clean.folderName || !fileLabel(clean.checkedFileName)) delete clean.checkedFileName;
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
@@ -2059,6 +2144,7 @@ class StepHistory {
               .filter(
                 (step) =>
                   step.enteredSaveName ||
+                  step.filePanelSubmitted ||
                   ("entryType" in step && step.fileName) ||
                   (step.effect === "unknown" &&
                     (step.input === "rename_file" || step.input === "move_file")) ||
@@ -2383,6 +2469,7 @@ export class ObservationRun {
       {
         ...attempt,
         enteredSaveName: frame.enteredSaveName,
+        filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
         control: frame.control,
         captured: !!frame.image,
         ...view,
@@ -2562,7 +2649,7 @@ export class ObservationRun {
                 const check = this.#steps.guidance(
                   frames,
                   !this.#attempted.size,
-                  this.#steps.hasListedInput(frames, history),
+                  this.#steps.listedInput(frames, history),
                   history.includes('"lastCapturedApp":'),
                   this.#lookups,
                   hasMatch
@@ -2969,7 +3056,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
