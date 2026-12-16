@@ -6263,6 +6263,150 @@ describe("Fireworks foreground Brain", () => {
     return history as string;
   }
 
+  async function laterFileHistory(steps: [Proposal, unknown][], text = "Save East.png in Output.") {
+    const h = await jointEvidence(
+      [...steps.map(([call]) => [call]), [list("apps")]],
+      [...steps.map(([, result]) => result), windows("Other")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const history = (slot: number): string =>
+      JSON.parse(h.wire.at(slot)!).findLast((m: { role: string }) => m.role === "tool").content;
+    const final = history(-1);
+    expect(final).not.toMatch(/private-|image_url/u);
+    return { final, previous: (index = -2) => history(index) };
+  }
+
+  const east = { ...singleChart, entries: [{ ...fileEntry, name: "East.png" }] };
+  const skippedEdit = { kind: "refused", code: "StaleObservation" };
+
+  test("desktop file tracking keeps file evidence through retries and searches, never the UI echoes", async () => {
+    const { final } = await laterFileHistory([
+      [enterName("East.png"), skippedEdit],
+      [enterName("East.png"), typedSave],
+      [subfolder, east],
+      [enterName("East"), typed("verified")],
+      [enterName("Output"), skippedEdit],
+      [preview, capturedApp("Studio", "East.png")],
+    ]);
+    expect(final).toContain('"enteredSaveName":"East.png"');
+    expect(final).toContain('"listedFiles":["East.png"]');
+    expect(final).toContain('"folderName":"Output"');
+    expect(final).not.toMatch(/windowTitle|firstWindowTitle/u);
+  });
+
+  test("desktop file tracking distinguishes the requested file from an ordinary form value", async () => {
+    const { final } = await laterFileHistory([
+      [enterName("East"), typed("changed")],
+      [subfolder, east],
+    ]);
+    expect(final).toContain('"checkedFileName":"East.png"');
+    expect(final).not.toMatch(/enteredSaveName|listedFiles/u);
+  });
+
+  test("desktop file tracking recovers the actual native name after an unproven stem in the same task", async () => {
+    const wrong = "signal-dash-flow.excalidraw";
+    const { final } = await laterFileHistory(
+      [
+        [enterName("signal-dash-flow"), typed("changed")],
+        [enterName(wrong), typedSave],
+        [subfolder, { ...singleChart, entries: [{ ...fileEntry, name: wrong }] }],
+        [preview, capturedApp("Studio", wrong)],
+      ],
+      "Save signal-flow.excalidraw in Output.",
+    );
+    expect(final).toContain('"enteredSaveName":"' + wrong + '"');
+    expect(final).toContain('"listedFiles":["' + wrong + '"]');
+    expect(final).not.toMatch(/windowTitle|firstWindowTitle/u);
+  });
+
+  test("desktop file tracking keeps a verified rename after a refusal without forgetting another folder", async () => {
+    const { final } = await laterFileHistory(
+      [
+        [subfolder, east],
+        [fileRename, { kind: "refused", code: "StaleEntry" }],
+        [
+          fileRename,
+          {
+            ...renamed,
+            proof: { ...renamed.proof, folder: "private-elsewhere", folderName: "Drafts" },
+          },
+        ],
+        [enterName("Drafts"), typed("changed")],
+      ],
+      "Check East.png in Output and rename the draft in Drafts.",
+    );
+    expect(final).toContain('"checkedFileName":"East.png"');
+    expect(final).toContain('"fileName":"Edited.swift"');
+    expect(final).toContain('"folderName":"Drafts"');
+  });
+
+  test("desktop file tracking retires search and partial membership only on superseding facts", async () => {
+    const partial = { ...east, complete: false, truncated: true };
+    const search: Proposal = ["private-search", fileFind[1], '{"name":"East.png"}'];
+    for (const [call, result] of [
+      [subfolder, partial],
+      [search, east],
+    ] as const) {
+      const { final, previous } = await laterFileHistory([
+        [call, result],
+        [subfolder, { ...partial, entries: [] }],
+        [subfolder, { ...singleChart, entries: [] }],
+      ]);
+      expect(previous(-3)).toContain('"requestedFiles":["East.png"]');
+      expect(previous()).not.toContain("East.png");
+      expect(final).not.toContain("East.png");
+    }
+  });
+
+  test("desktop file tracking does not associate an unrequested sibling with a matching stem", async () => {
+    const history = await fileContext(
+      ["East"],
+      ["East.png", "East.txt"],
+      "Save East.png in Output.",
+    );
+    expect(history).toContain('"listedFiles":["East.png"]');
+    expect(history).not.toContain("East.txt");
+  });
+
+  test("desktop file tracking preserves descriptive hyphenated names and withholds long opaque tokens", async () => {
+    const label = "architecture-overview-diagram.png";
+    const hidden = "xtnXqYAi9z24aAbyXiBrAncfDhaKlmnb.png";
+    const history = await fileContext(
+      [label, hidden],
+      [label, hidden],
+      "Save " + label + " in Output.",
+    );
+    expect(history).toContain('"enteredSaveName":"' + label + '"');
+    expect(history).toContain('"listedFiles":["' + label + '"]');
+    expect(history).not.toContain(hidden);
+  });
+
+  test("desktop file tracking keeps scoped names through a pressured later request", async () => {
+    const filler: [Proposal, unknown][] = Array.from({ length: 40 }, (_, i) => [
+      enterName("item" + i),
+      typed("verified"),
+    ]);
+    const { previous, final } = await laterFileHistory(
+      [
+        [enterName("East.png"), typedSave],
+        [enterName("West.png"), typedSave],
+        [subfolder, east],
+        ...filler,
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000) }],
+      ],
+      "Save East.png and West.png in Output.",
+    );
+    const limited = previous();
+    expect(limited).toContain("omittedStepCount");
+    for (const history of [limited, final]) {
+      expect(history).toContain('"enteredSaveName":"East.png"');
+      expect(history).toContain('"enteredSaveName":"West.png"');
+      expect(history).toContain('"listedFiles":["East.png"]');
+    }
+  });
+
   test.each(["East.png", "West.png"])(
     "desktop file tracking shows which identically suffixed output exists, %s",
     async (present) => {
@@ -6585,7 +6729,7 @@ describe("Fireworks foreground Brain", () => {
         [input, { ...singleChart, entries: [{ ...fileEntry, name }] }, windows("Other")],
       );
       expect((await h.run()).at(-1)?.kind).toBe("completed");
-      expect(h.wire[3]).not.toContain("listedInputFilename");
+      expect(h.wire[3]).not.toMatch(/enteredSaveName|listedFiles/u);
     }
     const h = await jointEvidence(
       [[enterName("Chart.png")], [subfolder, preview], [enterName("Studio")], [list("apps")]],
@@ -6602,19 +6746,22 @@ describe("Fireworks foreground Brain", () => {
     expect(h.wire[4]).not.toMatch(/Studio|lastCapturedApp/u);
   });
 
-  test.each(["listedInputFilename", "listedFiles", "enteredSaveName", "lastCapturedApp"])(
-    "desktop file progress keeps %s out of speech",
-    async (label) => {
-      const h = await fileSetup([], [singleChart]);
-      h.fixture.inspect(() => {
-        if (h.fixture.requests.length === 1) return desktopProposal(subfolder);
-        h.fixture.answer(() => "[observed] I checked " + label);
-      });
-      const events = await h.run();
-      expect(events.at(-1)?.kind).toBe("failed");
-      expect(JSON.stringify([events, h.transcripts.commits])).not.toContain(label);
-    },
-  );
+  test.each([
+    "priorFileFacts",
+    "listedInputFilename",
+    "listedFiles",
+    "enteredSaveName",
+    "lastCapturedApp",
+  ])("desktop file progress keeps %s out of speech", async (label) => {
+    const h = await fileSetup([], [singleChart]);
+    h.fixture.inspect(() => {
+      if (h.fixture.requests.length === 1) return desktopProposal(subfolder);
+      h.fixture.answer(() => "[observed] I checked " + label);
+    });
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("failed");
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toContain(label);
+  });
 
   test("desktop file progress distinguishes a requested open from an existing view without inventing actions", async () => {
     const h = await jointEvidence(

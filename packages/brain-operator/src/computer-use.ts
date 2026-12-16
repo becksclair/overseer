@@ -385,22 +385,45 @@ function maskEdit(edits: Set<string>, value: string) {
   if (fileSuffix.test(value)) edits.add(editDigest(value.slice(0, value.lastIndexOf("."))));
 }
 
-function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
+function displayName(
+  value: unknown,
+  ids: Set<string>,
+  edits: Set<string>,
+  file?: { request?: string; verified?: boolean },
+) {
   if (
     typeof value !== "string" ||
     !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} _'’()-]*(?:\.[a-z]+)?$/iu.test(value) ||
     (value.includes(".")
       ? !fileSuffix.test(value)
       : value.length > 64 || value.split(/\s+/u).length > 6) ||
-    /\d{5}|[a-z0-9_-]{24}|pass(?:word|phrase|code)|secret|bearer|token|api[ _-]?key|credential|ignore|instruction|untrusted_data/iu.test(
+    /\d{5}|pass(?:word|phrase|code)|secret|bearer|token|api[ _-]?key|credential|ignore|instruction|untrusted_data/iu.test(
       value,
     ) ||
-    SECRET_TOKEN.test(value) ||
-    edits.has(editDigest(value)) ||
-    (value.includes(".") && edits.has(editDigest(value.slice(0, value.indexOf(".")))))
+    SECRET_TOKEN.test(value)
   )
     return;
   for (const id of ids) if (value.includes(id)) return;
+  for (const [chunk] of value.matchAll(/[a-z0-9_-]{24,}/giu)) {
+    // Let file labels use descriptive words separated by hyphens. Keep opaque
+    // runs, service tokens and unstructured long labels out of the projection.
+    if (
+      !file ||
+      !/^[A-Z]?[a-z]+(?:[-_][A-Z]?[a-z]+)+$/u.test(chunk) ||
+      /[a-z]{24}/iu.test(chunk) ||
+      isOpaqueBlob(chunk)
+    )
+      return;
+  }
+  // Only an independently confirmed file fact or an exact owner-supplied
+  // spelling may overlap a private edit. UI labels always use the full mask.
+  if (
+    !file?.verified &&
+    !(file?.request && namesLabel(file.request, value)) &&
+    (edits.has(editDigest(value)) ||
+      (value.includes(".") && edits.has(editDigest(value.slice(0, value.indexOf("."))))))
+  )
+    return;
   return value;
 }
 
@@ -467,7 +490,7 @@ function fileResult(
   const row = data as Record<string, unknown>;
   if (row.kind === "refused") return { step: { input, effect: refusalEffect(row.code) } };
   const fileName = (value: string) =>
-    fileSuffix.test(value) ? displayName(value, ids, fileEdits) : undefined;
+    fileSuffix.test(value) ? displayName(value, ids, fileEdits, { request }) : undefined;
   if (listing) {
     const { entries, truncated, omitted, omittedCount } = row;
     if (
@@ -487,13 +510,7 @@ function fileResult(
     const step: FileStep = {
       input,
       entryCount: entries.length,
-      folderName: displayName(
-        row.folderName,
-        ids,
-        request && typeof row.folderName === "string" && namesLabel(request, row.folderName)
-          ? fileEdits
-          : edits,
-      ),
+      folderName: displayName(row.folderName, ids, edits, { request }),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
       complete: typeof row.complete === "boolean" ? row.complete : undefined,
       continued: typeof args.cursor === "string" || undefined,
@@ -593,9 +610,13 @@ function fileResult(
       input,
       effect: "verified",
       proofKind,
-      fileName: fileName(proof.name),
-      sourceFolderName: relocated ? displayName(proof.sourceFolderName, ids, fileEdits) : undefined,
-      folderName: displayName(proof.folderName, ids, fileEdits),
+      fileName: fileSuffix.test(proof.name)
+        ? displayName(proof.name, ids, fileEdits, { verified: true })
+        : undefined,
+      sourceFolderName: relocated
+        ? displayName(proof.sourceFolderName, ids, fileEdits, { verified: true })
+        : undefined,
+      folderName: displayName(proof.folderName, ids, fileEdits, { verified: true }),
     },
   };
 }
@@ -1387,91 +1408,121 @@ class StepHistory {
   constructor(readonly canPair: boolean) {}
 
   readonly #steps: PriorStep[] = [];
-  // All edits remain masked in UI labels. For file evidence only, distinguish
-  // a proven name field from unstructured or unverified input. A later private
-  // edit can revoke an earlier displayable name, never the other way round.
+  // All edits remain masked in UI labels. A native name readback establishes
+  // the exact Save field value even if a web form previously echoed its stem.
+  // An unrelated later private edit masks colliding names again.
   readonly privateEdits = new Set<string>();
-  readonly #entered = new Set<string>();
-  readonly #listings = new Map<string, FileStep>();
+  readonly #entered = new Map<string, Set<string>>();
+  readonly #listings = new Map<FileStep, string>();
   #lastCapturedApp?: string;
 
-  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>) {
+  recordEdit({ original, data }: Frame, ids: Set<string>) {
     const { name, arguments: args } = original;
     const value =
       name === "desktop_type_text"
         ? args.text
         : name === "desktop_set_value"
           ? args.value
-          : args.new_name;
+          : undefined;
     if (typeof value !== "string") return;
-    if (fileChange(fileStep?.proofKind)) return;
     const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
     const { effect, proofKind } = reportedEffect(name, data);
+    const masked = new Set<string>();
+    maskEdit(masked, value);
     if (
       this.canPair &&
       effect === "verified" &&
       proof?.fileNameField === true &&
       ((name === "desktop_type_text" && proofKind === "text") ||
         (name === "desktop_set_value" && proofKind === "value")) &&
-      displayName(value, ids, this.privateEdits)
+      displayName(value, ids, this.privateEdits, { verified: true })
     ) {
-      this.#entered.add(digest(value));
+      this.#entered.set(digest(value), masked);
       return value;
     }
-    maskEdit(this.privateEdits, value);
+    for (const token of masked) {
+      this.privateEdits.add(token);
+      for (const [labelKey, keys] of this.#entered)
+        if (keys.has(token)) this.#entered.delete(labelKey);
+    }
   }
 
-  updateListings(frames: Frame[], ids: Set<string>) {
+  updateListings(frames: Frame[], ids: Set<string>, request?: string) {
     if (frames.some((frame) => frame.image)) this.#lastCapturedApp = undefined;
     // Keep the historical operation itself. A more recent complete listing or
     // file change supersedes the older location check, never the caller's words.
-    const retire = (key: string, step: FileStep) => {
+    const retire = (step: FileStep) => {
       delete step.listedFiles;
       delete step.checkedFileName;
       delete step.requestedFiles;
-      this.#listings.delete(key);
+      this.#listings.delete(step);
     };
     for (const { fileStep, data, original } of frames) {
       if (!fileStep) continue;
       const row = data as Record<string, unknown> | undefined;
       if (fileChange(fileStep.proofKind)) {
-        const { folderName, sourceFolderName } = fileStep;
-        for (const [key, prior] of this.#listings) {
+        const destination = digest((row!.proof as { folder: string }).folder);
+        // A rename without a destination stays in its own folder. A move
+        // can also invalidate the old location, including a replaced handle.
+        const relocated = original.arguments.folder !== undefined;
+        for (const [prior, key] of this.#listings) {
           if (
-            !folderName ||
-            !sourceFolderName ||
-            !prior.folderName ||
-            prior.folderName === folderName ||
-            prior.folderName === sourceFolderName
+            key === destination ||
+            (fileStep.folderName && prior.folderName === fileStep.folderName) ||
+            (relocated &&
+              (!fileStep.sourceFolderName ||
+                !prior.folderName ||
+                prior.folderName === fileStep.sourceFolderName))
           )
-            retire(key, prior);
+            retire(prior);
         }
         continue;
       }
       if (
-        !completeFolder(fileStep, row) ||
+        fileStep.entryCount === undefined ||
         typeof row?.folder !== "string" ||
         !row.folder ||
         !Array.isArray(row.entries)
       )
         continue;
       const key = digest(row.folder);
+      if (!completeFolder(fileStep, row)) {
+        if (fileStep.requestedFiles) this.#listings.set(fileStep, key);
+        continue;
+      }
       // A fresh lookup of an exact root child can resolve a replacement.
-      for (const [previous, step] of this.#listings)
+      for (const [step, previous] of this.#listings)
         if (
           previous === key ||
           (original.arguments.child !== undefined &&
             fileStep.folderName &&
             step.folderName === fileStep.folderName)
         )
-          retire(previous, step);
+          retire(step);
       if (this.#entered.size) {
-        const names = row.entries.flatMap((entry) => {
-          if (entry.type !== "file" || !fileSuffix.test(entry.name)) return [];
-          const name = displayName(entry.name, ids, this.privateEdits);
+        const files = row.entries.filter(
+          (entry) => entry.type === "file" && fileSuffix.test(entry.name),
+        );
+        const names = files.flatMap((entry) => {
+          const stem = entry.name.slice(0, entry.name.lastIndexOf("."));
+          const exact = this.#entered.has(digest(entry.name));
+          // A stem alone cannot identify several differently suffixed files.
+          if (
+            !exact &&
+            (!this.#entered.has(digest(stem)) ||
+              ((!request || !namesLabel(request, entry.name)) &&
+                files.some(
+                  (other) =>
+                    other !== entry && other.name.slice(0, other.name.lastIndexOf(".")) === stem,
+                )))
+          )
+            return [];
+          const name = displayName(entry.name, ids, this.privateEdits, {
+            verified: exact,
+            request,
+          });
           if (!name) return [];
-          const stem = name.slice(0, name.lastIndexOf("."));
-          return this.#entered.has(digest(name)) || this.#entered.has(digest(stem)) ? [name] : [];
+          return [name];
         });
         if (names.length) {
           fileStep.listedFiles = names;
@@ -1484,7 +1535,7 @@ class StepHistory {
         }
       }
       if (fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
-        this.#listings.set(key, fileStep);
+        this.#listings.set(fileStep, key);
     }
   }
 
@@ -1816,8 +1867,12 @@ class StepHistory {
       if (!labels.has(s)) labels.set(s, !!displayName(s, ids, edits));
       return labels.get(s)!;
     };
-    const fileLabel = (label?: string) =>
-      label !== undefined && !!displayName(label, ids, this.privateEdits);
+    const fileLabel = (label?: string, receipt = false) =>
+      label !== undefined &&
+      !!displayName(label, ids, this.privateEdits, {
+        request,
+        verified: receipt || this.#entered.has(digest(label)),
+      });
     const scrub = <
       T extends Readback & {
         control?: string;
@@ -1834,23 +1889,21 @@ class StepHistory {
       step: T,
     ) => {
       const clean = { ...step };
-      if (!fileLabel(clean.fileName)) delete clean.fileName;
+      const receipt = fileChange(clean.proofKind);
+      if (!fileLabel(clean.fileName, receipt)) delete clean.fileName;
       if (!fileLabel(clean.enteredSaveName)) delete clean.enteredSaveName;
       if (step.listedFiles) {
-        const names = step.listedFiles.filter(fileLabel);
+        const names = step.listedFiles.filter((value) => fileLabel(value));
         clean.listedFiles = names.length ? names : undefined;
       }
       if (step.requestedFiles) {
-        const names = step.requestedFiles.filter(fileLabel);
+        const names = step.requestedFiles.filter((value) => fileLabel(value));
         clean.requestedFiles = names.length ? names : undefined;
       }
-      const destination =
-        fileChange(clean.proofKind) ||
-        (request && clean.folderName && namesLabel(request, clean.folderName));
-      if (!(destination ? fileLabel(clean.folderName) : allowed(clean.folderName)))
+      if (!displayName(clean.folderName, ids, edits, { request, verified: receipt }))
         delete clean.folderName;
       if (!clean.folderName || !fileLabel(clean.checkedFileName)) delete clean.checkedFileName;
-      if (!fileLabel(clean.sourceFolderName)) delete clean.sourceFolderName;
+      if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
       if (step.selected && !step.selected.every(allowed)) {
@@ -1900,7 +1953,7 @@ class StepHistory {
       titleRevisits: titleRevisits.length ? titleRevisits.slice(0, depth) : undefined,
       attemptsByInput: attemptsByInput.length ? attemptsByInput.slice(0, depth) : undefined,
     });
-    const render = (depth: number, summarize = true, labelLimit?: number) => {
+    const render = (depth: number, summarize = true, labelLimit?: number, keepFiles = true) => {
       const summary = summarize && history(depth);
       const priorSteps = steps.slice(-depth);
       if (labelLimit !== undefined) {
@@ -1913,9 +1966,29 @@ class StepHistory {
           };
         }
       }
+      // When the chronology must shrink, keep each still-relevant older file
+      // fact once, in order, within the same untrusted-data fence.
+      const priorFileFacts =
+        depth < steps.length && keepFiles
+          ? steps
+              .slice(0, steps.length - depth)
+              .filter(
+                (step) =>
+                  step.enteredSaveName ||
+                  ("entryCount" in step &&
+                    (step.checkedFileName || step.requestedFiles || step.listedFiles)) ||
+                  ("proofKind" in step && fileChange(step.proofKind)),
+              )
+              .map((step) =>
+                step.enteredSaveName
+                  ? { input: step.input, enteredSaveName: step.enteredSaveName }
+                  : step,
+              )
+          : [];
       return (
         "\n" +
         fence({
+          priorFileFacts: priorFileFacts.length ? priorFileFacts : undefined,
           priorSteps,
           omittedStepCount: steps.length - depth || undefined,
           historyThroughPriorSteps:
@@ -1937,7 +2010,9 @@ class StepHistory {
     if (mostLabels && fits(render(steps.length, false, 0))) return partial(steps.length);
     const summarize = fits(render(1));
     const best = largestFit(1, steps.length - 1, (n) => render(n, summarize), fits);
-    return best || (mostLabels ? partial(1) : "");
+    if (best) return best;
+    const clipped = mostLabels ? partial(1) : "";
+    return clipped || largestFit(1, steps.length - 1, (n) => render(n, false, 0, false), fits);
   }
 }
 
@@ -2315,7 +2390,7 @@ export class ObservationRun {
           frame.fileStep = { ...file.step, captured: false };
           frame.read = file.evidence;
         }
-        this.#steps?.updateListings(frames, this.#ids);
+        this.#steps?.updateListings(frames, this.#ids, currentRequest(ctx));
         // Re-scrub earlier history before this response is sent. A listing
         // in the same proposal cannot confirm a later edit.
         for (const frame of frames)
@@ -2775,7 +2850,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
