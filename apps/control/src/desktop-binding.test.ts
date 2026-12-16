@@ -14,6 +14,7 @@ import {
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import { parseSkyDesktopCall, skyDesktopTools } from "./sky-desktop-tools.ts";
+import type { SkyCause } from "./sky-desktop-native.ts";
 import type { SkyDesktop, SkyDesktopProof, SkyDesktopResult } from "./sky-desktop.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
@@ -1745,6 +1746,368 @@ test.each([
   expect(p.host.finishOnRepeat!([p.typing()])).toBe(false);
   await p.submit();
   expect(p.attempts()).toBe(3);
+});
+
+/** Physical refusals on an unchanged save sheet, interleaved with lookups and failed focus. */
+function refusedPhysical(
+  initial: { name: "desktop_click" | "desktop_press_key"; args: object; cause?: SkyCause } = {
+    name: "desktop_click",
+    args: { element: 118 },
+    cause: "front",
+  },
+) {
+  let views = 0;
+  let attempts = 0;
+  let target = behind;
+  let width = 640;
+  let height = 480;
+  let frameBytes = new Uint8Array([9, 8, 7]);
+  let control = { id: 118, role: "button", label: "Save", states: ["enabled"] };
+  let cause: SkyCause | undefined = initial.cause;
+  let nextAction: SkyDesktopResult | undefined;
+  const p = proposalFixture(async (name, args, call) => {
+    const view = () => {
+      p.state.latest = "sheet-" + ++views;
+      return {
+        id: p.state.latest,
+        window: target,
+        width,
+        height,
+        png: new Uint8Array(frameBytes),
+        elements: [control],
+        omitted: 0,
+        accessibility: "complete" as const,
+      };
+    };
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [target], omitted: 0 };
+    if (name === "desktop_observe") {
+      if ((args as { app?: string }).app === "Missing")
+        return { kind: "refused", code: "WindowNotFound", reason: "No open window matches." };
+      return { kind: "observation", observation: view() };
+    }
+    if (nextAction) {
+      const reply = nextAction;
+      nextAction = undefined;
+      if (reply.kind === "action" && "observation" in reply && reply.observation)
+        return { ...reply, observation: view() };
+      return reply;
+    }
+    attempts++;
+    if (cause) call.onCause?.(cause);
+    return {
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      reason: "The Mac refused that input.",
+    };
+  });
+  const callFor = (override?: object, name = initial.name) => ({
+    name,
+    arguments: { observation: p.state.latest!, ...(override ?? initial.args) },
+  });
+  const observe = async (args: object = { pid: target.pid, window_id: target.window_id }) => {
+    const [token] = await Promise.all(p.batch([["desktop_observe", args]]));
+    return (await inspectStep(token))?.data;
+  };
+  const submit = async (override?: object, name = initial.name) => {
+    const step = callFor(override, name);
+    const [token] = await Promise.all(p.batch([[step.name, step.arguments]]));
+    return (await inspectStep(token))?.data;
+  };
+  const recheck = async (options?: {
+    secondArgs?: object;
+    secondCause?: SkyCause;
+    failedActivate?: boolean;
+  }) => {
+    await observe();
+    const first = await submit();
+    await Promise.all(p.batch([["desktop_list_windows", { app: "Excalidraw" }]]));
+    await observe({ app: "Missing" });
+    if (options?.failedActivate) {
+      nextAction = {
+        kind: "action",
+        action: "desktop_activate_window",
+        completed: true,
+        effect: "unknown",
+        observation: {} as never,
+      };
+      await Promise.all(
+        p.batch([["desktop_activate_window", { pid: target.pid, window_id: target.window_id }]]),
+      );
+    } else {
+      await observe();
+    }
+    expect(p.binding.desktop!.finishOnRepeat!([callFor(options?.secondArgs)])).toBe(false);
+    if (options && "secondCause" in options) cause = options.secondCause;
+    const second = await submit(options?.secondArgs);
+    await Promise.all(p.batch([["desktop_list_windows", {}]]));
+    await observe();
+    return { first, second };
+  };
+  return {
+    ...p,
+    host: p.binding.desktop!,
+    attempts: () => attempts,
+    callFor,
+    observe,
+    submit,
+    recheck,
+    setWindow: (next: typeof target) => {
+      target = next;
+    },
+    setViewport: (w: number, h: number) => {
+      width = w;
+      height = h;
+    },
+    setPixels: (bytes: number[]) => {
+      frameBytes = new Uint8Array(bytes);
+    },
+    setControl: (next: Partial<typeof control>) => {
+      control = { ...control, ...next };
+    },
+    setCause: (next: SkyCause | undefined) => {
+      cause = next;
+    },
+    queueAction: (reply: SkyDesktopResult) => {
+      nextAction = reply;
+    },
+  };
+}
+
+test.each([
+  ["front click", "desktop_click" as const, { element: 118 }, "front" as const, { element: 124 }],
+  [
+    "dialog key",
+    "desktop_press_key" as const,
+    { key: "Cmd+Shift+G" },
+    "dialog" as const,
+    { key: "Escape" },
+  ],
+])(
+  "a confirmed %s physical refusal warns on recheck and finishes on the next identical repeat",
+  async (_label, name, args, cause, freshArgs) => {
+    const p = refusedPhysical({ name, args, cause });
+    const { first, second } = await p.recheck();
+    expect(first).not.toHaveProperty("repetition");
+    expect(second).toMatchObject({
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      repetition: expect.stringContaining("unchanged window"),
+    });
+    expect(JSON.stringify(second)).not.toMatch(/front|dialog|118|Cmd\+Shift\+G|system prompt/iu);
+    expect(p.state.blocked).toContain("input");
+    const next = p.callFor();
+    expect(p.host.finishOnRepeat!([p.callFor(freshArgs)])).toBe(false);
+    expect(
+      p.host.finishOnRepeat!([{ ...next, arguments: { ...next.arguments, observation: "stale" } }]),
+    ).toBe(false);
+    expect(
+      p.host.finishOnRepeat!([
+        {
+          name: "desktop_activate_window",
+          arguments: { pid: behind.pid, window_id: behind.window_id },
+        },
+      ]),
+    ).toBe(false);
+    expect(p.host.finishOnRepeat!([next])).toBe(true);
+    expect(p.host.canReport!("observed")).toBe(true);
+    expect(p.host.canReport!("effect")).toBe(false);
+    expect(p.state.stopped).toHaveLength(1);
+    expect(p.state.stopped[0]).not.toMatch(/front|dialog|118|Cmd\+Shift\+G|system prompt/iu);
+    await expect(p.submit()).rejects.toThrow("live grant");
+    expect(p.attempts()).toBe(2);
+  },
+);
+
+test("default click options match across rechecks while distinct buttons, clicks and failed activation stay exact", async () => {
+  const p = refusedPhysical({
+    name: "desktop_click",
+    args: { element: 117, button: "left", clicks: 1 },
+    cause: "front",
+  });
+  const { second } = await p.recheck({ secondArgs: { element: 117 }, failedActivate: true });
+  expect(second).toHaveProperty("repetition");
+  expect(p.host.finishOnRepeat!([p.callFor({ element: 117, button: "right" })])).toBe(false);
+  expect(p.host.finishOnRepeat!([p.callFor({ element: 117, clicks: 2 })])).toBe(false);
+  expect(p.host.finishOnRepeat!([p.callFor({ element: 117 })])).toBe(true);
+  expect(p.attempts()).toBe(2);
+});
+
+test("a confirmed physical refusal preserves independent mixed reads and skips the duplicate input", async () => {
+  const p = refusedPhysical();
+  await p.recheck();
+  const next = p.callFor();
+  const read = { name: "desktop_list_windows", arguments: { app: "Other" } };
+  expect(p.host.finishOnRepeat!([read, next])).toBe(false);
+  expect(p.host.finishOnRepeat!([next, read])).toBe(false);
+  const [fresh, skip] = await Promise.all(
+    p.batch([
+      [read.name, read.arguments],
+      [next.name, next.arguments],
+    ]),
+  );
+  expect((await inspectStep(fresh))?.data).toMatchObject({ kind: "windows" });
+  expect((await inspectStep(skip))?.data).toMatchObject({
+    kind: "refused",
+    code: "PriorStepIncomplete",
+    reason: expect.stringContaining("same window"),
+  });
+  expect(p.attempts()).toBe(2);
+  expect(p.state.stopped).toEqual([]);
+});
+
+test("a confirmed physical refusal skips without dispatching even when an earlier readback blocks reporting", async () => {
+  const p = refusedPhysical();
+  p.queueAction({
+    kind: "action",
+    action: "desktop_launch_app",
+    completed: false,
+    effect: "unknown",
+  });
+  await Promise.all(p.batch([["desktop_launch_app", { bundle_id: "test.other" }]]));
+  await p.recheck();
+  expect(p.host.canReport!("observed")).toBe(false);
+  expect(p.host.finishOnRepeat!([p.callFor()])).toBe(false);
+  const skipped = await p.submit();
+  expect(skipped).toMatchObject({ kind: "refused", code: "PriorStepIncomplete" });
+  expect(p.attempts()).toBe(2);
+});
+
+test.each([
+  "changed window",
+  "changed viewport",
+  "changed window focus",
+  "changed control focus",
+  "changed controls",
+  "changed pixels",
+  "password pixel change",
+  "verified activation",
+  "effective action",
+  "different cause",
+  "stale handle",
+])("%s preserves the next physical input attempt", async (change) => {
+  const p = refusedPhysical();
+  if (change === "password pixel change") p.setControl({ states: ["focused", "password"] });
+  await p.recheck(change === "different cause" ? { secondCause: "dialog" } : undefined);
+  if (change === "changed window") p.setWindow(other);
+  if (change === "changed viewport") p.setViewport(800, 600);
+  if (change === "changed window focus") p.setWindow(draft);
+  if (change === "changed control focus") p.setControl({ states: ["enabled", "focused"] });
+  if (change === "changed controls") p.setControl({ label: "Export" });
+  if (change === "changed pixels" || change === "password pixel change") p.setPixels([1, 2, 3]);
+  if (change === "verified activation") {
+    p.setWindow(draft);
+    p.queueAction({
+      kind: "action",
+      action: "desktop_activate_window",
+      completed: true,
+      effect: "verified",
+      proof: proof("window_focused"),
+      observation: {} as never,
+    });
+    await Promise.all(
+      p.batch([["desktop_activate_window", { pid: behind.pid, window_id: behind.window_id }]]),
+    );
+  } else if (change === "effective action") {
+    p.queueAction({
+      kind: "action",
+      action: "desktop_set_value",
+      completed: true,
+      effect: "verified",
+      proof: proof("value"),
+      observation: {} as never,
+    });
+    await Promise.all(
+      p.batch([["desktop_set_value", { observation: p.state.latest!, element: 121, value: "a" }]]),
+    );
+  } else if (change === "stale handle") {
+    p.state.latest = "external";
+  } else if (change !== "different cause") {
+    await p.observe();
+  }
+  const next = p.callFor();
+  expect(p.host.finishOnRepeat!([next])).toBe(false);
+  await p.submit();
+  expect(p.attempts()).toBe(3);
+});
+
+test.each([undefined, "covered"] as const)(
+  "an ambiguous physical refusal (%s) warns on repeat without blocking the next attempt",
+  async (cause) => {
+    const p = refusedPhysical({ name: "desktop_click", args: { element: 118 }, cause });
+    const { first, second } = await p.recheck();
+    expect(first).not.toHaveProperty("repetition");
+    expect(second).toMatchObject({
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      repetition: expect.stringContaining("unchanged window"),
+    });
+    expect(p.host.finishOnRepeat!([p.callFor()])).toBe(false);
+    await p.submit();
+    expect(p.attempts()).toBe(3);
+    expect(p.state.stopped).toEqual([]);
+  },
+);
+
+test("Stop, user correction and revoked access prevent finishing a confirmed physical refusal as a report", async () => {
+  for (const mode of ["stop", "replace", "off"] as const) {
+    const p = refusedPhysical();
+    await p.recheck();
+    if (mode === "stop") p.access.speech(owner, "cancel");
+    else if (mode === "replace") p.access.speech(owner, "replace");
+    else p.access.set(owner, false);
+    expect(p.host.finishOnRepeat!([p.callFor()])).toBe(false);
+    expect(p.host.canReport!("observed")).toBe(false);
+  }
+});
+
+test("the Brain delivers a truthful observed terminal report after a confirmed physical refusal", async () => {
+  let views = 0;
+  let clicks = 0;
+  const p = proposalFixture(async (name, _args, call) => {
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [behind], omitted: 0 };
+    if (name === "desktop_observe") {
+      p.state.latest = "sheet-" + ++views;
+      return {
+        kind: "observation",
+        observation: {
+          id: p.state.latest,
+          window: behind,
+          width: 640,
+          height: 480,
+          png: new Uint8Array(pixels),
+          elements: [{ id: 118, role: "button", label: "Save", states: ["enabled"] }],
+          omitted: 0,
+          accessibility: "complete",
+        },
+      };
+    }
+    clicks++;
+    call.onCause?.("front");
+    return {
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      reason: "The window did not stay in front, so nothing was sent.",
+    };
+  });
+  const report = "The Save sheet stayed open and macOS refused the click twice.";
+  const script: [string, object][] = [
+    ["desktop_observe", { pid: behind.pid, window_id: behind.window_id }],
+    ["desktop_click", { observation: "sheet-1", element: 118 }],
+    ["desktop_list_windows", { app: "Excalidraw" }],
+    ["desktop_observe", { pid: behind.pid, window_id: behind.window_id }],
+    ["desktop_click", { observation: "sheet-2", element: 118 }],
+    ["desktop_list_windows", {}],
+    ["desktop_observe", { pid: behind.pid, window_id: behind.window_id }],
+    ["desktop_click", { observation: "sheet-3", element: 118 }],
+  ];
+  const { events, wire } = await setup("", {}, p.binding, false, script, `[observed] ${report}`);
+  expect(clicks).toBe(2);
+  expect(wire[5]).toContain("unchanged window");
+  expect(events.at(-1)?.kind).toBe("completed");
+  expect(JSON.stringify(events)).toContain(report);
+  expect(JSON.stringify(events)).not.toContain("[observed]");
+  expect(JSON.parse(wire.at(-1)!).tools).toEqual([]);
+  expect(p.state.stopped).toHaveLength(1);
 });
 
 test("a fresh window search cannot explain away the rejected drag, a successful input retires it", async () => {

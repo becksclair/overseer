@@ -98,6 +98,18 @@ function navigationState(view: SkyDesktopObservation) {
     .digest("hex");
 }
 
+const editorInputs = new Set(["desktop_type_text", "desktop_press_key", "desktop_set_value"]);
+const observedInputs = new Set([
+  ...editorInputs,
+  "desktop_click",
+  "desktop_move",
+  "desktop_drag",
+  "desktop_draw",
+  "desktop_scroll",
+  "desktop_element",
+]);
+const physicalCauses = new Set<SkyCause | undefined>(["front", "dialog"]);
+
 /**
  * Compare inputs together with their readbacks. Three folders opened by the same shortcut
  * are progress. Cycling back through the same inputs and the same screens is different.
@@ -108,19 +120,21 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
   const recent: { request: string; result: string; controls: string }[] = [];
   const path: string[] = [];
   let repeated: string | undefined;
-  // A fresh window search cannot make unsupported typing work. Remember the
-  // refusal and its recheck only while the same editor remains the target.
-  let editor: { id: string; fingerprint: string } | undefined;
+  // A fresh window search cannot make unsupported or physically refused input
+  // work. Remember refusals and rechecks only while the same screen stays targeted.
+  let observed: { id: string; editor: string; screen: string } | undefined;
   const unsupported = new Map<string, "refused" | "confirmed">();
+  const physical = new Map<
+    string,
+    { state: "refused" | "confirmed" | "advisory"; cause: SkyCause | undefined }
+  >();
 
-  function targetsEditor(name: string, args: unknown) {
+  function targets(names: ReadonlySet<string>, name: string, args: unknown) {
     return (
-      (name === "desktop_type_text" ||
-        name === "desktop_press_key" ||
-        name === "desktop_set_value") &&
-      !!editor &&
-      (args as { observation?: unknown } | null)?.observation === editor.id &&
-      isLatest(editor.id)
+      names.has(name) &&
+      !!observed &&
+      (args as { observation?: unknown } | null)?.observation === observed.id &&
+      isLatest(observed.id)
     );
   }
 
@@ -170,17 +184,26 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
   return {
     blocks: (request: string) => repeated === request,
     refusedAgain(name: string, args: unknown) {
+      const request = requestDigest(name, args);
       return (
-        targetsEditor(name, args) && unsupported.get(requestDigest(name, args)) === "confirmed"
+        (targets(editorInputs, name, args) && unsupported.get(request) === "confirmed") ||
+        (targets(observedInputs, name, args) && physical.get(request)?.state === "confirmed")
       );
     },
     reset() {
       recent.length = path.length = 0;
       repeated = undefined;
-      editor = undefined;
+      observed = undefined;
       unsupported.clear();
+      physical.clear();
     },
-    record(request: string, result: SkyDesktopResult, name: string, args: unknown) {
+    record(
+      request: string,
+      result: SkyDesktopResult,
+      name: string,
+      args: unknown,
+      cause?: SkyCause,
+    ) {
       const view = "observation" in result ? result.observation : undefined;
       // Handles are intentionally different in every frame. Include the window identity so
       // identical-looking dialogs in two windows cannot be confused.
@@ -202,37 +225,75 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
       const controls = hash.copy().digest("hex");
       if (view) hash.update(view.png);
       const pixels = hash.digest("hex");
-      if (result.kind === "action") unsupported.clear();
+      const unchangedActivation =
+        result.kind === "action" &&
+        result.action === "desktop_activate_window" &&
+        result.completed &&
+        result.effect === "unknown" &&
+        !!view &&
+        observed?.screen === pixels;
+      if (result.kind === "action") {
+        unsupported.clear();
+        if (!unchangedActivation) physical.clear();
+      }
+      let repeatedRefusal = false;
       if (view) {
         // A blinking caret cannot lift the service's protection on a focused
         // field. For any other target require identical pixels as well.
         const protectedFocus = view.elements.some(
           ({ states }) => states?.includes("focused") && states.includes("password"),
         );
-        const fingerprint = protectedFocus ? controls : pixels;
-        if (editor?.fingerprint !== fingerprint) unsupported.clear();
-        editor = { id: view.id, fingerprint };
-      } else if (
-        result.kind === "refused" &&
-        result.code === "ActionUnsupportedForEnvironment" &&
-        targetsEditor(name, args)
-      ) {
-        unsupported.set(request, unsupported.has(request) ? "confirmed" : "refused");
+        const editor = protectedFocus ? controls : pixels;
+        if (observed?.editor !== editor) unsupported.clear();
+        if (observed?.screen !== pixels) physical.clear();
+        observed = { id: view.id, editor, screen: pixels };
+      } else if (result.kind === "refused") {
+        if (
+          result.code === "ActionUnsupportedForEnvironment" &&
+          targets(editorInputs, name, args)
+        ) {
+          unsupported.set(request, unsupported.has(request) ? "confirmed" : "refused");
+        } else if (
+          result.code === "ActionRequiresPhysicalInput" &&
+          targets(observedInputs, name, args)
+        ) {
+          const previous = physical.get(request);
+          if (physicalCauses.has(cause)) {
+            const confirmed =
+              !!previous && previous.cause === cause && previous.state !== "advisory";
+            physical.set(request, { state: confirmed ? "confirmed" : "refused", cause });
+            repeatedRefusal = confirmed;
+          } else {
+            repeatedRefusal = previous?.state === "advisory" && previous.cause === cause;
+            physical.set(request, { state: "advisory", cause });
+          }
+        }
       }
       recent.push({ request, controls, result: pixels });
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
       const revisited = result.kind === "windows" ? false : returned(view);
       const exact = repeated !== undefined || cycle(2) !== undefined;
-      return { exact, replan: exact || revisited || cycle(2, "controls") !== undefined };
+      return {
+        exact,
+        replan: exact || revisited || cycle(2, "controls") !== undefined,
+        repeatedRefusal,
+      };
     },
   };
 }
 
 function requestDigest(name: string, args: unknown) {
-  // A fresh observation or reason for a repeat does not change the underlying input.
+  // A fresh observation, repeat reason or omitted schema default does not change the input.
   const entries = Object.entries(args ?? {})
-    .filter(([key]) => key !== "observation" && key !== "repeat_for")
+    .filter(([key, value]) => {
+      if (value === undefined || key === "observation" || key === "repeat_for") return false;
+      if (name === "desktop_click")
+        return !((key === "button" && value === "left") || (key === "clicks" && value === 1));
+      if (name === "desktop_press_key") return !(key === "times" && value === 1);
+      if (name === "desktop_scroll") return !(key === "notches" && value === 3);
+      return true;
+    })
     .toSorted(([a], [b]) => a.localeCompare(b));
   return createHash("sha256")
     .update(JSON.stringify([name, entries]))
@@ -782,7 +843,13 @@ export function bindDesktop(
           cause,
         });
       }
-      const { exact, replan } = repetition.record(request, result, `desktop_${operation}`, args);
+      const { exact, replan, repeatedRefusal } = repetition.record(
+        request,
+        result,
+        `desktop_${operation}`,
+        args,
+        cause,
+      );
       const refusedGesture = result.kind === "refused" && result.repeatedGesture;
       // Older sibling frames are useful to the Brain, but only the latest can describe now.
       const currentProgress = () =>
@@ -810,17 +877,19 @@ export function bindDesktop(
               }
             : undefined;
       }
-      if (replan || refusedGesture)
+      if (replan || refusedGesture || repeatedRefusal)
         desktopTelemetry({ kind: "decision", id, stepId, status: "progress", operation: "replan" });
       // Overwrite the entire nested member so there is no second route to the bytes.
       const data = {
         ...result,
         ...observationOnly(),
         ...(replan && { repeatedRoute: true }),
-        ...((replan || refusedGesture) && {
+        ...((replan || refusedGesture || repeatedRefusal) && {
           repetition: refusedGesture
             ? "The Mac refused another drag in this window. Before changing coordinates again, check for an obstruction, including a dialog outside this window. If blocked, report the refusal and only causes you can verify."
-            : "Recent steps or controls look familiar. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
+            : repeatedRefusal
+              ? "The Mac refused this same input again on the unchanged window. Try a different route or report the refusal and only causes you can verify."
+              : "Recent steps or controls look familiar. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
         }),
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),
@@ -971,34 +1040,31 @@ export function bindDesktop(
     // Give each skipped sibling its own result, without attributing another
     // attempt to the Mac or overwriting the reason the sequence stopped.
     const handle = (args as { observation?: unknown } | null)?.observation;
-    if (group) {
-      const skipped = (code: string, reason: string) => {
+    const skipped = (code: string, reason: string) => {
+      if (group) {
         group.blocked = true;
         group.refusal ??= refusalNotice(code);
-        if (sourceKey && !refusedChanges.has(sourceKey))
-          refusedChanges.set(sourceKey, "Another file change didn't run.");
-        desktopTelemetry({
-          kind: "capture",
-          id,
-          stepId,
-          operation,
-          status: "blocked",
-          refusal: code,
-        });
-        return desktopObservation({
-          data: { kind: "refused", code, reason },
-          isCurrent: () => !signal.aborted && current() && proposal === group,
-        });
-      };
+      }
+      if (sourceKey && !refusedChanges.has(sourceKey))
+        refusedChanges.set(sourceKey, "Another file change didn't run.");
+      desktopTelemetry({
+        kind: "capture",
+        id,
+        stepId,
+        operation,
+        status: "blocked",
+        refusal: code,
+      });
+      return desktopObservation({
+        data: { kind: "refused", code, reason },
+        isCurrent: () => !signal.aborted && current() && (!group || proposal === group),
+      });
+    };
+    if (group) {
       if (kind === "action" && group.blocked)
         return skipped(
           "PriorStepIncomplete",
           "A previous step was refused or its effect is uncertain. Check the current state before continuing.",
-        );
-      if (repetition.refusedAgain(name, args))
-        return skipped(
-          "PriorStepIncomplete",
-          "The Mac already refused this input in the same editor after a recheck. I skipped it. Report the blocker or continue independent work.",
         );
       if (reading && name === OBSERVE && observed)
         return skipped("ReadLimit", "This request permits only one window observation.");
@@ -1008,6 +1074,11 @@ export function bindDesktop(
           "That observation was already used. Check the latest readback.",
         );
     }
+    if (repetition.refusedAgain(name, args))
+      return skipped(
+        "PriorStepIncomplete",
+        "The Mac already refused this input in the same window after a recheck. I skipped it. Report the blocker or continue independent work.",
+      );
     const request = requestDigest(name, args);
     if (repetition.blocks(request)) {
       evidence.end();
