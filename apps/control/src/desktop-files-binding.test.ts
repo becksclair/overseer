@@ -778,7 +778,8 @@ test.skipIf(process.platform !== "darwin").each(["destination-first", "source-fi
       order === "source-first" ? ["Brief 350.txt", "Ready"] : ["Ready", "Brief 350.txt"];
     model.inspect((messages, tools) => {
       const step = model.requests.length;
-      const last = messages.at(-1)?.content;
+      // The host may append advice after the current tool results.
+      const last = messages.findLast(({ role }) => role === "tool")?.content;
       const current = typeof last === "string" ? last : "";
       const call = (toolCall: string, args: object) => {
         expect(tools.some((t) => t.function.name === toolCall)).toBe(true);
@@ -852,7 +853,7 @@ test.skipIf(process.platform !== "darwin").each(["report", "echo"] as const)(
       const wire = JSON.stringify(messages);
       if (wire.includes("Move the brief to Archive.") && wire.includes("Use Ready instead"))
         corrected = true;
-      const final = messages.at(-1)?.content;
+      const final = messages.findLast(({ role }) => role === "tool")?.content;
       const text = typeof final === "string" ? final : "";
       // Use only arguments actually offered on the private wire. This fixture
       // has no direct access to file handles or the tool adapter's state.
