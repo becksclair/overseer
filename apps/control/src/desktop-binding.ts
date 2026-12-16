@@ -35,10 +35,18 @@ const LIST = "desktop_list_windows";
 const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
 const DIALOG = "A dialog is open.";
-const dialogKey = (window?: WindowId) =>
-  window ? `dialog:${window.pid}:${window.window_id}` : DIALOG;
 const isRead = (name: string) =>
   name === LIST || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
+
+/**
+ * Worth saying unasked. Dialogs, fields and switches are how the work gets done, so those facts
+ * only answer a question about it.
+ */
+const announced = new Set([
+  "The app has a window open.",
+  "One input could not be confirmed.",
+  "The same steps led back to the same screen.",
+]);
 
 /** By proof kind, or by the driver's own state name. Anything else, such as focus, is only a step. */
 const milestones = new Map([
@@ -540,7 +548,6 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
     },
     awaitingReadback: () => unsettled.some(({ sent }) => sent),
     hasRefusal: () => unsettled.some(({ sent }) => !sent),
-    closedWindow: () => (fact?.kind === "closed" ? fact.window : undefined),
     refusal: () => unsettled.findLast(({ notice }) => notice)?.notice,
     /** Nothing later in this request can support an answer. */
     end() {
@@ -722,7 +729,7 @@ export function bindDesktop(
   let retry: string | undefined;
   let status: string | undefined;
   let progress:
-    | { text: string; key: string; silent: boolean; file?: true; isCurrent: () => boolean }
+    | { text: string; silent: boolean; file?: true; isCurrent: () => boolean }
     | undefined;
   // A dispatched file change without independent proof is terminal for both
   // drivers, even if a later request offers to try the same change through Finder.
@@ -751,7 +758,7 @@ export function bindDesktop(
       options.progress(next.text, next.silent) !== false
     ) {
       status = next.text;
-      if (!next.silent) reported.add(next.key);
+      if (!next.silent) reported.add(next.text);
     }
     return true;
   };
@@ -841,7 +848,7 @@ export function bindDesktop(
           ? "I verified that the file reached its destination and left the original folder."
           : "I verified the new filename and that the old name is gone.";
       if (status && status !== text && options.progress("", true) !== false) status = undefined;
-      progress = { text, key: text, file: true, silent: reported.has(text), isCurrent };
+      progress = { text, file: true, silent: reported.has(text), isCurrent };
     } else if (result.kind === "refused") {
       const notice = fileNotice[result.code];
       if (source) refusedChanges.set(source, notice);
@@ -998,14 +1005,8 @@ export function bindDesktop(
         !signal.aborted && isCurrent() && (!group || !view || native.isLatest(view.id));
       if (!reading && (view || result.kind === "action") && currentProgress()) {
         const dialog = !!view?.elements.some(({ role }) => role === "dialog");
-        // A different window or a partial read cannot show that this dialog went away.
-        if (view && !dialog && !filtered && !view.omitted && view.accessibility === "complete")
-          reported.delete(dialogKey(view.window));
-        if (result.kind === "action" && result.proof?.kind === "window_closed")
-          reported.delete(dialogKey(evidence.closedWindow()));
-        const key = (fact: string) => (fact === DIALOG ? dialogKey(view?.window) : fact);
         const facts = milestonesIn(result, exact, dialog);
-        const text = facts.find((fact) => !reported.has(key(fact))) ?? facts[0];
+        const text = facts.find((fact) => !reported.has(fact)) ?? facts[0];
         // A status question can itself hold the next send. Withdraw obsolete evidence
         // now, but keep new claims behind the normal send checks.
         if (status && status !== text && options.progress("", true) !== false) status = undefined;
@@ -1013,8 +1014,7 @@ export function bindDesktop(
           text && text !== status
             ? {
                 text,
-                key: key(text),
-                silent: result.kind !== "action" || reported.has(key(text)),
+                silent: result.kind !== "action" || !announced.has(text) || reported.has(text),
                 isCurrent: currentProgress,
               }
             : undefined;

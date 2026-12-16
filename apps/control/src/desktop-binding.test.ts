@@ -794,6 +794,7 @@ function acting(
   const run = access.begin(owner, "private-run", "on")!;
   const state = { latest: true, authorized: true };
   const said: string[] = [];
+  const kept: string[] = [];
   const hooks = { invoked() {} };
   const binding = bindDesktop(
     {
@@ -826,6 +827,7 @@ function acting(
       current: () => state.authorized,
       progress(text, silent) {
         if (!silent) said.push(text);
+        else if (text) kept.push(text);
       },
     },
   );
@@ -836,7 +838,7 @@ function acting(
   const next = (result: typeof outcome) => {
     outcome = result;
   };
-  return { access, run, state, said, hooks, binding, call, act, send, next };
+  return { access, run, state, said, kept, hooks, binding, call, act, send, next };
 }
 
 const proof = (kind: SkyDesktopProof["kind"], observed = "private-screen-text") => ({
@@ -848,16 +850,6 @@ type Outcome = Pick<Action, "effect"> & Partial<Action>;
 
 test.each<[string, Outcome, string]>([
   ["app", { effect: "verified", proof: proof("app_window") }, "The app has a window open."],
-  ["text", { effect: "verified", proof: proof("text") }, "Text that was typed is in its field."],
-  [
-    "value",
-    { effect: "verified", proof: proof("value") },
-    "A control now has the value it was set to.",
-  ],
-  ["toggle", { effect: "verified", proof: proof("state", "toggle_on") }, "An option was switched."],
-  ["selection", { effect: "verified", proof: proof("state", "selected") }, "An item is selected."],
-  ["closed window", { effect: "changed", proof: proof("window_closed") }, "A window closed."],
-  ["dialog", { effect: "changed", observation: dialog as never }, "A dialog is open."],
   [
     "unconfirmed input",
     { effect: "unknown", completed: false, code: "private-code", note: "private-note" },
@@ -871,6 +863,30 @@ test.each<[string, Outcome, string]>([
   }
   expect(said).toEqual([expected]);
 });
+
+test.each<[string, Outcome, string]>([
+  ["text", { effect: "verified", proof: proof("text") }, "Text that was typed is in its field."],
+  [
+    "value",
+    { effect: "verified", proof: proof("value") },
+    "A control now has the value it was set to.",
+  ],
+  ["toggle", { effect: "verified", proof: proof("state", "toggle_on") }, "An option was switched."],
+  ["selection", { effect: "verified", proof: proof("state", "selected") }, "An item is selected."],
+  ["closed window", { effect: "changed", proof: proof("window_closed") }, "A window closed."],
+  ["dialog", { effect: "changed", observation: dialog as never }, "A dialog is open."],
+])(
+  "how the work gets done is kept for a question, never announced: %s",
+  async (_name, outcome, fact) => {
+    const { act, send, said, kept } = acting(outcome);
+    for (let step = 0; step < 8; step++) {
+      await act({ x: step });
+      await send();
+    }
+    expect(said).toEqual([]);
+    expect(kept).toEqual([fact]);
+  },
+);
 
 test.each<[string, Outcome]>([
   ["a change alone", { effect: "changed" }],
@@ -897,7 +913,7 @@ test.each<[string, Outcome]>([
   expect(said).toEqual([]);
 });
 
-test("different milestones of one task are each reported, in order", async () => {
+test("a task announces a fact once and keeps the latest one for a question", async () => {
   const work = acting({ effect: "changed" });
   const steps: Outcome[] = [
     { effect: "verified", proof: proof("app_window") },
@@ -913,25 +929,17 @@ test("different milestones of one task are each reported, in order", async () =>
     await work.act({ x });
     await work.send();
   }
-  expect(work.said).toEqual([
-    "The app has a window open.",
+  expect(work.said).toEqual(["The app has a window open."]);
+  expect(work.kept).toEqual([
     "Text that was typed is in its field.",
+    "The app has a window open.",
     "A dialog is open.",
+    "Text that was typed is in its field.",
     "A window closed.",
   ]);
 });
 
-test("a dialog already reported does not hide what is proven inside it", async () => {
-  const work = acting({ effect: "changed", observation: dialog as never });
-  await work.act({ x: 1 });
-  await work.send();
-  work.next({ effect: "verified", proof: proof("text"), observation: dialog as never });
-  await work.act({ x: 2 });
-  await work.send();
-  expect(work.said).toEqual(["A dialog is open.", "Text that was typed is in its field."]);
-});
-
-test("Live status follows the latest readback independently of spoken dialog transitions", async () => {
+test("Live status follows the latest readback and never volunteers a dialog", async () => {
   const sent: { type: string; content: string }[] = [];
   const socket = {
     readyState: 1,
@@ -1032,7 +1040,7 @@ test("Live status follows the latest readback independently of spoken dialog tra
   await step("desktop_click", true);
   await step("desktop_observe", false);
   await step("desktop_observe", true);
-  expect(p.state.progress).toEqual(Array(3).fill("A dialog is open."));
+  expect(p.state.progress).toEqual([]);
   expect(JSON.stringify(sent)).not.toContain("private-label");
 });
 
@@ -1133,10 +1141,10 @@ test("one refused operation does not imply the window is blocked", async () => {
     await work.send();
   }
   expect(work.said).toEqual([]);
-  work.next({ effect: "verified", proof: proof("state", "toggle_on") });
+  work.next({ effect: "verified", proof: proof("app_window") });
   await work.act({ x: 1 });
   await work.send();
-  expect(work.said).toEqual(["An option was switched."]);
+  expect(work.said).toEqual(["The app has a window open."]);
 });
 
 test("returning to the same screen is reported as a detour, once", async () => {
@@ -1155,7 +1163,7 @@ test("returning to the same screen is reported as a detour, once", async () => {
 });
 
 test("a milestone lost before delivery can still be reported when it is proven again", async () => {
-  const work = acting({ effect: "verified", proof: proof("text") });
+  const work = acting({ effect: "verified", proof: proof("app_window") });
   await work.act({ x: 1 });
   work.state.latest = false;
   await work.send();
@@ -1165,7 +1173,7 @@ test("a milestone lost before delivery can still be reported when it is proven a
   expect(work.said).toEqual([]);
   await work.act({ x: 2 });
   await work.send();
-  expect(work.said).toEqual(["Text that was typed is in its field."]);
+  expect(work.said).toEqual(["The app has a window open."]);
 });
 
 const opened = { effect: "verified", proof: proof("app_window") } as const;
@@ -1507,40 +1515,6 @@ const pixels = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
   "base64",
 );
-
-test("viewing another window cannot rearm a spoken dialog in the first", async () => {
-  const spoken: string[] = [];
-  const windows = [draft, other, draft, other, draft, draft, draft];
-  let step = 0;
-  const p = proposalFixture(async () => {
-    const window = windows[step]!;
-    const elements = window === draft && step !== 5 ? [{ id: 1, role: "dialog" }] : [];
-    p.state.latest = "view-" + ++step;
-    return {
-      kind: "action",
-      action: "desktop_click",
-      completed: true,
-      effect: "changed",
-      observation: {
-        id: p.state.latest,
-        elements,
-        omitted: 0,
-        accessibility: "complete",
-        window,
-        png: new Uint8Array([step]),
-      },
-    } as SkyDesktopResult;
-  });
-  p.state.deliver = (message, silent) => {
-    if (!silent) spoken.push(message);
-    return true;
-  };
-  for (const [x] of windows.entries()) {
-    await Promise.all(p.batch([["desktop_click", { x, y: 1 }]]));
-    await p.binding.desktop!.beforeSend();
-    expect(spoken.filter((line) => line === "A dialog is open.")).toHaveLength(x < 6 ? 1 : 2);
-  }
-});
 
 type Scene = [name: string, args: object, result: object];
 const frame = (window = draft) => ({ window });

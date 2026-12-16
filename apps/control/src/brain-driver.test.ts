@@ -2957,11 +2957,11 @@ describe("brain driver", () => {
             .map(([delivery]) => delivery)
             .filter((d) => d.partial);
           expect(progress.map((d) => [d.summary, !!d.silent])).toEqual([
-            ["A dialog is open.", false],
+            ["A dialog is open.", true],
             ["", true],
-            ["A dialog is open.", false],
+            ["A dialog is open.", true],
           ]);
-          expect(sent.filter((m) => m.includes("A dialog is open."))).toHaveLength(2);
+          expect(sent.filter((m) => m.includes("A dialog is open."))).toEqual([]);
         } else if (scenario === "cycle") {
           await until(() => disposed && sent.some((e) => e.includes("I stopped repeating")), 3500);
           expect(wire).toHaveLength(5);
