@@ -205,6 +205,8 @@ export type VisualQuestion = {
   desktopMode?: DesktopMode;
   /** Earlier scoped caller instructions and corrections, for reference only. Never replay as work. */
   desktopReferences?: readonly string[];
+  /** Previous host receipt for an explicit correction. No file identity or authority. */
+  desktopPriorChange?: { moves: number; renames: number };
   androidScreen?: AndroidScreenOffer;
   delegationId?: string;
   snapshotId?: string;
@@ -423,8 +425,13 @@ type ActiveCall = {
   /** Speech outlived the hold. Keep no task, transcript or delegation alive for the notice. */
   expiredNotice?: DesktopSpeech;
   desktopWork?: VisualTurnState;
-  /** Only caller text goes to the turn judge. A delivered result is for adjacent status only. */
-  desktopRequest?: { text: string; connectionEpoch?: number; result?: DesktopReport };
+  /** Only caller text and correction eligibility go to the judge, never report data. */
+  desktopRequest?: {
+    text: string;
+    connectionEpoch?: number;
+    priorChange?: VisualQuestion["desktopPriorChange"];
+    result?: DesktopReport;
+  };
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -698,7 +705,7 @@ const clip = (text: string, limit: number, more: string) =>
   text.length > limit ? `${text.slice(0, limit).trimEnd()}… ${more}` : text;
 
 function isDesktopAction(intent: TurnIntent): boolean {
-  return intent === "desktop" || intent === "desktop_followup";
+  return intent === "desktop" || intent === "desktop_followup" || intent === "desktop_correction";
 }
 
 /** What the host established about a Mac report. The wording stays here. */
@@ -719,11 +726,30 @@ function changeCount(n: number, noun: string) {
   return Number.isSafeInteger(n) && n > 0 ? `${n} ${noun}${n === 1 ? "" : "s"}` : undefined;
 }
 
-function fileChanges(label?: DesktopHostLabel) {
+function fileChanges(label?: DesktopHostLabel | VisualQuestion["desktopPriorChange"]) {
   if (typeof label !== "object") return "";
   return [changeCount(label.moves, "file move"), changeCount(label.renames, "rename")]
     .filter(Boolean)
     .join(" and ");
+}
+
+function completedFileChange(call: ActiveCall, speech: DesktopSpeech) {
+  const request = call.desktopRequest;
+  if (
+    call.desktopWork ||
+    speech.mode !== "on" ||
+    request?.connectionEpoch !== speech.connectionEpoch
+  )
+    return;
+  const label = request?.result?.hostLabel;
+  if (typeof label !== "object" || label.scope !== "verified") return;
+  const { moves, renames } = label;
+  if ([moves, renames].every((n) => Number.isSafeInteger(n) && n >= 0) && (moves || renames))
+    return { moves, renames };
+}
+
+function priorReceipt(change: NonNullable<VisualQuestion["desktopPriorChange"]>) {
+  return `The earlier request verified ${fileChanges(change)}. This doesn't establish the current location or the correction's outcome.`;
 }
 
 function hostScope(label: DesktopHostLabel) {
@@ -753,7 +779,7 @@ function desktopHostFacts(label: DesktopHostLabel) {
     `Host label: ${scope}. Include any reported blocker.` +
     (scope === "verified"
       ? ""
-      : " For exports, distinguish a preview or download from delivery to the requested destination.");
+      : " A refused input alone says nothing about window visibility. For exports, distinguish a preview or download from delivery to the requested destination.");
   const changes = fileChanges(label);
   if (!changes) return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
   const limit =
@@ -1949,6 +1975,7 @@ export class OpenAiLiveGateway {
             desktopActive: !!call.desktopWork,
             desktopHeld: !!call.desktopWork?.detailTimer,
             desktopReference: !!prior,
+            ...(completedFileChange(call, desktop) && { desktopFileVerified: true }),
           }
         : {}),
     };
@@ -1985,6 +2012,8 @@ export class OpenAiLiveGateway {
     report: DesktopReport,
     delegationId?: string,
   ): boolean {
+    const prior = call.desktopRequest?.priorChange;
+    if (prior && !fileChanges(report.hostLabel)) label += ` ${priorReceipt(prior)}`;
     const contents = desktopAppends(label, report, call.appends + 1, appendCapacity(call));
     const spoken = contents.pop()!;
     return (
@@ -2048,7 +2077,8 @@ export class OpenAiLiveGateway {
         request.connectionEpoch === speech.connectionEpoch
       )
         return {
-          label: "There's no active Mac task. Last report for this request only. No fresh check.",
+          label:
+            "There's no active Mac task. Last report for this request only. No fresh check. Lead with the reported facts.",
           report: request.result,
         };
       return "There's no active Mac task. Don't reuse earlier reports or infer success or failure. Do not guess which steps remain.";
@@ -2061,9 +2091,11 @@ export class OpenAiLiveGateway {
       return `${state}A Mac report is pending. Don't repeat earlier progress or infer the outcome.`;
     if (work.progress)
       return {
-        label: `${state}This task's latest update. The task is still open.`,
+        label: `${state}This task's latest update. The task is still open. Give the update directly.`,
         report: work.progress,
       };
+    if (call.desktopRequest?.priorChange)
+      return `${state}The correction is still open. ${priorReceipt(call.desktopRequest.priorChange)}`;
     return `${state}The Mac task is still open. There is no verified progress to report for the current state. Do not assume earlier observations still hold or infer a blocker or outcome.`;
   }
 
@@ -2494,12 +2526,18 @@ export class OpenAiLiveGateway {
         this.endDesktopSpeech(call, "cancel");
         return reply("disabled", "Computer Use is off. Ask her to turn it on to operate her Mac.");
       }
-      // Only a dependent operation may carry caller words across a replacement.
+      // Recheck the grant and receipt at dispatch. Finished work cannot resume.
+      const priorChange =
+        intent === "desktop_correction" && desktopContext
+          ? completedFileChange(call, speech)
+          : undefined;
       const references =
-        intent === "desktop_followup" && work ? this.desktopReferences(call) : undefined;
+        priorChange || (intent === "desktop_followup" && work)
+          ? this.desktopReferences(call)
+          : undefined;
       if (
         (effect && !this.opts.onDesktopRequest) ||
-        (intent === "desktop_followup" && !references) ||
+        ((intent === "desktop_followup" || intent === "desktop_correction") && !references) ||
         (intent === "resume" && !work?.detailTimer) ||
         intent === "desktop_incomplete" ||
         intent === "desktop_unclear" ||
@@ -2522,7 +2560,11 @@ export class OpenAiLiveGateway {
       if (intent === "visual" || action) {
         this.endDesktopSpeech(call, "replace");
         if (action)
-          call.desktopRequest = { text: turn.text, connectionEpoch: speech.connectionEpoch };
+          call.desktopRequest = {
+            text: turn.text,
+            connectionEpoch: speech.connectionEpoch,
+            priorChange,
+          };
         this.claimVisualTurn(
           call,
           turn,
@@ -2734,6 +2776,10 @@ export class OpenAiLiveGateway {
           trigger: route === "desktop" ? "voice" : route,
           ...(desktopMode ? { desktopMode } : {}),
           ...(state.references ? { desktopReferences: state.references } : {}),
+          ...(state.references &&
+            call.desktopRequest?.priorChange && {
+              desktopPriorChange: { ...call.desktopRequest.priorChange },
+            }),
           ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
           ...(armedCapture?.snapshotId ? { snapshotId: armedCapture.snapshotId } : {}),
           ...(connectionEpoch !== undefined ? { connectionEpoch } : {}),

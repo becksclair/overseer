@@ -349,6 +349,125 @@ test.each(["verified", "partial", "uncertain"] as const)(
   },
 );
 
+test("an explicit correction after delivery carries checked counts separately from the new outcome", async () => {
+  const f = await fixture();
+  let choice = "desktop";
+  f.state.classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice, confidence: 0.1 }] })) as typeof fetch,
+  });
+  const goal = "Move leaf.txt from Garden to Shed.";
+  f.speak(goal);
+  await Bun.sleep(35);
+  expect(
+    f.result(f.actions[0]!, "Private note.", false, { scope: "verified", moves: 1, renames: 0 }),
+  ).toBe(true);
+
+  choice = "desktop_correction";
+  const correction = "Actually move leaf.txt from Garden to Porch instead.";
+  f.speak(correction);
+  await Bun.sleep(35);
+  expect(f.actions[1]).toMatchObject({
+    question: correction,
+    desktopReferences: [goal],
+    desktopPriorChange: { moves: 1, renames: 0 },
+  });
+  expect(JSON.stringify(f.judged)).not.toContain("Private note");
+
+  choice = "status";
+  f.speak("How is it going?");
+  await Bun.sleep(35);
+  expect(f.sent.at(-1)?.content).toContain("earlier request verified 1 file move");
+  expect(f.sent.at(-1)?.content).not.toContain("no verified progress");
+  expect(f.result(f.actions[1]!, "I couldn't locate it.", false, "uncertain")).toBe(true);
+  const delivery = lastReport(f.sent);
+  f.speak("What happened?");
+  await Bun.sleep(35);
+  for (const { spoken } of [delivery, lastReport(f.sent)]) {
+    expect(spoken).toContain("earlier request verified 1 file move");
+    expect(spoken).not.toContain("performed by this request");
+    expect(spoken).not.toContain("Private note");
+  }
+  choice = "desktop";
+  f.speak("Open Maps.");
+  await Bun.sleep(35);
+  expect(f.actions.at(-1)?.desktopPriorChange).toBeUndefined();
+  expect(f.actions.at(-1)?.desktopReferences).toBeUndefined();
+  expect(f.result(f.actions[2]!, "Opened.")).toBe(true);
+  expect(lastReport(f.sent).spoken).not.toContain("file move");
+});
+
+test("the finished-file route never offers held-task actions or accepts a missing receipt", async () => {
+  let choice = "desktop_correction";
+  const classify = createDecisionsClassifier({
+    apiKey: "fixture",
+    fetch: (async (_input, _init) =>
+      Response.json({ answers: [{ choice, confidence: 1 }] })) as typeof fetch,
+  });
+  const request = {
+    dialogue: [
+      { role: "user" as const, text: "Rename Juniper to Hazel." },
+      { role: "user" as const, text: "I meant Willow instead." },
+    ],
+    desktopMode: "on" as const,
+    desktopReference: true,
+    desktopFileVerified: true,
+  };
+  for (const invalid of [
+    { desktopMode: "read" as const },
+    { desktopReference: false },
+    { desktopFileVerified: false },
+    { desktopActive: true },
+    { activeTask: "Check calendar" },
+  ])
+    expect(await classify({ ...request, ...invalid })).toBe("unsure");
+  for (choice of ["resume", "desktop_followup", "desktop_incomplete"])
+    expect(await classify(request)).toBe("unsure");
+});
+
+test.each(["stop", "new grant", "unrelated", "unverified", "unclear", "ordinary work"] as const)(
+  "a completed file correction requires adjacent host evidence in this grant (%s)",
+  async (boundary) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Rename Juniper to Hazel.");
+    await Bun.sleep(35);
+    expect(
+      f.result(
+        f.actions[0]!,
+        "Verified 1 rename.",
+        false,
+        boundary === "unverified" ? "verified" : { scope: "verified", moves: 0, renames: 1 },
+      ),
+    ).toBe(true);
+    if (boundary === "new grant") f.state.epoch++;
+    if (boundary === "ordinary work") f.state.activeTask = "Check calendar";
+    if (boundary === "stop" || boundary === "unrelated" || boundary === "unclear") {
+      f.state.intent = boundary === "stop" ? "cancel" : boundary === "unclear" ? "unsure" : "none";
+      f.speak(boundary === "stop" ? "Stop." : boundary === "unclear" ? "Maybe..." : "How are you?");
+      await Bun.sleep(35);
+    }
+    f.state.intent = "desktop_correction";
+    f.speak("I meant Willow instead.");
+    await Bun.sleep(35);
+    expect(f.actions).toHaveLength(1);
+    expect(f.work).toEqual([]);
+    expect(f.routes.at(-1)).toBe("uncertain");
+  },
+);
+
+test("a refused input does not establish window state on delivery or repeated status", async () => {
+  const report = "The Mac refused the drag. The edit is unconfirmed.";
+  const { delivery, status } = await finished(report, "partial");
+  for (const { spoken, data } of [delivery, status]) {
+    expect(data).toBe(report);
+    expect(spoken.split("<<<desktop")[0]).toContain(
+      "refused input alone says nothing about window visibility",
+    );
+  }
+});
+
 test("long progress is whole on status, and a later task never repeats it", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
