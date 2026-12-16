@@ -198,3 +198,16 @@ test("names a rejection stage only on a failure, also on replay", () => {
   for (const operation of ["raw_arguments: private", "toString", "private"])
     expect(projectDesktopEvent({ kind: "failure", operation })).not.toHaveProperty("operation");
 });
+
+test("a model request keeps only its turn number and phase, including on replay", () => {
+  for (const status of ["start", "progress"] as const) {
+    const event: DesktopEvent = { kind: "model", status, attempt: 2 };
+    for (const replay of [false, true])
+      expect(
+        projectDesktopEvent(
+          { ...event, operation: "private", text: "private" } as DesktopEvent,
+          replay,
+        ),
+      ).toEqual(event);
+  }
+});

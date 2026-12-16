@@ -143,6 +143,16 @@ test.each([
   expect(calls).toEqual([{ name: "desktop_list_windows", args: { app } }]);
   expect(events.at(-1)?.kind).toBe("completed");
   expect(rows.filter(({ kind }) => kind === "failure")).toEqual([]);
+  const turns = rows.filter(({ kind }) => kind === "model" || kind === "usage");
+  expect(turns.map(({ kind, status, attempt }) => [kind, status, attempt])).toEqual([
+    ["model", "start", 1],
+    ["model", "progress", 1],
+    ["usage", undefined, undefined],
+    ["model", "start", 2],
+    ["model", "progress", 2],
+    ["usage", undefined, undefined],
+  ]);
+  expect(new Set(turns.map(({ id }) => id)).size).toBe(1);
   expect(text).not.toContain("Finder");
 });
 

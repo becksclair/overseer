@@ -231,6 +231,8 @@ export type OperatorToolBinding = {
       calls: readonly { name: string; arguments: unknown }[],
       noProgress?: boolean,
     ) => boolean;
+    /** When a model request leaves and when its first token arrives. Timing only, no content. */
+    onModel?: (event: { phase: "sent" | "first_token"; turn: number }) => void;
     onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => void;
     /** First rejection only. Never includes provider, argument, or result content. */
     onRejected?: (
