@@ -15,7 +15,12 @@ import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import { parseSkyDesktopCall, skyDesktopTools } from "./sky-desktop-tools.ts";
 import type { SkyCause } from "./sky-desktop-native.ts";
-import type { SkyDesktop, SkyDesktopProof, SkyDesktopResult } from "./sky-desktop.ts";
+import type {
+  SkyDesktop,
+  SkyDesktopElement,
+  SkyDesktopProof,
+  SkyDesktopResult,
+} from "./sky-desktop.ts";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 const previousTrace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
@@ -2108,6 +2113,439 @@ test("the Brain delivers a truthful observed terminal report after a confirmed p
   expect(JSON.stringify(events)).not.toContain("[observed]");
   expect(JSON.parse(wire.at(-1)!).tools).toEqual([]);
   expect(p.state.stopped).toHaveLength(1);
+});
+
+/** Valid 1x1 PNGs with distinct pixel bytes for cosmetic frame changes. */
+const cosmeticPngs = [
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPj/HwADBwIAMCbHYQAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+];
+
+function controlCycleFixture(options?: {
+  onPhase?: (
+    phase: "canvas" | "menu" | "dialog",
+    pass: number,
+  ) => {
+    window?: typeof draft;
+    elements: SkyDesktopElement[];
+  };
+}) {
+  const browser = {
+    ...draft,
+    pid: 42,
+    window_id: 901,
+    app: "Brave Browser",
+    bundle_id: "com.brave.Browser",
+    title: "Excalidraw",
+  };
+  let views = 0;
+  let actions = 0;
+  let currentWindow = browser;
+  let currentElements: SkyDesktopElement[] = [];
+  let nextRefusal: { code: string; cause?: SkyCause } | undefined;
+  const p = proposalFixture(async (name, _args, call) => {
+    if (name === "desktop_list_windows")
+      return { kind: "windows", windows: [currentWindow], omitted: 0 };
+    if (name === "desktop_inspect_elements")
+      return { kind: "elements", observationId: p.state.latest!, elements: [], remaining: 0 };
+    if (nextRefusal) {
+      const refusal = nextRefusal;
+      nextRefusal = undefined;
+      if (refusal.cause) call.onCause?.(refusal.cause);
+      return { kind: "refused", code: refusal.code, reason: "private-refusal-reason" };
+    }
+    p.state.latest = "view-" + ++views;
+    const png = new Uint8Array(cosmeticPngs[views % cosmeticPngs.length]!);
+    const observation = {
+      id: p.state.latest,
+      window: currentWindow,
+      width: 1280,
+      height: 800,
+      png,
+      elements: currentElements,
+      omitted: 0,
+      accessibility: "complete" as const,
+    };
+    if (name === "desktop_observe") return { kind: "observation", observation };
+    actions++;
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation,
+    } as Action;
+  });
+
+  const sceneFor = (phase: "canvas" | "menu" | "dialog", pass: number) => {
+    if (options?.onPhase) return options.onPhase(phase, pass);
+    const shift = pass * 5;
+    const volatile = pass % 2 === 0 ? ["focused"] : ["hovered"];
+    if (phase === "canvas")
+      return {
+        window: browser,
+        elements: [
+          {
+            id: 10 + shift,
+            role: "button",
+            label: "Main menu",
+            states: volatile,
+            actions: ["press"],
+          },
+          { id: 11 + shift, role: "text", label: "private-diagram-label", value: "private-secret" },
+        ],
+      };
+    if (phase === "menu")
+      return {
+        window: browser,
+        elements: [
+          { id: 10 + shift, role: "button", label: "Main menu", actions: ["press"] },
+          {
+            id: 20 + shift,
+            role: "menu_item",
+            label: "Export image...",
+            states: volatile,
+            actions: ["press"],
+          },
+        ],
+      };
+    return {
+      window: browser,
+      elements: [
+        { id: 30 + shift, role: "dialog", label: "Export image" },
+        {
+          id: 31 + shift,
+          role: "checkbox",
+          label: "Only selected",
+          states: ["checked", ...volatile],
+          actions: ["toggle"],
+        },
+        { id: 32 + shift, role: "button", label: "PNG", actions: ["press"] },
+      ],
+    };
+  };
+
+  const apply = (phase: "canvas" | "menu" | "dialog", pass: number) => {
+    const next = sceneFor(phase, pass);
+    currentWindow = next.window ?? browser;
+    currentElements = next.elements;
+  };
+  const invoke = async (name: string, args: object) => {
+    const [token] = await Promise.all(p.batch([[name, args]]));
+    const data = (await inspectStep(token))?.data;
+    await p.binding.desktop!.beforeSend();
+    return data;
+  };
+  const observe = (phase: "canvas" | "menu" | "dialog", pass: number) => {
+    apply(phase, pass);
+    return invoke("desktop_observe", {
+      pid: currentWindow.pid,
+      window_id: currentWindow.window_id,
+    });
+  };
+  const click = (element: number, phase: "canvas" | "menu" | "dialog", pass: number) => {
+    apply(phase, pass);
+    return invoke("desktop_click", { observation: p.state.latest!, element });
+  };
+  const pressKey = (key: string, phase: "canvas" | "menu" | "dialog", pass: number) => {
+    apply(phase, pass);
+    return invoke("desktop_press_key", { observation: p.state.latest!, key });
+  };
+  const listWindows = () => invoke("desktop_list_windows", { app: "Brave Browser" });
+  const inspectElements = () =>
+    invoke("desktop_inspect_elements", { observation: p.state.latest! });
+
+  return {
+    ...p,
+    browser,
+    host: p.binding.desktop!,
+    actions: () => actions,
+    observe,
+    click,
+    pressKey,
+    listWindows,
+    inspectElements,
+    refuseNext: (code: string, cause?: SkyCause) => {
+      nextRefusal = { code, cause };
+    },
+  };
+}
+
+test("repeated same-window menu/dialog/Escape cycle signals advisory repeatedRoute despite pixel, index and hover/focus shifts", async () => {
+  const f = controlCycleFixture();
+  expect(await f.observe("canvas", 0)).not.toHaveProperty("repeatedRoute");
+  expect(await f.click(10, "menu", 0)).not.toHaveProperty("repeatedRoute");
+  expect(await f.click(20, "dialog", 0)).not.toHaveProperty("repeatedRoute");
+  expect(await f.pressKey("Escape", "canvas", 1)).not.toHaveProperty("repeatedRoute");
+
+  // Intervening windows read and fresh observation with shifted IDs/pixels never emit dialog guidance.
+  expect(await f.listWindows()).not.toHaveProperty("repeatedRoute");
+  expect(await f.listWindows()).not.toHaveProperty("repeatedRoute");
+  expect(await f.observe("canvas", 2)).not.toHaveProperty("repeatedRoute");
+
+  expect(await f.click(20, "menu", 2)).not.toHaveProperty("repeatedRoute");
+  expect(await f.click(30, "dialog", 2)).not.toHaveProperty("repeatedRoute");
+  const looped = await f.pressKey("Escape", "canvas", 3);
+  const repetition = (looped as { repetition: string }).repetition;
+  expect(looped).toHaveProperty("repeatedRoute", true);
+  expect(repetition).toMatch(/dialog.*use its controls/iu);
+  expect(repetition).not.toMatch(/private-diagram-label|private-secret/u);
+  // Advisory only: never speaks an exact-repeat milestone, never hard-blocks or finishes on repeat.
+  expect(f.state.progress).not.toContain("The same steps led back to the same screen.");
+  expect(f.state.progress.join(" ")).not.toMatch(/private-diagram-label|private-secret/u);
+  expect(f.state.stopped).toEqual([]);
+  expect(
+    f.host.finishOnRepeat!([
+      { name: "desktop_click", arguments: { observation: f.state.latest!, element: 25 } },
+    ]),
+  ).toBe(false);
+
+  // Continuing to reopen still warns without blocking, and a real alternative clears it.
+  expect(await f.click(25, "menu", 3)).toHaveProperty("repeatedRoute", true);
+  expect(await f.click(35, "dialog", 3)).toHaveProperty("repeatedRoute", true);
+  const alternative = await f.click(46, "dialog", 4);
+  expect(alternative).not.toHaveProperty("repeatedRoute");
+  expect(f.state.stopped).toEqual([]);
+  expect(f.actions()).toBe(9);
+});
+
+test("repeated windows reads, observation polling and element inspection never emit repeatedRoute guidance", async () => {
+  const f = controlCycleFixture();
+  expect(await f.listWindows()).not.toHaveProperty("repeatedRoute");
+  expect(await f.listWindows()).not.toHaveProperty("repeatedRoute");
+  expect(await f.listWindows()).not.toHaveProperty("repetition");
+  expect(await f.observe("canvas", 0)).not.toHaveProperty("repeatedRoute");
+  expect(await f.observe("canvas", 0)).not.toHaveProperty("repeatedRoute");
+  expect(await f.observe("canvas", 0)).not.toHaveProperty("repetition");
+  expect(await f.inspectElements()).not.toHaveProperty("repeatedRoute");
+  expect(await f.inspectElements()).not.toHaveProperty("repeatedRoute");
+  expect(f.state.stopped).toEqual([]);
+});
+
+test.each([
+  "changed control state",
+  "changed control value",
+  "changed ordering",
+  "changed label",
+  "distinct targets",
+  "different window",
+  "window focus change",
+  "external change observed between passes",
+  "single-step repeat with changing pixels",
+] as const)("%s does not trigger a false structural cycle", async (scenario) => {
+  const f = controlCycleFixture({
+    onPhase(phase, pass) {
+      const shift = pass * 5;
+      const baseWindow = {
+        ...draft,
+        pid: 42,
+        window_id: scenario === "different window" && pass >= 2 ? 902 : 901,
+        app: "Brave Browser",
+        bundle_id: "com.brave.Browser",
+        title: "Excalidraw",
+        focused: !(scenario === "window focus change" && pass >= 2),
+      };
+      if (phase === "canvas") {
+        const buttons = [
+          {
+            id: 10 + shift,
+            role: "button",
+            label: "Main menu",
+            value:
+              scenario === "external change observed between passes" && pass === 2
+                ? "saved"
+                : undefined,
+            actions: ["press"],
+          },
+          {
+            id: 11 + shift,
+            role: "button",
+            label: scenario === "distinct targets" ? "Main menu" : "Tools",
+            actions: ["press"],
+          },
+        ];
+        return {
+          window: baseWindow,
+          elements: scenario === "changed ordering" && pass >= 2 ? buttons.toReversed() : buttons,
+        };
+      }
+      if (phase === "menu")
+        return {
+          window: baseWindow,
+          elements: [
+            { id: 10 + shift, role: "button", label: "Main menu", actions: ["press"] },
+            {
+              id: 20 + shift,
+              role: "menu_item",
+              label:
+                scenario === "changed label" && pass >= 2 ? "Export SVG..." : "Export image...",
+              actions: ["press"],
+            },
+          ],
+        };
+      return {
+        window: baseWindow,
+        elements: [
+          { id: 30 + shift, role: "dialog", label: "Export image" },
+          {
+            id: 31 + shift,
+            role: "checkbox",
+            label: "Only selected",
+            states: scenario === "changed control state" && pass >= 2 ? [] : ["checked"],
+            value:
+              scenario === "changed control value" && pass >= 2 ? "diagram.png" : "untitled.png",
+            actions: ["toggle"],
+          },
+        ],
+      };
+    },
+  });
+
+  if (scenario === "single-step repeat with changing pixels") {
+    await f.observe("canvas", 0);
+    for (let i = 0; i < 4; i++) {
+      expect(await f.click(10 + i * 5, "canvas", i + 1)).not.toHaveProperty("repeatedRoute");
+    }
+    return;
+  }
+
+  await f.observe("canvas", 0);
+  await f.click(10, "menu", 0);
+  await f.click(20, "dialog", 0);
+  await f.pressKey("Escape", "canvas", 1);
+  if (scenario === "external change observed between passes") {
+    expect(await f.observe("canvas", 2)).not.toHaveProperty("repeatedRoute");
+    expect(await f.click(20, "menu", 3)).not.toHaveProperty("repeatedRoute");
+    expect(await f.click(35, "dialog", 3)).not.toHaveProperty("repeatedRoute");
+    expect(await f.pressKey("Escape", "canvas", 4)).not.toHaveProperty("repeatedRoute");
+    return;
+  }
+  // In "distinct targets", pass 2 clicks the second "Main menu" button (occurrence 1).
+  const firstMenu = scenario === "distinct targets" ? 16 : 15;
+  expect(await f.click(firstMenu, "menu", 2)).not.toHaveProperty("repeatedRoute");
+  expect(await f.click(30, "dialog", 2)).not.toHaveProperty("repeatedRoute");
+  expect(await f.pressKey("Escape", "canvas", 3)).not.toHaveProperty("repeatedRoute");
+  expect(f.state.stopped).toEqual([]);
+});
+
+test("structural cycle respects host refusal and Stop without weakening physical hard blocks", async () => {
+  const f = controlCycleFixture();
+  await f.observe("canvas", 0);
+  await f.click(10, "menu", 0);
+  await f.click(20, "dialog", 0);
+  await f.pressKey("Escape", "canvas", 1);
+  await f.click(15, "menu", 1);
+  await f.click(25, "dialog", 1);
+  expect(await f.pressKey("Escape", "canvas", 2)).toHaveProperty("repeatedRoute", true);
+
+  // A host refusal keeps its own refusal boundary and never emits repeatedRoute.
+  f.refuseNext("ActionRequiresPhysicalInput", "front");
+  const refused = await f.click(20, "menu", 2);
+  expect(refused).toMatchObject({ kind: "refused", code: "ActionRequiresPhysicalInput" });
+  expect(refused).not.toHaveProperty("repeatedRoute");
+  expect(f.state.blocked).toContain("input");
+
+  // Stop immediately ends authority and reporting after a structural cycle.
+  f.access.speech(owner, "cancel");
+  expect(f.host.canReport!("observed")).toBe(false);
+  await expect(f.click(20, "menu", 3)).rejects.toThrow("live grant");
+});
+
+test("the Brain receives non-cancelling dialog guidance after a structural cycle and completes a real alternative", async () => {
+  const browser = {
+    ...draft,
+    pid: 42,
+    window_id: 901,
+    app: "Brave Browser",
+    bundle_id: "com.brave.Browser",
+    title: "Excalidraw",
+  };
+  const script: [string, object][] = [
+    ["desktop_observe", { pid: browser.pid, window_id: browser.window_id }],
+    ["desktop_click", { observation: "view-1", element: 10 }],
+    ["desktop_click", { observation: "view-2", element: 20 }],
+    ["desktop_press_key", { observation: "view-3", key: "Escape" }],
+    ["desktop_click", { observation: "view-4", element: 15 }],
+    ["desktop_click", { observation: "view-5", element: 25 }],
+    ["desktop_press_key", { observation: "view-6", key: "Escape" }],
+    ["desktop_click", { observation: "view-7", element: 20 }],
+  ];
+  const phases: ["canvas" | "menu" | "dialog", number][] = [
+    ["canvas", 0],
+    ["menu", 0],
+    ["dialog", 0],
+    ["canvas", 1],
+    ["menu", 1],
+    ["dialog", 1],
+    ["canvas", 2],
+    ["menu", 2],
+  ];
+  let step = 0;
+  const p = proposalFixture(async (name) => {
+    const [phase, pass] = phases[step++]!;
+    const shift = pass * 5;
+    const volatile = pass % 2 === 0 ? ["focused"] : ["hovered"];
+    const elements =
+      phase === "canvas"
+        ? [
+            { id: 10 + shift, role: "button", label: "Main menu", states: volatile },
+            { id: 11 + shift, role: "text", label: "private-canvas-note" },
+          ]
+        : phase === "menu"
+          ? [
+              { id: 10 + shift, role: "button", label: "Main menu" },
+              { id: 20 + shift, role: "menu_item", label: "Export image...", states: volatile },
+            ]
+          : [
+              { id: 30 + shift, role: "dialog", label: "Export image" },
+              { id: 31 + shift, role: "checkbox", label: "Only selected", states: ["checked"] },
+            ];
+    p.state.latest = "view-" + step;
+    const observation = {
+      id: p.state.latest,
+      window: browser,
+      width: 1280,
+      height: 800,
+      png: new Uint8Array(cosmeticPngs[step % cosmeticPngs.length]!),
+      elements,
+      omitted: 0,
+      accessibility: "complete" as const,
+    };
+    if (name === "desktop_observe") return { kind: "observation", observation };
+    return {
+      kind: "action",
+      action: name,
+      completed: true,
+      effect: "changed",
+      observation,
+    } as Action;
+  });
+  const { events, wire, fixture } = await setup(
+    "",
+    {},
+    p.binding,
+    false,
+    script,
+    "[observed] Export menu opened.",
+  );
+  expect(events.at(-1)?.kind).toBe("completed");
+  expect(wire[6]).not.toContain("These controls look familiar");
+  expect(wire[7]).toContain("These controls look familiar");
+  expect(wire[7]).toMatch(/open dialog.*use its controls/iu);
+  expect(wire[7]).not.toMatch(/cancel the dialog/iu);
+  expect(fixture.requests.every((r) => r.tools > 0)).toBe(true);
+  expect(JSON.stringify(events)).not.toContain("private-canvas-note");
+  expect(p.state.stopped).toEqual([]);
 });
 
 test("a fresh window search cannot explain away the rejected drag, a successful input retires it", async () => {

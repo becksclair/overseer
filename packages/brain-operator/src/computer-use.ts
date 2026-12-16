@@ -1639,7 +1639,14 @@ class StepHistory {
         row?.kind === "refused" &&
         row.code === "ActionRequiresPhysicalInput" &&
         row.repeatedGesture === true;
-      repeatedRoute ||= !step && row?.repeatedRoute === true;
+      repeatedRoute ||=
+        !step &&
+        row?.repeatedRoute === true &&
+        ((!desktopRead(frame.original.name) &&
+          row.kind === "action" &&
+          row.action === frame.original.name &&
+          row.completed === true) ||
+          (frame.original.name === "desktop_observe" && row.kind === "observation"));
     }
     const change = performed
       ? "\nA verified file operation was performed by this request. A later listing does not mean the file was already there. Report the verified change without inferring other outcomes."
@@ -1731,7 +1738,11 @@ class StepHistory {
           : "") +
           "If every requested part is resolved, answer now. Continue only unfinished work. Recheck a verified outcome only if requested, uncertain or something changed.",
       );
-    if (reads.has("view") && (reads.has("listing") || reads.has("metadata") || performed))
+    if (
+      !repeatedRoute &&
+      reads.has("view") &&
+      (reads.has("listing") || reads.has("metadata") || performed)
+    )
       return notice(
         "If the evidence covers every requested part, answer now. Otherwise do only what remains or state the blocker. A view alone cannot verify a requested reopen.",
       );
@@ -1808,6 +1819,11 @@ class StepHistory {
         "A complete folder listing returned no visible entries in the named child. If it is the required source, searching sibling folders cannot satisfy that location. An empty destination is valid. Continue independent work and requested rechecks. Otherwise report the scoped blocker now with [observed]." +
           (failure ? " " + windowNote(failure) : ""),
       );
+    if (repeatedRoute)
+      return (
+        change +
+        "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. If an open dialog can still complete the step, use its controls directly instead of dismissing and reopening the same menu or dialog. Otherwise try a different step, or if blocked, report verified progress and the specific obstacle."
+      );
     if (emptyListing || repeatedPage) {
       const fact = emptyListing
         ? "A complete folder listing returned no visible entries. An empty destination is fine."
@@ -1817,11 +1833,6 @@ class StepHistory {
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
       );
     }
-    if (repeatedRoute)
-      return (
-        change +
-        "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. Avoid reopening unchanged controls. If blocked, report verified progress and the specific obstacle."
-      );
     return change;
   }
 

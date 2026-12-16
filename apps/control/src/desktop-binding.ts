@@ -98,6 +98,111 @@ function navigationState(view: SkyDesktopObservation) {
     .digest("hex");
 }
 
+const volatileStates = /^(?:focused|hovered?)$/iu;
+
+// Advisory structural digest of one view: ignores incidental pixels, ephemeral
+// element indices and hover/focus while preserving window identity, viewport,
+// coverage, ordering, labels, values, actions and meaningful control states.
+function structuralView(view: SkyDesktopObservation) {
+  const { window, elements } = view;
+  if (
+    !window ||
+    window.hidden ||
+    !view.width ||
+    !view.height ||
+    view.accessibility === "unavailable" ||
+    !elements.length
+  )
+    return;
+  const counts = new Map<string, number>();
+  const targets = new Map<number, string>();
+  const shapes: unknown[] = [];
+  for (const item of elements) {
+    const states = item.states?.filter((state) => !volatileStates.test(state));
+    const shape = [
+      item.role,
+      item.label ?? null,
+      item.value ?? null,
+      states?.length ? states : null,
+      item.actions?.length ? item.actions : null,
+      item.selection ? [item.selection.offset, item.selection.length] : null,
+      item.brief ?? false,
+      item.partial ?? false,
+      item.continued ?? false,
+    ];
+    shapes.push(shape);
+    const serialized = JSON.stringify(shape);
+    const occurrence = counts.get(serialized) ?? 0;
+    counts.set(serialized, occurrence + 1);
+    targets.set(
+      item.id,
+      targets.has(item.id)
+        ? ""
+        : createHash("sha256")
+            .update(JSON.stringify([serialized, occurrence]))
+            .digest("hex"),
+    );
+  }
+  return {
+    id: view.id,
+    window: createHash("sha256")
+      .update(JSON.stringify([window.pid, window.window_id]))
+      .digest("hex"),
+    state: createHash("sha256")
+      .update(
+        JSON.stringify([
+          window.pid,
+          window.window_id,
+          window.app,
+          window.bundle_id,
+          window.title,
+          window.hidden,
+          window.focused,
+          view.width,
+          view.height,
+          view.accessibility,
+          view.omitted,
+          shapes,
+        ]),
+      )
+      .digest("hex"),
+    targets,
+  };
+}
+
+function structuralActionDigest(
+  name: string,
+  args: unknown,
+  target: ReturnType<typeof structuralView>,
+  nextWindow: string,
+) {
+  const record = (args ?? {}) as Record<string, unknown>;
+  if (target && record.observation === target.id && target.window !== nextWindow) return;
+  const entries: [string, unknown][] = [];
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined || key === "observation" || key === "repeat_for") continue;
+    if (name === "desktop_click") {
+      if ((key === "button" && value === "left") || (key === "clicks" && value === 1)) continue;
+    } else if (name === "desktop_press_key") {
+      if (key === "times" && value === 1) continue;
+    } else if (name === "desktop_scroll") {
+      if (key === "notches" && value === 3) continue;
+    }
+    if (key === "element") {
+      if (typeof value !== "number" || !target || record.observation !== target.id) return;
+      const resolved = target.targets.get(value);
+      if (!resolved) return;
+      entries.push(["element", resolved]);
+      continue;
+    }
+    entries.push([key, value]);
+  }
+  entries.sort(([a], [b]) => a.localeCompare(b));
+  return createHash("sha256")
+    .update(JSON.stringify([name, entries]))
+    .digest("hex");
+}
+
 const editorInputs = new Set(["desktop_type_text", "desktop_press_key", "desktop_set_value"]);
 const observedInputs = new Set([
   ...editorInputs,
@@ -119,6 +224,8 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
   const maxPeriod = 8;
   const recent: { request: string; result: string; controls: string }[] = [];
   const path: string[] = [];
+  const structural: { window: string; action: string; state: string }[] = [];
+  let structuralTarget: ReturnType<typeof structuralView>;
   let repeated: string | undefined;
   // A fresh window search cannot make unsupported or physically refused input
   // work. Remember refusals and rechecks only while the same screen stays targeted.
@@ -181,6 +288,25 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
     }
   }
 
+  function structuralCycle() {
+    for (let width = 2; width <= maxPeriod && width * 2 <= structural.length; width++) {
+      const start = structural.length - width * 2;
+      const first = structural[start]!;
+      const period = structural.slice(start, start + width);
+      if (!period.some((step) => step.action !== first.action || step.state !== first.state))
+        continue;
+      if (
+        structural.slice(start).every((step) => step.window === first.window) &&
+        structural.slice(start + width).every((step, index) => {
+          const previous = structural[start + index]!;
+          return step.action === previous.action && step.state === previous.state;
+        })
+      )
+        return true;
+    }
+    return false;
+  }
+
   return {
     blocks: (request: string) => repeated === request,
     refusedAgain(name: string, args: unknown) {
@@ -191,7 +317,8 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
       );
     },
     reset() {
-      recent.length = path.length = 0;
+      recent.length = path.length = structural.length = 0;
+      structuralTarget = undefined;
       repeated = undefined;
       observed = undefined;
       unsupported.clear();
@@ -269,14 +396,40 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
           }
         }
       }
+      const nextStructure = view ? structuralView(view) : undefined;
+      if (result.kind === "action") {
+        const action =
+          result.completed && nextStructure
+            ? structuralActionDigest(name, args, structuralTarget, nextStructure.window)
+            : undefined;
+        if (action && nextStructure) {
+          structural.push({ window: nextStructure.window, action, state: nextStructure.state });
+          if (structural.length > maxPeriod * 3) structural.shift();
+        } else {
+          structural.length = 0;
+        }
+      } else if (view) {
+        const last = structural.at(-1);
+        if (
+          !nextStructure ||
+          (last && (last.window !== nextStructure.window || last.state !== nextStructure.state))
+        )
+          structural.length = 0;
+      }
+      if (view) structuralTarget = nextStructure;
+      else if (result.kind === "action") structuralTarget = undefined;
+
       recent.push({ request, controls, result: pixels });
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
+      const actionWithView = result.kind === "action" && result.completed && !!view;
       const revisited = result.kind === "windows" ? false : returned(view);
       const exact = repeated !== undefined || cycle(2) !== undefined;
       return {
         exact,
-        replan: exact || revisited || cycle(2, "controls") !== undefined,
+        replan:
+          actionWithView &&
+          (exact || revisited || cycle(2, "controls") !== undefined || structuralCycle()),
         repeatedRefusal,
       };
     },
@@ -889,7 +1042,7 @@ export function bindDesktop(
             ? "The Mac refused another drag in this window. Before changing coordinates again, check for an obstruction, including a dialog outside this window. If blocked, report the refusal and only causes you can verify."
             : repeatedRefusal
               ? "The Mac refused this same input again on the unchanged window. Try a different route or report the refusal and only causes you can verify."
-              : "Recent steps or controls look familiar. Check what actually changed against the current goal. Try a different route or explain the specific blocker if you cannot advance.",
+              : "Recent steps or controls look familiar. Check what actually changed against the current goal. If a needed dialog is already open, use its controls instead of dismissing and reopening it; otherwise try a genuinely different step or explain the specific blocker.",
         }),
         observation: view ? frame : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),

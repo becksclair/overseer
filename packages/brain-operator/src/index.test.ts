@@ -8181,6 +8181,89 @@ describe("Fireworks foreground Brain", () => {
     expect(h.leaked(events)).toBe(false);
   });
 
+  test("desktop repeat guidance ignores windows reads and refusals, and is not buried by repeatedPage in the same step", async () => {
+    const harness = await desktopSetup();
+    const scalar = operatorModelSelectionSchema.shape.instanceId;
+    const blank = operatorModelSelectionSchema.pick({}).strict();
+    const schemas = [
+      blank.extend({ app: scalar.optional() }),
+      blank.extend({ folder: scalar.optional() }),
+      blank.extend({ observation: scalar, element: scalar }),
+    ];
+    harness.tools.tools = ["desktop_list_windows", "desktop_list_folder", "desktop_click"].map(
+      (name, index) => ({
+        name,
+        description: name,
+        inputSchema: schemas[index]!,
+        validateRawArguments: true,
+      }),
+    );
+    const batches: Proposal[][] = [
+      [["private-win", "desktop_list_windows", '{"app":"Browser"}']],
+      [["private-ref", "desktop_click", '{"observation":"obs-1","element":"10"}']],
+      [["private-inc", "desktop_click", '{"observation":"obs-2","element":"10"}']],
+      [
+        ["private-dir", "desktop_list_folder", "{}"],
+        ["private-act", "desktop_click", '{"observation":"obs-3","element":"10"}'],
+      ],
+      [
+        ["private-empty", "desktop_list_folder", "{}"],
+        ["private-act2", "desktop_click", '{"observation":"obs-4","element":"10"}'],
+      ],
+    ];
+    const results = [
+      { kind: "windows", windows: [], omitted: 0, repeatedRoute: true },
+      { kind: "refused", code: "ActionRequiresPhysicalInput", repeatedRoute: true },
+      {
+        kind: "action",
+        action: "desktop_click",
+        completed: false,
+        effect: "unknown",
+        repeatedRoute: true,
+      },
+      { ...entries, repeatedPage: true },
+      {
+        kind: "action",
+        action: "desktop_click",
+        completed: true,
+        effect: "changed",
+        repeatedRoute: true,
+        repetition: "private-binding-text",
+      },
+      { ...entries, entries: [], complete: true, repeatedPage: true },
+      {
+        kind: "action",
+        action: "desktop_click",
+        completed: true,
+        effect: "changed",
+        repeatedRoute: true,
+        repetition: "private-binding-text",
+      },
+    ];
+    let step = 0;
+    harness.tools.invoke = async () =>
+      desktopObservation({ isCurrent: () => true, data: results[step++] });
+    harness.fixture.inspect((messages) => {
+      harness.wire.push(JSON.stringify(messages));
+      const batch = batches[harness.fixture.requests.length - 1];
+      if (batch) return desktopProposal(...batch);
+      harness.fixture.answer(() => "Done.");
+    });
+    const events = await harness.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(harness.wire[1]).not.toContain("These controls look familiar");
+    expect(harness.wire[2]).not.toContain("These controls look familiar");
+    expect(harness.wire[3]).not.toContain("These controls look familiar");
+    for (const index of [4, 5]) {
+      expect(harness.wire[index]).toContain("These controls look familiar");
+      expect(harness.wire[index]).toMatch(/open dialog.*use its controls/iu);
+      expect(harness.wire[index]).not.toContain("The Mac returned a page you already checked.");
+      const tail = harness.wire[index]!.split("These controls look familiar")[1]!;
+      expect(tail).not.toContain("private-binding-text");
+    }
+    expect(JSON.stringify(events)).not.toContain("private-");
+  });
+
   test("desktop repeated file lookups carry the host check only after a real verified change", async () => {
     const check = "Desktop host check.";
     const repeat = {
