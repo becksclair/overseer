@@ -331,7 +331,9 @@ OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafa
 OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 ```
 
-If your daemon still specifies `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast`, replace that value to switch. An explicit 1017 selection stays on 1017. Existing bound threads keep their exact router across restarts. Start a session or use Reset to pick up the new selection. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
+Install a build that supports 1214 before changing the router. Overseer 9.0.1 rejects 1214 at startup. On the Mac that runs the daemon, change only `OVERSEER_BRAIN_MODEL` in `~/.overseer/daemon.env` if you already use 1017. Once calls and tasks are idle, quit and reopen Overseer. A value inherited from the launch environment takes precedence over the file.
+
+The first Brain task in a session generation pins its router. Existing bound threads keep that router across restarts. A new session or an unused generation picks up the new setting on its first task. Reset starts an empty generation. To switch new work back to 1017, keep the newer app, set `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast` and restart. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
 
 The router ID selects Ultrafast. Overseer requests [high reasoning and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
 
