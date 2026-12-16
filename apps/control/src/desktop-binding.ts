@@ -493,6 +493,8 @@ export function bindDesktop(
     reportScope?: (scope: "observed" | "verified" | "partial") => void;
     /** One event per checked native operation. No names or file handles. */
     verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
+    /** Each step just before it reaches the Mac or its files. An action may still be refused. */
+    onStep?: (step: "read" | "action") => void;
     /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
     blockedInput?: (input?: "drag" | "input") => void;
     stopped?: (message: string) => void;
@@ -1040,6 +1042,7 @@ export function bindDesktop(
         },
       },
     };
+    options.onStep?.(kind === "action" ? "action" : "read");
     if (service) {
       const result = await service.invoke(name, args, {
         ...live,

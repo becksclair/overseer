@@ -18,7 +18,12 @@ import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operat
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
-import { createDesktopFiles, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
+import {
+  createDesktopFiles,
+  desktopFileTools,
+  type DesktopFiles,
+  type DesktopFilesResult,
+} from "./desktop-files.ts";
 import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 import { skyDesktopTools } from "./sky-desktop-tools.ts";
 
@@ -49,6 +54,7 @@ function fixture(
   const next: SkyDesktopResult[] = [];
   const scopes: string[] = [];
   const receipts: string[] = [];
+  const hooks: { step?: (step: string) => void } = {};
   const events: string[] = [],
     notices: string[] = [],
     status: string[] = [];
@@ -103,6 +109,7 @@ function fixture(
       },
       reportScope: (scope) => scopes.push(scope),
       verifiedChange: (kind) => receipts.push(kind),
+      onStep: (step) => hooks.step?.(step),
       stopped: (text) => notices.push(text),
     },
   );
@@ -119,7 +126,7 @@ function fixture(
       }),
     );
   }
-  return { events, notices, status, binding, access, batch, run, next, scopes, receipts };
+  return { events, notices, status, binding, access, batch, run, next, scopes, receipts, hooks };
 }
 
 function directory() {
@@ -137,6 +144,29 @@ function directory() {
 }
 
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+
+test("each step is declared before Mac or file work starts, and a skipped one never is", async () => {
+  const service: DesktopFiles = {
+    tools: desktopFileTools,
+    sourceKey: (value) => value,
+    async invoke(name) {
+      p.events.push(name);
+      return { kind: "refused", code: "StaleEntry", reason: "Check again." };
+    },
+    dispose() {},
+  };
+  const p = fixture("on", service);
+  p.hooks.step = (step) => void p.events.push(step);
+  await p.batch([windows, {}]);
+  await p.batch([list, {}]);
+  // The refused move was still declared. The input after it never started.
+  await p.batch([move, { source: "file", folder: "folder" }], apple);
+  expect(p.events).toEqual(["read", windows, "read", list, "action", move]);
+
+  p.access.set(owner, false);
+  await expect(p.batch(apple)).rejects.toThrow("live grant");
+  expect(p.events.slice(6)).toEqual(["dispose"]);
+});
 
 test.skipIf(process.platform !== "darwin")(
   "direct Save and Open are available without the Safari download route",

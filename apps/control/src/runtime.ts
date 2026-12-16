@@ -3220,6 +3220,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
+                onStep: q.onDesktopStep,
                 blockedInput(input) {
                   if (spokenDesktop?.run !== run || input === blockedInput) return;
                   blockedInput = input;

@@ -1181,6 +1181,126 @@ test("status resumes the same task and stop withdraws it even without a native h
   expect(f.work).toEqual([]);
 });
 
+const NO_INPUT = "before sending any input";
+const stopNotes = (sent: Sent) =>
+  sent.filter((m) => m.content.startsWith("I stopped further Mac work.")).map((m) => m.content);
+
+test.each([
+  ["only checks", ["read", "read"], true],
+  ["a first action", ["action"], false],
+  ["an action after checks", ["read", "action"], false],
+  ["checks after an action", ["action", "read"], false],
+  ["no reported step", [], false],
+] as const)(
+  "Stop says no input was sent only for checks alone (%s)",
+  async (_name, steps, clean) => {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Move the brief to Archive.", "work");
+    await Bun.sleep(35);
+    const action = f.actions[0]!;
+    const count = f.sent.length;
+    // Nothing acknowledges the last step. It is still pending at Stop.
+    for (const step of steps) action.onDesktopStep!(step);
+    expect(f.sent).toHaveLength(count);
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    const notes = stopNotes(f.sent);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.includes(NO_INPUT)).toBe(clean);
+    expect(notes[0]!.includes("Don't guess whether anything changed.")).toBe(!clean);
+    if (clean) expect(notes[0]).toContain("this request only");
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+
+    action.onDesktopStep!("read");
+    await Bun.sleep(15);
+    expect(stopNotes(f.sent)).toHaveLength(1);
+  },
+);
+
+test.each([
+  "held answer",
+  "action during Stop",
+  "verified change",
+  "receipt without a step",
+] as const)("what the host knows when Stop resolves decides the claim (%s)", async (source) => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Move the brief to Archive.", "work");
+  await Bun.sleep(35);
+  const action = f.actions[0]!;
+  action.onDesktopStep!("read");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.speak("Stop.", "stop");
+  await Bun.sleep(35);
+  if (source === "held answer")
+    expect(f.result(action, "Private answer.", false, "observed")).toBe(false);
+  else if (source !== "receipt without a step") action.onDesktopStep!("action");
+  if (source === "verified change" || source === "receipt without a step")
+    f.gateway.deliverVisualAnswer({
+      ...action,
+      partial: true,
+      silent: true,
+      summary: "",
+      hostLabel: { scope: "partial", moves: 1, renames: 0 },
+    });
+  verdict.resolve("cancel");
+  await Bun.sleep(35);
+  const [note] = stopNotes(f.sent);
+  expect(note).toBeDefined();
+  expect(note!.includes(NO_INPUT)).toBe(source === "held answer");
+  expect(note!.includes("1 file move")).toBe(
+    source === "verified change" || source === "receipt without a step",
+  );
+  expect(JSON.stringify(f.sent)).not.toContain("Private");
+});
+
+test("a step speaks only for its own request and its current owner", async () => {
+  for (const [stale, own, clean] of [
+    ["read", undefined, false],
+    ["action", "read", true],
+    ["read", "action", false],
+  ] as const) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open Notes", "notes");
+    await Bun.sleep(35);
+    f.speak("Open Maps instead", "maps");
+    await Bun.sleep(35);
+    expect(f.actions).toHaveLength(2);
+    if (own) f.actions[1]!.onDesktopStep!(own);
+    f.actions[0]!.onDesktopStep!(stale);
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    expect(stopNotes(f.sent).map((note) => note.includes(NO_INPUT))).toEqual([clean]);
+  }
+
+  // A check seen under another grant proves nothing. An action there still counts.
+  for (const step of ["read", "action"] as const) {
+    const f = await fixture();
+    f.state.intent = "desktop";
+    f.speak("Open Notes", "notes");
+    await Bun.sleep(35);
+    f.state.epoch++;
+    f.actions[0]!.onDesktopStep!(step);
+    f.state.epoch--;
+    if (step === "action") f.actions[0]!.onDesktopStep!("read");
+    f.state.intent = "cancel";
+    f.speak("Stop.", "stop");
+    await Bun.sleep(35);
+    expect(stopNotes(f.sent).map((note) => note.includes(NO_INPUT))).toEqual([false]);
+  }
+
+  const f = await fixture("read");
+  f.speak("What does this window say?", "look");
+  await Bun.sleep(35);
+  expect(f.reads).toHaveLength(1);
+  expect(f.reads[0]!.onDesktopStep).toBeUndefined();
+});
+
 test.each(["silent", "held final", "unknown", "revoked", "overtaken"] as const)(
   "in-flight Stop reports only checked changes from the current grant (%s)",
   async (source) => {

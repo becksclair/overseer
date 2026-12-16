@@ -2394,6 +2394,8 @@ describe("brain driver", () => {
     "act",
     "revoke",
     "stop",
+    "stop-checks",
+    "stop-action",
     "replace",
     "independent",
     "fresh-status",
@@ -2495,13 +2497,15 @@ describe("brain driver", () => {
         classify: async ({ dialogue }) =>
           dialogue.at(-1)?.text === "My favourite fruit is a peach."
             ? "none"
-            : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
-              ? delivered
-                ? "desktop_correction"
-                : "desktop_followup"
-              : scenario === "read" || scenario === "no-window"
-                ? "visual"
-                : "desktop",
+            : dialogue.at(-1)?.text === "Stop."
+              ? "cancel"
+              : isReplacement && dialogue.at(-1)?.text === "No, use Ready instead."
+                ? delivered
+                  ? "desktop_correction"
+                  : "desktop_followup"
+                : scenario === "read" || scenario === "no-window"
+                  ? "visual"
+                  : "desktop",
         onTurn: (turn) => runtime.recordVoiceTurn(turn),
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
@@ -2598,6 +2602,7 @@ describe("brain driver", () => {
           fixture.end(
             scenario === "cycle" ||
               scenario === "act" ||
+              scenario === "stop-action" ||
               scenario === "move-then-uncertain" ||
               (scenario === "fresh-status" && wire.length !== 2) ||
               scenario === "refused" ||
@@ -2695,7 +2700,7 @@ describe("brain driver", () => {
                   };
                 if (
                   scenario === "revoke" ||
-                  scenario === "stop" ||
+                  scenario.startsWith("stop") ||
                   (isReplacement && calls.length === 1)
                 )
                   await release.promise;
@@ -3003,6 +3008,31 @@ describe("brain driver", () => {
               ledger.brainTranscripts.readPage({ voiceSessionId: id, threadGeneration: 1 }, 0, 100),
             ),
           ).not.toContain(answer);
+        } else if (scenario === "stop-checks" || scenario === "stop-action") {
+          // The Mac has not answered the only step when the caller says Stop.
+          push!({
+            type: "session.input_transcript.delta",
+            delta: "Stop.",
+            start_ms: 850,
+            end_ms: 980,
+          });
+          push!({
+            type: "session.delegation.created",
+            delegation: { id: "visual-2", type: "delegation", target: "client" },
+          });
+          const stopped = () => sent.filter((e) => e.includes("I stopped further Mac work."));
+          await until(() => disposed && stopped().length > 0, 3500);
+          release.resolve();
+          await until(() => png.every((b) => b === 0));
+          expect(stopped()).toHaveLength(1);
+          expect(stopped()[0]!.includes("before sending any input")).toBe(
+            scenario === "stop-checks",
+          );
+          expect(stopped()[0]!.includes("Don't guess whether anything changed.")).toBe(
+            scenario === "stop-action",
+          );
+          expect(wire).toHaveLength(1);
+          expect(sent.join("")).not.toContain(answer);
         } else if (scenario === "revoke" || scenario === "stop") {
           if (scenario === "revoke") toggle(false);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
@@ -3052,7 +3082,10 @@ describe("brain driver", () => {
                     : isReplacement
                       ? ["desktop_observe", "desktop_activate_window"]
                       : [
-                          scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                          scenario === "act" ||
+                          scenario === "stop-action" ||
+                          scenario === "refused" ||
+                          scenario === "unconfirmed"
                             ? "desktop_activate_window"
                             : "desktop_observe",
                         ],

@@ -196,6 +196,9 @@ export type DesktopRouteReason =
 type SessionIds = Pick<LiveTurn, "voiceSessionId" | "providerSessionId">;
 type DesktopPhase = "start" | "resume" | "cancel" | "replace";
 
+/** A step the host is about to start on the Mac. An action may send input or change a file. */
+export type DesktopStep = "read" | "action";
+
 export type VisualQuestion = {
   voiceSessionId: string;
   providerSessionId: string;
@@ -207,6 +210,8 @@ export type VisualQuestion = {
   desktopReferences?: readonly string[];
   /** Previous host receipt for an explicit correction. No file identity or authority. */
   desktopPriorChange?: { moves: number; renames: number };
+  /** Desktop actions only. Called synchronously before each step starts, even if it then fails. */
+  onDesktopStep?: (step: DesktopStep) => void;
   androidScreen?: AndroidScreenOffer;
   delegationId?: string;
   snapshotId?: string;
@@ -373,6 +378,8 @@ type VisualTurnState = {
   connectionEpoch?: number;
   desktopMode?: DesktopMode;
   desktopAction: boolean;
+  /** Steps this request has started. Undefined is unknown, and an action is permanent. */
+  desktopSteps?: DesktopStep;
   /** Only the live run can carry private reference and progress data. */
   references?: readonly string[];
   /** Scoped changes awaiting a value or overtaken before dispatch. Resume discards them. */
@@ -766,11 +773,13 @@ function hostScope(label: DesktopHostLabel) {
 
 // Stop retires all report text. Only the host's own receipts can establish
 // what already happened, including a readback that arrived during speech.
-function desktopStop(work: VisualTurnState) {
+function desktopStop(work: VisualTurnState, currentOwner: boolean) {
   const changes = fileChanges(work.pendingHostLabel) || fileChanges(work.progress?.hostLabel);
   const verified = [work.pendingHostLabel, work.progress?.hostLabel].some(
     (label) => label && hostScope(label) === "verified",
   );
+  if (!changes && !verified && currentOwner && work.desktopSteps === "read")
+    return "I stopped further Mac work. Only checks had started for this request, so I stopped before sending any input or changing a file. Say that briefly. It's true of this request only. Don't describe what earlier requests changed or say this one was completed.";
   const checked = changes
     ? `The Mac already verified ${changes} for this request. Mention that briefly.`
     : verified
@@ -2558,7 +2567,9 @@ export class OpenAiLiveGateway {
         return reply("stale");
       }
       if (stop) {
-        const note = work?.desktopAction ? desktopStop(work) : undefined;
+        const note = work?.desktopAction
+          ? desktopStop(work, this.currentDesktopOwner(call, work))
+          : undefined;
         // Without a separate Stop handoff, let the acknowledgment itself
         // close the original ID instead of preceding it with a second sound.
         if (note && work && !delegationId) {
@@ -2829,6 +2840,14 @@ export class OpenAiLiveGateway {
             call.desktopRequest?.priorChange && {
               desktopPriorChange: { ...call.desktopRequest.priorChange },
             }),
+          ...(state.desktopAction && {
+            onDesktopStep: (step: DesktopStep) => {
+              // Never drop an action, even from a request that just lost its owner.
+              if (step === "action") state.desktopSteps = step;
+              else if (call.desktopWork === state && this.currentDesktopOwner(call, state))
+                state.desktopSteps ??= step;
+            },
+          }),
           ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
           ...(armedCapture?.snapshotId ? { snapshotId: armedCapture.snapshotId } : {}),
           ...(connectionEpoch !== undefined ? { connectionEpoch } : {}),
