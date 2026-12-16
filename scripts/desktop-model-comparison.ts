@@ -409,7 +409,7 @@ function total(values: (number | null)[]) {
   if (!values.length || values.includes(null)) return null;
   return values.reduce<number>((sum, value) => sum + value!, 0);
 }
-function distribution(values: (number | null)[]) {
+export function distribution(values: (number | null)[]) {
   const sorted = values.filter((v) => v !== null).toSorted((a, b) => a - b);
   const n = sorted.length;
   return {

@@ -1145,6 +1145,13 @@ export function bindDesktop(
         )
           options.stopped?.("I couldn't prepare a valid Mac step, so I stopped before sending it.");
       },
+      onModel: ({ phase, turn }) =>
+        desktopTelemetry({
+          kind: "model",
+          id,
+          attempt: turn,
+          status: phase === "sent" ? "start" : "progress",
+        }),
       onUsage: (usage) => desktopTelemetry({ kind: "usage", id, ...usage }),
     },
     async invoke(name, args, call) {

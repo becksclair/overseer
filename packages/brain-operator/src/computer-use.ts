@@ -146,6 +146,13 @@ function declined(answer: AssistantMessage) {
 
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
+
+/** Reasoning, text or a tool call has begun. Opening and usage chunks carry none of them. */
+const hasToken = (delta: Record<string, unknown> | undefined) =>
+  !!delta &&
+  (["content", "reasoning_content", "reasoning"].some((key) => !!delta[key]) ||
+    (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0));
+
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 function desktopRead(name: string) {
@@ -3037,6 +3044,7 @@ export class ObservationRun {
       const matched = this.#lookups?.matchingListing(evidence, this.#ids, this.#edits);
       const failure = windowFailure(evidence, this.#windowFailure);
       let sent = false;
+      let begun = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
       let boundary: number | undefined;
@@ -3161,6 +3169,9 @@ export class ObservationRun {
         admit: () => {
           if (sent || signal.aborted || !this.current()) return false;
           sent = true;
+          // After the synchronous send, so recording the time cannot delay it.
+          if (desktop?.onModel)
+            queueMicrotask(() => desktop.onModel?.({ phase: "sent", turn: wireStep }));
           return true;
         },
       };
@@ -3180,6 +3191,10 @@ export class ObservationRun {
             !Array.isArray(event.choices)
           )
             return;
+          if (!begun && event.choices.some((choice) => hasToken(choice?.delta))) {
+            begun = true;
+            desktop.onModel?.({ phase: "first_token", turn: wireStep });
+          }
           const deltas = event.choices[0]?.delta?.tool_calls;
           if (!Array.isArray(deltas)) return;
           for (const delta of deltas) {

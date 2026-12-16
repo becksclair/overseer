@@ -3195,7 +3195,7 @@ describe("Fireworks foreground Brain", () => {
     const encoded = second.toString("base64");
     const state = { current: true, final: "The title now reads Done." };
     const isCurrent = () => state.current;
-    const desktop = {
+    const desktop: NonNullable<OperatorToolBinding["desktop"]> = {
       isCurrent,
       beforeSend: async () => {
         gates.push(fixture.requests.length);
@@ -3341,6 +3341,42 @@ describe("Fireworks foreground Brain", () => {
     }
     expect(rejections).toEqual([]);
     expect(called).toEqual(Array(4).fill("desktop_list_windows"));
+  });
+
+  test("desktop reports each model request as sent, then its first token, then its usage", async () => {
+    const { desktop, fixture, run } = await desktopSetup();
+    const seen: unknown[][] = [];
+    desktop.onModel = (event) => seen.push([event.phase, event.turn, fixture.requests.length]);
+    const onUsage = desktop.onUsage;
+    desktop.onUsage = (entry) => {
+      seen.push(["usage"]);
+      onUsage?.(entry);
+    };
+    expect((await run()).at(-1)?.kind).toBe("completed");
+    expect(seen.map(([phase, turn]) => [phase, turn])).toEqual(
+      [1, 2, 3, 4].flatMap((turn) => [
+        ["sent", turn],
+        ["first_token", turn],
+        ["usage", undefined],
+      ]),
+    );
+    expect(JSON.stringify(seen)).not.toContain("private");
+  });
+
+  test("desktop reports no first token for a failed request and no send for a withheld one", async () => {
+    const refused = await desktopSetup();
+    const seen: string[] = [];
+    refused.desktop.onModel = (event) => seen.push(event.phase);
+    refused.fixture.inspect(() => new Response("private", { status: 429 }));
+    expect((await refused.run()).at(-1)?.kind).toBe("failed");
+    expect(seen).toEqual(["sent"]);
+
+    const held = await desktopSetup();
+    held.desktop.onModel = (event) => seen.push(event.phase);
+    held.desktop.beforeSend = async () => false;
+    expect((await held.run()).at(-1)?.kind).toBe("failed");
+    expect(held.fixture.requests).toHaveLength(0);
+    expect(seen).toEqual(["sent"]);
   });
 
   test("desktop continues list, observe and action on the same Brain, each result once", async () => {

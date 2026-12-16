@@ -30,6 +30,8 @@ const kinds = [
   "delivery",
   "claim",
   "playback",
+  /** One Brain request. Starts when sent, progresses at its first token, ends with its usage. */
+  "model",
   "usage",
   "failure",
 ] as const;
