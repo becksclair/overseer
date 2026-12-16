@@ -2468,6 +2468,13 @@ function selectedView(labels: string[], title = "Workspace") {
 }
 
 type Proposal = [string, string, string];
+function enterName(name: string): Proposal {
+  return [
+    "private-edit",
+    "desktop_type_text",
+    JSON.stringify({ observation: "private-handle", text: name }),
+  ];
+}
 const badId: Proposal = ["bad id", "desktop_list_windows", "{}"];
 const badTool: Proposal = ["private-x", "other", "{}"];
 const list = (id: string): Proposal => ["private-" + id, "desktop_list_windows", "{}"];
@@ -6213,6 +6220,187 @@ describe("Fireworks foreground Brain", () => {
     };
     return h;
   }
+
+  function capturedApp(app: string, title = "Canvas") {
+    const { observation } = observedView(title);
+    return {
+      kind: "observation",
+      observation: { ...observation, window: { ...observation.window, app } },
+    };
+  }
+
+  test("desktop file progress carries a disk match and the last visible app across unrelated reads", async () => {
+    const h = await jointEvidence(
+      [
+        [
+          [
+            "private-save",
+            "desktop_set_value",
+            '{"observation":"private-handle","value":"Chart.png"}',
+          ],
+        ],
+        [subfolder, preview],
+        [fileList],
+        [list("apps")],
+        [preview],
+        [fileList],
+      ],
+      [
+        { ...typed("verified"), action: "desktop_set_value", proof: { kind: "value" } },
+        singleChart,
+        capturedApp("Studio", "Chart"),
+        rootListing,
+        windows("Other"),
+        capturedApp("Reader"),
+        rootListing,
+      ],
+    );
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: "desktop_set_value",
+        description: "Set value",
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ observation: field, value: field }),
+        validateRawArguments: true,
+      },
+    ];
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.wire[2]).toContain("image_url");
+    expect(JSON.parse(h.wire[2]!).at(-1).content).toContain("presence");
+    for (const [index, app] of [
+      [3, "Studio"],
+      [4, "Studio"],
+      [6, "Reader"],
+    ] as const) {
+      const messages = JSON.parse(h.wire[index]!);
+      const history = messages.at(-2).content.split('"priorSteps"').at(-1);
+      expect(history).toContain('"listedInputFilename":true');
+      expect(history).toContain('"lastCapturedApp":"' + app + '"');
+      expect(history).not.toMatch(/Chart|private-|window_id|pid|image_url/u);
+      expect(h.wire[index]).not.toContain("image_url");
+      expect(messages.at(-1).content).toContain("export");
+      expect(messages.at(-1).content).not.toMatch(/Studio|Reader|Chart|no matching entry/u);
+    }
+    expect(h.wire[6]).not.toContain("Studio");
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toMatch(
+      /lastCapturedApp|listedInputFilename|Studio|Chart/u,
+    );
+  });
+
+  test("desktop file progress keeps a matched name through partial results and retires it on changed evidence", async () => {
+    for (const [change, result] of [
+      [subfolder, { ...singleChart, entries: [] }],
+      [childList("Output"), { ...singleChart, folder: "private-replacement", entries: [] }],
+      [fileMove, moved],
+      [fileRename, renamed],
+    ] as const) {
+      const h = await lookupSetup(
+        [[enterName("Chart.png")], [subfolder], [fileFind], [subfolder], [change], [list("apps")]],
+        [
+          typed("verified"),
+          singleChart,
+          { ...singleChart, entries: [] },
+          { ...singleChart, entries: [], truncated: true },
+          result,
+          windows("Other"),
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire[3]).toContain("listedInputFilename");
+      expect(h.wire[4]).toContain("listedInputFilename");
+      expect(h.wire[5]).not.toContain("listedInputFilename");
+      expect(h.wire[6]).not.toContain("listedInputFilename");
+    }
+  });
+
+  test("desktop file progress excludes nonliteral, refused and sensitive inputs and rescrubs an edited app", async () => {
+    for (const [value, name, input] of [
+      ["chart.png", "Chart.png", typed("changed")],
+      ["Chart", "Chart.png", typed("changed")],
+      ["Café.png", "Cafe\u0301.png", typed("changed")],
+      ["secret.png", "secret.png", typed("changed")],
+      ["Chart.png", "Chart.png", denial],
+    ] as const) {
+      const h = await jointEvidence(
+        [[enterName(value)], [subfolder], [list("apps")]],
+        [input, { ...singleChart, entries: [{ ...fileEntry, name }] }, windows("Other")],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire[3]).not.toContain("listedInputFilename");
+    }
+    const h = await jointEvidence(
+      [[enterName("Chart.png")], [subfolder, preview], [enterName("Studio")], [list("apps")]],
+      [
+        typed("verified"),
+        singleChart,
+        capturedApp("Studio", "Studio"),
+        typed("verified"),
+        windows("Other"),
+      ],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire[4]).toContain("listedInputFilename");
+    expect(h.wire[4]).not.toMatch(/Studio|lastCapturedApp/u);
+  });
+
+  test.each(["listedInputFilename", "lastCapturedApp"])(
+    "desktop file progress keeps %s out of speech",
+    async (label) => {
+      const h = await fileSetup([], [singleChart]);
+      h.fixture.inspect(() => {
+        if (h.fixture.requests.length === 1) return desktopProposal(subfolder);
+        h.fixture.answer(() => "[observed] I checked " + label);
+      });
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(JSON.stringify([events, h.transcripts.commits])).not.toContain(label);
+    },
+  );
+
+  test("desktop file progress distinguishes a requested open from an existing view without inventing actions", async () => {
+    const h = await jointEvidence(
+      [[subfolder, list("apps")], [preview], [openDialog], [preview]],
+      [
+        singleChart,
+        windows("Other"),
+        capturedApp("Studio"),
+        { kind: "action", action: openDialog[1], completed: true, effect: "changed" },
+        shot,
+      ],
+    );
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: openDialog[1],
+        description: "Press a key",
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ observation: field, key: field }),
+        validateRawArguments: true,
+      },
+    ];
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Reopen Chart.png from Output and describe it." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    const note = JSON.parse(h.wire[2]!).at(-1);
+    expect(note.role).toBe("system");
+    expect(note.content).toContain("Only reads");
+    expect(note.content).toContain("reopen");
+    expect(note.content).toContain("visible labels");
+    expect(h.wire[2]).toContain("image_url");
+    expect(h.wire[4]).not.toContain("Only reads");
+    expect(h.calls).toEqual([subfolder[0], "private-apps", preview[0], openDialog[0], preview[0]]);
+  });
 
   const chartWindow = {
     kind: "windows",

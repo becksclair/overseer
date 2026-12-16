@@ -601,6 +601,7 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   if (!window || typeof window !== "object" || !("hidden" in window) || window.hidden !== false)
     return;
   const windowTitle = "title" in window ? displayName(window.title, ids, edits) : undefined;
+  const windowApp = "app" in window ? displayName(window.app, ids, edits) : undefined;
   const selected: string[] = [];
   let observedSelectedCount = 0;
 
@@ -670,6 +671,7 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
     !!frame.original.arguments.find;
   return {
     windowTitle,
+    windowApp,
     selected: selected.length ? selected : undefined,
     observedSelectedCount: observedSelectedCount || undefined,
     selectionPartial: partial || undefined,
@@ -1147,6 +1149,68 @@ class StepHistory {
   constructor(readonly canPair: boolean) {}
 
   readonly #steps: PriorStep[] = [];
+  readonly #filenameInputs = new Set<string>();
+  readonly #listed = new Map<string, NonNullable<Frame["fileStep"]>>();
+  #lastCapturedApp?: string;
+
+  // Match a delivered filename edit literally, independently of the broader
+  // edit scrub. Never retain the edit itself or infer that it created a file.
+  rememberFilename({ original, data }: Frame, ids: Set<string>) {
+    const { name, arguments: args } = original;
+    const value =
+      name === "desktop_type_text"
+        ? args.text
+        : name === "desktop_set_value"
+          ? args.value
+          : undefined;
+    if (typeof value !== "string" || !fileSuffix.test(value)) return;
+    const { effect } = reportedEffect(name, data);
+    if ((effect === "changed" || effect === "verified") && displayName(value, ids, new Set()))
+      this.#filenameInputs.add(digest(value));
+  }
+
+  // Supersede a check only with fresh evidence for that folder. A search,
+  // a partial page or a different folder cannot establish disappearance.
+  updateListings(frames: Frame[]) {
+    if (frames.some((frame) => frame.image)) this.#lastCapturedApp = undefined;
+    if (!this.#filenameInputs.size) return;
+    if (frames.some(({ fileStep }) => fileChange(fileStep?.proofKind))) {
+      this.#listed.clear();
+      return;
+    }
+    for (const { fileStep, data, original } of frames) {
+      const row = data as Record<string, unknown> | undefined;
+      if (
+        !fileStep ||
+        !completeFolder(fileStep, row) ||
+        typeof row?.folder !== "string" ||
+        !row.folder ||
+        !Array.isArray(row.entries)
+      )
+        continue;
+      const key = digest(row.folder);
+      this.#listed.delete(key);
+      // A fresh lookup of an exact root child can resolve a replacement.
+      // Its former handle no longer establishes presence there.
+      if (original.arguments.child !== undefined && fileStep.folderName)
+        for (const [previous, step] of this.#listed)
+          if (step.folderName === fileStep.folderName) this.#listed.delete(previous);
+      if (
+        row.entries.some(
+          (entry) => entry.type === "file" && this.#filenameInputs.has(digest(entry.name)),
+        )
+      )
+        this.#listed.set(key, fileStep);
+    }
+  }
+
+  hasListedInput(frames: Frame[], history: string) {
+    return (
+      history.includes('"listedInputFilename":true') ||
+      frames.some(({ fileStep }) => fileStep && [...this.#listed.values()].includes(fileStep))
+    );
+  }
+
   #firstWindowTitle?: string;
   #firstSelection?: Readback;
   #previousTitle?: string;
@@ -1176,8 +1240,8 @@ class StepHistory {
   // labels or the provider. A lookup alone cannot establish that a change ran.
   guidance(
     frames: Frame[],
-    ids: Set<string>,
-    edits: Set<string>,
+    onlyReads: boolean,
+    inputListed: boolean,
     matched: "visible" | "listed" | undefined,
     failure?: WindowFailure,
   ) {
@@ -1195,7 +1259,7 @@ class StepHistory {
       repeatedRoute = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
-      const step = fileResult(frame, ids, edits)?.step;
+      const step = frame.fileStep;
       // A refused or uncertain sibling still needs attention, even beside
       // an independently verified change.
       const outcome = step ?? actionAttempt(frame.original, frame.data);
@@ -1230,6 +1294,18 @@ class StepHistory {
         change +
         "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
       );
+    const readOnlyView =
+      onlyReads &&
+      reads.has("view") &&
+      ((reads.has("listing") && completeListings) ||
+        this.#steps.some(
+          (step) =>
+            step.input === "list_folder" &&
+            "complete" in step &&
+            step.complete &&
+            !step.truncated &&
+            !step.continued,
+        ));
     const notice = (text: string) => ({
       role: "system",
       content:
@@ -1242,10 +1318,20 @@ class StepHistory {
           (failure ? " " + windowNote(failure) : "") +
           (matched === "visible" ? matchedListingNote : ""),
       );
+    if (inputListed && !repeatedRoute && !verified && !performed)
+      return notice(
+        "A listing confirmed file presence under an earlier entered name. Trust that check unless changed or asked to recheck. Creation, export and delivery need separate evidence. Use the owning app shown by the window, distinct from its title. Continue unfinished work with current controls or report the blocker." +
+          (failure ? " " + windowNote(failure) : ""),
+      );
     if (failure && (reads.has("denied") || (!reads.has("other") && !emptyListing && !performed)))
       return notice(
         windowNote(failure) +
           " File names and sizes cannot tell you what a document shows or whether it is empty. If blocked, answer now with [observed], the verified location and what remains unconfirmed. Repeating listings cannot open a file.",
+      );
+    if (readOnlyView)
+      return notice(
+        "Only reads have run. If asked to open or reopen a file, do that from its requested location or explicitly say you did not and why. For a question about the current view, answer now from this image." +
+          (matched === "visible" ? matchedListingNote : ""),
       );
     if (matched === "visible") return notice(matchedListingNote.trim());
     if (matched === "listed")
@@ -1323,7 +1409,8 @@ class StepHistory {
     return change;
   }
 
-  add(step: PriorStep, single: boolean) {
+  add(step: PriorStep, single: boolean, capturedApp?: string) {
+    if (capturedApp) this.#lastCapturedApp = capturedApp;
     const { windowTitle, selected, observedSelectedCount, selectionPartial, effect } = step;
     this.#firstWindowTitle ??= windowTitle;
     if (observedSelectedCount)
@@ -1411,8 +1498,10 @@ class StepHistory {
       }
       return clean;
     };
+    const listedInputs = new Set<PriorStep>(this.#listed.values());
     const steps = this.#steps.map((step) => {
       const row = scrub(step);
+      if (listedInputs.has(step)) return { ...row, listedInputFilename: true };
       if (step === matched) return { ...row, soleFileNameMatchesVisibleTitle: true };
       if (step === listed) return { ...row, soleFileNameMatchesListedTitle: true };
       return row;
@@ -1440,6 +1529,8 @@ class StepHistory {
       ? [frequent, ...attempts.filter((step) => step !== frequent)]
       : [];
     const history = (depth: number) => ({
+      lastCapturedApp:
+        listedInputs.size && allowed(this.#lastCapturedApp) ? this.#lastCapturedApp : undefined,
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
       firstSelection,
       verifiedInputs: verifiedInputs.length ? verifiedInputs.slice(0, depth) : undefined,
@@ -1765,7 +1856,8 @@ export class ObservationRun {
     }
     const attempt = actionAttempt(frame.original, frame.data);
     if (!attempt) return;
-    const view = readback(frame, next, this.#ids, this.#edits);
+    this.#steps.rememberFilename(frame, this.#ids);
+    const { windowApp, ...view } = readback(frame, next, this.#ids, this.#edits) ?? {};
     this.#steps.add(
       {
         ...attempt,
@@ -1774,35 +1866,29 @@ export class ObservationRun {
         ...view,
       },
       this.#batch.length === 1,
+      this.#batch.filter((slot) => slot.frame?.image).length === 1 ? windowApp : undefined,
     );
   }
 
   // Judge a delivered batch once, before its first reply. Its own correction sees the same
   // frames again and must not earn another.
-  #creditProgress(frames: Frame[], request?: string) {
+  #creditProgress(frames: Frame[]) {
     let blocked = false;
     for (const frame of frames) {
-      const file = fileResult(frame, this.#ids, this.#edits, request);
-      if (file) {
-        frame.fileStep = { ...file.step, captured: false };
-        if (
-          file.step.effect === "refused" ||
-          file.step.effect === "skipped" ||
-          file.step.effect === "unknown"
-        ) {
-          // A failed lookup supplied no evidence and sent no input. It cannot
-          // refill a spent correction or spend one that is still available.
-          if (actionKeys(frame.original).length) blocked = true;
-          continue;
-        }
+      const file = frame.fileStep;
+      if (file?.effect === "refused" || file?.effect === "skipped" || file?.effect === "unknown") {
+        // A failed lookup supplied no evidence and sent no input. It cannot
+        // refill a spent correction or spend one that is still available.
+        if (actionKeys(frame.original).length) blocked = true;
+        continue;
       }
-      const read = file?.evidence ?? readEvidence(frame);
+      const read = frame.read ?? readEvidence(frame);
       if (read !== undefined) {
         frame.read = read;
         if (this.#evidence.has(read)) continue;
         this.#evidence.add(read);
       } else {
-        const { effect } = file?.step ?? reportedEffect(frame.original.name, frame.data);
+        const { effect } = file ?? reportedEffect(frame.original.name, frame.data);
         if (effect !== "changed" && effect !== "verified") continue;
         this.#invalid.clear();
       }
@@ -1856,6 +1942,15 @@ export class ObservationRun {
       if (signal.aborted || !this.current() || completionsAmbientSettings().length)
         throw unavailable();
 
+      if (desktop && !correction) {
+        for (const frame of frames) {
+          const file = fileResult(frame, this.#ids, this.#edits, currentRequest(ctx));
+          if (!file) continue;
+          frame.fileStep = { ...file.step, captured: false };
+          frame.read = file.evidence;
+        }
+        this.#steps?.updateListings(frames);
+      }
       const matched = this.#lookups?.matchingListing(frames, this.#ids, this.#edits);
       const failure = windowFailure(frames, this.#windowFailure);
       let sent = false;
@@ -1914,8 +2009,8 @@ export class ObservationRun {
               if (!correction) {
                 const check = this.#steps.guidance(
                   frames,
-                  this.#ids,
-                  this.#edits,
+                  !this.#attempted.size,
+                  this.#steps.hasListedInput(frames, history),
                   hasMatch
                     ? "visible"
                     : history.includes('"soleFileNameMatchesListedTitle":true')
@@ -2071,7 +2166,7 @@ export class ObservationRun {
       this.#stage = "invalid_output";
       if (desktop && !correction) {
         this.#windowFailure = failure;
-        this.#creditProgress(frames, currentRequest(ctx));
+        this.#creditProgress(frames);
         if (
           !frames.length &&
           desktop.finishOnRepeat &&
@@ -2285,7 +2380,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|checkedFileName|listedInputFilename|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)
