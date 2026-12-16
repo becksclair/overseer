@@ -36,10 +36,12 @@ Read requested settings directly from the outgoing native payload and served set
 
 Measure send to terminal event in `durationMs` and send to first native output delta in `firstTokenMs`. Use null for unavailable timings. Token totals include the cached input and reasoning output subsets. Use null for unavailable subsets or for the whole usage object. Use provider-reported USD, documented estimates or null, tagged `reported`, `estimated` or `unknown`. Costs cover the desktop model only. Voice, Decisions and other services are outside that total.
 
-| Arm      | Native provider | Exact requested and served model                              | Requested tier | Served tier                                            |
+| Arm      | Native provider | Exact requested model                                         | Requested tier | Served tier                                            |
 | -------- | --------------- | ------------------------------------------------------------- | -------------- | ------------------------------------------------------ |
 | terra    | openai          | gpt-6.1-terra                                                 | priority       | priority for strict Priority, fast for Fast equivalent |
-| deepseek | fireworks       | accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast | null           | default or standard when explicitly returned           |
+| deepseek | fireworks       | accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast | null           | default or standard when explicitly returned           |
+
+For Terra the returned model must match the request. For Fireworks the expected returned checkpoint is `accounts/fireworks/models/deepseek-v4p1-flash-1214`. Its presence alone cannot verify the speed tier or reasoning effort. Keep 1017 takes separate from a 1214 comparison.
 
 Both arms require native high effort on request and response for strict matching. The two tables are disjoint. A missing Fireworks response field can leave both empty. Keep that evidence unconfirmed. Every take retains its per-attempt diagnostics and metrics. Unrecognized model or tier strings are projected as `other` for privacy. Keep raw metadata privately for audit.
 

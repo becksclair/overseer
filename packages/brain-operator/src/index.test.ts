@@ -2490,6 +2490,7 @@ const sameView = (id: string) => ({
 });
 
 describe("Fireworks foreground Brain", () => {
+  const servedModel = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
   const selection = {
     instanceId: FIREWORKS_PROVIDER,
     model: FIREWORKS_BRAIN_MODEL,
@@ -2858,7 +2859,7 @@ describe("Fireworks foreground Brain", () => {
       }
       const chunk = {
         id: sample,
-        model: sample,
+        model: servedModel,
         choices: [
           {
             index: 0,
@@ -3252,7 +3253,7 @@ describe("Fireworks foreground Brain", () => {
       };
       const chunk = {
         id: "private-response",
-        model: "private-provider",
+        model: servedModel,
         choices: [{ index: 0, delta, finish_reason: name ? "tool_calls" : "stop" }],
         usage: {
           prompt_tokens: 18,
@@ -5052,7 +5053,7 @@ describe("Fireworks foreground Brain", () => {
       const last = i === chunks.length - 1;
       const chunk = {
         id: "private-response",
-        model: selection.model,
+        model: servedModel,
         choices: [{ index: 0, delta: { tool_calls }, finish_reason: last ? "tool_calls" : null }],
         ...(last && { usage: { prompt_tokens: 12, completion_tokens: 5 } }),
       };

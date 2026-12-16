@@ -187,16 +187,26 @@ export const skyCuaObserveTool = {
   inputSchema: z.strictObject({}),
   validateRawArguments: true,
 } as const;
-/** The only non-Codex model whose exact wire ID the foreground observation can return. */
+/** Only router IDs are valid selections. Fireworks can report the underlying model separately. */
 export const FIREWORKS_BRAIN_MODEL =
-  "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+  "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+export const FIREWORKS_1017_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+export const FIREWORKS_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1214";
+export const FIREWORKS_1017_SERVED_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+/** Keep an unexpected older checkpoint distinguishable from arbitrary provider text. */
+export const FIREWORKS_RECEIPT_MODELS = [
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_SERVED_MODEL,
+  FIREWORKS_1017_MODEL,
+  FIREWORKS_1017_SERVED_MODEL,
+] as const;
 export const requestedModelSchema = z.strictObject({
   model: z.union([
     z
       .string()
       .max(64)
       .regex(/^gpt-[a-z0-9]+(?:[.-][a-z0-9]+)*$/),
-    z.literal(FIREWORKS_BRAIN_MODEL),
+    z.enum([FIREWORKS_BRAIN_MODEL, FIREWORKS_1017_MODEL]),
   ]),
   effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "unspecified"]),
 });

@@ -281,7 +281,7 @@ test("Fireworks captures the wire flag and keeps missing IDs separate from the P
   const payload = event([call(0, "{}", "desktop_observe")]) + done;
   const wire = JSON.stringify(
     {
-      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
       parallel_tool_calls: true,
       messages: [{ parallel_tool_calls: false }],
     },

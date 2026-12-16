@@ -324,12 +324,16 @@ Spike evidence for this backend is in [docs/spikes/t3-operator-2026-11-25.md](do
 | `OVERSEER_BRAIN_MODEL`        | Defaults to `gpt-6.1-terra`. Codex inherits the session's reasoning effort. The Fireworks route below always uses high.                                                                                               |
 | `OVERSEER_FIREWORKS_KEY_FILE` | Absolute path to a separate, owner-only file containing one Fireworks key. Required only for the Fireworks model below.                                                                                               |
 
-To use Fireworks DeepSeek V4.1 Flash Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon. Brain is already the default for new sessions and Reset when `OVERSEER_OPERATOR_DRIVER` is unset and the desktop driver setting is Environment (or Brain); setting `OVERSEER_OPERATOR_DRIVER=brain` explicitly remains accepted.
+To use [Fireworks DeepSeek V4.1 Flash 1214](https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1214) Ultrafast for foreground Brain work, set the following in the daemon environment and restart the daemon. Brain is already the default for new sessions and Reset when `OVERSEER_OPERATOR_DRIVER` is unset and the desktop driver setting is Environment (or Brain). Setting `OVERSEER_OPERATOR_DRIVER=brain` explicitly remains accepted.
 
 ```dotenv
-OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast
+OVERSEER_BRAIN_MODEL=accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast
 OVERSEER_FIREWORKS_KEY_FILE=/absolute/path/to/fireworks-api.key
 ```
+
+If your daemon still specifies `accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast`, replace that value to switch. An explicit 1017 selection stays on 1017. Existing bound threads keep their exact router across restarts. Start a session or use Reset to pick up the new selection. An unavailable router fails without trying another checkpoint. Scheduled learning and T3 coding keep their separate models.
+
+The router ID selects Ultrafast. Overseer requests [high reasoning and an error on context overflow](https://docs.fireworks.ai/api-reference/post-chatcompletions) and keeps the local 128,000-token context and 8,192-token output limits on both checkpoints. Each streamed chunk must identify the matching base model, such as `accounts/fireworks/models/deepseek-v4p1-flash-1214`. A missing or different model fails the response before answer delivery or tool execution. Sampling and prompt caching use provider defaults. Only desktop requests explicitly enable parallel tool calls, and the host still checks each proposed batch before execution.
 
 Fireworks receives the Brain conversation, tool definitions and results, including any personal reads you explicitly enable. The key stays in its file. The route refuses endpoint overrides and never falls back to another provider. SDK retries are disabled. After a failed turn, Overseer can send one recovery prompt with the conversation to Fireworks. That extra attempt can incur charges.
 

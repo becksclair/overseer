@@ -51,8 +51,20 @@ import {
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
-import { FOREGROUND_PROVIDER, fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
-export { FIREWORKS_PROVIDER, FOREGROUND_MODEL, FOREGROUND_PROVIDER } from "./fireworks.ts";
+import {
+  FOREGROUND_MODEL,
+  FOREGROUND_PROVIDER,
+  fireworksRoute,
+  isForegroundSelection,
+  separateFireworksAnswer,
+} from "./fireworks.ts";
+export {
+  FIREWORKS_PROVIDER,
+  FOREGROUND_MODEL,
+  FOREGROUND_PROVIDER,
+  isForegroundModel,
+  isForegroundSelection,
+} from "./fireworks.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
@@ -219,7 +231,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   readonly projectId: string;
   readonly #models: MutableModels;
   readonly #options: BrainOperatorOptions;
-  #fireworks?: ReturnType<typeof fireworksRoute>;
+  readonly #fireworks = new Map<string, ReturnType<typeof fireworksRoute>>();
   readonly #operators = new Map<string, BrainOperator>();
   readonly #created = new WeakSet<BrainOperator>();
   #availability: OperatorAvailability = { status: "connecting" };
@@ -319,8 +331,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(`brain ephemeral thread ${target.threadId} is not bindable`);
     const live = this.#own(target);
     if (live) {
-      if (live.target.model.instanceId !== target.model.instanceId)
-        throw new OperatorBackendError("Brain thread provider changed");
+      this.#assertPin(live, target.model);
       return live;
     }
     // Without a durable transcript, a thread from an earlier daemon cannot be resumed.
@@ -351,18 +362,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
     admit?: () => boolean,
   ): Promise<BrainOperator> {
     this.#assertOpen();
-    const fireworks = model.instanceId === FOREGROUND_PROVIDER ? this.#fireworksRoute() : undefined;
-    if (
-      fireworks &&
-      (policy.budget ||
-        policy.toolless ||
-        model.model !== fireworks.model.id ||
-        model.options.length !== 1 ||
-        thinkingLevel(model) !== "high")
-    )
+    const foreground = model.instanceId === FOREGROUND_PROVIDER;
+    if (foreground && (policy.budget || policy.toolless || !isForegroundSelection(model)))
       throw new OperatorBackendError(
         "Fireworks requires the foreground Brain router with high effort",
       );
+    const fireworks = foreground ? this.#fireworksRoute(model.model) : undefined;
     const piModel = fireworks?.model ?? this.#model(model);
     let existing = this.#operators.get(threadId);
     // Wait for a closing thread, so one thread ID never has two live operators.
@@ -372,8 +377,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       existing = this.#operators.get(threadId);
     }
     if (existing) {
-      if (existing.target.model.instanceId !== model.instanceId)
-        throw new OperatorBackendError("Brain thread provider changed");
+      this.#assertPin(existing, model);
       return existing;
     }
     // A loopback override must not be redirected elsewhere with the prompt and token.
@@ -466,13 +470,28 @@ export class BrainOperatorManager implements OperatorManagerContract {
     return this.#options.baseUrl ? { ...model, baseUrl: this.#options.baseUrl } : model;
   }
 
-  #fireworksRoute() {
+  #assertPin(live: BrainOperator, selection: OperatorModelSelection) {
+    if (live.target.model.instanceId !== selection.instanceId)
+      throw new OperatorBackendError("Brain thread provider changed");
+    if (
+      selection.instanceId === FOREGROUND_PROVIDER &&
+      (live.target.model.model !== selection.model || !isForegroundSelection(selection))
+    )
+      throw new OperatorBackendError("Brain thread model changed");
+  }
+
+  #fireworksRoute(id: string = FOREGROUND_MODEL) {
+    const existing = this.#fireworks.get(id);
+    if (existing) return existing;
     const { fireworksKeyFile, credentialsFile, fireworksTestBaseUrl } = this.#options;
-    return (this.#fireworks ??= fireworksRoute(
+    const route = fireworksRoute(
       fireworksKeyFile,
       credentialsFile ? [credentialsFile] : [],
       fireworksTestBaseUrl,
-    ));
+      id,
+    );
+    this.#fireworks.set(id, route);
+    return route;
   }
 
   /** Pre-turn auth (ADR 0001): a missing credential or failed refresh means nothing is sent. */

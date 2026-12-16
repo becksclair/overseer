@@ -1,11 +1,16 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_RECEIPT_MODELS,
+  FIREWORKS_SERVED_MODEL,
+} from "../packages/operator-contract/src/index.ts";
 
 const routes = {
   terra: { provider: "openai", model: "gpt-6.1-terra", serviceTier: "priority" },
   deepseek: {
     provider: "fireworks",
-    model: "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
+    model: FIREWORKS_BRAIN_MODEL,
     serviceTier: null,
   },
 } as const;
@@ -89,11 +94,7 @@ function native(value: unknown) {
     return v === null ? null : allowed.includes(v) ? v : "other";
   }
   return {
-    model: field("model", [
-      routes.terra.model,
-      routes.deepseek.model,
-      "accounts/fireworks/models/deepseek-v4p1-flash-1017",
-    ]),
+    model: field("model", [routes.terra.model, ...FIREWORKS_RECEIPT_MODELS]),
     serviceTier: field("serviceTier", [
       "priority",
       "fast",
@@ -164,7 +165,8 @@ function classify(rows: Request[], arm: Arm | null, complete: boolean) {
       return "request-mismatch";
     if (served.model === null || served.serviceTier === null || served.reasoningEffort === null)
       return "unconfirmed";
-    if (served.model !== pin.model || served.reasoningEffort !== "high") return "response-mismatch";
+    const expected = arm === "deepseek" ? FIREWORKS_SERVED_MODEL : pin.model;
+    if (served.model !== expected || served.reasoningEffort !== "high") return "response-mismatch";
   }
   const tiers = new Set(rows.map((r) => r.served.serviceTier));
   if (tiers.size !== 1) return "mixed";

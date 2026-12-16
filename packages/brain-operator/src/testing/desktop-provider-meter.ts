@@ -1,5 +1,6 @@
 import { linkSync, lstatSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { FIREWORKS_RECEIPT_MODELS } from "@overseer/operator-contract";
 import {
   syntheticToolLog,
   type DesktopAdapterRecord,
@@ -96,11 +97,7 @@ const safe = (v: unknown, allowed: string[]) =>
   v == null ? null : (allowed.find((value) => value === v) ?? "other");
 function fields(data: Json): Fields {
   return {
-    model: safe(data.model, [
-      "gpt-6.1-terra",
-      "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast",
-      "accounts/fireworks/models/deepseek-v4p1-flash-1017",
-    ]),
+    model: safe(data.model, ["gpt-6.1-terra", ...FIREWORKS_RECEIPT_MODELS]),
     serviceTier: safe(data.service_tier, [
       "priority",
       "fast",

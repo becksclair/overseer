@@ -1,10 +1,22 @@
 import { feature } from "bun:bundle";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
 import type { guestExperiment } from "./testing/desktop-experiment.ts";
-import { createModels, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import {
+  createModels,
+  type AssistantMessage,
+  type Model,
+  type ProviderStreams,
+  type StreamOptions,
+} from "@earendil-works/pi-ai";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
-import { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
+import {
+  FIREWORKS_1017_MODEL,
+  FIREWORKS_1017_SERVED_MODEL,
+  FIREWORKS_BRAIN_MODEL,
+  FIREWORKS_SERVED_MODEL,
+  type OperatorModelSelection,
+} from "@overseer/operator-contract";
 import { pinnedCompletionsFetch, PrivateApiKeyFile, storedKeyOnly } from "./chat-completions.ts";
 
 export const FIREWORKS_PROVIDER = "fireworks";
@@ -14,6 +26,22 @@ const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARIS
   : undefined;
 export const FOREGROUND_PROVIDER = evaluation?.provider ?? FIREWORKS_PROVIDER;
 export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
+
+/** Synthetic evaluation permits exactly one arm. Production can also resume the earlier router. */
+export function isForegroundModel(id: string | undefined): boolean {
+  return id === FOREGROUND_MODEL || (!evaluation && id === FIREWORKS_1017_MODEL);
+}
+
+export function isForegroundSelection(selection: OperatorModelSelection): boolean {
+  return (
+    selection.instanceId === FOREGROUND_PROVIDER &&
+    isForegroundModel(selection.model) &&
+    selection.options.length === 1 &&
+    selection.options[0]?.id === "reasoningEffort" &&
+    selection.options[0].value === "high"
+  );
+}
+
 const terra = evaluation?.arm === "terra";
 const label = terra ? "OpenAI" : "Fireworks";
 const ENDPOINT = terra ? "https://api.openai.com/v1" : "https://api.fireworks.ai/inference/v1";
@@ -28,10 +56,38 @@ const fields = new Set([
   "stream",
   "stream_options",
   tokenLimit,
-  ...(terra ? ["service_tier", "store"] : []),
+  ...(terra ? ["service_tier", "store"] : ["context_length_exceeded_behavior"]),
   "reasoning_effort",
 ]);
 const desktopFields = new Set([...fields, "parallel_tool_calls"]);
+
+/** Pi awaits this hook before consuming each delta. Preserve the desktop call-ID checks. */
+function pinnedApi(id: string): ProviderStreams {
+  const api = openAICompletionsApi();
+  if (terra) return api;
+  const expected =
+    id === FIREWORKS_1017_MODEL ? FIREWORKS_1017_SERVED_MODEL : FIREWORKS_SERVED_MODEL;
+  type Observer = NonNullable<StreamOptions["onProviderStreamEvent"]>;
+  const check =
+    (next?: Observer): Observer =>
+    (event, model) => {
+      if (!event || typeof event !== "object" || !("model" in event) || event.model !== expected)
+        throw new Error("Unexpected Fireworks response model");
+      return next?.(event, model);
+    };
+  return {
+    stream: (model, context, options) =>
+      api.stream(model, context, {
+        ...options,
+        onProviderStreamEvent: check(options?.onProviderStreamEvent),
+      }),
+    streamSimple: (model, context, options) =>
+      api.streamSimple(model, context, {
+        ...options,
+        onProviderStreamEvent: check(options?.onProviderStreamEvent),
+      }),
+  };
+}
 
 /**
  * DeepSeek can put reasoning in ordinary content after a tool call, with only a closing tag.
@@ -58,10 +114,13 @@ export function fireworksRoute(
   keyFile: string | undefined,
   excluded: string[],
   baseUrl = ENDPOINT,
+  id: string = FOREGROUND_MODEL,
 ) {
+  if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
+  const checkpoint = id === FIREWORKS_1017_MODEL ? "1017" : "1214";
   const model: Model<"openai-completions"> = {
-    id: FOREGROUND_MODEL,
-    name: terra ? "GPT-6.1 Terra" : "DeepSeek V4.1 Flash 1017 Ultrafast",
+    id,
+    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
     api: "openai-completions",
     provider: FOREGROUND_PROVIDER,
     baseUrl,
@@ -96,7 +155,7 @@ export function fireworksRoute(
       baseUrl,
       auth: { apiKey: storedKeyOnly },
       models: [model],
-      api: openAICompletionsApi(),
+      api: pinnedApi(id),
     }),
   );
   const fetchFor = (observation?: {
@@ -126,7 +185,7 @@ export function fireworksRoute(
             : undefined,
         validate(body) {
           if (
-            body.model !== FOREGROUND_MODEL ||
+            body.model !== id ||
             body.reasoning_effort !== "high" ||
             body.stream !== true ||
             !Array.isArray(body.messages) ||
@@ -147,7 +206,7 @@ export function fireworksRoute(
           if (terra) {
             body.service_tier = "priority";
             body.store = false;
-          }
+          } else body.context_length_exceeded_behavior = "error";
         },
       },
       observation?.admit,

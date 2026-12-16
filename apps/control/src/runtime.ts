@@ -60,7 +60,7 @@ import {
   spokenRichReply,
 } from "@overseer/operator-contract/display";
 import { driverOf } from "./operator-drivers.ts";
-import { FOREGROUND_PROVIDER, FOREGROUND_MODEL } from "@overseer/brain-operator";
+import { isForegroundSelection } from "@overseer/brain-operator";
 import { selectWindow, skyCuaObserveToolName } from "./sky-cua-observation.ts";
 import { googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveReadToolName } from "./google-drive-read.ts";
@@ -696,14 +696,7 @@ function desktopLookup(
 }
 
 function allowsWindowObservation(target: OperatorTarget) {
-  return (
-    driverOf(target) === "brain" &&
-    target.model.instanceId === FOREGROUND_PROVIDER &&
-    target.model.model === FOREGROUND_MODEL &&
-    target.model.options.length === 1 &&
-    target.model.options[0]?.id === "reasoningEffort" &&
-    target.model.options[0].value === "high"
-  );
+  return driverOf(target) === "brain" && isForegroundSelection(target.model);
 }
 const SHARED_ID = "The command ID is shared with earlier operator work";
 const REPORT_COMMAND_PREFIX = "coordinator-report:";

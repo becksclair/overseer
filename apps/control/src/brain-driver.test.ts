@@ -1180,6 +1180,9 @@ describe("brain driver", () => {
 
   test.each([
     "owner",
+    "owner-1017",
+    "missing-checkpoint",
+    "changed-checkpoint",
     "unpaired",
     "stale",
     "codex",
@@ -1214,9 +1217,13 @@ describe("brain driver", () => {
       systemPrompt: "Private foreground fixture",
       transcripts: ledger.brainTranscripts.transcripts,
     });
+    const model =
+      scenario === "owner-1017"
+        ? "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
+        : FIREWORKS_BRAIN_MODEL;
     const operators = new OperatorDrivers(
       t3,
-      { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+      { manager, foreground: { provider: FIREWORKS_PROVIDER, model }, model: DEFAULT_BRAIN_MODEL },
       (id, generation) => ledger.operatorGenerationDriver(id, generation),
     );
     const target = { pid: 4512, windowId: 4152, bundleId: "org.example.PrivateWindow" };
@@ -1230,6 +1237,33 @@ describe("brain driver", () => {
     const wire: string[] = [];
     fixture.inspect((messages) => {
       wire.push(JSON.stringify(messages));
+      if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
+        const proposal = {
+          index: 0,
+          id: "call_1",
+          type: "function",
+          function: { name: skyCuaObserveToolName, arguments: "{}" },
+        };
+        const chunks = [
+          {
+            model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+            choices: [{ index: 0, delta: { tool_calls: [proposal] }, finish_reason: null }],
+          },
+          {
+            model:
+              scenario === "changed-checkpoint"
+                ? "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+                : undefined,
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          },
+        ];
+        return new Response(
+          chunks.map((c) => "data: " + JSON.stringify(c) + "\n\n").join("") + "data: [DONE]\n\n",
+          {
+            headers: { "content-type": "text/event-stream" },
+          },
+        );
+      }
       if (wire.length === 1 && scenario !== "no-call") {
         fixture.end({ toolCall: skyCuaObserveToolName });
         fixture.answer(() => (scenario === "intermediate-text" ? "Unverified screenshot." : ""));
@@ -1304,11 +1338,11 @@ describe("brain driver", () => {
         await until(() => outcomes(ledger, id).length === 1);
         const outcome = outcomes(ledger, id)[0];
         expect(outcome?.ingestionPolicy).toBe("exclude");
-        if (scenario === "owner" || scenario === "intermediate-text") {
+        if (scenario === "owner" || scenario === "owner-1017" || scenario === "intermediate-text") {
           expect(outcome?.type).toBe("TaskCompleted");
           expect(captures).toEqual([target]);
           expect(fixture.requests.map((r) => [r.model, r.reasoningEffort, r.tools])).toEqual(
-            [1, 1].map((n) => [FIREWORKS_BRAIN_MODEL, "high", n]),
+            [1, 1].map((n) => [model, "high", n]),
           );
           expect(wire).toHaveLength(2);
           expect(wire[0]).not.toContain(encoded);
@@ -1333,7 +1367,13 @@ describe("brain driver", () => {
           expect(history).not.toContain("Unverified screenshot.");
         } else expect(outcome?.type).toBe("TaskFailed");
       }
-      if (
+      if (scenario === "missing-checkpoint" || scenario === "changed-checkpoint") {
+        expect(wire).toHaveLength(1);
+        expect(captures).toEqual([]);
+        expect(ledger.replay(id, 0).events.some((e) => e.type === "AssistantTurnFinal")).toBe(
+          false,
+        );
+      } else if (
         scenario === "window-changed" ||
         scenario === "no-call" ||
         scenario === "no-image" ||
@@ -1353,6 +1393,7 @@ describe("brain driver", () => {
         ).not.toContain("Code 425.");
       } else if (
         scenario !== "owner" &&
+        scenario !== "owner-1017" &&
         scenario !== "intermediate-text" &&
         scenario !== "cancel" &&
         scenario !== "reconnect"
@@ -2412,7 +2453,11 @@ describe("brain driver", () => {
       });
       const operators = new OperatorDrivers(
         t3,
-        { manager, foreground: FIREWORKS_PROVIDER, model: DEFAULT_BRAIN_MODEL },
+        {
+          manager,
+          foreground: { provider: FIREWORKS_PROVIDER, model: FIREWORKS_BRAIN_MODEL },
+          model: DEFAULT_BRAIN_MODEL,
+        },
         (id, generation) => ledger.operatorGenerationDriver(id, generation),
       );
       let runtime: Awaited<ReturnType<typeof start>>["runtime"];

@@ -1,0 +1,90 @@
+import { expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { BrainOperatorManager } from "./index.ts";
+import { fireworksRoute } from "./fireworks.ts";
+import { requestedModel } from "./requested-model.ts";
+import { startCompletionsFixture } from "./testing/completions-fixture.ts";
+import { freshTestDirectory } from "./testing/test-directory.ts";
+
+const latest = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+const previous = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast";
+
+test("a late checkpoint mismatch prevents delivery of earlier text and never retries", async () => {
+  const key = join(await freshTestDirectory("fireworks-checkpoint-"), "key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const fixture = startCompletionsFixture();
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Synthetic checkpoint test",
+    fireworksKeyFile: key,
+    fireworksTestBaseUrl: fixture.baseUrl,
+  });
+  fixture.inspect(() => {
+    const text = {
+      model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+      choices: [{ index: 0, delta: { content: "private answer" }, finish_reason: "stop" }],
+    };
+    const usage = { model: "private wrong model", choices: [], usage: { completion_tokens: 2 } };
+    return new Response(
+      `data: ${JSON.stringify(text)}\n\ndata: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+      {
+        headers: { "content-type": "text/event-stream" },
+      },
+    );
+  });
+  try {
+    const operator = await manager.create("test", 1, {
+      instanceId: "fireworks",
+      model: latest,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const events = await operator.events();
+    await operator.dispatch({ kind: "prompt", text: "Question", commandId: "test" });
+    const received = [];
+    for await (const event of events) {
+      received.push(event);
+      if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+    }
+    expect(received.at(-1)?.kind).toBe("failed");
+    expect(received.some((e) => e.kind === "assistant-text")).toBe(false);
+    expect(JSON.stringify(received)).not.toContain("private");
+    expect(fixture.requests).toHaveLength(1);
+  } finally {
+    await manager.close();
+    fixture.stop();
+  }
+});
+
+for (const [id, other, checkpoint] of [
+  [latest, previous, "1214"],
+  [previous, latest, "1017"],
+] as const) {
+  test(`Fireworks ${checkpoint} reports only its own High request and refuses a different router`, async () => {
+    const route = fireworksRoute(undefined, [], "http://127.0.0.1:1/v1", id);
+    expect(route.model).toMatchObject({
+      id,
+      provider: "fireworks",
+      name: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+      input: ["text", "image"],
+      contextWindow: 128000,
+      maxTokens: 8192,
+    });
+    expect(route.streamOptions).toEqual({ maxTokens: 8192, maxRetries: 0 });
+    const body = {
+      model: id,
+      messages: [{ role: "user", content: "private synthetic text" }],
+      reasoning_effort: "high",
+      max_tokens: 8192,
+      stream: true,
+    };
+    expect(requestedModel(body, id)).toEqual({ model: id, effort: "high" });
+    expect(requestedModel(body, other)).toBeUndefined();
+    expect(requestedModel({ ...body, reasoning_effort: "low" }, id)).toBeUndefined();
+    await expect(
+      route.fetch(route.model.baseUrl + "/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ ...body, model: other }),
+      }),
+    ).rejects.toThrow("Unexpected Fireworks Brain request");
+  });
+}
