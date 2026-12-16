@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+    />
+    <title>Guest video calibration</title>
+    <style>
+      /* Standalone copy of the light and dark colors from packages/ui/src/theme.css. */
+      :root {
+        color-scheme: light dark;
+        background: light-dark(#fdf7fd, #1f1a24);
+        color: light-dark(#501854, #f9f8fb);
+        font: 1.15rem/1.5 system-ui;
+      }
+      main {
+        max-width: 38rem;
+        margin: 6vh auto;
+        padding: 1rem;
+      }
+      button {
+        font: inherit;
+        padding: 0.5rem 1rem;
+      }
+      #phase {
+        font: bold clamp(2rem, 6vw, 4rem) monospace;
+        margin: 1rem 0;
+      }
+      #track {
+        background: light-dark(#f2e1f4, #362d3d);
+        height: 5rem;
+      }
+      #mark {
+        width: 10%;
+        height: 100%;
+        background: light-dark(#501854, #fbd0e8);
+      }
+      #time {
+        font: bold clamp(1rem, 3vw, 1.7rem)/1.6 monospace;
+        white-space: pre-line;
+      }
+      pre {
+        max-height: 28vh;
+        overflow: auto;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <strong>Guest video calibration</strong>
+      <section id="instructions">
+        <p>
+          Open this file alone in the synthetic guest. Start protected native recording, then select
+          Start once. Leave the page visible and untouched until End. Allow at least 60 seconds.
+        </p>
+        <p>
+          Still for 15 s → 10 changes at 1 s → 6 changes at 2 s → motion for 8 s → still for 15 s.
+        </p>
+        <button id="start">Start</button>
+      </section>
+      <section id="scene" hidden>
+        <h1 id="phase"></h1>
+        <div id="track"><div id="mark"></div></div>
+        <p id="time"></p>
+      </section>
+      <section id="results" hidden>
+        Stop recording. Compare the sequence and times with the original movie and idle callbacks.
+        The log records when the page requested each change. Reload to repeat.
+        <pre id="log"></pre>
+      </section>
+    </main>
+    <script>
+      const byId = (id) => document.getElementById(id);
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      async function run() {
+        byId("instructions").hidden = true;
+        byId("scene").hidden = false;
+        let interrupted = document.hidden;
+        document.addEventListener("visibilitychange", () => {
+          interrupted = true;
+        });
+
+        const origin = performance.now();
+        const rows = ["ID\tPhase\tElapsed ms\tGuest epoch ms"];
+        function show(phase, position) {
+          const elapsed = (performance.now() - origin).toFixed(1);
+          const wall = Date.now();
+          const id = rows.length;
+          byId("phase").textContent = `${phase}  #${id}`;
+          // A fixed center crop alternates during sparse changes. Motion uses a steady background.
+          byId("track").style.backgroundColor =
+            position === undefined ? (id % 2 ? "#111" : "#eee") : "";
+          byId("mark").style.transform = `translateX(${900 * (position ?? id % 2)}%)`;
+          byId("time").textContent = `Elapsed  +${elapsed} ms\nGuest    ${wall} ms`;
+          rows.push([id, phase, elapsed, wall].join("\t"));
+        }
+
+        // No animation loop, clock ticks or countdown during still and sparse phases.
+        show("Still");
+        await wait(15000);
+        for (const [seconds, count] of [
+          [1, 10],
+          [2, 6],
+        ]) {
+          for (let i = 0; i < count; i++) {
+            show(`${seconds} s`);
+            await wait(seconds * 1000);
+          }
+        }
+
+        const motion = performance.now();
+        while (performance.now() - motion < 8000) {
+          show("Motion", (1 - Math.cos(((performance.now() - motion) * Math.PI) / 1000)) / 2);
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        show("Still");
+        await wait(15000);
+        show("End");
+        if (interrupted) byId("phase").textContent = "End · Invalid (page hidden)";
+        byId("log").textContent = rows.join("\n");
+        byId("results").hidden = false;
+      }
+
+      byId("start").addEventListener("click", run, { once: true });
+    </script>
+  </body>
+</html>
