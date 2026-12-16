@@ -222,6 +222,9 @@ export type OperatorToolBinding = {
     canReport?: (claim?: "observed" | "effect") => boolean;
     /** A fresh view supports a description only. Pure, with no report or delivery side effects. */
     observationOnly?: () => boolean;
+    /** Nothing is pending, refused or uncertain, so a checked final result may go straight to
+     * the answer. Pure, and never a claim that the request itself is complete. */
+    canFinish?: () => boolean;
     /** After preflight the operator can flag a repeated check that returned no new evidence.
      * The host still decides whether to withhold the batch and allow a description only. */
     finishOnRepeat?: (

@@ -427,6 +427,8 @@ function requestDigest(name: string, args: unknown) {
   const entries = Object.entries(args ?? {})
     .filter(([key, value]) => {
       if (value === undefined || key === "observation" || key === "repeat_for") return false;
+      // Expected names don't change which folder is read.
+      if (name === "desktop_list_folder" && key === "finish_with") return false;
       if (name === "desktop_click")
         return !((key === "button" && value === "left") || (key === "clicks" && value === 1));
       if (name === "desktop_press_key") return !(key === "times" && value === 1);
@@ -1078,6 +1080,12 @@ export function bindDesktop(
         current() &&
         reportScope("observed") === "observed" &&
         !reportScope("effect"),
+      canFinish: () =>
+        !reading &&
+        !reportingAfterRepeat &&
+        !proposal?.remaining &&
+        current() &&
+        reportScope("observed") === "observed",
       finishOnRepeat(calls, noProgress) {
         if (reading || reportingAfterRepeat || proposal?.remaining || !current() || !calls.length)
           return false;

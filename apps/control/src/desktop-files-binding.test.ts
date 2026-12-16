@@ -216,6 +216,48 @@ test("an incidental folder check reuses only historical facts, never a tool argu
 });
 
 test.skipIf(process.platform !== "darwin")(
+  "a final check reads the disk, reports unfinished names and stays blocked by an open refusal",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    p.hooks.allowPriorListing = true;
+    const ready = p.binding.desktop!.canFinish!;
+    const names = { finish_with: ["drawing.svg", "drawing.png"] };
+    const final: [string, object] = [list, { child: "Ready", ...names }];
+    expect(ready()).toBe(false);
+    writeFileSync(path("Ready", "drawing.svg"), "drawing");
+    writeFileSync(path("Ready", "drawing.png"), "");
+    await p.batch([list, { child: "Ready" }]);
+    // Even beside UI work, historical facts cannot answer a final check.
+    const [pending] = await p.batch(final, [windows, {}]);
+    expect(pending).toMatchObject({ kind: "entries", notReady: ["drawing.png"] });
+    writeFileSync(path("Ready", "drawing.png"), "picture");
+    expect((await p.batch(final))[0]).toMatchObject({ complete: true, notReady: [] });
+    expect(ready()).toBe(true);
+    // The expected names don't make an unchanged folder look like a new page.
+    expect((await p.batch([list, { child: "Ready" }]))[0]).toMatchObject({ repeatedPage: true });
+    expect((await p.batch([list, { folder: "root", ...names }]))[0]).toMatchObject({
+      notReady: names.finish_with,
+    });
+
+    await p.batch([list, { child: "Missing" }]);
+    expect(ready()).toBe(false);
+    await p.batch(final);
+    expect(ready()).toBe(true);
+    for (const args of [
+      { finish_with: [] },
+      { finish_with: ["drawing.png", "drawing.png"] },
+      { finish_with: ["../drawing.png"] },
+      { finish_with: ["drawing.png"], cursor: crypto.randomUUID() },
+    ])
+      expect((await p.batch([list, args]))[0]).toMatchObject({ code: "InvalidArguments" });
+    await p.batch(final);
+    p.run.finish();
+    expect(ready()).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "two export sheets keep useful UI steps and skip repeated folder discovery until each Save",
   async () => {
     const { files, path } = directory();

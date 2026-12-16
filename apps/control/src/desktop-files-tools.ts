@@ -40,12 +40,21 @@ const schemas = {
         .optional(),
       folder,
       cursor,
+      finish_with: z
+        .array(new_name)
+        .min(1)
+        .refine((names) => new Set(names).size === names.length)
+        .describe(
+          "Only for the last check, once every other requested step is done. List each exact new filename this request must leave in this folder. Omit while any export, reopen or other work remains.",
+        )
+        .optional(),
     })
     .refine(
       (args) =>
         args.child === undefined ||
         (args.cursor === undefined && (args.folder === undefined || args.folder === "root")),
-    ),
+    )
+    .refine((args) => args.finish_with === undefined || args.cursor === undefined),
   desktop_find_entries: z.strictObject({
     folder,
     name: z

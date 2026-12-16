@@ -61,7 +61,7 @@ type InvalidCursor = {
   lookup?: string;
 };
 type ProposalIssue = Rejection | InvalidCursor | { childAndHandle: true };
-type Correction = ProposalIssue | "report" | "stalled";
+type Correction = ProposalIssue | "report" | "stalled" | "complete" | "unfinished";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
 const visualReport =
@@ -96,6 +96,19 @@ function correctionNote(correction: Correction, image: boolean, failure?: Window
     return (
       "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
       prose +
+      visual
+    );
+  // The host knows which files appeared. Only the model can compare that with
+  // the whole request, so let it decline without spending a proposal.
+  if (correction === "complete")
+    return (
+      "The last folder check found every final filename you listed. Each newly appeared after its own Save. This shows delivery, not contents. Compare the current request with everything established so far. If every requested part is covered, write only the final message to the owner, beginning with [observed]. Do not check again. If any requested part remains undone or was never seen, reply with only [unfinished] to continue working. No tools in this reply." +
+      prose +
+      visual
+    );
+  if (correction === "unfinished")
+    return (
+      "You said part of the request is unfinished. The files already found are delivered. Do not save or check them again. Use the offered tools for only the missing part, or answer with [observed] and the specific blocker." +
       visual
     );
   if (correction === "report")
@@ -1567,6 +1580,9 @@ class StepHistory {
   // An unrelated later private edit masks colliding names again.
   readonly privateEdits = new Set<string>();
   readonly #entered = new Map<string, { full: string; stem?: string }>();
+  // Names whose native sheet was submitted after that exact name was entered.
+  readonly #submitted = new Set<string>();
+  #pendingSave?: string;
   // Compare exact local identities between complete reads. Never put an
   // inventory of unrelated names or a reusable handle in the history.
   readonly #listings = new Map<
@@ -1586,7 +1602,12 @@ class StepHistory {
         : name === "desktop_set_value"
           ? args.value
           : undefined;
-    if (typeof value !== "string") return;
+    if (typeof value !== "string") {
+      const panel = submittedPanel(name, data);
+      if (panel === "save" && this.#pendingSave) this.#submitted.add(this.#pendingSave);
+      if (panel) this.#pendingSave = undefined;
+      return;
+    }
     const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
     const { effect, proofKind } = reportedEffect(name, data);
     const full = editDigest(value);
@@ -1602,11 +1623,14 @@ class StepHistory {
       displayName(value, ids, this.privateEdits, { verified: true })
     ) {
       this.#entered.set(digest(value), { full, stem });
+      this.#pendingSave = digest(value);
       return value;
     }
     this.privateEdits.add(full);
     if (stem) this.privateEdits.add(stem);
     if (effect === "refused" || effect === "skipped") return;
+    // This text may have replaced the name in an open sheet.
+    this.#pendingSave = undefined;
     // Drop a full name or a stem that could now echo a private edit. Distinct
     // complete filenames can share a stem without replacing each other.
     for (const [labelKey, keys] of this.#entered)
@@ -1733,6 +1757,29 @@ class StepHistory {
       if (inventory || fileStep.listedFiles || fileStep.checkedFileName || fileStep.requestedFiles)
         this.#listings.set(fileStep, { folder: key, inventory });
     }
+  }
+
+  // Every named output must be new to its folder and follow its own Save.
+  // This supports delivery only, never contents or the rest of the request.
+  delivered(frames: Frame[]) {
+    const checks = frames.filter((frame) => frame.original.arguments.finish_with !== undefined);
+    return (
+      checks.length > 0 &&
+      checks.every(({ original, fileStep, data }) => {
+        const names = original.arguments.finish_with;
+        const row = data as Record<string, unknown> | undefined;
+        return (
+          Array.isArray(names) &&
+          completeFolder(fileStep, row) &&
+          Array.isArray(row?.notReady) &&
+          !row.notReady.length &&
+          names.every(
+            (name) =>
+              fileStep?.newlyListedFiles?.includes(name) && this.#submitted.has(digest(name)),
+          )
+        );
+      })
+    );
   }
 
   listedInput(frames: Frame[], history: string) {
@@ -1894,7 +1941,7 @@ class StepHistory {
       const panel = submittedPanel(original.name, data);
       if (panel === "save")
         return notice(
-          "Save was submitted. Check the requested destination for the exact output once. A dismissed panel alone proves no save. Do not submit the same file again to check.",
+          "Save was submitted. Check the requested destination for the exact output once. If nothing else in the request remains, put every exact new filename due there in finish_with on that check. A dismissed panel alone proves no save. Do not submit the same file again to check.",
         );
       if (panel === "open")
         return notice(
@@ -2384,6 +2431,8 @@ export class ObservationRun {
   #lookups?: LookupHistory;
   #allowPriorListing = false;
   #windowFailure?: WindowFailure;
+  /** The model declined to finish. Only a later input can offer it again. */
+  #unfinished = false;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
 
@@ -2491,6 +2540,7 @@ export class ObservationRun {
         this.#allowPriorListing &&
         name === "desktop_list_folder" &&
         pending.original.arguments.cursor === undefined &&
+        pending.original.arguments.finish_with === undefined &&
         this.#batch.some(({ call: sibling }) => sibling.original.name !== "desktop_list_folder") &&
         this.#batch.every(({ call: sibling }) =>
           sibling.original.name === "desktop_list_folder"
@@ -2655,7 +2705,8 @@ export class ObservationRun {
       ? AbortSignal.any(this.#grants.map((grant) => grant.signal))
       : options?.signal;
     let attemptRecord: DesktopAdapterRecord | undefined;
-    const reportOnly = correction === "report" || correction === "stalled";
+    // Judge delivered results once. A repair or a final answer reuses the same evidence.
+    const first = correction === undefined;
     try {
       const { models, model } = this.route;
       const desktop = this.#desktop;
@@ -2699,7 +2750,21 @@ export class ObservationRun {
         // in the same proposal cannot confirm a later edit.
         for (const frame of frames)
           frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids);
+        if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
+        else if (
+          !this.#unfinished &&
+          this.#steps?.delivered(frames) &&
+          frames.every(
+            ({ original, data }) =>
+              desktopRead(original.name) && (data as { kind?: string })?.kind !== "refused",
+          ) &&
+          !requestedPolling(ctx) &&
+          desktop.canFinish?.()
+        )
+          correction = "complete";
       }
+      const reportOnly =
+        correction === "report" || correction === "stalled" || correction === "complete";
       // A historical count stays on the wire for the corresponding tool
       // call. It contributes no new evidence to the other tools' guidance.
       const evidence = frames.filter((frame) => !priorListing(frame));
@@ -2953,7 +3018,7 @@ export class ObservationRun {
       if (frames.length && !(await this.verify())) throw this.#failure("authority");
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
-      if (desktop && !correction) {
+      if (desktop && first) {
         this.#windowFailure = failure;
         this.#creditProgress(frames);
         if (
@@ -2965,6 +3030,17 @@ export class ObservationRun {
           this.#lookups = new LookupHistory();
           this.#allowPriorListing = !freshLookup.test(request ?? "");
         }
+      }
+      if (
+        correction === "complete" &&
+        (answer.stopReason !== "stop" ||
+          calls.length ||
+          answer.content.some((part) => part.type === "text" && /\[unfinished\]/iu.test(part.text)))
+      ) {
+        // Nothing from this reply runs. Work resumes with the same results and grant.
+        this.#unfinished = true;
+        attemptRecord?.({ rejection: "unfinished" });
+        return this.stream(ctx, options, "unfinished");
       }
       // A report repair cannot authorize another tool, even if a provider disregards tool_choice.
       if (reportOnly && (answer.stopReason !== "stop" || calls.length))
@@ -3007,6 +3083,7 @@ export class ObservationRun {
         }
         if (
           correction &&
+          correction !== "unfinished" &&
           calls.some(
             (call) =>
               // A correction must never assert a new reason to repeat an input,
@@ -3038,7 +3115,12 @@ export class ObservationRun {
         }
         if (protect) this.#lookups?.record(frames);
       }
-      const content = this.#content(answer, calls, frames, correction === undefined);
+      const content = this.#content(
+        answer,
+        calls,
+        frames,
+        correction === undefined || correction === "unfinished",
+      );
       if (content === "report") {
         attemptRecord?.({ rejection: "missing_observation" });
         return this.stream(ctx, options, "report");
@@ -3182,7 +3264,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

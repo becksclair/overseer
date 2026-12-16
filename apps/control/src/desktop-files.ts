@@ -98,6 +98,8 @@ export type DesktopFilesResult =
       cursor?: string;
       omitted?: number;
       complete: boolean;
+      /** Requested final names that this listing doesn't show as files with contents. */
+      notReady?: string[];
     })
   | (KnownFolders & {
       kind: "metadata";
@@ -478,6 +480,7 @@ function service(
     priorOmitted: number,
     dispatchable: () => boolean,
     live: () => boolean,
+    finish?: readonly string[],
   ): Promise<DesktopFilesResult> {
     const startIdentity = folder.identity.type === "folder" ? refresh(folder) : undefined;
     if (!startIdentity) {
@@ -685,6 +688,13 @@ function service(
       ...(nextCursor && { cursor: nextCursor }),
       ...(totalOmitted > 0 && { omitted: totalOmitted }),
       complete,
+      ...(finish && {
+        // A browser can create the name before it has written anything.
+        notReady: finish.filter(
+          (name) =>
+            !found.some((item) => item.type === "file" && item.name === name && item.size > 0n),
+        ),
+      }),
     };
   }
 
@@ -1084,7 +1094,15 @@ function service(
           return refused("StaleEntry");
         }
         if (!lookup(item, root) && !evict(1, protectedHandles())) return refused("FileLimit");
-        return await discover(issue(item, root), undefined, undefined, 0, dispatchable, live);
+        return await discover(
+          issue(item, root),
+          undefined,
+          undefined,
+          0,
+          dispatchable,
+          live,
+          call.args.finish_with,
+        );
       }
       const cursorToken = call.args.cursor;
       const savedCursor = cursorToken ? cursors.get(cursorToken) : undefined;
@@ -1110,6 +1128,7 @@ function service(
         savedCursor?.priorOmitted ?? 0,
         dispatchable,
         live,
+        call.name === "desktop_list_folder" ? call.args.finish_with : undefined,
       );
     } catch {
       return live() ? refused("FileUnavailable") : cancelled();
@@ -1133,6 +1152,8 @@ function service(
 
     const call = parseDesktopFileCall("desktop_list_folder", args);
     if (call?.name !== "desktop_list_folder" || call.args.cursor !== undefined) return;
+    // A final check must reach the disk. Earlier evidence cannot end the task.
+    if (call.args.finish_with) return;
 
     let folder: Target | undefined;
     if (call.args.child !== undefined) {

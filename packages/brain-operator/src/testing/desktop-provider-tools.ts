@@ -8,6 +8,7 @@ const rejections = [
   "pi_validation",
   "call_binding",
   "repeated_step",
+  "unfinished",
   "authority",
   "host_invoke",
   "tool_result",

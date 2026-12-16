@@ -5813,7 +5813,12 @@ describe("Fireworks foreground Brain", () => {
     const cursor = scalar.uuidv4().optional();
     const schemas = [
       blank
-        .extend({ folder: scalar.optional(), child: scalar.optional(), cursor })
+        .extend({
+          folder: scalar.optional(),
+          child: scalar.optional(),
+          cursor,
+          finish_with: scalar.array().optional(),
+        })
         .refine(
           (args) =>
             args.child === undefined ||
@@ -6727,6 +6732,205 @@ describe("Fireworks foreground Brain", () => {
     ]);
     expect(final).toContain('"listedFiles":["East.png"]');
     expect(final).not.toMatch(/newlyListedFiles|directChildOf/u);
+  });
+
+  const pressSave: Proposal = [
+    "private-press",
+    "desktop_click",
+    '{"observation":"private-observation","element":"42"}',
+  ];
+  const submitted = {
+    kind: "action",
+    action: "desktop_click",
+    effect: "changed",
+    completed: true,
+    filePanelSubmitted: "save",
+  };
+  const finish = (...names: string[]): Proposal => [
+    "private-finish",
+    fileList[1],
+    JSON.stringify({ child: "Output", finish_with: names }),
+  ];
+  const outputs = (...names: string[]) => ({
+    ...singleChart,
+    entries: names.map((name) => ({ type: "file", handle: "private-file-" + name, name })),
+    notReady: [] as string[],
+  });
+
+  async function finishRun(
+    steps: [Proposal | Proposal[], ...unknown[]][],
+    text = "Save the drawing and the whole picture in Output.",
+    canFinish = true,
+    reply?: (request: number) => string,
+  ) {
+    const h = await jointEvidence(
+      steps.map(([call]) => (Array.isArray(call[0]) ? (call as Proposal[]) : [call as Proposal])),
+      steps.flatMap(([, ...results]) => results),
+    );
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: pressSave[1],
+        description: "Click",
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ observation: field, element: field }),
+        validateRawArguments: true,
+      },
+    ];
+    h.tools.desktop!.canFinish = () => canFinish;
+    if (reply) {
+      let next = 0;
+      h.fixture.inspect((messages, tools) => {
+        h.wire.push(JSON.stringify(messages));
+        const answer = tools.length ? "" : reply(h.wire.length);
+        if (answer) return void h.fixture.answer(() => answer);
+        const step = steps[next++]?.[0];
+        if (step) return desktopProposal(step as Proposal);
+        h.fixture.answer(() => "[observed] Both files are in Output.");
+      });
+    }
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    const trace = await untilTerminal(events);
+    expect(trace.at(-1)?.kind).toBe("completed");
+    expect(JSON.stringify(trace)).not.toMatch(/finish_with|notReady|unfinished|private-/u);
+    expect(JSON.stringify(h.transcripts.commits)).not.toMatch(/notReady|unfinished|private-|East/u);
+    return { h, note: (index: number) => JSON.parse(h.wire.at(index)!).at(-1).content as string };
+  }
+  const saveBoth: [Proposal, unknown][] = [
+    [subfolder, outputs()],
+    [enterName("East.svg"), typedSave],
+    [pressSave, submitted],
+    [subfolder, outputs("East.svg")],
+    [enterName("East.png"), typedSave],
+    [pressSave, submitted],
+  ];
+
+  test("desktop goes straight to the answer once every named output follows its own Save", async () => {
+    const { h, note } = await finishRun([
+      ...saveBoth,
+      [
+        [finish("East.svg", "East.png"), list("view")],
+        outputs("East.svg", "East.png"),
+        windows("Editor"),
+      ],
+      [list("extra"), windows("Editor")],
+    ]);
+    // The proposals after the final check are never requested.
+    expect(h.calls).toHaveLength(8);
+    expect(h.wire).toHaveLength(8);
+    expect(h.fixture.requests.map(({ tools }) => tools > 0)).toEqual([
+      ...Array<boolean>(7).fill(true),
+      false,
+    ]);
+    expect(note(-1)).toContain("Compare the current request");
+    expect(note(-1)).toContain("[unfinished]");
+    expect(note(-1)).not.toMatch(/East|Output|private-/u);
+  });
+
+  test("desktop resumes with tools when the model finds unfinished work and asks only once", async () => {
+    const { h, note } = await finishRun(
+      [
+        ...saveBoth,
+        [finish("East.svg", "East.png"), outputs("East.svg", "East.png")],
+        [finish("East.svg", "East.png"), outputs("East.svg", "East.png")],
+        [list("reopened"), windows("Editor")],
+      ],
+      undefined,
+      true,
+      () => "[unfinished]",
+    );
+    expect(h.calls).toHaveLength(9);
+    // Only the declined answer lacks tools. Checking again cannot end the remaining work.
+    expect(h.fixture.requests.map(({ tools }) => tools > 0)).toEqual([
+      ...Array<boolean>(7).fill(true),
+      false,
+      ...Array<boolean>(3).fill(true),
+    ]);
+    expect(note(8)).toContain("only the missing part");
+  });
+
+  const both = outputs("East.svg", "East.png");
+  const finalCheck = finish("East.svg", "East.png");
+  type Case = [
+    label: string,
+    steps: [Proposal | Proposal[], ...unknown[]][],
+    options: { text?: string; ready?: boolean },
+  ];
+  test.each<Case>([
+    ["a Save never submitted", [...saveBoth.slice(0, 5), [finalCheck, both]], {}],
+    [
+      "a file already there",
+      [
+        [subfolder, outputs("East.png")],
+        ...saveBoth.slice(1, 3),
+        [subfolder, both],
+        ...saveBoth.slice(4),
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    [
+      "no earlier folder check",
+      [...saveBoth.slice(1, 3), [finish("East.svg"), outputs("East.svg")]],
+      {},
+    ],
+    ["an empty file", [...saveBoth, [finalCheck, { ...both, notReady: ["East.png"] }]], {}],
+    [
+      "a missing file",
+      [...saveBoth, [finalCheck, { ...outputs("East.svg"), notReady: ["East.png"] }]],
+      {},
+    ],
+    [
+      "a wrong extension",
+      [...saveBoth, [finish("East.svg", "East.jpg"), outputs("East.svg", "East.jpg")]],
+      {},
+    ],
+    ["an incomplete listing", [...saveBoth, [finalCheck, { ...both, complete: false }]], {}],
+    [
+      "a different root",
+      [...saveBoth, [finalCheck, { ...both, root: { ...both.root, handle: "private-other" } }]],
+      {},
+    ],
+    ["no stated outcome", [...saveBoth, [subfolder, both]], {}],
+    [
+      "text typed after the name",
+      [
+        ...saveBoth.slice(0, 5),
+        [enterName("Other"), typed("changed")],
+        [pressSave, submitted],
+        [finalCheck, both],
+      ],
+      {},
+    ],
+    ["a refused sibling", [...saveBoth, [[finalCheck, preview], both, denial]], {}],
+    [
+      "a later replacement",
+      [
+        ...saveBoth,
+        [subfolder, both],
+        [
+          finalCheck,
+          {
+            ...both,
+            entries: both.entries.map((entry) => ({ ...entry, handle: entry.handle + "-new" })),
+          },
+        ],
+      ],
+      {},
+    ],
+    ["unsettled host evidence", [...saveBoth, [finalCheck, both]], { ready: false }],
+    [
+      "requested polling",
+      [...saveBoth, [finalCheck, both]],
+      { text: "Keep checking Output until both files appear." },
+    ],
+  ])("desktop keeps working after %s", async (_, steps, { text, ready }) => {
+    const { h } = await finishRun(steps, text, ready);
+    expect(h.fixture.requests.every(({ tools }) => tools > 0)).toBe(true);
   });
 
   test("desktop retires a changed or removed output without losing unrelated facts", async () => {
@@ -9559,7 +9763,7 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400600) };
+    const large = { ...empty, padding: "q".repeat(400500) };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
