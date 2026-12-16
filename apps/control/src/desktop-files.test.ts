@@ -20,6 +20,7 @@ import { setImmediate } from "node:timers/promises";
 import { DesktopAccess } from "./desktop-access.ts";
 import {
   createDesktopFiles,
+  desktopFileRefusals,
   desktopFileTools,
   isDesktopFileRead,
   type DesktopFiles,
@@ -153,6 +154,9 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     expect(await f.invoke(list, { child: "Ready", folder: literal.folder })).toMatchObject({
       code: "InvalidArguments",
     });
+    expect(await f.invoke(list, { child: "Ready", folder: original.root.handle })).toMatchObject({
+      code: "InvalidArguments",
+    });
     expect(await f.invoke(find, { child: "Ready", name: "alpha" })).toMatchObject({
       code: "InvalidArguments",
     });
@@ -185,6 +189,261 @@ describe.if(process.platform === "darwin")("named child of the original Finder f
     expect(readdirSync(dir)).toEqual([]);
     f.stop.abort();
     expect(await f.invoke(list, { child: "Ready" })).toMatchObject({ kind: "cancelled" });
+  });
+
+  test("refusing the literal pinned root name as child guides to root without reinterpreting or leaking", async () => {
+    using f = fixture();
+    const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+      chflags: { args: ["ptr", "u32"], returns: "i32" },
+    });
+    const hiddenRootChild = join(f.root, "Work");
+    try {
+      for (const args of [{ child: "Work" }, { folder: "root", child: "Work" }]) {
+        const refused = await f.invoke(list, args);
+        expect(refused).toMatchObject({ kind: "refused", code: "StaleEntry" });
+        if (refused.kind !== "refused") throw new Error("Expected refusal");
+        expect(refused.reason).not.toBe(desktopFileRefusals.StaleEntry);
+        expect(refused.reason).toContain("original Finder folder");
+        expect(refused.reason).toContain("still accessible");
+        expect(refused.reason).toContain('{"folder":"root"}');
+        const serialized = JSON.stringify(refused);
+        for (const secret of [f.base, f.root, "Work", "Ready", "Archive", "alpha.txt"]) {
+          expect(serialized).not.toContain(secret);
+        }
+      }
+
+      // Hidden same-named child behaves identically to absent so hidden entries are never leaked.
+      mkdirSync(hiddenRootChild);
+      expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0x8000)).toBe(0);
+      const hiddenRefused = await f.invoke(list, { child: "Work" });
+      expect(hiddenRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
+      if (hiddenRefused.kind !== "refused") throw new Error("Expected refusal");
+      expect(hiddenRefused.reason).toContain('{"folder":"root"}');
+      expect(libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0)).toBe(0);
+      rmSync(hiddenRootChild, { recursive: true });
+
+      // Wrong case or non-root child names keep the generic StaleEntry refusal.
+      for (const child of ["work", "Absent", "Elsewhere"]) {
+        expect(await f.invoke(list, { child })).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+      }
+
+      // Non-folder, symlink, or case-different child at the root name keeps generic StaleEntry.
+      writeFileSync(join(f.root, "Work"), "not-a-folder");
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "Work"));
+
+      symlinkSync(f.outside, join(f.root, "Work"));
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "Work"));
+
+      // Finder alias at the root name is omitted, not absent -> generic StaleEntry.
+      const setxattr = dlopen("/usr/lib/libSystem.B.dylib", {
+        setxattr: { args: ["ptr", "ptr", "ptr", "u64", "u32", "i32"], returns: "i32" },
+      });
+      try {
+        const aliasPath = join(f.root, "Work");
+        writeFileSync(aliasPath, "");
+        const aliasInfo = Buffer.alloc(32);
+        aliasInfo.writeUInt16BE(0x8000, 8);
+        expect(
+          setxattr.symbols.setxattr(
+            Buffer.from(aliasPath + "\0"),
+            Buffer.from("com.apple.FinderInfo\0"),
+            aliasInfo,
+            32,
+            0,
+            0,
+          ),
+        ).toBe(0);
+        expect(await f.invoke(list, { child: "Work" })).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+        rmSync(aliasPath);
+      } finally {
+        setxattr.close();
+      }
+
+      mkdirSync(join(f.root, "work"));
+      expect(await f.invoke(list, { child: "Work" })).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+      rmSync(join(f.root, "work"), { recursive: true });
+
+      // A genuine visible subfolder with the same literal name as the root still resolves and proves moves.
+      mkdirSync(join(f.root, "Work"));
+      writeFileSync(join(f.root, "Work", "nested.txt"), "inside-same-named-child");
+      const sameNamed = entries(await f.invoke(list, { child: "Work" }));
+      expect(sameNamed).toMatchObject({
+        folderName: "Work",
+        complete: true,
+        entries: [{ name: "nested.txt", type: "file" }],
+      });
+      expect(sameNamed.folder).not.toBe(sameNamed.root.handle);
+      const ready = entries(await f.invoke(list, { child: "Ready" }));
+      expect(
+        await f.invoke(move, {
+          source: handle(sameNamed, "nested.txt"),
+          folder: ready.folder,
+        }),
+      ).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+        proof: {
+          kind: "file_moved",
+          folder: ready.folder,
+          folderName: "Ready",
+          sourceFolderName: "Work",
+          name: "nested.txt",
+          sourceAbsent: true,
+        },
+      });
+      expect(readFileSync(join(f.root, "Ready", "nested.txt"), "utf8")).toBe(
+        "inside-same-named-child",
+      );
+      expect(existsSync(join(f.root, "Work", "nested.txt"))).toBe(false);
+    } finally {
+      if (existsSync(hiddenRootChild)) {
+        libc.symbols.chflags(Buffer.from(hiddenRootChild + "\0"), 0);
+      }
+      libc.close();
+    }
+  });
+
+  test("root-name child guidance preserves NFC literal rules, stale-root races, correction scope, and Stop", async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "desktop-files-nfc-")));
+    const nfc = "R\u00e9sum\u00e9";
+    const nfd = "Re\u0301sume\u0301";
+    const rootPath = join(base, nfc);
+    const outsidePath = join(base, "Elsewhere");
+    mkdirSync(rootPath);
+    mkdirSync(outsidePath);
+    const svc = createDesktopFiles(rootPath, identity(rootPath))!;
+    const stop = new AbortController();
+    let callNum = 0;
+    const makeGrant = (): Grant => ({
+      signal: stop.signal,
+      isCurrent: () => true,
+      toolCallId: `nfc-${++callNum}`,
+      input: { ready: async () => true, dispatchable: () => true, speechEpoch: () => 0 },
+    });
+    try {
+      const rootListing = entries(await svc.invoke(list, { folder: "root" }, makeGrant()));
+      const actualRootName = rootListing.root.name;
+      const otherForm = actualRootName === nfc ? nfd : nfc;
+
+      // Exact literal root name gets root-child guidance; canonically equivalent other NFC/NFD form does not.
+      const literalRefused = await svc.invoke(list, { child: actualRootName }, makeGrant());
+      expect(literalRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
+      if (literalRefused.kind !== "refused") throw new Error("Expected refusal");
+      expect(literalRefused.reason).toContain('{"folder":"root"}');
+
+      expect(await svc.invoke(list, { child: otherForm }, makeGrant())).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+
+      // A child stored in the other Unicode normalization form is NOT absent -> generic StaleEntry.
+      mkdirSync(join(rootPath, otherForm));
+      const actualChild = readdirSync(rootPath)[0];
+      if (actualChild && actualChild !== actualRootName) {
+        expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+          kind: "refused",
+          code: "StaleEntry",
+          reason: desktopFileRefusals.StaleEntry,
+        });
+        const resolvedOther = entries(await svc.invoke(list, { child: actualChild }, makeGrant()));
+        expect(resolvedOther.folder).not.toBe(rootListing.root.handle);
+        expect(resolvedOther.folderName).toBe(actualChild);
+      }
+      rmSync(join(rootPath, otherForm), { recursive: true });
+
+      // Correction scope keeps root-name child guidance when intact and still rejects wrong roots.
+      const outcome: FileOutcome = {};
+      using corr = fixture(outcome);
+      const corrRoot = entries(await corr.invoke(list));
+      expect(
+        await corr.invoke(move, {
+          source: handle(corrRoot, "alpha.txt"),
+          folder: handle(corrRoot, "Archive"),
+        }),
+      ).toMatchObject({ effect: "verified" });
+      corr.service.dispose();
+      const correcting = createDesktopFiles(corr.root, corr.expected, {
+        correcting: outcome.verified,
+      })!;
+      try {
+        const corrRefused = await correcting.invoke(list, { child: "Work" }, corr.grant());
+        expect(corrRefused).toMatchObject({ kind: "refused", code: "StaleEntry" });
+        if (corrRefused.kind !== "refused") throw new Error("Expected refusal");
+        expect(corrRefused.reason).toContain('{"folder":"root"}');
+        expect(
+          createDesktopFiles(corr.outside, undefined, { correcting: outcome.verified }),
+        ).toBeUndefined();
+      } finally {
+        correcting.dispose();
+      }
+
+      // Speech change during readiness refuses with SpeechChanged rather than root guidance.
+      const speechGrant = makeGrant();
+      speechGrant.input.ready = async () => {
+        speechGrant.input.speechEpoch = () => 1;
+        return true;
+      };
+      expect(await svc.invoke(list, { child: actualRootName }, speechGrant)).toMatchObject({
+        kind: "refused",
+        code: "SpeechChanged",
+      });
+
+      // Replacing the pinned root during readiness returns generic StaleEntry (root is no longer accessible).
+      const raceGrant = makeGrant();
+      raceGrant.input.ready = async () => {
+        renameSync(rootPath, join(outsidePath, "moved-root"));
+        mkdirSync(rootPath);
+        return true;
+      };
+      expect(await svc.invoke(list, { child: actualRootName }, raceGrant)).toEqual({
+        kind: "refused",
+        code: "StaleEntry",
+        reason: desktopFileRefusals.StaleEntry,
+      });
+
+      // Removing the pinned root entirely fails closed as FileUnavailable, never root-child guidance.
+      rmSync(rootPath, { recursive: true });
+      expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+        kind: "refused",
+        code: "FileUnavailable",
+        reason: desktopFileRefusals.FileUnavailable,
+      });
+
+      // Stop still cancels immediately even when child matches pinned root name.
+      stop.abort();
+      expect(await svc.invoke(list, { child: actualRootName }, makeGrant())).toEqual({
+        kind: "cancelled",
+        dispatched: false,
+      });
+    } finally {
+      svc.dispose();
+      rmSync(base, { recursive: true });
+    }
   });
 });
 
@@ -270,6 +529,27 @@ test("the first file lookup needs no handle and never offers a placeholder capab
     );
   }
   expect(listing.description).toContain('{"folder":"root"}');
+  expect(listing.description).toContain("without a folder handle or cursor");
+  expect(listing.description.length).toBeLessThanOrEqual(584);
+  const listSchemaJson = listing.inputSchema.toJSONSchema({ io: "input" }) as {
+    properties?: { child?: { description?: string } };
+  };
+  const childDesc = listSchemaJson.properties?.child?.description ?? "";
+  expect(childDesc).toContain("not the root itself");
+  expect(childDesc).toContain("never pass a folder handle or cursor");
+  expect(childDesc.length).toBeLessThanOrEqual(133);
+  const rootHandle = crypto.randomUUID();
+  const invalidWithHandle = listing.inputSchema.safeParse({
+    child: "Drawings",
+    folder: rootHandle,
+  });
+  expect(invalidWithHandle.success).toBe(false);
+  if (!invalidWithHandle.success) {
+    expect(invalidWithHandle.error.issues.every((issue) => issue.path.length === 0)).toBe(true);
+  }
+  expect(listing.inputSchema.safeParse({ child: "Drawings" }).success).toBe(true);
+  expect(listing.inputSchema.safeParse({ child: "Drawings", folder: "root" }).success).toBe(true);
+  expect(listing.inputSchema.safeParse({ folder: rootHandle }).success).toBe(true);
   for (const tool of [listing, search]) {
     const schema = JSON.stringify(tool.inputSchema.toJSONSchema({ io: "input" }));
     expect(schema).toContain("Omit cursor");

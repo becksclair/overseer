@@ -119,8 +119,11 @@ export type DesktopFiles = {
   dispose(): void;
 };
 
-function refused(code: Code) {
-  return { kind: "refused" as const, code, reason: desktopFileRefusals[code] };
+const rootNameAsChildRefusal =
+  'That name matches the original Finder folder itself, which is still accessible; it has no child folder with that name. Use {"folder":"root"} to list the root, not child.';
+
+function refused(code: Code, reason = desktopFileRefusals[code]) {
+  return { kind: "refused" as const, code, reason };
 }
 function cancelled(dispatched = false) {
   return { kind: "cancelled" as const, dispatched };
@@ -936,8 +939,15 @@ function service(
           item.type !== "folder" ||
           item.dev !== pinned.dev ||
           item.name !== call.args.child
-        )
+        ) {
+          if (
+            (item === "absent" || item === "hidden") &&
+            call.args.child === pinned.name &&
+            refresh(root)
+          )
+            return refused("StaleEntry", rootNameAsChildRefusal);
           return refused("StaleEntry");
+        }
         if (!lookup(item, root) && !evict(1, protectedHandles())) return refused("FileLimit");
         return await discover(issue(item, root), undefined, undefined, 0, dispatchable, live);
       }
