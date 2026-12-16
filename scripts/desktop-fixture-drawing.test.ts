@@ -377,6 +377,19 @@ describe("verifyExcalidrawScene", () => {
     expect(res.connectorSpansBoxes).toBe(true);
     expect(res.labelCaseMismatches).toEqual(["Intake", "Ship"]);
   });
+
+  test("an exact case requirement still allows a label to wrap inside its box", () => {
+    const wrapped = JSON.stringify(sampleValidExcalidrawScene()).replaceAll(
+      "Intake",
+      "First\\nPass",
+    );
+    const exact = verifyExcalidrawScene(wrapped, ["First Pass", "Ship"], { exactCase: true });
+    expect(exact.ok).toBe(true);
+    expect(exact.labelCaseMismatches).toEqual([]);
+    const mismatch = verifyExcalidrawScene(wrapped, ["First pass", "Ship"], { exactCase: true });
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.labelCaseMismatches).toEqual(["First pass"]);
+  });
 });
 
 describe("verifyPngDrawing and verifyPngBlankCanvas", () => {
