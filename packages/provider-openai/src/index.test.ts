@@ -20,6 +20,7 @@ import {
 const SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n";
 const TIMING = {
   startupMs: 1_000,
+  closeDrainMs: 5_000,
   userTurnGapMs: 30,
   delegatedTurnGapMs: 10,
   assistantTurnGapMs: 30,
@@ -67,6 +68,7 @@ function harness(
   const turns: LiveTurn[] = [];
   const standby: unknown[] = [];
   const usage: unknown[] = [];
+  const providerClosed = jest.fn(() => {});
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
   const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
@@ -125,6 +127,7 @@ function harness(
     ...(options.desktopMode && { desktopMode: () => options.desktopMode }),
     onStandby: (change) => standby.push(change),
     onUsage: (sample) => usage.push(sample),
+    onProviderClosed: providerClosed,
     onError: (error) => errors.push(error),
     onRecording: (recording) => recordings.push(recording),
     activeTask: () => state.activeTask,
@@ -162,6 +165,7 @@ function harness(
     turns,
     standby,
     usage,
+    providerClosed,
     errors,
     recordings,
     classified,
@@ -706,6 +710,105 @@ describe("OpenAiLiveGateway", () => {
     } finally {
       live.gateway.closeAll();
     }
+  });
+
+  test.each(["local", "provider"] as const)(
+    "final closure reports cumulative usage once after %s hangup",
+    async (side) => {
+      const live = harness();
+      await live.start();
+      const recipient = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+      const close = jest.fn(() => {});
+      live.socket().close = close;
+      live.push({ type: "session.usage.updated", usage: { seconds: 4 } });
+      if (side === "local") {
+        live.gateway.closeCall("voice-1");
+        expect(live.gateway.isCallActive(recipient)).toBeFalse();
+        live.say("Start another task");
+        live.delegate("late");
+        live.push({ type: "session.paused" });
+        live.push({ type: "session.usage.updated", usage: { seconds: 5 } });
+        live.socket().onmessage({ data: "broken" });
+        live.push({ type: "session.closed", session_id: "another" });
+        expect(close).not.toHaveBeenCalled();
+        expect(live.providerClosed).not.toHaveBeenCalled();
+      }
+      const final = {
+        type: "session.closed",
+        usage: { seconds: 9, active_seconds: 7, paused_seconds: 2 },
+      };
+      live.push(final);
+      live.push(final);
+      live.gateway.closeCall("voice-1");
+      expect(live.gateway.isCallActive(recipient)).toBeFalse();
+      expect(live.usage).toEqual([
+        { ...recipient, seconds: 4 },
+        { ...recipient, seconds: 9, activeSeconds: 7, pausedSeconds: 2 },
+      ]);
+      expect(live.providerClosed.mock.calls).toEqual([[]]);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(live.sent.map((frame) => frame.type)).toEqual(
+        side === "local" ? ["session.close"] : [],
+      );
+      expect(live.standby).toEqual([]);
+      expect(live.calls).toEqual([]);
+      expect(live.turns).toEqual([]);
+    },
+  );
+
+  test.each(["error", "provider error", "failed close", "disconnect", "timeout", "dispose"])(
+    "a close drain ending in %s cannot confirm or accept a late receipt",
+    async (reason) => {
+      const live = harness({ timing: { closeDrainMs: 12 } });
+      await live.start();
+      const close = jest.fn(() => {});
+      live.socket().close = close;
+      live.gateway.closeCall("voice-1");
+      if (reason === "error") live.socket().onerror(new Error("lost"));
+      if (reason === "provider error") live.push({ type: "error" });
+      if (reason === "failed close")
+        live.push({ type: "session.closed", error: { code: "failed" } });
+      if (reason === "disconnect") live.socket().onclose();
+      if (reason === "timeout") await Bun.sleep(35);
+      if (reason === "dispose") live.gateway.closeAll();
+      live.push({ type: "session.closed", usage: { seconds: 8 } });
+      expect(live.providerClosed).not.toHaveBeenCalled();
+      expect(live.usage).toEqual([]);
+      expect(close).toHaveBeenCalledTimes(reason === "disconnect" ? 0 : 1);
+      expect(live.sent).toHaveLength(1);
+    },
+  );
+
+  test("a close receipt can arrive synchronously while sending the hangup", async () => {
+    const live = harness();
+    await live.start();
+    live.socket().send = () => {
+      live.push({ type: "session.closed" });
+      live.push({ type: "session.closed" });
+    };
+    live.gateway.closeCall("voice-1");
+    expect(live.providerClosed).toHaveBeenCalledTimes(1);
+    expect(live.usage).toEqual([]);
+  });
+
+  test("a close drain belongs to the exact sideband even across a replacement call", async () => {
+    const live = harness();
+    await live.start();
+    const detached = live.socket();
+    detached.onclose();
+    const recipient = { voiceSessionId: "voice-1", providerSessionId: "live_1" };
+    await live.gateway.waitUntilConnected(recipient, 500);
+    const closing = live.socket();
+    live.gateway.closeCall("voice-1");
+    await live.start();
+    const receipt = { data: JSON.stringify({ type: "session.closed" }) };
+    detached.onmessage(receipt);
+    expect(live.providerClosed).not.toHaveBeenCalled();
+    closing.onmessage(receipt);
+    expect(live.providerClosed).toHaveBeenCalledTimes(1);
+    expect(live.usage).toEqual([]);
+    expect(live.gateway.isCallActive(recipient)).toBeTrue();
+    live.gateway.closeAll();
   });
 
   test("standby leaves the call attached, with distinct transitions and cumulative usage", async () => {

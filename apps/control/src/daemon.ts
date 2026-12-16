@@ -485,6 +485,7 @@ async function startDaemon(
     process.env.OVERSEER_WORKING_NUDGES === "off"
       ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
       : {}),
+    onProviderClosed: () => console.log("Live session closed by provider"),
     onUsage: ({ seconds, activeSeconds, pausedSeconds, contextRatio }) =>
       console.log(
         `Live usage: ${seconds ?? "?"} billable s (active ${activeSeconds ?? "?"}, standby ${pausedSeconds ?? "?"}), context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,

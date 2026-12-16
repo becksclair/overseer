@@ -215,6 +215,7 @@ export type VisualQuestion = {
 
 const DEFAULT_TIMING = {
   startupMs: 8_000,
+  closeDrainMs: 5_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
   desktopClarificationMs: 120_000,
   /** After successful headers, give an abandoned JSON answer time to identify the session to close. */
@@ -306,6 +307,8 @@ export type LiveGatewayOptions = {
     pausedSeconds?: number;
     contextRatio?: number;
   }) => void;
+  /** Confirmed by the provider, never inferred from local teardown. */
+  onProviderClosed?: () => void;
   /** Live compacted the conversation (see `LiveContextMeter`); state was re-seeded. */
   onContextCompacted?: (compaction: {
     voiceSessionId: string;
@@ -885,6 +888,7 @@ export class OpenAiLiveGateway {
   private readonly creating = new Map<string, AbortController>();
 
   private shutdownGeneration = 0;
+  private readonly closeDrains = new Map<Socket, Timer>();
   private readonly pendingHangups = new Map<
     string,
     { voiceSessionId: string; retry(): Promise<void> }
@@ -1191,14 +1195,15 @@ export class OpenAiLiveGateway {
           for (const { delegationId, note, kind } of call.untold.splice(0))
             this.tell(call, delegationId, note, kind);
         },
-        message: (event) => {
+        message: (event, socket) => {
           // A detached socket cannot supply new desktop speech or settle an exchange.
           if (detached) {
             call.ordinary?.lostSideband();
-            if (this.desktopMode(call)) return;
+            if (call.closed || this.desktopMode(call)) return;
           }
           this.handleMessage(
             call,
+            socket,
             typeof event?.data === "string" ? event.data : String(event?.data ?? event),
           );
         },
@@ -1225,7 +1230,7 @@ export class OpenAiLiveGateway {
     providerSessionId: string,
     handlers: {
       open(socket: Socket): void;
-      message?(event: any): void;
+      message?(event: any, socket: Socket): void;
       close?(socket: Socket): void;
     },
     signal: AbortSignal,
@@ -1239,14 +1244,17 @@ export class OpenAiLiveGateway {
           state = "closed";
           signal.removeEventListener("abort", aborted);
           reject(error instanceof Error ? error : new Error("sideband unavailable"));
-        } else if (state === "open") this.opts.onError?.(error);
+        } else if (state === "open") {
+          if (socket && this.finishCloseDrain(socket)) return;
+          this.opts.onError?.(error);
+        }
       };
       const aborted = () => {
         failed(signal.reason);
         socket?.close();
       };
       const message = (event: any) => {
-        if (state === "open") handlers.message?.(event);
+        if (state === "open" && socket) handlers.message?.(event, socket);
       };
       signal.addEventListener("abort", aborted, { once: true });
       const factory = this.opts.socketFactory ?? defaultSocketFactory;
@@ -1270,7 +1278,10 @@ export class OpenAiLiveGateway {
           };
           const close = () => {
             if (state === "opening") failed(new Error("sideband unavailable"));
-            else if (state === "open") handlers.close?.(created);
+            else if (state === "open") {
+              this.finishCloseDrain(created, true);
+              handlers.close?.(created);
+            }
           };
           if (created.on) {
             created.on("open", open);
@@ -1322,13 +1333,46 @@ export class OpenAiLiveGateway {
     }, delay);
   }
 
-  private handleMessage(call: ActiveCall, raw: string): void {
-    if (call.closed) return;
+  private finishCloseDrain(socket: Socket, disconnected = false): boolean {
+    const timer = this.closeDrains.get(socket);
+    if (!timer) return false;
+    this.closeDrains.delete(socket);
+    clearTimeout(timer);
+    if (!disconnected) socket.close();
+    return true;
+  }
+
+  private handleMessage(call: ActiveCall, socket: Socket, raw: string): void {
+    if (call.providerEnded || (call.closed && !this.closeDrains.has(socket))) return;
     let event: Record<string, any>;
     try {
       event = JSON.parse(raw) as Record<string, any>;
     } catch {
       call.ordinary?.discard();
+      return;
+    }
+    if (!event || typeof event !== "object") return;
+    if (event.type === "session.closed") {
+      if (!call.closed && socket !== call.socket) return;
+      if (
+        [event.session_id, event.session?.id].some(
+          (id) => id !== undefined && id !== call.providerSessionId,
+        )
+      )
+        return;
+      if (typeof event.event_id === "string" && call.seen.has(event.event_id)) return;
+      call.providerEnded = true;
+      call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
+      if (call.closed) this.finishCloseDrain(socket);
+      else this.closeCall(call.voiceSessionId);
+      if (event.usage) this.usage(call, event);
+      if (!event.error) this.opts.onProviderClosed?.();
+      return;
+    }
+    // Local authority is gone. Never route a late transcript, usage tick or
+    // delegation, even if a new call has already reused the logical session.
+    if (call.closed) {
+      if (event.type === "error") this.finishCloseDrain(socket);
       return;
     }
     if (typeof event.event_id === "string") {
@@ -1348,11 +1392,7 @@ export class OpenAiLiveGateway {
     else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
-    else if (event.type === "session.closed") {
-      call.providerEnded = true;
-      if (event.usage) this.usage(call, event);
-      this.closeCall(call.voiceSessionId);
-    } else if (event.type === "error")
+    else if (event.type === "error")
       this.opts.onError?.(
         new Error(`Live session error: ${event.error?.message ?? event.error?.code ?? "unknown"}`),
       );
@@ -1370,7 +1410,7 @@ export class OpenAiLiveGateway {
       ...(typeof paused_seconds === "number" ? { pausedSeconds: paused_seconds } : {}),
       ...(call.meter.ratio !== undefined ? { contextRatio: call.meter.ratio } : {}),
     });
-    if (!compaction) return;
+    if (!compaction || call.closed || call.providerEnded) return;
     // Appended instructions survive a compaction; thinking and commentary may not, and the
     // replacement engine keeps only about 8,000 tokens of history. Restate what she must not lose.
     call.background.push(() => {
@@ -3660,14 +3700,20 @@ export class OpenAiLiveGateway {
     const socket = call.socket;
     call.socket = undefined;
     call.connected = false;
-    if (!call.providerEnded) {
+    if (call.providerEnded) socket?.close();
+    else {
       try {
+        if (socket) {
+          const timer = setTimeout(() => this.finishCloseDrain(socket), this.timing.closeDrainMs);
+          timer.unref?.();
+          this.closeDrains.set(socket, timer);
+        }
         sendProviderHangup(socket);
       } catch {
+        if (socket) this.finishCloseDrain(socket);
         this.queueProviderHangup(voiceSessionId, call.providerSessionId);
       }
     }
-    if (socket) setTimeout(() => socket.close(), 500).unref?.();
     if (this.opts.recordCalls) void this.fetchRecording(call);
   }
 
@@ -3703,6 +3749,7 @@ export class OpenAiLiveGateway {
     const queued = [...this.pendingHangups.values()];
     for (const call of this.calls.values()) call.ordinary = undefined;
     for (const id of new Set([...this.creating.keys(), ...this.calls.keys()])) this.closeCall(id);
+    for (const socket of this.closeDrains.keys()) this.finishCloseDrain(socket);
     for (const pending of queued) void pending.retry().catch((error) => this.opts.onError?.(error));
     this.pendingHangups.clear();
   }
