@@ -28,9 +28,21 @@ type Cursor = {
   priorOmitted: number;
 };
 type Action = Extract<DesktopFileCall, { args: { source: string } }>;
-type Grant = Required<Live> & {
+export type DesktopFileGrant = Required<Live> & {
   toolCallId: string;
   selection?(observation: string): { windowId: number; name: string } | undefined;
+};
+type Grant = DesktopFileGrant;
+
+export type HistoricalDesktopListing = {
+  readonly kind: "prior_listing";
+  readonly historical: true;
+  /** Visible name of the listed folder. Never a path or handle. */
+  readonly folderName: string;
+  /** True only when the listing is for the pinned original Finder root. */
+  readonly isRoot: boolean;
+  /** Count of visible entries in the earlier complete listing. No raw names or handles. */
+  readonly entryCount: number;
 };
 
 /** Private response from the signed Finder helper. No paths, IDs or hashes go on the wire. */
@@ -115,7 +127,19 @@ export type DesktopFiles = {
   /** Host-only bookkeeping. Never accepted as a handle or sent to the model. */
   sourceKey(handle: string): string | undefined;
   recordBrowserInput?(originHash: string, atMs: number): void;
-  invoke(name: string, args: unknown, grant: Grant): Promise<DesktopFilesResult>;
+  /**
+   * Opt-in task-local reuse for a previously completed, unpaginated, visible
+   * desktop_list_folder result (root, exact direct child, or live folder handle).
+   * Always returns a historical prior_listing summary without raw names, handles,
+   * or fresh metadata, or undefined on any unavailability, invalidation, or uncertainty.
+   */
+  reuseListing?(args: unknown, grant: DesktopFileGrant): HistoricalDesktopListing | undefined;
+  /**
+   * Explicitly invalidate reusable listings (e.g. post-save or binding-known mutation)
+   * without disturbing live handles, cursors, attempts, or verified receipts.
+   */
+  invalidateListings?(): void;
+  invoke(name: string, args: unknown, grant: DesktopFileGrant): Promise<DesktopFilesResult>;
   dispose(): void;
 };
 
@@ -138,6 +162,16 @@ function matches(a: FileIdentity, b: FileIdentity) {
     a.name === b.name &&
     (a.type === "folder" ||
       (a.changed === b.changed && a.modified === b.modified && a.size === b.size))
+  );
+}
+function sameFolderSnapshot(a: FileIdentity, b: FileIdentity) {
+  return (
+    sameObject(a, b) &&
+    a.type === "folder" &&
+    a.name === b.name &&
+    a.modified === b.modified &&
+    a.changed === b.changed &&
+    a.size === b.size
   );
 }
 const child = (folder: Target, name: string) =>
@@ -197,10 +231,11 @@ export function createDesktopFiles(
   expected?: { dev: string; ino: string; birth?: string },
   outcome: FileOutcome = {},
   downloads?: DownloadAccess,
+  openRoot: (path: string) => DesktopRoot | undefined = openDesktopRoot,
 ): DesktopFiles | undefined {
   let directory: DesktopRoot | undefined;
   try {
-    directory = openDesktopRoot(root);
+    directory = openRoot(root);
     const pinned = directory?.pinned();
     if (
       directory &&
@@ -213,18 +248,31 @@ export function createDesktopFiles(
           String(pinned.ino) === expected.ino &&
           (expected.birth === undefined || String(pinned.birth) === expected.birth)))
     )
-      return service(directory, pinned, outcome, outcome.correcting ? undefined : downloads);
+      return service(
+        directory,
+        pinned,
+        outcome,
+        outcome.correcting ? undefined : downloads,
+        openRoot,
+      );
   } catch {
     // Unsupported host, inaccessible folder or missing native primitive. No path diagnostics.
   }
   directory?.close();
 }
 
+type CachedListing = {
+  readonly folderIdentity: FileIdentity;
+  readonly entries: readonly { readonly relative: string; readonly identity: FileIdentity }[];
+  readonly listing: HistoricalDesktopListing;
+};
+
 function service(
   directory: DesktopRoot,
   pinned: FileIdentity,
   outcome: FileOutcome,
-  downloads?: DownloadAccess,
+  downloads: DownloadAccess | undefined,
+  openRoot: (path: string) => DesktopRoot | undefined,
 ): DesktopFiles {
   const ended = new AbortController();
   const handles = new Map<string, Target>();
@@ -232,11 +280,32 @@ function service(
   const focusedFolders = new Set<string>();
   const cursors = new Map<string, Cursor>();
   const attempts = new Set<string>();
+  const cachedListings = new Map<Target, CachedListing>();
+  const cachedChildren = new Map<string, Target>();
   let lastCheckedFile: Target | undefined;
   // Never register this parent in handles. Only a source file can leave this anchor.
   let outside: { parent: Target; directory: DesktopRoot } | undefined;
+  let writesInFlight = 0;
   let written = Promise.resolve();
   let idle = written;
+
+  function setCachedListing(folder: Target, entry: CachedListing) {
+    cachedListings.set(folder, entry);
+    if (folder.parent === root) cachedChildren.set(folder.identity.name, folder);
+  }
+
+  function deleteCachedListing(folder: Target | undefined) {
+    if (!folder) return;
+    cachedListings.delete(folder);
+    if (folder.parent === root && cachedChildren.get(folder.identity.name) === folder) {
+      cachedChildren.delete(folder.identity.name);
+    }
+  }
+
+  function clearCachedListings() {
+    cachedListings.clear();
+    cachedChildren.clear();
+  }
 
   function touch(target: Target) {
     if (handles.get(target.entry.handle) !== target) return;
@@ -264,6 +333,7 @@ function service(
   function drop(target: Target) {
     handles.delete(target.entry.handle);
     focusedFolders.delete(target.entry.handle);
+    deleteCachedListing(target);
     const key = identityKey(target.identity, target.parent);
     if (byIdentity.get(key) === target) byIdentity.delete(key);
     if (lastCheckedFile === target) lastCheckedFile = undefined;
@@ -291,6 +361,7 @@ function service(
     // Retire a modified file's old handle while leaving its immutable Target intact.
     if (superseded && superseded.parent === parent && superseded.identity.type === "file") {
       drop(superseded);
+      deleteCachedListing(parent);
     }
     const entry: Entry = { handle: randomUUID(), name: identity.name, type: identity.type };
     if (outcome.correcting) {
@@ -408,12 +479,17 @@ function service(
     dispatchable: () => boolean,
     live: () => boolean,
   ): Promise<DesktopFilesResult> {
-    if (folder.identity.type !== "folder" || !refresh(folder)) return refused("StaleEntry");
+    const startIdentity = folder.identity.type === "folder" ? refresh(folder) : undefined;
+    if (!startIdentity) {
+      deleteCachedListing(folder);
+      return refused("StaleEntry");
+    }
     const found: FileIdentity[] = [];
     let floor = afterName;
     let totalScanned = 0;
     let inspected = 0;
     let pageOmitted = 0;
+    let sawHiddenNonDot = false;
     let lastVisitedName: string | undefined;
     let truncated = false;
 
@@ -426,14 +502,20 @@ function service(
         if (++totalScanned % 64 === 0) {
           await setImmediate();
           if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
-          if (!refresh(folder)) return refused("StaleEntry");
+          if (!refresh(folder)) {
+            deleteCachedListing(folder);
+            return refused("StaleEntry");
+          }
         }
         if (name.startsWith(".") || (query && !fold(name).includes(query))) continue;
         if (floor !== undefined && name <= floor) continue;
         if (insertWindow(window, name, WINDOW_SIZE)) hasBeyondWindow = true;
       }
       if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
-      if (!refresh(folder)) return refused("StaleEntry");
+      if (!refresh(folder)) {
+        deleteCachedListing(folder);
+        return refused("StaleEntry");
+      }
 
       let hitInspectBudget = false;
       for (const name of window) {
@@ -445,10 +527,14 @@ function service(
         if (++inspected % 16 === 0) {
           await setImmediate();
           if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
-          if (!refresh(folder)) return refused("StaleEntry");
+          if (!refresh(folder)) {
+            deleteCachedListing(folder);
+            return refused("StaleEntry");
+          }
         }
         const item = directory.inspectEntry(child(folder, name));
         if (item === "absent" || item === "hidden") {
+          if (item === "hidden") sawHiddenNonDot = true;
           lastVisitedName = name;
           continue;
         }
@@ -475,7 +561,11 @@ function service(
     }
 
     if (!dispatchable()) return live() ? refused("SpeechChanged") : cancelled();
-    if (!refresh(folder)) return refused("StaleEntry");
+    const endIdentity = refresh(folder);
+    if (!endIdentity) {
+      deleteCachedListing(folder);
+      return refused("StaleEntry");
+    }
     const keep = protectedHandles();
     protectChain(folder, keep);
     let needed = 0;
@@ -546,6 +636,40 @@ function service(
         }
       } else {
         lastCheckedFile = undefined;
+      }
+    }
+
+    if (query === undefined && afterName === undefined && priorOmitted === 0) {
+      if (
+        complete &&
+        !sawHiddenNonDot &&
+        !outcome.correcting &&
+        sameFolderSnapshot(startIdentity, endIdentity)
+      ) {
+        const listing: HistoricalDesktopListing = Object.freeze({
+          kind: "prior_listing",
+          historical: true,
+          folderName: folder.entry.name,
+          isRoot: folder === root,
+          entryCount: issuedTargets.length,
+        });
+        const snapshotEntries = Object.freeze(
+          issuedTargets.map((target) =>
+            Object.freeze({ relative: target.relative, identity: target.identity }),
+          ),
+        );
+        setCachedListing(folder, {
+          folderIdentity: endIdentity,
+          entries: snapshotEntries,
+          listing,
+        });
+      } else {
+        deleteCachedListing(folder);
+      }
+    } else {
+      const existing = cachedListings.get(folder);
+      if (existing && !sameFolderSnapshot(existing.folderIdentity, endIdentity)) {
+        deleteCachedListing(folder);
       }
     }
 
@@ -646,7 +770,7 @@ function service(
 
   function downloadParent(proof: RevealedFile) {
     if (!outside) {
-      const source = openDesktopRoot(proof.path);
+      const source = openRoot(proof.path);
       if (!source) return;
       try {
         const identity = source.pinned();
@@ -804,6 +928,8 @@ function service(
     if (!allowed) return live() ? refused("SpeechChanged") : cancelled();
     // A settled attempt remains spent for the lifetime of this task.
     attempts.add(attemptKey);
+    deleteCachedListing(source.parent);
+    deleteCachedListing(target);
     let completed = false;
     try {
       outcome.unconfirmed = true;
@@ -830,6 +956,7 @@ function service(
           outcome.unconfirmed = false;
           return refused("FileUnavailable");
         }
+        clearCachedListings();
         for (const seen of handles.values()) if (sameObject(seen.identity, before)) drop(seen);
         lastCheckedFile = undefined;
         return live()
@@ -884,6 +1011,7 @@ function service(
     } catch {
       // Once dispatched, an exception cannot establish that nothing changed.
     }
+    clearCachedListings();
     lastCheckedFile = undefined;
     return live()
       ? { kind: "action", action: call.name, completed, effect: "unknown" }
@@ -915,7 +1043,10 @@ function service(
       if (call.name === "desktop_entry_metadata") {
         const target = handles.get(call.args.entry);
         const info = target && refresh(target);
-        if (!target || !info) return refused("StaleEntry");
+        if (!target || !info) {
+          if (target?.identity.type === "folder") deleteCachedListing(target);
+          return refused("StaleEntry");
+        }
         touchChain(target);
         if (target.identity.type === "file") lastCheckedFile = target;
         else focusFolder(target);
@@ -932,7 +1063,10 @@ function service(
       if (call.name === "desktop_list_folder" && call.args.child !== undefined) {
         // Resolve just this component through the pinned directory, with
         // the same visibility, device and exact-name checks as a listing.
-        if (!refresh(root)) return refused("StaleEntry");
+        if (!refresh(root)) {
+          clearCachedListings();
+          return refused("StaleEntry");
+        }
         const item = directory.inspectEntry(call.args.child);
         if (
           typeof item !== "object" ||
@@ -940,6 +1074,7 @@ function service(
           item.dev !== pinned.dev ||
           item.name !== call.args.child
         ) {
+          deleteCachedListing(cachedChildren.get(call.args.child));
           if (
             (item === "absent" || item === "hidden") &&
             call.args.child === pinned.name &&
@@ -981,6 +1116,130 @@ function service(
     }
   }
 
+  function reuseListing(args: unknown, grant: Grant): HistoricalDesktopListing | undefined {
+    if (ended.signal.aborted || outcome.unconfirmed || outcome.correcting || writesInFlight > 0) {
+      return;
+    }
+    if (!grant?.toolCallId || !grant.signal || !grant.input) return;
+    let epoch: number;
+    try {
+      if (grant.signal.aborted || grant.isCurrent() !== true) return;
+      if (grant.input.dispatchable() !== true) return;
+      epoch = grant.input.speechEpoch();
+      if (!Number.isSafeInteger(epoch)) return;
+    } catch {
+      return;
+    }
+
+    const call = parseDesktopFileCall("desktop_list_folder", args);
+    if (call?.name !== "desktop_list_folder" || call.args.cursor !== undefined) return;
+
+    let folder: Target | undefined;
+    if (call.args.child !== undefined) {
+      const candidate = cachedChildren.get(call.args.child);
+      if (candidate && candidate.parent === root && candidate.identity.name === call.args.child) {
+        folder = candidate;
+      }
+    } else if (call.args.folder === undefined || call.args.folder === "root") {
+      folder = root;
+    } else {
+      folder = handles.get(call.args.folder);
+    }
+    if (!folder || folder.identity.type !== "folder") return;
+    const cached = cachedListings.get(folder);
+    if (!cached) return;
+
+    const chain: Target[] = [];
+    for (let current: Target | undefined = folder; current; current = current.parent) {
+      if (handles.get(current.entry.handle) !== current || current.identity.type !== "folder") {
+        deleteCachedListing(folder);
+        return;
+      }
+      chain.push(current);
+    }
+    if (chain[chain.length - 1] !== root) {
+      deleteCachedListing(folder);
+      return;
+    }
+
+    try {
+      const rootNow = directory.inspect("");
+      if (!rootNow || rootNow === "absent" || !matches(rootNow, root.identity)) {
+        clearCachedListings();
+        return;
+      }
+      const cachedRoot = cachedListings.get(root);
+      if (cachedRoot && !sameFolderSnapshot(rootNow, cachedRoot.folderIdentity)) {
+        deleteCachedListing(root);
+      }
+      if (folder === root) {
+        if (!sameFolderSnapshot(rootNow, cached.folderIdentity)) {
+          deleteCachedListing(root);
+          return;
+        }
+      } else {
+        for (let i = chain.length - 2; i >= 1; i--) {
+          const ancestor = chain[i]!;
+          const ancestorNow = directory.inspect(ancestor.relative);
+          if (
+            !ancestorNow ||
+            ancestorNow === "absent" ||
+            !matches(ancestorNow, ancestor.identity)
+          ) {
+            deleteCachedListing(folder);
+            deleteCachedListing(ancestor);
+            return;
+          }
+          const cachedAncestor = cachedListings.get(ancestor);
+          if (cachedAncestor && !sameFolderSnapshot(ancestorNow, cachedAncestor.folderIdentity)) {
+            deleteCachedListing(ancestor);
+          }
+        }
+        const folderNow = directory.inspect(folder.relative);
+        if (
+          !folderNow ||
+          folderNow === "absent" ||
+          !sameFolderSnapshot(folderNow, cached.folderIdentity)
+        ) {
+          deleteCachedListing(folder);
+          return;
+        }
+      }
+
+      // Check each previously visible entry so visibility, support, identity, and file
+      // metadata changes invalidate reuse even when the parent directory mtime stays put.
+      for (const entry of cached.entries) {
+        const entryNow = directory.inspectEntry(entry.relative);
+        if (
+          typeof entryNow !== "object" ||
+          entryNow.dev !== pinned.dev ||
+          !matches(entryNow, entry.identity)
+        ) {
+          deleteCachedListing(folder);
+          return;
+        }
+      }
+    } catch {
+      deleteCachedListing(folder);
+      return;
+    }
+
+    try {
+      if (
+        ended.signal.aborted ||
+        grant.signal.aborted ||
+        grant.isCurrent() !== true ||
+        grant.input.dispatchable() !== true ||
+        grant.input.speechEpoch() !== epoch
+      ) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    return cached.listing;
+  }
+
   return {
     tools: downloads
       ? desktopFileTools
@@ -993,8 +1252,10 @@ function service(
         atMs > 0 &&
         /^[0-9a-f]{64}$/u.test(originHash) &&
         !downloads.origins.has(originHash)
-      )
+      ) {
         downloads.origins.set(originHash, atMs);
+        clearCachedListings();
+      }
     },
     sourceKey(handle) {
       // Match the native readback's sameObject test across a metadata refresh.
@@ -1002,6 +1263,8 @@ function service(
       const id = handles.get(handle)?.identity;
       return id?.type === "file" ? `${id.dev}:${id.ino}:${id.birth}` : undefined;
     },
+    reuseListing,
+    invalidateListings: clearCachedListings,
     invoke(name, args, grant) {
       const call = parseDesktopFileCall(name, args);
       if (!call || !grant.toolCallId) return Promise.resolve(refused("InvalidArguments"));
@@ -1014,8 +1277,16 @@ function service(
       }
       const invocation = { ...grant, signal: AbortSignal.any([grant.signal, ended.signal]) };
       const read = isDesktopFileRead(name);
+      if (!read) writesInFlight++;
       const result = (read ? written : idle).then(() => perform(call, invocation, epoch));
-      const done = result.then(() => {});
+      const done = result.then(
+        () => {
+          if (!read) writesInFlight--;
+        },
+        () => {
+          if (!read) writesInFlight--;
+        },
+      );
       if (read) idle = Promise.all([idle, done]).then(() => {});
       else written = idle = done;
       return result;
@@ -1025,6 +1296,7 @@ function service(
       ended.abort();
       lastCheckedFile = undefined;
       focusedFolders.clear();
+      clearCachedListings();
       handles.clear();
       byIdentity.clear();
       cursors.clear();
