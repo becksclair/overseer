@@ -63,6 +63,14 @@ const element = (index: number, role: string, name: string, extra: Json = {}) =>
 let root: string;
 let copies: string;
 let service: Awaited<ReturnType<typeof startService>>;
+/** The one text field in the default window. */
+const editor = () => service.elements[1]!;
+/** What the service would read back for this range. */
+const selectRange = (offset: number, length: number) =>
+  Object.assign(editor().text, {
+    caret_offset: offset + length,
+    selections: length ? [{ start_offset: offset, end_offset: offset + length }] : [],
+  });
 let desktop: SkyDesktop;
 let previousTmpdir: string | undefined;
 
@@ -1839,10 +1847,233 @@ describe("sky-cua 0.12.14", () => {
     expect(JSON.stringify(result)).not.toContain("Private");
   });
 
-  test("offers only actions that the tools can perform", async () => {
-    service.elements[1]!.semantic_actions = ["set_value", "select_text"];
-    const { elements } = await observe();
-    expect(elements[1]!.actions).toEqual(["set_value"]);
+  describe("selecting text", () => {
+    const name = "report 😀.txt";
+    const stem = { element: 1, operation: "select_text", offset: 0, length: 9 };
+    const request = (observation: string, args: object = {}) =>
+      invoke("desktop_element", { observation, ...stem, ...args });
+
+    beforeEach(() => {
+      service.capabilities.push("mac.select_text");
+      Object.assign(editor(), {
+        name: "File name",
+        value: null,
+        text: { content: name, content_suppressed: false, caret_offset: 3, selections: [] },
+        semantic_actions: ["set_value", "select_text"],
+      });
+      service.act = ({ kind, offset, length }) =>
+        void (kind === "select_text" && selectRange(offset, length));
+    });
+
+    test("selects a filename stem and proves it, leaving the whole name as it was", async () => {
+      const before = await observe();
+      expect(before.elements[1]).toMatchObject({
+        value: name,
+        actions: ["set_value", "select_text"],
+      });
+      expect(before.elements[1]).not.toHaveProperty("selection");
+      const result = expectAction(await request(before.id));
+      expect(service.actions()).toEqual([
+        { kind: "select_text", element_index: 1, offset: 0, length: 9 },
+      ]);
+      expect(result).toMatchObject({
+        completed: true,
+        effect: "verified",
+        proof: { kind: "state", observed: "text selection" },
+      });
+      const selection = { offset: 0, length: 9 };
+      expect(result.observation!.elements[1]).toMatchObject({ value: name });
+      expect(result.observation!.elements[1]!.selection).toEqual(selection);
+      expect((await inspect({ observation: result.observation!.id })).elements[1]).toMatchObject({
+        selection,
+      });
+      expect(accessibilityRequests()).toHaveLength(0);
+    });
+
+    test("a length of 0 places the insertion point", async () => {
+      const result = await attempt("desktop_element", { ...stem, length: 0 });
+      expect(result).toMatchObject({ effect: "verified", proof: { observed: "text selection" } });
+      expect(result.observation!.elements[1]).not.toHaveProperty("selection");
+    });
+
+    test.each<[string, () => void]>([
+      ["another range", () => void selectRange(0, 4)],
+      ["no change", () => undefined],
+      ["changed text", () => void Object.assign(selectRange(0, 9), { content: "report 😀.pdf" })],
+      [
+        "a lost focus",
+        () => {
+          selectRange(0, 9);
+          editor().state_flags = ["ax", "enabled"];
+        },
+      ],
+      [
+        "a second selection",
+        () => void selectRange(0, 9).selections.push({ start_offset: 10, end_offset: 11 }),
+      ],
+      [
+        "protected text",
+        () => void Object.assign(selectRange(0, 9), { content: null, content_suppressed: true }),
+      ],
+    ])("the service's success is no proof when the readback shows %s", async (_, act) => {
+      service.act = () => void act();
+      const result = await attempt("desktop_element", stem);
+      expect(result).toMatchObject({ completed: true });
+      expect(result.effect).not.toBe("verified");
+      expect(result.proof).toBeUndefined();
+    });
+
+    test.each<[string, () => void]>([
+      ["a service without it", () => void service.capabilities.pop()],
+      ["an editor that does not offer it", () => void (editor().semantic_actions = ["set_value"])],
+      ["a protected editor", () => void editor().state_flags.push("password")],
+      ["suppressed text", () => void (editor().text.content_suppressed = true)],
+      ["cut text", () => void Object.assign(editor().text, { truncated: true })],
+      ["an editor out of view", () => void editor().state_flags.push("offscreen")],
+      ["a hidden editor", () => void editor().state_flags.push("hidden")],
+      ["a disabled editor", () => void (editor().state_flags = ["ax", "focused"])],
+    ])("neither offers nor sends it for %s", async (_, change) => {
+      selectRange(0, 9);
+      change();
+      const { id, elements } = await observe();
+      const item = elements.find(({ id: index }) => index === 1);
+      expect(item?.actions ?? []).not.toContain("select_text");
+      expect(item).not.toHaveProperty("selection");
+      expect((await inspect({ observation: id })).elements.some((e) => e.selection)).toBe(false);
+      expect(await request(id)).toMatchObject({
+        kind: "refused",
+        code: "ActionUnsupportedForEnvironment",
+      });
+      expect(service.actions()).toHaveLength(0);
+      expect(accessibilityRequests()).toHaveLength(0);
+      expect(desktop.isLatest(id)).toBe(true);
+    });
+
+    test("a selection past the shown part of a long value gives only its position", async () => {
+      editor().text.content = `${"a".repeat(300)}SECRET`;
+      selectRange(300, 6);
+      const { elements } = await observe();
+      expect(elements[1]!.selection).toEqual({ offset: 300, length: 6 });
+      expect(JSON.stringify(elements)).not.toContain("SECRET");
+      selectRange(300, 7);
+      expect((await observe()).elements[1]).not.toHaveProperty("selection");
+    });
+
+    test("asks for focus first instead of moving it", async () => {
+      editor().state_flags = ["ax", "enabled"];
+      const { id } = await observe();
+      expect(await request(id)).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("focus the field"),
+      });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test.each([
+      { offset: undefined },
+      { length: undefined },
+      { length: null },
+      { offset: -1 },
+      { length: 1.5 },
+      { offset: "0" },
+      { operation: "activate" },
+      { operation: "focus", length: null },
+    ])("rejects incomplete or misplaced ranges (%j)", async (args) => {
+      const { id } = await observe();
+      expect(await request(id, args)).toMatchObject({ code: "InvalidArguments" });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test("other operations accept an unused range left null", async () => {
+      await attempt("desktop_element", {
+        element: 0,
+        operation: "activate",
+        offset: null,
+        length: null,
+      });
+      expect(service.actions()).toEqual([{ kind: "press", element_index: 0 }]);
+    });
+
+    test("the action name alone selects nothing", async () => {
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_element", {
+          observation: id,
+          element: 1,
+          operation: "perform",
+          action: "select_text",
+        }),
+      ).toMatchObject({ kind: "refused", reason: expect.stringContaining("offset") });
+      expect(service.actions()).toHaveLength(0);
+      expect(accessibilityRequests()).toHaveLength(0);
+    });
+
+    test("a range that splits a character can be corrected on the same observation", async () => {
+      const { act } = service;
+      service.act = () =>
+        refusal(
+          "InvalidRequest",
+          "Select whole composed characters within the observed text using UTF-16 offset and length",
+        );
+      const { id } = await observe();
+      expect(await request(id, { length: 8 })).toMatchObject({
+        kind: "refused",
+        code: "InvalidRequest",
+        reason: expect.stringContaining("whole characters"),
+      });
+      service.act = act;
+      expect(await request(id)).toMatchObject({ effect: "verified" });
+    });
+
+    test.each(["editor lost focus", "focus left the observed window", "editor became protected"])(
+      "is not sent again or rerouted after: %s",
+      async (message) => {
+        service.act = () => refusal("SnapshotStale", message);
+        const { id } = await observe();
+        expect(await request(id)).toMatchObject({ kind: "refused", code: "StaleObservation" });
+        expect(service.actions()).toHaveLength(1);
+        expect(accessibilityRequests()).toHaveLength(0);
+      },
+    );
+
+    test.each(["selection", "text"])("a changed %s needs a new choice", async (what) => {
+      const { id } = await observe();
+      service.newest = "someone-else";
+      if (what === "selection") selectRange(2, 1);
+      else editor().text.content = "other.txt";
+      expect(await request(id)).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(service.actions()).toHaveLength(1);
+    });
+
+    test.each(["SKY_CUA_ACTION_OUTCOME_UNKNOWN", "hang_up"])(
+      "an uncertain selection is neither repeated nor proven (%s)",
+      async (failure) => {
+        service.act = () => (failure === "hang_up" ? "hang_up" : refusal(failure, "Private"));
+        expect(await attempt("desktop_element", stem)).toMatchObject({
+          completed: false,
+          effect: "unknown",
+        });
+        expect(service.actions()).toHaveLength(1);
+        expect(accessibilityRequests()).toHaveLength(0);
+      },
+    );
+
+    test("stopping withdraws it", async () => {
+      const stop = new AbortController();
+      const withdrawn = Promise.withResolvers<void>();
+      service.act = async (_, peer) => {
+        peer.once("close", () => withdrawn.resolve());
+        stop.abort();
+        await withdrawn.promise;
+        return "hang_up";
+      };
+      const { id } = await observe();
+      expect(await invoke("desktop_element", { observation: id, ...stem }, stop.signal)).toEqual({
+        kind: "cancelled",
+        dispatched: true,
+      });
+      await withdrawn.promise;
+    });
   });
 });
 

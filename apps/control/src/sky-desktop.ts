@@ -42,9 +42,11 @@ export type SkyDesktopElement = {
   value?: string;
   states?: string[];
   actions?: string[];
+  /** Where the selection is in the full value, in UTF-16 code units. Only with select_text. */
+  selection?: { offset: number; length: number };
   /** Left, top, width and height in image pixels. */
   box?: [number, number, number, number];
-  /** Listed without its actions, box and any value beside its label. Its id still works. */
+  /** Listed without its actions, selection, box and any value beside its label. Its id still works. */
   brief?: true;
   /** Inspection only: the rest of this element's text or actions is on the next page. */
   partial?: true;
@@ -160,7 +162,7 @@ type ObservedAction = Exclude<
   { name: "desktop_inspect_elements" }
 >;
 type Step = { input: MacOperation } | { accessibility: AxOperation };
-type Plan = { steps: Step[] } | { code: string };
+type Plan = { steps: Step[] } | { code: string; reason?: string };
 type ImageSize = { width: number; height: number };
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
@@ -224,6 +226,8 @@ const causeReasons: Record<SkyCause, string> = {
     "The text selection changed, so nothing was sent. Observe again and click once in the text to leave a single insertion point.",
   focus:
     "The keyboard focus moved or is not in this window, so nothing was sent. Observe again and focus the field before typing.",
+  range:
+    "The offset and length must cover whole characters inside this element's full value, counted in UTF-16 code units. Nothing was sent.",
   occupied:
     "Something else is now at that point, so nothing was sent. Observe again and choose from what is there.",
 };
@@ -238,6 +242,8 @@ const unavailable = "The desktop service could not do this.";
 const badKey =
   "The desktop service does not know this key or chord. Join key names with +, with at most one " +
   "key that is not a modifier.";
+const namedTextSelection =
+  "Nothing was sent. Use the select_text operation with an offset and a length for this.";
 const quietKey =
   "Every key was delivered, and no visible change followed. Some shortcuts never show one, and " +
   "others take longer. Observe again before repeating it.";
@@ -365,7 +371,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
-    if ("code" in plan) return refused(plan.code);
+    if ("code" in plan) return refused(plan.code, plan.reason ? { reason: plan.reason } : {});
     const button = buttonKey(call, before);
     const previousPress = button && pressed.get(button);
     if (previousPress === "uncertain") return refused("ButtonDeliveryUncertain");
@@ -849,9 +855,20 @@ function planned(call: ObservedAction, { shot }: Observed): Plan {
       return { steps: [input({ kind: "set_value", element_index: element, value })] };
     }
     case "desktop_element": {
-      const { element, operation, action } = call.args;
+      const { element, operation, action, offset, length } = call.args;
       const observed = shot.elements[element];
       if (!observed) return { code: "UnknownElement" };
+      if (operation === "select_text") {
+        if (typeof offset !== "number" || typeof length !== "number")
+          return { code: "InvalidArguments" };
+        if (!canSelectText(observed, shot.capabilities))
+          return { code: "ActionUnsupportedForEnvironment" };
+        if (!observed.state_flags.includes("focused"))
+          return { code: "ActionUnsupportedForEnvironment", reason: causeReasons.focus };
+        return { steps: [input({ kind: "select_text", element_index: element, offset, length })] };
+      }
+      if (operation === "perform" && /^select[ _-]?text$/iu.test(action?.trim() ?? ""))
+        return { code: "ActionUnsupportedForEnvironment", reason: namedTextSelection };
       const exact = controlOperation(call.args, observed, shot.capabilities);
       if (exact) return { steps: [input(exact)] };
       return {
@@ -901,6 +918,30 @@ function controlOperation(
       if (!capabilities.has("mac.perform_action") || !offers(named)) return;
       return { kind: "perform_action", element_index: element, action: named };
   }
+}
+
+/** Whether the service offers to select part of this editor's whole, unprotected text. */
+function canSelectText(element: SkyElement, capabilities: ReadonlySet<string>) {
+  const { state_flags, semantic_actions, text } = element;
+  return (
+    capabilities.has("mac.select_text") &&
+    semantic_actions.includes("select_text") &&
+    state_flags.includes("enabled") &&
+    !state_flags.some((flag) => ["hidden", "invisible", "offscreen", "password"].includes(flag)) &&
+    !text?.content_suppressed &&
+    !text?.truncated &&
+    typeof text?.content === "string"
+  );
+}
+
+/** The one selected range of an editor that can select text. An insertion point selects nothing. */
+function selectionOf(element: SkyElement, capabilities: ReadonlySet<string>) {
+  if (!canSelectText(element, capabilities)) return;
+  const [range, another] = element.text?.selections ?? [];
+  if (!range || another) return;
+  const { start_offset: offset, end_offset: end } = range;
+  if (offset < 0 || end <= offset || end > (element.text?.content?.length ?? 0)) return;
+  return { offset, length: end - offset };
 }
 
 /** The middle of the part of the element that lies in the image. */
@@ -956,7 +997,11 @@ const expectedStates: Partial<Record<keyof typeof elementOperations, string>> = 
 
 function wantsProof(call: SkyDesktopCall) {
   if (call.name === "desktop_element")
-    return call.args.operation === "toggle" || call.args.operation in expectedStates;
+    return (
+      call.args.operation === "toggle" ||
+      call.args.operation === "select_text" ||
+      call.args.operation in expectedStates
+    );
   return call.name === "desktop_set_value" || call.name === "desktop_type_text";
 }
 
@@ -992,6 +1037,18 @@ function prove(
     const number = wanted.trim() ? Number(wanted) : Number.NaN;
     const same = plain(value) === plain(wanted) || element.numeric_value?.current === number;
     return same ? { kind: "value", observed: clip(value) } : undefined;
+  }
+  if (call.args.operation === "select_text") {
+    const { offset, length } = call.args;
+    if (!canSelectText(element, after.capabilities)) return;
+    const selected = selectionOf(element, after.capabilities);
+    const { caret_offset, selections } = element.text ?? {};
+    const placed = length
+      ? selected?.offset === offset && selected?.length === length
+      : caret_offset === offset && !selections?.length;
+    const kept = valueOf(element) === valueOf(previous);
+    if (!placed || !kept || !element.state_flags.includes("focused")) return;
+    return { kind: "state", observed: "text selection" };
   }
   if (call.args.operation === "toggle") {
     const [was, now] = [previous, element].map(({ state_flags }) =>
@@ -1201,15 +1258,16 @@ function view({ id, window, shot }: Observed, png: Uint8Array, find?: string) {
 }
 
 /** Labelled or operable elements in window order, with secure text already withheld. */
-function eligible(elements: SkyElement[], find: string | undefined) {
+function eligible({ elements, capabilities }: Observed["shot"], find: string | undefined) {
   const wanted = find?.toLowerCase();
   return elements.flatMap((element) => {
     const label = element.name || element.description;
     const shown = valueOf(element);
     // Some controls take their label from their value.
     const value = shown === label ? undefined : shown;
-    // Selecting a range of text needs an offset and a length, which no tool takes.
-    const actions = element.semantic_actions.filter((action) => action !== "select_text");
+    const actions = element.semantic_actions.filter(
+      (action) => action !== "select_text" || canSelectText(element, capabilities),
+    );
     if (!label && !value && !actions.length) return [];
     if (
       wanted &&
@@ -1219,7 +1277,14 @@ function eligible(elements: SkyElement[], find: string | undefined) {
     const states = element.state_flags.filter(
       (flag) => !["ax", "enabled", "focusable"].includes(flag),
     );
-    return { element, label, value, actions, states };
+    return {
+      element,
+      label,
+      value,
+      actions,
+      states,
+      selection: selectionOf(element, capabilities),
+    };
   });
 }
 
@@ -1231,10 +1296,10 @@ function boxOf({ bounds }: SkyElement) {
 
 /** One page of elements in full, in id order. An element larger than a page spans several. */
 function pageElements(
-  { elements }: Observed["shot"],
+  shot: Observed["shot"],
   { find, element: first, offset }: Place,
 ): { elements: SkyDesktopElement[]; remaining: number; next?: Place } {
-  const rest = eligible(elements, find).filter(({ element }) => element.element_index >= first);
+  const rest = eligible(shot, find).filter(({ element }) => element.element_index >= first);
   const page: SkyDesktopElement[] = [];
   let left = MAX_ELEMENT_CHARS - 1;
   for (const [position, item] of rest.entries()) {
@@ -1259,7 +1324,7 @@ type Eligible = ReturnType<typeof eligible>[number];
 
 /** The label, the value and the actions count as one sequence, which `from` and `to` cut. */
 function detail(
-  { element, label, value, actions, states }: Eligible,
+  { element, label, value, actions, states, selection }: Eligible,
   from = 0,
   to = Number.POSITIVE_INFINITY,
 ): SkyDesktopElement {
@@ -1280,6 +1345,7 @@ function detail(
     ...(valuePart && { value: valuePart }),
     ...(!from && states.length && { states }),
     ...(actionPart.length && { actions: actionPart }),
+    ...(!from && selection && { selection }),
     ...(box && { box }),
     ...(from && { continued: true as const }),
     ...(to < valueEnd + actions.length && { partial: true as const }),
@@ -1306,8 +1372,9 @@ function largestFit(item: Eligible, from: number) {
  * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
  * or the focus, and any dialog, comes first in both, then what is visible.
  */
-function listElements({ elements, width, height }: Observed["shot"], find: string | undefined) {
-  const useful = eligible(elements, find).map(({ element, label, value, actions, states }) => {
+function listElements(shot: Observed["shot"], find: string | undefined) {
+  const useful = eligible(shot, find).map((item) => {
+    const { element, label, value, actions, states, selection } = item;
     const box = boxOf(element);
     const short: SkyDesktopElement = {
       id: element.element_index,
@@ -1319,6 +1386,7 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
       ...short,
       ...(value && { value: clip(value) }),
       ...(actions.length && { actions }),
+      ...(selection && { selection }),
       ...(box && { box }),
     };
     const brief: SkyDesktopElement = { ...short, brief: true };
@@ -1331,7 +1399,7 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
       size: complete ? fullSize : briefSize,
       cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
       detail: complete ? 0 : fullSize - briefSize,
-      visible: !!visibleCenter(element, { width, height }),
+      visible: !!visibleCenter(element, shot),
       holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
     };
   });
@@ -1358,7 +1426,7 @@ function listElements({ elements, width, height }: Observed["shot"], find: strin
   const omitted = useful.length - listed.length;
   const notes = [
     listed.some(({ brief }) => brief) &&
-      "Elements marked brief may also have a value, actions and a box. Their ids still work.",
+      "Elements marked brief may also have a value, actions, a text selection and a box. Their ids still work.",
     [...chosen].some(({ cut }) => cut) && "Longer labels and values are cut.",
     omitted && `${omitted} more elements are not listed.`,
   ].filter((text) => typeof text === "string");

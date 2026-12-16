@@ -81,6 +81,8 @@ export type MacOperation =
       element_index: number;
       action: "show_menu" | "pick" | "increment" | "decrement";
     }
+  /** Sets only the selection of one focused editor. Counted in UTF-16 code units. */
+  | { kind: "select_text"; element_index: number; offset: number; length: number }
   | { kind: "press_key"; key: string }
   | { kind: "scroll"; x: number; y: number; direction: "up" | "down" | "left" | "right" }
   | { kind: "set_value"; element_index: number; value: string }
@@ -132,6 +134,7 @@ const ownershipBeforeInput = new Set<MacOperation["kind"]>([
   "press",
   "perform_action",
   "press_key",
+  "select_text",
   "type_text",
 ]);
 
@@ -147,13 +150,14 @@ const causes = {
   page: /^background gestures require points inside one visible Chromium document/,
   element: /^macOS Accessibility [\w ]+ was unavailable for the selected element/,
   protected:
-    /^(?:Cannot verify that the (?:keyboard recipient|macOS editor) is unprotected|set_value requires an unprotected editor|editor protection changed or is unverified)/,
+    /^(?:Cannot verify that the (?:keyboard recipient|macOS editor) is unprotected|set_value requires an unprotected editor|editor protection changed or is unverified|editor became protected)/,
   modifier: /^Secure input is active or a keyboard modifier is already held/,
   shortcut: /^Cannot establish a unique enabled macOS text shortcut/,
   selection:
     /^(?:editor selection changed|shortcut focus, selection or binding changed|shortcut recipient or selection changed)/,
   focus:
-    /^(?:no focused keyboard recipient|window lost keyboard focus|keyboard focus left the observed (?:window|target)|keyboard recipient changed during validation|Keyboard recipient changed\.|macOS input focus changed before dispatch)/,
+    /^(?:no focused keyboard recipient|window lost keyboard focus|editor lost focus|editor lost its focused window|focus left the observed window|keyboard focus left the observed (?:window|target)|keyboard recipient changed during validation|Keyboard recipient changed\.|macOS input focus changed before dispatch)/,
+  range: /^Select whole composed characters within the observed text/,
   occupied:
     /^(?:another element now occupies the observed point|cannot confirm the target at the observed point)/,
 };
@@ -184,6 +188,7 @@ const elementSchema = z.object({
     .object({
       content: z.string().nullish(),
       content_suppressed: z.boolean().optional(),
+      truncated: z.boolean().optional(),
       caret_offset: z.int().nullish(),
       selections: z.array(z.object({ start_offset: z.int(), end_offset: z.int() })).optional(),
     })
