@@ -199,7 +199,19 @@ test("resolving an ambiguous app spends no part of the one-image read", async ()
       async invoke() {
         if (++calls === 1)
           return { kind: "refused", code: "AmbiguousApp", reason: "Choose one window." };
-        return { kind: "observation", observation: { id: "frame", png } } as SkyDesktopResult;
+        return {
+          kind: "observation",
+          observation: {
+            id: "frame",
+            png,
+            elements: [],
+            window: draft,
+            width: 1,
+            height: 1,
+            omitted: 0,
+            accessibility: "complete",
+          },
+        };
       },
     },
     {
@@ -1568,6 +1580,138 @@ function evidence(readOnly = false) {
   }
   return { ...p, play, queue: (result: object) => (next = result) };
 }
+
+/** Unsupported keyboard input, interleaved with the fresh searches seen in a signed trial. */
+function refusedEditor() {
+  let views = 0;
+  let attempts = 0;
+  let target = draft;
+  let field = { id: 11, role: "text", states: ["focused", "password"] };
+  let reply = "ActionUnsupportedForEnvironment";
+  const p = proposalFixture(async (name) => {
+    if (name === "desktop_list_windows") return { kind: "windows", windows: [target], omitted: 0 };
+    if (name === "desktop_observe") {
+      p.state.latest = "view-" + ++views;
+      return {
+        kind: "observation",
+        observation: {
+          id: p.state.latest,
+          window: target,
+          width: 640,
+          height: 480,
+          // A blinking insertion point changes the pixels on nearly every frame.
+          png: new Uint8Array([views]),
+          elements: [field],
+          omitted: 0,
+          accessibility: "complete",
+        },
+      };
+    }
+    attempts++;
+    return { kind: "refused", code: reply, reason: "Synthetic refusal" };
+  });
+  const typing = () => ({
+    name: "desktop_type_text",
+    arguments: { observation: p.state.latest!, text: "private input" },
+  });
+  const observe = async () => {
+    await Promise.all(p.batch([["desktop_observe", { app: target.app }]]));
+  };
+  const submit = async () => {
+    const { name, arguments: args } = typing();
+    await Promise.all(p.batch([[name, args]]));
+  };
+  const recheck = async () => {
+    await observe();
+    await submit();
+    await Promise.all(p.batch([["desktop_list_windows", { app: "Editor" }]]));
+    await observe();
+    expect(p.binding.desktop!.finishOnRepeat!([typing()])).toBe(false);
+    await submit();
+    await Promise.all(p.batch([["desktop_list_windows", {}]]));
+    await observe();
+  };
+  return {
+    ...p,
+    host: p.binding.desktop!,
+    attempts: () => attempts,
+    typing,
+    observe,
+    submit,
+    recheck,
+    field: (states: string[]) => {
+      field = { ...field, states };
+    },
+    window: () => {
+      target = other;
+    },
+    reason: (code: string) => {
+      reply = code;
+    },
+  };
+}
+
+test("a confirmed unsupported editor does not get another identical input after renewed handles and a caret blink", async () => {
+  const p = refusedEditor();
+  await p.recheck();
+  const next = p.typing();
+  expect(p.state.blocked).toContain("input");
+  expect(
+    p.host.finishOnRepeat!([{ ...next, arguments: { ...next.arguments, text: "other" } }]),
+  ).toBe(false);
+  expect(
+    p.host.finishOnRepeat!([{ ...next, arguments: { ...next.arguments, observation: "stale" } }]),
+  ).toBe(false);
+  expect(p.host.finishOnRepeat!([next])).toBe(true);
+  expect(p.host.canReport!("observed")).toBe(true);
+  expect(p.host.canReport!("effect")).toBe(false);
+  expect(p.state.stopped).toHaveLength(1);
+  expect(p.state.stopped[0]).not.toContain("private");
+  await expect(p.submit()).rejects.toThrow("live grant");
+  expect(p.attempts()).toBe(2);
+});
+
+test("a refused editor repeat does not withhold independent reads or dispatch a skipped input", async () => {
+  const p = refusedEditor();
+  await p.recheck();
+  const next = p.typing();
+  const read = { name: "desktop_list_windows", arguments: { app: "Other" } };
+  expect(p.host.finishOnRepeat!([read, next])).toBe(false);
+  expect(p.host.finishOnRepeat!([next, read])).toBe(false);
+  const [fresh, skip] = await Promise.all(
+    p.batch([
+      [read.name, read.arguments],
+      [next.name, next.arguments],
+    ]),
+  );
+  expect((await inspectStep(fresh))?.data).toMatchObject({ kind: "windows" });
+  expect((await inspectStep(skip))?.data).toMatchObject({
+    kind: "refused",
+    code: "PriorStepIncomplete",
+  });
+  expect(p.attempts()).toBe(2);
+  expect(p.state.stopped).toEqual([]);
+});
+
+test.each([
+  "changed window",
+  "changed field",
+  "different focus",
+  "transient refusal",
+  "ordinary pixel change",
+])("%s preserves the next editor attempt", async (change) => {
+  const p = refusedEditor();
+  if (change === "transient refusal") p.reason("SnapshotStale");
+  if (change === "ordinary pixel change") p.field(["focused"]);
+  await p.recheck();
+  if (change === "changed window") p.window();
+  if (change === "changed field") p.field(["focused", "enabled"]);
+  if (change === "different focus") p.field(["password"]);
+  await p.observe();
+  expect(p.host.finishOnRepeat!([p.typing()])).toBe(false);
+  await p.submit();
+  expect(p.attempts()).toBe(3);
+});
 
 test("a fresh window search cannot explain away the rejected drag, a successful input retires it", async () => {
   const { play, state } = evidence();

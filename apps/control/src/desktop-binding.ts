@@ -103,11 +103,26 @@ function navigationState(view: SkyDesktopObservation) {
  * are progress. Cycling back through the same inputs and the same screens is different.
  * Keep only local digests. Neither the arguments nor a fingerprint belongs in a transcript.
  */
-function watchRepetition() {
+function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
   const maxPeriod = 8;
   const recent: { request: string; result: string; controls: string }[] = [];
   const path: string[] = [];
   let repeated: string | undefined;
+  // A fresh window search cannot make unsupported typing work. Remember the
+  // refusal and its recheck only while the same editor remains the target.
+  let editor: { id: string; fingerprint: string } | undefined;
+  const unsupported = new Map<string, "refused" | "confirmed">();
+
+  function targetsEditor(name: string, args: unknown) {
+    return (
+      (name === "desktop_type_text" ||
+        name === "desktop_press_key" ||
+        name === "desktop_set_value") &&
+      !!editor &&
+      (args as { observation?: unknown } | null)?.observation === editor.id &&
+      isLatest(editor.id)
+    );
+  }
 
   function returned(view: SkyDesktopObservation | undefined) {
     const state = view && navigationState(view);
@@ -154,25 +169,57 @@ function watchRepetition() {
 
   return {
     blocks: (request: string) => repeated === request,
+    refusedAgain(name: string, args: unknown) {
+      return (
+        targetsEditor(name, args) && unsupported.get(requestDigest(name, args)) === "confirmed"
+      );
+    },
     reset() {
       recent.length = path.length = 0;
       repeated = undefined;
+      editor = undefined;
+      unsupported.clear();
     },
-    record(request: string, result: SkyDesktopResult) {
+    record(request: string, result: SkyDesktopResult, name: string, args: unknown) {
       const view = "observation" in result ? result.observation : undefined;
       // Handles are intentionally different in every frame. Include the window identity so
       // identical-looking dialogs in two windows cannot be confused.
       const hash = createHash("sha256");
       if (view) {
-        hash.update(JSON.stringify([view.window, view.elements]));
+        hash.update(
+          JSON.stringify([
+            view.window,
+            view.width,
+            view.height,
+            view.accessibility,
+            view.omitted,
+            view.elements,
+          ]),
+        );
       } else {
         hash.update(JSON.stringify(result));
       }
-      // A menu can repaint between identical visits. This comparison can
-      // suggest another approach, never block an input or assert a fact.
       const controls = hash.copy().digest("hex");
       if (view) hash.update(view.png);
-      recent.push({ request, controls, result: hash.digest("hex") });
+      const pixels = hash.digest("hex");
+      if (result.kind === "action") unsupported.clear();
+      if (view) {
+        // A blinking caret cannot lift the service's protection on a focused
+        // field. For any other target require identical pixels as well.
+        const protectedFocus = view.elements.some(
+          ({ states }) => states?.includes("focused") && states.includes("password"),
+        );
+        const fingerprint = protectedFocus ? controls : pixels;
+        if (editor?.fingerprint !== fingerprint) unsupported.clear();
+        editor = { id: view.id, fingerprint };
+      } else if (
+        result.kind === "refused" &&
+        result.code === "ActionUnsupportedForEnvironment" &&
+        targetsEditor(name, args)
+      ) {
+        unsupported.set(request, unsupported.has(request) ? "confirmed" : "refused");
+      }
+      recent.push({ request, controls, result: pixels });
       if (recent.length > maxPeriod * 3) recent.shift();
       repeated = cycle(3);
       const revisited = result.kind === "windows" ? false : returned(view);
@@ -461,7 +508,7 @@ export function bindDesktop(
       : files
         ? [...files.tools, ...native.tools]
         : native.tools;
-  const repetition = watchRepetition();
+  const repetition = watchRepetition((id) => native.isLatest(id));
   let reportingAfterRepeat = false;
   const evidence = desktopEvidence(reading, (id) => native.isLatest(id));
   const reported = new Set<string>();
@@ -691,7 +738,8 @@ export function bindDesktop(
       if (effective) options.blockedInput?.();
       else if (
         result.kind === "refused" &&
-        result.code === "ActionRequiresPhysicalInput" &&
+        (result.code === "ActionRequiresPhysicalInput" ||
+          result.code === "ActionUnsupportedForEnvironment") &&
         !isRead(`desktop_${operation}`)
       ) {
         // A later search for another window cannot explain why this input failed.
@@ -729,7 +777,7 @@ export function bindDesktop(
           refusal: result.kind === "refused" ? result.code : undefined,
         });
       }
-      const { exact, replan } = repetition.record(request, result);
+      const { exact, replan } = repetition.record(request, result, `desktop_${operation}`, args);
       const refusedGesture = result.kind === "refused" && result.repeatedGesture;
       // Older sibling frames are useful to the Brain, but only the latest can describe now.
       const currentProgress = () =>
@@ -828,8 +876,10 @@ export function bindDesktop(
             ? calls.slice(0, firstInput + 1)
             : reads;
         if (!reportScope("observed")) return false;
+        const refused = calls.every((call) => repetition.refusedAgain(call.name, call.arguments));
         if (
           !noProgress &&
+          !refused &&
           !initial.some((call) => repetition.blocks(requestDigest(call.name, call.arguments)))
         )
           return false;
@@ -938,6 +988,11 @@ export function bindDesktop(
         return skipped(
           "PriorStepIncomplete",
           "A previous step was refused or its effect is uncertain. Check the current state before continuing.",
+        );
+      if (repetition.refusedAgain(name, args))
+        return skipped(
+          "PriorStepIncomplete",
+          "The Mac already refused this input in the same editor after a recheck. I skipped it. Report the blocker or continue independent work.",
         );
       if (reading && name === OBSERVE && observed)
         return skipped("ReadLimit", "This request permits only one window observation.");
@@ -1050,6 +1105,8 @@ function canSave(name: string, args: unknown) {
 // Only these local messages may leave the tool boundary.
 function refusalNotice(code: string): string | undefined {
   switch (code) {
+    case "ActionUnsupportedForEnvironment":
+      return "The Mac refused that input in this context. I couldn't make that change.";
     case "WindowNotFound":
       return "I couldn't find that window on your Mac.";
     case "MacosAppLaunchDisabled":
