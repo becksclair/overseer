@@ -179,7 +179,7 @@ export type SkyDesktopArguments<Name extends SkyDesktopToolName> = z.infer<(type
 const descriptions: Record<SkyDesktopToolName, string> = {
   desktop_list_windows:
     "List the open windows of this Mac with their pid and window_id, front to back. " +
-    "When next is present, more follow. The order can change between calls.",
+    "Omit app to find a page or document by title across apps. When next is present, more follow. The order can change between calls.",
   desktop_observe:
     "Select one window and see it: an image, its labelled elements and an observation id. Choose " +
     "by pid and window_id, or by app. With no choice, observes the selected window again, or the " +

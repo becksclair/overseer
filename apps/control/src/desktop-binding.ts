@@ -848,8 +848,9 @@ export function bindDesktop(
                 tool.description,
                 reading ? readInstructions : desktopInstructions,
                 files && fileInstructions,
+                files && !reading && exportInstructions,
                 files?.tools.some((entry) => entry.name === "desktop_claim_revealed_file") &&
-                  exportInstructions,
+                  downloadInstructions,
               ]
                 .filter(Boolean)
                 .join(" "),
@@ -1160,12 +1161,15 @@ const fileInstructions =
   "For ordinary file lookups, moves and renames, start with desktop_list_folder. Its root stays at the original Finder folder through navigation and corrections. Match spoken spelling to the listed files. Ask if more than one file fits. Use desktop_move_file to keep the original filename. Use desktop_rename_file only for an explicitly requested name change. Do not click or copy first.";
 
 const exportInstructions =
-  "For a whole drawing, deselect objects before export. Check the preview includes the whole drawing. Save the editable document to disk separately from exporting an image. Use the app's command palette if a menu fails. Safari can assign different names. After each save, reveal the actual download, claim it and deliver it to the requested folder. To verify a reopen, use Open in a blank document of the same editor. Use the file chooser sidebar and visible folders to select the delivered editable file. Check its contents and editing controls.";
+  "Save an editable document to disk separately from exporting its image. For a whole drawing, deselect objects and check the whole preview. If a Save As dialog opens, finish it even if the page says saved. Enter the requested name, keeping the format's extension. Expand the dialog and use its sidebar and visible folders to select the exact destination. Check the parent too. Verify the files there. To reopen, use the editor's Open command and choose the delivered editable file. A restored tab proves nothing. Check the loaded contents and editing controls. Never discard unsaved work.";
+
+const downloadInstructions =
+  "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";
 
 export const desktopInstructions = [
   desktopScope,
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
-  "Check each requested outcome separately. A sent input or screen change alone proves no outcome. A visible button does not mean an input failed. Never press it again just to verify delivery. A browser download may be outside the original Finder tree. Check the browser’s download list or use Finder to locate the actual file. Verify its name and location. A downloaded copy and an editable original are separate outputs.",
+  "Use each verified result directly. Continue only unfinished work. A sent input or screen change alone proves no outcome. A visible button does not mean an input failed. Never press it again just to verify delivery. If a menu fails, try the app's command palette.",
   "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",
   desktopAnswer,
 ].join(" ");

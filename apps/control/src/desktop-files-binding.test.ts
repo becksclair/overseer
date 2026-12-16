@@ -139,6 +139,22 @@ function directory() {
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
 
 test.skipIf(process.platform !== "darwin")(
+  "direct Save and Open are available without the Safari download route",
+  () => {
+    const { files } = directory();
+    const instructions = (mode: "on" | "read") =>
+      fixture(mode, files).binding.tools.find(({ name }) => name === "desktop_observe")!
+        .description;
+    expect(instructions("read")).not.toContain("Save As");
+    const text = instructions("on");
+    expect(text).toContain("Save As");
+    expect(text).toContain("destination");
+    expect(text).toContain("Open");
+    expect(text).not.toContain("claim it");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
   "only delivered browser inputs followed by current Finder proof can claim an exported file",
   async () => {
     const { path } = directory();
@@ -179,6 +195,12 @@ test.skipIf(process.platform !== "darwin")(
       },
     };
     const p = fixture("on", files, false, context);
+    const instructions = p.binding.tools.find(
+      ({ name }) => name === "desktop_observe",
+    )!.description;
+    expect(instructions).toContain("Save As");
+    expect(instructions).toContain("Safari");
+    expect(instructions).toContain("claim it");
     const claim: [string, object] = ["desktop_claim_revealed_file", { observation: "finder" }];
     const click: [string, object] = ["desktop_click", { observation: "browser", x: 30, y: 31 }];
     const done = {
