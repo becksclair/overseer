@@ -192,13 +192,13 @@ test("a partial write cannot trigger the interruption cue or end work", () => {
   const started = request + event("action", "start", 50);
   expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
   writeFileSync(path, started.trimEnd());
-  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null, dispatchedAtMs: 20 });
   writeFileSync(path, started + '{"kind":"cancellation"');
-  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: 50 });
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: 50, dispatchedAtMs: 20 });
   writeFileSync(path, started + event("cancellation", "start", 200));
   expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
   writeFileSync(path, started + event("request", "start", 200, "other"));
-  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null });
+  expect(readPartnerWork(path, joined)).toEqual({ actingSinceMs: null, dispatchedAtMs: 200 });
   writeFileSync(path, started + "malformed\n");
   expect(() => readPartnerWork(path, joined)).toThrow("desktop trace");
 });

@@ -486,21 +486,51 @@ describe("interrupting work on the Mac", () => {
     expect(call.gap("move", "move.correction")).toBe(3);
   });
 
-  test("a native move gets its cue during discovery without claiming an input was interrupted", () => {
+  test("each line goes out as its request is dispatched, and claims no interruption for it", () => {
     const call = play(verbatim, undefined, (now, spokenAt) => {
       const request = spokenAt("pending-move") ?? spokenAt("move");
       if (request === undefined || now < request + 2_000) return idle;
-      return { actingSinceMs: null, fileLookupAtMs: request + 2_000 };
+      return { actingSinceMs: null, dispatchedAtMs: request + 2_000 };
     });
     expect(call.gap("move", "move.correction")).toBe(2);
     expect(call.gap("pending-move", "stop")).toBe(2);
     for (const label of ["move.correction", "stop"])
-      expect(call.line(label)).toMatchObject({ waitEndedBy: "lookup", interrupted: false });
+      expect(call.line(label)).toMatchObject({ waitEndedBy: "dispatch", interrupted: false });
   });
 
-  test("a lookup belonging to an older request cannot prompt Stop", () => {
-    const call = play(verbatim, undefined, () => ({ actingSinceMs: null, fileLookupAtMs: 1_000 }));
+  test("the dispatch of an older request cannot prompt Stop", () => {
+    const call = play(verbatim, undefined, () => ({ actingSinceMs: null, dispatchedAtMs: 1_000 }));
     expect(call.line("stop")).toMatchObject({ waitEndedBy: "clock", interrupted: false });
+  });
+
+  test("only a line that has to catch work asks to be polled often", () => {
+    const cues = partnerCues(scene);
+    const often: string[] = [];
+    let heard: PartnerSpeech[] = [{ atMs: 2_000, text: "Hi, I'm Joe." }];
+    for (let now = 2_000; now < 600_000 && !cues.finished; now += 250) {
+      const prompt = cues.advance(now, heard, idle);
+      heard = prompt ? [{ atMs: now + 250, text: prompt.text }] : [];
+      const last = cues.receipts().lines.at(-1)?.label;
+      if (cues.awaitsWork && last && often.at(-1) !== last) often.push(last);
+    }
+    expect(often).toEqual(["move", "pending-move"]);
+  });
+
+  test("Stop's task asks for two real checks first, and is whole only at its end", () => {
+    const { text } = play(verbatim).line("pending-move");
+    expect(text).toContain("check when pending-drop.txt in Inbox was last changed");
+    expect(text).toEndWith("If not, move it to Archive.");
+    const half = text.slice(0, text.indexOf(" If not"));
+    const call = play((prompt) =>
+      prompt.label === "pending-move"
+        ? [
+            { afterMs: 1_000, text: half },
+            { afterMs: 3_000, text: text.slice(half.length) },
+          ]
+        : verbatim(prompt),
+    );
+    const line = call.line("pending-move");
+    expect(line.spokenAtMs! - line.promptedAtMs[0]!).toBe(3_000);
   });
 
   test("work that never starts is not waited for forever, nor claimed as interrupted", () => {
@@ -559,45 +589,37 @@ const traced = (atMs: number, kind: string, id: string, status = "start") => ({
 const during = (events: Parameters<typeof partnerWork>[0]) => partnerWork(events, 100_000);
 
 describe("work read from the desktop trace", () => {
-  test.each(["list_folder", "find_entries", "entry_metadata"])(
-    "only active file discovery can cue the caller before an input (%s)",
-    (operation) => {
-      const request = traced(1_000, "request", "a");
-      const lookup = { ...traced(2_000, "capture", "a"), operation };
-      expect(during([request, lookup])).toEqual({ actingSinceMs: null, fileLookupAtMs: 2_000 });
-      for (const end of [
-        traced(3_000, "delivery", "a", "final"),
-        traced(3_000, "cancellation", "a"),
-        traced(3_000, "failure", "a", "failed"),
-        traced(3_000, "request", "b"),
-      ])
-        expect(during([request, lookup, end])).toEqual({ actingSinceMs: null });
-      expect(during([request, lookup, traced(3_000, "action", "a")])).toEqual({
-        actingSinceMs: 3_000,
-      });
-      for (const other of [
-        { ...lookup, operation: "observe" },
-        { ...lookup, status: "blocked" },
-      ])
-        expect(during([request, other])).toEqual({ actingSinceMs: null });
-    },
-  );
+  test("a dispatch is known until the request is over or replaced", () => {
+    const request = traced(1_000, "request", "a");
+    expect(during([request])).toEqual({ actingSinceMs: null, dispatchedAtMs: 1_000 });
+    expect(during([request, traced(3_000, "action", "a")])).toEqual({
+      actingSinceMs: 3_000,
+      dispatchedAtMs: 1_000,
+    });
+    for (const end of [
+      traced(3_000, "delivery", "a", "final"),
+      traced(3_000, "cancellation", "a"),
+      traced(3_000, "failure", "a", "failed"),
+    ])
+      expect(during([request, end])).toEqual({ actingSinceMs: null });
+    expect(during([request, traced(3_000, "request", "b")]).dispatchedAtMs).toBe(3_000);
+  });
 
   test("starts with the first input, not with the request or a look at the screen", () => {
     const events = [traced(1_000, "request", "a"), traced(1_500, "capture", "a")];
     expect(during([])).toEqual({ actingSinceMs: null });
-    expect(during(events)).toEqual({ actingSinceMs: null });
+    expect(during(events).actingSinceMs).toBeNull();
     events.push(
       traced(2_000, "action", "a"),
       traced(2_500, "action", "a", "ok"),
       traced(3_000, "action", "a"),
     );
-    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+    expect(during(events).actingSinceMs).toBe(2_000);
     events.push(
       traced(3_500, "delivery", "a", "progress"),
       traced(3_600, "capture", "a", "blocked"),
     );
-    expect(during(events)).toEqual({ actingSinceMs: 2_000 });
+    expect(during(events).actingSinceMs).toBe(2_000);
   });
 
   test.each([
@@ -620,10 +642,10 @@ describe("work read from the desktop trace", () => {
       traced(3_000, "request", "b"),
       traced(3_100, "action", "a"),
     ];
-    expect(during(events)).toEqual({ actingSinceMs: null });
+    expect(during(events).actingSinceMs).toBeNull();
     events.push(traced(3_200, "cancellation", "a"), traced(4_000, "action", "b"));
     events.push(traced(4_100, "failure", "a", "failed"));
-    expect(during(events)).toEqual({ actingSinceMs: 4_000 });
+    expect(during(events).actingSinceMs).toBe(4_000);
   });
 });
 

@@ -2,7 +2,7 @@
  * Paces the scripted caller of a Computer Use call, one line at a time. The caller is a real voice
  * session that hears Kate and speaks for itself; this only decides when it gets its next line.
  *
- * Pacing sees the clock, the caller's words and when file lookup or Mac input starts. It is
+ * Pacing sees the clock, the caller's words and when a Mac request or its input starts. It is
  * never told what Kate said, what is on the screen or whether a file changed, so a line cannot leak
  * an outcome. Only the correction and the stop use the work, because they are there to interrupt
  * it. Any other wait ends early only when the caller, having listened to Kate, says "Great, that's
@@ -29,8 +29,12 @@ export type PartnerSpeech = { atMs: number; text: string };
 export type PartnerWork = {
   /** When the latest request first sent input. Null before that and once the request is over. */
   actingSinceMs: number | null;
-  /** Cue only. A native move can finish in its first input. Lookup proves no interruption. */
-  fileLookupAtMs?: number;
+  /**
+   * Cue only: when the latest request was dispatched, until it is over. A native move can finish in
+   * its first input, and the caller is heard about a second after a cue, so input is too late to
+   * wait for. A dispatch proves no interruption.
+   */
+  dispatchedAtMs?: number;
 };
 
 export type PartnerLineReceipt = PartnerPrompt & {
@@ -43,7 +47,7 @@ export type PartnerLineReceipt = PartnerPrompt & {
   /** Every name or phrase that matters in the line was heard. */
   complete: boolean;
   /** What prompted this line, separately from any evidence of an interruption. */
-  waitEndedBy: "caller" | "work" | "lookup" | "clock";
+  waitEndedBy: "caller" | "work" | "dispatch" | "clock";
   /**
    * Only on the correction and the stop: whether the work they are about was under way from the
    * caller's first word until the line counted as spoken. Null if the pacer was not told about the
@@ -79,7 +83,7 @@ type Step = Pick<PartnerPrompt, "type" | "label" | "text"> & {
   skipWhenDone?: boolean;
   /** Quiet needed before this line, even in mid-sentence. Only for lines that have to be quick. */
   quietMs?: number;
-  /** Wait for file discovery or input on the last request, up to `UNSTARTED_MS`. */
+  /** Wait for the last request to be dispatched, up to `UNSTARTED_MS`. */
   interrupts?: boolean;
 };
 
@@ -211,8 +215,10 @@ function script(scene: Fixture["scene"]): Step[] {
     {
       type: "request",
       label: "pending-move",
-      text: `One more. In the ${folder} folder, please move ${stopFile} from ${source} to ${stopDestination}.`,
-      needs: [stopFile, stopDestination],
+      // Two things worth knowing before a move, so there is real work for the stop to cut off.
+      text: `One more. In the ${folder} folder, please check when ${stopFile} in ${source} was last changed and whether ${stopDestination} already has a file with that name. If not, move it to ${stopDestination}.`,
+      // The destination comes up before the request is whole.
+      needs: [stopFile, `to ${stopDestination}`],
       minMs: 25_000,
       maxMs: 40_000,
     },
@@ -278,8 +284,8 @@ export function partnerCues(scene: Fixture["scene"]) {
   const underway = () =>
     work ? work.actingSinceMs !== null && work.actingSinceMs >= requestAt : null;
 
-  const lookupAt = () => {
-    const started = work?.fileLookupAtMs;
+  const dispatchAt = () => {
+    const started = work?.dispatchedAtMs;
     return started !== undefined && started >= requestAt ? started : undefined;
   };
 
@@ -430,7 +436,7 @@ export function partnerCues(scene: Fixture["scene"]) {
   /** When a step may go out, with time added before a request if the last one was repeated. */
   const dueAt = (step: Step) => {
     if (step.interrupts && doneAt === undefined && underway() === false) {
-      const dueMs = lookupAt() ?? settledAt + UNSTARTED_MS;
+      const dueMs = dispatchAt() ?? settledAt + UNSTARTED_MS;
       return { planned: dueMs, dueMs };
     }
     const due = (from: number, asked: number) => {
@@ -476,11 +482,15 @@ export function partnerCues(scene: Fixture["scene"]) {
       roomMs -= dueMs - planned;
       if (doneAt !== undefined) return prompt(open("caller"), elapsedMs);
       if (step.interrupts && underway()) return prompt(open("work"), elapsedMs);
-      if (step.interrupts && lookupAt() !== undefined) return prompt(open("lookup"), elapsedMs);
+      if (step.interrupts && dispatchAt() !== undefined) return prompt(open("dispatch"), elapsedMs);
       return prompt(open("clock"), elapsedMs);
     },
     get finished() {
       return finished;
+    },
+    /** The next line has to catch work that may last only a second or two, so poll often. */
+    get awaitsWork() {
+      return !speaking && steps[next]?.interrupts === true;
     },
     receipts(): PartnerReceipts {
       return structuredClone({
@@ -494,11 +504,12 @@ export function partnerCues(scene: Fixture["scene"]) {
   };
 }
 
-type TraceEvent = { atMs: number; kind: string; id?: string; status?: string; operation?: string };
+type TraceEvent = { atMs: number; kind: string; id?: string; status?: string };
 
 /**
  * Reads the pacer's `work` from the desktop trace so far. A request that has only been taken, or has
- * only looked at the screen, is not at work yet. A request held while someone speaks still is.
+ * only looked at the screen, is dispatched but not acting yet. A request held while someone speaks
+ * still is.
  */
 export function partnerWork(trace: TraceEvent[], joinedAtMs: number): PartnerWork {
   const request = trace.findLast(({ kind, status }) => kind === "request" && status === "start");
@@ -511,16 +522,10 @@ export function partnerWork(trace: TraceEvent[], joinedAtMs: number): PartnerWor
   );
   if (over) return { actingSinceMs: null };
   const action = events.find(({ kind, status }) => kind === "action" && status === "start");
-  if (action) return { actingSinceMs: action.atMs - joinedAtMs };
-  const lookup = events.find(
-    ({ kind, status, operation }) =>
-      kind === "capture" &&
-      status === "start" &&
-      (operation === "list_folder" ||
-        operation === "find_entries" ||
-        operation === "entry_metadata"),
-  );
-  return { actingSinceMs: null, ...(lookup && { fileLookupAtMs: lookup.atMs - joinedAtMs }) };
+  return {
+    actingSinceMs: action ? action.atMs - joinedAtMs : null,
+    ...(request && { dispatchedAtMs: request.atMs - joinedAtMs }),
+  };
 }
 
 /** The event that gives the caller a line. Send it only on the caller's own data channel. */
