@@ -9,7 +9,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRouteReason } from "@overseer/provider-openai";
 import type { SkyCause } from "./sky-desktop-native.ts";
@@ -198,11 +198,27 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
 
 /** Synthetic runs only. A missing, full or unusable trace must never affect the call. */
 export function desktopTelemetry(event: DesktopEvent): void {
-  const path = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
-  if (!path || !isAbsolute(path) || !path.endsWith(".jsonl")) return;
+  const safe = projectDesktopEvent(event);
+  if (safe) appendEvidence(safe);
+}
+
+/**
+ * The words Live was given about a Mac task, which can quote the caller and name an app. They stay
+ * out of the trace, in a file of their own that only a synthetic run has.
+ */
+export function desktopStatusEvidence(status: {
+  kind: "context" | "reply";
+  content: string;
+}): void {
+  appendEvidence({ kind: status.kind, content: status.content }, "status-replies.jsonl");
+}
+
+function appendEvidence(row: object, beside?: string): void {
+  const trace = process.env.OVERSEER_DESKTOP_EVAL_TRACE;
+  if (!trace || !isAbsolute(trace) || !trace.endsWith(".jsonl")) return;
   try {
     const atMs = Date.now();
-    const profile = dirname(path);
+    const profile = dirname(trace);
     if (
       !basename(profile).startsWith("overseer-desktop-eval-") ||
       realpathSync(dirname(profile)) !== realpathSync(tmpdir())
@@ -215,9 +231,8 @@ export function desktopTelemetry(event: DesktopEvent): void {
       directory.uid !== process.getuid?.()
     )
       return;
-    const safe = projectDesktopEvent(event);
-    if (!safe) return;
-    const line = JSON.stringify({ atMs, ...safe }) + "\n";
+    const path = beside ? join(profile, beside) : trace;
+    const line = Buffer.from(JSON.stringify({ atMs, ...row }) + "\n");
     const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
     const fd = openSync(path, O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_WRONLY, 0o600);
     try {

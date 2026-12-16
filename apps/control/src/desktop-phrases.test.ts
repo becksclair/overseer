@@ -11,7 +11,7 @@ import { startCompletionsFixture } from "@overseer/brain-operator/testing/comple
 import { FIREWORKS_BRAIN_MODEL, OperatorUnavailableError } from "@overseer/operator-contract";
 import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
-import { desktopTelemetry } from "./desktop-telemetry.ts";
+import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
@@ -205,6 +205,8 @@ async function call({ on = true } = {}) {
     onDesktopSpeech: (edge) => runtime.desktopSpeech(edge),
     onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
     onDesktopRequest: (request) => runtime.handleDesktopRequest(request),
+    desktopWaiting: (id) => runtime.desktopWaiting(id),
+    onDesktopStatus: desktopStatusEvidence,
     onVisualQuestion: (question) => runtime.handleVisualQuestion(question),
     allowDesktopPhrase: (request) => runtime.allowDesktopPhrase(request),
   });
@@ -295,6 +297,9 @@ async function call({ on = true } = {}) {
     return outcomes().at(-1);
   };
   return {
+    brain,
+    ledger,
+    identity,
     mac,
     state,
     judged,
@@ -378,6 +383,50 @@ test("the action keeps the usual history and telemetry, and neither holds the wo
   ids.delete(undefined);
   expect(ids.size).toBe(1);
   expect(c.trace()).not.toMatch(/next tab|private-|Safari/iu);
+});
+
+test("a status question during Brain work is answered from what the host already holds", async () => {
+  const c = await call();
+  c.brain.inspect((messages) => {
+    c.prompts.push(JSON.stringify(messages));
+    c.brain.end({ toolCall: "desktop_observe" });
+    c.brain.answer(() => "");
+    // The second request stays open, so the work is under way while the caller asks.
+    if (c.prompts.length === 2) c.brain.hold();
+  });
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.prompts.length === 2, "the work to be under way");
+  const captures = c.mac.captures;
+  c.state.intent = "status";
+  const ask = async () => {
+    const before = c.sent.length;
+    c.hear("How's that coming along?");
+    await until(
+      () => c.sent.slice(before).some(({ type }) => type === "session.commentary.append"),
+      "the status",
+    );
+    return c.sent.at(-1)!.content!;
+  };
+  const active = await ask();
+  expect(active).toContain("is in progress");
+  expect(active).toContain('"Tidy up the private drawing."');
+  expect(active).toContain('working in "private-app"');
+  expect(active).not.toContain("private-title");
+
+  const { taskId } = c.events().find(({ type }) => type === "TaskAccepted")!;
+  c.ledger.appendEvent(c.identity.sessionId, c.identity.connectionEpoch, {
+    eventId: "approval",
+    source: "operator",
+    ingestionPolicy: "exclude",
+    taskId,
+    type: "TaskApprovalRequired",
+    payload: { approvalId: "approval", prompt: "Allow?" },
+  } as never);
+  expect(await ask()).toContain("is waiting for her approval");
+
+  expect(c.prompts).toHaveLength(2);
+  expect(c.mac.captures).toBe(captures);
+  expect(c.trace()).not.toMatch(/private-|drawing/iu);
 });
 
 test("a handoff before, during or after the phrase never adds a second action", async () => {

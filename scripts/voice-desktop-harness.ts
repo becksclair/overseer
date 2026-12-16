@@ -131,6 +131,11 @@ import {
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
 import {
+  readStatusReplies,
+  statusAnswers,
+  type StatusAnswer,
+} from "./voice-desktop-harness-status.ts";
+import {
   interruptions,
   readTrace,
   stopFileWatch,
@@ -506,6 +511,7 @@ async function main() {
   let droppedLogLines = 0;
   const daemonClosedAt: number[] = [];
   let cuts: ReturnType<typeof interruptions> | undefined;
+  let statuses: StatusAnswer[] | undefined;
   let partnerJoinedAt: number | undefined;
   let decisions = 0;
   let failure: unknown;
@@ -527,6 +533,12 @@ async function main() {
   const keepTrace = () => {
     report.desktopTrace = trace !== undefined && existsSync(trace);
     if (report.desktopTrace) copyFileSync(trace!, join(selected.evidence, "desktop-trace.jsonl"));
+    // What she was told about the work, beside the trace, which never holds any words.
+    if (trace)
+      report.statusReplies = readStatusReplies(
+        join(dirname(trace), "status-replies.jsonl"),
+        events[0]?.at ?? 0,
+      );
     if (trace && selected.arm) {
       for (const name of ["provider-requests.jsonl", "provider-tools.jsonl"]) {
         const source = join(dirname(trace), name);
@@ -553,11 +565,17 @@ async function main() {
           .map((name) => `${name} (${cuts?.[name].reason ?? "not judged"})`)
           .join(", ")}`,
       );
+    const nothingToSay = statuses?.filter(({ nothing }) => nothing) ?? [];
+    if (finished && selected.live && failure === undefined && nothingToSay.length)
+      failure = new Error(
+        `She said there was nothing to report during Mac work: ${nothingToSay.map(({ label }) => label).join(", ")}`,
+      );
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
       partnerCues: caller,
       interruptions: cuts ?? null,
+      statusAnswers: statuses ?? null,
       interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
@@ -1076,6 +1094,15 @@ async function main() {
         audio: heardAudio(report),
         stopFileUntouched: stopFileUntouched(),
         shutdownAtMs: isInfrastructure(stop.reason) ? stop.at : undefined,
+      });
+    });
+    await collect("status-answers", () => {
+      statuses = statusAnswers({
+        trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
+        lines: partner.receipts().lines,
+        joinedAtMs,
+        voiceStartMs: events[0]?.at ?? joinedAtMs,
+        voiceEvents: utterances(events),
       });
     });
   }
