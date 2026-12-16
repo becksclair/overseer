@@ -1443,12 +1443,51 @@ function largestFit(item: Eligible, from: number) {
   return splits && low - 1 > from ? low - 1 : low;
 }
 
+const collections = new Set(["browser", "grid", "list", "table", "tree"]);
+
+/**
+ * How each element belongs to the open dialog: 2 for its own controls, 1 for what is inside a list
+ * in it, and 0 for the rest. The innermost dialog that holds the focus counts, or else every dialog.
+ */
+function dialogRanks(shot: Observed["shot"]) {
+  const { elements } = shot;
+  // The snapshot is in tree order. A parent that does not come first places nothing.
+  const parents = elements.map(({ element_index, parent_index }) =>
+    parent_index != null && parent_index < element_index ? parent_index : undefined,
+  );
+  const dialogs: (number | undefined)[] = [];
+  for (const [index, { role }] of elements.entries()) {
+    const parent = parents[index];
+    dialogs.push(role === "dialog" ? index : parent === undefined ? undefined : dialogs[parent]);
+  }
+  const active = dialogs.findLast((dialog, index) => {
+    const element = elements[index]!;
+    return (
+      dialog !== undefined &&
+      element.state_flags.includes("focused") &&
+      visibleCenter(element, shot) !== undefined
+    );
+  });
+
+  const ranks: number[] = [];
+  for (const [index, { role }] of elements.entries()) {
+    const parent = parents[index];
+    const above = parent === undefined ? 0 : ranks[parent]!;
+    const opens = active === undefined ? role === "dialog" : index === active;
+    const listed = parent !== undefined && collections.has(elements[parent]!.role);
+    ranks.push(opens ? 2 : listed ? Math.min(above, 1) : above);
+  }
+  return ranks;
+}
+
 /**
  * Labelled or operable elements, in window order. All share one text budget: as many as possible
  * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
- * or the focus, and any dialog, comes first in both, then what is visible.
+ * or the focus, and any dialog, comes first in both, then what is visible. The visible controls of
+ * an open dialog get their detail before the window behind it is listed at all.
  */
 function listElements(shot: Observed["shot"], find: string | undefined) {
+  const ranks = dialogRanks(shot);
   const useful = eligible(shot, find).map((item) => {
     const { element, label, value, actions, states, selection } = item;
     const box = boxOf(element);
@@ -1469,20 +1508,23 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
     const fullSize = JSON.stringify(full).length + 1;
     const briefSize = JSON.stringify(brief).length + 1;
     const complete = fullSize <= briefSize;
+    const visible = !!visibleCenter(element, shot);
     return {
       full,
       listed: complete ? full : brief,
       size: complete ? fullSize : briefSize,
       cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
       detail: complete ? 0 : fullSize - briefSize,
-      visible: !!visibleCenter(element, shot),
+      visible,
+      dialog: visible ? ranks[element.element_index]! : 0,
       holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
     };
   });
 
-  const ranked = useful.toSorted(
-    (a, b) => Number(b.holds) - Number(a.holds) || Number(b.visible) - Number(a.visible),
+  const placed = useful.toSorted(
+    (a, b) => b.dialog - a.dialog || Number(b.visible) - Number(a.visible),
   );
+  const ranked = placed.toSorted((a, b) => Number(b.holds) - Number(a.holds));
   let left = MAX_ELEMENT_CHARS - 1;
   const spend = (size: number, keep = 0) => {
     if (left - size < keep) return false;
@@ -1493,10 +1535,20 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
   const chosen = new Set(
     ranked.filter(({ holds, size }) => holds && spend(size, MAX_ELEMENT_CHARS / 2)),
   );
-  for (const item of useful.toSorted((a, b) => Number(b.visible) - Number(a.visible)))
-    if (!chosen.has(item) && spend(item.size)) chosen.add(item);
-  for (const item of ranked)
-    if (chosen.has(item) && item.detail && spend(item.detail)) item.listed = item.full;
+  const list = (items: typeof useful, keep?: number) => {
+    for (const item of items) if (!chosen.has(item) && spend(item.size, keep)) chosen.add(item);
+  };
+  const expand = (items: typeof useful, keep?: number) => {
+    for (const item of items)
+      if (chosen.has(item) && item.listed !== item.full && spend(item.detail, keep))
+        item.listed = item.full;
+  };
+  const controls = ranked.filter(({ dialog }) => dialog === 2);
+  // Even with very many controls, the first ones get their detail and other elements some room.
+  list(controls, MAX_ELEMENT_CHARS / 4);
+  expand(controls, MAX_ELEMENT_CHARS / 8);
+  list(placed);
+  expand(ranked);
 
   const listed = [...chosen].map((item) => item.listed).toSorted((a, b) => a.id - b.id);
   const omitted = useful.length - listed.length;

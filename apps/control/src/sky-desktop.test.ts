@@ -20,6 +20,7 @@ import {
   createSkyDesktop,
   skyDesktop,
   type SkyDesktop,
+  type SkyDesktopElement,
   type SkyDesktopResult,
 } from "./sky-desktop.ts";
 
@@ -347,6 +348,7 @@ const entry = (index: number, extra: Json = {}) =>
     bounds: { x: 1, y: index % 90, width: 90, height: 9, space: "stream_pixels" },
     ...extra,
   });
+const byId = (elements: SkyDesktopElement[], id: number) => elements.find((item) => item.id === id);
 const flags = (...states: string[]) => ({ state_flags: ["ax", "enabled", ...states] });
 const textSize = (elements: object[]) => JSON.stringify(elements).length;
 const tinyCell = (index: number) => element(index, "cell", "a", { bounds: null });
@@ -676,6 +678,161 @@ describe("selection", () => {
       const { elements, omitted } = await observe();
       expect(elements.some(({ label }) => label === "a")).toBe(true);
       expect(elements.length + omitted).toBe(400);
+    });
+
+    describe("with an open dialog", () => {
+      const inWindow = { x: 5, y: 5, width: 50, height: 9, space: "stream_pixels" };
+      const at = (parent: number | null, extra: Json = {}) => ({
+        parent_index: parent,
+        bounds: inWindow,
+        ...extra,
+      });
+      /** A page that fills the budget, then a sheet with a file list before its last buttons. */
+      function sheet({ page = 400, rows = 8, focus = true, extra = {} as Json } = {}) {
+        const first = page + 1;
+        const last = first + 5 + rows;
+        service.elements = [
+          element(0, "window", "Page"),
+          ...Array.from({ length: page - 1 }, (_, i) => entry(i + 1, { parent_index: 0 })),
+          element(page, "dialog", "", at(0)),
+          element(first, "text", "Save As", {
+            ...at(page),
+            ...(focus && flags("focused")),
+            value: "drawing.png",
+            semantic_actions: ["focus", "set_value"],
+          }),
+          element(first + 1, "combo_box", "Where", {
+            ...at(page),
+            value: "Downloads",
+            semantic_actions: ["click", "showmenu"],
+          }),
+          element(first + 2, "pane", "", at(page)),
+          element(first + 3, "tree", "Files", at(first + 2)),
+          ...Array.from({ length: rows }, (_, i) =>
+            entry(first + 4 + i, { ...at(first + 3), role: "tree_item", ...extra }),
+          ),
+          element(last - 1, "button", "Cancel", { ...at(page), semantic_actions: ["click"] }),
+          element(last, "button", "Save", { ...at(page), semantic_actions: ["click"] }),
+        ];
+        return { saveAs: first, where: first + 1, row: first + 4, cancel: last - 1, save: last };
+      }
+      const shown: SkyDesktopElement["box"] = [5, 5, 50, 9];
+
+      async function expectControls(ids: ReturnType<typeof sheet>) {
+        const view = await observe();
+        expect(byId(view.elements, ids.saveAs)).toMatchObject({ value: "drawing.png", box: shown });
+        expect(byId(view.elements, ids.where)).toMatchObject({
+          value: "Downloads",
+          actions: ["click", "showmenu"],
+          box: shown,
+        });
+        for (const id of [ids.cancel, ids.save])
+          expect(byId(view.elements, id)).toMatchObject({ actions: ["click"], box: shown });
+        expect(textSize(view.elements)).toBeLessThanOrEqual(16_000);
+        expect(view.elements.length + view.omitted).toBe(
+          (await inspectAll(view.id)).flatMap(({ elements }) => elements).length,
+        );
+        const order = view.elements.map(({ id }) => id);
+        expect(order).toEqual(order.toSorted((a, b) => a - b));
+        return view;
+      }
+
+      test.each([
+        ["a page of 164 elements", { page: 164, rows: 29 }],
+        ["a page that fills the budget alone", {}],
+        ["no focus in the dialog", { focus: false }],
+        ["a very long file list", { rows: 1500 }],
+        ["a whole file list selected", { rows: 1500, extra: flags("selected") }],
+      ])("its controls come first and in full: %s", async (_, shape) => {
+        await expectControls(sheet(shape));
+      });
+
+      test("the window behind it is still listed", async () => {
+        const ids = sheet();
+        const { elements } = await expectControls(ids);
+        expect(elements.filter(({ id }) => id < 400).length).toBeGreaterThan(50);
+
+        // Even when the dialog alone has more controls than fit in full.
+        for (let i = 0; i < 80; i++)
+          service.elements.push(
+            element(ids.save + 1 + i, "button", `Choice ${i} ${"x".repeat(40)}`, {
+              ...at(400),
+              semantic_actions: ["click", "activate", "showmenu"],
+            }),
+          );
+        const crowded = (await observe()).elements;
+        expect(crowded.filter(({ id }) => id > ids.save)).toHaveLength(80);
+        expect(crowded.some(({ id }) => id < 400)).toBe(true);
+        expect(textSize(crowded)).toBeLessThanOrEqual(16_000);
+      });
+
+      test("a large selection behind it keeps its share", async () => {
+        const ids = sheet();
+        for (let i = 1; i < 400; i++)
+          service.elements[i]!.state_flags = ["ax", "enabled", "selected"];
+        const { elements } = await expectControls(ids);
+        const held = elements.filter(({ states }) => states?.includes("selected"));
+        expect(textSize(held)).toBeGreaterThan(7_000);
+      });
+
+      test("focus decides between two dialogs", async () => {
+        const ids = sheet();
+        const next = ids.save + 1;
+        service.elements.push(
+          element(next, "dialog", "Replace?", at(400)),
+          ...Array.from({ length: 150 }, (_, i) =>
+            element(next + 1 + i, "button", `Answer ${i} ${"x".repeat(60)}`, {
+              ...at(next),
+              semantic_actions: ["click"],
+            }),
+          ),
+        );
+        expect(byId((await observe()).elements, ids.save)?.box).toEqual(shown);
+        service.elements[ids.saveAs]!.state_flags = ["ax", "enabled"];
+        service.elements[next + 1]!.state_flags = ["ax", "enabled", "focused"];
+        expect(byId((await observe()).elements, next + 1)?.box).toEqual(shown);
+        expect(byId((await observe()).elements, next + 2)?.box).toEqual(shown);
+        expect(byId((await observe()).elements, ids.save)?.box).toBeUndefined();
+      });
+
+      test.each<[string, (ids: ReturnType<typeof sheet>) => unknown]>([
+        ["none", () => null],
+        ["itself", ({ save }) => save],
+        ["a later element", ({ save }) => save + 1],
+        ["one that does not exist", () => 99_999],
+      ])("a control whose parent is %s is treated as part of the window", async (_, parent) => {
+        const ids = sheet();
+        service.elements.push(element(ids.save + 1, "dialog", "Later", at(ids.save)));
+        service.elements[ids.save]!.parent_index = parent(ids) as null;
+        const { elements } = await observe();
+        expect(byId(elements, ids.cancel)).toMatchObject({ box: shown });
+        expect(byId(elements, ids.save)?.box).toBeUndefined();
+      });
+
+      test("hidden controls gain nothing, and protected text stays withheld", async () => {
+        const ids = sheet();
+        service.elements[ids.cancel]!.state_flags = ["ax", "enabled", "offscreen"];
+        Object.assign(service.elements[ids.where]!, { ...flags("password"), value: "hunter2" });
+        const view = await observe();
+        expect(byId(view.elements, ids.cancel)?.box).toBeUndefined();
+        expect(byId(view.elements, ids.save)).toMatchObject({ box: shown });
+        expect(JSON.stringify({ ...view, png: undefined })).not.toContain("hunter2");
+      });
+
+      test("every element can still be reached by page, and the last control used", async () => {
+        const ids = sheet();
+        const { id } = await observe();
+        const read = (await inspectAll(id)).flatMap(({ elements }) => elements);
+        const labelled = service.elements.filter(({ name }) => name).map((e) => e.element_index);
+        expect(read.map((item) => item.id)).toEqual(labelled);
+        await invoke("desktop_element", {
+          observation: id,
+          element: ids.save,
+          operation: "activate",
+        });
+        const sent = service.requests.find(({ type }) => type === "execute_action")!.request;
+        expect(sent.element_index).toBe(ids.save);
+      });
     });
 
     test("an unlabelled field is still told apart by its value when listed briefly", async () => {
