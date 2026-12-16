@@ -6279,7 +6279,7 @@ describe("Fireworks foreground Brain", () => {
     ] as const) {
       const messages = JSON.parse(h.wire[index]!);
       const history = messages.at(-2).content.split('"priorSteps"').at(-1);
-      expect(history).toContain('"listedInputFilename":true');
+      expect(history).toContain('"listedInputFilenameExtensions":[".png"]');
       expect(history).toContain('"lastCapturedApp":"' + app + '"');
       expect(history).not.toMatch(/Chart|private-|window_id|pid|image_url/u);
       expect(h.wire[index]).not.toContain("image_url");
@@ -6290,6 +6290,55 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([events, h.transcripts.commits])).not.toMatch(
       /lastCapturedApp|listedInputFilename|Studio|Chart/u,
     );
+  });
+
+  test("desktop file progress distinguishes two outputs after typed names are scrubbed", async () => {
+    const diagram = { ...fileEntry, name: "Chart.excalidraw" };
+    const other = { ...fileEntry, name: "Other.pdf" };
+    const folder = { ...singleChart, entries: [diagram, other] };
+    const output = { ...folder, entries: [...folder.entries, ...singleChart.entries] };
+    const h = await jointEvidence(
+      [
+        [enterName(diagram.name)],
+        [subfolder],
+        [list("apps")],
+        [enterName("Chart.png")],
+        [subfolder],
+        [list("apps")],
+        [subfolder],
+        [list("apps")],
+      ],
+      [
+        typed("verified"),
+        folder,
+        windows("Other"),
+        typed("changed"),
+        output,
+        windows("Other"),
+        folder,
+        windows("Other"),
+      ],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save Chart.excalidraw and export Chart.png in Output." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    for (const [index, formats] of [
+      [3, [".excalidraw"]],
+      [6, [".excalidraw", ".png"]],
+      [8, [".excalidraw"]],
+    ] as const) {
+      const messages = JSON.parse(h.wire[index]!);
+      const history = messages.findLast((m: { role: string }) => m.role === "tool").content;
+      expect(history).toContain('"folderName":"Output"');
+      expect(history.split('"listedInputFilenameExtensions":')).toHaveLength(2);
+      expect(history).toContain('"listedInputFilenameExtensions":' + JSON.stringify(formats));
+      expect(history).not.toMatch(/Chart|\.pdf|private-|file_moved|file_renamed/u);
+      expect(messages.at(-1).content).toContain("presence");
+    }
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toContain("listedInputFilename");
   });
 
   test("desktop file progress keeps a matched name through partial results and retires it on changed evidence", async () => {

@@ -1229,8 +1229,8 @@ class StepHistory {
   constructor(readonly canPair: boolean) {}
 
   readonly #steps: PriorStep[] = [];
-  readonly #filenameInputs = new Set<string>();
-  readonly #listed = new Map<string, NonNullable<Frame["fileStep"]>>();
+  readonly #filenameInputs = new Map<string, string>();
+  readonly #listed = new Map<string, { step: FileStep; extensions: string[] }>();
   #lastCapturedApp?: string;
 
   // Match a delivered filename edit literally, independently of the broader
@@ -1246,7 +1246,7 @@ class StepHistory {
     if (typeof value !== "string" || !fileSuffix.test(value)) return;
     const { effect } = reportedEffect(name, data);
     if ((effect === "changed" || effect === "verified") && displayName(value, ids, new Set()))
-      this.#filenameInputs.add(digest(value));
+      this.#filenameInputs.set(digest(value), value.slice(value.lastIndexOf(".")).toLowerCase());
   }
 
   // Supersede a check only with fresh evidence for that folder. A search,
@@ -1273,21 +1273,24 @@ class StepHistory {
       // A fresh lookup of an exact root child can resolve a replacement.
       // Its former handle no longer establishes presence there.
       if (original.arguments.child !== undefined && fileStep.folderName)
-        for (const [previous, step] of this.#listed)
+        for (const [previous, { step }] of this.#listed)
           if (step.folderName === fileStep.folderName) this.#listed.delete(previous);
-      if (
-        row.entries.some(
-          (entry) => entry.type === "file" && this.#filenameInputs.has(digest(entry.name)),
-        )
-      )
-        this.#listed.set(key, fileStep);
+      // Only a full literal match earns a presence fact. Keep its allowlisted
+      // extension so several outputs remain distinguishable without edit text.
+      const extensions = new Set<string>();
+      for (const entry of row.entries) {
+        if (entry.type !== "file") continue;
+        const suffix = this.#filenameInputs.get(digest(entry.name));
+        if (suffix) extensions.add(suffix);
+      }
+      if (extensions.size) this.#listed.set(key, { step: fileStep, extensions: [...extensions] });
     }
   }
 
   hasListedInput(frames: Frame[], history: string) {
     return (
-      history.includes('"listedInputFilename":true') ||
-      frames.some(({ fileStep }) => fileStep && [...this.#listed.values()].includes(fileStep))
+      history.includes('"listedInputFilenameExtensions":[') ||
+      [...this.#listed.values()].some(({ step }) => frames.some((frame) => frame.fileStep === step))
     );
   }
 
@@ -1401,7 +1404,7 @@ class StepHistory {
       );
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
-        "A listing confirmed file presence under an earlier entered name. Trust that check unless changed or asked to recheck. Creation, export and delivery need separate evidence. Use the owning app shown by the window, distinct from its title. Continue unfinished work with current controls or report the blocker." +
+        "A listing confirmed file presence under an earlier entered name. Each marked extension represents an exact full name match. Trust that check unless changed or asked to recheck. It does not prove creation, contents or reopening. Continue unfinished export or delivery in the owning app, using current controls, or report the blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
     if (onlyReads && failure && lookups?.directRefusal(frames))
@@ -1598,10 +1601,12 @@ class StepHistory {
       }
       return clean;
     };
-    const listedInputs = new Set<PriorStep>(this.#listed.values());
+    const listedInputs = new Map<FileStep, string[]>();
+    for (const { step, extensions } of this.#listed.values()) listedInputs.set(step, extensions);
     const steps = this.#steps.map((step) => {
       const row = scrub(step);
-      if (listedInputs.has(step)) return { ...row, listedInputFilename: true };
+      const extensions = "entryCount" in step && listedInputs.get(step);
+      if (extensions) return { ...row, listedInputFilenameExtensions: extensions };
       if (step === matched) return { ...row, soleFileNameMatchesVisibleTitle: true };
       if (step === listed) return { ...row, soleFileNameMatchesListedTitle: true };
       return row;
