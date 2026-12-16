@@ -106,6 +106,7 @@ async function startService(socketPath: string) {
     ) as Json[],
     screen: screens[0] as Buffer,
     size: { width: 200, height: 100 },
+    bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
     complete: true,
     elements: [
       element(0, "button", "Send", { semantic_actions: ["click", "activate"] }),
@@ -215,7 +216,7 @@ async function startService(socketPath: string) {
           consistency: "partial",
           window_id: window.window_id,
           title: window.title,
-          bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
+          bounds: fake.bounds,
           semantic_projection: { elements: fake.elements, accessibility: "available" },
           action_snapshot: {
             snapshot_id: fake.newest,
@@ -2711,6 +2712,55 @@ describe("the name field of a native save sheet", () => {
   });
 });
 
+/** A window with a form, a clock in its footer and a list whose rows look alike. */
+const form = () => [
+  element(0, "window", "Draft", box(0, 0, 200, 100)),
+  element(1, "group", "Form", { parent_index: 0, ...box(0, 0, 100, 40) }),
+  element(2, "button", "Send", {
+    parent_index: 1,
+    semantic_actions: ["click", "activate"],
+    ...box(5, 5, 40, 10),
+  }),
+  element(3, "text", "Subject", {
+    parent_index: 1,
+    value: "Hello",
+    semantic_actions: ["set_value"],
+    ...box(20, 5, 80, 10),
+  }),
+  element(4, "group", "Footer", { parent_index: 0, ...box(80, 0, 200, 20) }),
+  element(5, "text", "Clock", { parent_index: 4, value: "10:00", ...box(82, 5, 40, 10) }),
+  element(6, "button", "Share", {
+    parent_index: 0,
+    semantic_actions: ["click"],
+    ...box(60, 5, 40, 10),
+  }),
+  element(7, "text", "Ann", { parent_index: 0, ...box(60, 60, 40, 10) }),
+  element(8, "list", "Files", { parent_index: 0, ...box(0, 110, 90, 60) }),
+  element(9, "list_item", "One", { parent_index: 8, ...box(2, 110, 90, 10) }),
+  element(10, "button", "Remove", {
+    parent_index: 9,
+    semantic_actions: ["click"],
+    ...box(2, 150, 40, 10),
+  }),
+];
+const named = (name: string) => service.elements.find((item) => item.name === name)!;
+const insert = (at: number, ...added: Json[]) => {
+  const moved = (index: number) => (index >= at ? index + added.length : index);
+  for (const item of service.elements) {
+    item.element_index = moved(item.element_index);
+    if (item.parent_index != null) item.parent_index = moved(item.parent_index);
+  }
+  service.elements.splice(at, 0, ...added);
+  added.forEach((item, index) => (item.element_index = at + index));
+};
+
+/** Everything in the window that has nothing to do with the control. */
+const unrelated = () => {
+  service.screen = screens[1];
+  named("Clock").value = "10:01";
+  insert(1, element(1, "image", "Spinner", { parent_index: 0, ...box(72, 150, 10, 6) }));
+};
+
 describe("stale observations", () => {
   test("only the newest observation acts, once", async () => {
     const old = await observe();
@@ -2789,6 +2839,280 @@ describe("stale observations", () => {
       expect(readdirSync(copies)).toEqual([]);
     },
   );
+
+  describe("an input aimed at a control", () => {
+    const speaking = { ready: async () => true, dispatchable: () => true, speechEpoch: () => 1 };
+    const sendAfter = async (change: () => void, name: string, args: object, spoke = false) => {
+      const { id } = await observe();
+      change();
+      if (!spoke) service.newest = "someone-else";
+      const result = await desktop.invoke(
+        name,
+        { observation: id, ...args },
+        { isCurrent: () => true, ...(spoke && { input: speaking }) },
+      );
+      return { id, result };
+    };
+    const delivered = () =>
+      service.requests.filter(
+        ({ type, snapshot_id, request }) =>
+          (type === "mac_action" || type === "execute_action") &&
+          (snapshot_id ?? request.snapshot_id) === accepted,
+      );
+    let accepted = "";
+
+    beforeEach(() => {
+      service.capabilities = ["appshot_capture.v1", "mac.press", "mac.perform_action"];
+      service.elements = form();
+      service.act = () => void (accepted = service.newest);
+      accepted = "";
+    });
+
+    test.each([
+      ["a press", "desktop_element", { element: 2, operation: "activate" }, 3],
+      ["a value", "desktop_set_value", { element: 3, value: "Bye" }, 4],
+      ["a click", "desktop_click", { element: 2 }, undefined],
+      ["a scroll", "desktop_scroll", { element: 8, direction: "down", notches: 1 }, undefined],
+    ] as const)(
+      "%s goes through once when only other things changed",
+      async (_, name, args, index) => {
+        for (const spoke of [false, true]) {
+          service.elements = form();
+          service.screen = screens[0];
+          service.requests.length = 0;
+          const { result } = await sendAfter(unrelated, name, args, spoke);
+          expect(result).toMatchObject({ kind: "action", completed: true });
+          const [sent, another] = delivered();
+          expect(another).toBeUndefined();
+          if (index !== undefined) expect(sent!.operation.element_index).toBe(index);
+          else expect(sent!.operation).toMatchObject({ x: expect.any(Number) });
+          desktop.dispose();
+          desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
+        }
+        expect(readdirSync(copies)).toEqual([]);
+      },
+    );
+
+    test.each<[string, () => void]>([
+      ["moved", () => void (named("Send").bounds.x += 1)],
+      ["renamed", () => void (named("Send").name = "Delete")],
+      ["described differently", () => void (named("Send").description = "Delete")],
+      ["disabled", () => void (named("Send").state_flags = ["ax"])],
+      ["hidden", () => void named("Send").state_flags.push("offscreen")],
+      ["focused", () => void named("Send").state_flags.push("focused")],
+      ["given another value", () => void (named("Send").value = "2")],
+      ["given other actions", () => void (named("Send").semantic_actions = ["click"])],
+      ["moved to another parent", () => void (named("Send").parent_index = 4)],
+      ["placed in a renamed parent", () => void (named("Form").name = "Danger")],
+      [
+        "duplicated in place",
+        () =>
+          insert(3, { ...structuredClone(named("Send")), backend_ref: "ax:pid=42;gen=1;idx=99" }),
+      ],
+      [
+        "duplicated elsewhere",
+        () => insert(3, { ...structuredClone(named("Send")), ...box(60, 150, 40, 10) }),
+      ],
+      [
+        "covered",
+        () => insert(11, element(11, "image", "Veil", { parent_index: 0, ...box(0, 0, 60, 20) })),
+      ],
+      [
+        "behind a new dialog",
+        () => insert(11, element(11, "dialog", "Sure?", { parent_index: 0, ...box(50, 0, 60, 9) })),
+      ],
+      [
+        "behind a new menu",
+        () => insert(11, element(11, "menu", "Edit", { parent_index: 0, ...box(50, 0, 60, 9) })),
+      ],
+      ["in a window with a new title", () => void (service.windows[0]!.title = "Other")],
+      ["in a resized window", () => void (service.bounds = { ...service.bounds, width: 101 })],
+      ["next to a changed field", () => void (named("Subject").value = "Goodbye")],
+      ["below a new selection", () => void named("One").state_flags.push("selected")],
+      ["in a tree that is no longer complete", () => void (service.complete = false)],
+      ["gone", () => void service.elements.splice(2)],
+    ])("sends nothing to a control that is %s", async (_, change) => {
+      const both = () => {
+        service.screen = screens[1];
+        change();
+      };
+      for (const spoke of [false, true]) {
+        service.elements = form();
+        service.screen = screens[0];
+        service.windows[0]!.title = "Draft";
+        service.complete = true;
+        service.bounds = { ...service.bounds, width: 100 };
+        const { id, result } = await sendAfter(
+          both,
+          "desktop_element",
+          { element: 2, operation: "activate" },
+          spoke,
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+        if (result.kind !== "refused") throw new Error("Not refused");
+        expect(desktop.isLatest(id)).toBe(false);
+        expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      }
+      expect(delivered()).toHaveLength(0);
+    });
+
+    test.each([0, 8])(
+      "the only button of a row is not pressed once the row holds something else (parent %p)",
+      async (parent_index) => {
+        insert(10, element(10, "cell", "", { parent_index: 9, ...box(2, 110, 40, 10) }));
+        insert(11, element(11, "text", "Ann", { parent_index: 10, ...box(2, 110, 40, 10) }));
+        insert(12, element(12, "cell", "", { parent_index: 9, ...box(2, 150, 40, 10) }));
+        Object.assign(service.elements[9]!, { name: null, parent_index });
+        service.elements[13]!.parent_index = 12;
+        const { result } = await sendAfter(
+          () => void (service.elements[11]!.name = "Bob"),
+          "desktop_element",
+          { element: 13, operation: "activate" },
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+        expect(delivered()).toHaveLength(0);
+      },
+    );
+
+    test("a control directly in the window depends on what is on its line", async () => {
+      const share = { element: 6, operation: "activate" };
+      const moved = await sendAfter(
+        () => void (named("Ann").name = "Bob"),
+        "desktop_element",
+        share,
+      );
+      expect(moved.result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(delivered()).toHaveLength(0);
+      const same = await sendAfter(unrelated, "desktop_element", share);
+      expect(same.result).toMatchObject({ kind: "action", completed: true });
+      expect(delivered()).toHaveLength(1);
+    });
+
+    test.each([
+      ["one that looks like another", "Remove"],
+      ["one without a label", ""],
+    ])("%s is pressed only while every control is the same", async (_, name) => {
+      const twins = () => {
+        service.elements = form();
+        Object.assign(service.elements[2]!, { name });
+      };
+      const press = { element: 2, operation: "activate" };
+      twins();
+      const caret = await sendAfter(
+        () => void (service.screen = screens[1]),
+        "desktop_element",
+        press,
+      );
+      expect(caret.result).toMatchObject({ kind: "action", completed: true });
+      twins();
+      service.screen = screens[0];
+      expect((await sendAfter(unrelated, "desktop_element", press)).result).toMatchObject({
+        kind: "refused",
+      });
+      expect(delivered()).toHaveLength(1);
+    });
+
+    test.each([
+      ["desktop_click", { x: 10, y: 8 }],
+      ["desktop_move", { x: 10, y: 8 }],
+      ["desktop_drag", { from_x: 1, from_y: 1, to_x: 20, to_y: 20 }],
+      [
+        "desktop_draw",
+        {
+          points: [
+            { x: 1, y: 1 },
+            { x: 20, y: 20 },
+          ],
+        },
+      ],
+      ["desktop_press_key", { key: "Return" }],
+      ["desktop_type_text", { text: "hi" }],
+    ] as const)("%s without a control still needs the identical screen", async (name, args) => {
+      for (const spoke of [false, true]) {
+        service.screen = screens[0];
+        const { result } = await sendAfter(
+          () => void (service.screen = screens[1]),
+          name,
+          args,
+          spoke,
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      }
+      expect(delivered()).toHaveLength(0);
+    });
+
+    test("nothing follows a partial delivery on another screen", async () => {
+      const { id } = await observe();
+      let notches = 0;
+      service.act = () => {
+        if (++notches === 2) {
+          service.screen = screens[1];
+          return stale;
+        }
+      };
+      const args = { observation: id, element: 8, direction: "down", notches: 3 };
+      expect(await invoke("desktop_scroll", args)).toMatchObject({
+        kind: "action",
+        completed: false,
+        effect: "unknown",
+      });
+      expect(service.actions()).toHaveLength(2);
+    });
+
+    test("an uncertain press after the recheck is not sent again", async () => {
+      service.act = () => "hang_up";
+      const press = { element: 2, operation: "activate" };
+      const { result } = await sendAfter(unrelated, "desktop_element", press);
+      expect(result).toMatchObject({ kind: "action", completed: false, effect: "unknown" });
+      const sent = service.actions().length;
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_element", { observation: id, element: 3, operation: "activate" }),
+      ).toMatchObject({ code: "ButtonDeliveryUncertain" });
+      expect(service.actions()).toHaveLength(sent);
+    });
+
+    test("the readback follows the control to its new number", async () => {
+      service.elements.push(
+        element(11, "checkbox", "Urgent", {
+          parent_index: 4,
+          state_flags: ["ax", "enabled", "toggle_off"],
+          semantic_actions: ["click", "toggle"],
+          ...box(82, 60, 40, 10),
+        }),
+      );
+      service.act = () => void (named("Urgent").state_flags = ["ax", "enabled", "toggle_on"]);
+      const { result } = await sendAfter(
+        () => {
+          service.screen = screens[1];
+          insert(1, element(1, "image", "Spinner", { parent_index: 0, ...box(72, 150, 10, 6) }));
+        },
+        "desktop_element",
+        { element: 11, operation: "toggle" },
+      );
+      expect(result).toMatchObject({
+        effect: "verified",
+        proof: { kind: "state", observed: "toggle_on" },
+      });
+    });
+
+    test("a refusal after the recheck comes with the numbers that now hold", async () => {
+      const { id, result } = await sendAfter(
+        () => {
+          unrelated();
+          service.act = () => refusal("ActionUnsupportedForEnvironment", "Private");
+        },
+        "desktop_element",
+        { element: 2, operation: "activate" },
+      );
+      if (result.kind !== "refused") throw new Error(JSON.stringify(result));
+      expect(result.code).toBe("ActionUnsupportedForEnvironment");
+      expect(desktop.isLatest(id)).toBe(false);
+      expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      expect(result.observation!.elements.find(({ label }) => label === "Send")!.id).toBe(3);
+      expect(readdirSync(copies)).toEqual([]);
+    });
+  });
 
   test("gives up when captures keep replacing the snapshot", async () => {
     const { id } = await observe();

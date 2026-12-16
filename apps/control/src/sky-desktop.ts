@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
 import {
   skyNative,
@@ -410,18 +410,18 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   ): Promise<SkyDesktopResult> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
-    const plan = planned(call, before);
+    let plan = planned(call, before);
     if ("code" in plan) return refused(plan.code, plan.reason ? { reason: plan.reason } : {});
-    const button = buttonKey(call, before);
-    const previousPress = button && pressed.get(button);
-    if (previousPress === "uncertain") return refused("ButtonDeliveryUncertain");
-    if (previousPress === "confirmed" && !("repeat_for" in call.args && call.args.repeat_for))
-      return refused("ButtonAlreadyPressed");
+    let button = buttonKey(call, before);
+    const spent = spentPress(call, button);
+    if (spent) return refused(spent);
 
     // From here the observation is spent, whatever happens to this action.
     keep(undefined);
     let outcome: SkyOutcome = { kind: "not_sent" };
+    /** The newest snapshot, and the same call with its element numbers. */
     let base = before;
+    let aimed = call;
     let delivered = 0;
     let rebased = false;
     for (let index = 0; index < plan.steps.length;) {
@@ -452,7 +452,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         if (!isLive(live)) return cancelled(true);
         return { kind: "action", action: call.name, completed: false, effect: "unknown" };
       }
-      if (!sameScreen(before.shot, fresh.observed.shot)) {
+      const identical = sameScreen(before.shot, fresh.observed.shot);
+      // Only the first input may follow its control. A partial one may have changed the rest.
+      const moved = identical || delivered ? undefined : recheck(call, before, fresh.observed);
+      if (!identical && !moved) {
         const observation = view(fresh.observed, fresh.png);
         if (delivered)
           return {
@@ -465,8 +468,13 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         if ("cause" in outcome && outcome.cause) onCause?.(outcome.cause);
         return refused("SnapshotStale", { observation });
       }
-      fresh.png.fill(0);
       base = fresh.observed;
+      aimed = moved?.call ?? call;
+      plan = moved?.plan ?? plan;
+      button = buttonKey(aimed, base);
+      const repeated = spentPress(aimed, button);
+      if (repeated && !delivered) return refused(repeated, { observation: view(base, fresh.png) });
+      fresh.png.fill(0);
       keep(undefined);
     }
 
@@ -488,6 +496,15 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (outcome.kind === "stale" && because === "path")
       outcome = { kind: "refused", code: "ActionRequiresPhysicalInput" };
     if (!delivered && outcome.kind === "stale") return refused("StaleObservation", reason);
+    if (!delivered && outcome.kind === "refused" && aimed !== call) {
+      // The model chose from another screen, whose element numbers may not hold here.
+      const seen = await see(base.window, live).catch(() => undefined);
+      if (!isLive(live)) return cancelled(false);
+      return refused(outcome.code, {
+        ...reason,
+        ...(seen && { observation: view(seen.observed, seen.png) }),
+      });
+    }
     if (!delivered && outcome.kind === "refused") {
       // The service kept its snapshot, so the model may correct the action.
       keep({ ...base, id: before.id, pages: before.pages });
@@ -507,7 +524,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     }
 
     refusedGesture = undefined;
-    const judged = await judge(call, before, completed, live);
+    const judged = await judge(aimed, base, completed, live);
     if (!isLive(live)) {
       judged.observation?.png.fill(0);
       keep(undefined);
@@ -546,6 +563,14 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         note: "This area cannot scroll further in that direction.",
       }),
     };
+  }
+
+  /** Why this button must not be pressed again, if it was already. */
+  function spentPress({ args }: ObservedAction, button: string | undefined) {
+    const previous = button && pressed.get(button);
+    if (previous === "uncertain") return "ButtonDeliveryUncertain";
+    if (previous === "confirmed" && !("repeat_for" in args && args.repeat_for))
+      return "ButtonAlreadyPressed";
   }
 
   /** Reads the window back until it shows an effect, at most twice. */
@@ -1021,6 +1046,111 @@ function sameScreen(a: Observed["shot"], b: Observed["shot"]) {
     a.elements.length === b.elements.length &&
     a.elements.every((element, index) => face(element) === face(b.elements[index]!))
   );
+}
+
+/** The same call on the same control of a newer snapshot, for an input that names its control. */
+function recheck(call: ObservedAction, before: Observed, after: Observed) {
+  if (!("element" in call.args) || call.args.element === undefined) return;
+  const element = sameControl(call.args.element, before.shot, after.shot)?.element_index;
+  if (element === undefined) return;
+  const aimed = { ...call, args: { ...call.args, element } } as ObservedAction;
+  const plan = planned(aimed, after);
+  if ("steps" in plan) return { call: aimed, plan };
+}
+
+/**
+ * This control in a newer snapshot, if nothing that gives it its meaning changed: its window, any
+ * dialog or menu, the control itself, what surrounds or covers it, and the window's selections and
+ * text. Other pixels and controls may differ.
+ */
+function sameControl(index: number, before: Observed["shot"], after: Observed["shot"]) {
+  const target = before.elements[index];
+  if (
+    !target ||
+    before.title !== after.title ||
+    before.bounds !== after.bounds ||
+    before.width !== after.width ||
+    before.height !== after.height ||
+    (before.accessibility === "complete" && after.accessibility !== "complete")
+  )
+    return;
+
+  const wanted = placeOf(target, before);
+  const [found, another] = after.elements.filter((element) => placeOf(element, after) === wanted);
+  if (!wanted || !found || another || face(found) !== face(target)) return;
+  if (!found.state_flags.includes("enabled") || isConcealed(found)) return;
+  if (found.text?.content_suppressed || found.text?.truncated || !visibleCenter(found, after))
+    return;
+
+  // Its place alone does not tell it from another one like it, so nothing else may have changed.
+  const distinct = isNamed(target) && !hasTwin(target, before) && !hasTwin(found, after);
+  const rest = (control: SkyElement, shot: Observed["shot"]) =>
+    shot.elements.filter((item) => !distinct || givesMeaning(item, control, shot)).map(face);
+  return isDeepStrictEqual(rest(target, before), rest(found, after)) ? found : undefined;
+}
+
+/** Its position, and what it and everything it is in are called. Undefined in a bad tree. */
+function placeOf(element: SkyElement, { elements }: Observed["shot"]) {
+  const place: unknown[] = [element.bounds];
+  let node = element;
+  for (;;) {
+    place.push([node.role, node.name, node.description]);
+    if (node.parent_index == null) return JSON.stringify(place);
+    // The snapshot is in tree order. A bad or cyclic link proves nothing.
+    if (node.parent_index >= node.element_index) return;
+    node = elements[node.parent_index]!;
+  }
+}
+
+/** Whether the app labels or identifies it. The service puts a bare role in place of a label. */
+function isNamed({ name, description }: SkyElement) {
+  return [name, description].some(
+    (label) => label && (!label.startsWith("ax_role=") || label.includes(" identifier=")),
+  );
+}
+
+function hasTwin(target: SkyElement, { elements }: Observed["shot"]) {
+  const { role, name, description } = target;
+  return elements.some(
+    (other) =>
+      other !== target &&
+      other.role === role &&
+      other.name === name &&
+      other.description === description,
+  );
+}
+
+const layers = new Set(["window", "dialog", "popover", "menu"]);
+const textFields = new Set(["text", "combo_box"]);
+
+/** Whether another element says what a control would act on, or could be in its way. */
+function givesMeaning(item: SkyElement, target: SkyElement, { elements }: Observed["shot"]) {
+  if (item === target) return false;
+  if (layers.has(item.role)) return true;
+  const { state_flags, semantic_actions } = item;
+  if (state_flags.some((flag) => flag === "selected" || flag.startsWith("toggle_"))) return true;
+  if (textFields.has(item.role) && semantic_actions.includes("set_value")) return true;
+
+  const above = (parent: SkyElement, child: SkyElement) => {
+    let node = child;
+    // The snapshot is in tree order, so this ends even with a bad link.
+    while (node.parent_index != null && node.parent_index < node.element_index) {
+      node = elements[node.parent_index]!;
+      if (node === parent) return true;
+    }
+    return false;
+  };
+  // What it is in was already compared by name.
+  if (above(item, target)) return false;
+  // Whatever covers it, and the rest of its row.
+  if (onOneLine(item, target)) return true;
+  const group = target.parent_index == null ? undefined : elements[target.parent_index]!;
+  return !!group && group.role !== "window" && group.role !== "document" && above(group, item);
+}
+
+function onOneLine({ bounds: a }: SkyElement, { bounds: b }: SkyElement) {
+  if (a?.space !== "stream_pixels" || b?.space !== "stream_pixels") return false;
+  return a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
 function face(element: SkyElement) {
