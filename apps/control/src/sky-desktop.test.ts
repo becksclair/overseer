@@ -857,6 +857,420 @@ describe("selection", () => {
       });
     });
 
+    describe("with an open menu or popover", () => {
+      const inWindow = { x: 5, y: 5, width: 50, height: 9, space: "stream_pixels" };
+      const emptyBox = { x: 5, y: 5, width: 0, height: 0, space: "stream_pixels" };
+      const shown: SkyDesktopElement["box"] = [5, 5, 50, 9];
+      const at = (parent: number | null, extra: Json = {}) => ({
+        parent_index: parent,
+        bounds: inWindow,
+        ...extra,
+      });
+
+      function crowdedWindow(page = 400) {
+        return [
+          element(0, "window", "Page"),
+          ...Array.from({ length: page - 1 }, (_, i) =>
+            i === 4
+              ? element(5, "button", "Delete", { ...at(0), semantic_actions: ["click"] })
+              : entry(i + 1, { parent_index: 0 }),
+          ),
+        ];
+      }
+
+      test.each<[string, boolean]>([
+        ["with an explicit menu container", true],
+        ["when an unnamed menu container was pruned", false],
+      ])(
+        "an open context menu ranks first in full and marks its layer (%s)",
+        async (_, wrapped) => {
+          const base = crowdedWindow();
+          const start = base.length;
+          const parent = wrapped ? start : 0;
+          const first = wrapped ? start + 1 : start;
+          service.elements = [
+            ...base,
+            ...(wrapped ? [element(start, "menu", "", at(0))] : []),
+            element(first, "menu_item", "Rename", { ...at(parent), semantic_actions: ["click"] }),
+            element(first + 1, "menu_item", "Delete", {
+              ...at(parent),
+              semantic_actions: ["click"],
+            }),
+            element(first + 2, "menu_item", "Move", { ...at(parent), semantic_actions: ["click"] }),
+          ];
+
+          const view = await observe();
+          for (const id of [first, first + 1, first + 2])
+            expect(byId(view.elements, id)).toMatchObject({
+              actions: ["click"],
+              box: shown,
+              layer: "menu",
+            });
+          expect(byId(view.elements, 5)?.layer).toBeUndefined();
+          expect(view.elements.filter(({ id }) => id < start).length).toBeGreaterThan(50);
+          expect(textSize(view.elements)).toBeLessThanOrEqual(16_000);
+          const inspected = (await inspectAll(view.id)).flatMap(({ elements }) => elements);
+          expect(view.elements.length + view.omitted).toBe(inspected.length);
+          expect(byId(inspected, first + 1)).toMatchObject({ label: "Delete", layer: "menu" });
+          expect(byId(inspected, 5)?.layer).toBeUndefined();
+        },
+      );
+
+      test.each<[string, Json, Json]>([
+        ["offscreen container", flags("offscreen"), {}],
+        ["hidden container", flags("hidden"), {}],
+        ["collapsed container", flags("collapsed"), {}],
+        ["zero-size container", { bounds: emptyBox }, {}],
+        ["container with no visible items", { bounds: null }, flags("offscreen")],
+      ])("a closed context menu is ignored (%s)", async (_, menuExtra, itemExtra) => {
+        const base = crowdedWindow();
+        const menu = base.length;
+        service.elements = [
+          ...base,
+          element(menu, "menu", "Context", at(0, menuExtra)),
+          element(menu + 1, "menu_item", "Delete", {
+            ...at(menu, itemExtra),
+            semantic_actions: ["click"],
+          }),
+        ];
+
+        const { elements } = await observe();
+        expect(byId(elements, menu + 1)?.box).toBeUndefined();
+        expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+      });
+
+      test.each<[string, boolean]>([
+        ["with a menu container", true],
+        ["with pruned menu container", false],
+      ])("an open pop-up button menu ranks first and marks its items (%s)", async (_, wrapped) => {
+        const base = crowdedWindow();
+        const popup = base.length;
+        const menu = popup + 1;
+        const first = wrapped ? menu + 1 : menu;
+        const itemParent = wrapped ? menu : popup;
+        service.elements = [
+          ...base,
+          element(popup, "combo_box", "Format", {
+            ...at(0),
+            ...flags("expanded"),
+            value: "PNG",
+            semantic_actions: ["click", "collapse", "showmenu"],
+          }),
+          ...(wrapped ? [element(menu, "menu", "", at(popup))] : []),
+          element(first, "menu_item", "PNG", { ...at(itemParent), semantic_actions: ["click"] }),
+          element(first + 1, "menu_item", "JPEG", {
+            ...at(itemParent),
+            semantic_actions: ["click"],
+          }),
+          element(first + 2, "menu_item", "Delete", {
+            ...at(itemParent),
+            semantic_actions: ["click"],
+          }),
+        ];
+
+        const { elements } = await observe();
+        for (const id of [first, first + 1, first + 2])
+          expect(byId(elements, id)).toMatchObject({
+            actions: ["click"],
+            box: shown,
+            layer: "menu",
+          });
+        expect(byId(elements, popup)?.layer).toBeUndefined();
+        expect(byId(elements, 5)?.layer).toBeUndefined();
+      });
+
+      test.each<[string, boolean, Json, Json]>([
+        ["collapsed trigger with menu container", true, flags("collapsed"), {}],
+        ["collapsed trigger with pruned menu", false, flags("collapsed"), {}],
+        ["unexpanded trigger with offscreen menu", true, {}, flags("offscreen")],
+        ["unexpanded trigger with zero-size menu", true, {}, { bounds: emptyBox }],
+      ])(
+        "a closed pop-up button menu is ignored (%s)",
+        async (_, wrapped, triggerExtra, menuExtra) => {
+          const base = crowdedWindow();
+          const popup = base.length;
+          const menu = popup + 1;
+          const first = wrapped ? menu + 1 : menu;
+          const itemParent = wrapped ? menu : popup;
+          service.elements = [
+            ...base,
+            element(popup, "combo_box", "Format", {
+              ...at(0, triggerExtra),
+              value: "PNG",
+              semantic_actions: ["click", "expand", "showmenu"],
+            }),
+            ...(wrapped ? [element(menu, "menu", "", at(popup, menuExtra))] : []),
+            element(first, "menu_item", "PNG", { ...at(itemParent), semantic_actions: ["click"] }),
+            element(first + 1, "menu_item", "JPEG", {
+              ...at(itemParent),
+              semantic_actions: ["click"],
+            }),
+          ];
+
+          const { elements } = await observe();
+          expect(byId(elements, first)?.box).toBeUndefined();
+          expect(byId(elements, first + 1)?.box).toBeUndefined();
+          expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+        },
+      );
+
+      test("an open popover ranks its own controls first, marks them, and ignores closed submenus inside it", async () => {
+        const base = crowdedWindow();
+        const pop = base.length;
+        const list = pop + 1;
+        const rowCount = 400;
+        const after = list + 1 + rowCount;
+        service.elements = [
+          ...base,
+          element(pop, "popover", "Inspector", at(0)),
+          element(list, "list", "Presets", at(pop)),
+          ...Array.from({ length: rowCount }, (_, i) =>
+            entry(list + 1 + i, { ...at(list), role: "list_item" }),
+          ),
+          element(after, "combo_box", "Format", {
+            ...at(pop),
+            ...flags("collapsed"),
+            value: "PNG",
+            semantic_actions: ["click", "expand"],
+          }),
+          element(after + 1, "menu", "", at(after)),
+          element(after + 2, "menu_item", "TIFF", {
+            ...at(after + 1),
+            semantic_actions: ["click"],
+          }),
+          element(after + 3, "text", "Secret", {
+            ...at(pop),
+            ...flags("password"),
+            value: "hunter2",
+            semantic_actions: ["focus", "set_value"],
+          }),
+          element(after + 4, "button", "Hidden", {
+            ...at(pop),
+            ...flags("hidden"),
+            semantic_actions: ["click"],
+          }),
+          element(after + 5, "button", "Delete", { ...at(pop), semantic_actions: ["click"] }),
+        ];
+
+        const view = await observe();
+        expect(byId(view.elements, after)).toMatchObject({
+          label: "Format",
+          box: shown,
+          layer: "popover",
+        });
+        expect(byId(view.elements, after + 5)).toMatchObject({
+          label: "Delete",
+          actions: ["click"],
+          box: shown,
+          layer: "popover",
+        });
+        expect(byId(view.elements, after + 2)?.box).toBeUndefined();
+        expect(byId(view.elements, after + 2)?.layer).toBeUndefined();
+        expect(byId(view.elements, after + 4)?.box).toBeUndefined();
+        expect(byId(view.elements, 5)?.layer).toBeUndefined();
+        expect(JSON.stringify({ ...view, png: undefined })).not.toContain("hunter2");
+      });
+
+      test.each<[string, Json, Json, Json]>([
+        ["hidden popover", {}, flags("hidden"), {}],
+        ["offscreen popover", {}, flags("offscreen"), {}],
+        ["collapsed popover", {}, flags("collapsed"), {}],
+        ["collapsed anchor button", flags("collapsed"), {}, {}],
+        ["zero-size popover", {}, { bounds: emptyBox }, {}],
+        ["popover with only offscreen controls", {}, { bounds: null }, flags("offscreen")],
+      ])("a closed popover is ignored (%s)", async (_, anchorExtra, popExtra, buttonExtra) => {
+        const base = crowdedWindow();
+        const anchor = base.length;
+        const pop = anchor + 1;
+        service.elements = [
+          ...base,
+          element(anchor, "button", "Info", {
+            ...at(0, anchorExtra),
+            semantic_actions: ["click"],
+          }),
+          element(pop, "popover", "Inspector", at(anchor, popExtra)),
+          element(pop + 1, "button", "Apply", {
+            ...at(pop, buttonExtra),
+            semantic_actions: ["click"],
+          }),
+        ];
+
+        const { elements } = await observe();
+        expect(byId(elements, pop + 1)?.box).toBeUndefined();
+        expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+      });
+
+      test("a popover containing only a collapsed menu is not treated as open", async () => {
+        const base = crowdedWindow();
+        const pop = base.length;
+        service.elements = [
+          ...base,
+          element(pop, "popover", `Inspector ${"x".repeat(40)}`, {
+            ...at(0),
+            semantic_actions: ["click"],
+          }),
+          element(pop + 1, "menu", "Format", at(pop, flags("collapsed"))),
+          element(pop + 2, "menu_item", "PNG", { ...at(pop + 1), semantic_actions: ["click"] }),
+        ];
+
+        const { elements } = await observe();
+        expect(byId(elements, pop)?.box).toBeUndefined();
+        expect(byId(elements, pop + 2)?.box).toBeUndefined();
+        expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+      });
+
+      test("the permanent menu bar and its menus are ignored", async () => {
+        const base = crowdedWindow();
+        const bar = base.length;
+        service.elements = [
+          ...base,
+          element(bar, "menu_bar", "", at(0)),
+          element(bar + 1, "menu_item", "File", {
+            ...at(bar),
+            ...flags("selected"),
+            semantic_actions: ["click"],
+          }),
+          element(bar + 2, "menu", "", at(bar + 1)),
+          element(bar + 3, "menu_item", "Export", {
+            ...at(bar + 2),
+            semantic_actions: ["click"],
+          }),
+          element(bar + 4, "menu_item", "Edit", { ...at(bar), semantic_actions: ["click"] }),
+        ];
+
+        const { elements } = await observe();
+        expect(byId(elements, bar + 3)?.box).toBeUndefined();
+        expect(byId(elements, bar + 4)?.box).toBeUndefined();
+        expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+      });
+
+      test("when several overlays are open, the topmost goes first", async () => {
+        // Nested submenu beats a crowded parent menu even when the parent item is selected.
+        const base = crowdedWindow();
+        const menu = base.length;
+        const parentCount = 150;
+        const sub = menu + 1 + parentCount;
+        service.elements = [
+          ...base,
+          element(menu, "menu", "", at(0)),
+          ...Array.from({ length: parentCount }, (_, i) =>
+            element(menu + 1 + i, "menu_item", `Parent ${i} ${"x".repeat(60)}`, {
+              ...at(menu),
+              ...(i === parentCount - 1 && flags("selected")),
+              semantic_actions: ["click"],
+            }),
+          ),
+          element(sub, "menu", "", at(sub - 1)),
+          element(sub + 1, "menu_item", "Copy Link", { ...at(sub), semantic_actions: ["click"] }),
+          element(sub + 2, "menu_item", "AirDrop", { ...at(sub), semantic_actions: ["click"] }),
+        ];
+        const nested = (await observe()).elements;
+        expect(byId(nested, sub + 1)).toMatchObject({ box: shown, layer: "menu" });
+        expect(byId(nested, sub + 2)).toMatchObject({ box: shown, layer: "menu" });
+        expect(byId(nested, menu + 1)?.box).toBeUndefined();
+
+        // An open menu beats a crowded popover even while a field inside the popover holds focus.
+        const pop = base.length;
+        const popCount = 150;
+        const ctx = pop + 1 + popCount;
+        service.elements = [
+          ...base,
+          element(pop, "popover", "Options", at(0)),
+          ...Array.from({ length: popCount }, (_, i) =>
+            element(pop + 1 + i, i === 0 ? "text" : "button", `Option ${i} ${"x".repeat(60)}`, {
+              ...at(pop),
+              ...(i === 0 && flags("focused")),
+              semantic_actions: ["click"],
+            }),
+          ),
+          element(ctx, "menu", "", at(0)),
+          element(ctx + 1, "menu_item", "Duplicate", { ...at(ctx), semantic_actions: ["click"] }),
+          element(ctx + 2, "menu_item", "Delete", { ...at(ctx), semantic_actions: ["click"] }),
+        ];
+        const menuOverPop = (await observe()).elements;
+        expect(byId(menuOverPop, ctx + 1)).toMatchObject({ box: shown, layer: "menu" });
+        expect(byId(menuOverPop, ctx + 2)).toMatchObject({ box: shown, layer: "menu" });
+        expect(byId(menuOverPop, pop + 1)?.layer).toBe("popover");
+        expect(byId(menuOverPop, pop + 2)?.box).toBeUndefined();
+
+        // Among two sibling popovers, focus wins; without focus, the later (topmost) one wins.
+        const popA = base.length;
+        const popB = popA + 1 + popCount;
+        service.elements = [
+          ...base,
+          element(popA, "popover", "First", at(0)),
+          ...Array.from({ length: popCount }, (_, i) =>
+            element(popA + 1 + i, "button", `First ${i} ${"x".repeat(60)}`, {
+              ...at(popA),
+              semantic_actions: ["click"],
+            }),
+          ),
+          element(popB, "popover", "Second", at(0)),
+          element(popB + 1, "button", "Top Choice", { ...at(popB), semantic_actions: ["click"] }),
+        ];
+        const laterPop = (await observe()).elements;
+        expect(byId(laterPop, popB + 1)).toMatchObject({ box: shown, layer: "popover" });
+        expect(byId(laterPop, popA + 1)?.box).toBeUndefined();
+
+        service.elements[popA + 1]!.state_flags = ["ax", "enabled", "focused"];
+        const focusedPop = (await observe()).elements;
+        expect(byId(focusedPop, popA + 1)).toMatchObject({ box: shown, layer: "popover" });
+        expect(byId(focusedPop, popA + 2)).toMatchObject({ box: shown, layer: "popover" });
+        expect(byId(focusedPop, popB + 1)?.box).toBeUndefined();
+
+        // A nested popover beats its focused parent popover.
+        service.elements[popB]!.parent_index = popA;
+        const nestedPop = (await observe()).elements;
+        expect(byId(nestedPop, popB + 1)).toMatchObject({ box: shown, layer: "popover" });
+        expect(byId(nestedPop, popA + 2)?.box).toBeUndefined();
+
+        // An open pop-up menu inside a dialog beats the dialog while leaving dialog controls unmarked.
+        const dlg = base.length;
+        const dlgMenu = dlg + 1 + popCount;
+        service.elements = [
+          ...base,
+          element(dlg, "dialog", "Save", at(0)),
+          ...Array.from({ length: popCount }, (_, i) =>
+            element(dlg + 1 + i, i === 0 ? "text" : "button", `Field ${i} ${"x".repeat(60)}`, {
+              ...at(dlg),
+              ...(i === 0 && flags("focused")),
+              semantic_actions: ["click"],
+            }),
+          ),
+          element(dlgMenu, "menu", "", at(dlg)),
+          element(dlgMenu + 1, "menu_item", "Downloads", {
+            ...at(dlgMenu),
+            semantic_actions: ["click"],
+          }),
+        ];
+        const menuInDialog = (await observe()).elements;
+        expect(byId(menuInDialog, dlgMenu + 1)).toMatchObject({ box: shown, layer: "menu" });
+        expect(byId(menuInDialog, dlg + 1)?.layer).toBeUndefined();
+        expect(byId(menuInDialog, dlg + 2)?.box).toBeUndefined();
+      });
+
+      test("label text never makes a plain control count as a menu or popover", async () => {
+        const base = crowdedWindow();
+        const decoy = base.length;
+        service.elements = [
+          ...base,
+          element(decoy, "group", "menu", {
+            ...at(0),
+            description: "ax_role=AXPopover open menu popover",
+          }),
+          element(decoy + 1, "button", "open popover menu_item", {
+            ...at(decoy),
+            description: "ax_role=AXMenuItem",
+            semantic_actions: ["click"],
+          }),
+        ];
+
+        const { elements } = await observe();
+        expect(byId(elements, decoy + 1)?.box).toBeUndefined();
+        expect(elements.some(({ layer }) => layer !== undefined)).toBe(false);
+      });
+    });
+
     test("an unlabelled field is still told apart by its value when listed briefly", async () => {
       service.elements = Array.from({ length: 160 }, (_, i) =>
         entry(i, { name: null, value: `Value ${i} ${"v".repeat(24)}` }),

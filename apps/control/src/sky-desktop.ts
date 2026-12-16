@@ -46,6 +46,8 @@ export type SkyDesktopElement = {
   selection?: { offset: number; length: number };
   /** Left, top, width and height in image pixels. */
   box?: [number, number, number, number];
+  /** Set when this element belongs to an open menu or popover. */
+  layer?: "menu" | "popover";
   /** Listed without its actions, selection, box and any value beside its label. Its id still works. */
   brief?: true;
   /** Inspection only: the rest of this element's text or actions is on the next page. */
@@ -1705,12 +1707,14 @@ function pageElements(
   shot: Observed["shot"],
   { find, element: first, offset }: Place,
 ): { elements: SkyDesktopElement[]; remaining: number; next?: Place } {
+  const { layers } = overlayLayout(shot);
   const rest = eligible(shot, find).filter(({ element }) => element.element_index >= first);
   const page: SkyDesktopElement[] = [];
   let left = MAX_ELEMENT_CHARS - 1;
   for (const [position, item] of rest.entries()) {
     const from = position ? 0 : offset;
-    const whole = detail(item, from);
+    const layer = layers[item.element.element_index];
+    const whole = detail(item, from, Number.POSITIVE_INFINITY, layer);
     const size = JSON.stringify(whole).length + 1;
     if (size <= left) {
       page.push(whole);
@@ -1720,8 +1724,12 @@ function pageElements(
     const next = { find, element: item.element.element_index, offset: from };
     const remaining = rest.length - position;
     if (page.length) return { elements: page, remaining, next };
-    const to = largestFit(item, from);
-    return { elements: [detail(item, from, to)], remaining, next: { ...next, offset: to } };
+    const to = largestFit(item, from, layer);
+    return {
+      elements: [detail(item, from, to, layer)],
+      remaining,
+      next: { ...next, offset: to },
+    };
   }
   return { elements: page, remaining: 0 };
 }
@@ -1733,6 +1741,7 @@ function detail(
   { element, label, value, actions, states, selection }: Eligible,
   from = 0,
   to = Number.POSITIVE_INFINITY,
+  layer?: OverlayLayer,
 ): SkyDesktopElement {
   const name = label ?? "";
   const content = value ?? "";
@@ -1750,6 +1759,7 @@ function detail(
     ...(labelPart && { label: labelPart }),
     ...(valuePart && { value: valuePart }),
     ...(!from && states.length && { states }),
+    ...(!from && layer && { layer }),
     ...(actionPart.length && { actions: actionPart }),
     ...(!from && selection && { selection }),
     ...(box && { box }),
@@ -1759,13 +1769,14 @@ function detail(
 }
 
 /** The furthest cut of one element that still fits a page. It always moves forward. */
-function largestFit(item: Eligible, from: number) {
+function largestFit(item: Eligible, from: number, layer?: OverlayLayer) {
   const text = `${item.label ?? ""}${item.value ?? ""}`;
   let low = from + 1;
   let high = text.length + item.actions.length;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (JSON.stringify(detail(item, from, middle)).length + 2 <= MAX_ELEMENT_CHARS) low = middle;
+    if (JSON.stringify(detail(item, from, middle, layer)).length + 2 <= MAX_ELEMENT_CHARS)
+      low = middle;
     else high = middle - 1;
   }
   // Keep the two halves of a character such as an emoji together.
@@ -1774,23 +1785,85 @@ function largestFit(item: Eligible, from: number) {
 }
 
 const collections = new Set(["browser", "grid", "list", "table", "tree"]);
+const hiddenFlags = new Set(["hidden", "invisible", "offscreen"]);
+const closedFlags = new Set(["collapsed", "hidden", "invisible", "offscreen"]);
+
+type OverlayLayer = "menu" | "popover";
+type OverlayKind = "dialog" | OverlayLayer;
+
+function isHidden({ state_flags }: SkyElement) {
+  return state_flags.some((flag) => hiddenFlags.has(flag));
+}
+
+function isVisible(element: SkyElement, shot: Observed["shot"]) {
+  return !isHidden(element) && visibleCenter(element, shot) !== undefined;
+}
 
 /**
- * How each element belongs to the open dialog: 2 for its own controls, 1 for what is inside a list
- * in it, and 0 for the rest. The innermost dialog that holds the focus counts, or else every dialog.
+ * Ranks each element by its containing open overlay (dialog, popover or menu) and marks open
+ * menu/popover membership. Without an open menu or popover, keeps the exact dialog ranking:
+ * 2 for the active dialog's controls, 1 inside a collection in it, and 0 for the rest.
  */
-function dialogRanks(shot: Observed["shot"]) {
+function overlayLayout(shot: Observed["shot"]) {
   const { elements } = shot;
   // The snapshot is in tree order. A parent that does not come first places nothing.
   const parents = elements.map(({ element_index, parent_index }) =>
     parent_index != null && parent_index < element_index ? parent_index : undefined,
   );
+  const inMenuBar: boolean[] = [];
+  const parentBlocked: boolean[] = [];
+  const closedContainer: boolean[] = [];
+  const candidateKind: (OverlayLayer | undefined)[] = [];
   const dialogs: (number | undefined)[] = [];
-  for (const [index, { role }] of elements.entries()) {
+
+  for (const [index, element] of elements.entries()) {
     const parent = parents[index];
+    const { role, state_flags, bounds } = element;
+    const menuBar = role === "menu_bar" || (parent !== undefined && inMenuBar[parent]!);
+    inMenuBar.push(menuBar);
     dialogs.push(role === "dialog" ? index : parent === undefined ? undefined : dialogs[parent]);
+
+    const blocked =
+      parent !== undefined &&
+      (parentBlocked[parent]! ||
+        closedContainer[parent]! ||
+        elements[parent]!.state_flags.some((flag) => closedFlags.has(flag)));
+    parentBlocked.push(blocked);
+
+    const isPopup = role === "menu" || role === "popover";
+    const closed =
+      isPopup &&
+      (menuBar ||
+        blocked ||
+        state_flags.some((flag) => closedFlags.has(flag)) ||
+        (bounds != null && visibleCenter(element, shot) === undefined));
+    closedContainer.push(closed);
+    candidateKind.push(isPopup && !closed ? role : undefined);
   }
-  const active = dialogs.findLast((dialog, index) => {
+
+  // A candidate menu or popover is open only when it has at least one visible descendant.
+  const hasVisibleDescendant = Array<boolean>(elements.length).fill(false);
+  const openKind: (OverlayLayer | undefined)[] = Array(elements.length);
+  for (let index = elements.length - 1; index >= 0; index--) {
+    const kind = candidateKind[index];
+    const parent = parents[index];
+    if (kind !== undefined) {
+      if (hasVisibleDescendant[index]) {
+        openKind[index] = kind;
+        if (parent !== undefined && !parentBlocked[index]) hasVisibleDescendant[parent] = true;
+      }
+      continue;
+    }
+    if (
+      parent !== undefined &&
+      !parentBlocked[index] &&
+      !closedContainer[index] &&
+      (hasVisibleDescendant[index] || isVisible(elements[index]!, shot))
+    )
+      hasVisibleDescendant[parent] = true;
+  }
+
+  const activeDialog = dialogs.findLast((dialog, index) => {
     const element = elements[index]!;
     return (
       dialog !== undefined &&
@@ -1799,33 +1872,181 @@ function dialogRanks(shot: Observed["shot"]) {
     );
   });
 
-  const ranks: number[] = [];
-  for (const [index, { role }] of elements.entries()) {
+  const closedSubtree: boolean[] = [];
+  const popupOwner: (number | undefined)[] = [];
+  const layers: (OverlayLayer | undefined)[] = [];
+  const implicitMenus = new Map<number, number>();
+  for (const [index, element] of elements.entries()) {
     const parent = parents[index];
-    const above = parent === undefined ? 0 : ranks[parent]!;
-    const opens = active === undefined ? role === "dialog" : index === active;
-    const listed = parent !== undefined && collections.has(elements[parent]!.role);
-    ranks.push(opens ? 2 : listed ? Math.min(above, 1) : above);
+    const closed =
+      parentBlocked[index]! ||
+      closedContainer[index]! ||
+      (candidateKind[index] !== undefined && openKind[index] === undefined) ||
+      (parent !== undefined && closedSubtree[parent]!);
+    closedSubtree.push(closed);
+    if (closed) {
+      popupOwner.push(undefined);
+      layers.push(undefined);
+      continue;
+    }
+    const kind = openKind[index];
+    if (kind !== undefined) {
+      popupOwner.push(index);
+      layers.push(kind);
+      continue;
+    }
+    const inherited = parent === undefined ? undefined : popupOwner[parent];
+    const inheritedLayer = parent === undefined ? undefined : layers[parent];
+    if (
+      element.role === "menu_item" &&
+      parent !== undefined &&
+      !inMenuBar[index] &&
+      (inheritedLayer !== "menu" || elements[parent]!.role === "menu_item") &&
+      isVisible(element, shot)
+    ) {
+      const id = -(parent + 1);
+      if (!implicitMenus.has(id)) implicitMenus.set(id, index);
+      popupOwner.push(id);
+      layers.push("menu");
+      continue;
+    }
+    popupOwner.push(inherited);
+    layers.push(isHidden(element) ? undefined : inheritedLayer);
   }
-  return ranks;
+
+  const hasOpenPopup = openKind.some((kind) => kind !== undefined) || implicitMenus.size > 0;
+  if (!hasOpenPopup) {
+    const ranks: number[] = [];
+    for (const [index, { role }] of elements.entries()) {
+      const parent = parents[index];
+      const above = parent === undefined ? 0 : ranks[parent]!;
+      const opens = activeDialog === undefined ? role === "dialog" : index === activeDialog;
+      const listed = parent !== undefined && collections.has(elements[parent]!.role);
+      ranks.push(opens ? 2 : listed ? Math.min(above, 1) : above);
+    }
+    return { ranks, top: ranks.map((rank) => rank === 2), layers };
+  }
+
+  type Overlay = {
+    id: number;
+    kind: OverlayKind;
+    parent: number | undefined;
+    depth: number;
+    focused: boolean;
+    order: number;
+  };
+  const overlays = new Map<number, Overlay>();
+  const owner: (number | undefined)[] = [];
+  const inCollection: boolean[] = [];
+
+  for (const [index, element] of elements.entries()) {
+    const parent = parents[index];
+    if (closedSubtree[index]) {
+      owner.push(undefined);
+      inCollection.push(false);
+      continue;
+    }
+    const parentOverlay = parent === undefined ? undefined : owner[parent];
+    const kind = openKind[index];
+    const opensDialog =
+      element.role === "dialog" && (activeDialog === undefined || index === activeDialog);
+    const popup = popupOwner[index];
+    let current = parentOverlay;
+    if (kind !== undefined) {
+      current = index;
+      overlays.set(index, {
+        id: index,
+        kind,
+        parent: parentOverlay,
+        depth: 0,
+        focused: false,
+        order: index,
+      });
+    } else if (opensDialog) {
+      current = index;
+      overlays.set(index, {
+        id: index,
+        kind: "dialog",
+        parent: parentOverlay,
+        depth: 0,
+        focused: false,
+        order: index,
+      });
+    } else if (popup !== undefined && popup < 0) {
+      current = popup;
+      if (!overlays.has(popup))
+        overlays.set(popup, {
+          id: popup,
+          kind: "menu",
+          parent: parentOverlay,
+          depth: 0,
+          focused: false,
+          order: implicitMenus.get(popup)!,
+        });
+    }
+    owner.push(current);
+    const entered = current !== parentOverlay;
+    inCollection.push(
+      !entered &&
+        parent !== undefined &&
+        (inCollection[parent]! || collections.has(elements[parent]!.role)),
+    );
+    if (
+      current !== undefined &&
+      element.state_flags.includes("focused") &&
+      isVisible(element, shot)
+    )
+      overlays.get(current)!.focused = true;
+  }
+
+  for (const overlay of overlays.values()) {
+    let ancestor = overlay.parent;
+    while (ancestor !== undefined) {
+      const above = overlays.get(ancestor);
+      if (!above) break;
+      if (overlay.kind !== "menu" || above.kind === "menu") overlay.depth++;
+      ancestor = above.parent;
+    }
+  }
+
+  const ordered = [...overlays.values()].toSorted(
+    (a, b) =>
+      Number(a.kind === "menu") - Number(b.kind === "menu") ||
+      a.depth - b.depth ||
+      Number(a.focused) - Number(b.focused) ||
+      a.order - b.order,
+  );
+  const tiers = new Map(ordered.map((overlay, position) => [overlay.id, position + 1]));
+  const topId = ordered.at(-1)?.id;
+  const ranks = elements.map((_, index) => {
+    const id = owner[index];
+    if (id === undefined) return 0;
+    const tier = tiers.get(id)!;
+    return inCollection[index] ? tier * 2 - 1 : tier * 2;
+  });
+  const top = elements.map((_, index) => owner[index] === topId && !inCollection[index]);
+  return { ranks, top, layers };
 }
 
 /**
  * Labelled or operable elements, in window order. All share one text budget: as many as possible
  * are listed at least briefly, then the rest of the budget adds detail. What holds the selection
- * or the focus, and any dialog, comes first in both, then what is visible. The visible controls of
- * an open dialog get their detail before the window behind it is listed at all.
+ * or the focus, and any open overlay, comes first in both, then what is visible. The visible
+ * controls of the frontmost open dialog, menu or popover get their detail before the window behind
+ * it is listed at all.
  */
 function listElements(shot: Observed["shot"], find: string | undefined) {
-  const ranks = dialogRanks(shot);
+  const { ranks, top, layers } = overlayLayout(shot);
   const useful = eligible(shot, find).map((item) => {
     const { element, label, value, actions, states, selection } = item;
     const box = boxOf(element);
+    const layer = layers[element.element_index];
     const short: SkyDesktopElement = {
       id: element.element_index,
       role: clip(element.role),
       ...(label ? { label: clip(label) } : value && { value: clip(value) }),
       ...(states.length && { states }),
+      ...(layer && { layer }),
     };
     const full: SkyDesktopElement = {
       ...short,
@@ -1838,7 +2059,7 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
     const fullSize = JSON.stringify(full).length + 1;
     const briefSize = JSON.stringify(brief).length + 1;
     const complete = fullSize <= briefSize;
-    const visible = !!visibleCenter(element, shot);
+    const visible = isVisible(element, shot);
     return {
       full,
       listed: complete ? full : brief,
@@ -1846,13 +2067,14 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
       cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
       detail: complete ? 0 : fullSize - briefSize,
       visible,
-      dialog: visible ? ranks[element.element_index]! : 0,
+      rank: visible ? ranks[element.element_index]! : 0,
+      top: visible && top[element.element_index]!,
       holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
     };
   });
 
   const placed = useful.toSorted(
-    (a, b) => b.dialog - a.dialog || Number(b.visible) - Number(a.visible),
+    (a, b) => b.rank - a.rank || Number(b.visible) - Number(a.visible),
   );
   const ranked = placed.toSorted((a, b) => Number(b.holds) - Number(a.holds));
   let left = MAX_ELEMENT_CHARS - 1;
@@ -1873,7 +2095,7 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
       if (chosen.has(item) && item.listed !== item.full && spend(item.detail, keep))
         item.listed = item.full;
   };
-  const controls = ranked.filter(({ dialog }) => dialog === 2);
+  const controls = ranked.filter((item) => item.top);
   // Even with very many controls, the first ones get their detail and other elements some room.
   list(controls, MAX_ELEMENT_CHARS / 4);
   expand(controls, MAX_ELEMENT_CHARS / 8);
