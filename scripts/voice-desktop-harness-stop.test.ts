@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -19,6 +20,7 @@ import {
   budget,
   CLOSE_SESSIONS,
   endCall,
+  isInfrastructure,
   READ_SESSIONS,
   receiptsOf,
   stopControl,
@@ -541,11 +543,136 @@ describe("a system alert seen by Sky Box", () => {
     }
   });
 
-  test("a folder that can no longer be read is not an alert", () => {
+  /** What can keep the harness from knowing whether there is an alert, with the marker in place. */
+  const failures: Array<[string, (run: string) => void]> = [
+    ["cannot be searched", (run) => chmodSync(run, 0o000)],
+    ["is gone", (run) => rmSync(run, { recursive: true })],
+    [
+      "is now a file",
+      (run) => {
+        rmSync(run, { recursive: true });
+        writeFileSync(run, "");
+      },
+    ],
+    [
+      "was replaced by an empty one",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        mkdirSync(run);
+      },
+    ],
+    [
+      "was replaced by one with an alert",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        mkdirSync(run);
+        raise(join(run, ALERT));
+      },
+    ],
+    [
+      "is now a link to where it went",
+      (run) => {
+        renameSync(run, `${run}-old`);
+        symlinkSync(`${run}-old`, run);
+      },
+    ],
+  ];
+
+  test.each(failures)("a folder that %s is neither clear nor an alert", async (_, spoil) => {
     const { root, present } = guest();
-    rmSync(join(root, id), { recursive: true });
-    writeFileSync(join(root, id), "");
+    const run = join(root, id);
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop, 5);
     expect(present()).toBeFalse();
+    spoil(run);
+    try {
+      let message = "";
+      try {
+        present();
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toContain("cannot tell");
+      expect(message).not.toContain(root);
+      // The timer finds it by itself, and an error thrown there would fail this test.
+      const stopped = await Promise.race([
+        stop.stopped.catch((error: Error) => error.message),
+        Bun.sleep(2_000),
+      ]);
+      expect(stopped).toContain("The run was stopped: alert-monitor-unavailable");
+      expect(stopped).toContain("infrastructure");
+      expect(stopped).not.toContain("saw a system alert");
+      expect(stop.reason).toBe("alert-monitor-unavailable");
+      expect(alert.seenAt).toBeNull();
+      expect(alert.unavailableAt).toBeWithin(Date.now() - 5_000, Date.now() + 1);
+    } finally {
+      alert.end();
+      if (existsSync(run)) chmodSync(run, 0o700);
+    }
+  });
+
+  test("only a fault of the guest is infrastructure", () => {
+    expect(isInfrastructure("system-alert")).toBeTrue();
+    expect(isInfrastructure("alert-monitor-unavailable")).toBeTrue();
+    for (const reason of [undefined, "signal", "wall-limit", "usage-unreadable", "error"] as const)
+      expect(isInfrastructure(reason)).toBeFalse();
+  });
+
+  test("a failed look ends the call the normal way, and a later alert is still noted", async () => {
+    const { root, present, marker } = guest();
+    const { page } = callPage({ kate: true, partner: false });
+    const order: string[] = [];
+    const stop = stopControl(() => undefined, 400);
+    const alert = watchAlert(present, stop, 5);
+    const run = join(root, id);
+    renameSync(run, `${run}-away`);
+    await stop.stopped.catch(() => undefined);
+    const at = stop.at;
+    const receipts = await endCall(stop, page, both, steps(order));
+    expect(order).toEqual(["off", "hang up", "finish"]);
+    expect(receipts.kate.state).toBe("confirmed");
+    const { unavailableAt } = alert;
+    expect(unavailableAt).toBeNumber();
+
+    renameSync(`${run}-away`, run);
+    raise(marker);
+    alert.look();
+    alert.end();
+    expect(alert.seenAt).toBeNumber();
+    expect(alert.unavailableAt).toBe(unavailableAt);
+    expect(stop).toMatchObject({ reason: "alert-monitor-unavailable", at });
+  });
+
+  test("a failed look after another stop is noted, and renames neither it nor an alert", () => {
+    for (const first of ["signal", "system-alert"] as const) {
+      const { root, present, marker } = guest();
+      const stop = stopControl(() => undefined);
+      const alert = watchAlert(present, stop);
+      alert.end();
+      if (first === "signal") stop.request(first);
+      else raise(marker);
+      alert.look();
+      const { at } = stop;
+      rmSync(join(root, id), { recursive: true });
+      alert.look();
+      expect(stop).toMatchObject({ reason: first, at });
+      // An alert that was seen stands, so nothing more is looked for.
+      if (first === "signal") expect(alert.unavailableAt).toBeNumber();
+      else expect(alert.unavailableAt).toBeNull();
+    }
+  });
+
+  test("a folder lost during collection is found by the last look", () => {
+    const { root, present } = guest();
+    const stop = stopControl(() => undefined);
+    const alert = watchAlert(present, stop);
+    alert.look();
+    alert.end();
+    rmSync(join(root, id), { recursive: true });
+    expect(stop.reason).toBeUndefined();
+    alert.look();
+    expect(stop.reason).toBe("alert-monitor-unavailable");
+    expect(alert.seenAt).toBeNull();
   });
 
   test("one already there stops the run at the first look, with a fixed reason", () => {

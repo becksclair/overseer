@@ -166,13 +166,22 @@ export type StopReason =
   | "cost-limit"
   | "usage-unreadable"
   | "system-alert"
+  | "alert-monitor-unavailable"
   | "error";
+
+/** Stops that are a fault of the guest. They score nobody. */
+const INFRASTRUCTURE: Partial<Record<StopReason, string>> = {
+  "system-alert":
+    "Sky Box saw a system alert in this guest run; clear it and repeat the off-camera preflight",
+  "alert-monitor-unavailable":
+    "this run's folder could not be checked for a system alert, so whether there was one is unknown; start a new guest run",
+};
+export const isInfrastructure = (reason: StopReason | undefined) =>
+  reason !== undefined && reason in INFRASTRUCTURE;
 
 export const stopMessage = (reason: StopReason) =>
   `The run was stopped: ${reason}${
-    reason === "system-alert"
-      ? " (infrastructure: Sky Box saw a system alert in this guest run; clear it and repeat the off-camera preflight)"
-      : ""
+    isInfrastructure(reason) ? ` (infrastructure: ${INFRASTRUCTURE[reason]})` : ""
   }`;
 
 /** Where Sky Box stages each run in the guest, in a folder named by the run's ID. */
@@ -185,6 +194,9 @@ const GUEST_RUNS = "/Users/admin/sky-box";
  *
  * The ID is set by hand when the harness is started by hand, and a wrong one would watch a folder
  * where no alert ever shows. So the harness must be started from inside the folder the ID names.
+ *
+ * Only a missing file in that same folder means there is no alert. If the folder cannot be searched,
+ * is gone or was replaced, the returned function throws.
  */
 export function systemAlert(
   env: Record<string, string | undefined>,
@@ -195,20 +207,44 @@ export function systemAlert(
   if (!/^[0-9a-f]{32}$/u.test(id))
     throw new Error("SKY_BOX_RUN_ID is not a Sky Box run ID (32 lowercase hex digits)");
   const run = join(root, id);
-  if (attempt(() => realpathSync(run)) !== run || !`${cwd}${sep}`.startsWith(`${run}${sep}`))
+  const identity = () => {
+    const { dev, ino } = lstatSync(run, { bigint: true });
+    return `${dev}:${ino}`;
+  };
+  const original = attempt(identity);
+  if (
+    original === undefined ||
+    attempt(() => realpathSync(run)) !== run ||
+    !`${cwd}${sep}`.startsWith(`${run}${sep}`)
+  )
     throw new Error("Start the harness from inside this run's own folder in the Sky Box guest");
   const marker = join(run, ".sky-box-system-alert");
-  return () => attempt(() => lstatSync(marker)) !== undefined;
+  return () => {
+    // False only if it is missing. Undefined if the look itself failed.
+    const found = attempt(() => lstatSync(marker, { throwIfNoEntry: false }) !== undefined);
+    // Checked after the look, so that a folder replaced just before it is noticed.
+    if (found === undefined || attempt(identity) !== original)
+      throw new Error("The harness cannot tell whether Sky Box saw a system alert in this run");
+    return found;
+  };
 }
 
 /**
- * Stops the run when the alert shows. `look` also notes it in a run that is already stopping, whose
- * first reason stays.
+ * Stops the run when the alert shows, or when `present` throws because it cannot tell. `look` never
+ * throws. It also notes either in a run that is already stopping, whose first reason stays.
  */
 export function watchAlert(present: () => boolean, stop: Pick<Stop, "request">, everyMs = 250) {
   let seenAt: number | null = null;
+  let unavailableAt: number | null = null;
   const look = () => {
-    if (seenAt !== null || !present()) return;
+    if (seenAt !== null) return;
+    try {
+      if (!present()) return;
+    } catch {
+      unavailableAt ??= Date.now();
+      stop.request("alert-monitor-unavailable");
+      return;
+    }
     seenAt = Date.now();
     stop.request("system-alert");
   };
@@ -219,6 +255,10 @@ export function watchAlert(present: () => boolean, stop: Pick<Stop, "request">, 
     /** When this driver first saw it, which can be after it appeared. */
     get seenAt() {
       return seenAt;
+    },
+    /** When a look first failed. It says nothing about an alert. */
+    get unavailableAt() {
+      return unavailableAt;
     },
   };
 }

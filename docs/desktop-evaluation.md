@@ -120,6 +120,13 @@ nor the caller's Stop from that take. A dry run reports the same blocker. Clear
 the alert and repeat Sky Box's off-camera preflight. Never delete the file by
 hand. `systemAlertSeenAt` also records an alert seen after another stop had begun.
 
+Only a missing marker in the run's original folder counts as clear. If the
+folder can't be searched, has gone or was replaced, the harness closes the run
+the same way with the reason `alert-monitor-unavailable`, also `infrastructure`.
+That doesn't mean there was an alert. Score nothing from that take and start a
+new guest run. `alertMonitorUnavailableAt` records the first failed check, even
+after another stop had begun.
+
 Measure voice usage on each session separately. Count cumulative voice seconds
 once and sum per-inference Brain usage. Keep missing close receipts unconfirmed.
 Only the provider's own `session.closed` confirms a close. `closedOn` says whether

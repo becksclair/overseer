@@ -45,7 +45,8 @@
  *
  * Start it from inside /Users/admin/sky-box/<SKY_BOX_RUN_ID>, with that variable and SKY_BOX=1 set.
  * When Sky Box reports a system alert in that run, the dry run is blocked and a live run stops the
- * same way, with the reason "system-alert". That is a fault of the guest and scores nobody.
+ * same way, with the reason "system-alert". If that run's folder can no longer be checked for one,
+ * the reason is "alert-monitor-unavailable". Both are faults of the guest and score nobody.
  *
  * Build it for a guest without Bun:
  *   bun build --compile --env=disable --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
@@ -115,6 +116,7 @@ import {
   endCall,
   readPartnerWork,
   interruptedBoth,
+  isInfrastructure,
   receiptsOf,
   STOP_MS,
   stopControl,
@@ -577,9 +579,10 @@ async function main() {
       report.stop = {
         reason: stop.reason,
         at: stop.at,
-        ...(stop.reason === "system-alert" && { kind: "infrastructure" }),
+        ...(isInfrastructure(stop.reason) && { kind: "infrastructure" }),
       };
     report.systemAlertSeenAt = alert.seenAt;
+    report.alertMonitorUnavailableAt = alert.unavailableAt;
     if (collectionErrors.length) report.collectionErrors = collectionErrors;
     if (failure !== undefined)
       report.error = redact(
@@ -1072,7 +1075,7 @@ async function main() {
         joinedAtMs,
         audio: heardAudio(report),
         stopFileUntouched: stopFileUntouched(),
-        shutdownAtMs: stop.reason === "system-alert" ? stop.at : undefined,
+        shutdownAtMs: isInfrastructure(stop.reason) ? stop.at : undefined,
       });
     });
   }
@@ -1087,7 +1090,8 @@ async function main() {
       report.skyCuaServiceExited = true;
     });
   }
-  // Sky Box may report an alert a little after it appeared. Nothing is left to cut short by now.
+  // Sky Box may report an alert a little after it appeared, and a pass needs a last look that
+  // worked. Nothing is left to cut short by now.
   alert.look();
   if (stop.reason) failure ??= new Error(stopMessage(stop.reason));
   if (partial && !clientSaved) report.recordingPartial = "recording-partial.wav";
