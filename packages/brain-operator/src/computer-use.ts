@@ -895,6 +895,7 @@ function soleWindowTarget(frames: Frame[]) {
 
 type ListingMatch = {
   key: string;
+  folderHandle?: string;
   step: NonNullable<Frame["fileStep"]>;
   rechecked: boolean;
   retired?: boolean;
@@ -906,8 +907,17 @@ function folderSnapshot(row?: Record<string, unknown>) {
   return digest([row?.root, row?.folder, row?.folderName, row?.entries]);
 }
 
+type CheckedFolder = {
+  root?: string;
+  folder: string;
+  snapshot: string;
+  empty: boolean;
+  namedChild?: string;
+};
+
 type LookupResult = {
   outcome: string;
+  folderHandle?: string;
   folderSnapshot?: string;
   picture: boolean;
   completeList: boolean;
@@ -921,6 +931,7 @@ type LookupResult = {
 // results say nothing about whether the task succeeded.
 class LookupHistory {
   readonly #results = new Map<string, LookupResult & { rechecked: boolean; retired?: boolean }>();
+  readonly #checkedFolders = new Map<string, CheckedFolder>();
   readonly #groups = new Set<string>();
   #root?: string;
   #file = false;
@@ -960,9 +971,29 @@ class LookupHistory {
     if (windowRefresh) {
       for (const prior of this.#results.values()) prior.retired = true;
     } else this.#results.clear();
+    this.#checkedFolders.clear();
     this.#groups.clear();
     this.#blockedWindow = false;
     this.#unchanged = false;
+  }
+
+  checkedLocation() {
+    let empty = false;
+    let emptyChild = false;
+    for (const folder of this.#checkedFolders.values()) {
+      if (!folder.empty) continue;
+      empty = true;
+      if (folder.namedChild !== undefined) emptyChild = true;
+    }
+    return { complete: this.#checkedFolders.size > 0, empty, emptyChild };
+  }
+
+  isCheckedChild(row?: Record<string, unknown>) {
+    const folder = typeof row?.folder === "string" && row.folder ? digest(row.folder) : undefined;
+    const rootHandle = (row?.root as { handle?: unknown } | undefined)?.handle;
+    const root = typeof rootHandle === "string" && rootHandle ? digest(rootHandle) : undefined;
+    const checked = folder ? this.#checkedFolders.get(folder) : undefined;
+    return !!checked && checked.namedChild !== undefined && !!root && checked.root === root;
   }
 
   directRefusal(frames: Frame[]) {
@@ -976,9 +1007,15 @@ class LookupHistory {
       const row = frame.data as Record<string, unknown> | undefined;
       if (frame.image) return false;
       if (completeFolder(frame.fileStep, row)) {
+        const snapshot = folderSnapshot(row);
         const previous = this.#results.get(this.#key(frame.original));
-        if (!previous || previous.retired || previous.folderSnapshot !== folderSnapshot(row))
-          return false;
+        const folder =
+          typeof row?.folder === "string" && row.folder ? digest(row.folder) : undefined;
+        const checked = folder ? this.#checkedFolders.get(folder) : undefined;
+        const same =
+          (previous && !previous.retired && previous.folderSnapshot === snapshot) ||
+          checked?.snapshot === snapshot;
+        if (!same) return false;
         continue;
       }
       const { name, arguments: args } = frame.original;
@@ -1002,8 +1039,10 @@ class LookupHistory {
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     this.#soleWindow = undefined;
     const batch = new Map<string, LookupResult>();
+    const batchFolders = new Map<string, string>();
     let blocked = false;
     let stale = true;
+    let changedFolder = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       // A refused leading read can skip an ordered input. That input
@@ -1041,17 +1080,66 @@ class LookupHistory {
       // prevent a terminal report even when accessibility stayed identical.
       if (frame.image && result)
         result = createHash("sha256").update(result).update(frame.image).digest("hex");
+      const step = frame.fileStep;
+      const listed = completeFolder(step, row);
+      const folderHandle =
+        typeof row?.folder === "string" && row.folder ? digest(row.folder) : undefined;
+      const snapshot = listed ? folderSnapshot(row) : undefined;
       // Only the host can resolve the current selection. Identical metadata
       // does not imply that a later claim would return the same capability.
       if (
         frame.original.name === CLAIM_REVEALED_FILE ||
         !result ||
-        (batch.has(key) && batch.get(key)?.outcome !== result)
+        (batch.has(key) && batch.get(key)?.outcome !== result) ||
+        (listed &&
+          folderHandle &&
+          batchFolders.has(folderHandle) &&
+          batchFolders.get(folderHandle) !== snapshot)
       ) {
         // An input may change any lookup. No stale check can stop a readback.
         this.#file = false;
         this.#reset();
         return;
+      }
+      if (listed && folderHandle && snapshot) {
+        batchFolders.set(folderHandle, snapshot);
+        const priorChecked = this.#checkedFolders.get(folderHandle);
+        if (priorChecked && priorChecked.snapshot !== snapshot) changedFolder = true;
+        if (typeof frame.original.arguments.child === "string") {
+          for (const entry of this.#checkedFolders.values())
+            if (
+              entry.namedChild === frame.original.arguments.child &&
+              entry.folder !== folderHandle
+            )
+              changedFolder = true;
+        }
+      } else if (frame.original.name === "desktop_list_folder") {
+        const argFolder =
+          typeof frame.original.arguments.folder === "string" && frame.original.arguments.folder
+            ? digest(frame.original.arguments.folder)
+            : undefined;
+        const child =
+          typeof frame.original.arguments.child === "string"
+            ? frame.original.arguments.child
+            : undefined;
+        if (
+          (folderHandle && this.#checkedFolders.has(folderHandle)) ||
+          (argFolder && this.#checkedFolders.has(argFolder)) ||
+          (child !== undefined &&
+            [...this.#checkedFolders.values()].some((entry) => entry.namedChild === child))
+        )
+          changedFolder = true;
+      } else if (
+        frame.original.name === "desktop_find_entries" &&
+        folderHandle &&
+        (step?.entryCount ?? 0) > 0 &&
+        this.#checkedFolders.get(folderHandle)?.empty
+      ) {
+        changedFolder = true;
+      } else if (frame.original.name === "desktop_entry_metadata") {
+        const parent = (row?.entry as { parent?: unknown } | undefined)?.parent;
+        if (typeof parent === "string" && parent && this.#checkedFolders.get(digest(parent))?.empty)
+          changedFolder = true;
       }
       const prior = this.#results.get(key);
       const noView =
@@ -1063,10 +1151,8 @@ class LookupHistory {
       blocked ||= noView;
       // A first failed route adds no new view. Fresh siblings, alternatives
       // offered by the host and a changed result must still get their turn.
-      stale &&= prior ? !prior.retired && prior.outcome === result : noView;
+      stale &&= !changedFolder && (prior ? !prior.retired && prior.outcome === result : noView);
       this.#file ||= !!frame.fileStep;
-      const step = frame.fileStep;
-      const listed = completeFolder(step, row);
       const sole =
         listed && step?.entryCount === 1 && Array.isArray(row?.entries)
           ? row.entries[0]
@@ -1075,7 +1161,8 @@ class LookupHistory {
         outcome: result,
         picture: !!frame.image,
         metadata: kind === "metadata",
-        folderSnapshot: listed ? folderSnapshot(row) : undefined,
+        folderHandle: listed ? folderHandle : undefined,
+        folderSnapshot: snapshot,
         completeList:
           listed || (kind === "windows" && row?.omitted === 0 && row.next === undefined),
         soleFile:
@@ -1086,15 +1173,20 @@ class LookupHistory {
     // Require identical controls, pixels and every sibling's result before
     // protecting a reacquired image across a change in the window listing.
     const reacquired =
+      !changedFolder &&
       matched?.rechecked &&
       calls?.length === 1 &&
       this.#key(calls[0]!) === matched.key &&
       [...batch].every(([key, result]) => this.#results.get(key)?.outcome === result.outcome);
-    for (const [key, { outcome }] of batch) {
-      const prior = this.#results.get(key);
-      if (prior && prior.outcome !== outcome) {
-        this.#reset(frames.length === 1 && lookupKind(frames[0]!) === "windows");
-        break;
+    if (changedFolder) {
+      this.#reset();
+    } else {
+      for (const [key, { outcome }] of batch) {
+        const prior = this.#results.get(key);
+        if (prior && prior.outcome !== outcome) {
+          this.#reset(frames.length === 1 && lookupKind(frames[0]!) === "windows");
+          break;
+        }
       }
     }
     this.#blockedWindow = !frames.some((frame) => frame.image) && (this.#blockedWindow || blocked);
@@ -1104,6 +1196,45 @@ class LookupHistory {
       const rechecked = !!prior && !prior.retired;
       this.#unchanged &&= rechecked;
       this.#results.set(key, { ...result, rechecked });
+    }
+    for (const frame of frames) {
+      if (frame.original.name !== "desktop_list_folder") continue;
+      const row = frame.data as Record<string, unknown> | undefined;
+      const folder = typeof row?.folder === "string" && row.folder ? digest(row.folder) : undefined;
+      const argFolder =
+        typeof frame.original.arguments.folder === "string" && frame.original.arguments.folder
+          ? digest(frame.original.arguments.folder)
+          : undefined;
+      const child =
+        typeof frame.original.arguments.child === "string"
+          ? frame.original.arguments.child
+          : undefined;
+      if (completeFolder(frame.fileStep, row) && folder) {
+        const rootHandle = (row?.root as { handle?: unknown } | undefined)?.handle;
+        const root = typeof rootHandle === "string" && rootHandle ? digest(rootHandle) : undefined;
+        const prior = this.#checkedFolders.get(folder);
+        const namedChild =
+          child ?? (prior && root && prior.root === root ? prior.namedChild : undefined);
+        if (child !== undefined) {
+          for (const [existing, entry] of this.#checkedFolders)
+            if (entry.namedChild === child && existing !== folder)
+              this.#checkedFolders.delete(existing);
+        }
+        this.#checkedFolders.set(folder, {
+          root,
+          folder,
+          snapshot: folderSnapshot(row),
+          empty: frame.fileStep?.entryCount === 0,
+          namedChild,
+        });
+      } else {
+        if (folder) this.#checkedFolders.delete(folder);
+        if (argFolder) this.#checkedFolders.delete(argFolder);
+        if (child !== undefined) {
+          for (const [existing, entry] of this.#checkedFolders)
+            if (entry.namedChild === child) this.#checkedFolders.delete(existing);
+        }
+      }
     }
     this.#soleWindow = soleWindowTarget(frames);
     if (batch.size > 1) this.#groups.add(digest([...batch.keys()].toSorted()));
@@ -1117,10 +1248,10 @@ class LookupHistory {
     if (!title || !fileSuffix.test(title)) return;
     const nameDigest = digest(title);
     let match: ListingMatch | undefined;
-    for (const [key, { soleFile, rechecked, retired }] of this.#results) {
+    for (const [key, { folderHandle, soleFile, rechecked, retired }] of this.#results) {
       if (soleFile?.nameDigest !== nameDigest) continue;
       if (match || !displayName(soleFile.step.folderName, ids, edits)) return;
-      match = { key, step: soleFile.step, rechecked, retired };
+      match = { key, folderHandle, step: soleFile.step, rechecked, retired };
     }
     return match;
   }
@@ -1164,9 +1295,12 @@ class LookupHistory {
       // Only a disjoint folder listing may accompany this view. A new
       // listing of the same folder supersedes the earlier one.
       const row = sibling.data as Record<string, unknown> | undefined;
+      const siblingFolder =
+        typeof row?.folder === "string" && row.folder ? digest(row.folder) : undefined;
       if (
         sibling.original.name !== "desktop_list_folder" ||
         this.#key(sibling.original) === match.key ||
+        (siblingFolder && match.folderHandle === siblingFolder) ||
         row?.folderName === match.step.folderName ||
         !completeFolder(fileResult(sibling, ids, edits)?.step, row) ||
         !Array.isArray(row?.entries) ||
@@ -1339,6 +1473,8 @@ class StepHistory {
       checked = true,
       repeatedPage = false,
       emptyListing = false,
+      emptyChild = false,
+      listedWindow = false,
       refusedDrag = false,
       repeatedRoute = false;
     for (const frame of frames) {
@@ -1353,11 +1489,16 @@ class StepHistory {
       const kind = lookupKind(frame, step);
       completeListings &&= kind !== "listing" || completeFolder(step, row);
       reads.add(kind);
+      listedWindow ||= kind === "windows" && Array.isArray(row?.windows) && row.windows.length > 0;
       checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
       repeatedPage ||= step?.repeatedPage === true;
       // An empty search, a later page and a hidden or skipped entry say
       // nothing about whether the visible folder itself is empty.
-      emptyListing ||= step?.entryCount === 0 && completeFolder(step, row);
+      const completeEmpty = step?.entryCount === 0 && completeFolder(step, row);
+      emptyListing ||= completeEmpty;
+      emptyChild ||=
+        completeEmpty &&
+        (frame.original.arguments.child !== undefined || !!lookups?.isCheckedChild(row));
       refusedDrag ||=
         (frame.original.name === "desktop_drag" || frame.original.name === "desktop_draw") &&
         row?.kind === "refused" &&
@@ -1407,6 +1548,23 @@ class StepHistory {
         "A listing confirmed file presence under an earlier entered name. Each marked extension represents an exact full name match. Trust that check unless changed or asked to recheck. It does not prove creation, contents or reopening. Continue unfinished export or delivery in the owning app, using current controls, or report the blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
+    const checkedLocation = lookups?.checkedLocation();
+    const priorComplete = checkedLocation
+      ? checkedLocation.complete
+      : onlyReads &&
+        this.#steps.some(
+          (step) =>
+            step.input === "list_folder" &&
+            "complete" in step &&
+            step.complete === true &&
+            step.truncated === false &&
+            !step.continued &&
+            !step.omitted &&
+            !step.omittedCount,
+        );
+    const canRuleOut = onlyReads && !!checkedLocation?.complete;
+    const completeEvidence = (reads.has("listing") && completeListings) || priorComplete;
+    const windowOnlyRead = onlyReads && reads.size === 1 && reads.has("windows");
     if (onlyReads && failure && lookups?.directRefusal(frames))
       return notice(
         "The refused observation targeted the sole window in the preceding complete window list. " +
@@ -1416,7 +1574,10 @@ class StepHistory {
     if (failure && (reads.has("denied") || (!reads.has("other") && !emptyListing && !performed)))
       return notice(
         windowNote(failure) +
-          " File names and sizes cannot tell you what a document shows or whether it is empty. If blocked, answer now with [observed], the verified location and what remains unconfirmed. Repeating listings cannot open a file.",
+          " File names and sizes cannot tell you what a document shows or whether it is empty. If blocked, answer now with [observed], the verified location and what remains unconfirmed. Repeating listings" +
+          (onlyReads && !performed && completeEvidence
+            ? ", metadata checks or extra searches of a completely listed folder cannot open a file or add a missing entry."
+            : " cannot open a file."),
       );
     if (readOnlyView)
       return notice(
@@ -1439,6 +1600,19 @@ class StepHistory {
       return notice(
         "If the evidence covers every requested part, answer now. Otherwise do only what remains or state the blocker. A view alone cannot verify a requested reopen.",
       );
+    if (windowOnlyRead && checkedLocation?.empty && !performed && !repeatedRoute && !emptyListing) {
+      const scope = checkedLocation.emptyChild
+        ? "An earlier complete listing of the named child returned no visible entries"
+        : "An earlier complete folder listing returned no visible entries";
+      const missing = checkedLocation.emptyChild
+        ? "If it is the required source, searching sibling folders or repeating listings cannot satisfy that location; report the scoped blocker now with [observed]. An empty destination is valid."
+        : "An empty destination is fine. If that complete check rules out a required item at the requested location, report the scoped blocker now with [observed] without repeating listings.";
+      return notice(
+        listedWindow
+          ? `${scope}. ${missing} If an independent listed window still needs a view, use desktop_observe with its current selector; otherwise answer now.`
+          : `${scope}, and this window list returned no matching selector. ${missing} Continue independent work or requested rechecks only if still needed.`,
+      );
+    }
     // A prior check may answer a file question without carrying its handle
     // forward. A new read is still needed for a new target or fresh state.
     if (
@@ -1462,16 +1636,19 @@ class StepHistory {
         return notice(
           "If the requested folder has no matching entry, even if other files exist, report that blocker there with [observed] without another search. A listed file needs no metadata check to prove presence. If done, answer now. Batch independent reads, including desktop_observe for a known requested window. Respect dependencies and requested rechecks.",
         );
-      if (
-        reads.has("windows") &&
-        (reads.has("metadata") ||
-          this.#steps.some(
-            (step) => step.input === "list_folder" && "complete" in step && step.complete,
-          ))
-      )
+      if (reads.has("windows") && (reads.has("metadata") || priorComplete)) {
+        if (listedWindow)
+          return notice(
+            canRuleOut
+              ? "Use checked file facts already in evidence. If a complete folder check already rules out a required source, report that blocker now with [observed]. Otherwise, if a view is still needed and the target is identifiable, use desktop_observe now with the current selector without repeating folder or metadata checks."
+              : "Use checked file facts already in evidence. If a view is still needed and the target is identifiable, use desktop_observe now with the current selector without repeating folder or metadata checks.",
+          );
         return notice(
-          "Use checked file facts already in evidence. If a view is still needed and the target is identifiable, use desktop_observe now with the current selector. Do not add a root listing, cursor or metadata just to keep those facts. Continue discovery only for unresolved targets.",
+          canRuleOut
+            ? "Use checked file facts already in evidence. This window list returned no matching selector. If a complete folder check already rules out a required source, report that blocker now with [observed] without repeating listings or searches. Otherwise continue only unfinished work, another filter or requested rechecks."
+            : "Use checked file facts already in evidence. This window list returned no matching selector. Continue only unfinished work, another filter or requested rechecks.",
         );
+      }
       if (
         reads.has("windows") ||
         reads.has("view") ||
@@ -1479,7 +1656,9 @@ class StepHistory {
           (prior?.captured || this.#steps.some((step) => step.input === "list_windows")))
       )
         return notice(
-          "Use checked file facts from priorSteps. If only a view remains, call desktop_observe directly on the identified target without repeating a folder or metadata check. Only if both independent checks remain, request desktop_list_folder and desktop_observe together. Listing folders or windows cannot open a file. If complete, answer now.",
+          reads.has("windows") && !listedWindow && !reads.has("view") && !repeatedPage
+            ? "Use checked file facts from priorSteps. This window list returned no matching selector. Listing folders or windows cannot open a file. Continue only unfinished checks or requested rechecks, or answer now if complete."
+            : "Use checked file facts from priorSteps. If only a view remains, call desktop_observe directly on the identified target without repeating a folder or metadata check. Only if both independent checks remain, request desktop_list_folder and desktop_observe together. Listing folders or windows cannot open a file. If complete, answer now.",
         );
     }
     if (
@@ -1488,12 +1667,11 @@ class StepHistory {
       lookups &&
       completeListings &&
       !reads.has("other") &&
-      frames.some(
-        (frame) => frame.original.arguments.child !== undefined && frame.fileStep?.entryCount === 0,
-      )
+      emptyChild
     )
       return notice(
-        "A complete folder listing returned no visible entries in the named child. If it is the required source, searching sibling folders cannot satisfy that location. An empty destination is valid. Continue independent work and requested rechecks. Otherwise report the scoped blocker now with [observed].",
+        "A complete folder listing returned no visible entries in the named child. If it is the required source, searching sibling folders cannot satisfy that location. An empty destination is valid. Continue independent work and requested rechecks. Otherwise report the scoped blocker now with [observed]." +
+          (failure ? " " + windowNote(failure) : ""),
       );
     if (emptyListing || repeatedPage) {
       const fact = emptyListing

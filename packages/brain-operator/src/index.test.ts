@@ -7260,6 +7260,232 @@ describe("Fireworks foreground Brain", () => {
     }
   });
 
+  test("desktop preserves prior empty child evidence through independent window-only reads without suggesting a missing selector", async () => {
+    const emptyChild = { ...singleChart, entries: [] };
+    const noWindows = { ...singleton, windows: [] };
+    const h = await blockedLookup(
+      [
+        [allWindows, folderCheck],
+        [childList("Output")],
+        [windowList({ app: "Draw" })],
+        [windowList({ app: "Reader" })],
+      ],
+      [singleton, rootListing, emptyChild, noWindows, singleton],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.decisions).not.toContain(true);
+    const afterEmptyWindows = JSON.parse(h.wire[3]!);
+    expect(afterEmptyWindows.at(-2).content).toContain('"folderName":"Output"');
+    expect(afterEmptyWindows.at(-2).content).toContain('"entryCount":0');
+    const emptyNote = afterEmptyWindows.at(-1);
+    expect(emptyNote.role).toBe("system");
+    expect(emptyNote.content).toContain("named child");
+    expect(emptyNote.content).toContain("no matching selector");
+    expect(emptyNote.content).toContain("searching sibling folders");
+    expect(emptyNote.content).toContain("[observed]");
+    expect(emptyNote.content).not.toMatch(
+      /desktop_observe|current selector|Continue discovery|private-/u,
+    );
+    const afterListedWindow = JSON.parse(h.wire[4]!).at(-1);
+    expect(afterListedWindow.role).toBe("system");
+    expect(afterListedWindow.content).toContain("named child");
+    expect(afterListedWindow.content).toContain("[observed]");
+    expect(afterListedWindow.content).toContain("desktop_observe");
+    expect(h.leaked(events)).toBe(false);
+
+    // A complete empty root check stays distinct from a named child on a later window-only read.
+    const emptyRoot = { ...rootListing, entries: [] };
+    const r = await blockedLookup(
+      [[folderCheck], [windowList({ app: "Draw" })]],
+      [emptyRoot, noWindows],
+    );
+    expect((await r.run()).at(-1)?.kind).toBe("completed");
+    const rootNote = JSON.parse(r.wire[2]!).at(-1).content;
+    expect(rootNote).toContain("An earlier complete folder listing returned no visible entries");
+    expect(rootNote).toContain("no matching selector");
+    expect(rootNote).not.toMatch(/named child|desktop_observe|Continue discovery/u);
+  });
+
+  test("desktop scopes empty window lists after a non-empty complete folder and post-refusal checks", async () => {
+    const other = { ...singleChart, entries: [{ ...fileEntry, name: "Other.txt" }] };
+    const empty = { ...singleChart, entries: [] };
+    const noWindows = { ...singleton, windows: [] };
+    const h = await blockedLookup(
+      [[childList("Output")], [windowList({ app: "Excalidraw" })]],
+      [other, noWindows],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    const note = JSON.parse(h.wire[2]!).at(-1);
+    expect(note.role).toBe("system");
+    expect(note.content).toContain("no matching selector");
+    expect(note.content).toContain("complete folder check");
+    expect(note.content).toContain("[observed]");
+    expect(note.content).toContain("another filter");
+    expect(note.content).not.toMatch(
+      /desktop_observe|current selector|Continue discovery|no visible entries/u,
+    );
+
+    const refused = await blockedLookup(
+      [
+        [childList("Output"), direct],
+        [childList("Output"), windowList({ app: "Draw" })],
+      ],
+      [other, unavailableView, empty, noWindows],
+    );
+    expect((await refused.run()).at(-1)?.kind).toBe("completed");
+    const afterRefusal = JSON.parse(refused.wire[1]!).at(-1).content;
+    expect(afterRefusal).toContain("no usable view");
+    expect(afterRefusal).toContain("extra searches of a completely listed folder");
+    const afterEmptyRecheck = JSON.parse(refused.wire[2]!).at(-1).content;
+    expect(afterEmptyRecheck).toContain("sibling folders");
+    expect(afterEmptyRecheck).toContain("no usable view");
+  });
+
+  test("desktop reconciles child listing and returned handle identity for the exact checked folder", async () => {
+    const empty = { ...singleChart, entries: [] };
+    const noWindows = { ...singleton, windows: [] };
+    // Listing the exact checked child via its returned handle retains child scope and directRefusal identity.
+    const same = await blockedLookup(
+      [[childList("Output")], [subfolder], [allWindows], [direct, subfolder]],
+      [empty, empty, singleton, denial, empty],
+    );
+    expect((await same.run()).at(-1)?.kind).toBe("completed");
+    expect(same.calls).toEqual([
+      childList("Output")[0],
+      subfolder[0],
+      allWindows[0],
+      direct[0],
+      subfolder[0],
+    ]);
+    expect(same.wire[2]).toContain("sibling folders");
+    expect(same.wire[4]).toContain("sole window");
+
+    // Any change, partial/refused re-list, replacement child, or non-empty search hit retires stale empty evidence.
+    const scalar = operatorModelSelectionSchema.shape.instanceId;
+    const findInSubfolder: Proposal = [
+      "private-find-sub",
+      fileFind[1],
+      JSON.stringify({ folder: singleChart.folder, name: "Chart" }),
+    ];
+    for (const [second, result] of [
+      [subfolder, singleChart],
+      [subfolder, { ...empty, complete: false, truncated: true }],
+      [subfolder, { kind: "refused", code: "StaleEntry" }],
+      [childList("Output"), { ...singleChart, folder: "private-replacement" }],
+      [findInSubfolder, singleChart],
+    ] as const) {
+      const h = await blockedLookup(
+        [[childList("Output")], [second], [windowList({ app: "Draw" })]],
+        [empty, result, noWindows],
+      );
+      h.tools.tools = h.tools.tools.map((tool) =>
+        tool.name === fileFind[1]
+          ? {
+              ...tool,
+              inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
+                folder: scalar.optional(),
+                name: scalar,
+                cursor: scalar.uuidv4().optional(),
+              }),
+            }
+          : tool,
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.decisions).not.toContain(true);
+      const afterWindow = JSON.parse(h.wire[3]!).at(-1).content;
+      expect(afterWindow).not.toMatch(/no visible entries|sibling folders|desktop_observe/u);
+    }
+
+    // A returned-handle listing of the same folder supersedes matchingListing even without folderName.
+    const unnamedSame = { ...singleChart, folderName: undefined, entries: [] };
+    const superseded = await jointEvidence(
+      [[childList("Output")], [subfolder, ["private-other-view", preview[1], preview[2]]]],
+      [singleChart, unnamedSame, shot],
+    );
+    expect((await superseded.run()).at(-1)?.kind).toBe("completed");
+    expect(superseded.wire.at(-1)).not.toContain("soleFileNameMatchesVisibleTitle");
+  });
+
+  test("desktop never infers prior absence from searches, partial reads, inputs, changed windows, polling or host veto", async () => {
+    const empty = { ...singleChart, entries: [] };
+    const noWindows = { ...singleton, windows: [] };
+    const cursor = crypto.randomUUID();
+    const page: Proposal = ["private-page", fileList[1], JSON.stringify({ cursor })];
+
+    for (const [batches, results] of [
+      [
+        [[fileFind], [windowList({ app: "Draw" })]],
+        [{ ...empty }, noWindows],
+      ],
+      [
+        [[childList("Output")], [windowList({ app: "Draw" })]],
+        [{ ...empty, complete: false }, noWindows],
+      ],
+      [
+        [[childList("Output")], [windowList({ app: "Draw" })]],
+        [{ ...empty, truncated: true }, noWindows],
+      ],
+      [
+        [[childList("Output")], [windowList({ app: "Draw" })]],
+        [{ ...empty, omittedCount: 1 }, noWindows],
+      ],
+      [
+        [[childList("Output")], [page], [windowList({ app: "Draw" })]],
+        [{ ...singleChart, complete: false, truncated: true, cursor }, empty, noWindows],
+      ],
+      [
+        [[childList("Output")], [edit("save")], [windowList({ app: "Draw" })]],
+        [empty, typed("changed"), noWindows],
+      ],
+      [
+        [[childList("Output")], [allWindows], [allWindows], [windowList({ app: "Draw" })]],
+        [
+          empty,
+          singleton,
+          { ...singleton, windows: [{ ...soleTarget, title: "Updated" }] },
+          noWindows,
+        ],
+      ],
+    ] as [Proposal[][], unknown[]][]) {
+      const h = await blockedLookup(batches, results);
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      const last = JSON.parse(h.wire.at(-1)!).at(-1).content;
+      expect(last).not.toMatch(
+        /no visible entries|sibling folders|rules out a required source|desktop_observe/u,
+      );
+    }
+
+    // Owner polling and host veto stay open.
+    const polling = await blockedLookup(
+      [[childList("Output")], [windowList({ app: "Draw" })]],
+      [empty, noWindows],
+    );
+    const pollEvents = await subscribe(polling.operator);
+    await polling.operator.dispatch(
+      { ...prompt, text: "Keep checking until the file appears." },
+      { tools: polling.tools },
+    );
+    expect((await untilTerminal(pollEvents)).at(-1)?.kind).toBe("completed");
+    expect(JSON.parse(polling.wire[2]!).at(-1).content).not.toMatch(
+      /named child|sibling folders|no visible entries|rules out a required source|desktop_observe/u,
+    );
+
+    const veto = await blockedLookup(
+      [
+        [childList("Output"), windowList({ app: "Draw" })],
+        [childList("Output"), windowList({ app: "Draw" })],
+        [childList("Output"), windowList({ app: "Draw" })],
+      ],
+      [empty, noWindows, empty, noWindows, empty, noWindows],
+    );
+    veto.tools.desktop!.finishOnRepeat = () => false;
+    expect((await veto.run()).at(-1)?.kind).toBe("completed");
+    expect(veto.calls).toHaveLength(6);
+    expect(veto.fixture.requests.every((r) => r.tools > 0)).toBe(true);
+  });
+
   test("desktop blocked view withholds a stale regrouping after a skipped launch without counting it as attempted", async () => {
     const h = await blockedLookup(
       [
