@@ -5805,7 +5805,7 @@ describe("Fireworks foreground Brain", () => {
   };
   const metadata = {
     kind: "metadata",
-    entry: { ...fileEntry, sizeBytes: 23154, modifiedMs: 10874 },
+    entry: { ...fileEntry, sizeBytes: 23154, modifiedAt: "2026-12-16T19:03:37+01:00" },
   };
   const moved = {
     kind: "action",
@@ -10825,7 +10825,14 @@ describe("Fireworks foreground Brain", () => {
       },
       { input: "list_folder", captured: false, entryCount: 2, truncated: false, omittedCount: 3 },
       { input: "find_entries", captured: false, entryCount: 2, truncated: true, omittedCount: 2 },
-      { input: "entry_metadata", captured: false, entryType: "file", fileName: "Report.pdf" },
+      {
+        input: "entry_metadata",
+        captured: false,
+        entryType: "file",
+        fileName: "Report.pdf",
+        modifiedAt: "2026-12-16T19:03:37+01:00",
+        sizeBytes: 23154,
+      },
       {
         input: "rename_file",
         captured: false,
@@ -10838,7 +10845,7 @@ describe("Fireworks foreground Brain", () => {
       { input: "rename_file", proofKind: "file_renamed", fileName: "Edited.swift" },
       { input: "move_file", proofKind: "file_moved", fileName: "Report.pdf" },
     ]);
-    expect(match![1]).not.toMatch(/private-|23154|10874|handle|cursor|sourceAbsent/u);
+    expect(match![1]).not.toMatch(/private-|handle|cursor|sourceAbsent/u);
     await runOnce(operator, "after-files");
     expect(JSON.stringify([events, transcripts.commits, wire.at(-1)])).not.toMatch(
       /private-|Edited|Report\.pdf|priorSteps|file_moved|file_renamed/u,
@@ -10896,6 +10903,20 @@ describe("Fireworks foreground Brain", () => {
     return h;
   }
 
+  test("desktop keeps a file's date for the answer only beside a name it may show", async () => {
+    const hidden = { ...metadata, entry: { ...metadata.entry, name: "password.txt" } };
+    for (const [result, shown] of [
+      [metadata, true],
+      [hidden, false],
+    ] as const) {
+      const { wire, run } = await fileSetup([fileStat, fileList], [result, entries]);
+      expect((await run()).at(-1)?.kind).toBe("completed");
+      const history = JSON.parse(wire.at(-1)!).at(-1).content as string;
+      expect(history.includes('"modifiedAt":"2026-12-16T19:03:37+01:00"')).toBe(shown);
+      expect(history.includes('"sizeBytes":23154')).toBe(shown);
+    }
+  });
+
   test("desktop revealed file history keeps only safe metadata and refusal status", async () => {
     const h = await claimSetup(
       [fileClaim, fileClaim, fileClaim, fileClaim, fileClaim, list("last")],
@@ -10921,7 +10942,9 @@ describe("Fireworks foreground Brain", () => {
       { ...step, effect: "refused" },
       { ...step, effect: "skipped" },
     ]);
-    expect(prior[1]).not.toMatch(/private-|password|23154|10874|handle|verifiedInputs|image_url/u);
+    expect(prior[1]).not.toMatch(
+      /private-|password|23154|2026-12-16|handle|verifiedInputs|image_url/u,
+    );
     expect(h.leaked(events)).toBe(false);
   });
 

@@ -506,6 +506,9 @@ type FileStep = {
   folderName?: string;
   sourceFolderName?: string;
   entryType?: "file" | "folder";
+  /** What a metadata read of that file showed. Without it the owner's answer needs another read. */
+  modifiedAt?: string;
+  sizeBytes?: number;
   entryCount?: number;
   truncated?: boolean;
   complete?: boolean;
@@ -522,6 +525,11 @@ function listedChild({ arguments: args }: ToolCall, row: Record<string, unknown>
   const isRoot = !!root?.handle && row?.folder === root.handle && args.child === root.name;
   return isRoot ? undefined : args.child;
 }
+
+const fileTime = (value: unknown) =>
+  typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/u.test(value)
+    ? value
+    : undefined;
 
 function listedFolder(call: ToolCall, row: Record<string, unknown>) {
   const { name, arguments: args } = call;
@@ -675,8 +683,16 @@ function fileResult(
         input,
         entryType: entry.type,
         fileName: entry.type === "file" ? fileName(entry.name) : undefined,
+        // A revealed download was never asked about by its facts, so keep those out.
+        ...(entry.type === "file" &&
+          !claim && {
+            modifiedAt: fileTime(entry.modifiedAt),
+            sizeBytes: Number.isSafeInteger(entry.sizeBytes)
+              ? (entry.sizeBytes as number)
+              : undefined,
+          }),
       },
-      evidence: digest(["metadata", entry.type, entry.name, entry.sizeBytes, entry.modifiedMs]),
+      evidence: digest(["metadata", entry.type, entry.name, entry.sizeBytes, entry.modifiedAt]),
     };
   }
   const proofKind = move ? "file_moved" : "file_renamed";
@@ -2338,6 +2354,8 @@ class StepHistory {
         requestedFolders?: string[];
         checkedFileName?: string;
         fileName?: string;
+        modifiedAt?: string;
+        sizeBytes?: number;
         proofKind?: string;
         folderName?: string;
         sourceFolderName?: string;
@@ -2347,7 +2365,12 @@ class StepHistory {
     ) => {
       const clean = { ...step };
       const receipt = fileChange(clean.proofKind);
-      if (!fileLabel(clean.fileName, receipt)) delete clean.fileName;
+      if (!clean.fileName || !fileLabel(clean.fileName, receipt)) {
+        delete clean.fileName;
+        // A date with no name could be read as any file's.
+        delete clean.modifiedAt;
+        delete clean.sizeBytes;
+      }
       if (!fileLabel(clean.enteredSaveName)) delete clean.enteredSaveName;
       if (step.listedFiles) {
         // updateListings only associated unambiguous or requested names with

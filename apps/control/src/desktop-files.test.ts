@@ -13,6 +13,7 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -691,6 +692,18 @@ describe.skipIf(process.platform !== "darwin")("native Mac files", () => {
     } finally {
       native.close();
     }
+  });
+
+  test("a file's date is this Mac's local time, not an epoch to convert", async () => {
+    using f = fixture();
+    const changed = new Date("2026-03-04T05:06:07.890Z");
+    utimesSync(join(f.root, "alpha.txt"), changed, changed);
+    const entry = handle(entries(await f.invoke(list)), "alpha.txt");
+    const result = (await f.invoke(metadata, { entry })) as { entry: { modifiedAt: string } };
+    const { modifiedAt } = result.entry;
+    expect(modifiedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/u);
+    expect(new Date(modifiedAt).getTime()).toBe(changed.getTime() - 890);
+    expect(Number(modifiedAt.slice(11, 13))).toBe(changed.getHours());
   });
 
   test("discovery is bounded, nonrecursive and returns every ambiguous match without selecting one", async () => {

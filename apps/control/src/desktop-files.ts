@@ -104,7 +104,7 @@ export type DesktopFilesResult =
   | (KnownFolders & {
       kind: "metadata";
       root?: Entry;
-      entry: Entry & { sizeBytes?: number; modifiedMs: number };
+      entry: Entry & { sizeBytes?: number; modifiedAt: string };
     })
   | {
       kind: "action";
@@ -222,6 +222,15 @@ function fingerprint(entry: FileIdentity) {
   // document is no longer the same checked version.
   if (type === "file") hash.update(`\0${changed}:${modified}:${size}`);
   return hash.digest("hex");
+}
+
+/** A file time on this Mac's own clock, to the second, so nobody has to convert an epoch. */
+function localTime(nanoseconds: bigint) {
+  const date = new Date(Number(nanoseconds / 1_000_000n));
+  const offset = -date.getTimezoneOffset();
+  const clock = new Date(date.getTime() + offset * 60_000).toISOString().slice(0, 19);
+  const zone = new Date(Math.abs(offset) * 60_000).toISOString().slice(11, 16);
+  return `${clock}${offset < 0 ? "-" : "+"}${zone}`;
 }
 
 /** One host-selected, physical Finder directory per live Computer Use run. */
@@ -891,7 +900,7 @@ function service(
       kind: "metadata",
       entry: {
         ...target.entry,
-        modifiedMs: Number(file.modified / 1_000_000n),
+        modifiedAt: localTime(file.modified),
         sizeBytes: Number(file.size),
       },
       root: root.entry,
@@ -1063,7 +1072,7 @@ function service(
           kind: "metadata",
           entry: {
             ...target.entry,
-            modifiedMs: Number(info.modified / 1_000_000n),
+            modifiedAt: localTime(info.modified),
             ...(info.type === "file" && { sizeBytes: Number(info.size) }),
           },
         };
