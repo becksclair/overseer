@@ -1129,8 +1129,8 @@ function prove(
   if (call.name !== "desktop_set_value" && call.name !== "desktop_element") return;
 
   const previous = before.elements[call.args.element]!;
-  const element = after.elements[call.args.element];
-  if (!element || !sameElement(previous, element)) return;
+  const element = sameControl(previous, after);
+  if (!element) return;
   if (call.name === "desktop_set_value") {
     const value = valueOf(element);
     const wanted = call.args.value;
@@ -1138,7 +1138,7 @@ function prove(
     const number = wanted.trim() ? Number(wanted) : Number.NaN;
     const same = plain(value) === plain(wanted) || element.numeric_value?.current === number;
     if (!same) return;
-    const named = namesFile(call, call.args.element, before, after);
+    const named = namesFile(call, element.element_index, before, after, previous);
     return { kind: "value", observed: clip(value), ...(named && { fileNameField: true }) };
   }
   if (call.args.operation === "select_text") {
@@ -1170,13 +1170,14 @@ function namesFile(
   index: number,
   before: Observed["shot"],
   after: Observed["shot"],
+  previous = before.elements[index]!,
 ) {
   const typed = call.name === "desktop_type_text";
   const wanted = typed ? call.args.text : call.args.value;
   const field = after.elements[index]!;
   if (!wanted || /\p{Cc}/u.test(wanted) || valueOf(field) !== wanted) return false;
 
-  const [was, now] = [before, after].map((shot) => saveSheetOf(shot.elements[index]!, shot));
+  const [was, now] = [saveSheetOf(previous, before), saveSheetOf(field, after)];
   if (!was || !now || was.element_index !== now.element_index || !sameElement(was, now))
     return false;
   // A value is set on a chosen element. Typing goes wherever the focus is.
@@ -1592,6 +1593,15 @@ function sameElement(a: SkyElement, b: SkyElement) {
   // Some controls take their label from their value.
   const named = a.name === b.name || a.name === valueOf(a);
   return a.role === b.role && named && a.bounds?.x === b.bounds?.x && a.bounds?.y === b.bounds?.y;
+}
+
+/** The same control after a readback. A list that loads above it moves its id, never its place. */
+function sameControl(previous: SkyElement, after: Observed["shot"]) {
+  const element = after.elements[previous.element_index];
+  if (element && sameElement(previous, element)) return element;
+  if (!previous.bounds) return;
+  const [moved, another] = after.elements.filter((other) => sameElement(previous, other));
+  return another ? undefined : moved;
 }
 
 const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");

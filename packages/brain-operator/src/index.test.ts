@@ -5955,6 +5955,22 @@ describe("Fireworks foreground Brain", () => {
     },
   );
 
+  test("desktop a file move refused for good is not retried between unchanged listings", async () => {
+    const move = '{"source":"private-source","folder":"private-root"}';
+    const no = { kind: "refused", code: "FileUnavailable", reason: "private-message" };
+    const turns = 12;
+    const h = await lookupSetup(
+      Array.from({ length: turns }, (_, i): Proposal[] =>
+        i % 2
+          ? [["move-" + i, "desktop_move_file", move]]
+          : [["list-" + i, fileList[1], fileList[2]]],
+      ),
+      Array.from({ length: turns }, (_, i) => (i % 2 ? no : complete)),
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls.filter((id) => id.startsWith("move-")).length).toBeLessThan(4);
+  });
+
   test("desktop history keeps the named subfolder after its listing leaves the context", async () => {
     const root = { handle: "private-root", name: "Studio Room", type: "folder" };
     const top = {

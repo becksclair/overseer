@@ -1304,7 +1304,9 @@ class LookupHistory {
         !frame.image &&
         row.observation === undefined &&
         row.activeWindow === undefined &&
-        !actionKeys(frame.original).length
+        // A refused file change left the disk alone, so asking again with the
+        // same file and the same facts is a repeat, like any refused lookup.
+        (!actionKeys(frame.original).length || fileOperation(frame.original.name))
       )
         result = digest(["refused", row.code, row.windows, row.windowsOmitted]);
       // Pixels alone cannot earn a repair, but new canvas content must

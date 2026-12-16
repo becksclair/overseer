@@ -2025,6 +2025,50 @@ describe("the name field of a native save sheet", () => {
     expect((await set()).proof?.fileNameField).toBeUndefined();
   });
 
+  /** A row that loads above a part moves every later control down by one. */
+  function shift(above: string) {
+    const at = parts[above]!.element_index as number;
+    const later = service.elements.slice(at);
+    for (const part of service.elements)
+      if (part.parent_index != null && part.parent_index >= at) part.parent_index += 1;
+    for (const part of later) part.element_index += 1;
+    const row = element(at, "text", "Drawings", {
+      parent_index: parts.sheet!.element_index,
+      ...boxAt(545, 470, 60, 18),
+    });
+    service.elements.splice(at, 0, row);
+  }
+
+  test("a set name keeps its receipt when a row loads above the field", async () => {
+    identified();
+    const act = service.act;
+    service.act = (...action) => {
+      shift("label");
+      return act(...action);
+    };
+    const { effect, proof } = await set();
+    expect(effect).toBe("verified");
+    expect(proof).toEqual({ kind: "value", observed: name, fileNameField: true });
+  });
+
+  test("a shifted field has no receipt when two controls could be it, or none", async () => {
+    identified();
+    const act = service.act;
+    service.act = (...action) => {
+      shift("label");
+      add("twin", "sheet", "text", parts.field!.name, { ...parts.field!, value: action[0].value });
+      return act(...action);
+    };
+    expect((await set()).proof).toBeUndefined();
+    identified();
+    service.act = (...action) => {
+      shift("label");
+      Object.assign(parts.field!, boxAt(634, 360, 232, 26));
+      return act(...action);
+    };
+    expect((await set()).proof).toBeUndefined();
+  });
+
   test("an empty name can be filled while Save is still disabled", async () => {
     compact();
     parts.field!.value = "";
