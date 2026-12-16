@@ -5880,6 +5880,46 @@ describe("Fireworks foreground Brain", () => {
   const complete = { ...entries, complete: true };
   const denial = { kind: "refused", code: "PermissionRequired", reason: "private-message" };
 
+  test.each([
+    ["Open Report.pdf from Drawings.", "Report.pdf", true],
+    ["Open ‘Report.pdf’.", "Report.pdf", true],
+    ["What is in this folder?", "Report.pdf", false],
+    ["Open MyReport.pdf.", "Report.pdf", false],
+    ["Open Report.pdf.txt.", "Report.pdf", false],
+    ["Open private-token.pdf.", "private-token.pdf", false],
+  ] as const)(
+    "desktop report after a refused view retains only the checked name from the current request %s",
+    async (text, name, expected) => {
+      const listing = {
+        ...complete,
+        folderName: "Drawings",
+        entries: [
+          { ...fileEntry, name },
+          { ...fileEntry, handle: "private-other", name: "Unrelated.pdf" },
+        ],
+      };
+      const h = await lookupSetup(
+        [[fileList], [preview], [folderCheck], [preview], [fileList]],
+        [listing, denial, listing, denial, listing],
+      );
+      h.tools.desktop!.references = ["I checked Report.pdf earlier."];
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+      const history = JSON.parse(h.wire.at(-1)!)
+        .map((message: { content: unknown }) => message.content)
+        .find((body: unknown) => typeof body === "string" && body.includes('"priorSteps"'))
+        .split('"priorSteps"')
+        .at(-1);
+      expect(history).toContain('"folderName":"Drawings"');
+      expect(history.includes('"requestedFiles":["' + name + '"]')).toBe(expected);
+      expect(history).not.toContain("private-source");
+      expect(history).not.toContain("Unrelated.pdf");
+      expect(history).not.toContain("file_moved");
+    },
+  );
+
   test("desktop recurrence ends alternating blocked file checks with a single scoped report", async () => {
     const h = await lookupSetup(
       [[fileList], [preview], [fileStat], [folderCheck], [preview], [fileStat], [fileList]],

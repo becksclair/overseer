@@ -366,6 +366,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
 }
 
 type FileStep = {
+  requestedFiles?: string[];
   input: string;
   effect?: "verified" | "refused" | "skipped" | "unknown";
   proofKind?: "file_moved" | "file_renamed";
@@ -388,6 +389,7 @@ function fileResult(
   { original, data, image }: Frame,
   ids: Set<string>,
   edits: Set<string>,
+  request?: string,
 ): { step: FileStep; evidence?: string } | undefined {
   const { name, arguments: args } = original;
   const input = name.slice("desktop_".length);
@@ -421,8 +423,18 @@ function fileResult(
     )
       return unknown;
     const missing = omittedCount ?? omitted;
+    // When the next check loses the raw listing (e.g. a refused view), keep
+    // the evidence for files the owner explicitly named. Never copy a directory
+    // inventory, a tool's search term, a path or a handle into history.
+    const requestedFiles = request
+      ? entries.flatMap((entry) => {
+          const label = entry.type === "file" && fileName(entry.name);
+          return label && namesFile(request, label) ? [label] : [];
+        })
+      : [];
     const step: FileStep = {
       input,
+      requestedFiles: requestedFiles.length ? requestedFiles : undefined,
       entryCount: entries.length,
       folderName: displayName(row.folderName, ids, edits),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
@@ -723,11 +735,27 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
 }
 
 // Only the first block is the current owner's request. Device context, earlier
-// corrections and untrusted tool output cannot turn a lookup into a polling task.
-function requestedPolling(ctx: TranscriptContext) {
+// corrections and untrusted tool output cannot name a target or request polling.
+function currentRequest(ctx: TranscriptContext) {
   const content = ctx.messages.findLast((message) => message.role === "user")?.content;
-  const text =
-    typeof content === "string" ? content : content?.find((part) => part.type === "text")?.text;
+  return typeof content === "string"
+    ? content
+    : content?.find((part) => part.type === "text")?.text;
+}
+
+function namesFile(request: string, label: string) {
+  // Match a whole literal label, including its extension, with sentence
+  // punctuation allowed after it. Report.pdf is not MyReport.pdf or Report.pdf.txt.
+  for (let i = request.indexOf(label); i >= 0; i = request.indexOf(label, i + 1)) {
+    if (/[\p{L}\p{M}\p{N}_.-]$/u.test(request.slice(0, i))) continue;
+    if (!/^(?:[\p{L}\p{M}\p{N}_-]|\.[\p{L}\p{N}])/u.test(request.slice(i + label.length)))
+      return true;
+  }
+  return false;
+}
+
+function requestedPolling(ctx: TranscriptContext) {
+  const text = currentRequest(ctx);
   return (
     !text ||
     /\b(?:poll(?:ing)?|monitor|until|repeatedly|keep (?:on )?(?:checking|looking|watching|trying)|watch for|every (?:\w+ )?(?:seconds?|minutes?)|\w+ times)\b/iu.test(
@@ -1086,6 +1114,7 @@ class StepHistory {
     const scrub = <
       T extends Readback & {
         control?: string;
+        requestedFiles?: string[];
         fileName?: string;
         folderName?: string;
         sourceFolderName?: string;
@@ -1095,6 +1124,10 @@ class StepHistory {
     ) => {
       const clean = { ...step };
       if (!allowed(clean.fileName)) delete clean.fileName;
+      if (step.requestedFiles) {
+        const names = step.requestedFiles.filter(allowed);
+        clean.requestedFiles = names.length ? names : undefined;
+      }
       if (!allowed(clean.folderName)) delete clean.folderName;
       if (!allowed(clean.sourceFolderName)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
@@ -1465,10 +1498,10 @@ export class ObservationRun {
 
   // Judge a delivered batch once, before its first reply. Its own correction sees the same
   // frames again and must not earn another.
-  #creditProgress(frames: Frame[]) {
+  #creditProgress(frames: Frame[], request?: string) {
     let blocked = false;
     for (const frame of frames) {
-      const file = fileResult(frame, this.#ids, this.#edits);
+      const file = fileResult(frame, this.#ids, this.#edits, request);
       if (file) {
         frame.fileStep = { ...file.step, captured: false };
         if (
@@ -1724,7 +1757,7 @@ export class ObservationRun {
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
       if (desktop && !correction) {
-        this.#creditProgress(frames);
+        this.#creditProgress(frames, currentRequest(ctx));
         if (
           !frames.length &&
           desktop.finishOnRepeat &&
