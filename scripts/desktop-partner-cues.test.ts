@@ -516,21 +516,33 @@ describe("interrupting work on the Mac", () => {
     expect(often).toEqual(["move", "pending-move"]);
   });
 
-  test("Stop's task asks for two real checks first, and is whole only at its end", () => {
-    const { text } = play(verbatim).line("pending-move");
-    expect(text).toContain("check when pending-drop.txt in Inbox was last changed");
-    expect(text).toEndWith("If not, move it to Archive.");
+  test.each([
+    ["move", "launch-brief.txt"],
+    ["pending-move", "pending-drop.txt"],
+  ])("%s asks for two real checks first, and is whole only at its end", (label, file) => {
+    const { text } = play(verbatim).line(label);
+    expect(text).toContain(`check when ${file} in Inbox was last changed`);
+    expect(text).toContain("whether Archive already has a file with that name");
+    expect(text).toMatch(/ If not, (?:please )?move it to Archive\.$/u);
     const half = text.slice(0, text.indexOf(" If not"));
     const call = play((prompt) =>
-      prompt.label === "pending-move"
+      prompt.label === label
         ? [
             { afterMs: 1_000, text: half },
             { afterMs: 3_000, text: text.slice(half.length) },
           ]
         : verbatim(prompt),
     );
-    const line = call.line("pending-move");
+    const line = call.line(label);
+    expect(line).toMatchObject({ complete: true, attempt: 1 });
     expect(line.spokenAtMs! - line.promptedAtMs[0]!).toBe(3_000);
+  });
+
+  test("the correction names the file and the right folder by itself", () => {
+    // It has to stand alone: the request it replaces may never have got as far as the move.
+    expect(play(verbatim).line("move.correction").text).toBe(
+      "Sorry, Kate, I got that wrong. In the Workshop-Eval folder, please move launch-brief.txt from Inbox to Ready, not to Archive, and leave everything else there alone.",
+    );
   });
 
   test("work that never starts is not waited for forever, nor claimed as interrupted", () => {

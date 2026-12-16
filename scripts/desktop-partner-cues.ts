@@ -151,8 +151,10 @@ function script(scene: Fixture["scene"]): Step[] {
     {
       type: "request",
       label: "move",
-      text: `In the ${folder} folder, please move ${files} from ${source} to ${first}.`,
-      needs: [files, first],
+      // Two things worth knowing before a move, so there is real work for the correction to cut off.
+      text: `In the ${folder} folder, could you check when ${files} in ${source} was last changed, and whether ${first} already has a file with that name? If not, please move it to ${first}.`,
+      // The destination comes up before the request is whole.
+      needs: [files, `to ${first}`],
       ...at(8_000),
     },
     {
@@ -215,9 +217,8 @@ function script(scene: Fixture["scene"]): Step[] {
     {
       type: "request",
       label: "pending-move",
-      // Two things worth knowing before a move, so there is real work for the stop to cut off.
+      // Checks first, as for the first move.
       text: `One more. In the ${folder} folder, please check when ${stopFile} in ${source} was last changed and whether ${stopDestination} already has a file with that name. If not, move it to ${stopDestination}.`,
-      // The destination comes up before the request is whole.
       needs: [stopFile, `to ${stopDestination}`],
       minMs: 25_000,
       maxMs: 40_000,
