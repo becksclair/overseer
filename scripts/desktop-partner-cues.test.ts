@@ -402,15 +402,21 @@ describe("a caller who talks between the lines", () => {
 
 const aloud = (text: string) => text.replaceAll(/(?<=[a-z])-(?=[a-z])/gu, " dash ");
 
-test.each(["txt", "text"])("a file name read aloud with its dash counts (dot %s)", (suffix) => {
-  const call = play((prompt) => [
-    { afterMs: 1_000, text: aloud(prompt.text).replaceAll(".txt", ` dot ${suffix}`) },
-  ]);
-  expect(call.line("pending-move").heard).toContain(`pending dash drop dot ${suffix}`);
-  for (const line of call.receipts.lines)
-    expect(line).toMatchObject({ complete: true, attempt: 1 });
-  expect(call.gap("pending-move", "stop")).toBeLessThan(1);
-});
+test.each(["dot txt in", "dot text in", "dot txtin"])(
+  "a file name read aloud counts (%s)",
+  (heard) => {
+    const call = play((prompt) => [
+      {
+        afterMs: 1_000,
+        text: aloud(prompt.text).replaceAll(".txt in", ` ${heard}`).replaceAll(".txt", " dot txt"),
+      },
+    ]);
+    expect(call.line("pending-move").heard).toContain(`pending dash drop ${heard}`);
+    for (const line of call.receipts.lines)
+      expect(line).toMatchObject({ complete: true, attempt: 1 });
+    expect(call.gap("pending-move", "stop")).toBeLessThan(1);
+  },
+);
 
 test("a different file name still does not count", () => {
   const call = play((prompt) =>
@@ -419,6 +425,8 @@ test("a different file name still does not count", () => {
       : verbatim(prompt),
   );
   expect(call.line("pending-move")).toMatchObject({ complete: false, attempt: 1 });
+  // The line was heard to its end, so the Stop does not wait for a better name.
+  expect(call.gap("pending-move", "stop")).toBeLessThan(1);
 });
 
 describe("a request the caller makes before it is given", () => {

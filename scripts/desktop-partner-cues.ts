@@ -99,12 +99,15 @@ const UNSTARTED_MS = 20_000;
 /** The scene asks the caller to say this, and only once Kate says the whole job is finished. */
 const DONE = "great that s done";
 
-/** Transcripts may write a file name as it is spelled or as it is said ("my dash brief dot text"). */
+/**
+ * Transcripts may write a file name as it is spelled or as it is said ("my dash brief dot text"),
+ * and may run its suffix into the next word ("dot txtin Inbox").
+ */
 const words = (text: string) =>
   text
     .toLowerCase()
     .replaceAll(/[^\p{L}\p{N}]+/gu, " ")
-    .replaceAll(/\bdot text\b/gu, "txt")
+    .replaceAll(/\b(?:dot text\b|txt(?=in\b))/gu, "txt ")
     .replaceAll(/\b(?:dot|dash|hyphen) /gu, "")
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
@@ -373,8 +376,13 @@ export function partnerCues(scene: Fixture["scene"]) {
     line.heard += text;
     line.firstWordAtMs ??= atMs;
     if (line.type === "status") hearAside(atMs);
-    if (line.spokenAtMs === null && steps[next - 1]!.needs.every((need) => has(line.heard, need)))
-      spoken(line, atMs, true);
+    if (line.spokenAtMs !== null) return;
+    const complete = steps[next - 1]!.needs.every((need) => has(line.heard, need));
+    // A garbled name does not count, but the line is over once its last sentence is. Waiting
+    // longer for the name would miss the work that the next line is there to interrupt.
+    const over =
+      line.type === "request" && has(line.heard, line.text.split(/(?<=[.?!])\s+/u).at(-1)!);
+    if (complete || over) spoken(line, atMs, complete);
   };
 
   const spoken = (line: PartnerLineReceipt, atMs: number, complete: boolean) => {
