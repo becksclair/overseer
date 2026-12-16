@@ -424,6 +424,7 @@ async function startDaemon(
         | "handleVisualQuestion"
         | "desktopMode"
         | "desktopSpeech"
+        | "allowDesktopPhrase"
         | "handleDesktopRequest"
         | "hasDesktopSnapshotCapability"
         | "activeTaskInstruction"
@@ -457,6 +458,11 @@ async function startDaemon(
     onDesktopSpeech: (edge) => voice?.desktopSpeech(edge),
     onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
     onDesktopRequest: (question) => voice?.handleDesktopRequest(question),
+    // Off unless OVERSEER_DESKTOP_PHRASES=1: runs a few exact spoken commands without the Brain.
+    allowDesktopPhrase:
+      process.env.OVERSEER_DESKTOP_PHRASES === "1"
+        ? (request) => voice?.allowDesktopPhrase(request) ?? false
+        : undefined,
     async onVisualQuestion(question) {
       if (!voice) return;
       await voice.handleVisualQuestion(question);

@@ -5,9 +5,10 @@ import {
   OPENAI_LIVE_DESKTOP_RULES,
   SPOKEN_FAREWELL_RULE,
 } from "@overseer/personas";
-import { DesktopAccess, type DesktopRun } from "./desktop-access.ts";
+import { DesktopAccess, type DesktopOwner, type DesktopRun } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
+import { createDesktopPhrases } from "./desktop-phrases.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
@@ -21,6 +22,7 @@ import type {
   ReplyJudge,
   DesktopHostLabel,
   DesktopHostScope,
+  DesktopPhrase,
   VisualQuestion,
   WaitingTask,
 } from "@overseer/provider-openai";
@@ -46,6 +48,7 @@ import type {
   OperatorQuestion,
   OperatorResult,
   OperatorTarget,
+  OperatorToolBinding,
 } from "@overseer/operator-contract";
 import {
   operatorTargetSchema,
@@ -2011,6 +2014,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         trigger: DaemonToolTrigger;
         lookup?: DesktopLookup;
         isCurrent?: () => boolean;
+        /** Takes the task without the operator. False only when nothing was sent. */
+        local?: (task: ActiveTask, binding: OperatorToolBinding) => Promise<boolean>;
       };
     } = {},
   ) => {
@@ -2067,6 +2072,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
       claimed.learningOwner = owner;
+    }
+    if (!result && foregroundTools?.local && foregroundTools.lookup?.kind === "desktop") {
+      const { scope, local, isCurrent, lookup: desktop } = foregroundTools;
+      // The operator's own checks for this lookup, without its acceptance of the prompt.
+      const current = () =>
+        !closing &&
+        slot.task === claimed &&
+        !claimed.cancelledBy &&
+        service.ownsDesktopBrain(scope, true) &&
+        (isCurrent?.() ?? true);
+      const binding = current() && desktop.bind(Promise.resolve(true), current);
+      if ((binding && (await local(claimed, binding))) || !isActive(claimed)) return;
     }
     if (!result) {
       // Resolving the operator sends nothing, so its failure fails the task outright.
@@ -2983,6 +3000,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   let spokenDesktop: SpokenDesktop | undefined;
   let waitForDesktopStop: Promise<void> | undefined;
+  const phrases = createDesktopPhrases();
+  /** A withdrawn phrase ends its task at once, while its last input can still be returning. */
+  let phraseSettled: Promise<unknown> | undefined;
   const desktopAccess = options.desktop
     ? new DesktopAccess({
         preview: options.desktop.preview,
@@ -3073,6 +3093,57 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     desktopAccess.speech(owner, e.phase, e.turnId);
   }
 
+  function allowDesktopPhrase(request: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    phrase: DesktopPhrase;
+  }) {
+    const owner = desktopOwner(request.voiceSessionId, request.providerSessionId);
+    return (
+      !!owner &&
+      desktopAccess?.mode(owner) === "on" &&
+      slot.free &&
+      !spokenDesktop &&
+      phrases.allows(owner, request.phrase, options.desktop?.preview.latest())
+    );
+  }
+
+  /** Runs a phrase as this task with the Brain's own desktop tools. False when nothing was sent. */
+  async function runPhrase(
+    task: ActiveTask,
+    phrase: DesktopPhrase,
+    owner: DesktopOwner,
+    run: DesktopRun,
+    binding: OperatorToolBinding,
+  ) {
+    // After a failed call it is unknown what reached the Mac, so it ends here as unconfirmed.
+    const running = phrases.run(phrase, owner, binding, run.signal).catch(() => {
+      desktopTelemetry({ kind: "failure", id: run.id, status: "failed" });
+      return { answer: undefined };
+    });
+    phraseSettled = running;
+    const outcome = await running;
+    if (closing || slot.task !== task) return true;
+    if (task.cancelledBy) {
+      cancelActive(task, task.cancelledBy);
+      return true;
+    }
+    if (!outcome) {
+      desktopTelemetry({ kind: "route", operation: "action" });
+      return false;
+    }
+    const base = {
+      eventId: `phrase:${task.commandId}`,
+      source: "operator" as const,
+      ingestionPolicy: "exclude" as const,
+    };
+    if (outcome.answer) {
+      task.replyText = outcome.answer;
+      completeTask(task, base);
+    } else failTask(task, base, "I couldn't confirm the result on your Mac.");
+    return true;
+  }
+
   async function spokenDesktopRequest(q: VisualQuestion, readOnly: boolean) {
     const { voiceSessionId: sessionId, providerSessionId, turnId, desktopMode: mode } = q;
     const owner = desktopOwner(sessionId, providerSessionId);
@@ -3144,11 +3215,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     desktopTelemetry({ kind: "request", id, status: "start" });
+    const { phrase } = q;
+    if (!phrase) phrases.forget();
     const callCurrent = () => run.current() && desktopOwner(sessionId, providerSessionId) === owner;
     const answer = (summary: string, partial = false, silent = false) =>
       callCurrent() && deliver(summary, partial, silent);
     try {
       if (waitForDesktopStop) await waitForDesktopStop;
+      if (phraseSettled) await phraseSettled;
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -3162,7 +3236,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       // Resolve the folder before the first tool call. Neither a voice read nor
       // navigation by the model can acquire additional file authority.
-      const files = !readOnly && slot.free ? await options.desktop?.files?.(run) : undefined;
+      const openFiles = async () => options.desktop?.files?.(run);
+      // A phrase needs no files, so they are opened only if the Brain takes it over.
+      let files = !readOnly && !phrase && slot.free ? await openFiles() : undefined;
       if (!callCurrent() || !(await run.ready())) {
         run.finish();
         return;
@@ -3245,6 +3321,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               });
             },
           },
+          ...(phrase && {
+            local: async (task, binding) => {
+              const done = await runPhrase(task, phrase, owner, run, binding);
+              if (!done && callCurrent()) files = await openFiles();
+              return done;
+            },
+          }),
         },
       });
     } catch {
@@ -5624,6 +5707,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     desktopMode,
     desktopSpeech,
+    allowDesktopPhrase,
     handleDesktopRequest: (question: VisualQuestion) => spokenDesktopRequest(question, false),
     /** A local Mac request stays with the foreground operator. Phone snapshots stay phone-scoped. */
     async handleVisualQuestion(question: VisualQuestion): Promise<void> {

@@ -30,6 +30,8 @@ import {
   type WaitingTask,
 } from "./intent.ts";
 
+import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
+export type { DesktopPhrase } from "./desktop-phrases.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
   isOfferBackchannel,
@@ -183,6 +185,7 @@ type DesktopMode = "read" | "on";
 export type DesktopRouteReason =
   | "read"
   | "action"
+  | "instant"
   | "conversation"
   | "status"
   | "stop"
@@ -210,6 +213,8 @@ export type VisualQuestion = {
   desktopReferences?: readonly string[];
   /** Previous host receipt for an explicit correction. No file identity or authority. */
   desktopPriorChange?: { moves: number; renames: number };
+  /** The whole request, when the host agreed to run it without the Brain. */
+  phrase?: DesktopPhrase;
   /** Desktop actions only. Called synchronously before each step starts, even if it then fails. */
   onDesktopStep?: (step: DesktopStep) => void;
   androidScreen?: AndroidScreenOffer;
@@ -264,6 +269,8 @@ export type LiveGatewayOptions = {
   /** Private diagnostic classification only. No session identifiers or content. */
   onDesktopRoute?: (reason: DesktopRouteReason) => void;
   onDesktopRequest?: (request: VisualQuestion) => void | Promise<void>;
+  /** Whether the host can run this phrase itself now. Left out, every request is judged. */
+  allowDesktopPhrase?: (request: SessionIds & { phrase: DesktopPhrase }) => boolean;
   /** Per-session check for whether voice-triggered screen capture is available on this call. */
   canInspectScreen?: (voiceSessionId: string) => boolean;
   snapshotConnectionEpoch?: (voiceSessionId: string) => number | undefined;
@@ -367,6 +374,7 @@ type DialogueTurn = {
   /** True while an unclassified user turn is provisionally excluded on a screen-capable call. */
   provisionalVisual?: boolean;
   desktopSpeech?: DesktopSpeech;
+  desktopPhrase?: DesktopPhrase;
   startMs?: number;
   endMs?: number;
   screenConnectionEpoch?: number;
@@ -2246,6 +2254,13 @@ export class OpenAiLiveGateway {
       // Work that is still starting counts as running once its start returns.
       await call.starting;
       if (superseded()) return;
+      // Claiming the turn here retires every other handoff for these words, early or late.
+      const phrase = this.instantPhrase(call, request.turn);
+      if (phrase) {
+        request.turn.desktopPhrase = phrase;
+        this.routeScreenIntent(call, request.turn, "desktop", delegationId, folded);
+        return;
+      }
       const inspection = this.inspection(call, request.turn, dialogue);
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
       if (activeTask !== undefined) {
@@ -2381,6 +2396,29 @@ export class OpenAiLiveGateway {
       // (for example a listening sound after a finished desktop request).
       call.ordinary?.routed(request.turn.startMs, false);
     }
+  }
+
+  /** A finished request the host can run itself. Anything already open keeps its own path. */
+  private instantPhrase(call: ActiveCall, turn: DialogueTurn): DesktopPhrase | undefined {
+    const { allowDesktopPhrase, onDesktopRequest, activeTask, waitingTask } = this.opts;
+    const speech = turn.desktopSpeech;
+    if (
+      !allowDesktopPhrase ||
+      !onDesktopRequest ||
+      speech?.mode !== "on" ||
+      speech !== call.desktopSpeech ||
+      !this.currentDesktopOwner(call, speech) ||
+      call.desktopWork ||
+      activeTask?.(call.voiceSessionId) !== undefined ||
+      waitingTask?.(call.voiceSessionId)
+    )
+      return;
+    const phrase = desktopPhrase(turn.text, call.assistantName);
+    if (!phrase) return;
+    const previous = call.dialogue.findLast((entry) => entry.role === "user" && entry !== turn);
+    if (phrase.kind === "again" && !previous?.desktopPhrase) return;
+    const { voiceSessionId, providerSessionId } = call;
+    if (allowDesktopPhrase({ voiceSessionId, providerSessionId, phrase })) return phrase;
   }
 
   /** Start work (or tool-free visual inspection) for a turn the voice model did not delegate. */
@@ -2835,6 +2873,7 @@ export class OpenAiLiveGateway {
           question: turn.text,
           trigger: route === "desktop" ? "voice" : route,
           ...(desktopMode ? { desktopMode } : {}),
+          ...(turn.desktopPhrase && { phrase: turn.desktopPhrase }),
           ...(state.references ? { desktopReferences: state.references } : {}),
           ...(state.references &&
             call.desktopRequest?.priorChange && {
@@ -2863,7 +2902,8 @@ export class OpenAiLiveGateway {
           this.currentDesktopOwner(call, state)
         )
           this.append(call, "thinking", undefined, DESKTOP_PENDING);
-        if (desktopMode) this.desktopRoute(route === "desktop" ? "action" : "read");
+        const action = turn.desktopPhrase ? "instant" : "action";
+        if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read");
         return result;
       })
       .catch((error) => {
