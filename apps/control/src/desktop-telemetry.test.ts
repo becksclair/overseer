@@ -32,6 +32,12 @@ function withProfile(run: (path: string) => void) {
   }
 }
 
+test("the trace distinguishes historical listing reuse from a fresh read without disclosing names", () => {
+  const prior: DesktopEvent = { kind: "capture", operation: "list_folder", status: "historical" };
+  expect(projectDesktopEvent({ ...prior, folderName: "private" } as DesktopEvent)).toEqual(prior);
+  expect(projectDesktopEvent(prior, true)).toEqual(prior);
+});
+
 test("synthetic trace is opt-in, private and built from a closed vocabulary", () => {
   withProfile((path) => {
     const event = {

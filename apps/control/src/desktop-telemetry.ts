@@ -36,6 +36,7 @@ const kinds = [
 const statuses = [
   "start",
   "ok",
+  "historical",
   "failed",
   "cancelled",
   "verified",

@@ -188,8 +188,6 @@ test("an incidental folder check reuses only historical facts, never a tool argu
   });
   const folder: [string, object] = [list, { child: "Output" }];
   const ui: [string, object] = [windows, {}];
-  await p.batch([list, { child: "Output", allowPriorListing: true }], ui);
-  expect(invoked).toEqual([list]);
   p.hooks.allowPriorListing = true;
   const [history, sibling] = await p.batch(folder, ui);
   expect(sibling).toMatchObject({ kind: "windows" });
@@ -197,10 +195,15 @@ test("an incidental folder check reuses only historical facts, never a tool argu
   expect(JSON.stringify(history)).not.toMatch(
     /Output|"entries"|"handle"|repeatedPage|reportScope/iu,
   );
-  expect(p.events).toEqual([windows, windows]);
+  expect(history).toMatchObject({ note: expect.stringContaining("desktop_list_folder alone") });
+  expect(p.events).toEqual([windows]);
   expect(p.receipts).toEqual([]);
+  p.hooks.allowPriorListing = undefined;
+  await p.batch([list, { child: "Output", allowPriorListing: true }], ui);
+  expect(invoked).toEqual(["reuse", list]);
+  p.hooks.allowPriorListing = true;
   await p.batch(folder);
-  expect(invoked).toEqual([list, "reuse", list]);
+  expect(invoked).toEqual(["reuse", list, list]);
   p.next.push({
     kind: "action",
     action: "desktop_click",
@@ -209,7 +212,7 @@ test("an incidental folder check reuses only historical facts, never a tool argu
     filePanelSubmitted: "save",
   });
   await p.batch(["desktop_click", { observation: "before", element: 1 }], folder);
-  expect(invoked).toEqual([list, "reuse", list, list]);
+  expect(invoked).toEqual(["reuse", list, list, list]);
 });
 
 test.skipIf(process.platform !== "darwin")(
@@ -268,8 +271,10 @@ test.skipIf(process.platform !== "darwin")(
     const [bad, other] = await p.batch(mistaken, ui());
     expect(bad).toMatchObject({ kind: "refused", code: "StaleEntry" });
     expect(other).toMatchObject({ kind: "windows" });
+    // A prior result cannot clear a failed lookup. Get a fresh page for
+    // recovery before resuming historical reuse.
     const [byId] = await p.batch([list, { folder: handle }], ui());
-    expect(byId).toMatchObject(prior);
+    expect(byId).toMatchObject(fresh);
     expect(p.events).toEqual([windows, windows, "desktop_set_value", windows, windows, windows]);
     // A real external change invalidates that child. Another checked folder
     // can still be reused alongside the changed result and the UI.
@@ -278,6 +283,18 @@ test.skipIf(process.platform !== "darwin")(
     const [updated, same] = await p.batch([list, { child: "Archive" }], drawings, ui());
     expect(updated).toMatchObject({ ...fresh, entries: [{ name: "external.txt" }] });
     expect(same).toMatchObject(prior);
+    p.next.push({ kind: "action", action: "desktop_draw", completed: true, effect: "changed" });
+    await p.batch([
+      "desktop_draw",
+      {
+        observation: "before",
+        points: [
+          [1, 2],
+          [3, 4],
+        ],
+      },
+    ]);
+    expect((await p.batch(drawings, ui()))[0]).toMatchObject(fresh);
     for (const ext of ["excalidraw", "png"]) {
       await p.batch(change("desktop_click", true));
       // The write may still be pending. Verify that even the unchanged
@@ -297,6 +314,30 @@ test.skipIf(process.platform !== "darwin")(
       "output.png",
     ]);
     expect(p.receipts).toEqual([]);
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "an earlier refusal requires a fresh mixed read before reporting verified work",
+  async () => {
+    const { files } = directory();
+    const p = fixture("on", files);
+    const folder: [string, object] = [list, { child: "Control" }];
+    const ui: [string, object] = [windows, {}];
+    const [root] = await p.batch([list, {}]);
+    const [inbox] = await p.batch([list, { child: "Inbox" }]);
+    await p.batch([move, { source: entry(inbox, "sample.txt"), folder: entry(root, "Ready") }]);
+    await p.batch(folder);
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    p.hooks.allowPriorListing = true;
+    expect((await p.batch([list, { child: "Unknown" }], ui))[0]).toMatchObject({ kind: "refused" });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(false);
+    const [checked] = await p.batch(folder, ui);
+    expect(checked).toMatchObject({ kind: "entries", complete: true });
+    expect(p.binding.desktop!.canReport!("effect")).toBe(true);
+    const [previous] = await p.batch(folder, ui);
+    expect(previous).toMatchObject({ kind: "prior_listing" });
+    expect(p.receipts).toEqual(["file_moved"]);
   },
 );
 

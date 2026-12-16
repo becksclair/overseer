@@ -957,7 +957,7 @@ function requestedPolling(ctx: TranscriptContext) {
   const text = currentRequest(ctx);
   return (
     !text ||
-    /\b(?:poll(?:ing)?|monitor|until|repeatedly|keep (?:on )?(?:checking|looking|watching|trying)|watch for|every (?:\w+ )?(?:seconds?|minutes?)|\w+ times)\b/iu.test(
+    /\b(?:poll(?:ing)?|monitor|until|repeatedly|(?:keep (?:on )?|continue )(?:checking|looking|watching|trying|refreshing|re[- ]?checking)|watch for|every (?:\w+ )?(?:seconds?|minutes?)|(?:each|every) step|\w+ times)\b/iu.test(
       text,
     )
   );
@@ -966,7 +966,7 @@ function requestedPolling(ctx: TranscriptContext) {
 // Do not substitute historical context for an owner's requested refresh.
 // The host separately checks the actual folder, live scope and input history.
 const freshLookup =
-  /\b(?:re[- ]?check|re[- ]?read|re[- ]?list|re[- ]?inspect|re[- ]?verify|double[- ]?check|refresh|again|another look|once more|a second time|fresh|latest|up[- ]to[- ]date|still there)\b/iu;
+  /\b(?:(?:re[- ]?(?:check|read|list|inspect|verify)|double[- ]?check|refresh)(?:ing)?|again|another look|once more|one more time|a second time|fresh|latest|up[- ]to[- ]date|still there)\b/iu;
 
 function priorListing(frame: Frame) {
   const row = frame.data as { kind?: string; historical?: boolean } | undefined;
@@ -1209,7 +1209,14 @@ class LookupHistory {
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     // Reusing a prior result is neither new disk evidence nor a failed read.
     // Still judge every sibling that actually ran.
-    frames = frames.filter((frame) => !priorListing(frame));
+    frames = frames.filter((frame) => {
+      if (!priorListing(frame)) return true;
+      // This response didn't supply current handles or an inventory. Let
+      // the owner of this selector request them in a separate proposal.
+      const prior = this.#results.get(this.#key(frame.original));
+      if (prior) prior.rechecked = false;
+      return false;
+    });
     if (!frames.length) return;
     this.#soleWindow = undefined;
     this.#refusedWindow = undefined;
@@ -2693,8 +2700,11 @@ export class ObservationRun {
         for (const frame of frames)
           frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids);
       }
-      const matched = this.#lookups?.matchingListing(frames, this.#ids, this.#edits);
-      const failure = windowFailure(frames, this.#windowFailure);
+      // A historical count stays on the wire for the corresponding tool
+      // call. It contributes no new evidence to the other tools' guidance.
+      const evidence = frames.filter((frame) => !priorListing(frame));
+      const matched = this.#lookups?.matchingListing(evidence, this.#ids, this.#edits);
+      const failure = windowFailure(evidence, this.#windowFailure);
       let sent = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
@@ -2749,7 +2759,7 @@ export class ObservationRun {
                 fits,
                 matched?.step,
                 !correction && this.#steps.canPair
-                  ? this.#lookups?.listedFile(frames, this.#ids, this.#edits)
+                  ? this.#lookups?.listedFile(evidence, this.#ids, this.#edits)
                   : undefined,
                 fileLabels,
               );
@@ -2759,11 +2769,11 @@ export class ObservationRun {
               // row did not fit, omit its reminder too.
               const hasMatch =
                 !!matched && history.includes('"soleFileNameMatchesVisibleTitle":true');
-              if (!correction) {
+              if (!correction && evidence.length) {
                 const check = this.#steps.guidance(
-                  frames,
+                  evidence,
                   !this.#attempted.size,
-                  this.#steps.listedInput(frames, history),
+                  this.#steps.listedInput(evidence, history),
                   history.includes('"lastCapturedApp":'),
                   this.#lookups,
                   hasMatch

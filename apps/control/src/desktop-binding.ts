@@ -1266,6 +1266,7 @@ export function bindDesktop(
       if (
         group &&
         !group.blocked &&
+        !refusedRead &&
         call.desktopBatch?.allowPriorListing &&
         !correcting &&
         name === "desktop_list_folder"
@@ -1280,7 +1281,7 @@ export function bindDesktop(
             stepId,
             operation,
             durationMs: performance.now() - start,
-            status: "ok",
+            status: "historical",
           });
           return desktopObservation({
             data: {
@@ -1288,7 +1289,7 @@ export function bindDesktop(
               historical: true,
               isRoot: earlier.isRoot,
               entryCount: earlier.entryCount,
-              note: "Earlier folder check only. No fresh listing ran. Use the checked names in history. If you need a live handle or a fresh check, request the file work separately.",
+              note: "Earlier folder check only. No fresh listing ran. Use only facts still shown. For missing names, live handles or a fresh check, call desktop_list_folder alone.",
             },
             isCurrent: () => !signal.aborted && current() && proposal === group,
           });
@@ -1337,6 +1338,7 @@ export function bindDesktop(
         result.filePanelSubmitted ||
         canSave(name, args) ||
         name === "desktop_drag" ||
+        name === "desktop_draw" ||
         name === "desktop_press_key" ||
         name === "desktop_launch_app"
       )
@@ -1420,10 +1422,10 @@ const readInstructions = [
 ].join(" ");
 
 const fileInstructions =
-  "Use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder. Reuse earlier checks while navigating. Ask if spelling is ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
+  "Use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder. Reuse checked facts while navigating. Match spoken spelling to listed files. Ask if ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
 
 const exportInstructions =
-  "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
+  "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once even if the page already says saved. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
 
 const downloadInstructions =
   "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";

@@ -5924,6 +5924,11 @@ describe("Fireworks foreground Brain", () => {
     ["Re-check the folder while viewing Preview.", false],
     ["Get a fresh listing of Output.", false],
     ["Look in Output a second time.", false],
+    ["Keep refreshing Output while you work.", false],
+    ["Continue rechecking Output while looking at Preview.", false],
+    ["List Output one more time.", false],
+    ["List Output before and after each step.", false],
+    ["Look at Output after every step.", false],
   ] as const)(
     "desktop host reuse is limited to incidental listings for %s",
     async (text, reuse) => {
@@ -5974,6 +5979,47 @@ describe("Fireworks foreground Brain", () => {
     expect(history(3).match(/"input":"list_folder"/gu)).toHaveLength(1);
     expect(history(3)).not.toContain("private-source");
     expect(history(4)).not.toContain('"checkedFileName":"Report.pdf"');
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop a historical listing preserves window guidance and permits a fresh standalone read for missing names", async () => {
+    const root = {
+      ...complete,
+      folderName: "Output",
+      entries: [fileEntry, { ...fileEntry, name: "Q3-chart.png", handle: "private-chart" }],
+    };
+    const editorList = { ...windows("Editor"), omitted: 0 };
+    const h = await lookupSetup(
+      [
+        [list("first"), fileList],
+        [folderCheck],
+        [list("next"), fileList],
+        [folderCheck],
+        [fileList],
+      ],
+      [
+        editorList,
+        root,
+        root,
+        editorList,
+        { kind: "prior_listing", historical: true, isRoot: true, entryCount: 2 },
+        root,
+      ],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Use the quarterly chart in Output and check the editor." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    // The historical result cannot substitute for a fresh handle or invent
+    // an inventory. It mustn't conceal the independent window evidence.
+    expect(h.wire[3]).toContain("prior_listing");
+    expect(h.wire[3]).not.toMatch(/Q3-chart\.png|private-chart/u);
+    expect(h.wire[3]).toContain("without repeating folder or metadata checks");
+    expect(h.wire[4]).toContain("private-chart");
+    expect(h.calls).toHaveLength(6);
+    expect(h.decisions.at(-1)).toBe(true);
     expect(h.leaked(events)).toBe(false);
   });
 
