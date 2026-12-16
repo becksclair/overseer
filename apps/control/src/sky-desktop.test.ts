@@ -1904,6 +1904,16 @@ describe("the name field of a native save sheet", () => {
     return expectAction(await invoke("desktop_type_text", { observation: id, text }));
   }
 
+  /** Leaves only what is behind the sheet. */
+  function dismiss() {
+    service.elements = service.elements.slice(0, parts.sheet!.element_index);
+  }
+  async function press(args: object = {}, tool = "desktop_click", key = "save") {
+    const { id } = await observe();
+    const target = parts[key]!.element_index;
+    return invoke(tool, { observation: id, element: target, ...args });
+  }
+
   describe.each([
     ["compact", compact],
     ["expanded", expanded],
@@ -2205,6 +2215,218 @@ describe("the name field of a native save sheet", () => {
     expect(expectAction(await invoke("desktop_element", focus)).proof).toEqual({
       kind: "state",
       observed: "focused",
+    });
+  });
+
+  describe("a dismissed panel", () => {
+    beforeEach(() => {
+      identified();
+      service.act = () => void dismiss();
+    });
+
+    test.each<[string, string, object]>([
+      ["a click", "desktop_click", {}],
+      ["an explicit single left click", "desktop_click", { button: "left", clicks: 1 }],
+      ["an activation", "desktop_element", { operation: "activate" }],
+      ["a press", "desktop_element", { operation: "perform", action: "AXPress" }],
+    ])("is reported after %s on Save, and proves nothing", async (_what, tool, args) => {
+      parts.field!.value = "private-name.png";
+      parts.field!.text = { content: "private-name.png" };
+      const result = expectAction(await press(args, tool));
+      const { observation, ...rest } = result;
+      expect(rest).toEqual({
+        kind: "action",
+        action: result.action,
+        completed: true,
+        effect: "changed",
+        filePanelSubmitted: "save",
+      });
+      expect(observation!.elements.some(({ role }) => role === "dialog")).toBe(false);
+      expect(JSON.stringify(result)).not.toMatch(/private-name|OKButton|save-panel/u);
+    });
+
+    test("is reported after a native press", async () => {
+      service.capabilities = [...service.capabilities, "mac.press"];
+      const result = await press({ operation: "activate" }, "desktop_element");
+      expect(service.actions()).toEqual([
+        { kind: "press", element_index: parts.save!.element_index },
+      ]);
+      expect(expectAction(result).filePanelSubmitted).toBe("save");
+    });
+
+    test("is reported in the larger panel, over a page button at the same point", async () => {
+      expanded();
+      for (const [key, description] of Object.entries(described))
+        parts[key]!.description = description;
+      add("pageButton", "page", "button", "Export", {
+        ...boxAt(1000, 670, 200, 60),
+        semantic_actions: pressable,
+      });
+      expect(expectAction(await press()).filePanelSubmitted).toBe("save");
+    });
+
+    test.each<[string, string, object, string]>([
+      ["a point", "desktop_click", { x: 848, y: 469 }, "save"],
+      ["a right click", "desktop_click", { button: "right" }, "save"],
+      ["a double click", "desktop_click", { clicks: 2 }, "save"],
+      ["Return", "desktop_press_key", { key: "Return" }, "save"],
+      ["a focus", "desktop_element", { operation: "focus" }, "save"],
+      ["another action", "desktop_element", { operation: "perform", action: "AXShowMenu" }, "save"],
+      ["Cancel", "desktop_click", {}, "cancel"],
+      ["an activated Cancel", "desktop_element", { operation: "activate" }, "cancel"],
+      ["the name field", "desktop_click", {}, "field"],
+      ["the sheet", "desktop_click", {}, "sheet"],
+    ])("is not reported after %s", async (_what, tool, args, key) => {
+      const { id } = await observe();
+      const aim = "x" in args || "key" in args ? {} : { element: parts[key]!.element_index };
+      const result = expectAction(await invoke(tool, { observation: id, ...aim, ...args }));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => void]>([
+      ["a hidden Save", () => parts.save!.state_flags.push("hidden")],
+      ["an invisible Save", () => parts.save!.state_flags.push("invisible")],
+      ["a secure Save", () => parts.save!.state_flags.push("password")],
+      ["a disabled Save", () => (parts.save!.state_flags = ["ax"])],
+      [
+        "a disabled Save without a name",
+        () => {
+          parts.save!.state_flags = ["ax"];
+          Object.assign(parts.field!, { value: "", text: { content: "" } });
+        },
+      ],
+      ["a Save without a press", () => (parts.save!.semantic_actions = ["focus"])],
+      ["an unidentified Save", () => (parts.save!.description = null)],
+      ["another Save", () => (parts.save!.description = "ax_role=AXButton identifier=other")],
+      ["an unidentified sheet", () => (parts.sheet!.description = null)],
+      ["another sheet", () => (parts.sheet!.description = "ax_role=AXSheet identifier=other")],
+      ["a Replace button", () => (parts.save!.name = "Replace")],
+      ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+      ["a secure field", () => parts.field!.state_flags.push("password")],
+      ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+      ["a page's Save", () => (parts.save!.parent_index = parts.page!.element_index)],
+      ["a cyclic sheet", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+      ["two Save buttons", () => add("twin", "sheet", "button", "Save", boxAt(640, 456, 76, 26))],
+      [
+        "another button at the same point",
+        () => add("cover", "sheet", "button", "Options", boxAt(800, 450, 100, 40)),
+      ],
+      [
+        "a second sheet",
+        () => add("second", "window", "dialog", "save", boxAt(535, 291, 370, 210)),
+      ],
+      ["a nested sheet", () => add("nested", "sheet", "dialog", "", boxAt(600, 320, 200, 100))],
+      [
+        "an Open panel, whose button has not been recorded",
+        () => {
+          Object.assign(parts.sheet!, {
+            name: "open",
+            description: "ax_role=AXSheet identifier=open-panel",
+          });
+          parts.save!.name = "Open";
+        },
+      ],
+      ["a partial tree", () => (service.complete = false)],
+      ["a hidden window", () => (service.windows[0]!.hidden = true)],
+    ])("is not reported with %s before", async (_what, change) => {
+      change();
+      service.act = () => {
+        dismiss();
+        service.complete = true;
+        service.windows[0]!.hidden = false;
+      };
+      const result = expectAction(await press({}, "desktop_click"));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["the same sheet", () => parts.save!.state_flags.push("focused")],
+      [
+        "a Replace confirmation",
+        () => {
+          add("confirm", "sheet", "dialog", "", boxAt(600, 320, 200, 100));
+          add("replace", "confirm", "button", "Replace", boxAt(620, 380, 76, 26));
+        },
+      ],
+      [
+        "another dialog",
+        () => {
+          dismiss();
+          add("alert", "window", "dialog", "", boxAt(600, 320, 200, 100));
+        },
+      ],
+      [
+        "a dialog in the page",
+        () => {
+          dismiss();
+          add("pageDialog", "page", "dialog", "Export", boxAt(600, 320, 200, 100));
+        },
+      ],
+      ["a partial tree", () => (dismiss(), (service.complete = false))],
+      ["an empty tree", () => (service.elements = [])],
+      ["no window", () => (service.windows = service.windows.slice(1))],
+      ["a hidden window", () => (dismiss(), (service.windows[0]!.hidden = true))],
+      ["a failed window list", () => (dismiss(), service.windows.push({ window_id: 9 }))],
+      ["a failed readback", () => (dismiss(), (service.capture = () => "hang_up"))],
+      ["a reused window id", () => (dismiss(), (service.windows[0]!.app_id = "com.example.Other"))],
+    ])("is not reported with %s afterwards", async (_what, change) => {
+      service.act = () => void change();
+      expect(expectAction(await press())).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each([
+      ["a page button", "page", "button", "Save"],
+      ["a text", "sheet", "text", "Save"],
+      ["a button with another label", "sheet", "button", "Options"],
+    ])("is not reported for %s that resembles Save", async (_what, parent, role, label) => {
+      add("twin", parent, role, label, {
+        ...boxAt(560, 456, 76, 26),
+        description: described.save,
+        semantic_actions: pressable,
+      });
+      const closed = service.elements.slice(parts.sheet!.element_index);
+      expect(expectAction(await press({}, "desktop_click", "twin"))).not.toHaveProperty(
+        "filePanelSubmitted",
+      );
+
+      // The panel itself is sound, so only the choice of button made the difference.
+      service.elements = [...service.elements, ...closed];
+      expect(expectAction(await press()).filePanelSubmitted).toBe("save");
+    });
+
+    test("is not reported when delivery is uncertain", async () => {
+      service.act = () => {
+        dismiss();
+        return "hang_up";
+      };
+      const result = expectAction(await press());
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("is not reported for a spent observation or a sheet that left before input", async () => {
+      const { id } = await observe();
+      const save = { observation: id, element: parts.save!.element_index };
+      await observe();
+      expect(await invoke("desktop_click", save)).toMatchObject({ code: "StaleObservation" });
+
+      const { id: current } = await observe();
+      dismiss();
+      service.newest = "";
+      const refused = await invoke("desktop_click", { ...save, observation: current });
+      expect(refused).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(refused).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("does not loosen the guard on repeated presses", async () => {
+      service.act = () => void (parts.save!.state_flags = ["ax", "enabled", "focused"]);
+      const first = expectAction(await press());
+      expect(first.buttonStillVisible).toBe(true);
+      expect(first).not.toHaveProperty("filePanelSubmitted");
+      expect(await press()).toMatchObject({ kind: "refused", code: "ButtonAlreadyPressed" });
     });
   });
 });

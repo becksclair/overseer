@@ -110,6 +110,12 @@ export type SkyDesktopResult =
       note?: string;
       /** The same button is still visible. This says nothing about an external effect. */
       buttonStillVisible?: true;
+      /**
+       * The button of this native file panel was pressed, and the window then showed no dialog. It
+       * is a hint and never proof: a file may not have been saved or opened, or be another one.
+       * Only `save` is reported so far.
+       */
+      filePanelSubmitted?: "save" | "open";
       /** Missing when the window closed or could not be read back. */
       observation?: SkyDesktopObservation;
       /** Windows of the app, when the action opened or closed one. */
@@ -186,7 +192,14 @@ type ImageSize = { width: number; height: number };
 type Readback = { observed?: Observed; png?: Uint8Array; windows?: SkyWindow[] };
 type Judged = Pick<
   Extract<SkyDesktopResult, { kind: "action" }>,
-  "effect" | "proof" | "observation" | "windows" | "windowsOmitted" | "buttonStillVisible" | "note"
+  | "effect"
+  | "proof"
+  | "observation"
+  | "windows"
+  | "windowsOmitted"
+  | "buttonStillVisible"
+  | "filePanelSubmitted"
+  | "note"
 >;
 
 /** A window left alone this long is observed again before input. */
@@ -568,9 +581,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       };
     if (proof) return { ...extra, effect: "verified", proof };
     if (!completed || !last.observed) return { ...extra, effect: "unknown" };
+    const submitted = open ? submittedPanel(call, before, last.observed) : undefined;
     return {
       ...extra,
       effect: sameScreen(before.shot, last.observed.shot) ? "unchanged" : "changed",
+      ...(submitted && { filePanelSubmitted: submitted }),
       ...(!listed &&
         buttonRemains(call, before.shot, last.observed.shot) && {
           buttonStillVisible: true,
@@ -1224,6 +1239,62 @@ function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | un
   if (!cancel.state_flags.includes("enabled")) return;
   if (value && !save.state_flags.includes("enabled")) return;
   return sheet;
+}
+
+/**
+ * Which native file panel a delivered input submitted. The input must name the panel's own button,
+ * the panel must be the only dialog before, and a whole view of the same window must show none
+ * after. An Open panel is not recognized, because its button has not been observed in full.
+ */
+function submittedPanel(call: SkyDesktopCall, before: Observed, after: Observed) {
+  const { shot } = before;
+  const button = namedPress(call, shot);
+  if (!button || before.window.hidden || after.window.hidden) return;
+  const [sheet, another] = shot.elements.filter(isDialog);
+  if (!sheet || another || !isIdentified(sheet, savePanel.sheet)) return;
+
+  const sheets = nativeSheets(shot.elements);
+  const inside = shot.elements.filter(
+    ({ element_index }) => sheets[element_index] === sheet.element_index,
+  );
+  // A whole save sheet has exactly one button called Save, so this has to be it.
+  if (
+    !inside.includes(button) ||
+    button.role !== "button" ||
+    !isCalled(button, /^save$/iu, savePanel.save) ||
+    !isIdentified(button, savePanel.save) ||
+    !button.state_flags.includes("enabled") ||
+    !button.semantic_actions.includes("click") ||
+    !inside.some(
+      (field) => field.semantic_actions.includes("set_value") && saveSheetOf(field, shot) === sheet,
+    )
+  )
+    return;
+  // A click goes to the middle of the button. The page behind the sheet cannot receive it.
+  const point = visibleCenter(button, shot)!;
+  if (inside.some((other) => other !== button && other.role === "button" && covers(other, point)))
+    return;
+
+  const { accessibility, elements } = after.shot;
+  if (accessibility !== "complete" || elements.some(isDialog)) return;
+  return elements.some(({ role }) => role === "window") ? ("save" as const) : undefined;
+}
+
+function isDialog({ role }: SkyElement) {
+  return role === "dialog";
+}
+
+/** The element that a single press names. A point or a key only implies one. */
+function namedPress(call: SkyDesktopCall, shot: Observed["shot"]) {
+  if (call.name !== "desktop_click" && call.name !== "desktop_element") return;
+  // A double click is a press to `buttonAim`, but not to `selectingAim`.
+  const aim = call.name === "desktop_click" ? selectingAim(call, shot) : buttonAim(call, shot);
+  return aim && call.args.element !== undefined ? shot.elements[call.args.element] : undefined;
+}
+
+/** Whether the service gave exactly this part's role and identifier. */
+function isIdentified({ description }: SkyElement, { role, identifier }: NativePart) {
+  return description === `ax_role=${role} identifier=${identifier}`;
 }
 
 const saveAs = /^save as:?$/iu;
