@@ -5986,6 +5986,168 @@ describe("Fireworks foreground Brain", () => {
     expect(h.decisions).not.toContain(true);
   });
 
+  // Two independent complete checks, then the first usable image. The
+  // synthetic model wants to throw it away for another window listing.
+  const openDialog: Proposal = [
+    "private-open",
+    "desktop_press_key",
+    '{"observation":"private-handle","key":"cmd+o"}',
+  ];
+  async function visualLookup(
+    next: Proposal[],
+    title = "Chart.png",
+    listing: object = {},
+    batches?: Proposal[][],
+  ) {
+    const view = { ...observedView(title).observation, elements: [], accessibility: "complete" };
+    const h = await lookupSetup(
+      [
+        ...(batches ?? [
+          [fileList, list("one")],
+          [folderCheck, list("two")],
+        ]),
+        [preview],
+        next,
+      ],
+      [],
+    );
+    const field = operatorModelSelectionSchema.shape.instanceId;
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: openDialog[1],
+        description: "Press a key",
+        inputSchema: operatorModelSelectionSchema
+          .pick({})
+          .strict()
+          .extend({ observation: field, key: field }),
+        validateRawArguments: true,
+      },
+    ];
+    const results: Record<string, unknown> = {
+      [preview[1]]: { kind: "observation", observation: view },
+      [fileList[1]]: {
+        ...complete,
+        folderName: "Output",
+        entries: [{ ...fileEntry, name: "Chart.png" }],
+        ...listing,
+      },
+      [openDialog[1]]: { ...typed("changed"), action: openDialog[1] },
+      [fileStat[1]]: metadata,
+      desktop_list_windows: { ...windows("Chart"), omitted: 0 },
+    };
+    h.tools.invoke = async (name, _, call) => {
+      h.calls.push(call.toolCallId);
+      const refused = call.toolCallId === "private-refused";
+      return desktopObservation({
+        data: refused ? denial : results[name],
+        ...(name === preview[1] && !refused && { png: pngBytes() }),
+        isCurrent: () => true,
+      });
+    };
+    return h;
+  }
+
+  test("desktop visual recovery answers from a fresh matching view before another window list", async () => {
+    const h = await visualLookup([list("third")]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    const final = JSON.parse(h.wire.at(-1)!);
+    expect(final.at(-2).content.at(-1).type).toBe("image_url");
+    const history = final.at(-3).content.split('"priorSteps"').at(-1);
+    expect(history).toContain('"soleFileNameMatchesVisibleTitle":true');
+    expect(history).not.toContain("Chart.png");
+    expect(history).not.toContain("private-source");
+    expect(final.at(-1).content).toContain("reopened");
+    expect(final.at(-1).content).toContain("visible labels");
+    expect(final.at(-1).content).not.toContain("Chart.png");
+    expect(JSON.stringify(h.transcripts.commits)).not.toMatch(
+      /Chart\.png|soleFileNameMatchesVisibleTitle|image_url/u,
+    );
+  });
+
+  test("desktop visual recovery allows an explicit reopen from disk and preserves ordered inputs", async () => {
+    const h = await visualLookup([list("third"), openDialog]);
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Reopen the original on disk, then read the labels." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.calls.slice(-2)).toEqual(["private-third", "private-open"]);
+    expect(h.decisions).not.toContain(true);
+    expect(h.wire[3]).toContain("reopened");
+    expect(h.wire[4]).not.toContain("image_url");
+    expect(h.wire[4]).not.toContain("soleFileNameMatchesVisibleTitle");
+  });
+
+  test("desktop visual recovery leaves new reads and unequal titles alone", async () => {
+    const h = await visualLookup([list("third")], "Other.png");
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire.join("")).not.toContain("soleFileNameMatchesVisibleTitle");
+    expect(h.calls.at(-1)).toBe("private-third");
+    const fresh = await visualLookup([list("third"), fileStat]);
+    expect((await fresh.run()).at(-1)?.kind).toBe("completed");
+    expect(fresh.calls.slice(-2)).toEqual(["private-third", fileStat[0]]);
+  });
+
+  test.each([
+    { omittedCount: 1 },
+    { complete: false },
+    { entries: [fileEntry, { ...fileEntry, name: "Chart.png" }] },
+  ])("desktop visual recovery needs a unique label in a complete listing %j", async (listing) => {
+    const h = await visualLookup([list("third")], "Chart.png", listing);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.wire.join("")).not.toContain("soleFileNameMatchesVisibleTitle");
+    expect(h.calls.at(-1)).toBe("private-third");
+  });
+
+  test("desktop visual recovery preserves a first combined check after separate reads", async () => {
+    const h = await visualLookup([fileList, list("third")], "Chart.png", {}, [
+      [fileList],
+      [list("one")],
+      [folderCheck],
+      [list("two")],
+    ]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls.slice(-2)).toEqual([fileList[0], "private-third"]);
+    expect(h.decisions).not.toContain(true);
+  });
+
+  test("desktop visual recovery uses the successful observation following a refusal", async () => {
+    const h = await visualLookup([list("third")], "Chart.png", {}, [
+      [fileList, list("one")],
+      [folderCheck, ["private-refused", preview[1], preview[2]]],
+      [list("two")],
+    ]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls.at(-1)).toBe(preview[0]);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(h.wire.at(-1)).toContain("soleFileNameMatchesVisibleTitle");
+  });
+
+  test("desktop visual recovery separates requested labels from a withheld move even without elements", async () => {
+    const h = await lookupSetup([[preview], [fileMove]], []);
+    h.tools.desktop!.finishOnRepeat = () => true;
+    h.tools.invoke = async (_, __, call) => {
+      h.calls.push(call.toolCallId);
+      return desktopObservation({
+        data: sameView("private-fresh"),
+        png: pngBytes(),
+        isCurrent: () => true,
+      });
+    };
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toEqual([preview[0]]);
+    const final = JSON.parse(h.wire.at(-1)!);
+    expect(final.at(-2).content.at(-1).type).toBe("image_url");
+    expect(final.at(-1).content).toContain("element list is empty");
+    expect(final.at(-1).content).toContain("ambiguous");
+    expect(final.at(-1).content).toContain("None of that proposal ran");
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+  });
+
   test("desktop recurrence requests visual details on the live image after reacquisition", async () => {
     const h = await lookupSetup(
       [[fileList], [preview], [preview], [fileList], [preview], [fileList]],
