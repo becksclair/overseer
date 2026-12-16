@@ -53,12 +53,19 @@ type Grant = { current: () => boolean; signal: AbortSignal; release: () => void 
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
 type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
 type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
-type InvalidCursor = { invalidCursor: "desktop_list_folder" | "desktop_find_entries" };
+type InvalidCursor = {
+  invalidCursor: "desktop_list_folder" | "desktop_find_entries";
+  // Digest only. A malformed call never becomes eligible for execution.
+  lookup?: string;
+};
 type Correction = Rejection | InvalidCursor | "report" | "stalled";
 
 // Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
 const visualReport =
   " Read the current image even if the element list is empty. Give requested visible labels verbatim and describe requested relationships or direction. If a term is ambiguous, say where you see it and separate that from any unverified interpretation. A matching title proves neither file identity nor that you reopened anything.";
+
+const matchedListingNote =
+  " The marked folder listing shows the current window title as its sole file’s name. Give that name, folder and the requested visible details now. Do not infer the window’s file path.";
 
 function correctionNote(correction: Correction, image: boolean) {
   const visual = image ? visualReport : "";
@@ -777,6 +784,13 @@ function completeFolder(step: FileStep | undefined, row: Record<string, unknown>
   );
 }
 
+type ListingMatch = {
+  key: string;
+  step: NonNullable<Frame["fileStep"]>;
+  rechecked: boolean;
+  retired?: boolean;
+};
+
 type LookupResult = {
   outcome: string;
   picture: boolean;
@@ -789,11 +803,12 @@ type LookupResult = {
 // Use digests and references to existing redacted steps. Matching read
 // results say nothing about whether the task succeeded.
 class LookupHistory {
-  readonly #results = new Map<string, LookupResult & { rechecked: boolean }>();
+  readonly #results = new Map<string, LookupResult & { rechecked: boolean; retired?: boolean }>();
   readonly #groups = new Set<string>();
   #root?: string;
   #file = false;
   #unchanged = false;
+  #paginated = false;
 
   #key({ name, arguments: args }: ToolCall) {
     if (name === "desktop_list_folder" || name === "desktop_find_entries") {
@@ -808,19 +823,26 @@ class LookupHistory {
     return digest([name, Object.entries(args).toSorted(([a], [b]) => a.localeCompare(b))]);
   }
 
-  #reset() {
-    this.#results.clear();
+  #reset(windowRefresh = false) {
+    // A window list can change after observation updates the active window.
+    // Retire normal repeat checks. Keep comparisons for an exact, freshly
+    // reacquired view of a previously checked file. Inputs clear everything.
+    if (windowRefresh) {
+      for (const prior of this.#results.values()) prior.retired = true;
+    } else this.#results.clear();
     this.#groups.clear();
     this.#unchanged = false;
   }
 
-  record(frames: Frame[]) {
+  record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     const batch = new Map<string, LookupResult>();
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       if (frame.fileStep?.entryCount !== undefined) {
         const root = row?.root as { handle?: unknown } | undefined;
         if (typeof root?.handle === "string") this.#root = digest(root.handle);
+        this.#paginated ||=
+          !!frame.fileStep.continued || !!frame.fileStep.truncated || !!row?.cursor;
       }
       const key = this.#key(frame.original);
       const kind = lookupKind(frame, frame.fileStep);
@@ -862,37 +884,42 @@ class LookupHistory {
         completeList:
           listed || (kind === "windows" && row?.omitted === 0 && row.next === undefined),
         soleFile:
-          step && sole?.type === "file" && step.folderName
-            ? { nameDigest: digest(sole.name), step }
-            : undefined,
+          step && sole?.type === "file" ? { nameDigest: digest(sole.name), step } : undefined,
       });
     }
 
-    // A changed result can invalidate other checks too, e.g. metadata
-    // after a file disappeared. Start again with the entire new batch.
+    // Require identical controls, pixels and every sibling's result before
+    // protecting a reacquired image across a change in the window listing.
+    const reacquired =
+      matched?.rechecked &&
+      calls?.length === 1 &&
+      this.#key(calls[0]!) === matched.key &&
+      [...batch].every(([key, result]) => this.#results.get(key)?.outcome === result.outcome);
     for (const [key, { outcome }] of batch) {
       const prior = this.#results.get(key);
       if (prior && prior.outcome !== outcome) {
-        this.#reset();
+        this.#reset(frames.length === 1 && lookupKind(frames[0]!) === "windows");
         break;
       }
     }
     this.#unchanged = true;
     for (const [key, result] of batch) {
-      const rechecked = this.#results.has(key);
+      const prior = this.#results.get(key);
+      const rechecked = !!prior && !prior.retired;
       this.#unchanged &&= rechecked;
       this.#results.set(key, { ...result, rechecked });
     }
     if (batch.size > 1) this.#groups.add(digest([...batch.keys()].toSorted()));
+    return reacquired;
   }
 
   // Match a single unambiguous earlier label without copying an inventory,
   // inferring file identity or transferring any authority to the window.
   matchingListing(frames: Frame[], ids: Set<string>, edits: Set<string>) {
-    const [frame] = frames;
+    const [frame, other] = frames.filter((candidate) => candidate.image);
     if (
-      frames.length !== 1 ||
-      !frame?.image ||
+      !frame ||
+      other ||
       frame.original.name !== "desktop_observe" ||
       (frame.data as { kind?: string })?.kind !== "observation"
     )
@@ -900,13 +927,38 @@ class LookupHistory {
     const title = readback(frame, [], ids, edits)?.windowTitle;
     if (!title || !fileSuffix.test(title)) return;
     const nameDigest = digest(title);
-    let match: PriorStep | undefined;
-    for (const { soleFile, rechecked } of this.#results.values()) {
+    let match: ListingMatch | undefined;
+    for (const [key, { soleFile, rechecked, retired }] of this.#results) {
       if (soleFile?.nameDigest !== nameDigest) continue;
-      if (match || !rechecked || !displayName(soleFile.step.folderName, ids, edits)) return;
-      match = soleFile.step;
+      if (match || !displayName(soleFile.step.folderName, ids, edits)) return;
+      match = { key, step: soleFile.step, rechecked, retired };
+    }
+    if (!match) return;
+    for (const sibling of frames) {
+      if (sibling === frame) continue;
+      // Only a disjoint folder listing may accompany this view. A new
+      // listing of the same folder supersedes the earlier one.
+      const row = sibling.data as Record<string, unknown> | undefined;
+      if (
+        sibling.original.name !== "desktop_list_folder" ||
+        this.#key(sibling.original) === match.key ||
+        row?.folderName === match.step.folderName ||
+        !completeFolder(fileResult(sibling, ids, edits)?.step, row) ||
+        !Array.isArray(row?.entries) ||
+        row.entries.some((entry) => entry.name === title)
+      )
+        return;
     }
     return match;
+  }
+
+  repeatedCompleteFolder(call: ToolCall, frames: Frame[]) {
+    // A continuation can select a different folder without naming it.
+    return (
+      !this.#paginated &&
+      this.#results.get(this.#key(call))?.completeList &&
+      this.repeats([call], frames)
+    );
   }
 
   // A first successful view would be lost if the next proposal only
@@ -922,7 +974,8 @@ class LookupHistory {
     // Always permit a previously visible view to be acquired again if missing.
     for (const key of keys) {
       const prior = this.#results.get(key);
-      if (!prior?.rechecked || (beforeFirstView && !prior.completeList)) return false;
+      if (!prior?.rechecked || prior.retired || (beforeFirstView && !prior.completeList))
+        return false;
       if (
         prior.picture &&
         !frames.some((frame) => frame.image && this.#key(frame.original) === key)
@@ -949,7 +1002,7 @@ class StepHistory {
 
   // Return only fixed guidance. Repetition flags come from the binding, never from
   // labels or the provider. A lookup alone cannot establish that a change ran.
-  guidance(frames: Frame[], ids: Set<string>, edits: Set<string>) {
+  guidance(frames: Frame[], ids: Set<string>, edits: Set<string>, matched: boolean) {
     const reads = new Set<ReturnType<typeof lookupKind>>();
     let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
       fileChange(proofKind),
@@ -995,6 +1048,7 @@ class StepHistory {
       content:
         (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : ""),
     });
+    if (matched) return notice(matchedListingNote.trim());
     if (reads.has("view") && (reads.has("listing") || reads.has("metadata") || performed))
       return notice(
         "Address each requested outcome you can verify now. Say which steps are blocked or unconfirmed.",
@@ -1613,15 +1667,20 @@ export class ObservationRun {
                 this.#edits,
                 this.fence,
                 fits,
-                matched,
+                matched?.step,
               );
               latest.content += history;
+              // Never displace evidence to fit an advisory. If the matching
+              // row did not fit, omit its reminder too.
+              const hasMatch =
+                !!matched && history.includes('"soleFileNameMatchesVisibleTitle":true');
               if (!correction) {
-                // Never displace evidence to fit an advisory.
-                const check = this.#steps.guidance(frames, this.#ids, this.#edits);
+                const check = this.#steps.guidance(frames, this.#ids, this.#edits, hasMatch);
                 if (typeof check === "string") {
                   if (check && fits(history + check)) latest.content += check;
                 } else if (fits(history, check)) messages.push(check);
+              } else if (reportOnly && hasMatch && fits(history + matchedListingNote)) {
+                messages.at(-1).content += matchedListingNote;
               }
             }
           }
@@ -1781,6 +1840,26 @@ export class ObservationRun {
             attemptRecord?.({ rejection: reason });
             return this.stream(ctx, options, issue);
           }
+          // A failed cursor repair can describe the earlier complete check,
+          // never execute a guessed page or salvage a malformed input.
+          if (
+            typeof issue === "object" &&
+            issue.lookup &&
+            typeof correction === "object" &&
+            correction.lookup === issue.lookup &&
+            this.#lookups &&
+            frames.length
+          ) {
+            const retry = this.#withoutCursor(calls[0]!);
+            this.#lookups.record(frames);
+            if (
+              this.#lookups.repeatedCompleteFolder(retry, frames) &&
+              desktop.finishOnRepeat?.([retry], true)
+            ) {
+              attemptRecord?.({ rejection: reason });
+              return this.stream(ctx, options, "stalled");
+            }
+          }
           throw unavailable();
         }
         if (
@@ -1797,11 +1876,19 @@ export class ObservationRun {
           throw this.#failure("call_binding");
         // Judge the delivered batch only once, after any preflight repair.
         // Keep the earlier comparisons intact through a current-image report.
-        const protect = matched && this.#lookups?.repeats(calls, frames, true);
-        if (!protect && frames.length) this.#lookups?.record(frames);
+        const protect =
+          frames.length === 1 &&
+          matched?.rechecked &&
+          !matched.retired &&
+          this.#lookups?.repeats(calls, frames, true);
+        const reacquired =
+          !protect && frames.length > 0 && this.#lookups?.record(frames, calls, matched);
         if (
           frames.length &&
-          desktop.finishOnRepeat?.(calls, protect || this.#lookups?.repeats(calls, frames))
+          desktop.finishOnRepeat?.(
+            calls,
+            protect || reacquired || this.#lookups?.repeats(calls, frames),
+          )
         ) {
           attemptRecord?.({ rejection: "repeated_step" });
           return this.stream(ctx, options, "stalled");
@@ -1835,6 +1922,12 @@ export class ObservationRun {
     }
   }
 
+  #withoutCursor(call: ToolCall) {
+    const args = { ...call.arguments };
+    delete args.cursor;
+    return { ...call, arguments: args };
+  }
+
   #preflight(calls: ToolCall[], ctx: TranscriptContext): Rejection | InvalidCursor | undefined {
     if (!calls.length) return "missing_tool";
     const ids = new Set<string>();
@@ -1854,8 +1947,21 @@ export class ObservationRun {
         if (
           (call.name === "desktop_list_folder" || call.name === "desktop_find_entries") &&
           parsed.error.issues.some((issue) => issue.path[0] === "cursor")
-        )
-          return { invalidCursor: call.name };
+        ) {
+          const issue: InvalidCursor = { invalidCursor: call.name };
+          if (
+            calls.length === 1 &&
+            call.name === "desktop_list_folder" &&
+            this.#lookups &&
+            !this.#attempted.size &&
+            Object.hasOwn(call.arguments, "cursor") &&
+            parsed.error.issues.every((error) => error.path[0] === "cursor")
+          ) {
+            const read = this.#withoutCursor(call);
+            if (!this.#preflight([read], ctx)) issue.lookup = digest(read.arguments);
+          }
+          return issue;
+        }
         return "raw_arguments";
       }
       const declaration = declarations.find((t) => t.name === call.name);
@@ -1911,7 +2017,7 @@ export class ObservationRun {
       // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|soleFileNameMatchesVisibleTitle|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

@@ -6172,6 +6172,138 @@ describe("Fireworks foreground Brain", () => {
     expect(h.wire.at(-1)).toContain("soleFileNameMatchesVisibleTitle");
   });
 
+  // A folder check and one current view may arrive together. The checked
+  // file was in the subfolder, not the root returned alongside the pixels.
+  const subfolder: Proposal = [
+    "private-subfolder",
+    fileList[1],
+    '{"folder":"private-destination"}',
+  ];
+  const singleChart = {
+    ...complete,
+    folder: "private-destination",
+    folderName: "Output",
+    entries: [{ ...fileEntry, name: "Chart.png" }],
+  };
+  const rootListing = { ...complete, folderName: "Workspace" };
+  const shot = { kind: "observation", ...observedView("Chart.png") };
+
+  async function jointEvidence(batches: Proposal[][], results: unknown[]) {
+    const h = await lookupSetup(batches, results);
+    h.tools.invoke = async (_, __, call) => {
+      const data = results[h.calls.length] as { kind: string };
+      h.calls.push(call.toolCallId);
+      return desktopObservation({
+        data,
+        ...(data?.kind === "observation" && { png: pngBytes() }),
+        isCurrent: () => true,
+      });
+    };
+    return h;
+  }
+
+  test("desktop joint evidence matches a first listing for description only and lets the recheck run", async () => {
+    const h = await jointEvidence(
+      [[fileList], [subfolder], [list("one")], [folderCheck, preview], [subfolder]],
+      [rootListing, singleChart, windows("A"), rootListing, shot, singleChart],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    const messages = JSON.parse(h.wire[4]!);
+    expect(messages.at(-2).content.at(-1).type).toBe("image_url");
+    expect(messages.at(-3).content).toContain('"soleFileNameMatchesVisibleTitle":true');
+    const note = messages.at(-1).content;
+    expect(note).toContain("sole file");
+    expect(note).toContain("visible labels");
+    expect(note).not.toMatch(/Output|Chart\.png|private-/u);
+    expect(h.calls.at(-1)).toBe(subfolder[0]);
+    expect(h.decisions).not.toContain(true);
+    expect(h.wire.at(-1)).not.toMatch(/image_url|soleFileNameMatchesVisibleTitle/u);
+  });
+
+  function refreshedView(next: Proposal[], listing = rootListing, current = shot) {
+    return jointEvidence(
+      [
+        [fileList],
+        [subfolder],
+        [list("one")],
+        [fileList, preview],
+        [subfolder],
+        [list("two")],
+        [fileList, preview],
+        next,
+      ],
+      [
+        rootListing,
+        singleChart,
+        windows("A"),
+        rootListing,
+        shot,
+        singleChart,
+        windows("B"),
+        listing,
+        { ...current, observation: { ...current.observation, id: "private-latest" } },
+        next[0] === fileList ? rootListing : singleChart,
+        metadata,
+      ],
+    );
+  }
+
+  test("desktop joint evidence answers a rechecked folder from the identical current image after a window refresh", async () => {
+    const h = await refreshedView([subfolder]);
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls.at(-1)).toBe(preview[0]);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    const messages = JSON.parse(h.wire.at(-1)!);
+    expect(messages.at(-2).content.at(-1).type).toBe("image_url");
+    expect(messages.at(-3).content).toContain("private-latest");
+    const history = messages.at(-3).content.split('"priorSteps"').at(-1);
+    expect(history).toContain('"folderName":"Output"');
+    expect(history).toContain('"soleFileNameMatchesVisibleTitle":true');
+    expect(history).not.toMatch(/"fileName"|"requestedFiles"|private-destination/u);
+    expect(messages.at(-1).content).toContain("sole file");
+    expect(messages.at(-1).content).toContain("reopened");
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop joint evidence lets a changed view, listing or new combination proceed after refresh", async () => {
+    for (const change of ["controls", "listing", "combination", "unrelated"]) {
+      const current =
+        change === "controls"
+          ? { ...shot, observation: { ...shot.observation, elements: [] } }
+          : shot;
+      const listing = change === "listing" ? { ...rootListing, entries: [] } : rootListing;
+      const next =
+        change === "combination"
+          ? [subfolder, fileStat]
+          : change === "unrelated"
+            ? [fileList]
+            : [subfolder];
+      const h = await refreshedView(next, listing, current);
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls.slice(-next.length)).toEqual(next.map(([id]) => id));
+      expect(h.decisions).not.toContain(true);
+    }
+  });
+
+  test("desktop joint evidence avoids ambiguous or superseded listings and multiple images", async () => {
+    for (const [batch, sibling] of [
+      [subfolder, { ...singleChart, entries: [] }],
+      [preview, shot],
+      [fileList, { ...rootListing, folderName: "Output" }],
+      [fileList, { ...singleChart, folder: "private-root", folderName: "Other" }],
+      [fileMove, moved],
+    ] as const) {
+      const h = await jointEvidence(
+        [[subfolder], [batch, ["private-other-view", preview[1], preview[2]]]],
+        [singleChart, sibling, shot],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.wire.at(-1)).not.toContain("soleFileNameMatchesVisibleTitle");
+      expect(h.wire.at(-1)).not.toContain("sole file");
+    }
+  });
+
   test("desktop visual recovery separates requested labels from a withheld move even without elements", async () => {
     const h = await lookupSetup([[preview], [fileMove]], []);
     h.tools.desktop!.finishOnRepeat = () => true;
@@ -6690,6 +6822,100 @@ describe("Fireworks foreground Brain", () => {
       expect(t.leaked(events)).toBe(false);
     },
   );
+
+  const invalidList: Proposal = ["private-bad-list", fileList[1], '{"cursor":"null"}'];
+  const badAgain: Proposal = ["private-last-list", fileList[1], '{"cursor":"private-bad-cursor"}'];
+
+  test("desktop cursor fallback withholds only the same rechecked read after a failed repair", async () => {
+    const h = await lookupSetup(
+      [[fileList], [list("one")], [folderCheck, list("two")], [invalidList], [badAgain]],
+      [complete, windows("A"), complete, windows("A")],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(4);
+    expect(h.wire.filter((text) => text.includes("proposalCorrection"))).toHaveLength(1);
+    expect(h.wire.at(-1)).not.toMatch(/private-bad-cursor|private-last-list|proposalCorrection/u);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    expect(JSON.parse(h.wire.at(-1)!).at(-1).content).toContain("None of that proposal ran");
+    expect(h.decisions.at(-1)).toBe(true);
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop cursor fallback requires host approval, a complete recheck and no prior input", async () => {
+    for (const reason of ["host", "poll", "partial", "input", "changed", "first"]) {
+      const first = reason === "partial" ? { ...complete, complete: false } : complete;
+      const h = await lookupSetup(
+        [
+          ...(reason === "input" ? [[edit("start")]] : []),
+          [fileList],
+          ...(reason === "first" ? [] : [[folderCheck]]),
+          [invalidList],
+          [badAgain],
+        ],
+        [
+          ...(reason === "input" ? [typed("changed")] : []),
+          first,
+          reason === "changed" ? { ...first, entries: [] } : first,
+        ],
+      );
+      if (reason === "host") h.tools.desktop!.finishOnRepeat = () => false;
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        {
+          ...prompt,
+          text: reason === "poll" ? "Keep checking until it appears." : "Check the folder.",
+        },
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("failed");
+      expect(h.rejections).toEqual([["raw_arguments"]]);
+      expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
+    }
+  });
+
+  test("desktop cursor fallback cannot infer a folder after a paginated read", async () => {
+    const h = await lookupSetup(
+      [[subfolder], [fileList], [folderCheck], [invalidList], [badAgain]],
+      [
+        { ...singleChart, truncated: true, complete: false, cursor: crypto.randomUUID() },
+        complete,
+        complete,
+      ],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("failed");
+    expect(h.rejections).toEqual([["raw_arguments"]]);
+    expect(h.decisions).not.toContain(true);
+  });
+
+  test("desktop cursor fallback rejects mixed, malformed and different proposals on either attempt", async () => {
+    for (const bad of [
+      [invalidList, fileMove],
+      [invalidList, list("extra")],
+      [["private-incomplete", fileMove[1], "{}"] as Proposal],
+      [
+        [
+          "private-other",
+          fileList[1],
+          '{"folder":"private-destination","cursor":"null"}',
+        ] as Proposal,
+      ],
+      [["private-extra", fileList[1], '{"cursor":"null","extra":true}'] as Proposal],
+    ]) {
+      for (const [first, second] of [
+        [bad, [badAgain]],
+        [[invalidList], bad],
+      ] satisfies [Proposal[], Proposal[]][]) {
+        const h = await lookupSetup(
+          [[fileList], [folderCheck], first, second],
+          [complete, complete],
+        );
+        expect((await h.run()).at(-1)?.kind).toBe("failed");
+        expect(h.calls).toHaveLength(2);
+        expect(h.decisions).not.toContain(true);
+      }
+    }
+  });
 
   test("desktop preserves complete, continued and repeated file checks as history without a cursor", async () => {
     const cursor = crypto.randomUUID();
