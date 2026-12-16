@@ -420,8 +420,9 @@ test.each(["dot txt in", "dot text in", "dot txtin"])(
   },
 );
 
+const spelled = (text: string) => text.replaceAll(" dash ", "-").replaceAll(" dot ", ".");
+
 test("a file name written the way it is spelled counts", () => {
-  const spelled = (text: string) => text.replaceAll(" dash ", "-").replaceAll(" dot ", ".");
   const call = play((prompt) => [{ afterMs: 1_000, text: spelled(prompt.text) }]);
   expect(call.line("pending-move").heard).toContain("pending-drop.txt");
   for (const line of call.receipts.lines) expect(line).toMatchObject({ complete: true });
