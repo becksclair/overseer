@@ -2954,7 +2954,11 @@ describe("sky-cua 0.12.14", () => {
     const behind = await withCause("desktop_press_key", { observation: id, key: "Meta+Shift+G" });
     expect(behind).toMatchObject({
       causes: ["dialog"],
-      result: { kind: "refused", reason: expect.stringContaining("desktop_activate_window") },
+      result: {
+        kind: "refused",
+        reason: expect.stringContaining("desktop_activate_window"),
+        activate: { pid: 43, window_id: 8 },
+      },
     });
 
     service.windows[1]!.focused = true;
@@ -2968,6 +2972,7 @@ describe("sky-cua 0.12.14", () => {
       causes: ["dialog"],
       result: { kind: "refused", reason: expect.stringContaining("dialog blocks") },
     });
+    expect(told.result).not.toHaveProperty("activate");
   });
 
   describe("the host-only refusal cause", () => {

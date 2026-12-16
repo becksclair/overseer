@@ -376,6 +376,7 @@ function reportedEffect(name: string, data: unknown) {
   if (kind === "refused")
     return {
       effect: refusalEffect(code),
+      ...("activate" in data && !!data.activate && { needed: "activate_window" }),
       ...(code === "ActionUnsupportedForEnvironment" &&
         !desktopRead(name) && { unsupportedHere: true }),
     };

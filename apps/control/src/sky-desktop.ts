@@ -129,6 +129,8 @@ export type SkyDesktopResult =
       reason: string;
       /** Repeated pre-input refusals for a drag in this window. Cause unknown. */
       repeatedGesture?: true;
+      /** The window to bring to the front before this input can run. */
+      activate?: { pid: number; window_id: number };
       observation?: SkyDesktopObservation;
       windows?: SkyDesktopWindow[];
       /** How many more there were. `desktop_list_windows` lists them. */
@@ -237,7 +239,7 @@ const reasons: Record<string, string> = {
 };
 /** The dialog may be the very thing to use. Keys reach it only once its window is in front. */
 const dialogBehind =
-  "This window is behind another one, so nothing was sent to it or its dialog. Use desktop_activate_window on this same window, then repeat the input on the new observation.";
+  "This window is behind another one, so nothing was sent to it or its dialog. Call desktop_activate_window with the pid and window_id in activate, then repeat the input on the new observation.";
 /** More useful than the code alone. Each says what to check next, and that nothing was sent. */
 const causeReasons: Record<SkyCause, string> = {
   covered:
@@ -246,7 +248,7 @@ const causeReasons: Record<SkyCause, string> = {
   dialog:
     "A dialog blocks that control, so nothing was sent. Observe again and deal with the dialog first.",
   front:
-    "The window did not stay in front, so nothing was sent. Use desktop_activate_window, then act on the new observation.",
+    "The window did not stay in front, so nothing was sent. Call desktop_activate_window with the pid and window_id in activate, then act on the new observation.",
   page: "In a covered page, both points must lie inside one visible document. Nothing was sent. Use desktop_activate_window, then act on the new observation.",
   element:
     "This control did not accept that operation through Accessibility, so nothing was sent. Choose another operation from its actions.",
@@ -473,7 +475,14 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
     const because = "cause" in outcome && outcome.cause;
     const behind = because === "dialog" && !base.window.focused;
-    const reason = because ? { reason: behind ? dialogBehind : causeReasons[because] } : {};
+    // The next reply sees only this refusal, so it has to name the window itself.
+    const { pid, windowId } = base.window;
+    const reason = because
+      ? {
+          reason: behind ? dialogBehind : causeReasons[because],
+          ...((behind || because === "front") && { activate: { pid, window_id: windowId } }),
+        }
+      : {};
     if (because && !delivered && outcome.kind !== "unknown") onCause?.(because);
     // The window looks the same, so another observation would not clear the path either.
     if (outcome.kind === "stale" && because === "path")
@@ -485,8 +494,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       if (call.name === "desktop_drag" || call.name === "desktop_draw") {
         // Both issue native drags. A fresh capture, changing coordinates or
         // refocusing the same window doesn't by itself resolve an obstruction.
-        const { appId, pid, windowId } = base.window;
-        const target = JSON.stringify([appId, pid, windowId, outcome.code]);
+        const target = JSON.stringify([base.window.appId, pid, windowId, outcome.code]);
         const repeated = refusedGesture === target;
         refusedGesture = target;
         return refused(outcome.code, {
@@ -783,7 +791,7 @@ function refused(
   extra: Partial<
     Pick<
       Extract<SkyDesktopResult, { kind: "refused" }>,
-      "reason" | "repeatedGesture" | "observation" | "windows" | "windowsOmitted"
+      "reason" | "repeatedGesture" | "activate" | "observation" | "windows" | "windowsOmitted"
     >
   > = {},
 ) {

@@ -3514,6 +3514,23 @@ describe("Fireworks foreground Brain", () => {
     return { ...harness, events };
   }
 
+  test("desktop remembers that a refused key needs its window in front", async () => {
+    const behind = {
+      kind: "refused",
+      code: "ActionRequiresPhysicalInput",
+      activate: { pid: 7_318_204, window_id: 9_450_117 },
+    };
+    const { wire } = await actionSequence([
+      ["press_key", { key: "Cmd+Shift+G" }, behind],
+      ["list_windows", {}, windows("Editor")],
+    ]);
+    const history = JSON.parse(wire[2]!).findLast(
+      (m: { role: string }) => m.role === "tool",
+    ).content;
+    expect(history).toContain('"effect":"refused","needed":"activate_window"');
+    expect(wire[2]).not.toMatch(/7318204|9450117/u);
+  });
+
   test("desktop retains historical selections, verified inputs and repeated attempts through replay isolation", async () => {
     const selected = observedView("North", "Report.pdf");
     const parent = observedView("Projects", "North");
