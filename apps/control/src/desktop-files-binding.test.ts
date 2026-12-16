@@ -255,7 +255,9 @@ test.skipIf(process.platform !== "darwin")(
     expect(root).not.toHaveProperty("repetition");
     await p.batch([windows, { app: "Finder" }]);
     const [again] = await p.batch([list, {}]);
-    expect(again).toMatchObject({ repetition: expect.stringContaining("folder handle") });
+    const { repetition } = again as { repetition: string };
+    expect(repetition).toContain("remaining step");
+    expect(repetition).not.toMatch(/download|another location/iu);
     expect(again).not.toHaveProperty("reviewVerifiedChange");
     expect(again).toHaveProperty("repeatedPage", true);
     expect(again).toMatchObject({ entries: (root as Listings).entries });
@@ -276,6 +278,34 @@ test.skipIf(process.platform !== "darwin")(
     expect(observe(p.binding)).toContain("desktop_list_folder");
     expect(observe(fixture("on").binding)).not.toContain("desktop_list_folder");
     expect(observe(fixture("on", files, true).binding)).not.toContain("desktop_list_folder");
+  },
+);
+
+test.skipIf(process.platform !== "darwin")(
+  "a named child and its handle return the same page without repeating the search elsewhere",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    const [initial] = await p.batch([list, { child: "Inbox" }]);
+    const folder = (initial as { folder: string }).folder;
+    expect(initial).not.toHaveProperty("repeatedPage");
+    const [checked] = await p.batch([list, { folder }]);
+    expect(checked).toMatchObject({
+      repeatedPage: true,
+      repetition: expect.stringContaining("remaining step"),
+      entries: (initial as Listings).entries,
+    });
+    const [search] = await p.batch([find, { folder, name: "sample" }]);
+    expect(search).not.toHaveProperty("repeatedPage");
+    const [other] = await p.batch([list, { child: "Control" }]);
+    expect(other).not.toHaveProperty("repeatedPage");
+    writeFileSync(path("Inbox", "changed.txt"), "new");
+    const [changed] = await p.batch([list, { folder }]);
+    expect(changed).not.toHaveProperty("repeatedPage");
+    const [rechecked] = await p.batch([list, { folder: "root", child: "Inbox" }]);
+    expect(rechecked).toHaveProperty("repeatedPage", true);
+    expect(entry(rechecked, "changed.txt")).toBe(entry(changed, "changed.txt"));
+    expect(p.status).toEqual([]);
   },
 );
 

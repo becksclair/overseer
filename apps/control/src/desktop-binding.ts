@@ -660,9 +660,10 @@ export function bindDesktop(
     let repeated = false;
     if (result.kind === "action") listingPages.clear();
     if (result.kind === "entries") {
-      // Normalize omitted and explicit root to the actual folder. A different
-      // query or cursor is a different check even when both returned no files.
-      const page = requestDigest(operation, { ...(args as object), folder: result.folder });
+      // The named child and its handle resolve to the same folder. Compare
+      // only after a fresh lookup, keeping searches and cursor pages distinct.
+      const { name, cursor } = args as { name?: string; cursor?: string };
+      const page = requestDigest(operation, { folder: result.folder, name, cursor });
       const digest = createHash("sha256")
         .update(JSON.stringify([result.entries, result.truncated, result.omitted, result.complete]))
         .digest("hex");
@@ -681,7 +682,7 @@ export function bindDesktop(
             reportScope("effect") === "verified" && { reviewVerifiedChange: true }),
           repetition: verifiedFile
             ? "This check returned the same page. Use the verified file changes in the history. They already include a source and destination check. Report completed steps now unless you have another distinct step to do. Report any conflict or blocker."
-            : "This folder check returned the same page. Use a listed folder handle to check another location, or inspect related folders together. A browser may have saved a download elsewhere. Check its actual location before exporting again. If blocked, report what you can verify.",
+            : "This page is unchanged. Use it for the remaining step or answer now. Stay within the requested folders. A partial page or filtered search cannot establish absence. If blocked, report what you verified and what is still missing.",
         }),
       },
       isCurrent,
