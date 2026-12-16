@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  FIREWORKS_1017_MODEL,
   FIREWORKS_BRAIN_MODEL,
   type OperatorAction,
   type OperatorContract,
@@ -3859,6 +3860,141 @@ describe("brain driver", () => {
         "Echo: What colour?",
       ]);
     } finally {
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("a checkpoint cutover keeps bound generations on 1017 and starts new ones on 1214", async () => {
+    const { directory, fixture: codex, openLedger, start } = await daemonParts();
+    const fixture = startCompletionsFixture();
+    cleanups.push(() => fixture.stop());
+    const wire: string[] = [];
+    fixture.inspect((messages) => void wire.push(JSON.stringify(messages)));
+    const keyFile = join(directory, "fixture-key");
+    writeFileSync(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    /** Starts a daemon whose new Brain generations use `model`. */
+    const startOn = (ledger: Ledger, model: string) => {
+      const t3 = new RecordingT3();
+      const manager = new BrainOperatorManager({
+        projectId: BRAIN_PROJECT_ID,
+        fireworksKeyFile: keyFile,
+        fireworksTestBaseUrl: fixture.baseUrl,
+        systemPrompt: "Checkpoint cutover fixture",
+        transcripts: ledger.brainTranscripts.transcripts,
+      });
+      const operators = new OperatorDrivers(
+        t3,
+        {
+          manager,
+          foreground: { provider: FIREWORKS_PROVIDER, model },
+          model: DEFAULT_BRAIN_MODEL,
+        },
+        (id, generation) => ledger.operatorGenerationDriver(id, generation),
+      );
+      return start(ledger, t3, true, undefined, undefined, { operators });
+    };
+    const completed = (ledger: Ledger, sessionId: string) =>
+      outcomes(ledger, sessionId).filter((event) => event.type === "TaskCompleted").length;
+
+    let ledger = openLedger("t3");
+    startBoundSession(
+      ledger,
+      "voice-t3",
+      "openai",
+      "desktop",
+      {
+        voiceSessionId: "voice-t3",
+        threadGeneration: 1,
+        contextEpoch: 1,
+        opencodeSessionId: "t3-thread",
+        directory: "/project",
+        agent: "t3",
+        providerId: "codex",
+        modelId: "gpt-6.1-terra",
+        variant: "[]",
+      },
+      SETTINGS,
+    );
+    const t3Binding = ledger.operatorBinding("voice-t3");
+    ledger.close();
+
+    ledger = openLedger("brain");
+    let { runtime, t3 } = await startOn(ledger, FIREWORKS_1017_MODEL);
+    let control: Awaited<ReturnType<typeof connect>> | undefined;
+    let boundBinding: ReturnType<Ledger["operatorBinding"]>;
+    try {
+      ledger.startSessionConnection("voice-bound", "openai", "desktop", SETTINGS);
+      ledger.startSessionConnection("voice-unused", "openai", "desktop", SETTINGS);
+      control = await connect(runtime.port!, "voice-bound");
+      control.send(task("voice-bound", control.epoch, "c1", "Remember blue"));
+      await until(() => completed(ledger, "voice-bound") === 1);
+      boundBinding = ledger.operatorBinding("voice-bound");
+      expect(boundBinding).toMatchObject({
+        threadGeneration: 1,
+        providerId: FIREWORKS_PROVIDER,
+        modelId: FIREWORKS_1017_MODEL,
+      });
+      expect(ledger.operatorBinding("voice-unused")).toBeUndefined();
+    } finally {
+      control?.close();
+      await runtime.close();
+      ledger.close();
+    }
+
+    ledger = openLedger("brain");
+    ({ runtime, t3 } = await startOn(ledger, FIREWORKS_BRAIN_MODEL));
+    const controls: Array<Awaited<ReturnType<typeof connect>>> = [];
+    try {
+      const bound = await connect(runtime.port!, "voice-bound");
+      controls.push(bound);
+      bound.send(task("voice-bound", bound.epoch, "c2", "What colour?"));
+      await until(() => completed(ledger, "voice-bound") === 2);
+      expect(ledger.operatorBinding("voice-bound")).toEqual(boundBinding);
+
+      bound.send(reset("voice-bound", bound.epoch, "r1", 1));
+      await until(() => ledger.operatorGeneration("voice-bound")?.threadGeneration === 2);
+      bound.send(task("voice-bound", bound.epoch, "c3", "Start over"));
+      await until(() => completed(ledger, "voice-bound") === 3);
+      expect(ledger.operatorBindingHistory("voice-bound")).toMatchObject([
+        { threadGeneration: 1, modelId: FIREWORKS_1017_MODEL, status: "superseded" },
+        { threadGeneration: 2, modelId: FIREWORKS_BRAIN_MODEL, status: "active" },
+      ]);
+
+      // Opened before the cutover but never used, so its first task picks the new checkpoint.
+      const unused = await connect(runtime.port!, "voice-unused");
+      controls.push(unused);
+      unused.send(task("voice-unused", unused.epoch, "c4", "First use"));
+      await until(() => completed(ledger, "voice-unused") === 1);
+      expect(ledger.operatorBinding("voice-unused")).toMatchObject({
+        threadGeneration: 1,
+        modelId: FIREWORKS_BRAIN_MODEL,
+      });
+
+      const existingT3 = await connect(runtime.port!, "voice-t3");
+      controls.push(existingT3);
+      existingT3.send(task("voice-t3", existingT3.epoch, "c5", "Still on T3"));
+      await until(() => completed(ledger, "voice-t3") === 1);
+      expect(ledger.operatorBinding("voice-t3")).toEqual(t3Binding);
+      expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
+      expect(t3.created).toEqual([]);
+
+      // The sessions' low T3 effort never reaches Fireworks, and only the resume carries history.
+      expect(
+        fixture.requests.map((request, index) => [
+          request.model,
+          request.reasoningEffort,
+          wire[index]!.includes("Remember blue"),
+        ]),
+      ).toEqual([
+        [FIREWORKS_1017_MODEL, "high", true],
+        [FIREWORKS_1017_MODEL, "high", true],
+        [FIREWORKS_BRAIN_MODEL, "high", false],
+        [FIREWORKS_BRAIN_MODEL, "high", false],
+      ]);
+      expect(codex.requests).toHaveLength(0);
+    } finally {
+      for (const socket of controls) socket.close();
       await runtime.close();
       ledger.close();
     }
