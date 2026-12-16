@@ -1753,9 +1753,9 @@ test.each(["answer", "tool", "revoked", "stale", "unmarked"] as const)(
       expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
       expect(wire.at(-1)).toContain("A repeated step was withheld");
       expect(wire.at(-1)).not.toContain("tool_call_4");
-      expect(wire[1]).not.toContain("You have repeated a sequence");
-      expect(wire[2]).toContain("You have repeated a sequence");
-      expect(wire.at(-1)).not.toContain("You have repeated a sequence");
+      expect(wire[1]).not.toContain("These controls look familiar");
+      expect(wire[2]).toContain("These controls look familiar");
+      expect(wire.at(-1)).not.toContain("These controls look familiar");
     }
     if (outcome === "answer") {
       expect(events.at(-1)?.kind).toBe("completed");

@@ -5779,6 +5779,82 @@ describe("Fireworks foreground Brain", () => {
     return harness;
   }
 
+  test.each(["desktop_drag", "desktop_draw"])(
+    "desktop treats repeated refusals as a reason to change strategy for %s only",
+    async (operation) => {
+      const field = operatorModelSelectionSchema.shape.instanceId;
+      const args = '{"observation":"private-observation"}';
+      const refused = {
+        kind: "refused",
+        code: "ActionRequiresPhysicalInput",
+        repeatedGesture: true,
+        repetition: "private-message",
+      };
+      const h = await repairSetup(
+        [
+          ["private-1", operation, args],
+          ["private-2", operation, args],
+          ["private-3", operation, args],
+          ["private-4", "desktop_list_windows", "{}"],
+          ["private-5", operation, args],
+        ],
+        [
+          { ...refused, repeatedGesture: false },
+          refused,
+          { ...refused, kind: "action", completed: true },
+          refused,
+          { ...refused, code: "StaleObservation" },
+        ],
+      );
+      h.tools.tools = [
+        ...h.tools.tools,
+        {
+          name: operation,
+          description: operation,
+          inputSchema: operatorModelSelectionSchema
+            .pick({})
+            .strict()
+            .extend({ observation: field }),
+          validateRawArguments: true,
+        },
+      ];
+      const events = await h.run();
+      const guidance = "The Mac refused another drag";
+      expect(h.wire.map((v) => v.includes(guidance))).toEqual([
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+      ]);
+      const after = h.wire[2]!.split(guidance)[1]!;
+      expect(after).toContain("coordinates");
+      expect(after).not.toContain("private-message");
+      expect(h.leaked(events)).toBe(false);
+    },
+  );
+
+  test("desktop repeat guidance distinguishes a selected portion from a whole document without limiting tools", async () => {
+    const h = await repairSetup(
+      [
+        ["private-a", "desktop_observe", '{"app":"Browser"}'],
+        ["private-b", "desktop_observe", '{"app":"Browser"}'],
+      ],
+      [
+        { kind: "observation", repeatedRoute: true, repetition: "private-instruction" },
+        { kind: "observation" },
+      ],
+    );
+    const events = await h.run();
+    expect(h.wire.map((v) => v.includes("whole document"))).toEqual([false, true, false]);
+    const tail = h.wire[1]!.split("whole document")[1]!;
+    expect(tail).toContain("selection");
+    expect(tail).not.toContain("private-instruction");
+    expect(h.calls).toEqual(["private-a", "private-b"]);
+    expect(h.leaked(events)).toBe(false);
+  });
+
   test("desktop repeated file lookups carry the host check only after a real verified change", async () => {
     const check = "Desktop host check.";
     const repeat = {

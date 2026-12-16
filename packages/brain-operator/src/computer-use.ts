@@ -649,7 +649,7 @@ class StepHistory {
   readonly #proofs = new Map<string, VerifiedInput>();
   readonly #attempts = new Map<string, PriorStep & { count?: number }>();
 
-  // Return only fixed guidance. Page flags come from the binding, never from
+  // Return only fixed guidance. Repetition flags come from the binding, never from
   // labels or the provider. A lookup alone cannot establish that a change ran.
   guidance(frames: Frame[], ids: Set<string>, edits: Set<string>) {
     let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
@@ -657,6 +657,7 @@ class StepHistory {
     );
     let checked = true,
       repeatedPage = false,
+      refusedDrag = false,
       repeatedRoute = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
@@ -665,6 +666,11 @@ class StepHistory {
       const listing = step?.entryCount !== undefined;
       checked &&= listing && row?.reviewVerifiedChange === true;
       repeatedPage ||= listing && row?.repeatedPage === true;
+      refusedDrag ||=
+        (frame.original.name === "desktop_drag" || frame.original.name === "desktop_draw") &&
+        row?.kind === "refused" &&
+        row.code === "ActionRequiresPhysicalInput" &&
+        row.repeatedGesture === true;
       repeatedRoute ||= !step && row?.repeatedRoute === true;
     }
     const change = performed
@@ -675,6 +681,11 @@ class StepHistory {
         change +
         "\nDesktop host check. These lookups returned the same pages again. A file change already passed independent checks at the source and destination. Compare the verified steps with the current request. If the request is complete, answer now. Otherwise do only what remains or report a concrete blocker."
       );
+    if (refusedDrag)
+      return (
+        change +
+        "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
+      );
     if (repeatedPage)
       return (
         change +
@@ -683,7 +694,7 @@ class StepHistory {
     if (repeatedRoute)
       return (
         change +
-        "\nYou have repeated a sequence or revisited a view. Compare the result with the whole request. Check whether a preview includes only a selection. Change the approach instead of reopening the same controls. If blocked, report verified progress and the specific obstacle."
+        "\nThese controls look familiar. Compare the current result with the request. If exporting a whole document and the preview shows only a selection, change the export setting or clear the selection. Avoid reopening unchanged controls. If blocked, report verified progress and the specific obstacle."
       );
     return change;
   }
