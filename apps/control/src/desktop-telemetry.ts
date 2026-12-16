@@ -49,6 +49,7 @@ const routes = new Set<string>(
   Object.keys({
     read: true,
     action: true,
+    instant: true,
     conversation: true,
     status: true,
     stop: true,
