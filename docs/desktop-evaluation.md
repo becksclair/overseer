@@ -76,11 +76,27 @@ the composer switch and the delivery of the caller’s lines. It must not simula
 the operator, a file move, drawing, export or reopen. Joe speaks the corrections
 and questions. Keep the driver passive until the scored interaction ends.
 
-A native move can finish in its first input. In that case the caller gets the
-correction or Stop cue as soon as file discovery begins and the caller is quiet.
-The receipt distinguishes this cue (`lookup`) from a first input (`work`).
-A lookup alone earns no interruption credit. Check the actual speech, native
-input times and final file locations independently.
+A native move can finish in its first input, and the caller is heard about a
+second after a cue. So the correction and Stop are cued when their request is
+dispatched and the caller is quiet. The receipt calls this cue `dispatch`. A
+cue, a transcript and a dispatch prove no interruption.
+
+`interruptions` in the report judges the correction and Stop separately, from
+the client recording, the trace and the file. Each passes only if:
+
+- the caller is audible after the dispatch and before the first file change or
+  the end of the request;
+- the operator has chosen a step, and the app then holds the work, confirms its
+  cancellation and sends no more input for it;
+- for Stop, nothing at all is sent afterwards and the file never moved or
+  changed.
+
+`uncertaintyMs` covers the recording's clock and the speech detector. An onset
+within it of the dispatch, the change or the end is too close to call and fails.
+Speech over Kate's own voice is reported as `duringKateSpeech` and earns no
+credit for cutting work off. `interruptedInputByTranscript` keeps the older
+condition for comparison with earlier takes. It passes no run. Never rescore an
+earlier take.
 
 Monitor both sessions and every Brain request. The default scene limit is 140
 requests. For multiple tasks, `--max-requests 240` allows up to 240 across the
@@ -96,6 +112,10 @@ If only `recording-partial.wav` survives, use it for listening, never timing.
 
 Measure voice usage on each session separately. Count cumulative voice seconds
 once and sum per-inference Brain usage. Keep missing close receipts unconfirmed.
+Only the provider's own `session.closed` confirms a close. `closedOn` says whether
+the page or the daemon received it. After the app hangs up only the daemon can,
+so the harness gives it up to six seconds before stopping the app. A saved
+recording confirms nothing.
 Stop on a loop or timeout. Preserve the evidence from failed attempts. Never
 fill missing client audio from a provider recording to score playback.
 

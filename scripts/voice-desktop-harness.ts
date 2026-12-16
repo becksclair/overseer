@@ -106,6 +106,7 @@ import {
   type PageEvent,
 } from "./voice-desktop-harness-evidence.ts";
 import {
+  awaitDaemonAnswer,
   budget,
   endCall,
   readPartnerWork,
@@ -120,6 +121,12 @@ import {
   wavMs,
   withRecording,
 } from "./voice-desktop-harness-stop.ts";
+import {
+  interruptions,
+  readTrace,
+  stopFileWatch,
+  type HeardAudio,
+} from "./voice-desktop-harness-interruptions.ts";
 import {
   analyzeRecording,
   attach,
@@ -281,6 +288,25 @@ function reportCapture(report: Record<string, unknown>, heard: ClientRecording) 
     report.recordingError = `The recording is not whole: ${heard.interruption}`;
 }
 
+/** The client recording as the interruptions are judged by, if its times hold. */
+function heardAudio(report: Record<string, unknown>): HeardAudio | undefined {
+  const { audioStartMs, clockUncertaintyMs, recordingAnalysis, recordingPauses } = report;
+  if (report.recordingSource !== "client" || !recordingAnalysis || !recordingPauses)
+    return undefined;
+  if (typeof audioStartMs !== "number" || typeof clockUncertaintyMs !== "number") return undefined;
+  const { user, assistant } = recordingAnalysis as ReturnType<typeof analyzeRecording>;
+  const { caller } = recordingPauses as NonNullable<ClientRecording["pauses"]>;
+  return {
+    startedAtMs: audioStartMs,
+    clockUncertaintyMs,
+    caller: user,
+    assistant,
+    callerGaps: caller
+      .filter(({ samples }) => samples !== "present")
+      .map(({ startMs, ms }) => ({ startMs, endMs: startMs + ms })),
+  };
+}
+
 const saveTiming = (capture: ReturnType<typeof clientCapture>, evidence: string) =>
   writeFile(join(evidence, "capture-timing.json"), `${JSON.stringify(capture.timing())}\n`, {
     mode: 0o600,
@@ -419,6 +445,7 @@ async function main() {
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
   const partner = partnerCues(fixture.scene);
   const outcomes = outcomeChecks(fixture);
+  const stopFileUntouched = stopFileWatch(fixture);
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
   // A new folder, so nothing from another run is mistaken for this one's evidence.
@@ -468,6 +495,8 @@ async function main() {
   let sky: Awaited<ReturnType<typeof verifySkyService>> | undefined;
   let droppedLogLines = 0;
   const daemonClosedAt: number[] = [];
+  let cuts: ReturnType<typeof interruptions> | undefined;
+  let partnerJoinedAt: number | undefined;
   let decisions = 0;
   let failure: unknown;
   let clientSaved = false;
@@ -507,12 +536,19 @@ async function main() {
     if (finished && selected.live && failure === undefined && missed.length)
       failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
     const caller = partner.receipts();
-    if (finished && selected.live && failure === undefined && !interruptedBoth(caller.lines))
-      failure = new Error("The correction and Stop did not both interrupt active Mac work");
+    const missedCuts = (["correction", "stop"] as const).filter((name) => !cuts?.[name].passed);
+    if (finished && selected.live && failure === undefined && missedCuts.length)
+      failure = new Error(
+        `Not shown to cut off pending Mac work: ${missedCuts
+          .map((name) => `${name} (${cuts?.[name].reason ?? "not judged"})`)
+          .join(", ")}`,
+      );
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
       partnerCues: caller,
+      interruptions: cuts ?? null,
+      interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
       deltaTimes: deltaTimes(events),
@@ -640,19 +676,20 @@ async function main() {
         stdout: "pipe",
         stderr: "pipe",
       });
-      const keepLog = async (stream: ReadableStream<Uint8Array>) => {
+      const keepLog = async (stream: ReadableStream<Uint8Array>, fromDaemon: boolean) => {
         for await (const line of createInterface({ input: Readable.fromWeb(stream as never) })) {
           // One such line for each turn judged: the only Decisions requests that can be counted.
           if (line.startsWith("Register after user turn ")) decisions += 1;
-          if (line === SESSION_CLOSED_LINE) daemonClosedAt.push(Date.now());
+          // The app relays what the daemon prints on the stream of its own it came on.
+          if (fromDaemon && line === SESSION_CLOSED_LINE) daemonClosedAt.push(Date.now());
           const safe = safeLogLine(line, keys);
           if (safe === undefined) droppedLogLines += 1;
           else await appendFile(logPath, `${safe}\n`, { mode: 0o600 });
         }
       };
       logging = Promise.all([
-        keepLog(app.stdout as ReadableStream<Uint8Array>),
-        keepLog(app.stderr as ReadableStream<Uint8Array>),
+        keepLog(app.stdout as ReadableStream<Uint8Array>, true),
+        keepLog(app.stderr as ReadableStream<Uint8Array>, false),
       ]);
 
       await writeFile(
@@ -684,6 +721,7 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
+        stopFileUntouched();
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -765,7 +803,7 @@ async function main() {
               })()`);
               if (!sent) throw new Error("The partner's voice channel is not open");
             }
-            await Bun.sleep(250);
+            await Bun.sleep(partner.awaitsWork ? 50 : 250);
           }
         };
 
@@ -797,7 +835,7 @@ async function main() {
         await joining;
         stop.check();
         mark("partner.joined");
-        startedAt = lastWordAt = Date.now();
+        startedAt = lastWordAt = partnerJoinedAt = Date.now();
 
         phase = "computer-use.off.read";
         await heard(CUES.on, TURN_ON_MS);
@@ -951,6 +989,11 @@ async function main() {
       });
     if (!stereo)
       report.recordingError = "No recording was captured, and none arrived from the provider";
+    await awaitDaemonAnswer(
+      closed.kate,
+      () => daemonClosedAt.length > 0 || app?.exitCode !== null,
+      () => stop.at === undefined || stop.within(0, STOP_MS) > PROVIDER_LEFT_MS,
+    );
     page?.close();
     await stopApp();
     // Ends once the daemon, which shares the app's output, has exited too.
@@ -997,6 +1040,20 @@ async function main() {
         const mixMs = Math.max(1, stop.within(30_000, 10_000));
         await analyzeStereo(report, stereo!, selected.evidence, home, mixMs);
       });
+  }
+
+  if (partnerJoinedAt !== undefined) {
+    const joinedAtMs = partnerJoinedAt;
+    await collect("interruptions", () => {
+      const { lines } = partner.receipts();
+      cuts = interruptions({
+        trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
+        lines,
+        joinedAtMs,
+        audio: heardAudio(report),
+        stopFileUntouched: stopFileUntouched(),
+      });
+    });
   }
 
   if (sky) {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOptions } from "./voice-desktop-harness-evidence.ts";
 import {
+  awaitDaemonAnswer,
   budget,
   CLOSE_SESSIONS,
   endCall,
@@ -291,9 +292,17 @@ const steps = (order: string[]) => ({
   finishCapture: async () => void order.push("finish"),
 });
 
-describe("ending the call", () => {
-  const both = { kate: true, partner: true };
+const both = { kate: true, partner: true };
+const hungUp = (appClosedAt: number) => ({ ...receiptsOf(both).kate, appClosedAt });
+const took = async (...of: Parameters<typeof awaitDaemonAnswer>) => {
+  const from = Date.now();
+  await awaitDaemonAnswer(...of);
+  return Date.now() - from;
+};
+const yes = () => true;
+const no = () => false;
 
+describe("ending the call", () => {
   test("stops desktop work, closes both sessions with proof, then hangs up", async () => {
     const { page, sent } = callPage(both);
     const order: string[] = [];
@@ -375,6 +384,19 @@ describe("ending the call", () => {
     // It also settles a session whose recording was all there.
     const whole = withRecording(kate, { startedAt: 0, endedAt: 9_000, recordingMs: 9_000 });
     expect(withDaemonClose(whole, 1, [1_700]).state).toBe("confirmed");
+  });
+
+  test("the daemon gets time to hear the answer, but no more than the run has", async () => {
+    // Until the answer comes, or the time since the app hung up is over.
+    const at = Date.now() + 150;
+    expect(await took(hungUp(Date.now()), () => Date.now() >= at, yes)).toBeWithin(100, 1_000);
+    expect(await took(hungUp(Date.now() - 5_800), no, yes)).toBeWithin(100, 1_000);
+    // A run out of time, a close already confirmed and a session that never was do not wait.
+    expect(await took(hungUp(Date.now()), no, no)).toBeLessThan(90);
+    const confirmed = withDaemonClose(hungUp(Date.now()), 1, [Date.now()]);
+    expect(await took(confirmed, no, yes)).toBeLessThan(90);
+    const unstarted = receiptsOf({ kate: false, partner: false }).kate;
+    expect(await took(unstarted, no, yes)).toBeLessThan(90);
   });
 
   test("a finished recording is its own state, never a confirmed close", () => {

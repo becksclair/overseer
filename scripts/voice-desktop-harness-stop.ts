@@ -51,7 +51,10 @@ export function readPartnerWork(path: string | undefined, joinedAtMs: number) {
   return partnerWork(events, joinedAtMs);
 }
 
-/** Necessary but not sufficient. The separate recording review checks actual speech and effects. */
+/**
+ * The older condition, kept beside the judged interruptions so that takes can be compared: by the
+ * transcript, each line fell while input was under way. It proves no cut-off and passes no run.
+ */
 export function interruptedBoth(
   lines: readonly Pick<PartnerLineReceipt, "label" | "interrupted" | "complete">[],
 ) {
@@ -352,6 +355,23 @@ export function withDaemonClose(
   if (receipt.state === "confirmed" || receipt.state === "not-started") return receipt;
   if (sessions !== 1 || at.length !== 1) return receipt;
   return { ...receipt, closedAt: at[0]!, closedOn: "daemon", state: "confirmed" };
+}
+
+/** How long the daemon listens for the provider's answer after it asks for the close, and a margin. */
+const DAEMON_ANSWER_MS = 6_000;
+
+/**
+ * Gives the daemon that long, from when the app hung up, before it is stopped. A recording can be
+ * ready sooner. `canWait` is the run's own limit, which this never extends.
+ */
+export async function awaitDaemonAnswer(
+  receipt: Receipt,
+  heard: () => boolean,
+  canWait: () => boolean,
+) {
+  if (receipt.state !== "unconfirmed" && receipt.state !== "recording-complete") return;
+  const until = (receipt.appClosedAt ?? Date.now()) + DAEMON_ANSWER_MS;
+  while (!heard() && canWait() && Date.now() < until) await Bun.sleep(100);
 }
 
 /** Adds what the provider's recording says. The daemon asks for it only after it has hung up. */
