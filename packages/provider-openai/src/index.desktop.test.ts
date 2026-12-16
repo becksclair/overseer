@@ -3744,6 +3744,14 @@ test("activity ends with its own task, however it ends", async () => {
   expect(done).not.toMatch(/in progress|Excalidraw/u);
 });
 
+test("a question before the first host status has an answer other than no update", async () => {
+  const f = await macTask();
+  const [pending] = silent(f.sent);
+  expect(pending!.content).toContain("handling this request");
+  expect(pending!.content).toContain("you're on it");
+  expect(pending!.content).toContain("not that there's no update");
+});
+
 test("Live knows the current activity before she finishes asking", async () => {
   const f = await macTask();
   f.work();

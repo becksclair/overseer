@@ -562,7 +562,7 @@ const DESKTOP_RETIRED = "Mm.";
 const DESKTOP_LISTENING = /^(?:yeah|ok(?:ay)?|uh[- ]?huh|m+[- ]?hm+|hm+|m+)[.!…]*$/iu;
 const DESKTOP_EXPIRED = "I stopped the paused Mac task when the clarification timed out.";
 const DESKTOP_PENDING =
-  "The Mac operator is handling this request. A natural acknowledgment is fine, then wait quietly. Only operator updates for this request establish progress, a blocker or an outcome. Never infer one from silence or earlier work.";
+  "The Mac operator is handling this request. A natural acknowledgment is fine, then wait quietly. If she asks how it's going before any update, say you're on it, not that there's no update. Only operator updates for this request establish progress, a blocker or an outcome. Never infer one from silence or earlier work.";
 const DESKTOP_CONTEXT =
   "Silent host status, only for when she asks how the Mac task is going. Don't bring it up.";
 const DESKTOP_OVER = "That Mac task is over. Its earlier host status no longer applies.";

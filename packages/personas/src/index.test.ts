@@ -172,6 +172,16 @@ describe("persona packages", () => {
     expect(OPENAI_LIVE_CALL_RULES).not.toContain("Computer Use");
   });
 
+  test("a question about Mac work gets its status, never that there is no update", () => {
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain(
+      "what you're on, what blocks it or what it waits for",
+    );
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("let me check");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("Never say there's no update");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("Only a verified step is done");
+    expect(OPENAI_LIVE_DESKTOP_RULES).not.toContain("none yet");
+  });
+
   test("gives an OpenAI Live call rules that name no tools", () => {
     for (const rule of [
       "Never mention a backend, operator, handoff, delegation",
