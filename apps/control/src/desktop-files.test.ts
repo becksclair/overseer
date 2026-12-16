@@ -116,6 +116,11 @@ test("the first file lookup needs no handle and never offers a placeholder capab
     );
   }
   expect(listing.description).toContain('{"folder":"root"}');
+  for (const tool of [listing, search]) {
+    const schema = JSON.stringify(tool.inputSchema.toJSONSchema({ io: "input" }));
+    expect(schema).toContain("Omit cursor");
+    expect(schema).toContain("same truncated listing or search");
+  }
 });
 
 test("all file tools require strict raw arguments and opaque handles", () => {

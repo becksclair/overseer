@@ -321,6 +321,30 @@ const inspectStep = async (token: unknown) =>
     "desktop",
   );
 
+test("a repeat anywhere in concurrent discovery can report before any sibling starts", async () => {
+  const looked = { name: "desktop_list_windows", arguments: { app: "Finder" } };
+  const folder = { name: "desktop_list_folder", arguments: { folder: "root" } };
+  const change = { name: "desktop_launch_app", arguments: { app: "Finder" } };
+  let started = 0;
+  const { binding, batch, state } = proposalFixture(async () => {
+    started++;
+    return { kind: "windows", windows: [], omitted: 0 };
+  });
+  const host = binding.desktop!;
+  for (let i = 0; i < 3; i++) await Promise.all(batch([[looked.name, looked.arguments]]));
+  expect(host.finishOnRepeat!([folder])).toBe(false);
+  // A preceding input can change what the later read will see.
+  expect(host.finishOnRepeat!([change, looked])).toBe(false);
+  expect(host.finishOnRepeat!([folder, change, looked])).toBe(false);
+  expect(host.finishOnRepeat!([folder, looked, change])).toBe(true);
+  expect(host.canReport!("effect")).toBe(false);
+  expect(host.canReport!("observed")).toBe(true);
+  expect(host.finishOnRepeat!([looked])).toBe(false);
+  await expect(Promise.all(batch([[looked.name, looked.arguments]]))).rejects.toThrow("live grant");
+  expect(started).toBe(3);
+  expect(state.stopped).toHaveLength(1);
+});
+
 test("independent calls overlap and conflicting effects run in the proposed order", async () => {
   const trace: string[] = [];
   const gate = Promise.withResolvers<void>();
@@ -1524,6 +1548,21 @@ function evidence(readOnly = false) {
   return { ...p, play, queue: (result: object) => (next = result) };
 }
 
+test("a known input repeat is decidable after file lookups but not after a window read", async () => {
+  const { binding, play, state } = evidence();
+  await play([activating, activating, activating]);
+  const host = binding.desktop!;
+  const input = { name: activating[0], arguments: activating[1] };
+  const lookup = { name: "desktop_list_folder", arguments: { folder: "root" } };
+  const windows = { name: "desktop_list_windows", arguments: {} };
+  expect(host.finishOnRepeat!([windows, input])).toBe(false);
+  expect(host.finishOnRepeat!([lookup, windows, lookup, input])).toBe(false);
+  expect(host.finishOnRepeat!([lookup, input])).toBe(true);
+  expect(host.canReport!("observed")).toBe(true);
+  expect(host.canReport!("effect")).toBe(false);
+  expect(state.stopped).toHaveLength(1);
+});
+
 test.each<[string, Scene[], boolean[]]>([
   ["a fresh view can show that the goal is already met", [look()], [true]],
   ["a list can answer before any input", [listing([draft])], [true]],
@@ -1751,7 +1790,18 @@ test.each(["answer", "tool", "revoked", "stale", "unmarked"] as const)(
     if (outcome !== "revoked" && outcome !== "stale") {
       expect(fixture.requests).toHaveLength(5);
       expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
-      expect(wire.at(-1)).toContain("A repeated step was withheld");
+      const { messages, tools } = JSON.parse(wire.at(-1)!);
+      expect(messages.at(-1)).toEqual({
+        role: "system",
+        content: expect.stringMatching(/^A repeated step was withheld/u),
+      });
+      expect(messages.at(-2).role).toBe("user");
+      expect(messages.at(-2).content.at(-1).type).toBe("image_url");
+      expect(JSON.stringify(messages.slice(0, -1))).not.toContain("A repeated step was withheld");
+      expect(tools).toEqual([]);
+      expect(JSON.parse(wire.at(-2)!).tools.length).toBeGreaterThan(0);
+      expect(wire.slice(0, -1).join("")).not.toContain("A repeated step was withheld");
+      expect(JSON.stringify(events)).not.toContain("A repeated step was withheld");
       expect(wire.at(-1)).not.toContain("tool_call_4");
       expect(wire[1]).not.toContain("These controls look familiar");
       expect(wire[2]).toContain("These controls look familiar");
@@ -1801,7 +1851,17 @@ test.each(["corrected", "repeated", "action", "revoked"] as const)(
     expect(wire.at(-1)).not.toContain(first);
     expect(JSON.stringify(events)).not.toContain(first);
     if (outcome !== "revoked") {
-      expect(wire.at(-1)).toContain("Answer from the current evidence only");
+      const { messages, tools } = JSON.parse(wire.at(-1)!);
+      expect(messages.at(-1)).toEqual({
+        role: "system",
+        content: expect.stringMatching(/^Answer from the current evidence only/u),
+      });
+      expect(JSON.stringify(messages.slice(0, -1))).not.toContain(
+        "Answer from the current evidence only",
+      );
+      expect(tools).toEqual([]);
+      expect(JSON.parse(wire.at(-2)!).tools.length).toBeGreaterThan(0);
+      expect(JSON.stringify(events)).not.toContain("Answer from the current evidence only");
       expect(fixture.requests.at(-1)?.fields).toContain("tool_choice");
     }
     if (outcome === "corrected") {

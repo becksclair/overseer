@@ -52,6 +52,22 @@ type Grant = { current: () => boolean; signal: AbortSignal; release: () => void 
 type HostCall = Parameters<OperatorToolBinding["invoke"]>[2];
 type Desktop = NonNullable<OperatorToolBinding["desktop"]>;
 type Rejection = Parameters<NonNullable<Desktop["onRejected"]>>[0];
+type InvalidCursor = { invalidCursor: "desktop_list_folder" | "desktop_find_entries" };
+type Correction = Rejection | InvalidCursor | "report" | "stalled";
+
+// Use fixed host text only. Never copy a rejected value, name or ID into an instruction.
+function correctionNote(correction: Correction) {
+  if (correction === "stalled")
+    return "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Report only verified progress, the current evidence and what is missing or still blocked. Do not claim completion.";
+  if (correction === "report")
+    return "Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
+  const reason = typeof correction === "string" ? correction : "raw_arguments";
+  const hint =
+    typeof correction === "string"
+      ? ""
+      : ` ${correction.invalidCursor} had an invalid cursor. Omit cursor for the first page. For a continuation use only the cursor returned by that same truncated listing or search.`;
+  return `Adapter proposalCorrection (${reason}). None of the rejected proposal ran.${hint} Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.`;
+}
 
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -252,10 +268,14 @@ function chordIdentity(value: string) {
   return [[...flags].toSorted(), target];
 }
 
+function refusalEffect(code: unknown) {
+  return code === "PriorStepIncomplete" ? "skipped" : "refused";
+}
+
 function reportedEffect(name: string, data: unknown) {
   if (!data || typeof data !== "object") return { effect: "unknown" };
-  const { kind, action, completed, effect, proof } = data as Record<string, unknown>;
-  if (kind === "refused") return { effect: "refused" };
+  const { kind, code, action, completed, effect, proof } = data as Record<string, unknown>;
+  if (kind === "refused") return { effect: refusalEffect(code) };
   if (kind !== "action" || action !== name || completed !== true) return { effect: "unknown" };
   if (effect === "changed" || effect === "unchanged")
     return {
@@ -325,7 +345,7 @@ function displayName(value: unknown, ids: Set<string>, edits: Set<string>) {
 
 type FileStep = {
   input: string;
-  effect?: "verified" | "refused" | "unknown";
+  effect?: "verified" | "refused" | "skipped" | "unknown";
   proofKind?: "file_moved" | "file_renamed";
   fileName?: string;
   folderName?: string;
@@ -333,6 +353,9 @@ type FileStep = {
   entryType?: "file" | "folder";
   entryCount?: number;
   truncated?: boolean;
+  complete?: boolean;
+  continued?: boolean;
+  repeatedPage?: boolean;
   omittedCount?: number;
   omitted?: boolean;
 };
@@ -353,7 +376,7 @@ function fileResult(
   const unknown = { step: { input, effect: "unknown" as const } };
   if (!data || typeof data !== "object") return unknown;
   const row = data as Record<string, unknown>;
-  if (row.kind === "refused") return { step: { input, effect: "refused" } };
+  if (row.kind === "refused") return { step: { input, effect: refusalEffect(row.code) } };
   const fileName = (value: string) =>
     fileSuffix.test(value) ? displayName(value, ids, edits) : undefined;
   if (listing) {
@@ -380,6 +403,9 @@ function fileResult(
       entryCount: entries.length,
       folderName: displayName(row.folderName, ids, edits),
       truncated: typeof truncated === "boolean" ? truncated : undefined,
+      complete: typeof row.complete === "boolean" ? row.complete : undefined,
+      continued: typeof args.cursor === "string" || undefined,
+      repeatedPage: row.repeatedPage === true || undefined,
       omittedCount:
         typeof missing === "number" && Number.isSafeInteger(missing) && missing >= 0
           ? missing
@@ -637,10 +663,38 @@ function fileChange(kind?: string) {
   return kind === "file_moved" || kind === "file_renamed";
 }
 
+// Keep window guidance separate from permission to perform an input. Only
+// a real refusal (not a skipped sibling) can support a refusal notice.
+function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep) {
+  if (step?.entryCount !== undefined) return "listing";
+  if (step?.entryType) return "metadata";
+  if (!data || typeof data !== "object" || !("kind" in data)) return "other";
+  if (
+    name === "desktop_list_windows" &&
+    data.kind === "windows" &&
+    "windows" in data &&
+    Array.isArray(data.windows)
+  )
+    return "windows";
+  if (name === "desktop_observe" && image) return "view";
+  if (
+    (name === "desktop_observe" ||
+      name === "desktop_activate_window" ||
+      name === "desktop_launch_app") &&
+    data.kind === "refused" &&
+    "code" in data &&
+    refusalEffect(data.code) === "refused"
+  )
+    return "denied";
+  return "other";
+}
+
 // Only projections which already went to this dispatch's provider are eligible.
 // The summary overlaps the ordered steps. Counts describe matching observations
 // and input attempts, never current state, clipboard contents or task success.
 class StepHistory {
+  constructor(private readonly canPair: boolean) {}
+
   readonly #steps: PriorStep[] = [];
   #firstWindowTitle?: string;
   #firstSelection?: Readback;
@@ -652,20 +706,35 @@ class StepHistory {
   // Return only fixed guidance. Repetition flags come from the binding, never from
   // labels or the provider. A lookup alone cannot establish that a change ran.
   guidance(frames: Frame[], ids: Set<string>, edits: Set<string>) {
+    const reads = new Set<ReturnType<typeof lookupKind>>();
     let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
       fileChange(proofKind),
     );
     let checked = true,
       repeatedPage = false,
+      emptyListing = false,
       refusedDrag = false,
       repeatedRoute = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       const step = fileResult(frame, ids, edits)?.step;
       performed ||= step?.effect === "verified" && fileChange(step.proofKind);
-      const listing = step?.entryCount !== undefined;
-      checked &&= listing && row?.reviewVerifiedChange === true;
-      repeatedPage ||= listing && row?.repeatedPage === true;
+      const kind = lookupKind(frame, step);
+      reads.add(kind);
+      checked &&= kind === "listing" && row?.reviewVerifiedChange === true;
+      repeatedPage ||= step?.repeatedPage === true;
+      // An empty search, a later page and a hidden or skipped entry say
+      // nothing about whether the visible folder itself is empty.
+      emptyListing ||=
+        step?.input === "list_folder" &&
+        step.entryCount === 0 &&
+        step.complete === true &&
+        step.truncated === false &&
+        !step.continued &&
+        row !== undefined &&
+        row.cursor === undefined &&
+        !row.omitted &&
+        !row.omittedCount;
       refusedDrag ||=
         (frame.original.name === "desktop_drag" || frame.original.name === "desktop_draw") &&
         row?.kind === "refused" &&
@@ -686,11 +755,58 @@ class StepHistory {
         change +
         "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
       );
-    if (repeatedPage)
-      return (
-        change +
-        "\nThe Mac returned a page you already checked. Use a different source of evidence or report what is missing from the checked location. Respect any omissions and remaining pages."
+    const notice = (text: string) => ({
+      role: "system",
+      content: change ? change.trim() + " " + text : text,
+    });
+    // File handles and images are current-step evidence. If the task needs
+    // both, another separate read will replace one with the other again.
+    if (
+      !reads.has("other") &&
+      !performed &&
+      !emptyListing &&
+      !repeatedRoute &&
+      (reads.has("listing") ||
+        this.#steps.some((step) => "entryCount" in step && step.entryCount !== undefined))
+    ) {
+      const prior = this.#steps.findLast(
+        (step) =>
+          step.captured ||
+          (step.effect !== "skipped" &&
+            (step.input === "observe" ||
+              step.input === "activate_window" ||
+              step.input === "launch_app")),
       );
+      // A folder or window list cannot resolve a failed attempt to reach
+      // an app. A successful view can, even in this batch.
+      if (
+        !reads.has("view") &&
+        (reads.has("denied") || (prior?.effect === "refused" && !prior.captured))
+      )
+        return notice(
+          "The Mac refused an earlier window step. File names and sizes cannot tell you what a document shows or whether it is empty. If the task is blocked on window access, answer now with [observed]. Report the verified location, the refusal and what you could not verify. Do not retry the same route without new evidence.",
+        );
+      if (
+        this.canPair &&
+        !(reads.has("listing") && reads.has("view")) &&
+        (reads.has("windows") ||
+          reads.has("view") ||
+          (repeatedPage &&
+            (prior?.captured || this.#steps.some((step) => step.input === "list_windows"))))
+      )
+        return notice(
+          "If you need a folder listing and the contents of a visible window, request desktop_list_folder and desktop_observe together in one step. The next step will replace this evidence. Listing folders or windows cannot open a file. If blocked, answer now with [observed] and report the blocker.",
+        );
+    }
+    if (emptyListing || repeatedPage) {
+      const fact = emptyListing
+        ? "A complete folder listing returned no visible entries. An empty destination is fine."
+        : "The Mac returned a page you already checked. An empty continuation, a name search, an incomplete listing or an unchecked subfolder does not establish absence.";
+      return notice(
+        fact +
+          " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
+      );
+    }
     if (repeatedRoute)
       return (
         change +
@@ -722,7 +838,7 @@ class StepHistory {
         operation: "operation" in step ? step.operation : undefined,
       };
       remember(this.#proofs, JSON.stringify(proof), proof);
-    } else if (effect) {
+    } else if (effect && effect !== "skipped") {
       // Matching redacted rows do not establish that the same key, text or target
       // was used. Keep a representative without inferring a repeat count.
       const comparable =
@@ -878,6 +994,7 @@ function desktopBudget(
   body: Record<string, unknown>,
   images: Frame[],
   route: ReturnType<typeof fireworksRoute>,
+  correction?: Correction,
 ) {
   const {
     model,
@@ -886,6 +1003,11 @@ function desktopBudget(
   const messages = body.messages;
   if (!Array.isArray(messages)) throw unavailable();
   const group = images.length ? messages.at(-1) : undefined;
+  const latest = messages.at(group ? -2 : -1);
+  // The model can ignore disabled tool descriptions and instructions buried
+  // in results. Follow the checked evidence (including images) with a host
+  // message on this provider copy only. Its full cost is mandatory.
+  if (correction) messages.push({ role: "system", content: correctionNote(correction) });
   const imageParts = new Set(images.map((_, i) => group.content[i * 2 + 1]));
   const text = JSON.stringify(body, (_key, value) =>
     imageParts.has(value) ? { type: "image_url", image_url: { url: "" } } : value,
@@ -894,16 +1016,19 @@ function desktopBudget(
     { type: "text" as const, text },
     ...images.map(() => ({ type: "image" as const, data: "", mimeType: "image/png" })),
   ];
-  const fits = (suffix: string) => {
+  const fits = (suffix: string, notice?: { role: string; content: string }) => {
     const content = [
       ...mandatory,
-      { type: "text" as const, text: JSON.stringify(suffix).slice(1, -1) },
+      {
+        type: "text" as const,
+        text: JSON.stringify(suffix).slice(1, -1) + (notice ? "," + JSON.stringify(notice) : ""),
+      },
     ];
     const projected = normalizeContext({ messages: [{ role: "user", timestamp: 0, content }] });
     return clampMaxTokensToContext(model, projected, maxTokens) === maxTokens;
   };
   if (!fits("")) throw unavailable();
-  return { fits, latest: messages.at(group ? -2 : -1) };
+  return { fits, latest, messages };
 }
 
 /** One dispatch. The agent sees only sanitized calls and fixed receipts. Only the
@@ -951,7 +1076,9 @@ export class ObservationRun {
           name !== "desktop_inspect_elements",
       )
     )
-      this.#steps = new StepHistory();
+      this.#steps = new StepHistory(
+        this.#names.includes("desktop_list_folder") && this.#names.includes("desktop_observe"),
+      );
   }
 
   current() {
@@ -1125,7 +1252,11 @@ export class ObservationRun {
       const file = fileResult(frame, this.#ids, this.#edits);
       if (file) {
         frame.fileStep = file.step;
-        if (file.step.effect === "refused" || file.step.effect === "unknown") {
+        if (
+          file.step.effect === "refused" ||
+          file.step.effect === "skipped" ||
+          file.step.effect === "unknown"
+        ) {
           // A failed lookup supplied no evidence and sent no input. It cannot
           // refill a spent correction or spend one that is still available.
           if (actionKeys(frame.original).length) blocked = true;
@@ -1167,7 +1298,7 @@ export class ObservationRun {
   async stream(
     ctx: TranscriptContext,
     options?: SimpleStreamOptions,
-    correction?: Rejection | "report" | "stalled",
+    correction?: Correction,
   ): Promise<ReturnType<typeof createAssistantMessageEventStream>> {
     this.#stage = "authority";
     const signal = this.#grants.length
@@ -1213,27 +1344,24 @@ export class ObservationRun {
         },
         validate: (body: Record<string, unknown>) => {
           prefix = validateRequest(body, this.#names, this.#prefix, frames, !!this.#steps);
-          if (reportOnly && Array.isArray(body.tools)) {
-            body.tool_choice = "none";
-            body.tools[0].function.description +=
-              correction === "stalled"
-                ? " A repeated step was withheld. None of that proposal ran. No more tools. Begin with [observed]. Report only verified progress, the current evidence and what is missing or still blocked. Do not claim completion."
-                : " Answer from the current evidence only. Begin with [observed]. Report the state you can see and what remains unconfirmed. Do not claim you made a change. Do not call tools.";
-          } else if (correction && Array.isArray(body.tools)) {
-            body.tools[0].function.description +=
-              " Adapter proposalCorrection (" +
-              correction +
-              "). None of the rejected proposal ran. Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.";
-          }
           if (desktop) {
-            const { fits, latest } = desktopBudget(body, images, this.route);
+            if (reportOnly) {
+              // This is a text-only request, not another opportunity to propose
+              // actions. Check the original grant above and refuse calls below
+              // even if the provider disregards both fields.
+              body.tools = [];
+              body.tool_choice = "none";
+            }
+            const { fits, latest, messages } = desktopBudget(body, images, this.route, correction);
             if (frames.length && this.#steps) {
               const history = this.#steps.project(this.#ids, this.#edits, this.fence, fits);
               latest.content += history;
               if (!correction) {
                 // Never displace evidence to fit an advisory.
                 const check = this.#steps.guidance(frames, this.#ids, this.#edits);
-                if (check && fits(history + check)) latest.content += check;
+                if (typeof check === "string") {
+                  if (check && fits(history + check)) latest.content += check;
+                } else if (fits(history, check)) messages.push(check);
               }
             }
           }
@@ -1320,6 +1448,9 @@ export class ObservationRun {
             const owner = messages[index];
             const text =
               "Only the current request below authorizes work. All earlier tasks are historical, including interrupted requests and failed calls. Do not retry them." +
+              (this.#names.includes("desktop_list_folder")
+                ? " Check prerequisites first. If an item needed for this task is missing from the requested location, report the specific blocker immediately with [observed]. A complete check is enough. Never claim absence based on an incomplete or filtered result alone."
+                : "") +
               (references?.length
                 ? "\nUse these earlier caller words only to resolve references.\n" +
                   this.fence({ priorCallerRequests: references })
@@ -1370,15 +1501,16 @@ export class ObservationRun {
       if (reportOnly && (answer.stopReason !== "stop" || calls.length))
         throw this.#failure("invalid_output");
       if (desktop && answer.stopReason === "toolUse") {
-        const reason = conflict ?? this.#preflight(calls, ctx);
-        if (reason) {
+        const issue = conflict ?? this.#preflight(calls, ctx);
+        if (issue) {
+          const reason = typeof issue === "string" ? issue : "raw_arguments";
           this.#stage = reason;
           const proposal = proposalDigest(reason, calls);
           if (!this.#corrected && !this.#invalid.has(proposal)) {
             this.#corrected = true;
             this.#invalid.add(proposal);
             attemptRecord?.({ rejection: reason });
-            return this.stream(ctx, options, reason);
+            return this.stream(ctx, options, issue);
           }
           throw unavailable();
         }
@@ -1394,10 +1526,8 @@ export class ObservationRun {
           )
         )
           throw this.#failure("call_binding");
-        // Only a blocked first step permits an early report. Never start a
-        // sibling or feed the withheld proposal back as if it had run.
-        const first = calls[0];
-        if (frames.length && first && desktop.finishOnRepeat?.(first.name, first.arguments)) {
+        // Never start a sibling or present the withheld batch as executed.
+        if (frames.length && desktop.finishOnRepeat?.(calls)) {
           attemptRecord?.({ rejection: "repeated_step" });
           return this.stream(ctx, options, "stalled");
         }
@@ -1429,7 +1559,7 @@ export class ObservationRun {
     }
   }
 
-  #preflight(calls: ToolCall[], ctx: TranscriptContext): Rejection | undefined {
+  #preflight(calls: ToolCall[], ctx: TranscriptContext): Rejection | InvalidCursor | undefined {
     if (!calls.length) return "missing_tool";
     const ids = new Set<string>();
     const declarations = getCurrentTools(ctx.messages);
@@ -1442,8 +1572,16 @@ export class ObservationRun {
         return "malformed_id";
       if (ids.has(call.id)) return "duplicate_id";
       ids.add(call.id);
-      if (call.argumentsError || !tool.inputSchema.safeParse(call.arguments).success)
+      if (call.argumentsError) return "raw_arguments";
+      const parsed = tool.inputSchema.safeParse(call.arguments);
+      if (!parsed.success) {
+        if (
+          (call.name === "desktop_list_folder" || call.name === "desktop_find_entries") &&
+          parsed.error.issues.some((issue) => issue.path[0] === "cursor")
+        )
+          return { invalidCursor: call.name };
         return "raw_arguments";
+      }
       const declaration = declarations.find((t) => t.name === call.name);
       if (!declaration) throw unavailable();
       try {
