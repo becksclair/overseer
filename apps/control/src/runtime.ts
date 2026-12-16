@@ -1465,13 +1465,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (spokenDesktop?.run.id === task.commandId) {
         const { run, deliver, hostLabel } = spokenDesktop;
         spokenDesktop = undefined;
+        let pending = false;
         try {
           if (committed.type === "TaskCompleted" && committed.payload.summary)
-            deliver(committed.payload.summary, hostLabel);
+            pending = !deliver(committed.payload.summary, hostLabel);
           else if (committed.type !== "TaskCancelled")
-            deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
+            pending = !deliver(desktopFailure ?? "I couldn't confirm the result on your Mac.");
         } finally {
-          run.finish();
+          run.finish(pending ? "pending-answer" : undefined);
         }
       }
       void deliverTerminalCallback(committed);
@@ -2976,7 +2977,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     failure?: string;
     run: DesktopRun;
     hostLabel?: DesktopHostScope;
-    deliver: (summary: string, hostLabel?: DesktopHostScope) => void;
+    deliver: (summary: string, hostLabel?: DesktopHostScope) => boolean;
   };
   let spokenDesktop: SpokenDesktop | undefined;
   let waitForDesktopStop: Promise<void> | undefined;

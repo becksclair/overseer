@@ -91,6 +91,41 @@ test("the first local speech edge holds the next proposal, unrelated speech rele
   expect(run.speechEpoch()).toBeGreaterThan(before);
   run.finish();
 });
+test.each([
+  "correct",
+  "resume",
+  "cancel",
+  "revoke",
+  "new",
+  "wrong turn",
+  "late speech",
+  "delivered",
+] as const)(
+  "a pending final preserves uncertain file state only for the correction on that hold (%s)",
+  (event) => {
+    const { access } = fixture();
+    access.set(owner, true);
+    const first = access.begin(owner, "initial", "on")!;
+    first.fileScope!.unconfirmed = true;
+    if (event !== "late speech") access.speech(owner, "start", "speech");
+    first.finish(event === "delivered" ? undefined : "pending-answer");
+    expect(first.current()).toBe(false);
+    if (event === "resume" || event === "cancel") access.speech(owner, event, "speech");
+    if (event === "revoke") {
+      access.set(owner, false);
+      access.set(owner, true);
+    }
+    access.speech(owner, "start", "speech");
+    access.speech(owner, "replace", "speech");
+    const dependent = event === "new" ? undefined : event === "wrong turn" ? "other" : "speech";
+    const next = access.begin(owner, "next", "on", dependent)!;
+    expect(next.fileScope === first.fileScope).toBe(event === "correct");
+    expect(!!next.fileScope?.unconfirmed).toBe(event === "correct");
+    next.finish();
+    expect(access.begin(owner, "third", "on", "speech")!.fileScope).not.toBe(first.fileScope);
+  },
+);
+
 for (const event of ["cancel", "replace", "off", "disconnect", "reset", "hangup"] as const) {
   test(event + " revokes a held action and discards a late result", async () => {
     const { access, interrupted } = fixture();

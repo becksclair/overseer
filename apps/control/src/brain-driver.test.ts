@@ -2357,6 +2357,7 @@ describe("brain driver", () => {
     "independent",
     "fresh-status",
     "move-receipt",
+    "move-held-final",
     "move-then-uncertain",
     "cycle",
     "no-window",
@@ -2377,7 +2378,8 @@ describe("brain driver", () => {
       // Exercise ordinary speech immediately before a real foreground read, correction
       // or cancellation on the same connection. No account or real service is used.
       const fileScopes: unknown[] = [];
-      const isReplacement = scenario === "replace" || scenario === "independent";
+      const heldFinal = scenario === "move-held-final";
+      const isReplacement = heldFinal || scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
       const errors: unknown[] = [];
@@ -2455,9 +2457,12 @@ describe("brain driver", () => {
       const deliveries = spyOn(gateway, "deliverVisualAnswer");
       const cannotConfirm = ["unseen", "unconfirmed", "refused", "no-window"].includes(scenario);
       const file = { source: crypto.randomUUID(), folder: crypto.randomUUID() };
-      const withFile = scenario === "move-receipt" || scenario === "move-then-uncertain";
-      const answer =
-        scenario === "move-receipt"
+      const withFile =
+        heldFinal || scenario === "move-receipt" || scenario === "move-then-uncertain";
+      const liveCall = { voiceSessionId: "desktop-call", providerSessionId: "mac-live" };
+      const answer = heldFinal
+        ? "I moved it to Ready."
+        : scenario === "move-receipt"
           ? "No move needed. The file was already there."
           : cannotConfirm
             ? "The move is complete."
@@ -2473,6 +2478,24 @@ describe("brain driver", () => {
       const encoded = png.toString("base64");
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
+        if (heldFinal && wire.length === 2) {
+          // Joe starts correcting the destination while the final answer is in flight.
+          gateway.desktopSpeechStarted(liveCall);
+          fixture.end({});
+          fixture.answer(() => "The move to Archive finished.");
+          return;
+        }
+        if (heldFinal && wire.length === 3) {
+          fixture.end({
+            toolCall: "desktop_move_file",
+            toolArguments: JSON.stringify({
+              source: crypto.randomUUID(),
+              folder: crypto.randomUUID(),
+            }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
         if (withFile && wire.length === 1) {
           fixture.end({ toolCall: "desktop_move_file", toolArguments: JSON.stringify(file) });
           fixture.answer(() => "");
@@ -2523,11 +2546,12 @@ describe("brain driver", () => {
             installed: () => true,
             files: async (run) => {
               fileScopes.push(run.fileScope);
+              if (heldFinal && fileScopes[0] !== run.fileScope) return undefined;
               if (withFile)
                 return {
                   tools: desktopFileTools,
                   sourceKey: (value) => value,
-                  async invoke(name) {
+                  async invoke(name, input) {
                     calls.push(name);
                     return {
                       kind: "action",
@@ -2536,7 +2560,7 @@ describe("brain driver", () => {
                       effect: "verified",
                       proof: {
                         kind: "file_moved",
-                        folder: file.folder,
+                        folder: (input as typeof file).folder,
                         name: "private-name.txt",
                         sourceAbsent: true,
                       },
@@ -2692,17 +2716,21 @@ describe("brain driver", () => {
         await until(() => calls.length > 0, 3500);
         if (isReplacement) {
           const correction =
-            scenario === "replace"
+            scenario !== "independent"
               ? "No, use Ready instead."
               : "Create a diagram with an arrow in the drawing window.";
-          owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          if (heldFinal) {
+            await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
+            expect(sent.join("")).not.toContain("The move to Archive finished.");
+          } else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           push!({
             type: "session.input_transcript.delta",
             delta: correction,
             start_ms: 850,
             end_ms: 980,
           });
-          owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+          if (heldFinal) gateway.desktopSpeechEnded(liveCall);
+          else owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
           push!({
             type: "session.delegation.created",
             delegation: { id: "visual-2", type: "delegation", target: "client" },
@@ -2712,22 +2740,37 @@ describe("brain driver", () => {
           await until(() => sent.some((e) => e.includes(answer)), 5000);
           expect(fileScopes).toHaveLength(2);
           expect(fileScopes[0]).toBeDefined();
-          expect(fileScopes[0] === fileScopes[1]).toBe(scenario === "replace");
-          expect(wire).toHaveLength(3);
-          for (const step of wire.slice(1)) {
+          expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
+          expect(wire).toHaveLength(heldFinal ? 4 : 3);
+          for (const step of wire.slice(-2)) {
             expect(step).toContain(correction);
             expect(step).toContain("Only the current request below authorizes work");
-            if (scenario === "replace") {
+            if (scenario !== "independent") {
               expect(step).toContain("priorCallerRequests");
-              expect(step.split(question)).toHaveLength(2);
+              // A completed task also has an ordinary historical user turn. Only
+              // the new caller message may carry the scoped correction reference.
+              const current = step.slice(
+                step.indexOf("Only the current request below authorizes work"),
+              );
+              expect(current.split(question)).toHaveLength(2);
+              if (!heldFinal) expect(step.split(question)).toHaveLength(2);
             } else {
               expect(step).not.toContain("priorCallerRequests");
               expect(step).not.toContain(question);
             }
           }
-          expect(wire[1]).not.toContain(encoded);
-          expect(wire[2]).toContain(encoded);
-          expect(png.every((b) => b === 0)).toBe(true);
+          if (heldFinal) {
+            expect(wire[2]).not.toContain(file.source);
+            expect(sent.join("")).not.toContain("The move to Archive finished.");
+            expect(wire[2]).toContain("The move to Archive finished.");
+            expect(wire[2]!.indexOf("The move to Archive finished.")).toBeLessThan(
+              wire[2]!.indexOf("Only the current request below authorizes work"),
+            );
+          } else {
+            expect(wire[1]).not.toContain(encoded);
+            expect(wire[2]).toContain(encoded);
+            expect(png.every((b) => b === 0)).toBe(true);
+          }
         } else if (scenario === "move-then-uncertain") {
           await until(() => disposed, 3500);
           const uncertain = "One input could not be confirmed.";
@@ -2836,19 +2879,19 @@ describe("brain driver", () => {
             ? ["desktop_observe", "desktop_inspect_elements"]
             : scenario === "fresh-status"
               ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-              : scenario === "move-then-uncertain"
-                ? ["desktop_move_file", "desktop_activate_window"]
-                : scenario === "move-receipt"
-                  ? ["desktop_move_file"]
-                  : scenario === "cycle"
-                    ? Array(3).fill("desktop_activate_window")
-                    : isReplacement
-                      ? ["desktop_observe", "desktop_activate_window"]
-                      : [
-                          scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                            ? "desktop_activate_window"
-                            : "desktop_observe",
-                        ],
+              : withFile
+                ? scenario === "move-then-uncertain"
+                  ? ["desktop_move_file", "desktop_activate_window"]
+                  : Array(heldFinal ? 2 : 1).fill("desktop_move_file")
+                : scenario === "cycle"
+                  ? Array(3).fill("desktop_activate_window")
+                  : isReplacement
+                    ? ["desktop_observe", "desktop_activate_window"]
+                    : [
+                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                          ? "desktop_activate_window"
+                          : "desktop_observe",
+                      ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);

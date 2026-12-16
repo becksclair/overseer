@@ -172,6 +172,41 @@ mac(
 );
 
 mac(
+  "an answer held during speech keeps the original Finder folder, never its handles",
+  async () => {
+    const { env, script, identity } = folder();
+    const other = folder();
+    const { access, start } = task();
+    writeFileSync(join(identity.path, "checked.txt"), "synthetic");
+    const original = start("archive");
+    const files = await openFinderFiles(env, original, script);
+    const old = await files!.invoke("desktop_list_folder", {}, grantFor(original));
+    if (old.kind !== "entries") throw new Error("Missing root");
+    const handle = old.entries[0]!.handle;
+    access.speech(caller, "start", "speech");
+    original.finish("pending-answer");
+    expect(original.signal.aborted).toBe(true);
+    expect(await files!.invoke("desktop_list_folder", {}, grantFor(original))).toMatchObject({
+      kind: "cancelled",
+    });
+    access.speech(caller, "replace", "speech");
+    const next = access.begin(caller, "ready", "on", "speech")!;
+    const reopened = await openFinderFiles(other.env, next, other.script);
+    expect(await reopened!.invoke("desktop_list_folder", {}, grantFor(next))).toMatchObject({
+      kind: "entries",
+      entries: [{ name: "checked.txt" }],
+    });
+    expect(
+      await reopened!.invoke("desktop_entry_metadata", { entry: handle }, grantFor(next)),
+    ).toMatchObject({
+      kind: "refused",
+      code: "StaleEntry",
+    });
+    next.finish();
+  },
+);
+
+mac(
   "a correction cannot switch to another Finder folder after the pinned root has gone away",
   async () => {
     const before = folder(),

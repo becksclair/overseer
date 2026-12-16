@@ -16,7 +16,7 @@ type Connection = {
   state: (state: ComputerUseState) => void;
   enabled: boolean;
   speechEpoch: number;
-  hold?: ReturnType<typeof Promise.withResolvers<void>>;
+  hold?: ReturnType<typeof Promise.withResolvers<void>> & { pendingScope?: FinderScope };
   run?: DesktopRun;
   replacement?: { turnId: string; scope: FinderScope };
 };
@@ -30,7 +30,7 @@ export type DesktopRun = {
   dispatchable: () => boolean;
   speechEpoch: () => number;
   preview: () => DesktopPreviewWindow | undefined;
-  finish: () => void;
+  finish: (delivery?: "pending-answer") => void;
   cancel: () => void;
 };
 
@@ -130,12 +130,13 @@ export class DesktopAccess {
   speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace", turnId?: string) {
     const c = this.#connection;
     if (!c || !matches(c.owner, owner)) return;
-    // Only the turn replacing this live run can continue its Finder scope.
-    // Capture the anchor before cancellation invalidates every old handle.
-    c.replacement =
-      phase === "replace" && turnId && c.hold && c.run?.fileScope && c.run.current()
-        ? { turnId, scope: c.run.fileScope }
-        : undefined;
+    // A final answer can arrive while the owner is correcting this request.
+    // Only this hold can bridge the gap between the finished run and its replacement.
+    c.replacement = undefined;
+    if (phase === "replace" && turnId && c.hold && this.mode(owner) === "on") {
+      const scope = c.run?.fileScope ?? c.hold.pendingScope;
+      if (scope) c.replacement = { turnId, scope };
+    }
     if (phase === "start") {
       c.hold ??= Promise.withResolvers<void>();
       return;
@@ -174,8 +175,10 @@ export class DesktopAccess {
     }
     const abort = new AbortController();
     const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
-    const finish = () => {
+    const finish = (delivery?: "pending-answer") => {
       if (c.run !== run) return;
+      if (delivery === "pending-answer" && c.hold && fileScope && current())
+        c.hold.pendingScope = fileScope;
       c.run = undefined;
       abort.abort();
     };
