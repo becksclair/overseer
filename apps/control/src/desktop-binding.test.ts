@@ -723,6 +723,57 @@ test("a bad inspection cursor never lets a later sibling send input", async () =
   });
 });
 
+test.each([
+  ["a whole plan", { verified: [1, 2] }, false],
+  [
+    "a stopped plan",
+    {
+      verified: [1],
+      stopped: { step: 2, code: "SnapshotStale", reason: "Changed." },
+      notPressed: [2],
+    },
+    true,
+  ],
+])("%s decides whether a later sibling may act", async (_, plan, stopped) => {
+  const calls: string[] = [];
+  const p = proposalFixture(async (name) => {
+    calls.push(name);
+    p.state.latest = "after";
+    return {
+      kind: "action",
+      action: name as Action["action"],
+      completed: true,
+      effect: "changed",
+      ...(name === "desktop_press_plan" && { plan }),
+      observation: {
+        id: "after",
+        png: new Uint8Array([1]),
+        elements: [],
+        window: draft,
+        width: 1,
+        height: 1,
+        omitted: 0,
+        accessibility: "complete",
+      },
+    };
+  });
+  p.state.latest = "held";
+  const steps = [
+    { element: 1, expect: { title: "One" } },
+    { element: 2, expect: { title: "Two" } },
+  ];
+  const result = await Promise.all(
+    p.batch([
+      ["desktop_press_plan", { observation: "held", steps }],
+      ["desktop_launch_app", { bundle_id: "test.other" }],
+    ]),
+  );
+  expect(calls).toEqual(["desktop_press_plan", ...(stopped ? [] : ["desktop_launch_app"])]);
+  expect((await inspectStep(result[1]))?.data).toMatchObject(
+    stopped ? { kind: "refused", code: "PriorStepIncomplete" } : { kind: "action" },
+  );
+});
+
 test("a page already in hand is invalid when the owner stops the task", async () => {
   const p = proposalFixture(async () => ({
     kind: "elements",

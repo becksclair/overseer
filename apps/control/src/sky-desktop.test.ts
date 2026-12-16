@@ -61,6 +61,15 @@ const element = (index: number, role: string, name: string, extra: Json = {}) =>
   ...extra,
 });
 
+/** The service's evidence for one checked press. */
+const verifiedReceipt = (revision: number) => ({
+  outcome: "verified",
+  possible_write: true,
+  revision,
+  reads: 1,
+  fallback_reads: 0,
+});
+
 let root: string;
 let copies: string;
 let service: Awaited<ReturnType<typeof startService>>;
@@ -106,6 +115,7 @@ async function startService(socketPath: string) {
     ) as Json[],
     screen: screens[0] as Buffer,
     size: { width: 200, height: 100 },
+    bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
     complete: true,
     elements: [
       element(0, "button", "Send", { semantic_actions: ["click", "activate"] }),
@@ -127,6 +137,10 @@ async function startService(socketPath: string) {
     capture: (_request: Json): Answer | Promise<Answer> => undefined,
     /** Applies an action. Returning an answer replaces the successful one. */
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
+    /** The receipt of a checked press. */
+    receipt: (_request: Json): Json | undefined => verifiedReceipt(1),
+    /** Runs a sequence. `left` resolves once the caller closes its sending side. */
+    sequence: (_plan: Json, _left: Promise<void>): Answer | Promise<Answer> => undefined,
     copy(prefix: string) {
       const filename = `${prefix}-${randomUUID()}.webp`;
       writeFileSync(join(copies, filename), fake.screen, { mode: 0o600 });
@@ -164,8 +178,22 @@ async function startService(socketPath: string) {
             turn_id: request.context.turn_id,
             snapshot_id: request.snapshot_id,
             outcome: completed,
+            ...(request.effect && { effect: fake.receipt(request) }),
           }
         );
+      case "mac_sequence": {
+        const left = Promise.withResolvers<void>();
+        peer.once("end", () => left.resolve());
+        const receipt = await fake.sequence(request.plan, left.promise);
+        if (!receipt || receipt === "hang_up" || receipt.type) return receipt;
+        return {
+          type: "mac_sequence",
+          session_id: request.context.session_id,
+          turn_id: request.context.turn_id,
+          snapshot_id: request.plan.snapshot_id,
+          receipt,
+        };
+      }
       case "execute_action": {
         const { action, element_index, arguments: args, snapshot_id } = request.request;
         if (snapshot_id !== fake.newest) {
@@ -215,7 +243,7 @@ async function startService(socketPath: string) {
           consistency: "partial",
           window_id: window.window_id,
           title: window.title,
-          bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
+          bounds: fake.bounds,
           semantic_projection: { elements: fake.elements, accessibility: "available" },
           action_snapshot: {
             snapshot_id: fake.newest,
@@ -232,10 +260,14 @@ async function startService(socketPath: string) {
     };
   }
 
-  const server = createServer((socket) => {
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    let sequence = false;
     socket.on("error", () => undefined);
+    // Only a sequence is still answered after its caller closed the sending side.
+    socket.on("end", () => !sequence && socket.destroy());
     createInterface({ input: socket }).on("line", async (line) => {
       const request = JSON.parse(line) as Json;
+      sequence = request.type === "mac_sequence";
       fake.requests.push(request);
       const response = await answer(request, socket);
       if (!response || response === "hang_up") socket.destroy();
@@ -3125,6 +3157,55 @@ describe("the name field of a native save sheet", () => {
   });
 });
 
+/** A window with a form, a clock in its footer and a list whose rows look alike. */
+const form = () => [
+  element(0, "window", "Draft", box(0, 0, 200, 100)),
+  element(1, "group", "Form", { parent_index: 0, ...box(0, 0, 100, 40) }),
+  element(2, "button", "Send", {
+    parent_index: 1,
+    semantic_actions: ["click", "activate"],
+    ...box(5, 5, 40, 10),
+  }),
+  element(3, "text", "Subject", {
+    parent_index: 1,
+    value: "Hello",
+    semantic_actions: ["set_value"],
+    ...box(20, 5, 80, 10),
+  }),
+  element(4, "group", "Footer", { parent_index: 0, ...box(80, 0, 200, 20) }),
+  element(5, "text", "Clock", { parent_index: 4, value: "10:00", ...box(82, 5, 40, 10) }),
+  element(6, "button", "Share", {
+    parent_index: 0,
+    semantic_actions: ["click"],
+    ...box(60, 5, 40, 10),
+  }),
+  element(7, "text", "Ann", { parent_index: 0, ...box(60, 60, 40, 10) }),
+  element(8, "list", "Files", { parent_index: 0, ...box(0, 110, 90, 60) }),
+  element(9, "list_item", "One", { parent_index: 8, ...box(2, 110, 90, 10) }),
+  element(10, "button", "Remove", {
+    parent_index: 9,
+    semantic_actions: ["click"],
+    ...box(2, 150, 40, 10),
+  }),
+];
+const named = (name: string) => service.elements.find((item) => item.name === name)!;
+const insert = (at: number, ...added: Json[]) => {
+  const moved = (index: number) => (index >= at ? index + added.length : index);
+  for (const item of service.elements) {
+    item.element_index = moved(item.element_index);
+    if (item.parent_index != null) item.parent_index = moved(item.parent_index);
+  }
+  service.elements.splice(at, 0, ...added);
+  added.forEach((item, index) => (item.element_index = at + index));
+};
+
+/** Everything in the window that has nothing to do with the control. */
+const unrelated = () => {
+  service.screen = screens[1];
+  named("Clock").value = "10:01";
+  insert(1, element(1, "image", "Spinner", { parent_index: 0, ...box(72, 150, 10, 6) }));
+};
+
 describe("stale observations", () => {
   test("only the newest observation acts, once", async () => {
     const old = await observe();
@@ -3203,6 +3284,280 @@ describe("stale observations", () => {
       expect(readdirSync(copies)).toEqual([]);
     },
   );
+
+  describe("an input aimed at a control", () => {
+    const speaking = { ready: async () => true, dispatchable: () => true, speechEpoch: () => 1 };
+    const sendAfter = async (change: () => void, name: string, args: object, spoke = false) => {
+      const { id } = await observe();
+      change();
+      if (!spoke) service.newest = "someone-else";
+      const result = await desktop.invoke(
+        name,
+        { observation: id, ...args },
+        { isCurrent: () => true, ...(spoke && { input: speaking }) },
+      );
+      return { id, result };
+    };
+    const delivered = () =>
+      service.requests.filter(
+        ({ type, snapshot_id, request }) =>
+          (type === "mac_action" || type === "execute_action") &&
+          (snapshot_id ?? request.snapshot_id) === accepted,
+      );
+    let accepted = "";
+
+    beforeEach(() => {
+      service.capabilities = ["appshot_capture.v1", "mac.press", "mac.perform_action"];
+      service.elements = form();
+      service.act = () => void (accepted = service.newest);
+      accepted = "";
+    });
+
+    test.each([
+      ["a press", "desktop_element", { element: 2, operation: "activate" }, 3],
+      ["a value", "desktop_set_value", { element: 3, value: "Bye" }, 4],
+      ["a click", "desktop_click", { element: 2 }, undefined],
+      ["a scroll", "desktop_scroll", { element: 8, direction: "down", notches: 1 }, undefined],
+    ] as const)(
+      "%s goes through once when only other things changed",
+      async (_, name, args, index) => {
+        for (const spoke of [false, true]) {
+          service.elements = form();
+          service.screen = screens[0];
+          service.requests.length = 0;
+          const { result } = await sendAfter(unrelated, name, args, spoke);
+          expect(result).toMatchObject({ kind: "action", completed: true });
+          const [sent, another] = delivered();
+          expect(another).toBeUndefined();
+          if (index !== undefined) expect(sent!.operation.element_index).toBe(index);
+          else expect(sent!.operation).toMatchObject({ x: expect.any(Number) });
+          desktop.dispose();
+          desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
+        }
+        expect(readdirSync(copies)).toEqual([]);
+      },
+    );
+
+    test.each<[string, () => void]>([
+      ["moved", () => void (named("Send").bounds.x += 1)],
+      ["renamed", () => void (named("Send").name = "Delete")],
+      ["described differently", () => void (named("Send").description = "Delete")],
+      ["disabled", () => void (named("Send").state_flags = ["ax"])],
+      ["hidden", () => void named("Send").state_flags.push("offscreen")],
+      ["focused", () => void named("Send").state_flags.push("focused")],
+      ["given another value", () => void (named("Send").value = "2")],
+      ["given other actions", () => void (named("Send").semantic_actions = ["click"])],
+      ["moved to another parent", () => void (named("Send").parent_index = 4)],
+      ["placed in a renamed parent", () => void (named("Form").name = "Danger")],
+      [
+        "duplicated in place",
+        () =>
+          insert(3, { ...structuredClone(named("Send")), backend_ref: "ax:pid=42;gen=1;idx=99" }),
+      ],
+      [
+        "duplicated elsewhere",
+        () => insert(3, { ...structuredClone(named("Send")), ...box(60, 150, 40, 10) }),
+      ],
+      [
+        "covered",
+        () => insert(11, element(11, "image", "Veil", { parent_index: 0, ...box(0, 0, 60, 20) })),
+      ],
+      [
+        "behind a new dialog",
+        () => insert(11, element(11, "dialog", "Sure?", { parent_index: 0, ...box(50, 0, 60, 9) })),
+      ],
+      [
+        "behind a new menu",
+        () => insert(11, element(11, "menu", "Edit", { parent_index: 0, ...box(50, 0, 60, 9) })),
+      ],
+      ["in a window with a new title", () => void (service.windows[0]!.title = "Other")],
+      ["in a resized window", () => void (service.bounds = { ...service.bounds, width: 101 })],
+      ["next to a changed field", () => void (named("Subject").value = "Goodbye")],
+      ["below a new selection", () => void named("One").state_flags.push("selected")],
+      ["in a tree that is no longer complete", () => void (service.complete = false)],
+      ["gone", () => void service.elements.splice(2)],
+    ])("sends nothing to a control that is %s", async (_, change) => {
+      const both = () => {
+        service.screen = screens[1];
+        change();
+      };
+      for (const spoke of [false, true]) {
+        service.elements = form();
+        service.screen = screens[0];
+        service.windows[0]!.title = "Draft";
+        service.complete = true;
+        service.bounds = { ...service.bounds, width: 100 };
+        const { id, result } = await sendAfter(
+          both,
+          "desktop_element",
+          { element: 2, operation: "activate" },
+          spoke,
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+        if (result.kind !== "refused") throw new Error("Not refused");
+        expect(desktop.isLatest(id)).toBe(false);
+        expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      }
+      expect(delivered()).toHaveLength(0);
+    });
+
+    test.each([0, 8])(
+      "the only button of a row is not pressed once the row holds something else (parent %p)",
+      async (parent_index) => {
+        insert(10, element(10, "cell", "", { parent_index: 9, ...box(2, 110, 40, 10) }));
+        insert(11, element(11, "text", "Ann", { parent_index: 10, ...box(2, 110, 40, 10) }));
+        insert(12, element(12, "cell", "", { parent_index: 9, ...box(2, 150, 40, 10) }));
+        Object.assign(service.elements[9]!, { name: null, parent_index });
+        service.elements[13]!.parent_index = 12;
+        const { result } = await sendAfter(
+          () => void (service.elements[11]!.name = "Bob"),
+          "desktop_element",
+          { element: 13, operation: "activate" },
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+        expect(delivered()).toHaveLength(0);
+      },
+    );
+
+    test("a control directly in the window depends on what is on its line", async () => {
+      const share = { element: 6, operation: "activate" };
+      const moved = await sendAfter(
+        () => void (named("Ann").name = "Bob"),
+        "desktop_element",
+        share,
+      );
+      expect(moved.result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(delivered()).toHaveLength(0);
+      const same = await sendAfter(unrelated, "desktop_element", share);
+      expect(same.result).toMatchObject({ kind: "action", completed: true });
+      expect(delivered()).toHaveLength(1);
+    });
+
+    test.each([
+      ["one that looks like another", "Remove"],
+      ["one without a label", ""],
+    ])("%s is pressed only while every control is the same", async (_, name) => {
+      const twins = () => {
+        service.elements = form();
+        Object.assign(service.elements[2]!, { name });
+      };
+      const press = { element: 2, operation: "activate" };
+      twins();
+      const caret = await sendAfter(
+        () => void (service.screen = screens[1]),
+        "desktop_element",
+        press,
+      );
+      expect(caret.result).toMatchObject({ kind: "action", completed: true });
+      twins();
+      service.screen = screens[0];
+      expect((await sendAfter(unrelated, "desktop_element", press)).result).toMatchObject({
+        kind: "refused",
+      });
+      expect(delivered()).toHaveLength(1);
+    });
+
+    test.each([
+      ["desktop_click", { x: 10, y: 8 }],
+      ["desktop_move", { x: 10, y: 8 }],
+      ["desktop_drag", { from_x: 1, from_y: 1, to_x: 20, to_y: 20 }],
+      [
+        "desktop_draw",
+        {
+          points: [
+            { x: 1, y: 1 },
+            { x: 20, y: 20 },
+          ],
+        },
+      ],
+      ["desktop_press_key", { key: "Return" }],
+      ["desktop_type_text", { text: "hi" }],
+    ] as const)("%s without a control still needs the identical screen", async (name, args) => {
+      for (const spoke of [false, true]) {
+        service.screen = screens[0];
+        const { result } = await sendAfter(
+          () => void (service.screen = screens[1]),
+          name,
+          args,
+          spoke,
+        );
+        expect(result).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      }
+      expect(delivered()).toHaveLength(0);
+    });
+
+    test("nothing follows a partial delivery on another screen", async () => {
+      const { id } = await observe();
+      let notches = 0;
+      service.act = () => {
+        if (++notches === 2) {
+          service.screen = screens[1];
+          return stale;
+        }
+      };
+      const args = { observation: id, element: 8, direction: "down", notches: 3 };
+      expect(await invoke("desktop_scroll", args)).toMatchObject({
+        kind: "action",
+        completed: false,
+        effect: "unknown",
+      });
+      expect(service.actions()).toHaveLength(2);
+    });
+
+    test("an uncertain press after the recheck is not sent again", async () => {
+      service.act = () => "hang_up";
+      const press = { element: 2, operation: "activate" };
+      const { result } = await sendAfter(unrelated, "desktop_element", press);
+      expect(result).toMatchObject({ kind: "action", completed: false, effect: "unknown" });
+      const sent = service.actions().length;
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_element", { observation: id, element: 3, operation: "activate" }),
+      ).toMatchObject({ code: "ButtonDeliveryUncertain" });
+      expect(service.actions()).toHaveLength(sent);
+    });
+
+    test("the readback follows the control to its new number", async () => {
+      service.elements.push(
+        element(11, "checkbox", "Urgent", {
+          parent_index: 4,
+          state_flags: ["ax", "enabled", "toggle_off"],
+          semantic_actions: ["click", "toggle"],
+          ...box(82, 60, 40, 10),
+        }),
+      );
+      service.act = () => void (named("Urgent").state_flags = ["ax", "enabled", "toggle_on"]);
+      const { result } = await sendAfter(
+        () => {
+          service.screen = screens[1];
+          insert(1, element(1, "image", "Spinner", { parent_index: 0, ...box(72, 150, 10, 6) }));
+        },
+        "desktop_element",
+        { element: 11, operation: "toggle" },
+      );
+      expect(result).toMatchObject({
+        effect: "verified",
+        proof: { kind: "state", observed: "toggle_on" },
+      });
+    });
+
+    test("a refusal after the recheck comes with the numbers that now hold", async () => {
+      const { id, result } = await sendAfter(
+        () => {
+          unrelated();
+          service.act = () => refusal("ActionUnsupportedForEnvironment", "Private");
+        },
+        "desktop_element",
+        { element: 2, operation: "activate" },
+      );
+      if (result.kind !== "refused") throw new Error(JSON.stringify(result));
+      expect(result.code).toBe("ActionUnsupportedForEnvironment");
+      expect(desktop.isLatest(id)).toBe(false);
+      expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      expect(result.observation!.elements.find(({ label }) => label === "Send")!.id).toBe(3);
+      expect(readdirSync(copies)).toEqual([]);
+    });
+  });
 
   test("gives up when captures keep replacing the snapshot", async () => {
     const { id } = await observe();
@@ -3803,6 +4158,657 @@ describe("sky-cua 0.12.14", () => {
         dispatched: true,
       });
       await withdrawn.promise;
+    });
+  });
+});
+
+const turn = (at: number, title: string) => ({ element: at, expect: { title } });
+/** Four buttons that each put their own name in the title, a counter and two tabs. */
+const panel = () => [
+  element(0, "window", "Draft", box(0, 0, 200, 100)),
+  element(1, "text", "Draft", { parent_index: 0, ...box(0, 80, 40, 8) }),
+  element(2, "group", "Compass", { parent_index: 0, ...box(10, 0, 200, 12) }),
+  ...["North", "South", "East", "West"].map((name, index) =>
+    element(3 + index, "button", name, {
+      parent_index: 2,
+      semantic_actions: ["click"],
+      ...box(11, 5 + index * 45, 40, 10),
+    }),
+  ),
+  element(7, "button", "Plus", {
+    parent_index: 0,
+    semantic_actions: ["click"],
+    ...box(30, 5, 40, 10),
+  }),
+  element(8, "text", "", { name: null, value: "0", parent_index: 0, ...box(45, 5, 40, 10) }),
+  ...["Day", "Week"].map((name, index) =>
+    element(9 + index, "tab", name, {
+      parent_index: 0,
+      semantic_actions: ["click"],
+      state_flags: ["ax", "enabled", ...(index ? [] : ["selected"])],
+      ...box(60, 5 + index * 45, 40, 10),
+    }),
+  ),
+  element(11, "text", "Notes", {
+    parent_index: 0,
+    value: "free text",
+    supports_editable_text: true,
+    semantic_actions: ["set_value"],
+    ...box(75, 5, 100, 10),
+  }),
+];
+const titled = (title: string) => {
+  service.windows[0]!.title = title;
+  service.elements[0]!.name = title;
+  Object.assign(named("Draft") ?? service.elements[1]!, { name: title });
+};
+/** The app's own reaction to a press. */
+const react = ({ element_index }: Action): undefined => {
+  const pressed = service.elements[element_index]!;
+  if (pressed.role === "tab")
+    for (const tab of service.elements.filter(({ role }) => role === "tab"))
+      tab.state_flags = ["ax", "enabled", ...(tab === pressed ? ["selected"] : [])];
+  else if (pressed.name === "Plus") {
+    const counter = service.elements.find(({ role, name }) => role === "text" && !name)!;
+    counter.value = String(Number(counter.value) + 1);
+  } else {
+    service.windows[0]!.title = pressed.name;
+    service.elements[0]!.name = pressed.name;
+    service.elements[1]!.name = pressed.name;
+  }
+  service.screen = service.screen === screens[0] ? screens[1] : screens[0];
+};
+const plan = async (steps: object[], input?: Parameters<SkyDesktop["invoke"]>[2]["input"]) => {
+  const { id } = await observe();
+  service.requests.length = 0;
+  return desktop.invoke(
+    "desktop_press_plan",
+    { observation: id, steps },
+    { isCurrent: () => true, input },
+  );
+};
+const sent = (type: string) => service.requests.filter((request) => request.type === type);
+const evidence = (id: number) => ({ id, elapsed_us: 21_000, effect: verifiedReceipt(id) });
+const press = (steps: Json[]) => {
+  for (const { element_index } of steps) react({ kind: "press", element_index });
+};
+
+const receipt = (stop: string, done: number, unsure = false): Json => ({
+  stop,
+  verified: [1, 2, 3, 4].slice(0, done).map(evidence),
+  last_possible_write: done + Number(unsure) || null,
+  skipped: [1, 2, 3, 4].slice(done + Number(unsure)),
+  revision: done || null,
+});
+
+describe("sky-cua 0.12.15", () => {
+  const checks = ["appshot_capture.v1", "mac.press", "mac.perform_action", "mac.effect.v1"];
+  const north = { element: 3, operation: "activate", expect: { title: "North" } };
+
+  beforeEach(() => {
+    service.capabilities = checks;
+    service.elements = panel();
+    service.act = react;
+  });
+
+  describe("a checked press", () => {
+    test("is confirmed by its receipt with a single look and no settling", async () => {
+      // Without the receipt this window would be read twice, because its title changed.
+      const { id } = await observe();
+      service.requests.length = 0;
+      const result = await invoke("desktop_element", { observation: id, ...north });
+      expect(result).toMatchObject({
+        kind: "action",
+        completed: true,
+        effect: "verified",
+        proof: { kind: "state", observed: "window title" },
+        observation: { window: { title: "North" } },
+      });
+      expect(sent("mac_action")).toMatchObject([
+        {
+          operation: { kind: "press", element_index: 3 },
+          effect: { kind: "window_title", expected: "North" },
+          post_action_sleep_ms: 0,
+        },
+      ]);
+      expect(sent("mac_appshot")).toHaveLength(1);
+    });
+
+    test.each([
+      [{ element: 7, expect: { element: 8, value: "1" } }, "value", 8, "1", "control value"],
+      [{ element: 10, expect: { element: 10, selected: true } }, "selected", 10, true, "selected"],
+      [{ element: 10, expect: { element: 9, selected: false } }, "selected", 9, false, "not sel"],
+    ] as const)("can expect %j", async (args, kind, element_index, expected, observed) => {
+      const result = await attempt("desktop_element", { operation: "activate", ...args });
+      expect(sent("mac_action")[0]!.effect).toEqual({ kind, element_index, expected });
+      expect(result).toMatchObject({
+        effect: "verified",
+        proof: { kind: "state", observed: expect.stringContaining(observed) },
+      });
+    });
+
+    test.each<[string, () => void, object]>([
+      ["an older service", () => void (service.capabilities = checks.slice(0, 3)), north],
+      ["a window behind another", () => void (service.windows[0]!.focused = false), north],
+      ["an open dialog", () => insert(12, element(12, "dialog", "Sure?")), north],
+      ["a title that is already there", () => titled("North"), north],
+      ["a title that is too long", () => {}, { ...north, expect: { title: "é".repeat(129) } }],
+      ["an editor's text", () => {}, { ...north, expect: { element: 11, value: "other" } }],
+      ["another operation", () => {}, { ...north, operation: "focus" }],
+      ["no expectation", () => {}, { ...north, expect: null }],
+      [
+        "an empty expectation",
+        () => {},
+        { ...north, expect: { title: null, element: null, value: "", selected: null } },
+      ],
+    ])("keeps today's readback with %s", async (_, change, args) => {
+      change();
+      const { id } = await observe({ app: "Notes" });
+      service.requests.length = 0;
+      expectAction(await invoke("desktop_element", { observation: id, ...args }));
+      for (const request of sent("mac_action")) {
+        expect(request).not.toHaveProperty("effect");
+        expect(request.post_action_sleep_ms).toBe(80);
+      }
+      expect(sent("mac_action").length + sent("execute_action").length).toBe(1);
+    });
+
+    test.each<[string, Json | undefined]>([
+      ["no receipt", undefined],
+      ["a receipt without a write", { ...verifiedReceipt(1), possible_write: false }],
+      ["an unverified receipt", { ...verifiedReceipt(1), outcome: "pending" }],
+      ["a receipt without a read", { ...verifiedReceipt(1), reads: 0 }],
+    ])("stays uncertain with %s and is not repeated", async (_, answer) => {
+      service.receipt = () => answer;
+      service.act = () => undefined;
+      const result = await attempt("desktop_element", north);
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      const { id } = await observe();
+      expect(await invoke("desktop_element", { observation: id, ...north })).toMatchObject({
+        code: "ButtonDeliveryUncertain",
+      });
+      expect(sent("mac_action")).toHaveLength(1);
+    });
+
+    test("an effect that never came is uncertain, not a failure to press again", async () => {
+      service.act = () => ({
+        type: "error",
+        code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN",
+        message: "Private",
+      });
+      const result = await attempt("desktop_element", north);
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(JSON.stringify(result)).not.toContain("Private");
+      expect(sent("mac_action")).toHaveLength(1);
+    });
+
+    test("finds its control and its evidence again after other elements moved up", async () => {
+      const { id } = await observe();
+      insert(1, element(1, "image", "Spinner", { parent_index: 0, ...box(92, 150, 9, 6) }));
+      service.newest = "someone-else";
+      const args = { observation: id, element: 7, operation: "activate" };
+      expect(
+        await invoke("desktop_element", { ...args, expect: { element: 8, value: "1" } }),
+      ).toMatchObject({ effect: "verified" });
+      expect(sent("mac_action").at(-1)).toMatchObject({
+        operation: { element_index: 8 },
+        effect: { element_index: 9 },
+      });
+    });
+
+    test("is not sent when its evidence changed first", async () => {
+      const { id } = await observe();
+      service.elements[8]!.value = "4";
+      service.newest = "someone-else";
+      const args = { observation: id, element: 7, operation: "activate" };
+      expect(
+        await invoke("desktop_element", { ...args, expect: { element: 8, value: "1" } }),
+      ).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(sent("mac_action")).toHaveLength(1);
+    });
+
+    test.each([
+      { title: "North", element: 8 },
+      { element: 8 },
+      { element: 8, value: "1", selected: true },
+      { value: "1" },
+      { selected: true },
+      { title: "North", why: "x" },
+    ])("an unclear expectation is refused: %j", async (unclear) => {
+      const { id } = await observe();
+      for (const [name, args] of [
+        ["desktop_element", { ...north, expect: unclear }],
+        ["desktop_press_plan", { steps: [turn(3, "North"), { element: 4, expect: unclear }] }],
+      ] as const)
+        expect(await invoke(name, { observation: id, ...args })).toMatchObject({
+          code: "InvalidArguments",
+        });
+    });
+  });
+
+  describe("a plan", () => {
+    const tour = [turn(3, "North"), turn(4, "South"), turn(5, "East")];
+
+    test("presses every step once and returns only the final state", async () => {
+      const steps = [
+        ...tour.slice(0, 1),
+        { element: 7, expect: { element: 8, value: "1" } },
+        { element: 7, expect: { element: 8, value: "2" } },
+        { element: 10, expect: { element: 10, selected: true } },
+      ];
+      const snapshots = new Set<string>();
+      service.act = (action) => {
+        snapshots.add(service.newest);
+        react(action);
+      };
+      const result = expectAction(await plan(steps));
+      expect(result).toMatchObject({
+        action: "desktop_press_plan",
+        completed: true,
+        effect: "verified",
+        plan: { verified: [1, 2, 3, 4] },
+        observation: { window: { title: "North" }, canPlan: true },
+      });
+      expect(result.plan).toEqual({ verified: [1, 2, 3, 4] });
+      expect(service.actions().map(({ element_index }) => element_index)).toEqual([3, 7, 7, 10]);
+      expect(sent("mac_action").every(({ effect }) => effect)).toBe(true);
+      // One look between presses and one at the end. Each press had its own snapshot.
+      expect(snapshots.size).toBe(4);
+      expect(sent("mac_appshot")).toHaveLength(4);
+      expect(sent("list_windows")).toHaveLength(1);
+      expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      expect(readdirSync(copies)).toEqual([]);
+    });
+
+    test.each(["wrong", "lost"])("stops at a second step with a %s answer", async (kind) => {
+      service.act = (action) => {
+        if (service.actions().length === 1) return void react(action);
+        return kind === "lost"
+          ? "hang_up"
+          : { type: "error", code: "SKY_CUA_ACTION_OUTCOME_UNKNOWN", message: "Private" };
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({
+        completed: false,
+        effect: "unknown",
+        note: expect.stringContaining("Do not repeat it"),
+        observation: { window: { title: "North" } },
+      });
+      expect(result.proof).toBeUndefined();
+      expect(result.plan).toEqual({ verified: [1], uncertain: [2], notPressed: [3] });
+      expect(service.actions()).toHaveLength(2);
+      // The same press stays withheld, alone or in another plan.
+      const again = [turn(4, "South"), turn(5, "East")];
+      expect(await plan(again)).toMatchObject({ code: "ButtonDeliveryUncertain" });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test.each<[string, () => void]>([
+      ["moved", () => void (named("South").bounds.x += 1)],
+      ["renamed", () => void (named("South").name = "Delete")],
+      ["disabled", () => void (named("South").state_flags = ["ax"])],
+      ["gone", () => void (named("South").role = "image")],
+      ["behind a dialog", () => insert(12, element(12, "dialog", "Sure?"))],
+      ["behind a menu", () => insert(12, element(12, "menu", "Edit"))],
+      [
+        "covered",
+        () => insert(12, element(12, "image", "Veil", { parent_index: 0, ...box(0, 0, 200, 99) })),
+      ],
+      ["in a window with an unexpected title", () => titled("Elsewhere")],
+      [
+        "one of two alike",
+        () =>
+          insert(12, element(12, "button", "South", { parent_index: 0, ...box(90, 150, 40, 9) })),
+      ],
+    ])("holds back a step whose control is %s", async (_, change) => {
+      service.act = (action) => {
+        react(action);
+        change();
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({ completed: true, effect: "changed" });
+      expect(result.plan).toEqual({
+        verified: [1],
+        stopped: { step: 2, code: "SnapshotStale", reason: expect.any(String) },
+        notPressed: [2, 3],
+      });
+      expect(desktop.isLatest(result.observation!.id)).toBe(true);
+      expect(service.actions()).toHaveLength(1);
+    });
+
+    test("a stale snapshot is looked at again and the step sent once", async () => {
+      let accepted = 0;
+      service.act = (action) => {
+        if (accepted === 1 && service.actions().length === 2) return stale;
+        accepted++;
+        react(action);
+      };
+      expect(await plan(tour)).toMatchObject({ effect: "verified", plan: { verified: [1, 2, 3] } });
+      expect(accepted).toBe(3);
+      expect(service.actions()).toHaveLength(4);
+    });
+
+    test("a step the service refuses is reported as not pressed", async () => {
+      service.act = (action) => {
+        if (service.actions().length === 2)
+          return { type: "error", code: "ActionUnsupportedForEnvironment", message: "Private" };
+        react(action);
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({
+        completed: true,
+        effect: "changed",
+        plan: { verified: [1], stopped: { step: 2, code: "ActionUnsupportedForEnvironment" } },
+        observation: { window: { title: "North" } },
+      });
+      expect(JSON.stringify(result)).not.toContain("Private");
+    });
+
+    test.each(["resume", "changed", "stop"])(
+      "speech after a press holds the next (%s)",
+      async (choice) => {
+        const held = Promise.withResolvers<void>();
+        const heard = Promise.withResolvers<boolean>();
+        let holding = false;
+        let epoch = 0;
+        service.act = (action) => {
+          react(action);
+          if (service.actions().length === 1) holding = true;
+        };
+        const pending = plan(tour, {
+          ready: async () => {
+            if (!holding) return true;
+            held.resolve();
+            return heard.promise;
+          },
+          dispatchable: () => !holding,
+          speechEpoch: () => epoch,
+        });
+        await held.promise;
+        expect(service.actions()).toHaveLength(1);
+        if (choice === "changed") named("South").name = "Delete";
+        holding = false;
+        epoch++;
+        heard.resolve(choice !== "stop");
+        const result = await pending;
+        if (choice === "stop") expect(result).toEqual({ kind: "cancelled", dispatched: true });
+        if (choice === "resume") expect(result).toMatchObject({ plan: { verified: [1, 2, 3] } });
+        if (choice === "changed")
+          expect(result).toMatchObject({ plan: { verified: [1], stopped: { step: 2 } } });
+        expect(service.actions()).toHaveLength(choice === "resume" ? 3 : 1);
+      },
+    );
+
+    test("a look that fails before a later press still reports the verified ones", async () => {
+      service.act = (action) => {
+        if (service.actions().length === 2) {
+          service.capture = () => ({
+            type: "error",
+            code: "PermissionRequired",
+            message: "Private",
+          });
+          return stale;
+        }
+        react(action);
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({ completed: true, effect: "unknown" });
+      expect(result.plan).toMatchObject({
+        verified: [1],
+        stopped: { step: 2, code: "PermissionRequired" },
+        notPressed: [2, 3],
+      });
+      expect(JSON.stringify(result)).not.toContain("Private");
+    });
+
+    test("a lost grant stops it before the next press", async () => {
+      let granted = true;
+      service.act = (action) => {
+        react(action);
+        granted = false;
+      };
+      const { id } = await observe();
+      expect(
+        await invoke(
+          "desktop_press_plan",
+          { observation: id, steps: tour },
+          undefined,
+          () => granted,
+        ),
+      ).toEqual({ kind: "cancelled", dispatched: true });
+      expect(service.actions()).toHaveLength(1);
+    });
+
+    test.each<[string, () => void, object[]?]>([
+      ["an older service", () => void (service.capabilities = checks.slice(0, 3))],
+      ["a window behind another", () => void (service.windows[0]!.focused = false)],
+      ["an open dialog", () => insert(12, element(12, "dialog", "Sure?"))],
+      ["a result that already holds", () => titled("North")],
+      ["an unknown element", () => {}, [turn(3, "North"), turn(99, "South")]],
+      [
+        "unknown evidence",
+        () => {},
+        [turn(3, "North"), { element: 7, expect: { element: 99, value: "1" } }],
+      ],
+      ["a disabled control", () => void (named("South").state_flags = ["ax"])],
+      ["a control out of view", () => void named("South").state_flags.push("offscreen")],
+      ["a control without a press", () => void (named("South").semantic_actions = [])],
+      ["a link", () => void (named("South").role = "link")],
+      ["no label", () => void (named("South").name = "ax_role=AXButton")],
+      ...[
+        "Send",
+        "Submit…",
+        "Delete all",
+        "Removing",
+        "Buy now",
+        "Place order",
+        "Approve",
+        "OK",
+        "Save",
+        "Close",
+        "Sign in",
+      ].map((name): [string, () => void] => [name, () => void (named("South").name = name)]),
+      [
+        "an identifier that deletes",
+        () => void (named("South").description = "ax_role=AXButton identifier=deleteRowButton"),
+      ],
+    ])("is refused whole with %s", async (_, change, steps = tour) => {
+      change();
+      const { id, canPlan } = await observe({ app: "Notes" });
+      service.requests.length = 0;
+      const result = await invoke("desktop_press_plan", { observation: id, steps });
+      expect(result).toMatchObject({ kind: "refused", code: "PlanNotAllowed" });
+      expect(service.requests).toHaveLength(0);
+      // The observation is not spent, so a single step can follow at once.
+      expect(desktop.isLatest(id)).toBe(true);
+      if (service.capabilities !== checks) expect(canPlan).toBeUndefined();
+    });
+
+    test("takes two to four steps", async () => {
+      for (const count of [0, 1, 5])
+        expect(await plan(Array.from({ length: count }, () => tour[0]!))).toMatchObject({
+          code: "InvalidArguments",
+        });
+    });
+  });
+
+  describe("a sequence", () => {
+    const tour = [turn(3, "North"), turn(6, "West"), turn(4, "South"), turn(5, "East")];
+    beforeEach(() => {
+      service.capabilities = [...checks, "mac.sequence.v1"];
+      // An editor anywhere in the window rules a sequence out.
+      service.elements = panel().slice(0, 7);
+      service.sequence = ({ steps }) => {
+        press(steps);
+        return receipt("complete", 4);
+      };
+    });
+
+    test("runs the whole plan in one request", async () => {
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({
+        completed: true,
+        effect: "verified",
+        plan: { verified: [1, 2, 3, 4] },
+        observation: { window: { title: "East" } },
+      });
+      expect(service.actions()).toHaveLength(0);
+      expect(sent("mac_appshot")).toHaveLength(1);
+      const [request, another] = sent("mac_sequence");
+      expect(another).toBeUndefined();
+      // The shape of the service's own fixture, mac-sequence-v1.json.
+      expect(request).toEqual({
+        type: "mac_sequence",
+        context: expect.objectContaining({ session_id: expect.any(String) }),
+        plan: {
+          window: { pid: 42, window_id: "7" },
+          snapshot_id: expect.any(String),
+          deadline_unix_ms: expect.any(Number),
+          background_only: false,
+          reversible_presses: ["North", "West", "South", "East"],
+          steps: [
+            { id: 1, element_index: 3, effect: { kind: "window_title", expected: "North" } },
+            { id: 2, element_index: 6, effect: { kind: "window_title", expected: "West" } },
+            { id: 3, element_index: 4, effect: { kind: "window_title", expected: "South" } },
+            { id: 4, element_index: 5, effect: { kind: "window_title", expected: "East" } },
+          ],
+        },
+      });
+      const left = request!.plan.deadline_unix_ms - Date.now();
+      expect(left).toBeLessThanOrEqual(5_000);
+    });
+
+    test("an uncertain press ends it, and that press stays withheld", async () => {
+      service.sequence = ({ steps }) => {
+        press(steps.slice(0, 1));
+        return receipt("unknown", 1, true);
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.plan).toEqual({ verified: [1], uncertain: [2], notPressed: [3, 4] });
+      expect(service.actions()).toHaveLength(0);
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_element", { observation: id, element: 6, operation: "activate" }),
+      ).toMatchObject({ code: "ButtonDeliveryUncertain" });
+    });
+
+    test.each<[string, Answer]>([
+      ["a lost reply", "hang_up"],
+      ["another answer", { type: "health" }],
+      ["an error after dispatch", { type: "error", code: "Internal", message: "Private" }],
+      ["steps in two places", { ...receipt("refused", 1), skipped: [1, 2, 3, 4] }],
+      ["steps in no place", { ...receipt("refused", 1), skipped: [3, 4] }],
+      ["complete without every step", { ...receipt("complete", 3) }],
+      ["evidence without a write", { ...receipt("complete", 0), verified: [{ id: 1 }] }],
+      ["unknown without a step", receipt("unknown", 2)],
+    ])("leaves every step uncertain after %s", async (_, reply) => {
+      service.sequence = () => reply;
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.plan).toEqual({ verified: [], uncertain: [1, 2, 3, 4] });
+      expect(service.actions()).toHaveLength(0);
+      expect(sent("mac_sequence")).toHaveLength(1);
+    });
+
+    test.each<[string, number, Answer]>([
+      ["refused at once", 0, receipt("refused", 0)],
+      ["refused half-way", 2, receipt("refused", 2)],
+      ["out of time half-way", 1, receipt("deadline", 1)],
+      ["turned away", 0, { type: "error", code: "DesktopBusy", message: "Private" }],
+    ])("goes on with checked presses when %s", async (_, done, reply) => {
+      service.sequence = ({ steps }) => {
+        press(steps.slice(0, done));
+        return reply;
+      };
+      const result = expectAction(await plan(tour));
+      expect(result).toMatchObject({ effect: "verified", plan: { verified: [1, 2, 3, 4] } });
+      expect(service.actions().map(({ element_index }) => element_index)).toEqual(
+        [3, 6, 4, 5].slice(done),
+      );
+      expect(sent("mac_sequence")).toHaveLength(1);
+    });
+
+    test("a window that changed before any press is judged as strictly as ever", async () => {
+      service.sequence = () => {
+        named("South").state_flags.push("selected");
+        return receipt("refused", 0);
+      };
+      expect(await plan(tour)).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test.each([true, false])(
+      "speech stops it before its next press (resumed %p)",
+      async (resumed) => {
+        const heard = Promise.withResolvers<boolean>();
+        const held = Promise.withResolvers<void>();
+        let holding = false;
+        let epoch = 0;
+        service.sequence = async ({ steps }, left) => {
+          press(steps.slice(0, 1));
+          holding = true;
+          await left;
+          return receipt("cancelled", 1);
+        };
+        const pending = plan(tour, {
+          ready: async () => {
+            if (!holding) return true;
+            held.resolve();
+            return heard.promise;
+          },
+          dispatchable: () => !holding,
+          speechEpoch: () => epoch,
+        });
+        await held.promise;
+        expect(service.actions()).toHaveLength(0);
+        holding = false;
+        epoch++;
+        heard.resolve(resumed);
+        const result = await pending;
+        if (resumed) expect(result).toMatchObject({ plan: { verified: [1, 2, 3, 4] } });
+        else expect(result).toEqual({ kind: "cancelled", dispatched: true });
+        expect(service.actions()).toHaveLength(resumed ? 3 : 0);
+      },
+    );
+
+    test("Stop closes it at once", async () => {
+      const stop = new AbortController();
+      const closed = Promise.withResolvers<void>();
+      service.sequence = async (_, left) => {
+        stop.abort();
+        await left;
+        closed.resolve();
+        return "hang_up";
+      };
+      const { id } = await observe();
+      expect(
+        await invoke("desktop_press_plan", { observation: id, steps: tour }, stop.signal),
+      ).toEqual({ kind: "cancelled", dispatched: true });
+      await closed.promise;
+      expect(service.actions()).toHaveLength(0);
+    });
+
+    test.each<[string, () => void, object[]?]>([
+      ["a service without it", () => void (service.capabilities = checks)],
+      ["an editor in the window", () => void service.elements.push(panel()[11]!)],
+      ["a web page", () => void (service.elements[2]!.role = "document")],
+      ["an incomplete tree", () => void (service.complete = false)],
+      [
+        "a step that expects something else",
+        () => service.elements.push(...panel().slice(7, 9)),
+        [turn(3, "North"), { element: 7, expect: { element: 8, value: "1" } }],
+      ],
+      ["a control that is no button", () => void (named("North").role = "checkbox")],
+    ])("is not used for %s", async (_, change, steps = tour) => {
+      change();
+      service.elements.forEach((item, index) => (item.element_index = index));
+      expect(await plan(steps)).toMatchObject({
+        effect: "verified",
+        plan: { verified: steps.map((__, index) => index + 1) },
+      });
+      expect(sent("mac_sequence")).toHaveLength(0);
+      expect(service.actions()).toHaveLength(steps.length);
     });
   });
 });

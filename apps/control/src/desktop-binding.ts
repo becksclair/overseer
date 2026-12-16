@@ -206,6 +206,7 @@ const observedInputs = new Set([
   "desktop_draw",
   "desktop_scroll",
   "desktop_element",
+  "desktop_press_plan",
 ]);
 const physicalCauses = new Set<SkyCause | undefined>(["front", "dialog"]);
 
@@ -435,6 +436,8 @@ function requestDigest(name: string, args: unknown) {
   const entries = Object.entries(args ?? {})
     .filter(([key, value]) => {
       if (value === undefined || key === "observation" || key === "repeat_for") return false;
+      // What a press should show doesn't change the press.
+      if (name === "desktop_element" && key === "expect") return false;
       // Expected names don't change which folder is read.
       if (name === "desktop_list_folder" && key === "finish_with") return false;
       if (name === "desktop_click")
@@ -944,7 +947,8 @@ export function bindDesktop(
         group &&
         ((result.kind === "refused" &&
           !(reading && operation === "inspect_elements" && result.code === "UnknownCursor")) ||
-          (result.kind === "action" && (!result.completed || result.effect === "unknown")))
+          (result.kind === "action" &&
+            (!result.completed || result.effect === "unknown" || !!result.plan?.stopped)))
       )
         group.blocked = true;
       if (group && result.kind === "refused") group.refusal ??= refusalNotice(result.code);
@@ -1355,6 +1359,7 @@ export function bindDesktop(
         name === "desktop_drag" ||
         name === "desktop_draw" ||
         name === "desktop_press_key" ||
+        name === "desktop_press_plan" ||
         name === "desktop_launch_app"
       )
         files?.invalidateListings?.();

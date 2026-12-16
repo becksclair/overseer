@@ -4139,6 +4139,34 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
+  test("desktop remembers which presses of a plan were verified, without their names", async () => {
+    const view = observedView("Preview");
+    const steps = "private-titles";
+    const { history } = await actionSequence([
+      [
+        "press_plan",
+        { steps },
+        {
+          ...view,
+          effect: "unknown",
+          completed: false,
+          plan: { verified: [1, "private-step"], uncertain: [2] },
+        },
+      ],
+      [
+        "press_plan",
+        { steps },
+        { ...view, effect: "changed", plan: { verified: [1], stopped: { reason: "private-why" } } },
+      ],
+      ["observe", {}, view],
+    ]);
+    expect(history.at(-1)).toMatchObject([
+      { input: "press_plan", effect: "unknown", verifiedPresses: [1], uncertainPresses: [2] },
+      { input: "press_plan", effect: "changed", verifiedPresses: [1] },
+    ]);
+    expect(JSON.stringify(history)).not.toContain("private-");
+  });
+
   test("desktop retains all visible selected filenames in order, including safe long and source names", async () => {
     const selected = [
       "A quiet evening at the railway station.pdf",
@@ -5471,123 +5499,144 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
-  type RepairArgs = Record<string, string | number | { x: number; y: number }[]>;
-  const repairs: [string, string, RepairArgs, RepairArgs, ("distinct" | "deliberate" | "drag")?][] =
+  type RepairArgs = Record<string, string | number | Record<string, string | number>[]>;
+  type RepairMode = "distinct" | "deliberate" | "drag" | "plan";
+  const repairs: [string, string, RepairArgs, RepairArgs, RepairMode?][] = [
+    ["save", "press_key", { key: "Cmd+S" }, { key: "Command+S" }],
     [
-      ["save", "press_key", { key: "Cmd+S" }, { key: "Command+S" }],
-      [
-        "shift and repeats",
-        "press_key",
-        { key: "Shift+Cmd+S", times: 2 },
-        { key: "s+ShiftL+RIGHT_COMMAND+Super+Shift", times: 2 },
-      ],
-      [
-        "sided modifiers",
-        "press_key",
-        { key: "Ctrl+Fn+Opt+F12" },
-        { key: "F_12 + Alt + Control_R + Left Function", times: 1 },
-      ],
-      ["modifiers alone", "press_key", { key: "Ctrl+Cmd" }, { key: "META+control+Control" }],
-      ["plus", "press_key", { key: "Cmd++" }, { key: "Command+Plus" }],
-      ["punctuation", "press_key", { key: "Shift+;" }, { key: "Semi_colon+Shift_R" }],
-      ["hyphen", "press_key", { key: "-" }, { key: "Hyphen" }],
-      ["keypad", "press_key", { key: "KP_Add" }, { key: "NumPad-Plus" }],
-      ["keypad decimal", "press_key", { key: "Keypad_Decimal" }, { key: "KP." }],
-      [
-        "scroll",
-        "scroll",
-        { x: 5, y: 7, direction: "down" },
-        { x: 5, y: 7, direction: "down", notches: 3 },
-      ],
-      ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
-      [
-        "retargeted repeat intent",
-        "click",
-        { element: 4 },
-        { x: 52, y: 20, repeat_for: "verified_no_effect" },
-      ],
-      [
-        "click repeat intent",
-        "click",
-        { element: 4 },
-        { element: 4, repeat_for: "verified_no_effect" },
-      ],
-      [
-        "button activation intent",
-        "element",
-        { element: 1, operation: "activate" },
-        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
-      ],
-      [
-        "intentional activation",
-        "element",
-        { element: 1, operation: "activate" },
-        { element: 1, operation: "activate", repeat_for: "requested_repeat" },
-        "deliberate",
-      ],
-      [
-        "ignored action",
-        "element",
-        { element: 3, operation: "focus" },
-        { element: 3, operation: "focus", action: "private-ignored" },
-      ],
-      [
-        "reordered points",
-        "draw",
-        {
-          points: [
-            { x: 1, y: 2 },
-            { x: 3, y: 4 },
-          ],
-        },
-        {
-          points: [
-            { y: 2, x: 1 },
-            { y: 4, x: 3 },
-          ],
-        },
-      ],
-      [
-        "single stroke",
-        "draw",
-        {
-          points: [
-            { x: 1, y: 2 },
-            { x: 3, y: 4 },
-          ],
-        },
-        { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
-        "drag",
-      ],
-      ["changed modifier", "press_key", { key: "Cmd+S" }, { key: "Shift+Command+S" }, "distinct"],
-      ["different keypad", "press_key", { key: "Enter" }, { key: "KP_Enter" }, "distinct"],
-      ["Unicode case", "press_key", { key: "É" }, { key: "é" }, "distinct"],
-      ["literal punctuation", "press_key", { key: "!" }, { key: "Shift+1" }, "distinct"],
-      [
-        "different action",
-        "element",
-        { element: 3, operation: "perform", action: "private-a" },
-        { element: 3, operation: "perform", action: "private-b" },
-        "distinct",
-      ],
-      ["explicit repeat", "press_key", { key: "Cmd+S" }, { key: "Command+S" }, "deliberate"],
-    ];
+      "shift and repeats",
+      "press_key",
+      { key: "Shift+Cmd+S", times: 2 },
+      { key: "s+ShiftL+RIGHT_COMMAND+Super+Shift", times: 2 },
+    ],
+    [
+      "sided modifiers",
+      "press_key",
+      { key: "Ctrl+Fn+Opt+F12" },
+      { key: "F_12 + Alt + Control_R + Left Function", times: 1 },
+    ],
+    ["modifiers alone", "press_key", { key: "Ctrl+Cmd" }, { key: "META+control+Control" }],
+    ["plus", "press_key", { key: "Cmd++" }, { key: "Command+Plus" }],
+    ["punctuation", "press_key", { key: "Shift+;" }, { key: "Semi_colon+Shift_R" }],
+    ["hyphen", "press_key", { key: "-" }, { key: "Hyphen" }],
+    ["keypad", "press_key", { key: "KP_Add" }, { key: "NumPad-Plus" }],
+    ["keypad decimal", "press_key", { key: "Keypad_Decimal" }, { key: "KP." }],
+    [
+      "scroll",
+      "scroll",
+      { x: 5, y: 7, direction: "down" },
+      { x: 5, y: 7, direction: "down", notches: 3 },
+    ],
+    ["click", "click", { element: 4 }, { element: 4, button: "left", clicks: 1 }],
+    [
+      "retargeted repeat intent",
+      "click",
+      { element: 4 },
+      { x: 52, y: 20, repeat_for: "verified_no_effect" },
+    ],
+    [
+      "click repeat intent",
+      "click",
+      { element: 4 },
+      { element: 4, repeat_for: "verified_no_effect" },
+    ],
+    [
+      "button activation intent",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+    ],
+    [
+      "expected result",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", expect: "private-title" },
+    ],
+    [
+      "planned press",
+      "press_plan",
+      {
+        steps: [
+          { element: 2, expect: "private-a" },
+          { element: 1, expect: "private-b" },
+        ],
+      },
+      { element: 1, operation: "activate" },
+      "plan",
+    ],
+    [
+      "intentional activation",
+      "element",
+      { element: 1, operation: "activate" },
+      { element: 1, operation: "activate", repeat_for: "requested_repeat" },
+      "deliberate",
+    ],
+    [
+      "ignored action",
+      "element",
+      { element: 3, operation: "focus" },
+      { element: 3, operation: "focus", action: "private-ignored" },
+    ],
+    [
+      "reordered points",
+      "draw",
+      {
+        points: [
+          { x: 1, y: 2 },
+          { x: 3, y: 4 },
+        ],
+      },
+      {
+        points: [
+          { y: 2, x: 1 },
+          { y: 4, x: 3 },
+        ],
+      },
+    ],
+    [
+      "single stroke",
+      "draw",
+      {
+        points: [
+          { x: 1, y: 2 },
+          { x: 3, y: 4 },
+        ],
+      },
+      { from_x: 1, from_y: 2, to_x: 3, to_y: 4 },
+      "drag",
+    ],
+    ["changed modifier", "press_key", { key: "Cmd+S" }, { key: "Shift+Command+S" }, "distinct"],
+    ["different keypad", "press_key", { key: "Enter" }, { key: "KP_Enter" }, "distinct"],
+    ["Unicode case", "press_key", { key: "É" }, { key: "é" }, "distinct"],
+    ["literal punctuation", "press_key", { key: "!" }, { key: "Shift+1" }, "distinct"],
+    [
+      "different action",
+      "element",
+      { element: 3, operation: "perform", action: "private-a" },
+      { element: 3, operation: "perform", action: "private-b" },
+      "distinct",
+    ],
+    ["explicit repeat", "press_key", { key: "Cmd+S" }, { key: "Command+S" }, "deliberate"],
+  ];
   test.each(repairs)(
     "desktop repair checks native equivalence for %s",
     async (_, tool, before, after, mode = undefined) => {
       const { fixture, tools, run, transcripts, rejections } = await desktopSetup();
       const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
       const blank = operatorModelSelectionSchema.pick({}).strict();
-      const points = blank.extend({ x: scalar, y: scalar }).array();
+      const lists: Record<string, unknown> = {
+        points: blank.extend({ x: scalar, y: scalar }).array(),
+        steps: blank.extend({ element: scalar, expect: scalar }).array(),
+      };
       const fields = Object.keys({ ...before, ...after });
       const schema = blank.extend({
         observation: scalar,
         ...Object.fromEntries(
-          fields.map((field) => [field, (field === "points" ? points : scalar).optional()]),
+          fields.map((field) => [field, ((lists[field] as typeof scalar) ?? scalar).optional()]),
         ),
       });
       const first = "desktop_" + tool;
-      const second = mode === "drag" ? "desktop_drag" : first;
+      const second = mode === "drag" ? "desktop_drag" : mode === "plan" ? "desktop_element" : first;
       tools.tools = [...new Set([first, second])].map((name) => ({
         name,
         description: name,
