@@ -3145,10 +3145,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return;
       }
       if (run.fileScope?.unconfirmed) {
-        answer(
+        const sent = answer(
           "I couldn't verify the earlier file change. I stopped before making another change.",
         );
-        run.finish();
+        run.finish(sent ? undefined : "pending-answer");
         return;
       }
       // Resolve the folder before the first tool call. Neither a voice read nor

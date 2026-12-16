@@ -120,11 +120,59 @@ test.each([
     const dependent = event === "new" ? undefined : event === "wrong turn" ? "other" : "speech";
     const next = access.begin(owner, "next", "on", dependent)!;
     expect(next.fileScope === first.fileScope).toBe(event === "correct");
-    expect(!!next.fileScope?.unconfirmed).toBe(event === "correct");
+    expect(!!next.fileScope?.unconfirmed).toBe(event === "correct" || event === "late speech");
+    if (event === "late speech") expect(next.fileScope?.reopen).toBeNull();
     next.finish();
     expect(access.begin(owner, "third", "on", "speech")!.fileScope).not.toBe(first.fileScope);
   },
 );
+
+test.each([
+  "resume",
+  "cancel",
+  "independent",
+  "revoke",
+  "hangup",
+  "wrong turn",
+  "delivered",
+] as const)("a standby warning never supplies a folder and expires on %s", (event) => {
+  const { access } = fixture();
+  access.set(owner, true);
+  const first = access.begin(owner, "first", "on")!;
+  first.fileScope!.reopen = () => undefined;
+  first.fileScope!.unconfirmed = true;
+  first.finish(event === "delivered" ? undefined : "pending-answer");
+  if (event === "hangup") access.endCall(owner.sessionId, owner.connectionEpoch);
+  if (event === "revoke") {
+    access.set(owner, false);
+    access.set(owner, true);
+  }
+  if (event === "independent") {
+    const idle = access.begin(owner, "other", "on")!;
+    expect(idle.fileScope).toEqual({});
+    idle.finish();
+  }
+  if (event === "resume" || event === "cancel") {
+    access.speech(owner, "start");
+    access.speech(owner, event);
+  }
+  access.speech(owner, "start");
+  access.speech(owner, "replace", "reply");
+  const next = access.begin(owner, "next", "on", event === "wrong turn" ? "other" : "reply")!;
+  expect(next.fileScope).toEqual({ reopen: null });
+});
+
+test("standby alone never carries the Finder pin, even when a correction wakes the call", () => {
+  const { access } = fixture();
+  access.set(owner, true);
+  const first = access.begin(owner, "first", "on")!;
+  first.fileScope!.reopen = () => undefined;
+  first.finish("pending-answer");
+  access.speech(owner, "start");
+  access.speech(owner, "replace", "reply");
+  const next = access.begin(owner, "next", "on", "reply")!;
+  expect(next.fileScope).toEqual({ reopen: null });
+});
 
 for (const event of ["cancel", "replace", "off", "disconnect", "reset", "hangup"] as const) {
   test(event + " revokes a held action and discards a late result", async () => {

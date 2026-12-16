@@ -16,7 +16,8 @@ type Connection = {
   state: (state: ComputerUseState) => void;
   enabled: boolean;
   speechEpoch: number;
-  hold?: ReturnType<typeof Promise.withResolvers<void>> & { pendingScope?: FinderScope };
+  hold?: ReturnType<typeof Promise.withResolvers<void>>;
+  pendingScope?: FinderScope;
   run?: DesktopRun;
   replacement?: { turnId: string; scope: FinderScope };
 };
@@ -88,6 +89,7 @@ export class DesktopAccess {
   #revoke(c: Connection) {
     c.enabled = false;
     c.replacement = undefined;
+    c.pendingScope = undefined;
     this.options.preview.stop();
     c.run?.cancel();
     c.hold?.resolve();
@@ -130,17 +132,16 @@ export class DesktopAccess {
   speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace", turnId?: string) {
     const c = this.#connection;
     if (!c || !matches(c.owner, owner)) return;
-    // A final answer can arrive while the owner is correcting this request.
-    // Only this hold can bridge the gap between the finished run and its replacement.
     c.replacement = undefined;
-    if (phase === "replace" && turnId && c.hold && this.mode(owner) === "on") {
-      const scope = c.run?.fileScope ?? c.hold.pendingScope;
-      if (scope) c.replacement = { turnId, scope };
-    }
     if (phase === "start") {
       c.hold ??= Promise.withResolvers<void>();
       return;
     }
+    if (phase === "replace" && turnId && c.hold && this.mode(owner) === "on") {
+      const scope = c.run?.fileScope ?? c.pendingScope;
+      if (scope) c.replacement = { turnId, scope };
+    }
+    c.pendingScope = undefined;
     if (phase !== "resume") c.run?.cancel();
     else if (c.hold) c.speechEpoch++;
     c.hold?.resolve();
@@ -163,6 +164,7 @@ export class DesktopAccess {
     if (!c || c.run || c.hold || this.mode(owner) !== mode) return;
     const previous = c.replacement;
     c.replacement = undefined;
+    c.pendingScope = undefined;
     let fileScope: FinderScope | undefined;
     if (mode === "on") {
       if (dependentTurn === undefined) fileScope = {};
@@ -177,8 +179,13 @@ export class DesktopAccess {
     const current = () => !abort.signal.aborted && c.run === run && this.mode(owner) === mode;
     const finish = (delivery?: "pending-answer") => {
       if (c.run !== run) return;
-      if (delivery === "pending-answer" && c.hold && fileScope && current())
-        c.hold.pendingScope = fileScope;
+      if (delivery === "pending-answer" && fileScope && current()) {
+        // Only speech already holding this answer can carry the pinned folder.
+        // Standby can also delay a warning. A correction that wakes the call
+        // must still stop both drivers, without acquiring any file authority.
+        if (c.hold) c.pendingScope = fileScope;
+        else if (fileScope.unconfirmed) c.pendingScope = { unconfirmed: true, reopen: null };
+      }
       c.run = undefined;
       abort.abort();
     };

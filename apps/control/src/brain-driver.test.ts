@@ -2358,6 +2358,8 @@ describe("brain driver", () => {
     "fresh-status",
     "move-receipt",
     "move-held-final",
+    "move-standby-uncertain",
+    "move-speech-uncertain",
     "move-then-uncertain",
     "cycle",
     "no-window",
@@ -2378,7 +2380,9 @@ describe("brain driver", () => {
       // Exercise ordinary speech immediately before a real foreground read, correction
       // or cancellation on the same connection. No account or real service is used.
       const fileScopes: unknown[] = [];
-      const heldFinal = scenario === "move-held-final";
+      const standby = scenario === "move-standby-uncertain";
+      const pendingWarning = standby || scenario === "move-speech-uncertain";
+      const heldFinal = scenario === "move-held-final" || pendingWarning;
       const isReplacement = heldFinal || scenario === "replace" || scenario === "independent";
       const capture = isReplacement || scenario === "read" || scenario === "stop";
       const bank = developmentCollective();
@@ -2553,6 +2557,17 @@ describe("brain driver", () => {
                   sourceKey: (value) => value,
                   async invoke(name, input) {
                     calls.push(name);
+                    if (pendingWarning) {
+                      run.fileScope!.unconfirmed = true;
+                      if (standby) push!({ type: "session.paused" });
+                      else gateway.desktopSpeechStarted(liveCall);
+                      return {
+                        kind: "action",
+                        action: "desktop_move_file",
+                        completed: false,
+                        effect: "unknown",
+                      };
+                    }
                     return {
                       kind: "action",
                       action: "desktop_move_file",
@@ -2722,6 +2737,14 @@ describe("brain driver", () => {
           if (heldFinal) {
             await until(() => disposed && deliveries.mock.calls.some(([d]) => !d.partial), 3500);
             expect(sent.join("")).not.toContain("The move to Archive finished.");
+            if (pendingWarning) {
+              expect(
+                deliveries.mock.calls.some(
+                  ([d]) => !d.partial && d.summary.includes("couldn't verify the file change"),
+                ),
+              ).toBe(true);
+              expect(sent.join("")).not.toContain("couldn't verify the file change");
+            }
           } else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
           push!({
             type: "session.input_transcript.delta",
@@ -2729,7 +2752,7 @@ describe("brain driver", () => {
             start_ms: 850,
             end_ms: 980,
           });
-          if (heldFinal) gateway.desktopSpeechEnded(liveCall);
+          if (heldFinal && !standby) gateway.desktopSpeechEnded(liveCall);
           else owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
           push!({
             type: "session.delegation.created",
@@ -2737,39 +2760,52 @@ describe("brain driver", () => {
           });
           await until(() => disposed, 2000);
           release.resolve();
-          await until(() => sent.some((e) => e.includes(answer)), 5000);
-          expect(fileScopes).toHaveLength(2);
-          expect(fileScopes[0]).toBeDefined();
-          expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
-          expect(wire).toHaveLength(heldFinal ? 4 : 3);
-          for (const step of wire.slice(-2)) {
-            expect(step).toContain(correction);
-            expect(step).toContain("Only the current request below authorizes work");
-            if (scenario !== "independent") {
-              expect(step).toContain("priorCallerRequests");
-              // A completed task also has an ordinary historical user turn. Only
-              // the new caller message may carry the scoped correction reference.
-              const current = step.slice(
-                step.indexOf("Only the current request below authorizes work"),
-              );
-              expect(current.split(question)).toHaveLength(2);
-              if (!heldFinal) expect(step.split(question)).toHaveLength(2);
-            } else {
-              expect(step).not.toContain("priorCallerRequests");
-              expect(step).not.toContain(question);
-            }
-          }
-          if (heldFinal) {
-            expect(wire[2]).not.toContain(file.source);
-            expect(sent.join("")).not.toContain("The move to Archive finished.");
-            expect(wire[2]).toContain("The move to Archive finished.");
-            expect(wire[2]!.indexOf("The move to Archive finished.")).toBeLessThan(
-              wire[2]!.indexOf("Only the current request below authorizes work"),
+          if (pendingWarning) {
+            await until(
+              () =>
+                wire.length > 1 ||
+                sent.some((e) => e.includes("couldn't verify the earlier file change")),
+              5000,
             );
+            expect(wire).toHaveLength(1);
+            expect(fileScopes).toHaveLength(1);
+            expect(sent.join("")).toContain("couldn't verify the earlier file change");
+            expect(sent.join("")).not.toContain(file.source);
           } else {
-            expect(wire[1]).not.toContain(encoded);
-            expect(wire[2]).toContain(encoded);
-            expect(png.every((b) => b === 0)).toBe(true);
+            await until(() => sent.some((e) => e.includes(answer)), 5000);
+            expect(fileScopes).toHaveLength(2);
+            expect(fileScopes[0]).toBeDefined();
+            expect(fileScopes[0] === fileScopes[1]).toBe(scenario !== "independent");
+            expect(wire).toHaveLength(heldFinal ? 4 : 3);
+            for (const step of wire.slice(-2)) {
+              expect(step).toContain(correction);
+              expect(step).toContain("Only the current request below authorizes work");
+              if (scenario !== "independent") {
+                expect(step).toContain("priorCallerRequests");
+                // A completed task also has an ordinary historical user turn. Only
+                // the new caller message may carry the scoped correction reference.
+                const current = step.slice(
+                  step.indexOf("Only the current request below authorizes work"),
+                );
+                expect(current.split(question)).toHaveLength(2);
+                if (!heldFinal) expect(step.split(question)).toHaveLength(2);
+              } else {
+                expect(step).not.toContain("priorCallerRequests");
+                expect(step).not.toContain(question);
+              }
+            }
+            if (heldFinal) {
+              expect(wire[2]).not.toContain(file.source);
+              expect(sent.join("")).not.toContain("The move to Archive finished.");
+              expect(wire[2]).toContain("The move to Archive finished.");
+              expect(wire[2]!.indexOf("The move to Archive finished.")).toBeLessThan(
+                wire[2]!.indexOf("Only the current request below authorizes work"),
+              );
+            } else {
+              expect(wire[1]).not.toContain(encoded);
+              expect(wire[2]).toContain(encoded);
+              expect(png.every((b) => b === 0)).toBe(true);
+            }
           }
         } else if (scenario === "move-then-uncertain") {
           await until(() => disposed, 3500);
@@ -2882,7 +2918,7 @@ describe("brain driver", () => {
               : withFile
                 ? scenario === "move-then-uncertain"
                   ? ["desktop_move_file", "desktop_activate_window"]
-                  : Array(heldFinal ? 2 : 1).fill("desktop_move_file")
+                  : Array(scenario === "move-held-final" ? 2 : 1).fill("desktop_move_file")
                 : scenario === "cycle"
                   ? Array(3).fill("desktop_activate_window")
                   : isReplacement
