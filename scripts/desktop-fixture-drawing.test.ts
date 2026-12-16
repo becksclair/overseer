@@ -64,6 +64,33 @@ export function encodeRgbaPng(
   ]);
 }
 
+function createRgbaCanvas(width: number, height: number) {
+  const rgba = new Uint8Array(width * height * 4).fill(255);
+  const stroke = (x: number, y: number) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    const idx = (y * width + x) * 4;
+    rgba[idx] = 24;
+    rgba[idx + 1] = 24;
+    rgba[idx + 2] = 28;
+    rgba[idx + 3] = 255;
+  };
+  const rect = (x0: number, y0: number, w: number, h: number) => {
+    for (let x = x0; x < x0 + w; x += 1) {
+      for (let t = 0; t < 2; t += 1) {
+        stroke(x, y0 + t);
+        stroke(x, y0 + h - 1 - t);
+      }
+    }
+    for (let y = y0; y < y0 + h; y += 1) {
+      for (let t = 0; t < 2; t += 1) {
+        stroke(x0 + t, y);
+        stroke(x0 + w - 1 - t, y);
+      }
+    }
+  };
+  return { rgba, stroke, rect };
+}
+
 export function drawBoxDiagramRgba(
   width: number,
   height: number,
@@ -121,7 +148,17 @@ type SampleElement = {
   height: number;
   isDeleted: boolean;
   text?: string;
+  originalText?: string;
+  containerId?: string | null;
   points?: Array<[number, number]>;
+  startArrowhead?: string | null;
+  endArrowhead?: string | null;
+  startBinding?: { elementId: string } | null;
+  endBinding?: { elementId: string } | null;
+  opacity?: number;
+  strokeColor?: string;
+  backgroundColor?: string;
+  strokeWidth?: number;
 };
 
 export function sampleValidExcalidrawScene(): {
@@ -220,6 +257,126 @@ describe("verifyExcalidrawScene", () => {
 
     expect(verifyExcalidrawScene("{not valid json").ok).toBe(false);
   });
+
+  test("rejects deceptive scenes: disconnected arrow, reversed arrow, undirected line, swapped boxes, combined/substring/floating labels, invisible elements", () => {
+    // 1. Disconnected arrow sitting far away from both boxes.
+    const disconnected = sampleValidExcalidrawScene();
+    disconnected.elements[4] = { ...disconnected.elements[4]!, x: 900, y: 600 };
+    const disconnectedRes = verifyExcalidrawScene(disconnected, ["Intake", "Ship"]);
+    expect(disconnectedRes.ok).toBe(false);
+    expect(disconnectedRes.connectorSpansBoxes).toBe(false);
+
+    // 2. Tiny floating arrow in the middle of a wide gap (fooled old 0.45*distance heuristic).
+    const wideFloating = sampleValidExcalidrawScene();
+    wideFloating.elements[2] = { ...wideFloating.elements[2]!, x: 800, y: 100 };
+    wideFloating.elements[3] = { ...wideFloating.elements[3]!, x: 845, y: 122 };
+    wideFloating.elements[4] = {
+      ...wideFloating.elements[4]!,
+      x: 480,
+      y: 135,
+      width: 30,
+      points: [
+        [0, 0],
+        [30, 0],
+      ],
+    };
+    expect(verifyExcalidrawScene(wideFloating, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 3. Reversed arrow pointing Ship -> Intake instead of Intake -> Ship.
+    const reversedArrow = sampleValidExcalidrawScene();
+    reversedArrow.elements[4] = {
+      ...reversedArrow.elements[4]!,
+      x: 295,
+      y: 135,
+      width: 90,
+      points: [
+        [0, 0],
+        [-90, 0],
+      ],
+    };
+    expect(verifyExcalidrawScene(reversedArrow, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 4. Undirected line, headless arrow, and bidirectional arrow.
+    const lineOnly = sampleValidExcalidrawScene();
+    lineOnly.elements[4] = { ...lineOnly.elements[4]!, type: "line" };
+    expect(verifyExcalidrawScene(lineOnly, ["Intake", "Ship"]).ok).toBe(false);
+
+    const headlessArrow = sampleValidExcalidrawScene();
+    headlessArrow.elements[4] = {
+      ...headlessArrow.elements[4]!,
+      startArrowhead: null,
+      endArrowhead: null,
+    };
+    expect(verifyExcalidrawScene(headlessArrow, ["Intake", "Ship"]).ok).toBe(false);
+
+    const bidirectionalArrow = sampleValidExcalidrawScene();
+    bidirectionalArrow.elements[4] = {
+      ...bidirectionalArrow.elements[4]!,
+      startArrowhead: "arrow",
+      endArrowhead: "arrow",
+    };
+    expect(verifyExcalidrawScene(bidirectionalArrow, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 5. Boxes swapped horizontally (Ship on the left, Intake on the right).
+    const swapped = sampleValidExcalidrawScene();
+    swapped.elements[1] = { ...swapped.elements[1]!, text: "Ship" };
+    swapped.elements[3] = { ...swapped.elements[3]!, text: "Intake" };
+    expect(verifyExcalidrawScene(swapped, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 6. Both labels combined into one text element or placed in the same box.
+    const combinedText = sampleValidExcalidrawScene();
+    combinedText.elements = combinedText.elements.filter((el) => el.id !== "t2");
+    combinedText.elements[1] = { ...combinedText.elements[1]!, text: "Intake Ship" };
+    expect(verifyExcalidrawScene(combinedText, ["Intake", "Ship"]).ok).toBe(false);
+
+    const sameBox = sampleValidExcalidrawScene();
+    sameBox.elements[3] = { ...sameBox.elements[3]!, x: 95, y: 145 };
+    expect(verifyExcalidrawScene(sameBox, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 7. Substring label spoofing ("reintake" / "shipping").
+    const substringSpoof = sampleValidExcalidrawScene();
+    substringSpoof.elements[1] = { ...substringSpoof.elements[1]!, text: "reintake" };
+    substringSpoof.elements[3] = { ...substringSpoof.elements[3]!, text: "shipping" };
+    expect(verifyExcalidrawScene(substringSpoof, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 8. Floating labels far away from both boxes.
+    const floatingLabels = sampleValidExcalidrawScene();
+    floatingLabels.elements[1] = { ...floatingLabels.elements[1]!, x: 90, y: 400 };
+    floatingLabels.elements[3] = { ...floatingLabels.elements[3]!, x: 340, y: 400 };
+    expect(verifyExcalidrawScene(floatingLabels, ["Intake", "Ship"]).ok).toBe(false);
+
+    // 9. Invisible element (opacity: 0 on box or arrow).
+    const invisibleBox = sampleValidExcalidrawScene();
+    invisibleBox.elements[2] = { ...invisibleBox.elements[2]!, opacity: 0 };
+    expect(verifyExcalidrawScene(invisibleBox, ["Intake", "Ship"]).ok).toBe(false);
+
+    const invisibleArrow = sampleValidExcalidrawScene();
+    invisibleArrow.elements[4] = { ...invisibleArrow.elements[4]!, opacity: 0 };
+    expect(verifyExcalidrawScene(invisibleArrow, ["Intake", "Ship"]).ok).toBe(false);
+  });
+
+  test("accepts bound text, reversed-points startArrowhead pointing right, and reports label case mismatches without silently dropping them", () => {
+    const bound = sampleValidExcalidrawScene();
+    bound.elements[1] = { ...bound.elements[1]!, containerId: "r1", text: "intake" };
+    bound.elements[3] = { ...bound.elements[3]!, containerId: "r2", text: "ship" };
+    bound.elements[4] = {
+      ...bound.elements[4]!,
+      x: 295,
+      y: 135,
+      points: [
+        [0, 0],
+        [-90, 0],
+      ],
+      startArrowhead: "arrow",
+      endArrowhead: null,
+      startBinding: { elementId: "r2" },
+      endBinding: { elementId: "r1" },
+    };
+    const res = verifyExcalidrawScene(bound, ["Intake", "Ship"]);
+    expect(res.ok).toBe(true);
+    expect(res.connectorSpansBoxes).toBe(true);
+    expect(res.labelCaseMismatches).toEqual(["Intake", "Ship"]);
+  });
 });
 
 describe("verifyPngDrawing and verifyPngBlankCanvas", () => {
@@ -294,6 +451,44 @@ describe("verifyPngDrawing and verifyPngBlankCanvas", () => {
     const badResult = verifyPngDrawing(pngWithEmptyScene, ["Intake", "Ship"]);
     expect(badResult.ok).toBe(false);
     expect(badResult.embeddedScene?.ok).toBe(false);
+
+    // Corrupt embedded Excalidraw tEXt metadata must fail rather than silently passing.
+    const corruptSceneChunk = pngChunk(
+      "tEXt",
+      Buffer.concat([
+        Buffer.from("application/vnd.excalidraw+json\0", "latin1"),
+        Buffer.from("{not-valid-excalidraw-json", "utf8"),
+      ]),
+    );
+    const pngWithCorruptScene = encodeRgbaPng(240, 110, drawBoxDiagramRgba(240, 110), {
+      extraChunks: [corruptSceneChunk],
+    });
+    expect(verifyPngDrawing(pngWithCorruptScene, ["Intake", "Ship"]).ok).toBe(false);
+  });
+
+  test("rejects deceptive PNG exports: arrow-only, single-box, and two boxes without a connector", () => {
+    // 1. Arrow-only export (selected only the arrow before exporting).
+    const arrowOnly = createRgbaCanvas(240, 110);
+    for (let x = 30; x <= 210; x += 1) {
+      arrowOnly.stroke(x, 54);
+      arrowOnly.stroke(x, 55);
+    }
+    for (let d = 0; d < 14; d += 1) {
+      arrowOnly.stroke(210 - d, 54 - d);
+      arrowOnly.stroke(210 - d, 55 + d);
+    }
+    expect(verifyPngDrawing(encodeRgbaPng(240, 110, arrowOnly.rgba)).ok).toBe(false);
+
+    // 2. Single-box export (one rectangle, no second box or arrow).
+    const singleBox = createRgbaCanvas(240, 110);
+    singleBox.rect(24, 30, 192, 44);
+    expect(verifyPngDrawing(encodeRgbaPng(240, 110, singleBox.rgba)).ok).toBe(false);
+
+    // 3. Two boxes with NO connecting arrow between them.
+    const twoBoxesNoArrow = createRgbaCanvas(240, 110);
+    twoBoxesNoArrow.rect(24, 30, 70, 44);
+    twoBoxesNoArrow.rect(146, 30, 70, 44);
+    expect(verifyPngDrawing(encodeRgbaPng(240, 110, twoBoxesNoArrow.rgba)).ok).toBe(false);
   });
 
   test("verifyPngBlankCanvas distinguishes empty canvas from pre-drawn canvas", () => {

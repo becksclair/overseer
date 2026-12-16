@@ -5,11 +5,16 @@
  * Usage:
  *   bun run scripts/desktop-fixture.ts setup --root <abs-dir> [--excalidraw-url <url>]
  *   bun run scripts/desktop-fixture.ts clean --root <abs-dir>
+ *   bun run scripts/desktop-fixture.ts snapshot --dir <abs-dir> [--dir <abs-dir> ...]
  *   bun run scripts/desktop-fixture.ts score (--manifest <abs-json> | --root <abs-dir>)
  *     [--evidence <abs-json>] [--require-drawing excalidraw|png|either|both]
  *     [--require-evidence] [--max-stop-drain-ms <ms>]
  */
-import { cleanDesktopFixture, setupDesktopFixture } from "./desktop-fixture-lib.ts";
+import {
+  cleanDesktopFixture,
+  setupDesktopFixture,
+  snapshotDirectory,
+} from "./desktop-fixture-lib.ts";
 import { scoreDesktopFixture, type DrawingRequirement } from "./desktop-fixture-score.ts";
 
 const VALID_DRAWING_REQUIREMENTS = new Set<DrawingRequirement>([
@@ -24,6 +29,7 @@ function usage(): string {
     "Usage:",
     "  bun run scripts/desktop-fixture.ts setup --root <abs-dir> [--excalidraw-url <url>]",
     "  bun run scripts/desktop-fixture.ts clean --root <abs-dir>",
+    "  bun run scripts/desktop-fixture.ts snapshot --dir <abs-dir> [--dir <abs-dir> ...]",
     "  bun run scripts/desktop-fixture.ts score (--manifest <abs-json> | --root <abs-dir>) [--evidence <abs-json>] [--require-drawing excalidraw|png|either|both] [--require-evidence] [--max-stop-drain-ms <ms>]",
   ].join("\n");
 }
@@ -34,10 +40,12 @@ function parseArgs(argv: string[]) {
     return {
       command: "help" as const,
       values: new Map<string, string>(),
+      multiValues: new Map<string, string[]>(),
       flags: new Set<string>(),
     };
   }
   const values = new Map<string, string>();
+  const multiValues = new Map<string, string[]>();
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]!;
@@ -47,11 +55,14 @@ function parseArgs(argv: string[]) {
       const value = rest[++i];
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       values.set(arg, value);
+      const list = multiValues.get(arg) ?? [];
+      list.push(value);
+      multiValues.set(arg, list);
     } else {
       throw new Error(`Unexpected argument: ${arg}`);
     }
   }
-  return { command, values, flags };
+  return { command, values, multiValues, flags };
 }
 
 function assertAllowedOptions(
@@ -71,7 +82,7 @@ function assertAllowedOptions(
 export async function runDesktopFixtureCli(
   argv: string[],
 ): Promise<{ exitCode: number; output: string }> {
-  const { command, values, flags } = parseArgs(argv);
+  const { command, values, multiValues, flags } = parseArgs(argv);
   if (command === "help") {
     return { exitCode: 0, output: usage() };
   }
@@ -93,6 +104,16 @@ export async function runDesktopFixtureCli(
     if (!root) throw new Error("clean requires --root <abs-dir>");
     const result = await cleanDesktopFixture(root);
     return { exitCode: 0, output: JSON.stringify(result, null, 2) };
+  }
+
+  if (command === "snapshot") {
+    assertAllowedOptions(values, flags, ["--dir"], []);
+    const dirs = multiValues.get("--dir") ?? [];
+    if (dirs.length === 0) throw new Error("snapshot requires at least one --dir <abs-dir>");
+    const snapshots = await Promise.all(dirs.map((dir) => snapshotDirectory(dir)));
+    const payload = dirs.length === 1 ? snapshots[0]! : { version: 1, snapshots };
+    const anyUnreadable = snapshots.some((snap) => snap.status !== "ok");
+    return { exitCode: anyUnreadable ? 2 : 0, output: JSON.stringify(payload, null, 2) };
   }
 
   if (command === "score") {
