@@ -67,8 +67,21 @@ const visualReport =
 const matchedListingNote =
   " The marked folder listing shows the current window title as its sole file’s name. Give that name, folder and the requested visible details now. Do not infer the window’s file path.";
 
-function correctionNote(correction: Correction, image: boolean) {
-  const visual = image ? visualReport : "";
+type WindowFailure = "permission" | "unavailable";
+
+function windowNote(failure: WindowFailure) {
+  const reason =
+    failure === "permission"
+      ? "The Mac refused an earlier window step. It reported a required permission for that step only. Do not guess which permission."
+      : "A missing view alone does not establish a permission problem or an access denial. Report either only if explicitly returned for that step.";
+  return (
+    reason +
+    " The step returned no usable view. Do not infer that a window is closed or a change succeeded."
+  );
+}
+
+function correctionNote(correction: Correction, image: boolean, failure?: WindowFailure) {
+  const visual = image ? visualReport : failure ? " " + windowNote(failure) : "";
   if (correction === "stalled")
     return (
       "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. Report verified progress and what is missing or still blocked. Do not claim completion. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
@@ -741,6 +754,24 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
   return "other";
 }
 
+// Keep only the reason the host actually established. A skipped input
+// says nothing about the previous view. A new picture supersedes it.
+function windowFailure(frames: Frame[], previous?: WindowFailure): WindowFailure | undefined {
+  if (frames.some((frame) => frame.image)) return;
+  const attempts = frames.filter(
+    ({ original, data }) =>
+      (original.name === "desktop_observe" ||
+        original.name === "desktop_activate_window" ||
+        original.name === "desktop_launch_app") &&
+      (data as { code?: string })?.code !== "PriorStepIncomplete",
+  );
+  if (!attempts.length) return previous;
+  if (attempts.some((frame) => lookupKind(frame) !== "denied")) return;
+  return attempts.every((frame) => (frame.data as { code: string }).code === "PermissionRequired")
+    ? "permission"
+    : "unavailable";
+}
+
 // Only the first block is the current owner's request. Device context, earlier
 // corrections and untrusted tool output cannot name a target or request polling.
 function currentRequest(ctx: TranscriptContext) {
@@ -795,6 +826,7 @@ type LookupResult = {
   outcome: string;
   picture: boolean;
   completeList: boolean;
+  metadata: boolean;
   soleFile?: { nameDigest: string; step: NonNullable<Frame["fileStep"]> };
 };
 
@@ -809,6 +841,7 @@ class LookupHistory {
   #file = false;
   #unchanged = false;
   #paginated = false;
+  #blockedWindow = false;
 
   #key({ name, arguments: args }: ToolCall) {
     if (name === "desktop_list_folder" || name === "desktop_find_entries") {
@@ -819,6 +852,13 @@ class LookupHistory {
         (typeof args.folder === "string" && digest(args.folder) === this.#root);
       const query = typeof args.name === "string" ? args.name.normalize().toLowerCase() : undefined;
       return digest([name, root ? "root" : args.folder, query, args.cursor]);
+    }
+    // Match only the host's list defaults. Observation selectors and
+    // whitespace inside a real app filter retain their original meaning.
+    if (name === "desktop_list_windows") {
+      const { app, skip, ...rest } = args;
+      const filter = typeof app === "string" && app.trim() ? app.toLowerCase() : undefined;
+      return digest([name, filter, skip ?? 0, rest]);
     }
     return digest([name, Object.entries(args).toSorted(([a], [b]) => a.localeCompare(b))]);
   }
@@ -831,13 +871,26 @@ class LookupHistory {
       for (const prior of this.#results.values()) prior.retired = true;
     } else this.#results.clear();
     this.#groups.clear();
+    this.#blockedWindow = false;
     this.#unchanged = false;
   }
 
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     const batch = new Map<string, LookupResult>();
+    let blocked = false;
+    let stale = true;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
+      // A refused leading read can skip an ordered input. That input
+      // neither ran nor contributed a result to the compared read set.
+      if (
+        blocked &&
+        !frame.image &&
+        row?.kind === "refused" &&
+        row.code === "PriorStepIncomplete" &&
+        actionKeys(frame.original).length
+      )
+        continue;
       if (frame.fileStep?.entryCount !== undefined) {
         const root = row?.root as { handle?: unknown } | undefined;
         if (typeof root?.handle === "string") this.#root = digest(root.handle);
@@ -871,6 +924,17 @@ class LookupHistory {
         this.#reset();
         return;
       }
+      const prior = this.#results.get(key);
+      const noView =
+        kind === "denied" &&
+        typeof row?.code === "string" &&
+        !frame.image &&
+        !row?.windowsOmitted &&
+        (row?.windows === undefined || (Array.isArray(row.windows) && row.windows.length === 0));
+      blocked ||= noView;
+      // A first failed route adds no new view. Fresh siblings, alternatives
+      // offered by the host and a changed result must still get their turn.
+      stale &&= prior ? !prior.retired && prior.outcome === result : noView;
       this.#file ||= !!frame.fileStep;
       const step = frame.fileStep;
       const listed = completeFolder(step, row);
@@ -881,6 +945,7 @@ class LookupHistory {
       batch.set(key, {
         outcome: result,
         picture: !!frame.image,
+        metadata: kind === "metadata",
         completeList:
           listed || (kind === "windows" && row?.omitted === 0 && row.next === undefined),
         soleFile:
@@ -902,6 +967,7 @@ class LookupHistory {
         break;
       }
     }
+    this.#blockedWindow = !frames.some((frame) => frame.image) && (this.#blockedWindow || blocked);
     this.#unchanged = true;
     for (const [key, result] of batch) {
       const prior = this.#results.get(key);
@@ -910,7 +976,10 @@ class LookupHistory {
       this.#results.set(key, { ...result, rechecked });
     }
     if (batch.size > 1) this.#groups.add(digest([...batch.keys()].toSorted()));
-    return reacquired;
+    return (
+      reacquired ||
+      (this.#blockedWindow && stale && calls && this.repeats(calls, frames, "blocked"))
+    );
   }
 
   // Match a single unambiguous earlier label without copying an inventory,
@@ -961,28 +1030,39 @@ class LookupHistory {
     );
   }
 
-  // A first successful view would be lost if the next proposal only
-  // refreshed complete, rechecked listings. Changing pictures still count
-  // as progress. Never interrupt a new combination, read or ordered input.
-  repeats(calls: ToolCall[], frames: Frame[], beforeFirstView = false) {
-    if (!this.#file) return false;
-    if (beforeFirstView) {
+  // Protect a first successful view from replacement by complete rechecked
+  // listings. A missing picture must always be eligible for reacquisition.
+  repeats(calls: ToolCall[], frames: Frame[], context?: "firstView" | "blocked") {
+    if (!this.#file || !calls.length) return false;
+    if (context === "firstView") {
       if (this.#results.get(this.#key(frames[0]!.original))?.picture) return false;
-    } else if (!this.#unchanged) return false;
-    const keys = new Set(calls.map((call) => this.#key(call)));
-    // A first joint read can supply evidence that separate reads replaced.
-    // Always permit a previously visible view to be acquired again if missing.
-    for (const key of keys) {
+    } else if (!context && !this.#unchanged) return false;
+    const keys = new Set<string>();
+    let windowList: string | undefined;
+    for (const call of calls) {
+      const key = this.#key(call);
       const prior = this.#results.get(key);
-      if (!prior?.rechecked || prior.retired || (beforeFirstView && !prior.completeList))
-        return false;
+      if (!prior?.rechecked || prior.retired) return false;
       if (
         prior.picture &&
         !frames.some((frame) => frame.image && this.#key(frame.original) === key)
       )
         return false;
+      if (context === "firstView" && !prior.completeList) return false;
+      if (context === "blocked") {
+        // After a failed view, regrouping unchanged, complete window lists
+        // cannot supply pixels. Still allow a first joint file check, a new
+        // selector, continuation, actual view retry or any input sibling.
+        if (!prior.completeList && !prior.metadata) return false;
+        if (call.name === "desktop_list_windows") {
+          if (call.arguments.skip || (windowList && windowList !== key)) return false;
+          windowList = key;
+          continue;
+        }
+      }
+      keys.add(key);
     }
-    return keys.size === 1 || this.#groups.has(digest([...keys].toSorted()));
+    return keys.size <= 1 || this.#groups.has(digest([...keys].toSorted()));
   }
 }
 
@@ -1002,7 +1082,13 @@ class StepHistory {
 
   // Return only fixed guidance. Repetition flags come from the binding, never from
   // labels or the provider. A lookup alone cannot establish that a change ran.
-  guidance(frames: Frame[], ids: Set<string>, edits: Set<string>, matched: boolean) {
+  guidance(
+    frames: Frame[],
+    ids: Set<string>,
+    edits: Set<string>,
+    matched: boolean,
+    failure?: WindowFailure,
+  ) {
     const reads = new Set<ReturnType<typeof lookupKind>>();
     let performed = Array.from(this.#proofs.values()).some(({ proofKind }) =>
       fileChange(proofKind),
@@ -1048,6 +1134,11 @@ class StepHistory {
       content:
         (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : ""),
     });
+    if (failure && (reads.has("denied") || (!reads.has("other") && !emptyListing && !performed)))
+      return notice(
+        windowNote(failure) +
+          " File names and sizes cannot tell you what a document shows or whether it is empty. If blocked, answer now with [observed], the verified location and what remains unconfirmed. Repeating listings cannot open a file.",
+      );
     if (matched) return notice(matchedListingNote.trim());
     if (reads.has("view") && (reads.has("listing") || reads.has("metadata") || performed))
       return notice(
@@ -1071,15 +1162,6 @@ class StepHistory {
               step.input === "activate_window" ||
               step.input === "launch_app")),
       );
-      // A folder or window list cannot resolve a failed attempt to reach
-      // an app. A successful view can, even in this batch.
-      if (
-        !reads.has("view") &&
-        (reads.has("denied") || (prior?.effect === "refused" && !prior.captured))
-      )
-        return notice(
-          "The Mac refused an earlier window step. File names and sizes cannot tell you what a document shows or whether it is empty. If the task is blocked on window access, answer now with [observed]. Report the verified location, the refusal and what you could not verify. Do not retry the same route without new evidence.",
-        );
       if (
         this.canPair &&
         (reads.has("windows") ||
@@ -1296,6 +1378,7 @@ function desktopBudget(
   images: Frame[],
   route: ReturnType<typeof fireworksRoute>,
   correction?: Correction,
+  failure?: WindowFailure,
 ) {
   const {
     model,
@@ -1309,7 +1392,10 @@ function desktopBudget(
   // in results. Follow the checked evidence (including images) with a host
   // message on this provider copy only. Its full cost is mandatory.
   if (correction)
-    messages.push({ role: "system", content: correctionNote(correction, !!images.length) });
+    messages.push({
+      role: "system",
+      content: correctionNote(correction, !!images.length, failure),
+    });
   const imageParts = new Set(images.map((_, i) => group.content[i * 2 + 1]));
   const text = JSON.stringify(body, (_key, value) =>
     imageParts.has(value) ? { type: "image_url", image_url: { url: "" } } : value,
@@ -1357,6 +1443,7 @@ export class ObservationRun {
   readonly #imageChunks = new Set<bigint>();
   #steps?: StepHistory;
   #lookups?: LookupHistory;
+  #windowFailure?: WindowFailure;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
 
@@ -1422,6 +1509,7 @@ export class ObservationRun {
     this.#evidence.clear();
     this.#steps = undefined;
     this.#lookups = undefined;
+    this.#windowFailure = undefined;
     this.#closed = true;
     this.#batch = [];
     this.#releaseGrants();
@@ -1630,6 +1718,7 @@ export class ObservationRun {
         throw unavailable();
 
       const matched = this.#lookups?.matchingListing(frames, this.#ids, this.#edits);
+      const failure = windowFailure(frames, this.#windowFailure);
       let sent = false;
       let prefix: Prefix | undefined;
       const wireStep = ++this.#wireStep;
@@ -1660,7 +1749,13 @@ export class ObservationRun {
               body.tools = [];
               body.tool_choice = "none";
             }
-            const { fits, latest, messages } = desktopBudget(body, images, this.route, correction);
+            const { fits, latest, messages } = desktopBudget(
+              body,
+              images,
+              this.route,
+              correction,
+              failure,
+            );
             if (frames.length && this.#steps) {
               const history = this.#steps.project(
                 this.#ids,
@@ -1675,7 +1770,13 @@ export class ObservationRun {
               const hasMatch =
                 !!matched && history.includes('"soleFileNameMatchesVisibleTitle":true');
               if (!correction) {
-                const check = this.#steps.guidance(frames, this.#ids, this.#edits, hasMatch);
+                const check = this.#steps.guidance(
+                  frames,
+                  this.#ids,
+                  this.#edits,
+                  hasMatch,
+                  failure,
+                );
                 if (typeof check === "string") {
                   if (check && fits(history + check)) latest.content += check;
                 } else if (fits(history, check)) messages.push(check);
@@ -1816,6 +1917,7 @@ export class ObservationRun {
       if (answer.stopReason === "error" || answer.stopReason === "aborted") throw unavailable();
       this.#stage = "invalid_output";
       if (desktop && !correction) {
+        this.#windowFailure = failure;
         this.#creditProgress(frames, currentRequest(ctx));
         if (
           !frames.length &&
@@ -1880,14 +1982,14 @@ export class ObservationRun {
           frames.length === 1 &&
           matched?.rechecked &&
           !matched.retired &&
-          this.#lookups?.repeats(calls, frames, true);
-        const reacquired =
+          this.#lookups?.repeats(calls, frames, "firstView");
+        const repeatedReads =
           !protect && frames.length > 0 && this.#lookups?.record(frames, calls, matched);
         if (
           frames.length &&
           desktop.finishOnRepeat?.(
             calls,
-            protect || reacquired || this.#lookups?.repeats(calls, frames),
+            protect || repeatedReads || this.#lookups?.repeats(calls, frames),
           )
         ) {
           attemptRecord?.({ rejection: "repeated_step" });

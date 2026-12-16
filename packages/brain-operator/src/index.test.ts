@@ -2471,6 +2471,11 @@ type Proposal = [string, string, string];
 const badId: Proposal = ["bad id", "desktop_list_windows", "{}"];
 const badTool: Proposal = ["private-x", "other", "{}"];
 const list = (id: string): Proposal => ["private-" + id, "desktop_list_windows", "{}"];
+const windowList = (args: object): Proposal => [
+  "private-windows",
+  "desktop_list_windows",
+  JSON.stringify(args),
+];
 const edit = (id: string, text = id): Proposal => [
   "private-" + id,
   "desktop_type_text",
@@ -6440,6 +6445,247 @@ describe("Fireworks foreground Brain", () => {
     expect(h.calls).toHaveLength(5);
     expect(h.decisions).not.toContain(true);
     expect(h.wire.join("")).not.toContain("The Mac refused an earlier window step");
+  });
+
+  const unavailableView = {
+    kind: "refused",
+    code: "ObservationUnavailable",
+    reason: "private-message",
+  };
+  const fullWindows = { ...windows("A"), omitted: 0 };
+  const launchAfterView: Proposal = [
+    "private-launch",
+    "desktop_launch_app",
+    '{"bundle_id":"private-app"}',
+  ];
+
+  async function blockedLookup(batches: Proposal[][], results: unknown[]) {
+    const h = await lookupSetup(batches, results);
+    const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
+    const blank = operatorModelSelectionSchema.pick({}).strict();
+    h.tools.tools = [
+      ...h.tools.tools.map((tool) =>
+        tool.name === "desktop_list_windows"
+          ? {
+              ...tool,
+              inputSchema: blank.extend({ app: scalar.nullish(), skip: scalar.nullish() }),
+            }
+          : tool,
+      ),
+      {
+        name: launchAfterView[1],
+        description: "Launch",
+        inputSchema: blank.extend({ bundle_id: scalar }),
+        validateRawArguments: true,
+      },
+    ];
+    return h;
+  }
+
+  test("desktop blocked view withholds a stale regrouping after a skipped launch without counting it as attempted", async () => {
+    const h = await blockedLookup(
+      [
+        [fileList],
+        [windowList({ app: null })],
+        [fileStat],
+        [folderCheck],
+        [windowList({ skip: null })],
+        [fileStat, preview, launchAfterView],
+        [windowList({ app: "", skip: 0 }), fileList],
+      ],
+      [
+        complete,
+        fullWindows,
+        metadata,
+        complete,
+        fullWindows,
+        metadata,
+        unavailableView,
+        { kind: "refused", code: "PriorStepIncomplete" },
+        fullWindows,
+        complete,
+      ],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(8);
+    expect(h.decisions.at(-1)).toBe(true);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+    for (const wire of h.wire.slice(-2)) {
+      const note = JSON.parse(wire).at(-1);
+      expect(note.role).toBe("system");
+      expect(note.content).toContain("no usable view");
+      expect(note.content).toContain("permission");
+      expect(note.content).not.toMatch(/private-|The Mac refused an earlier window step/u);
+    }
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop blocked view distinguishes an unavailable view from an explicit permission result through later checks", async () => {
+    for (const refusal of [denial, unavailableView]) {
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [preview],
+          [folderCheck],
+          [windowList({ app: "Notes" })],
+          [windowList({ app: "NOTES", skip: null })],
+          [fileList, windowList({ app: "notes" })],
+        ],
+        [complete, refusal, complete, fullWindows, fullWindows, complete, fullWindows],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(5);
+      expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+      for (const wire of h.wire.slice(2)) {
+        const note = JSON.parse(wire).at(-1).content;
+        expect(note.includes("The Mac refused an earlier window step.")).toBe(refusal === denial);
+        expect(note).toContain("no usable view");
+        expect(note).toContain("window is closed");
+        expect(note).toContain("change succeeded");
+      }
+    }
+  });
+
+  test("desktop blocked view allows first rechecks, new routes, changed evidence, pagination and action siblings", async () => {
+    const otherView: Proposal = ["private-new", preview[1], '{"app":"Other"}'];
+    for (const { next, last, result } of [
+      { next: [preview], result: [unavailableView] },
+      { next: [fileList, otherView], result: [complete, unavailableView] },
+      { next: [fileList, windowList({ app: "Other" })], result: [complete, fullWindows] },
+      { next: [fileList, windowList({ skip: 1 })], result: [complete, fullWindows] },
+      { next: [fileList, launchAfterView], result: [complete, denial] },
+      { next: [fileList, fileStat], result: [complete, metadata] },
+      {
+        next: [fileList, list("extra")],
+        last: { ...fullWindows, omitted: 1, next: 1 },
+        result: [complete, fullWindows],
+      },
+      {
+        next: [fileList, list("extra")],
+        last: { ...windows("B"), omitted: 0 },
+        result: [complete, fullWindows],
+      },
+    ]) {
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [list("first")],
+          [folderCheck],
+          [fileStat],
+          [fileStat],
+          [list("again")],
+          [preview],
+          next,
+        ],
+        [
+          complete,
+          fullWindows,
+          complete,
+          metadata,
+          metadata,
+          last ?? fullWindows,
+          unavailableView,
+          ...result,
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls.slice(-next.length)).toEqual(next.map(([id]) => id));
+      expect(h.decisions).not.toContain(true);
+    }
+  });
+
+  test("desktop blocked view preserves candidate windows, new siblings and incomplete reads", async () => {
+    for (const reason of ["candidate", "sibling", "truncated", "page"]) {
+      const current =
+        reason === "candidate"
+          ? { ...unavailableView, windows: [{ title: "New" }] }
+          : unavailableView;
+      const folder =
+        reason === "truncated" ? { ...complete, complete: false, truncated: true } : complete;
+      const page = reason === "page" ? { ...fullWindows, omitted: 1, next: 1 } : fullWindows;
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [list("one")],
+          [folderCheck],
+          [list("two")],
+          reason === "sibling" ? [fileStat, preview] : [preview],
+          [list("three"), fileList],
+        ],
+        [
+          folder,
+          page,
+          folder,
+          page,
+          ...(reason === "sibling" ? [metadata] : []),
+          current,
+          page,
+          folder,
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls.slice(-2)).toEqual(["private-three", fileList[0]]);
+      expect(h.decisions).not.toContain(true);
+    }
+  });
+
+  test("desktop blocked view allows first window comparisons but stops regrouped metadata", async () => {
+    const notes = windowList({ app: "Notes" });
+    for (const compare of [true, false]) {
+      const prior = compare ? notes : fileStat;
+      const result = compare ? fullWindows : metadata;
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [prior],
+          [list("first")],
+          [prior],
+          [list("again")],
+          [preview],
+          [prior, list("all")],
+        ],
+        [complete, result, fullWindows, result, fullWindows, unavailableView, result, fullWindows],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(compare ? 8 : 6);
+      expect(h.decisions.at(-1)).toBe(!compare);
+    }
+  });
+
+  test("desktop blocked view respects owner polling, host veto and authority before reporting", async () => {
+    for (const reason of ["poll", "host", "revoked"]) {
+      const h = await blockedLookup(
+        [[fileList], [folderCheck], [preview], [fileList]],
+        [complete, complete, unavailableView, complete],
+      );
+      if (reason === "host") h.tools.desktop!.finishOnRepeat = () => false;
+      if (reason === "revoked")
+        h.desktop.beforeSend = async () => {
+          if (h.wire.length === 4) h.state.current = false;
+          return true;
+        };
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        {
+          ...prompt,
+          text:
+            reason === "poll"
+              ? "Keep checking until a view is available."
+              : "Check the folder and view.",
+        },
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe(
+        reason === "revoked" ? "failed" : "completed",
+      );
+      expect(h.calls).toHaveLength(reason === "revoked" ? 3 : 4);
+      if (reason === "revoked") {
+        expect(h.decisions.at(-1)).toBe(true);
+        expect(h.rejections).toEqual([["authority"]]);
+      }
+      expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
+    }
   });
 
   test("desktop recurrence never executes a proposal on the terminal request", async () => {
