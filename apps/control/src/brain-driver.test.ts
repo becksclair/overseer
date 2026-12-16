@@ -3894,10 +3894,9 @@ describe("brain driver", () => {
       );
       return start(ledger, t3, true, undefined, undefined, { operators });
     };
-    const completed = (ledger: Ledger, sessionId: string) =>
-      outcomes(ledger, sessionId).filter((event) => event.type === "TaskCompleted").length;
-
     let ledger = openLedger("t3");
+    const completed = (sessionId: string) =>
+      outcomes(ledger, sessionId).filter((event) => event.type === "TaskCompleted").length;
     startBoundSession(
       ledger,
       "voice-t3",
@@ -3928,7 +3927,7 @@ describe("brain driver", () => {
       ledger.startSessionConnection("voice-unused", "openai", "desktop", SETTINGS);
       control = await connect(runtime.port!, "voice-bound");
       control.send(task("voice-bound", control.epoch, "c1", "Remember blue"));
-      await until(() => completed(ledger, "voice-bound") === 1);
+      await until(() => completed("voice-bound") === 1);
       boundBinding = ledger.operatorBinding("voice-bound");
       expect(boundBinding).toMatchObject({
         threadGeneration: 1,
@@ -3949,13 +3948,13 @@ describe("brain driver", () => {
       const bound = await connect(runtime.port!, "voice-bound");
       controls.push(bound);
       bound.send(task("voice-bound", bound.epoch, "c2", "What colour?"));
-      await until(() => completed(ledger, "voice-bound") === 2);
+      await until(() => completed("voice-bound") === 2);
       expect(ledger.operatorBinding("voice-bound")).toEqual(boundBinding);
 
       bound.send(reset("voice-bound", bound.epoch, "r1", 1));
       await until(() => ledger.operatorGeneration("voice-bound")?.threadGeneration === 2);
       bound.send(task("voice-bound", bound.epoch, "c3", "Start over"));
-      await until(() => completed(ledger, "voice-bound") === 3);
+      await until(() => completed("voice-bound") === 3);
       expect(ledger.operatorBindingHistory("voice-bound")).toMatchObject([
         { threadGeneration: 1, modelId: FIREWORKS_1017_MODEL, status: "superseded" },
         { threadGeneration: 2, modelId: FIREWORKS_BRAIN_MODEL, status: "active" },
@@ -3965,7 +3964,7 @@ describe("brain driver", () => {
       const unused = await connect(runtime.port!, "voice-unused");
       controls.push(unused);
       unused.send(task("voice-unused", unused.epoch, "c4", "First use"));
-      await until(() => completed(ledger, "voice-unused") === 1);
+      await until(() => completed("voice-unused") === 1);
       expect(ledger.operatorBinding("voice-unused")).toMatchObject({
         threadGeneration: 1,
         modelId: FIREWORKS_BRAIN_MODEL,
@@ -3974,7 +3973,7 @@ describe("brain driver", () => {
       const existingT3 = await connect(runtime.port!, "voice-t3");
       controls.push(existingT3);
       existingT3.send(task("voice-t3", existingT3.epoch, "c5", "Still on T3"));
-      await until(() => completed(ledger, "voice-t3") === 1);
+      await until(() => completed("voice-t3") === 1);
       expect(ledger.operatorBinding("voice-t3")).toEqual(t3Binding);
       expect(t3.actions.filter((action) => action.kind === "prompt")).toHaveLength(1);
       expect(t3.created).toEqual([]);
