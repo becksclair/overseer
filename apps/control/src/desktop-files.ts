@@ -1077,7 +1077,9 @@ function service(
             modifiedAt: localTime(info.modified),
             ...(info.type === "file" && { sizeBytes: Number(info.size) }),
           },
-          ...(target.parent && { folderName: target.parent.entry.name }),
+          // Nothing outside the chosen folder is named.
+          ...(target.parent &&
+            target.parent !== outside?.parent && { folderName: target.parent.entry.name }),
         };
       }
       const query = "name" in call.args ? fold(call.args.name) : undefined;

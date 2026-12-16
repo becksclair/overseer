@@ -360,7 +360,9 @@ function maySubmit({ name, arguments: args }: ToolCall) {
   return (
     name === "desktop_click" ||
     name === "desktop_element" ||
-    (name === "desktop_press_key" && /\b(?:return|enter)\b/iu.test(String(args.key)))
+    (name === "desktop_press_key" &&
+      /(?:return|enter|(?:^|\+)\s*space(?:bar)?)\s*$/iu.test(String(args.key))) ||
+    (name === "desktop_type_text" && /[\r\n]/u.test(String(args.text)))
   );
 }
 
@@ -1633,7 +1635,7 @@ class LookupHistory {
   }
 }
 
-function withoutFileFacts(step: PriorStep) {
+function withoutFileFacts(step: PriorStep | FileStep) {
   if (!("modifiedAt" in step)) return;
   delete step.modifiedAt;
   delete step.sizeBytes;
@@ -1659,8 +1661,12 @@ class StepHistory {
   #pendingSave?: [label: string, keys: EnteredName];
   // Whether a click or Return since then may have saved under that name.
   #maybeSaved = false;
+  // Such a name once other text replaced it. Only entering it again settles the doubt.
+  #doubtfulSave?: string;
   // By folder, files seen before their own Save. They came from something else.
   readonly #unattributed = new Map<string, Set<string>>();
+  // Those of them an earlier Save did make. They stand in for no later Save.
+  readonly #retired = new Set<string>();
   // Any later window input may open or replace another Save.
   #saveSettled = false;
   // A Save under a name nobody verified leaves a file no listing can confirm.
@@ -1678,7 +1684,8 @@ class StepHistory {
   >();
   #lastCapturedApp?: string;
 
-  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>) {
+  // `batch` holds this delivery's file steps, which are not in the history yet.
+  recordEdit({ original, data, fileStep }: Frame, ids: Set<string>, batch: FileStep[]) {
     const { name, arguments: args } = original;
     const { effect, proofKind } = reportedEffect(name, data);
     const ran = effect !== "refused" && effect !== "skipped";
@@ -1686,7 +1693,7 @@ class StepHistory {
       this.#saveSettled = false;
       // It may have written any file, so an older date or size is no longer a fact about one.
       if (name !== "desktop_activate_window" && name !== "desktop_scroll")
-        for (const step of this.#steps) withoutFileFacts(step);
+        for (const step of [...this.#steps, ...batch]) withoutFileFacts(step);
       this.#maybeSaved ||= maySubmit(original);
     }
     this.#attribute(fileStep, data as Record<string, unknown> | undefined);
@@ -1704,7 +1711,8 @@ class StepHistory {
           this.#saveSettled = true;
         } else this.#unnamedSave = true;
       }
-      if (panel) this.#pendingSave = undefined;
+      if (panel === "save") this.#pendingSave = undefined;
+      if (panel === "open") this.#dropPendingSave();
       return;
     }
     const proof = (data as { proof?: { fileNameField?: unknown } } | undefined)?.proof;
@@ -1732,6 +1740,8 @@ class StepHistory {
       const label = digest(value);
       // Entering the same name again only corrects the sheet. Another name starts another Save.
       if (this.#pendingSave?.[0] !== label) this.#dropPendingSave();
+      if (this.#doubtfulSave && this.#doubtfulSave !== label) this.#unnamedSave = true;
+      this.#doubtfulSave = undefined;
       this.#pendingSave = [label, { full, stem }];
       this.#maybeSaved = false;
       this.#entered.set(...this.#pendingSave);
@@ -1750,7 +1760,7 @@ class StepHistory {
 
   // A Save that opened a Replace dialog, or was sent with Return, is never reported as submitted.
   #dropPendingSave() {
-    if (this.#pendingSave && this.#maybeSaved) this.#unnamedSave = true;
+    if (this.#pendingSave && this.#maybeSaved) this.#doubtfulSave = this.#pendingSave[0];
     this.#pendingSave = undefined;
   }
 
@@ -1765,6 +1775,7 @@ class StepHistory {
         if (digest(name) !== label || earlier.has(key)) continue;
         seen = true;
         this.#unattributed.set(folder, earlier.add(key));
+        this.#retired.add(folder + key);
       }
     return seen;
   }
@@ -1923,11 +1934,13 @@ class StepHistory {
     const found = new Set<string>();
     for (const [{ newlyListedFiles }, { folder }] of this.#listings)
       for (const name of newlyListedFiles ?? []) {
-        if (this.#unattributed.get(folder)?.has(editDigest(name))) return false;
-        found.add(digest(name));
+        const key = editDigest(name);
+        if (!this.#unattributed.get(folder)?.has(key)) found.add(digest(name));
+        else if (!this.#retired.has(folder + key)) return false;
       }
     return (
       !this.#pendingSave &&
+      !this.#doubtfulSave &&
       !this.#unnamedSave &&
       !this.#ambiguousSave &&
       this.#submitted.size > 0 &&
@@ -2978,8 +2991,9 @@ export class ObservationRun {
         this.#steps?.updateListings(frames, this.#ids, fileLabels);
         // Re-scrub earlier history before this response is sent. A listing
         // in the same proposal cannot confirm a later edit.
+        const batch = frames.flatMap(({ fileStep }) => fileStep ?? []);
         for (const frame of frames)
-          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids);
+          frame.enteredSaveName = this.#steps?.recordEdit(frame, this.#ids, batch);
         if (frames.some((frame) => actionKeys(frame.original).length)) this.#unfinished = false;
         else if (
           !this.#unfinished &&

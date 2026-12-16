@@ -7319,6 +7319,17 @@ describe("Fireworks foreground Brain", () => {
       ],
     ],
     [
+      "an unconfirmed Save was followed by opening a file",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        [pressSave, { ...submitted, filePanelSubmitted: "open" }],
+        ...saveBoth.slice(4),
+        [finish("East.png"), outputs("East.png")],
+        ...unchanged,
+      ],
+    ],
+    [
       "a middle Save of one name was never checked",
       [
         ...saveBoth.slice(0, 4),
@@ -7380,13 +7391,42 @@ describe("Fireworks foreground Brain", () => {
     expect(note(-1)).not.toContain("adds nothing");
   });
 
-  test("desktop keeps the credit when the same name is entered again before one Save", async () => {
-    const { note } = await finishRun([
-      ...saveBoth.slice(0, 2),
-      [pressSave, unreported],
-      ...saveBoth.slice(1, 3),
-      [subfolder, outputs("East.svg")],
-    ]);
+  const enterPath: Proposal = [
+    "private-path",
+    "desktop_type_text",
+    JSON.stringify({ observation: "private-observation", text: "/private/Output" }),
+  ];
+  test.each<[string, [Proposal, unknown][]]>([
+    [
+      "the same name was entered again before one Save",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        ...saveBoth.slice(1, 3),
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
+    [
+      "a folder path was typed after a click in the sheet",
+      [
+        ...saveBoth.slice(0, 2),
+        [pressSave, unreported],
+        [enterPath, typed("changed")],
+        ...saveBoth.slice(1, 3),
+        [subfolder, outputs("East.svg")],
+      ],
+    ],
+    [
+      "one name was saved and checked in two folders",
+      [
+        [openDrafts, drafts()],
+        ...saveBoth.slice(0, 4),
+        ...saveBoth.slice(1, 3),
+        [openDrafts, drafts("East.svg")],
+      ],
+    ],
+  ])("desktop keeps the credit for its Saves when %s", async (_, steps) => {
+    const { note } = await finishRun(steps);
     expect(note(-1)).toContain("say that you saved");
   });
 
@@ -11005,6 +11045,18 @@ describe("Fireworks foreground Brain", () => {
       expect(wire[index]).toContain("entry_metadata");
       expect(wire[index]).not.toMatch(/modifiedAt|23154/u);
     }
+  });
+
+  test("desktop drops a file's date that an input in the same batch may have rewritten", async () => {
+    const h = await jointEvidence(
+      [[fileStat, enterName("Report.pdf")], [list("last")], [list("again")]],
+      [metadata, typedSave, windows("Editor"), windows("Editor")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(prompt, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire.at(-1)).toContain("entry_metadata");
+    expect(h.wire.at(-1)).not.toMatch(/modifiedAt|23154/u);
   });
 
   test("desktop revealed file history keeps only safe metadata and refusal status", async () => {
