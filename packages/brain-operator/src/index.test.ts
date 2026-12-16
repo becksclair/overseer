@@ -7861,6 +7861,58 @@ describe("Fireworks foreground Brain", () => {
   const direct: Proposal = ["private-direct", preview[1], '{"pid":43,"window_id":56}'];
   const allWindows = windowList({ app: null, skip: null });
 
+  test("desktop direct refusal recognizes a later complete list of just the refused target", async () => {
+    const file = childList("Output");
+    for (const result of [denial, unavailableView]) {
+      const h = await blockedLookup(
+        [[fileList], [file], [direct], [fileList, allWindows], [launchAfterView]],
+        [rootListing, singleChart, result, rootListing, singleton, denial],
+      );
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      const note = JSON.parse(h.wire[4]!).at(-1);
+      expect(note.role).toBe("system");
+      expect(note.content).toContain("sole window");
+      expect(note.content).toContain("no usable view");
+      expect(note.content).toContain("reopen");
+      expect(note.content.includes("required permission")).toBe(result === denial);
+      expect(note.content).not.toMatch(
+        /Output|Chart|Reader|Agenda|private-|43|56|preceding complete/u,
+      );
+      expect(h.fixture.requests[4]?.tools).toBeGreaterThan(0);
+      expect(h.wire[5]).not.toContain("sole window");
+      expect(h.decisions).not.toContain(true);
+      expect(h.leaked(events)).toBe(false);
+    }
+  });
+
+  test("desktop direct refusal after a view keeps other routes and changed evidence distinct", async () => {
+    const file = childList("Output");
+    for (const [result, last, view, folder, poll] of [
+      [unavailableView, allWindows, { ...singleton, windows: [{ ...soleTarget, window_id: 57 }] }],
+      [unavailableView, allWindows, { ...singleton, windows: [soleTarget, soleTarget] }],
+      [denial, windowList({ app: "Reader" }), singleton],
+      [denial, allWindows, { ...singleton, omitted: 1 }],
+      [{ ...denial, windows: [soleTarget] }, allWindows, singleton],
+      [denial, allWindows, singleton, { ...singleChart, entries: [] }],
+      [denial, allWindows, singleton, { ...singleChart, truncated: true }],
+      [denial, allWindows, singleton, singleChart, true],
+    ] as const) {
+      const h = await blockedLookup(
+        [[file], [direct], [last, file]],
+        [singleChart, result, view, folder ?? singleChart],
+      );
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        poll ? { ...prompt, text: "Keep checking until a view is available." } : prompt,
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.wire.join("")).not.toContain("sole window");
+      expect(h.calls).toHaveLength(4);
+    }
+  });
+
   test("desktop direct refusal links the exact sole listed window to the failed view without inferring absence", async () => {
     for (const result of [denial, unavailableView]) {
       const file = childList("Output");
@@ -9904,6 +9956,9 @@ describe("Fireworks foreground Brain", () => {
       const last = JSON.parse(wire.at(-1)!).at(-1);
       expect(last.role).toBe("system");
       expect(last.content).toContain("Write only a message beginning with [observed]");
+      expect(last.content).toContain("plain language");
+      expect(last.content).toContain("JSON");
+      expect(last.content).toContain("IDs");
       expect(wire.at(-1)).not.toContain("private-withheld");
       expect(wire.at(-1)).not.toContain("private-edit");
       expect(JSON.stringify([events, transcripts.commits])).not.toContain("private-");

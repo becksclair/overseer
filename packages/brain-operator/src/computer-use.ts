@@ -91,14 +91,17 @@ function windowNote(failure: WindowFailure) {
 
 function correctionNote(correction: Correction, image: boolean, failure?: WindowFailure) {
   const visual = image ? visualReport : failure ? " " + windowNote(failure) : "";
+  const prose = " Use brief plain language. Omit JSON, field names, tool names, IDs and links.";
   if (correction === "stalled")
     return (
-      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. Report verified progress and what is missing or still blocked. Do not claim completion. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
+      "A repeated step was withheld. None of that proposal ran. Your reply goes to the owner. No more tools. Write only a message beginning with [observed]. Address each requested outcome separately. State confirmed results directly and what is missing or still blocked. Do not claim completion of any unverified step. Limit missing items to the checked location. An incomplete listing, filtered search or refusal alone cannot establish absence." +
+      prose +
       visual
     );
   if (correction === "report")
     return (
       "Answer from the current evidence only. Begin with [observed]. Report what you see and what remains unconfirmed. Attribute a change to yourself only with explicit proof of that operation. Do not call tools." +
+      prose +
       visual
     );
   const reason = typeof correction === "string" ? correction : "raw_arguments";
@@ -961,8 +964,8 @@ function completeFolder(step: FileStep | undefined, row: Record<string, unknown>
   );
 }
 
-// Only the next direct observation can use this comparison. App filters
-// narrow a list, and a clipped label cannot prove what a filter would return.
+// Compare adjacent batches in either order. App filters narrow a list, and
+// a clipped label cannot prove what a filter would return.
 function soleWindowTarget(frames: Frame[]) {
   let target: string | undefined;
   for (const frame of frames) {
@@ -994,6 +997,23 @@ function soleWindowTarget(frames: Frame[]) {
     target = digest([window.pid, window.window_id]);
   }
   return target;
+}
+
+function refusedWindowTarget({ original, data, image }: Frame) {
+  const args = original.arguments;
+  const row = data as Record<string, unknown> | undefined;
+  if (
+    image ||
+    original.name !== "desktop_observe" ||
+    args.app !== undefined ||
+    args.find !== undefined ||
+    row?.kind !== "refused" ||
+    (row.code !== "PermissionRequired" && row.code !== "ObservationUnavailable") ||
+    row.windowsOmitted ||
+    (row.windows !== undefined && (!Array.isArray(row.windows) || row.windows.length))
+  )
+    return;
+  return digest([args.pid, args.window_id]);
 }
 
 type ListingMatch = {
@@ -1042,6 +1062,7 @@ class LookupHistory {
   #paginated = false;
   #blockedWindow = false;
   #soleWindow?: string;
+  #refusedWindow?: string;
 
   #key({ name, arguments: args }: ToolCall) {
     // Exact first-page selector. A child literally called "root" is not
@@ -1101,11 +1122,11 @@ class LookupHistory {
 
   directRefusal(frames: Frame[]) {
     if (
-      !this.#soleWindow ||
+      (!this.#soleWindow && !this.#refusedWindow) ||
       ![...this.#results.values()].some((result) => result.folderSnapshot && !result.retired)
     )
       return false;
-    let denied = false;
+    let matched = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
       if (frame.image) return false;
@@ -1121,26 +1142,18 @@ class LookupHistory {
         if (!same) return false;
         continue;
       }
-      const { name, arguments: args } = frame.original;
-      if (
-        denied ||
-        name !== "desktop_observe" ||
-        args.app !== undefined ||
-        args.find !== undefined ||
-        digest([args.pid, args.window_id]) !== this.#soleWindow ||
-        row?.kind !== "refused" ||
-        (row.code !== "PermissionRequired" && row.code !== "ObservationUnavailable") ||
-        row.windowsOmitted ||
-        (row.windows !== undefined && (!Array.isArray(row.windows) || row.windows.length))
-      )
-        return false;
-      denied = true;
+      if (matched) return false;
+      matched = this.#soleWindow
+        ? refusedWindowTarget(frame) === this.#soleWindow
+        : soleWindowTarget([frame]) === this.#refusedWindow;
+      if (!matched) return false;
     }
-    return denied;
+    return matched;
   }
 
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     this.#soleWindow = undefined;
+    this.#refusedWindow = undefined;
     const batch = new Map<string, LookupResult>();
     const batchFolders = new Map<string, string>();
     let blocked = false;
@@ -1340,6 +1353,7 @@ class LookupHistory {
       }
     }
     this.#soleWindow = soleWindowTarget(frames);
+    if (frames.length === 1) this.#refusedWindow = refusedWindowTarget(frames[0]!);
     if (batch.size > 1) this.#groups.add(digest([...batch.keys()].toSorted()));
     return (
       reacquired ||
@@ -1842,7 +1856,7 @@ class StepHistory {
     const windowOnlyRead = onlyReads && reads.size === 1 && reads.has("windows");
     if (onlyReads && failure && lookups?.directRefusal(frames))
       return notice(
-        "The refused observation targeted the sole window in the preceding complete window list. " +
+        "The refused observation targeted the sole window in the complete window list. " +
           windowNote(failure) +
           " App filters only narrow that list. Unless a different route, changed evidence or a requested recheck remains, answer now with [observed]. Report checked file facts, the blocked view and any requested reopen that did not run. Do not infer file contents.",
       );
