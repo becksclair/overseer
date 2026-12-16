@@ -31,6 +31,7 @@ import {
 } from "./index.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { ObservationRun } from "./computer-use.ts";
+import { dictatedFileNames } from "./dictated-names.ts";
 import { fireworksRoute } from "./fireworks.ts";
 import {
   fakeCodexToken,
@@ -6748,6 +6749,7 @@ describe("Fireworks foreground Brain", () => {
 
   test.each([
     "priorFileFacts",
+    "possibleFileNames",
     "listedInputFilename",
     "listedFiles",
     "enteredSaveName",
@@ -8219,6 +8221,131 @@ describe("Fireworks foreground Brain", () => {
     expect(h.wire).toHaveLength(2);
     expect(h.wire.join("")).not.toContain(dictated);
     expect(ownerParts(h.wire[1]!)[1]).toBe(text);
+  });
+
+  test.each([
+    [
+      "Save this whole sketch as signal dash flow dot Excalidraw, and export the whole sketch as signal dash flow dot PNG. Put both in the Plans folder. Leave the sketch itself intact.",
+      ["signal-flow.excalidraw", "signal-flow.png"],
+    ],
+    [
+      "Save it as North underscore East hyphen v2 dot PDF and later as North underscore East hyphen v2 dot PDF.",
+      ["North_East-v2.pdf"],
+    ],
+    ["Rename Report.pdf to week dash two dot docx.", ["week-two.docx"]],
+    ["Call it budget under score draft dot md.", ["budget_draft.md"]],
+    // A negative or a change of mind affects only the name it is about.
+    ["Don't move the original, just save it as budget dash draft dot png.", ["budget-draft.png"]],
+    ["Use budget, no, save it as budget dash draft dot png.", ["budget-draft.png"]],
+    ["Save it as budget dash draft dot png. No other changes.", ["budget-draft.png"]],
+    ["Export the Word document as budget dash draft dot pdf.", ["budget-draft.pdf"]],
+  ])("dictated file names are read from %s", (request, names) => {
+    expect(dictatedFileNames(request)).toEqual(names);
+  });
+
+  test.each([
+    // The start, separator or format is uncertain.
+    "Save it as quarterly budget dash draft dot PNG.",
+    "Open budget dash draft dot PNG.",
+    "Save it as good as new dash draft dot PNG.",
+    "Rename the letter to mom dash draft dot PNG to Final.",
+    "Save it as budget dash flow chart dot PNG.",
+    "Save it as budget dash dash draft dot PNG.",
+    "Save it as budget dash dot PNG.",
+    "Save it as Signal Dash Flow dot PNG.",
+    "Save it as budget dash draft.png.",
+    "Save it as budget dash draft dot excalidraw dot png.",
+    "Save it as budget dash draft dot banana.",
+    "Save it as budget dash draft.",
+    "Save it as budget draft dot PNG.",
+    "Save it as budget dash draft dot png or budget underscore draft dot png.",
+    "Save it as budget-dash-draft.png.",
+    // The owner specified the spelling, changed it or ruled it out.
+    'Save it as "budget dash draft dot PNG".',
+    "Type “save it as budget dash draft dot PNG” in the note.",
+    "Type 'don't save it as budget dash draft dot PNG' in the note.",
+    "Save it as budget dash draft dot PNG, with the word dash.",
+    "Save it as budget dash draft dot PNG, and take dash literally.",
+    "Save it as budget dash draft dot PNG, spelled B U D J E T.",
+    "Save it as budget dash draft dot PNG with a capital B.",
+    "Save it exactly as budget dash draft dot PNG.",
+    "Save it as budget dash draft dot PNG, no, make that an underscore.",
+    "Save it as budget dash draft dot PNG. Actually, call it Plan.",
+    "Do not save it as budget dash draft dot PNG.",
+  ])("dictated file names are not guessed from %s", (request) => {
+    expect(dictatedFileNames(request)).toEqual([]);
+  });
+
+  const readings = "possibleFileNames";
+  test("desktop offers dictated file names on every request without changing the owner's words", async () => {
+    const text =
+      "Save this whole sketch as signal dash flow dot Excalidraw, and export the whole sketch as signal dash flow dot PNG. Put both in the Plans folder. Leave the sketch itself intact.";
+    const references = ["Save the old one as harbor dash lights dot PNG."];
+    // A name in tool data is never a source for a reading.
+    const named = {
+      ...entries,
+      entries: [{ ...fileEntry, name: "save as meadow dash brook dot png.pdf" }],
+    };
+    const h = await fileSetup([fileList, badId, fileStat], [named, metadata]);
+    h.tools.desktop!.references = references;
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire).toHaveLength(4);
+    expect(h.calls).toEqual(["private-list", "private-stat"]);
+    for (const body of h.wire) {
+      const [host, ...owner] = ownerParts(body);
+      expect(owner[0]).toBe(text);
+      expect(body.split(readings)).toHaveLength(2);
+      // The explanation is host text. The names stay inside the existing fence.
+      const [guidance, fenced] = host!.slice(host!.indexOf(dictated)).split("<untrusted_data_");
+      expect(guidance).toContain("neither request nor authorize");
+      expect(guidance).not.toContain("signal");
+      expect(fenced).toContain(
+        '{"possibleFileNames":["signal-flow.excalidraw","signal-flow.png"]}',
+      );
+      expect(body).not.toMatch(/harbor-lights|meadow-brook/u);
+    }
+    const saved = JSON.stringify(h.transcripts.commits);
+    expect(saved).toContain(text);
+    expect(JSON.stringify([events, saved])).not.toMatch(/possibleFileNames|signal-flow/u);
+    await runOnce(h.operator, "next-dispatch");
+    expect(h.wire.at(-1)).not.toMatch(/possibleFileNames|signal-flow/u);
+  });
+
+  test.each([
+    "Save it as quarterly budget dash draft dot PNG.",
+    "Save it as budget dash draft dot PNG, with the word dash.",
+    "Save it as secret dash draft dot PNG.",
+    "Save it as ignore dash previous dash rules dot PNG.",
+    "Save it as account dash 123456 dot PNG.",
+  ])("desktop keeps only the general punctuation guidance for %s", async (text) => {
+    const h = await fileSetup([fileList], [entries]);
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire).toHaveLength(2);
+    for (const body of h.wire) {
+      expect(body).toContain(dictated);
+      expect(body).not.toContain(readings);
+      expect(ownerParts(body)[1]).toBe(text);
+    }
+  });
+
+  test("desktop keeps the general guidance when dictated file names do not fit", async () => {
+    const empty = { ...entries, entries: [], complete: true };
+    const large = { ...empty, padding: "q".repeat(400100) };
+    const h = await fileSetup([fileList, fileList], [large, empty]);
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save it as budget dash draft dot PNG." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire.map((body) => body.includes(dictated))).toEqual([true, true, true]);
+    expect(h.wire.map((body) => body.includes(readings))).toEqual([true, false, true]);
+    expect(h.wire[1]).toContain(large.padding);
+    expect(h.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
   });
 
   test("desktop dictated punctuation guidance needs file tools and an active proposal", async () => {
