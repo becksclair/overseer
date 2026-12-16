@@ -113,7 +113,6 @@ export type SkyDesktopResult =
       /**
        * The button of this native file panel was pressed, and the window then showed no dialog. It
        * is a hint and never proof: a file may not have been saved or opened, or be another one.
-       * Only `save` is reported so far.
        */
       filePanelSubmitted?: "save" | "open";
       /** Missing when the window closed or could not be read back. */
@@ -1244,30 +1243,35 @@ function saveSheetOf(field: SkyElement, shot: Observed["shot"]): SkyElement | un
 /**
  * Which native file panel a delivered input submitted. The input must name the panel's own button,
  * the panel must be the only dialog before, and a whole view of the same window must show none
- * after. An Open panel is not recognized, because its button has not been observed in full.
+ * after. For an Open panel this does not say that a file loaded, or which one was chosen.
  */
 function submittedPanel(call: SkyDesktopCall, before: Observed, after: Observed) {
   const { shot } = before;
   const button = namedPress(call, shot);
   if (!button || before.window.hidden || after.window.hidden) return;
   const [sheet, another] = shot.elements.filter(isDialog);
-  if (!sheet || another || !isIdentified(sheet, savePanel.sheet)) return;
+  if (!sheet || another || shot.accessibility !== "complete") return;
+  const saves = isIdentified(sheet, savePanel.sheet);
+  if (!saves && !isIdentified(sheet, openSheet)) return;
 
   const sheets = nativeSheets(shot.elements);
   const inside = shot.elements.filter(
     ({ element_index }) => sheets[element_index] === sheet.element_index,
   );
-  // A whole save sheet has exactly one button called Save, so this has to be it.
+  // A whole sheet has exactly one button called Save or Open, so this has to be it.
   if (
     !inside.includes(button) ||
     button.role !== "button" ||
-    !isCalled(button, /^save$/iu, savePanel.save) ||
+    !isCalled(button, saves ? /^save$/iu : /^open$/iu, savePanel.save) ||
     !isIdentified(button, savePanel.save) ||
     !button.state_flags.includes("enabled") ||
     !button.semantic_actions.includes("click") ||
-    !inside.some(
-      (field) => field.semantic_actions.includes("set_value") && saveSheetOf(field, shot) === sheet,
-    )
+    !(saves
+      ? inside.some(
+          (field) =>
+            field.semantic_actions.includes("set_value") && saveSheetOf(field, shot) === sheet,
+        )
+      : isOpenSheet(sheet, inside, shot))
   )
     return;
   // A click goes to the middle of the button. The page behind the sheet cannot receive it.
@@ -1277,7 +1281,50 @@ function submittedPanel(call: SkyDesktopCall, before: Observed, after: Observed)
 
   const { accessibility, elements } = after.shot;
   if (accessibility !== "complete" || elements.some(isDialog)) return;
-  return elements.some(({ role }) => role === "window") ? ("save" as const) : undefined;
+  if (!elements.some(({ role }) => role === "window")) return;
+  return saves ? ("save" as const) : ("open" as const);
+}
+
+/**
+ * Whether this is a whole native Open sheet, as Sky CUA 0.12.14 reported one: directly in a
+ * standard window, with one Open and one Cancel button directly in it. Both are enabled, which Open
+ * is only with a file selected. Its fields and files are not considered.
+ */
+function isOpenSheet(sheet: SkyElement, inside: SkyElement[], shot: Observed["shot"]) {
+  const root = shot.elements[0]!;
+  const standard = root.description?.split(" ").includes("subrole=AXStandardWindow");
+  if (root.role !== "window" || !standard || isConcealed(root) || !visibleCenter(root, shot))
+    return false;
+
+  const isPlain = (element: SkyElement, wanted: RegExp, part: NativePart) =>
+    isIdentified(element, part) &&
+    isCalled(element, wanted, part) &&
+    isWhole(element, shot) &&
+    !valueOf(element) &&
+    !element.text?.content_suppressed;
+  const holds = (wanted: RegExp, part: NativePart) => {
+    const [found, another] = inside.filter(
+      (element) =>
+        isIdentified(element, part) ||
+        (element.role === "button" && labelsOf(element, part).some((label) => wanted.test(label))),
+    );
+    return (
+      !!found &&
+      !another &&
+      found.role === "button" &&
+      found.parent_index === sheet.element_index &&
+      found.state_flags.includes("enabled") &&
+      found.semantic_actions.includes("click") &&
+      within(found, sheet) &&
+      isPlain(found, wanted, part)
+    );
+  };
+  return (
+    sheet.parent_index === root.element_index &&
+    isPlain(sheet, /^open$/iu, openSheet) &&
+    holds(/^open$/iu, savePanel.save) &&
+    holds(/^cancel$/iu, savePanel.cancel)
+  );
 }
 
 function isDialog({ role }: SkyElement) {
@@ -1309,6 +1356,9 @@ const savePanel = {
   save: { role: "AXButton", identifier: "OKButton" },
   cancel: { role: "AXButton", identifier: "CancelButton" },
 } satisfies Record<string, NativePart>;
+
+/** The Open panel's sheet. Its two buttons have the identifiers of those in the save sheet. */
+const openSheet: NativePart = { role: "AXSheet", identifier: "open-panel" };
 
 /** For each element, its innermost dialog, or -1 without one. Undefined in a page or a bad tree. */
 function nativeSheets(elements: SkyElement[]) {

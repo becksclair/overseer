@@ -1913,6 +1913,7 @@ describe("the name field of a native save sheet", () => {
     const target = parts[key]!.element_index;
     return invoke(tool, { observation: id, element: target, ...args });
   }
+  const pressOpen = (args: object = {}, tool = "desktop_click") => press(args, tool, "open");
 
   describe.each([
     ["compact", compact],
@@ -2318,13 +2319,12 @@ describe("the name field of a native save sheet", () => {
       ],
       ["a nested sheet", () => add("nested", "sheet", "dialog", "", boxAt(600, 320, 200, 100))],
       [
-        "an Open panel, whose button has not been recorded",
+        "the sheet of an Open panel",
         () => {
           Object.assign(parts.sheet!, {
             name: "open",
             description: "ax_role=AXSheet identifier=open-panel",
           });
-          parts.save!.name = "Open";
         },
       ],
       ["a partial tree", () => (service.complete = false)],
@@ -2427,6 +2427,209 @@ describe("the name field of a native save sheet", () => {
       expect(first.buttonStillVisible).toBe(true);
       expect(first).not.toHaveProperty("filePanelSubmitted");
       expect(await press()).toMatchObject({ kind: "refused", code: "ButtonAlreadyPressed" });
+    });
+  });
+
+  describe("a dismissed Open panel", () => {
+    /** The sheet and both buttons as Sky CUA 0.12.14 reported them. The rest is synthetic. */
+    beforeEach(async () => {
+      service.size = { width: 1440, height: 791 };
+      service.screen = Buffer.from(await pixel.resize(1440, 791).webp({ quality: 10 }).bytes());
+      parts = {};
+      service.elements = [];
+      add("window", null, "window", "Drawing", {
+        ...boxAt(0, 0, 1440, 791),
+        description: "ax_role=AXWindow subrole=AXStandardWindow",
+      });
+      add("page", "window", "document", "Drawing", boxAt(0, 88, 1440, 703));
+      add("sheet", "window", "dialog", "open", {
+        ...boxAt(280, 171, 880, 448),
+        description: "ax_role=AXSheet identifier=open-panel",
+        state_flags: [],
+      });
+      add("files", "sheet", "table", "Files", boxAt(440, 220, 720, 340));
+      add("file", "files", "text", "private-name.png", {
+        ...boxAt(460, 240, 300, 18),
+        state_flags: ["enabled", "selected"],
+      });
+      add("cancel", "sheet", "button", "Cancel", {
+        ...boxAt(983, 574, 76, 26),
+        description: described.cancel,
+        state_flags: ["enabled"],
+        semantic_actions: ["click"],
+      });
+      add("open", "sheet", "button", "Open", {
+        ...boxAt(1065, 574, 76, 26),
+        description: described.save,
+        state_flags: ["enabled"],
+        semantic_actions: ["click"],
+      });
+      service.act = () => void dismiss();
+    });
+
+    test.each<[string, string, object]>([
+      ["a click", "desktop_click", {}],
+      ["an activation", "desktop_element", { operation: "activate" }],
+      ["a press", "desktop_element", { operation: "perform", action: "AXPress" }],
+    ])("is reported after %s on Open, and proves nothing", async (_what, tool, args) => {
+      const result = expectAction(await pressOpen(args, tool));
+      const { observation, ...rest } = result;
+      expect(rest).toEqual({
+        kind: "action",
+        action: result.action,
+        completed: true,
+        effect: "changed",
+        filePanelSubmitted: "open",
+      });
+      expect(observation!.elements.some(({ role }) => role === "dialog")).toBe(false);
+      expect(JSON.stringify(result)).not.toMatch(/private-name|OKButton|open-panel/u);
+    });
+
+    test("is reported whatever its fields hold, and over a page button", async () => {
+      add("search", "sheet", "text", "Search", {
+        ...boxAt(900, 185, 200, 26),
+        value: "private-name",
+        semantic_actions: editable,
+      });
+      add("pageButton", "page", "button", "Open", {
+        ...boxAt(1000, 560, 200, 60),
+        semantic_actions: pressable,
+      });
+      expect(expectAction(await pressOpen()).filePanelSubmitted).toBe("open");
+    });
+
+    test.each<[string, string, object, string]>([
+      ["a point", "desktop_click", { x: 1103, y: 587 }, "open"],
+      ["a right click", "desktop_click", { button: "right" }, "open"],
+      ["a double click", "desktop_click", { clicks: 2 }, "open"],
+      ["Return", "desktop_press_key", { key: "Return" }, "open"],
+      ["a focus", "desktop_element", { operation: "focus" }, "open"],
+      ["Cancel", "desktop_click", {}, "cancel"],
+      ["an activated Cancel", "desktop_element", { operation: "activate" }, "cancel"],
+      ["a file", "desktop_click", {}, "file"],
+      ["the sheet", "desktop_click", {}, "sheet"],
+    ])("is not reported after %s", async (_what, tool, args, key) => {
+      const { id } = await observe();
+      const aim = "x" in args || "key" in args ? {} : { element: parts[key]!.element_index };
+      const result = expectAction(await invoke(tool, { observation: id, ...aim, ...args }));
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["nothing selected, so a disabled Open", () => (parts.open!.state_flags = [])],
+      ["a hidden Open", () => parts.open!.state_flags.push("hidden")],
+      ["a protected Open", () => parts.open!.state_flags.push("password")],
+      ["an Open without a press", () => (parts.open!.semantic_actions = ["focus"])],
+      ["an unidentified Open", () => (parts.open!.description = null)],
+      ["another Open", () => (parts.open!.description = "ax_role=AXButton identifier=other")],
+      ["a Save button", () => (parts.open!.name = "Save")],
+      ["an unnamed Open", () => (parts.open!.name = "")],
+      ["an Open with a value", () => (parts.open!.value = "1")],
+      ["an Open with withheld text", () => (parts.open!.text = { content_suppressed: true })],
+      [
+        "an Open deeper in the sheet",
+        () => (parts.open!.parent_index = parts.files!.element_index),
+      ],
+      ["a page's Open", () => (parts.open!.parent_index = parts.page!.element_index)],
+      ["an Open outside the sheet", () => Object.assign(parts.open!, boxAt(1200, 574, 76, 26))],
+      ["a disabled Cancel", () => (parts.cancel!.state_flags = [])],
+      ["a hidden Cancel", () => parts.cancel!.state_flags.push("hidden")],
+      ["an unidentified Cancel", () => (parts.cancel!.description = null)],
+      ["a Cancel at the same point", () => (parts.cancel!.bounds = parts.open!.bounds)],
+      ["two Open buttons", () => add("twin", "sheet", "button", "Open", boxAt(700, 574, 76, 26))],
+      [
+        "two buttons with Open's identifier",
+        () =>
+          add("twin", "sheet", "button", "Options", {
+            ...boxAt(700, 574, 76, 26),
+            description: described.save,
+          }),
+      ],
+      [
+        "two Cancel buttons",
+        () =>
+          add("twin", "sheet", "button", "Cancel", {
+            ...boxAt(700, 574, 76, 26),
+            description: described.cancel,
+          }),
+      ],
+      [
+        "a button over Open",
+        () => add("cover", "sheet", "button", "Options", boxAt(1060, 570, 90, 40)),
+      ],
+      ["an unidentified sheet", () => (parts.sheet!.description = null)],
+      ["another sheet", () => (parts.sheet!.description = "ax_role=AXSheet identifier=other")],
+      ["the sheet of a Save panel", () => (parts.sheet!.description = described.sheet)],
+      ["a sheet with another name", () => (parts.sheet!.name = "Choose")],
+      ["a sheet with a value", () => (parts.sheet!.value = "open")],
+      ["a hidden sheet", () => parts.sheet!.state_flags.push("hidden")],
+      [
+        "a sheet cut off by the image",
+        () => Object.assign(parts.sheet!, boxAt(280, 400, 880, 448)),
+      ],
+      ["a page dialog", () => (parts.sheet!.parent_index = parts.page!.element_index)],
+      ["a sheet without a window", () => (parts.sheet!.parent_index = null)],
+      ["a cyclic sheet", () => (parts.sheet!.parent_index = parts.sheet!.element_index)],
+      ["a second sheet", () => add("second", "window", "dialog", "", boxAt(535, 291, 370, 210))],
+      ["a nested sheet", () => add("nested", "sheet", "dialog", "", boxAt(600, 320, 200, 100))],
+      ["an unidentified window", () => (parts.window!.description = null)],
+      [
+        "a window of another kind",
+        () => (parts.window!.description = "ax_role=AXWindow subrole=AXDialog"),
+      ],
+      ["a concealed window", () => parts.window!.state_flags.push("invisible")],
+      ["a partial tree", () => (service.complete = false)],
+      ["a hidden window", () => (service.windows[0]!.hidden = true)],
+    ])("is not reported with %s before", async (_what, change) => {
+      change();
+      service.act = () => {
+        dismiss();
+        service.complete = true;
+        service.windows[0]!.hidden = false;
+      };
+      const result = expectAction(await pressOpen());
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test.each<[string, () => unknown]>([
+      ["the same sheet", () => parts.open!.state_flags.push("focused")],
+      [
+        "a confirmation",
+        () => {
+          add("confirm", "sheet", "dialog", "", boxAt(600, 320, 200, 100));
+          add("replace", "confirm", "button", "Open", boxAt(620, 380, 76, 26));
+        },
+      ],
+      [
+        "another dialog",
+        () => {
+          dismiss();
+          add("alert", "window", "dialog", "", boxAt(600, 320, 200, 100));
+        },
+      ],
+      ["a partial tree", () => (dismiss(), (service.complete = false))],
+      ["an empty tree", () => (service.elements = [])],
+      ["no window", () => (service.windows = service.windows.slice(1))],
+      ["a hidden window", () => (dismiss(), (service.windows[0]!.hidden = true))],
+      ["a failed window list", () => (dismiss(), service.windows.push({ window_id: 9 }))],
+      ["a failed readback", () => (dismiss(), (service.capture = () => "hang_up"))],
+      ["a reused window id", () => (dismiss(), (service.windows[0]!.app_id = "com.example.Other"))],
+    ])("is not reported with %s afterwards", async (_what, change) => {
+      service.act = () => void change();
+      expect(expectAction(await pressOpen())).not.toHaveProperty("filePanelSubmitted");
+    });
+
+    test("is not reported when delivery is uncertain", async () => {
+      service.act = () => {
+        dismiss();
+        return "hang_up";
+      };
+      const result = expectAction(await pressOpen());
+      expect(result).toMatchObject({ completed: false, effect: "unknown" });
+      expect(result.observation).toBeDefined();
+      expect(result).not.toHaveProperty("filePanelSubmitted");
     });
   });
 });
