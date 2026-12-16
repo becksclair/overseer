@@ -703,10 +703,10 @@ function isDesktopAction(intent: TurnIntent): boolean {
 /** What the host established about a Mac report. The wording stays here. */
 const DESKTOP_HOST_LABELS = {
   observed:
-    "Describe only the requested visible facts. Omit unrelated details and do not claim a change.",
+    "Describe only the requested observations. Keep names and counts exact. Omit unrelated details and do not claim a change.",
   verified:
     "The host confirmed a specific effect. Don't infer earlier changes, what stayed untouched or completion of other steps.",
-  partial: "The host confirmed only part of the request.",
+  partial: "Separate confirmed facts from unfinished or unverified steps.",
   uncertain: "The host did not confirm the outcome.",
 } as const;
 export type DesktopHostScope = keyof typeof DESKTOP_HOST_LABELS;
@@ -718,21 +718,33 @@ function changeCount(n: number, noun: string) {
   return Number.isSafeInteger(n) && n > 0 ? `${n} ${noun}${n === 1 ? "" : "s"}` : undefined;
 }
 
+function fileChanges(label?: DesktopHostLabel) {
+  if (typeof label !== "object") return "";
+  return [changeCount(label.moves, "file move"), changeCount(label.renames, "rename")]
+    .filter(Boolean)
+    .join(" and ");
+}
+
+function hostScope(label: DesktopHostLabel) {
+  return typeof label === "object" ? label.scope : label;
+}
+
 // File receipts describe operations at readback time. A later listing alone
 // cannot tell Live whether this request placed a file there or just found it.
 function desktopHostFacts(label: DesktopHostLabel) {
-  const scope = typeof label === "string" ? label : label.scope;
-  const intro = `Host label: ${scope}.`;
-  if (typeof label === "string") return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
-  const changes = [changeCount(label.moves, "file move"), changeCount(label.renames, "rename")]
-    .filter(Boolean)
-    .join(" and ");
+  const scope = hostScope(label);
+  const intro =
+    `Host label: ${scope}. Include any reported blocker.` +
+    (scope === "verified"
+      ? ""
+      : " For exports, distinguish a preview or download from delivery to the requested destination.");
+  const changes = fileChanges(label);
   if (!changes) return `${intro} ${DESKTOP_HOST_LABELS[scope]}`;
   const limit =
     scope === "verified"
       ? "Do not infer completion of other steps."
-      : "Other outcomes remain unconfirmed. Mention any reported obstacle.";
-  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer what stayed untouched. ${limit}`;
+      : "Other outcomes remain unconfirmed.";
+  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer earlier changes or what stayed untouched. ${limit}`;
 }
 
 /** A Mac report as it is kept for status, whole. */

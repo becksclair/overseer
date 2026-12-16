@@ -282,6 +282,10 @@ test.each(["observed", "verified"] as const)(
       expect(instructions).toContain(
         label === "verified" ? "earlier changes" : "unrelated details",
       );
+      if (label === "observed") {
+        expect(instructions).toContain("names and counts exact");
+        expect(instructions).toContain("do not claim a change");
+      }
     }
   },
 );
@@ -303,6 +307,22 @@ test.each(["observed", "verified", "partial", "uncertain"] as const)(
   },
 );
 
+test.each(["observed", "partial", "uncertain"] as const)(
+  "%s export reports keep the obstacle and distinguish a preview from delivery",
+  async (scope) => {
+    const report =
+      "The preview shows Intake and Ship. Export was blocked. I couldn't verify either file in Drawings.";
+    const { delivery, status } = await finished(report, scope);
+    for (const { spoken, data } of [delivery, status]) {
+      expect(data).toBe(report);
+      const guidance = spoken.split("<<<desktop")[0];
+      expect(guidance).toContain("reported blocker");
+      expect(guidance).toContain("requested destination");
+      expect(guidance).not.toContain("State what you did");
+    }
+  },
+);
+
 test.each(["verified", "partial", "uncertain"] as const)(
   "the %s scope preserves a checked move over a conflicting report on delivery and status",
   async (scope) => {
@@ -315,6 +335,8 @@ test.each(["verified", "partial", "uncertain"] as const)(
       expect(host).toContain("2 file moves and 1 rename");
       expect(host).toContain("performed by this request");
       expect(host).toContain("takes precedence");
+      expect(host).toContain("earlier changes");
+      expect(host).toContain("reported blocker");
       if (scope === "verified") expect(host).toContain("completion of other steps");
       else expect(host).toContain("Other outcomes remain unconfirmed");
       expect(host).not.toContain("already in Ready");
