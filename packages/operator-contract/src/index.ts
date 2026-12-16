@@ -267,7 +267,12 @@ export type OperatorToolBinding = {
       /** Host-only snapshot of untrusted context labels, including "batch" for sibling calls. */
       readonly untrustedSources?: readonly string[];
       /** Zero-based position in this preflighted desktop proposal. Never supplied by the model. */
-      readonly desktopBatch?: { readonly index: number; readonly size: number };
+      readonly desktopBatch?: {
+        readonly index: number;
+        readonly size: number;
+        /** The host may answer this incidental folder read from prior evidence. Never grants access. */
+        readonly allowPriorListing?: true;
+      };
       /** Host-only, for currentModelToolName alone. Never supplied through tool arguments. */
       requestedModel?: z.infer<typeof requestedModelSchema>;
     },

@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { consumeComputerObservation, FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { BrainOperatorManager, FIREWORKS_PROVIDER } from "@overseer/brain-operator";
 import { startCompletionsFixture } from "@overseer/brain-operator/testing/completions";
@@ -55,7 +55,7 @@ function fixture(
   const scopes: string[] = [];
   const receipts: string[] = [];
   const blockers: (string | undefined)[] = [];
-  const hooks: { step?: (step: string) => void } = {};
+  const hooks: { step?: (step: string) => void; allowPriorListing?: true } = {};
   const events: string[] = [],
     notices: string[] = [],
     status: string[] = [];
@@ -122,7 +122,7 @@ function fixture(
         const value = await binding.invoke(name, args, {
           signal: run.signal,
           toolCallId: "file-" + ++id,
-          desktopBatch: { index, size: calls.length },
+          desktopBatch: { index, size: calls.length, allowPriorListing: hooks.allowPriorListing },
         });
         return consumeComputerObservation(value, async (lease) => lease.data, "desktop");
       }),
@@ -159,6 +159,167 @@ function directory() {
 }
 
 type Listings = Extract<DesktopFilesResult, { kind: "entries" }>;
+
+test("an incidental folder check reuses only historical facts, never a tool argument or fresh report", async () => {
+  const invoked: string[] = [];
+  let valid = true;
+  const p = fixture("on", {
+    tools: desktopFileTools,
+    sourceKey: () => undefined,
+    reuseListing() {
+      if (!valid) return;
+      invoked.push("reuse");
+      return {
+        kind: "prior_listing",
+        historical: true,
+        isRoot: false,
+        folderName: "Output",
+        entryCount: 1,
+      };
+    },
+    invalidateListings() {
+      valid = false;
+    },
+    async invoke(name) {
+      invoked.push(name);
+      return { kind: "refused", code: "StaleEntry", reason: "Test" };
+    },
+    dispose() {},
+  });
+  const folder: [string, object] = [list, { child: "Output" }];
+  const ui: [string, object] = [windows, {}];
+  await p.batch([list, { child: "Output", allowPriorListing: true }], ui);
+  expect(invoked).toEqual([list]);
+  p.hooks.allowPriorListing = true;
+  const [history, sibling] = await p.batch(folder, ui);
+  expect(sibling).toMatchObject({ kind: "windows" });
+  expect(history).toMatchObject({ kind: "prior_listing", historical: true, entryCount: 1 });
+  expect(JSON.stringify(history)).not.toMatch(
+    /Output|"entries"|"handle"|repeatedPage|reportScope/iu,
+  );
+  expect(p.events).toEqual([windows, windows]);
+  expect(p.receipts).toEqual([]);
+  await p.batch(folder);
+  expect(invoked).toEqual([list, "reuse", list]);
+  p.next.push({
+    kind: "action",
+    action: "desktop_click",
+    completed: true,
+    effect: "changed",
+    filePanelSubmitted: "save",
+  });
+  await p.batch(["desktop_click", { observation: "before", element: 1 }], folder);
+  expect(invoked).toEqual([list, "reuse", list, list]);
+});
+
+test.skipIf(process.platform !== "darwin")(
+  "two export sheets keep useful UI steps and skip repeated folder discovery until each Save",
+  async () => {
+    const { files, path } = directory();
+    const p = fixture("on", files);
+    p.hooks.allowPriorListing = true;
+    const root: [string, object] = [list, { folder: "root" }];
+    const drawings: [string, object] = [list, { child: "Ready" }];
+    const mistaken: [string, object] = [list, { child: basename(path()) }];
+    let sequence = 0;
+    const ui = (): [string, object] => {
+      const app = "Editor";
+      p.next.push({
+        kind: "windows",
+        omitted: 0,
+        windows: [
+          {
+            app,
+            bundle_id: "example.editor",
+            pid: 45,
+            window_id: 57,
+            focused: true,
+            hidden: false,
+            title: "Sheet " + ++sequence,
+          },
+        ],
+      });
+      return [windows, {}];
+    };
+    const prior = { kind: "prior_listing", historical: true };
+    const fresh = { kind: "entries", complete: true };
+    const change = (action: "desktop_click" | "desktop_set_value", save = false) => {
+      p.next.push({
+        kind: "action",
+        action,
+        completed: true,
+        effect: "changed",
+        ...(save && { filePanelSubmitted: "save" as const }),
+      });
+      return [action, { observation: "before", element: 7 }] as [string, object];
+    };
+    const [first] = await p.batch(root, ui());
+    expect(first).toMatchObject(fresh);
+    const handle = entry(first, "Ready");
+    const [empty] = await p.batch(drawings, ui());
+    expect(empty).toMatchObject({ ...fresh, entries: [] });
+    const [edit, checked] = await p.batch(change("desktop_set_value"), drawings);
+    expect(edit).toMatchObject({ kind: "action", completed: true });
+    expect(checked).toMatchObject({ ...prior, entryCount: 0 });
+    const [view, left, right] = await p.batch(ui(), root, drawings);
+    expect(view).toMatchObject({ kind: "windows" });
+    expect(left).toMatchObject({ ...prior, isRoot: true });
+    expect(right).toMatchObject({ ...prior, isRoot: false });
+    const [bad, other] = await p.batch(mistaken, ui());
+    expect(bad).toMatchObject({ kind: "refused", code: "StaleEntry" });
+    expect(other).toMatchObject({ kind: "windows" });
+    const [byId] = await p.batch([list, { folder: handle }], ui());
+    expect(byId).toMatchObject(prior);
+    expect(p.events).toEqual([windows, windows, "desktop_set_value", windows, windows, windows]);
+    // A real external change invalidates that child. Another checked folder
+    // can still be reused alongside the changed result and the UI.
+    await p.batch([list, { child: "Archive" }], ui());
+    writeFileSync(path("Archive", "external.txt"), "arrived");
+    const [updated, same] = await p.batch([list, { child: "Archive" }], drawings, ui());
+    expect(updated).toMatchObject({ ...fresh, entries: [{ name: "external.txt" }] });
+    expect(same).toMatchObject(prior);
+    for (const ext of ["excalidraw", "png"]) {
+      await p.batch(change("desktop_click", true));
+      // The write may still be pending. Verify that even the unchanged
+      // folder is read afresh, then that an external arrival retires it.
+      expect((await p.batch(drawings, ui()))[0]).toMatchObject(fresh);
+      writeFileSync(path("Ready", "output." + ext), "export");
+      const [saved] = await p.batch(drawings, ui());
+      expect(saved).toMatchObject(fresh);
+      expect(entry(saved, "output." + ext)).toBeTruthy();
+      expect((await p.batch(drawings, ui()))[0]).toMatchObject(prior);
+    }
+    p.hooks.allowPriorListing = undefined;
+    const [confirmed] = await p.batch(drawings, ui());
+    expect(confirmed).toMatchObject(fresh);
+    expect((confirmed as Listings).entries.map(({ name }) => name)).toEqual([
+      "output.excalidraw",
+      "output.png",
+    ]);
+    expect(p.receipts).toEqual([]);
+  },
+);
+
+test("a stopped task cannot answer a paired listing from history", async () => {
+  let calls = 0;
+  const p = fixture("on", {
+    tools: desktopFileTools,
+    sourceKey: () => undefined,
+    reuseListing() {
+      calls++;
+      return undefined;
+    },
+    async invoke() {
+      calls++;
+      throw new Error("No read expected");
+    },
+    dispose() {},
+  });
+  p.hooks.allowPriorListing = true;
+  p.run.finish();
+  await expect(p.batch([list, {}], [windows, {}])).rejects.toThrow("outside the live grant");
+  expect(calls).toBe(0);
+});
 
 test("each step is declared before Mac or file work starts, and a skipped one never is", async () => {
   const service: DesktopFiles = {

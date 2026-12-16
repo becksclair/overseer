@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
-import { isDesktopFileRead, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
+import {
+  isDesktopFileRead,
+  type DesktopFileGrant,
+  type DesktopFiles,
+  type DesktopFilesResult,
+} from "./desktop-files.ts";
 import type { Live, SkyCause } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
@@ -1250,14 +1255,46 @@ export function bindDesktop(
     };
     options.onStep?.(kind === "action" ? "action" : "read");
     if (service) {
-      const result = await service.invoke(name, args, {
+      const grant: DesktopFileGrant = {
         ...live,
         toolCallId: stepId,
         selection(observation) {
           const context = native.fileContext?.(observation, run.speechEpoch());
           return context?.kind === "finder" ? context : undefined;
         },
-      });
+      };
+      if (
+        group &&
+        !group.blocked &&
+        call.desktopBatch?.allowPriorListing &&
+        !correcting &&
+        name === "desktop_list_folder"
+      ) {
+        const earlier = service.reuseListing?.(args, grant);
+        if (earlier) {
+          // Don't refresh reporting authority, clear a refusal, or count this
+          // as another checked page. Never reissue names or handles here.
+          desktopTelemetry({
+            kind: "capture",
+            id,
+            stepId,
+            operation,
+            durationMs: performance.now() - start,
+            status: "ok",
+          });
+          return desktopObservation({
+            data: {
+              kind: earlier.kind,
+              historical: true,
+              isRoot: earlier.isRoot,
+              entryCount: earlier.entryCount,
+              note: "Earlier folder check only. No fresh listing ran. Use the checked names in history. If you need a live handle or a fresh check, request the file work separately.",
+            },
+            isCurrent: () => !signal.aborted && current() && proposal === group,
+          });
+        }
+      }
+      const result = await service.invoke(name, args, grant);
       return fileResponse(
         result,
         args,
@@ -1289,7 +1326,22 @@ export function bindDesktop(
       current()
     )
       files?.recordBrowserInput?.(browser.originHash, checkedAt);
-    if (result.kind === "action") fileReport = undefined;
+    if (result.kind === "action") {
+      fileReport = undefined;
+      // Activation, text edits and scrolling can leave the chosen folder
+      // alone. A possible submission, drop or uncertain input needs a new
+      // read. Never use a previous page to confirm a save.
+      if (
+        !result.completed ||
+        result.effect === "unknown" ||
+        result.filePanelSubmitted ||
+        canSave(name, args) ||
+        name === "desktop_drag" ||
+        name === "desktop_press_key" ||
+        name === "desktop_launch_app"
+      )
+        files?.invalidateListings?.();
+    }
     // Reserve the read while the native capture is pending. A refusal with
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
     if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)
@@ -1368,10 +1420,10 @@ const readInstructions = [
 ].join(" ");
 
 const fileInstructions =
-  "For files use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder through navigation and corrections. Match spoken spelling to listed files. Ask if ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
+  "Use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder. Reuse earlier checks while navigating. Ask if spelling is ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
 
 const exportInstructions =
-  "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Check the name, extension and destination. Use the location menu to resolve an uncertain parent. When they match, save once even if the page already says saved. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
+  "Save editable documents and export images separately. For a whole drawing, clear the selection first. If the preview shows only part, turn off selection-only export and check the preview. Keep Save As open. Select the destination in the picker. Relisting cannot select it. Resolve an uncertain parent there. When name, extension and location match, save once. Check the resulting file there. To reopen, use the editor's Open command and choose the delivered file. Check the loaded contents and editing controls. The current canvas is no proof of reopening. Never discard unsaved work.";
 
 const downloadInstructions =
   "Only if the browser downloaded a file instead, check the actual download name. Safari can assign different names. Reveal that file in Finder, claim it and deliver it to the requested folder.";

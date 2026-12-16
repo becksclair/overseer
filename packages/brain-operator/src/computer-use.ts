@@ -963,6 +963,21 @@ function requestedPolling(ctx: TranscriptContext) {
   );
 }
 
+// Do not substitute historical context for an owner's requested refresh.
+// The host separately checks the actual folder, live scope and input history.
+const freshLookup =
+  /\b(?:re[- ]?check|re[- ]?read|re[- ]?list|re[- ]?inspect|re[- ]?verify|double[- ]?check|refresh|again|another look|once more|a second time|fresh|latest|up[- ]to[- ]date|still there)\b/iu;
+
+function priorListing(frame: Frame) {
+  const row = frame.data as { kind?: string; historical?: boolean } | undefined;
+  return (
+    frame.original.name === "desktop_list_folder" &&
+    row?.kind === "prior_listing" &&
+    row.historical === true &&
+    !frame.image
+  );
+}
+
 function completeFolder(step: FileStep | undefined, row: Record<string, unknown> | undefined) {
   return (
     step?.input === "list_folder" &&
@@ -1164,6 +1179,10 @@ class LookupHistory {
   }
 
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
+    // Reusing a prior result is neither new disk evidence nor a failed read.
+    // Still judge every sibling that actually ran.
+    frames = frames.filter((frame) => !priorListing(frame));
+    if (!frames.length) return;
     this.#soleWindow = undefined;
     this.#refusedWindow = undefined;
     const batch = new Map<string, LookupResult>();
@@ -2312,6 +2331,7 @@ export class ObservationRun {
   readonly #imageChunks = new Set<bigint>();
   #steps?: StepHistory;
   #lookups?: LookupHistory;
+  #allowPriorListing = false;
   #windowFailure?: WindowFailure;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
@@ -2413,8 +2433,29 @@ export class ObservationRun {
     slot.started = true;
     const pending = slot.call;
     call.toolCallId = pending.original.id;
-    if (this.#desktop)
-      Object.defineProperty(call, "desktopBatch", { value: { index, size: this.#batch.length } });
+    if (this.#desktop) {
+      // List-only batches can require fresh handles for dependent operations.
+      // A paired window task may instead need just the previously checked names.
+      const incidental =
+        this.#allowPriorListing &&
+        name === "desktop_list_folder" &&
+        pending.original.arguments.cursor === undefined &&
+        this.#batch.some(({ call: sibling }) => sibling.original.name !== "desktop_list_folder") &&
+        this.#batch.every(({ call: sibling }) =>
+          sibling.original.name === "desktop_list_folder"
+            ? sibling.original.arguments.cursor === undefined
+            : ![
+                "desktop_move_file",
+                "desktop_rename_file",
+                "desktop_find_entries",
+                "desktop_entry_metadata",
+                CLAIM_REVEALED_FILE,
+              ].includes(sibling.original.name),
+        );
+      Object.defineProperty(call, "desktopBatch", {
+        value: { index, size: this.#batch.length, ...(incidental && { allowPriorListing: true }) },
+      });
+    }
     let result: unknown;
     try {
       if (this.#desktop) {
@@ -2485,7 +2526,7 @@ export class ObservationRun {
   // A row becomes history only after delivery and a fresh tool choice. Associate
   // an element with its label now, before releasing the observation it refers to.
   #rememberStep(frame: Frame, next: Slot[]) {
-    if (!this.#steps) return;
+    if (!this.#steps || priorListing(frame)) return;
     if (frame.fileStep) {
       this.#steps.add(frame.fileStep, this.#batch.length === 1);
       return;
@@ -2512,6 +2553,7 @@ export class ObservationRun {
   #creditProgress(frames: Frame[]) {
     let blocked = false;
     for (const frame of frames) {
+      if (priorListing(frame)) continue;
       const file = frame.fileStep;
       if (file?.effect === "refused" || file?.effect === "skipped" || file?.effect === "unknown") {
         // A failed lookup supplied no evidence and sent no input. It cannot
@@ -2865,8 +2907,10 @@ export class ObservationRun {
           desktop.finishOnRepeat &&
           this.#names.includes("desktop_list_folder") &&
           !requestedPolling(ctx)
-        )
+        ) {
           this.#lookups = new LookupHistory();
+          this.#allowPriorListing = !freshLookup.test(request ?? "");
+        }
       }
       // A report repair cannot authorize another tool, even if a provider disregards tool_choice.
       if (reportOnly && (answer.stopReason !== "stop" || calls.length))

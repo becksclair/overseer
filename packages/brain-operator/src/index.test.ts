@@ -5917,6 +5917,67 @@ describe("Fireworks foreground Brain", () => {
   const denial = { kind: "refused", code: "PermissionRequired", reason: "private-message" };
 
   test.each([
+    ["Save the drawing and export a PNG into Output.", true],
+    ["Keep checking Output until the file appears.", false],
+    ["Check Output again while you look at Preview.", false],
+    ["Refresh the Output folder and inspect Preview.", false],
+    ["Re-check the folder while viewing Preview.", false],
+    ["Get a fresh listing of Output.", false],
+    ["Look in Output a second time.", false],
+  ] as const)(
+    "desktop host reuse is limited to incidental listings for %s",
+    async (text, reuse) => {
+      const h = await lookupSetup(
+        [[fileList], [folderCheck, list("windows")], [fileList]],
+        [complete, complete, windows("Editor"), complete],
+      );
+      const flags: boolean[] = [];
+      const invoke = h.tools.invoke;
+      h.tools.invoke = async (name, args, call) => {
+        flags.push(!!call.desktopBatch?.allowPriorListing);
+        return invoke(name, args, call);
+      };
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(flags).toEqual([false, reuse, false, false]);
+      expect(h.wire.join(" ")).not.toContain("allowPriorListing");
+    },
+  );
+
+  test("desktop a reused page supplies no fresh check or correction credit beside a changing window", async () => {
+    const h = await lookupSetup(
+      [[fileList], [folderCheck, list("windows")], [list("next")], [fileList]],
+      [
+        { ...complete, folderName: "Output", entries: [fileEntry] },
+        { kind: "prior_listing", historical: true, isRoot: true, entryCount: 1 },
+        windows("Editor"),
+        windows("Save As"),
+        { ...complete, folderName: "Output", entries: [] },
+      ],
+    );
+    h.tools.desktop!.finishOnRepeat = () => false;
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save Report.pdf in Output." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.wire[2]).toContain("prior_listing");
+    const history = (i: number) =>
+      JSON.parse(h.wire[i]!)
+        .map((message: { content: unknown }) => message.content)
+        .find((body: unknown) => typeof body === "string" && body.includes('"priorSteps"'))
+        .split('"priorSteps"')
+        .at(-1);
+    expect(history(3)).toContain('"checkedFileName":"Report.pdf"');
+    expect(history(3).match(/"input":"list_folder"/gu)).toHaveLength(1);
+    expect(history(3)).not.toContain("private-source");
+    expect(history(4)).not.toContain('"checkedFileName":"Report.pdf"');
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test.each([
     ["Open Report.pdf from Drawings.", "Report.pdf", true],
     ["Open ‘Report.pdf’.", "Report.pdf", true],
     ["What is in this folder?", "Report.pdf", false],
