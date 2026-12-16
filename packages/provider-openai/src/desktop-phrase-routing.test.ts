@@ -325,6 +325,33 @@ test("again needs a phrase as the caller's previous turn", async () => {
   expect(c.judged.at(-1)).toBe("Again.");
 });
 
+test.each(["spoken", "screen answer", "still open"])(
+  "a phrase can be the answer to her question, so the judge decides (%s)",
+  async (kind) => {
+    const c = await call();
+    if (kind === "screen answer") {
+      c.hear("Scroll down.");
+      await settle();
+      c.finish();
+      c.emit({ type: "session.output_transcript.delta", delta: "Should the fox go " });
+    }
+    const asked = c.asked.length;
+    c.emit({ type: "session.output_transcript.delta", delta: "back or forward?" });
+    if (kind !== "still open") await settle();
+    c.hear("Go back.");
+    await settle();
+    expect(c.asked).toHaveLength(asked);
+    expect(c.judged).toEqual(["Go back."]);
+    c.finish();
+
+    c.emit({ type: "session.output_transcript.delta", delta: "Back it goes." });
+    await settle();
+    c.hear("Scroll down.");
+    await settle();
+    expect(c.asked).toHaveLength(asked + 1);
+  },
+);
+
 test("a phrase cannot act after the grant was withdrawn and given back", async () => {
   const c = await call();
   c.gateway.desktopSpeechStarted(ids);

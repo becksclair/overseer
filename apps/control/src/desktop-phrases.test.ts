@@ -344,9 +344,10 @@ test.each<[string, MacOperation[], string]>([
   ["Previous tab.", [{ kind: "press_key", key: "Cmd+Shift+[" }], "Moved to the previous tab."],
   ["Go back.", [{ kind: "press_key", key: "Cmd+[" }], "Went back."],
   ["Forward.", [{ kind: "press_key", key: "Cmd+]" }], "Went forward."],
-  ["Reload.", [{ kind: "press_key", key: "Cmd+R" }], "Reloaded the page."],
+  ["Reload.", [{ kind: "press_key", key: "Cmd+R" }], "I sent the reload."],
 ])("%j acts once, without a model", async (text, inputs, answer) => {
   const c = await call();
+  c.mac.onInput = () => void (c.mac.window = { ...c.mac.window, title: "private-next" });
   expect(await c.ask(text)).toBe(answer);
   expect(c.mac.inputs).toEqual(inputs);
   expectNoModel(c);
@@ -512,7 +513,7 @@ test("speech before the input holds it until the caller has finished", async () 
   c.hear("That's a nice photo.");
   c.speech("end");
   await until(() => c.outcomes().length > 0, "the held action");
-  expect(c.outcomes()).toEqual(["Moved to the next tab."]);
+  expect(c.outcomes()).toEqual(["I sent that, but I couldn't tell whether it worked."]);
   expect(c.mac.inputs).toHaveLength(1);
   expect(c.prompts).toEqual([]);
 });
@@ -686,6 +687,27 @@ test.each<[string, SkyOutcome, string]>([
   expectNoModel(c);
   expect(c.reports()).toHaveLength(1);
   expect(c.reports()[0]!.content).toContain(words);
+});
+
+const tabs = (selected: number) => [
+  element(0, "window"),
+  ...[1, 2].map((index) =>
+    element(index, "tab", {
+      name: `Tab ${index}`,
+      state_flags: index === selected ? ["selected"] : [],
+    }),
+  ),
+];
+
+test("a picture that changed by itself does not prove where a key led", async () => {
+  const c = await call();
+  const unsure = "I sent that, but I couldn't tell whether it worked.";
+  c.mac.elements = tabs(1);
+  expect(await c.ask("Next tab.")).toBe(unsure);
+  expect(await c.ask("Go back.")).toBe(unsure);
+  c.mac.onInput = () => void (c.mac.elements = tabs(2));
+  expect(await c.ask("Next tab.")).toBe("Moved to the next tab.");
+  expectNoModel(c);
 });
 
 test("reaching the end of a page is reported, not claimed as a scroll", async () => {

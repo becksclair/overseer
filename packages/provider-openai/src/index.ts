@@ -394,6 +394,7 @@ type DialogueTurn = {
   androidScreen?: AndroidScreenOffer;
 };
 type Dialogue = DialogueTurn[];
+const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 type VisualTurnState = {
   turnId: string;
   connectionEpoch?: number;
@@ -485,6 +486,8 @@ type ActiveCall = {
   open: { user?: OpenTurn; assistant?: OpenTurn };
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
+  /** Her last finished turn held a question, whichever kind of turn it was. */
+  asked?: boolean;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   /** A delegation whose words have not arrived yet. */
@@ -1890,6 +1893,8 @@ export class OpenAiLiveGateway {
     const text = turn.text.trim();
     if (!text) return;
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
+    // Screen answers never enter the dialogue, but their questions can be answered too.
+    if (role === "assistant") call.asked = asksSomething(text);
     const armedCapture =
       role === "user"
         ? (turn.armedCapture ??
@@ -2534,7 +2539,10 @@ export class OpenAiLiveGateway {
       !this.currentDesktopOwner(call, speech) ||
       call.desktopWork ||
       activeTask?.(call.voiceSessionId) !== undefined ||
-      waitingTask?.(call.voiceSessionId)
+      waitingTask?.(call.voiceSessionId) ||
+      // "Go back" can answer "back or forward?", which needs the judge and the conversation.
+      call.asked ||
+      asksSomething(call.open.assistant?.text)
     )
       return;
     const phrase = desktopPhrase(turn.text, call.assistantName);

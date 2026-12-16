@@ -21,6 +21,7 @@ const tabbed = new Set([...browsers, "com.apple.finder", "com.apple.terminal"]);
 
 const UNCHANGED = "I sent that, but nothing changed on screen.";
 const UNCHANGED_YET = "I sent that, but nothing has changed on screen yet.";
+const UNSURE = "I sent that, but I couldn't tell whether it worked.";
 const commands: Record<Command, { key: string; done: string; same: string }> = {
   next_tab: { key: "Cmd+Shift+]", done: "Moved to the next tab.", same: UNCHANGED },
   previous_tab: { key: "Cmd+Shift+[", done: "Moved to the previous tab.", same: UNCHANGED },
@@ -28,7 +29,7 @@ const commands: Record<Command, { key: string; done: string; same: string }> = {
   forward: { key: "Cmd+]", done: "Went forward.", same: UNCHANGED_YET },
   reload: {
     key: "Cmd+R",
-    done: "Reloaded the page.",
+    done: "I sent the reload.",
     same: "I sent the reload. The page looks the same.",
   },
 };
@@ -40,6 +41,14 @@ function knows(appId: string, phrase: DesktopPhrase) {
   if (app === OVERSEER) return false;
   if (phrase.kind !== "key") return true;
   return (phrase.command.endsWith("_tab") ? tabbed : browsers).has(app);
+}
+
+/** A video or a clock changes the picture too, so only a new title or tab shows where a key led. */
+function place({ window, elements }: View) {
+  const tabs = elements.filter(
+    ({ role, states }) => /tab/iu.test(role) && states?.includes("selected"),
+  );
+  return JSON.stringify([window.title, tabs.map(({ label }) => label)]);
 }
 
 /** Pages such as document editors can take the navigation keys as edits. */
@@ -129,8 +138,12 @@ export function createDesktopPhrases() {
       // A refused or uncertain input can't support a report, so this sets the host's explanation.
       if (!binding.desktop?.canReport?.(unchanged ? "observed" : "effect")) return {};
       if (result.kind !== "action" || !result.completed || result.effect === "unknown") return {};
-      if (phrase.kind === "key")
-        return { answer: commands[phrase.command][unchanged ? "same" : "done"] };
+      if (phrase.kind === "key") {
+        const { done, same } = commands[phrase.command];
+        if (unchanged) return { answer: same };
+        const led = result.observation && place(result.observation) !== place(look.observation);
+        return { answer: led || phrase.command === "reload" ? done : UNSURE };
+      }
       if (unchanged)
         return { answer: result.note ? "It doesn't scroll any further that way." : UNCHANGED };
       last = { owner, scroll: scroll!, pid: window.pid, windowId: window.window_id };
