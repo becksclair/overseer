@@ -7988,6 +7988,11 @@ describe("Fireworks foreground Brain", () => {
     "desktop_launch_app",
     '{"bundle_id":"private-app"}',
   ];
+  const activateAfterView: Proposal = [
+    "private-activate",
+    "desktop_activate_window",
+    '{"pid":43,"window_id":56}',
+  ];
 
   async function blockedLookup(batches: Proposal[][], results: unknown[]) {
     const h = await lookupSetup(batches, results);
@@ -8015,6 +8020,12 @@ describe("Fireworks foreground Brain", () => {
         name: launchAfterView[1],
         description: "Launch",
         inputSchema: blank.extend({ bundle_id: scalar }),
+        validateRawArguments: true,
+      },
+      {
+        name: activateAfterView[1],
+        description: "Activate",
+        inputSchema: blank.extend({ pid: scalar, window_id: scalar }),
         validateRawArguments: true,
       },
     ];
@@ -8639,6 +8650,449 @@ describe("Fireworks foreground Brain", () => {
         expect(h.decisions.at(-1)).toBe(true);
         expect(h.rejections).toEqual([["authority"]]);
       }
+      expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
+    }
+  });
+
+  test("desktop blocked view preserves valid reads across mixed batches with safe pre-input launch or activate refusals", async () => {
+    const launchDisabled = {
+      kind: "refused",
+      code: "MacosAppLaunchDisabled",
+      reason: "private-message",
+    };
+    const unsupportedHere = {
+      kind: "refused",
+      code: "ActionUnsupportedForEnvironment",
+      reason: "private-message",
+    };
+    for (const [mixed, mixedResults, withheld] of [
+      [
+        [fileList, launchAfterView],
+        [complete, denial],
+        [allWindows, fileStat],
+      ],
+      [
+        [fileList, launchAfterView],
+        [complete, launchDisabled],
+        [allWindows, fileList],
+      ],
+      [
+        [fileList, launchAfterView],
+        [complete, unsupportedHere],
+        [allWindows, fileList],
+      ],
+      [
+        [activateAfterView, fileStat],
+        [denial, metadata],
+        [allWindows, fileList],
+      ],
+      [
+        [activateAfterView, fileStat],
+        [unavailableView, metadata],
+        [allWindows, fileStat],
+      ],
+      [
+        [activateAfterView, fileStat],
+        [unsupportedHere, metadata],
+        [allWindows, fileStat],
+      ],
+    ] as [Proposal[], unknown[], Proposal[]][]) {
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [allWindows, fileStat],
+          [folderCheck],
+          [allWindows, fileStat],
+          mixed,
+          withheld,
+        ],
+        [
+          complete,
+          fullWindows,
+          metadata,
+          complete,
+          fullWindows,
+          metadata,
+          ...mixedResults,
+          fullWindows,
+          complete,
+        ],
+      );
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(8);
+      expect(h.decisions.at(-1)).toBe(true);
+      expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+      expect(h.leaked(events)).toBe(false);
+    }
+
+    // Action proposals themselves never gain a stop rule from repeated safe refusals.
+    for (const [action, result] of [
+      [launchAfterView, launchDisabled],
+      [activateAfterView, denial],
+    ] as const) {
+      const h = await blockedLookup(
+        [[fileList], [folderCheck], [fileList, action], [fileList, action], [action]],
+        [complete, complete, complete, result, complete, result, result],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(7);
+      expect(h.decisions).not.toContain(true);
+    }
+  });
+
+  test("desktop blocked view withholds repeated identical no-view observe failures grouped with rechecked reads", async () => {
+    const launchDisabled = {
+      kind: "refused",
+      code: "MacosAppLaunchDisabled",
+      reason: "private-message",
+    };
+    for (const refusal of [denial, unavailableView]) {
+      for (const next of [
+        [fileList, direct],
+        [allWindows, direct],
+        [fileList, allWindows, direct],
+      ] as Proposal[][]) {
+        const h = await blockedLookup(
+          [[fileList], [allWindows], [folderCheck], [allWindows], [direct], [direct], next],
+          [
+            complete,
+            fullWindows,
+            complete,
+            fullWindows,
+            refusal,
+            refusal,
+            complete,
+            fullWindows,
+            refusal,
+          ],
+        );
+        const events = await h.run();
+        expect(events.at(-1)?.kind).toBe("completed");
+        expect(h.calls).toHaveLength(6);
+        expect(h.decisions.at(-1)).toBe(true);
+        expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+        expect(h.leaked(events)).toBe(false);
+      }
+    }
+
+    // A safe mixed-batch launch refusal keeps an already-rechecked no-view observe eligible.
+    const h = await blockedLookup(
+      [
+        [fileList],
+        [direct],
+        [folderCheck],
+        [direct],
+        [fileList, launchAfterView],
+        [fileList, direct],
+      ],
+      [complete, denial, complete, denial, complete, launchDisabled, complete, denial],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(6);
+    expect(h.decisions.at(-1)).toBe(true);
+    expect(h.fixture.requests.at(-1)?.tools).toBe(0);
+  });
+
+  test("desktop mixed-batch refusals reset lookup memory on genuine activity, changed evidence, candidates, images or indeterminate outcomes", async () => {
+    const withView = observedView("Reader").observation;
+    for (const [mixed, mixedResults, imageAt] of [
+      // Genuine activity (verified, changed, unchanged)
+      [
+        [fileList, launchAfterView],
+        [
+          complete,
+          {
+            kind: "action",
+            action: "desktop_launch_app",
+            completed: true,
+            effect: "verified",
+            proof: { kind: "app_window", observed: "Reader" },
+          },
+        ],
+      ],
+      [
+        [activateAfterView, fileList],
+        [
+          {
+            kind: "action",
+            action: "desktop_activate_window",
+            completed: true,
+            effect: "changed",
+          },
+          complete,
+        ],
+      ],
+      [
+        [activateAfterView, fileList],
+        [
+          {
+            kind: "action",
+            action: "desktop_activate_window",
+            completed: true,
+            effect: "unchanged",
+          },
+          complete,
+        ],
+      ],
+      // Indeterminate outcomes and non-guaranteed codes
+      [
+        [fileList, launchAfterView],
+        [
+          complete,
+          {
+            kind: "action",
+            action: "desktop_launch_app",
+            completed: false,
+            effect: "unknown",
+            code: "NoAnswer",
+          },
+        ],
+      ],
+      [
+        [fileList, launchAfterView],
+        [complete, { kind: "refused", code: "ServiceUnavailable", reason: "private" }],
+      ],
+      [
+        [fileList, launchAfterView],
+        [complete, { kind: "refused", code: "DesktopBusy", reason: "private" }],
+      ],
+      [
+        [activateAfterView, fileList],
+        [{ kind: "refused", code: "WindowNotFound", reason: "private" }, complete],
+      ],
+      [
+        [activateAfterView, fileList],
+        [{ kind: "refused", code: "SnapshotStale", reason: "private" }, complete],
+      ],
+      [
+        [activateAfterView, fileList],
+        [{ kind: "refused", code: "MacosAppLaunchDisabled", reason: "private" }, complete],
+      ],
+      // Candidate refusals, attached observation or image
+      [
+        [fileList, launchAfterView],
+        [complete, { ...denial, windows: [soleTarget] }],
+      ],
+      [
+        [fileList, launchAfterView],
+        [complete, { ...denial, windowsOmitted: 1 }],
+      ],
+      [
+        [activateAfterView, fileList],
+        [{ ...denial, observation: withView }, complete],
+      ],
+      [[fileList, launchAfterView], [complete, denial], 5],
+      // Changed sibling evidence alongside a safe refusal
+      [
+        [fileList, launchAfterView],
+        [{ ...complete, entries: [] }, denial],
+      ],
+      [
+        [allWindows, launchAfterView],
+        [{ ...windows("B"), omitted: 0 }, denial],
+      ],
+    ] as [Proposal[], unknown[], number?][]) {
+      const results = [
+        complete,
+        fullWindows,
+        complete,
+        fullWindows,
+        ...mixedResults,
+        fullWindows,
+        complete,
+      ];
+      const h = await blockedLookup(
+        [[fileList], [allWindows], [folderCheck], [allWindows], mixed, [allWindows, fileList]],
+        results,
+      );
+      if (imageAt !== undefined) {
+        h.tools.invoke = async (_, __, call) => {
+          const index = h.calls.length;
+          h.calls.push(call.toolCallId);
+          return desktopObservation({
+            data: results[index],
+            ...(index === imageAt && { png: pngBytes() }),
+            isCurrent: () => true,
+          });
+        };
+      }
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(8);
+      expect(h.decisions).not.toContain(true);
+    }
+
+    // Candidate, indeterminate, changed-code or imaged observe results are never repeated no-view observes.
+    for (const [firstObs, secondObs, imageAt] of [
+      [
+        { ...denial, windows: [soleTarget] },
+        { ...denial, windows: [soleTarget] },
+      ],
+      [
+        { kind: "refused", code: "WindowNotFound", reason: "private" },
+        { kind: "refused", code: "WindowNotFound", reason: "private" },
+      ],
+      [
+        { kind: "refused", code: "ServiceUnavailable", reason: "private" },
+        { kind: "refused", code: "ServiceUnavailable", reason: "private" },
+      ],
+      [denial, unavailableView],
+      [denial, { kind: "observation", observation: withView }, 3],
+    ] as [unknown, unknown, number?][]) {
+      const results = [complete, complete, firstObs, secondObs, complete, secondObs];
+      const h = await blockedLookup(
+        [[fileList], [folderCheck], [direct], [direct], [fileList, direct]],
+        results,
+      );
+      if (imageAt !== undefined) {
+        h.tools.invoke = async (_, __, call) => {
+          const index = h.calls.length;
+          h.calls.push(call.toolCallId);
+          return desktopObservation({
+            data: results[index],
+            ...(index === imageAt && { png: pngBytes() }),
+            isCurrent: () => true,
+          });
+        };
+      }
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(6);
+      expect(h.decisions).not.toContain(true);
+    }
+  });
+
+  test("desktop blocked mixed batches and no-view observes preserve fresh siblings, first rechecks, joint reads, distinct selectors, filters, corrections, polling and host veto", async () => {
+    const otherDirect: Proposal = ["private-direct-2", preview[1], '{"pid":43,"window_id":57}'];
+    const child = childList("Output");
+
+    // Fresh sibling in a safe mixed batch keeps the next turn open (never equates new app filter with unfiltered list).
+    for (const [freshBatch, freshResults] of [
+      [
+        [launchAfterView, child],
+        [denial, singleChart],
+      ],
+      [
+        [activateAfterView, windowList({ app: "Draw" })],
+        [denial, fullWindows],
+      ],
+    ] as [Proposal[], unknown[]][]) {
+      const h = await blockedLookup(
+        [[fileList], [allWindows], [folderCheck], [allWindows], freshBatch, [allWindows, fileList]],
+        [complete, fullWindows, complete, fullWindows, ...freshResults, fullWindows, complete],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(8);
+      expect(h.decisions).not.toContain(true);
+    }
+
+    // First observe recheck, first joint folder read, distinct observe selectors and new app filters stay allowed.
+    for (const [batches, results] of [
+      // First recheck of direct observe paired with rechecked folder
+      [
+        [[fileList], [folderCheck], [direct], [fileList, direct]],
+        [complete, complete, denial, complete, denial],
+      ],
+      // First joint folder read alongside repeated identical no-view observe
+      [
+        [
+          [fileList],
+          [folderCheck],
+          [child],
+          [child],
+          [direct],
+          [direct],
+          [fileList, child, direct],
+        ],
+        [
+          complete,
+          complete,
+          singleChart,
+          singleChart,
+          denial,
+          denial,
+          complete,
+          singleChart,
+          denial,
+        ],
+      ],
+      // Different observe selector paired with rechecked folder
+      [
+        [[fileList], [folderCheck], [direct], [direct], [fileList, otherDirect]],
+        [complete, complete, denial, denial, complete, denial],
+      ],
+      // Two different rechecked observe selectors combined for the first time
+      [
+        [[fileList], [direct], [direct], [otherDirect], [otherDirect], [direct, otherDirect]],
+        [complete, denial, denial, denial, denial, denial, denial],
+      ],
+      // New app filter after unfiltered window list + mixed launch refusal
+      [
+        [
+          [fileList],
+          [allWindows],
+          [folderCheck],
+          [allWindows],
+          [fileList, launchAfterView],
+          [fileList, windowList({ app: "Reader" })],
+        ],
+        [complete, fullWindows, complete, fullWindows, complete, denial, complete, fullWindows],
+      ],
+    ] as [Proposal[][], unknown[]][]) {
+      const h = await blockedLookup(batches, results);
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(results.length);
+      expect(h.decisions).not.toContain(true);
+    }
+
+    // Preflight correction after a safe mixed refusal repairs once before recording.
+    const repaired = await blockedLookup(
+      [
+        [fileList],
+        [folderCheck],
+        [fileList, launchAfterView],
+        [childList("Output", { cursor: ";" })],
+        [child],
+      ],
+      [complete, complete, complete, denial, singleChart],
+    );
+    expect((await repaired.run()).at(-1)?.kind).toBe("completed");
+    expect(repaired.wire[4]).toContain("invalid cursor");
+    expect(repaired.calls).toEqual([
+      fileList[0],
+      folderCheck[0],
+      fileList[0],
+      launchAfterView[0],
+      child[0],
+    ]);
+    expect(repaired.decisions).not.toContain(true);
+
+    // Owner polling and host veto stay open for repeated no-view observes after mixed refusal.
+    for (const reason of ["poll", "host"] as const) {
+      const h = await blockedLookup(
+        [
+          [fileList],
+          [folderCheck],
+          [direct],
+          [direct],
+          [fileList, launchAfterView],
+          [fileList, direct],
+        ],
+        [complete, complete, denial, denial, complete, denial, complete, denial],
+      );
+      if (reason === "host") h.tools.desktop!.finishOnRepeat = () => false;
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        {
+          ...prompt,
+          text:
+            reason === "poll"
+              ? "Keep checking until a view is available."
+              : "Check the folder and view.",
+        },
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(8);
       expect(h.fixture.requests.every((r) => r.tools > 0)).toBe(true);
     }
   });

@@ -1072,6 +1072,7 @@ type LookupResult = {
   picture: boolean;
   completeList: boolean;
   metadata: boolean;
+  noViewObserve?: boolean;
   soleFile?: { nameDigest: string; step: NonNullable<Frame["fileStep"]> };
 };
 
@@ -1178,6 +1179,33 @@ class LookupHistory {
     return matched;
   }
 
+  #noCandidateView(frame: Frame, row?: Record<string, unknown>) {
+    return (
+      !frame.image &&
+      row?.observation === undefined &&
+      row?.activeWindow === undefined &&
+      !row?.windowsOmitted &&
+      (row?.windows === undefined || (Array.isArray(row.windows) && row.windows.length === 0))
+    );
+  }
+
+  #safeWindowActionRefusal(frame: Frame, row?: Record<string, unknown>) {
+    const { name } = frame.original;
+    if (
+      (name !== "desktop_launch_app" && name !== "desktop_activate_window") ||
+      row?.kind !== "refused" ||
+      typeof row.code !== "string" ||
+      !this.#noCandidateView(frame, row)
+    )
+      return false;
+    return (
+      row.code === "PermissionRequired" ||
+      row.code === "ObservationUnavailable" ||
+      row.code === "ActionUnsupportedForEnvironment" ||
+      (name === "desktop_launch_app" && row.code === "MacosAppLaunchDisabled")
+    );
+  }
+
   record(frames: Frame[], calls?: ToolCall[], matched?: ListingMatch) {
     // Reusing a prior result is neither new disk evidence nor a failed read.
     // Still judge every sibling that actually ran.
@@ -1192,16 +1220,23 @@ class LookupHistory {
     let changedFolder = false;
     for (const frame of frames) {
       const row = frame.data as Record<string, unknown> | undefined;
-      // A refused leading read can skip an ordered input. That input
-      // neither ran nor contributed a result to the compared read set.
+      // A refused leading read or safe no-input window refusal can skip an ordered input.
+      // That input neither ran nor contributed a result to the compared read set.
       if (
         blocked &&
-        !frame.image &&
         row?.kind === "refused" &&
         row.code === "PriorStepIncomplete" &&
-        actionKeys(frame.original).length
+        actionKeys(frame.original).length &&
+        this.#noCandidateView(frame, row)
       )
         continue;
+      // A pre-input refusal of launch or activation with no image, candidates
+      // or fresh view guarantees no input ran; preserve sibling reads without
+      // recording the action itself as a repeatable lookup.
+      if (this.#safeWindowActionRefusal(frame, row)) {
+        blocked = true;
+        continue;
+      }
       if (frame.fileStep?.entryCount !== undefined) {
         const root = row?.root as { handle?: unknown } | undefined;
         if (typeof root?.handle === "string") this.#root = digest(root.handle);
@@ -1220,7 +1255,9 @@ class LookupHistory {
         typeof row.code === "string" &&
         refusalEffect(row.code) === "refused" &&
         !frame.image &&
-        (!actionKeys(frame.original).length || (frames.length === 1 && kind === "denied"))
+        row.observation === undefined &&
+        row.activeWindow === undefined &&
+        !actionKeys(frame.original).length
       )
         result = digest(["refused", row.code, row.windows, row.windowsOmitted]);
       // Pixels alone cannot earn a repair, but new canvas content must
@@ -1291,10 +1328,9 @@ class LookupHistory {
       const prior = this.#results.get(key);
       const noView =
         kind === "denied" &&
-        typeof row?.code === "string" &&
-        !frame.image &&
-        !row?.windowsOmitted &&
-        (row?.windows === undefined || (Array.isArray(row.windows) && row.windows.length === 0));
+        (row?.code === "PermissionRequired" || row?.code === "ObservationUnavailable") &&
+        this.#noCandidateView(frame, row);
+      const noViewObserve = noView && frame.original.name === "desktop_observe";
       blocked ||= noView;
       // A first failed route adds no new view. Fresh siblings, alternatives
       // offered by the host and a changed result must still get their turn.
@@ -1308,6 +1344,7 @@ class LookupHistory {
         outcome: result,
         picture: !!frame.image,
         metadata: kind === "metadata",
+        noViewObserve,
         folderHandle: listed ? folderHandle : undefined,
         folderSnapshot: snapshot,
         completeList:
@@ -1337,7 +1374,7 @@ class LookupHistory {
       }
     }
     this.#blockedWindow = !frames.some((frame) => frame.image) && (this.#blockedWindow || blocked);
-    this.#unchanged = true;
+    this.#unchanged = batch.size > 0;
     for (const [key, result] of batch) {
       const prior = this.#results.get(key);
       const rechecked = !!prior && !prior.retired;
@@ -1477,6 +1514,7 @@ class LookupHistory {
     } else if (!context && !this.#unchanged) return false;
     const keys = new Set<string>();
     let windowList: string | undefined;
+    let blockedView: string | undefined;
     for (const call of calls) {
       const key = this.#key(call);
       const prior = this.#results.get(key);
@@ -1489,8 +1527,14 @@ class LookupHistory {
       if (context === "firstView" && !prior.completeList) return false;
       if (context === "blocked") {
         // After a failed view, regrouping unchanged, complete window lists
-        // cannot supply pixels. Still allow a first joint file check, a new
-        // selector, continuation, actual view retry or any input sibling.
+        // or a repeated no-view observation cannot supply pixels. Still allow
+        // a first joint file check, a new selector, continuation, first
+        // view recheck or any input sibling.
+        if (prior.noViewObserve) {
+          if (blockedView && blockedView !== key) return false;
+          blockedView = key;
+          continue;
+        }
         if (!prior.completeList && !prior.metadata) return false;
         if (call.name === "desktop_list_windows") {
           if (call.arguments.skip || (windowList && windowList !== key)) return false;
