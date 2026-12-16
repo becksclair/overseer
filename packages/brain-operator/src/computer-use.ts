@@ -37,7 +37,13 @@ const AUTH_HEADER = /\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{16,}/iu;
 const SECRET_TOKEN =
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b|\b(?:fw_(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{16,}|sk-(?:proj-|ant-|live-|test-)?(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b|-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|RSA|EC|OPENSSH)-----/u;
 
-type Call = { localId: string; original: ToolCall; control?: string };
+type Call = {
+  localId: string;
+  original: ToolCall;
+  control?: string;
+  /** The controls of a press plan in order. Null where no label is safe to keep. */
+  controls?: (string | null)[];
+};
 type Frame = Call & {
   text: string;
   label: string;
@@ -823,19 +829,31 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   let observedSelectedCount = 0;
 
   if (Array.isArray(elements)) {
-    const targets = next.filter(
-      ({ call }) =>
-        typeof id === "string" &&
-        !!id &&
-        call.original.arguments.observation === id &&
-        Number.isSafeInteger(call.original.arguments.element),
-    );
+    const targets = next.flatMap(({ call }) => {
+      const { observation, element, steps } = call.original.arguments;
+      if (typeof id !== "string" || !id || observation !== id) return [];
+      const plan = call.original.name === "desktop_press_plan" && Array.isArray(steps);
+      if (plan) call.controls = steps.map(() => null);
+      return (plan ? steps : [{ element }]).flatMap((step, index) =>
+        Number.isSafeInteger(step?.element)
+          ? [
+              {
+                element: step.element as number,
+                name(label: string) {
+                  if (plan) call.controls![index] = label;
+                  else call.control = label;
+                },
+              },
+            ]
+          : [],
+      );
+    });
     for (const { item, states } of visible) {
       const row = /^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role);
       const selection = row && states.includes("selected");
       if (selection) observedSelectedCount++;
       const targeted =
-        targets.some(({ call }) => call.original.arguments.element === item.id) &&
+        targets.some(({ element }) => element === item.id) &&
         elements.filter((e) => e?.id === item.id).length === 1 &&
         (row ||
           /^(?:AX)?(?:button|menu_?item|check_?box|radio_?button|tab|pop_?up_?button)$/iu.test(
@@ -844,9 +862,7 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
       if (!selection && !targeted) continue;
       const label = displayName(item.label, ids, edits);
       if (!label) continue;
-      if (targeted)
-        for (const { call } of targets)
-          if (call.original.arguments.element === item.id) call.control = label;
+      if (targeted) for (const { element, name } of targets) if (element === item.id) name(label);
       if (selection) selected.push(label);
     }
   }
@@ -927,13 +943,18 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
         ].find((op) => op === args.operation),
       };
     case "press_plan": {
-      const { plan } = (data ?? {}) as { plan?: { verified?: unknown; uncertain?: unknown } };
+      const { plan } = (data ?? {}) as {
+        plan?: Partial<Record<"verified" | "uncertain" | "notPressed" | "stopped", unknown>>;
+      };
+      const stopped = count((plan?.stopped as { step?: unknown } | undefined)?.step, 0, 4);
       const presses = (list: unknown) =>
         Array.isArray(list) ? list.filter((at) => count(at, 0, 4)) : [];
       return {
         ...step,
         verifiedPresses: presses(plan?.verified),
         ...(plan?.uncertain !== undefined && { uncertainPresses: presses(plan.uncertain) }),
+        ...(stopped && { stoppedAtPress: stopped }),
+        ...(plan?.notPressed !== undefined && { notPressed: presses(plan.notPressed) }),
       };
     }
     case "observe":
@@ -954,6 +975,7 @@ type PriorStep = (NonNullable<ReturnType<typeof actionAttempt>> | FileStep) &
   Readback & {
     captured: boolean;
     control?: string;
+    controls?: (string | null)[];
     enteredSaveName?: string;
     filePanelSubmitted?: "save" | "open";
   };
@@ -2429,6 +2451,7 @@ class StepHistory {
     const scrub = <
       T extends Readback & {
         control?: string;
+        controls?: (string | null)[];
         enteredSaveName?: string;
         listedFiles?: string[];
         newlyListedFiles?: string[];
@@ -2485,6 +2508,8 @@ class StepHistory {
       if (!fileLabel(clean.sourceFolderName, receipt)) delete clean.sourceFolderName;
       if (!allowed(clean.windowTitle)) delete clean.windowTitle;
       if (!allowed(clean.control)) delete clean.control;
+      if (step.controls)
+        clean.controls = step.controls.map((label) => (label && allowed(label) ? label : null));
       if (step.selected && !step.selected.every(allowed)) {
         const selected = step.selected.filter(allowed);
         clean.selected = selected.length ? selected : undefined;
@@ -2906,6 +2931,7 @@ export class ObservationRun {
         enteredSaveName: frame.enteredSaveName,
         filePanelSubmitted: submittedPanel(frame.original.name, frame.data),
         control: frame.control,
+        controls: frame.controls?.some(Boolean) ? frame.controls : undefined,
         captured: !!frame.image,
         ...view,
       },

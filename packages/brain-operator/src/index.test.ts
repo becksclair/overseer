@@ -3564,7 +3564,7 @@ describe("Fireworks foreground Brain", () => {
     expect(codex.requests).toHaveLength(0);
   });
 
-  type Attempt = [string, Record<string, string | number>, Record<string, unknown>?];
+  type Attempt = [string, Record<string, string | number | object[]>, Record<string, unknown>?];
 
   async function prepareSequence(steps: Attempt[]) {
     const harness = await desktopSetup();
@@ -3574,7 +3574,8 @@ describe("Fireworks foreground Brain", () => {
     const schema = operatorModelSelectionSchema
       .pick({})
       .strict()
-      .extend(Object.fromEntries([...fields].map((field) => [field, scalar.optional()])));
+      .extend(Object.fromEntries([...fields].map((field) => [field, scalar.optional()])))
+      .extend({ steps: operatorModelSelectionSchema.pick({}).loose().array().optional() });
     tools.tools = [...new Set(steps.map(([name]) => name))].map((name) => ({
       name: "desktop_" + name,
       description: name,
@@ -4256,9 +4257,42 @@ describe("Fireworks foreground Brain", () => {
     );
   });
 
-  test("desktop remembers which presses of a plan were verified, without their names", async () => {
+  test("desktop remembers which controls a plan pressed, and where it stopped", async () => {
+    const { observation } = observedView("Preview");
+    const labels = ["Plus", "private-handle", "Summary"];
+    const view = {
+      observation: {
+        ...observation,
+        elements: labels.map((label, id) => ({ id, role: "button", label, box: [id, 1, 9, 9] })),
+      },
+    };
+    const steps = labels.map((_, element) => ({ element, expect: { title: "private-title" } }));
+    const plan = {
+      verified: [1],
+      stopped: { step: 2, code: "SnapshotStale", reason: "private-why" },
+      notPressed: [2, 3],
+    };
+    const { history } = await actionSequence([
+      ["observe", {}, view],
+      ["press_plan", { observation: "private-handle", steps }, { ...view, plan }],
+      ["press_key", { key: "Return" }, view],
+      ["observe", {}, view],
+    ]);
+    const row = history.at(-1)![1];
+    expect(row).toMatchObject({
+      input: "press_plan",
+      effect: "changed",
+      controls: ["Plus", null, "Summary"],
+      verifiedPresses: [1],
+      stoppedAtPress: 2,
+      notPressed: [2, 3],
+    });
+    expect(JSON.stringify(history)).not.toContain("private-");
+  });
+
+  test("desktop remembers which presses of a plan were verified, without their titles", async () => {
     const view = observedView("Preview");
-    const steps = "private-titles";
+    const steps = [{ element: 1, expect: { title: "private-titles" } }];
     const { history } = await actionSequence([
       [
         "press_plan",
