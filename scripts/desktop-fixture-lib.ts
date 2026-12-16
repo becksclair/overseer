@@ -53,6 +53,8 @@ export type CreatedDrawingSpec = {
   path: string;
   type: "excalidraw" | "png";
   contains: string[];
+  /** Require the specified capitalization for editable labels only when requested. */
+  exactCase?: boolean;
   optional: boolean;
 };
 

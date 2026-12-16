@@ -129,8 +129,12 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function labelWords(value: string): string {
+  return value.replaceAll(/\s+/g, " ").trim();
+}
+
 function normalizeLabel(value: string): string {
-  return value.toLowerCase().replaceAll(/\s+/g, " ").trim();
+  return labelWords(value).toLowerCase();
 }
 
 function parsePoints(raw: unknown): Array<[number, number]> {
@@ -215,6 +219,7 @@ function emptyExcalidrawCheck(
 export function verifyExcalidrawScene(
   rawJson: string | unknown,
   requiredLabels: readonly string[] = ["Intake", "Ship"],
+  { exactCase = false }: { exactCase?: boolean } = {},
 ): ExcalidrawSceneCheck {
   const reasons: string[] = [];
   let parsed: unknown = rawJson;
@@ -439,8 +444,9 @@ export function verifyExcalidrawScene(
       usedBoxIndices.add(matchedBoxIdx);
       assignedBoxes.set(label, distinctBoxes[matchedBoxIdx]!);
       labelsFound.push(label);
-      if (matchedRaw !== undefined && matchedRaw !== label.trim()) {
+      if (matchedRaw !== undefined && labelWords(matchedRaw) !== labelWords(label)) {
         labelCaseMismatches.push(label);
+        if (exactCase) reasons.push(`Label "${label}" has the wrong capitalization`);
       }
     } else {
       labelsMissing.push(label);

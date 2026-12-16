@@ -1235,7 +1235,9 @@ export async function scoreDesktopFixture(options: {
     createdInodes.add(inodeKey);
 
     if (spec.type === "excalidraw") {
-      const check = verifyExcalidrawScene(info.bytes.toString("utf8"), spec.contains);
+      const check = verifyExcalidrawScene(info.bytes.toString("utf8"), spec.contains, {
+        exactCase: spec.exactCase,
+      });
       const reasons = [...check.reasons, ...extraReasons];
       drawingFiles.push({
         path: spec.path,

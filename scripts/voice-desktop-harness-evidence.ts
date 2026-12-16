@@ -304,10 +304,9 @@ function isExport(
       text.trimEnd().endsWith("</svg>")
     );
 
-  // The scorer's own check, which accepts any capitalization and reports where it differs.
+  // Use the same complete labels, box associations, connector and case policy as the scorer.
   if (contains.length > 0) {
-    const scene = verifyExcalidrawScene(text, contains);
-    return scene.ok && (!exactCase || scene.labelCaseMismatches.length === 0);
+    return verifyExcalidrawScene(text, contains, { exactCase }).ok;
   }
   const drawing = JSON.parse(text) as { type?: unknown; elements?: unknown };
   return (

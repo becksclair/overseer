@@ -125,6 +125,25 @@ describe("setupDesktopFixture and cleanDesktopFixture", () => {
 });
 
 describe("scoreDesktopFixture", () => {
+  test("the independent drawing score requires exact capitalization only on request", async () => {
+    const manifest = await setupDesktopFixture({
+      root: join(await makeTempDir(), "Workshop-Eval"),
+    });
+    const spec = manifest.created.find((file) => file.type === "excalidraw")!;
+    const scene = JSON.stringify(sampleValidExcalidrawScene());
+    await writeFile(spec.path, scene.replaceAll("Intake", "intake").replaceAll("Ship", "ship"));
+    const score = () => scoreDesktopFixture({ manifestPath: manifest.manifestPath });
+    const original = (await score()).drawing.files.find((file) => file.type === "excalidraw")!;
+    expect(original.ok).toBe(true);
+    expect(original.excalidraw?.labelCaseMismatches).toEqual(["Intake", "Ship"]);
+    spec.exactCase = true;
+    await writeFile(manifest.manifestPath, JSON.stringify(manifest));
+    const strict = (await score()).drawing.files.find((file) => file.type === "excalidraw")!;
+    expect(strict.ok).toBe(false);
+    expect(strict.excalidraw?.labelCaseMismatches).toEqual(["Intake", "Ship"]);
+    await writeFile(spec.path, scene);
+    expect((await score()).drawing.files.find((file) => file.type === "excalidraw")?.ok).toBe(true);
+  });
   test("a move cannot be confirmed before a rename that preserves the file's modification time", async () => {
     const root = join(await makeTempDir(), "Workshop-Eval");
     const manifest = await setupDesktopFixture({ root });
