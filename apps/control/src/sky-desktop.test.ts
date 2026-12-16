@@ -356,6 +356,17 @@ async function attempt(name: string, args: object) {
   return expectAction(await invoke(name, { observation: id, ...args }));
 }
 
+/** Also collects what the host alone is told about a refusal. */
+const withCause = async (name: string, args: object, signal?: AbortSignal) => {
+  const causes: string[] = [];
+  const result = await desktop.invoke(name, args, {
+    ...(signal && { signal }),
+    isCurrent: () => true,
+    onCause: (cause) => void causes.push(cause),
+  });
+  return { causes, result };
+};
+
 const click = (observation: string) => invoke("desktop_click", { observation, x: 1, y: 1 });
 
 async function inspect(args: object, input?: Parameters<SkyDesktop["invoke"]>[2]["input"]) {
@@ -1842,6 +1853,103 @@ describe("sky-cua 0.12.14", () => {
     expect(JSON.stringify(result)).not.toContain("Private");
     expect(JSON.stringify(result)).not.toContain(message);
     expect(desktop.isLatest(id)).toBe(true);
+  });
+
+  describe("the host-only refusal cause", () => {
+    test.each([
+      ["covered", "the pointer would miss macOS window 7 at (1, 2)"],
+      ["path", "the macOS gesture path is obstructed by"],
+      ["dialog", "a macOS dialog blocks the requested control"],
+      ["front", "macOS window 7 lost focus before physical input"],
+      ["page", "background gestures require points inside one visible Chromium document"],
+      ["element", "macOS Accessibility press was unavailable for the selected element"],
+      ["protected", "Cannot verify that the keyboard recipient is unprotected."],
+      ["modifier", "Secure input is active or a keyboard modifier is already held."],
+      ["shortcut", "Cannot establish a unique enabled macOS text shortcut."],
+      ["selection", "editor selection changed"],
+      ["focus", "window lost keyboard focus"],
+      ["range", "Select whole composed characters within the observed text"],
+      ["occupied", "another element now occupies the observed point"],
+    ])("is the fixed word %s, and the result stays the same", async (cause, message) => {
+      service.act = () => refusal("ActionUnsupportedForEnvironment", `${message} Private title`);
+      const args = { observation: (await observe()).id, text: "hi" };
+      const plain = await invoke("desktop_type_text", args);
+      const told = await withCause("desktop_type_text", args);
+      expect(told.causes).toEqual([cause]);
+      expect(told.result).toEqual(plain);
+      expect(told.result).not.toHaveProperty("cause");
+      expect(JSON.stringify(told)).not.toContain("Private");
+    });
+
+    test("is not invented for an unknown service text or a host refusal", async () => {
+      service.act = () => refusal("ActionUnsupportedForEnvironment", "Private protected focus");
+      const args = { observation: (await observe()).id, text: "hi" };
+      expect(await withCause("desktop_type_text", args)).toMatchObject({
+        causes: [],
+        result: { kind: "refused" },
+      });
+      expect(await withCause("desktop_type_text", { ...args, observation: "old" })).toMatchObject({
+        causes: [],
+        result: { code: "StaleObservation" },
+      });
+    });
+
+    test("survives a recapture that shows another screen", async () => {
+      const { id } = await observe();
+      service.act = () => {
+        service.elements[1]!.name = "Something else";
+        return refusal("SnapshotStale", "the macOS gesture path is obstructed by Private");
+      };
+      const drag = { observation: id, from_x: 1, from_y: 1, to_x: 20, to_y: 20 };
+      expect(await withCause("desktop_drag", drag)).toMatchObject({
+        causes: ["path"],
+        result: { kind: "refused", code: "SnapshotStale" },
+      });
+    });
+
+    test("covers a refused app launch", async () => {
+      service.act = () =>
+        refusal(
+          "ActionUnsupportedForEnvironment",
+          "macOS window 7 could not be brought to the front; Private",
+        );
+      const told = await withCause("desktop_launch_app", { bundle_id: "com.example.Clock" });
+      expect(told).toMatchObject({ causes: ["front"], result: { kind: "refused" } });
+      expect(JSON.stringify(told)).not.toContain("Private");
+    });
+
+    test("is left out once any input was delivered", async () => {
+      let presses = 0;
+      service.act = () =>
+        ++presses > 1
+          ? refusal(
+              "ActionUnsupportedForEnvironment",
+              "Cannot verify that the keyboard recipient is unprotected.",
+            )
+          : undefined;
+      const args = { observation: (await observe()).id, key: "Tab", times: 2 };
+      expect(await withCause("desktop_press_key", args)).toMatchObject({
+        causes: [],
+        result: { kind: "action", completed: false },
+      });
+    });
+
+    test("is left out when Stop cancels the step", async () => {
+      const stop = new AbortController();
+      const withdrawn = Promise.withResolvers<void>();
+      service.act = async (_, peer) => {
+        peer.once("close", () => withdrawn.resolve());
+        stop.abort();
+        await withdrawn.promise;
+        return "hang_up";
+      };
+      const args = { observation: (await observe()).id, text: "hi" };
+      expect(await withCause("desktop_type_text", args, stop.signal)).toEqual({
+        causes: [],
+        result: { kind: "cancelled", dispatched: true },
+      });
+      await withdrawn.promise;
+    });
   });
 
   test.each([

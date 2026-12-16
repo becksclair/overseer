@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRun } from "./desktop-access.ts";
 import { isDesktopFileRead, type DesktopFiles, type DesktopFilesResult } from "./desktop-files.ts";
-import type { Live } from "./sky-desktop-native.ts";
+import type { Live, SkyCause } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
 import type {
@@ -698,6 +698,7 @@ export function bindDesktop(
     durationMs: number,
     group?: Proposal,
     filtered = false,
+    cause?: SkyCause,
   ) {
     const view = "observation" in result ? result.observation : undefined;
     const { png, ...frame } = view ?? {};
@@ -775,6 +776,7 @@ export function bindDesktop(
           durationMs,
           status: result.kind === "refused" ? "blocked" : "ok",
           refusal: result.kind === "refused" ? result.code : undefined,
+          cause,
         });
       }
       const { exact, replan } = repetition.record(request, result, `desktop_${operation}`, args);
@@ -1060,7 +1062,13 @@ export function bindDesktop(
       files && typeof handle === "string" && canSave(name, args)
         ? native.fileContext?.(handle, run.speechEpoch())
         : undefined;
-    const result = await native.invoke(name, args, live);
+    let cause: SkyCause | undefined;
+    const result = await native.invoke(name, args, {
+      ...live,
+      onCause: (value) => {
+        cause = value;
+      },
+    });
     if (
       browser?.kind === "safari" &&
       checkedAt !== undefined &&
@@ -1086,6 +1094,7 @@ export function bindDesktop(
       performance.now() - start,
       group,
       filtered,
+      cause,
     );
   }
 }

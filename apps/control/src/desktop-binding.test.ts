@@ -582,6 +582,40 @@ test("a window list preserves the verified launch until the app has no window", 
   expect(p.binding.desktop!.canReport!()).toBe(false);
 });
 
+/** One refused step, with or without its host-only cause. */
+const refusedTyping = async (cause?: "protected") => {
+  const p = proposalFixture(async (_name, _args, call) => {
+    if (cause) call.onCause?.(cause);
+    return { kind: "refused", code: "ActionUnsupportedForEnvironment", reason: "Fixed advice" };
+  });
+  const [token] = p.batch([["desktop_type_text", { observation: "before", text: "hi" }]]);
+  return { view: await inspectStep(await token), state: p.state };
+};
+
+test("a native refusal's cause reaches only the private trace", async () => {
+  const profile = mkdtempSync(join(tmpdir(), "overseer-desktop-eval-"));
+  cleanups.push(() => rmSync(profile, { recursive: true, force: true }));
+  const trace = join(profile, "trace.jsonl");
+  process.env.OVERSEER_DESKTOP_EVAL_TRACE = trace;
+  const told = await refusedTyping("protected");
+  expect(told).toEqual(await refusedTyping());
+  expect(JSON.stringify(told)).not.toContain("protected");
+
+  const rows = readFileSync(trace, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const blocked = rows.filter(({ status }) => status === "blocked");
+  expect(blocked).toHaveLength(2);
+  expect(blocked[0]).toMatchObject({
+    kind: "capture",
+    operation: "type_text",
+    refusal: "ActionUnsupportedForEnvironment",
+    cause: "protected",
+  });
+  expect(rows.filter((row) => "cause" in row)).toEqual([blocked[0]]);
+});
+
 test("never-dispatched inputs have correlated refusals but no repetition history", async () => {
   let sent = 0;
   const p = proposalFixture(async () => {

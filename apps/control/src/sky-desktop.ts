@@ -137,7 +137,13 @@ export type SkyDesktop = {
   invoke(
     name: string,
     args: unknown,
-    call: { signal?: AbortSignal; isCurrent: () => boolean; input?: Live["input"] },
+    call: {
+      signal?: AbortSignal;
+      isCurrent: () => boolean;
+      input?: Live["input"];
+      /** Host only. Why the service refused an input, before the refusal is returned. */
+      onCause?: (cause: SkyCause) => void;
+    },
   ): Promise<SkyDesktopResult>;
   /** Does the current handle match? Undefined checks that the service holds no snapshot. */
   isLatest(observationId: string | undefined): boolean;
@@ -375,7 +381,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return { kind: "elements", observationId: observation, ...page, next: token };
   }
 
-  async function act(call: ObservedAction, live: Live): Promise<SkyDesktopResult> {
+  async function act(
+    call: ObservedAction,
+    live: Live,
+    onCause?: (cause: SkyCause) => void,
+  ): Promise<SkyDesktopResult> {
     const before = latest;
     if (!before || before.id !== call.args.observation) return refused("StaleObservation");
     const plan = planned(call, before);
@@ -430,6 +440,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
             effect: "unknown",
             observation,
           };
+        if ("cause" in outcome && outcome.cause) onCause?.(outcome.cause);
         return refused("SnapshotStale", { observation });
       }
       fresh.png.fill(0);
@@ -442,6 +453,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if (!delivered && outcome.kind === "not_sent") return refused("ServiceUnavailable");
     const because = "cause" in outcome && outcome.cause;
     const reason = because ? { reason: causeReasons[because] } : {};
+    if (because && !delivered && outcome.kind !== "unknown") onCause?.(because);
     // The window looks the same, so another observation would not clear the path either.
     if (outcome.kind === "stale" && because === "path")
       outcome = { kind: "refused", code: "ActionRequiresPhysicalInput" };
@@ -574,6 +586,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   async function bring(
     call: Extract<SkyDesktopCall, { name: "desktop_activate_window" | "desktop_launch_app" }>,
     live: Live,
+    onCause?: (cause: SkyCause) => void,
   ) {
     const issued = await inputGrant(live);
     if (!issued) return cancelled(false);
@@ -591,7 +604,10 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       : await native.activate(target!, issued);
     if (!isLive(live)) return cancelled(outcome.kind === "confirmed" || outcome.kind === "unknown");
     if (outcome.kind === "not_sent") return refused("ServiceUnavailable");
-    if (outcome.kind === "refused" || outcome.kind === "stale") return refused(outcome.code);
+    if (outcome.kind === "refused" || outcome.kind === "stale") {
+      if (outcome.cause) onCause?.(outcome.cause);
+      return refused(outcome.code);
+    }
 
     const completed = outcome.kind === "confirmed";
     const pid = target?.pid ?? (completed ? outcome.pid : undefined);
@@ -631,6 +647,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     call: SkyDesktopCall,
     live: Live,
     previous: Promise<void>,
+    onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
     if (!isLive(live)) return cancelled(false);
     try {
@@ -654,9 +671,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           return await observe(call.args, live, previous);
         case "desktop_activate_window":
         case "desktop_launch_app":
-          return await bring(call, live);
+          return await bring(call, live, onCause);
         default:
-          return await act(call, live);
+          return await act(call, live, onCause);
       }
     } catch (error) {
       // Every request after input handles its own failure, so nothing was delivered here.
@@ -667,7 +684,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
 
   return {
     tools: skyDesktopTools,
-    invoke(name, args, { signal, isCurrent, input }) {
+    invoke(name, args, { signal, isCurrent, input, onCause }) {
       const call = parseSkyDesktopCall(name, args);
       if (!call) return Promise.resolve(refused("InvalidArguments"));
       const live = {
@@ -680,7 +697,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         call.name === "desktop_observe" ||
         call.name === "desktop_inspect_elements";
       const previous = captured;
-      const result = (discovery ? written : idle).then(() => run(call, live, previous));
+      const result = (discovery ? written : idle).then(() => run(call, live, previous, onCause));
       // Barriers hold no pixels. Even a failed lookup must wait for an earlier capture before
       // the next capture can publish. An input and its readback exclude all other operations.
       const done = result.then(() => {});

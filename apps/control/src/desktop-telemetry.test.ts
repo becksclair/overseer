@@ -152,6 +152,32 @@ test("keeps a fixed refusal code only on blocked desktop steps, including replay
   }
 });
 
+test("keeps a fixed cause only beside the refusal of a blocked capture, including replay", () => {
+  const blocked = {
+    kind: "capture",
+    status: "blocked",
+    operation: "type_text",
+    refusal: "ActionUnsupportedForEnvironment",
+    cause: "protected",
+  } as const;
+  for (const replay of [false, true]) {
+    expect(projectDesktopEvent(blocked, replay)).toEqual(blocked);
+    for (const cause of ["protected: private", "unrecognized", "constructor", "__proto__", ""])
+      expect(projectDesktopEvent({ ...blocked, cause }, replay)).not.toHaveProperty("cause");
+    const misplaced: Partial<DesktopEvent>[] = [
+      { status: "ok" },
+      { kind: "failure" },
+      { kind: "action" },
+      { kind: "readback" },
+      { operation: "private" },
+      { refusal: "private" },
+      { refusal: undefined },
+    ];
+    for (const change of misplaced)
+      expect(projectDesktopEvent({ ...blocked, ...change }, replay)).not.toHaveProperty("cause");
+  }
+});
+
 test("names a rejection stage only on a failure, also on replay", () => {
   for (const operation of ["raw_arguments", "host_invoke", "authority"]) {
     expect(projectDesktopEvent({ kind: "failure", status: "failed", operation })).toEqual({
