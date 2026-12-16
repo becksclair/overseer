@@ -6274,6 +6274,87 @@ describe("Fireworks foreground Brain", () => {
 
   const typedSave = { ...typed("verified"), proof: { kind: "text", fileNameField: true } };
 
+  test("desktop file work can refresh the selected window after a folder-only turn", async () => {
+    const h = await jointEvidence(
+      [[preview], [subfolder], [list("apps")], [preview], [subfolder]],
+      [
+        capturedApp("Viewer", "Board"),
+        singleChart,
+        windows("Other"),
+        capturedApp("Reader"),
+        singleChart,
+      ],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    for (const [index, app] of [
+      [2, "Viewer"],
+      [3, "Viewer"],
+      [5, "Reader"],
+    ] as const) {
+      const messages = JSON.parse(h.wire[index]!);
+      const history = messages.findLast((m: { role: string }) => m.role === "tool").content;
+      expect(history).toContain('"lastCapturedApp":"' + app + '"');
+      expect(history.split('"priorSteps"').at(-1)).not.toMatch(/private-|image_url|window_id|pid/u);
+      expect(messages.at(-1).content).toContain("desktop_observe({})");
+      expect(messages.at(-1).content).not.toMatch(/Viewer|Reader|Board/u);
+    }
+    expect(h.wire[4]).not.toMatch(/lastCapturedApp|desktop_observe\(\{\}\)/u);
+    expect(JSON.stringify([events, h.transcripts.commits])).not.toMatch(
+      /lastCapturedApp|Viewer|Reader/u,
+    );
+  });
+
+  test("desktop file work distinguishes a visible dialog from a window title or a hidden control", async () => {
+    const frame = capturedApp("Viewer", "Save");
+    const view = (props: Record<string, unknown>) => {
+      return {
+        ...frame,
+        observation: {
+          ...frame.observation,
+          elements: [{ role: "dialog", label: "private-dialog", box: [7, 9, 300, 240], ...props }],
+        },
+      };
+    };
+    for (const [props, visible] of [
+      [{}, true],
+      [{ role: "button" }, false],
+      [{ hidden: true }, false],
+      [{ secure: true }, false],
+      [{ box: [800, 900, 10, 10] }, false],
+    ] as const) {
+      const h = await jointEvidence(
+        [[subfolder, preview], [list("apps")]],
+        [singleChart, view(props), windows("Other")],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      const note = JSON.parse(h.wire[1]!).at(-1).content;
+      expect(note.includes("inside the dialog")).toBe(visible);
+      expect(note).not.toContain("private-dialog");
+      expect(h.wire[2]).not.toContain("inside the dialog");
+    }
+  });
+
+  test("desktop file work treats matching listings as progress and leaves a second format pending", async () => {
+    const h = await jointEvidence(
+      [[enterName("Chart.png")], [subfolder], [subfolder, preview], [list("apps")]],
+      [typedSave, singleChart, singleChart, capturedApp("Viewer"), windows("Other")],
+    );
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch(
+      { ...prompt, text: "Save Chart.png in Output and export Chart.pdf there too." },
+      { tools: h.tools },
+    );
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    for (const index of [2, 3, 4]) {
+      const note = JSON.parse(h.wire[index]!).at(-1).content;
+      expect(note).toContain("do not save it again");
+      expect(note).toContain("other format");
+      expect(note).toContain("presence");
+      expect(note).not.toContain("Chart");
+    }
+  });
+
   async function fileContext(
     names: string[],
     found: string[],

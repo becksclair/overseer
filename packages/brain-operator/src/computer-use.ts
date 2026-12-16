@@ -628,7 +628,7 @@ function fileResult(
   };
 }
 
-function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<string>) {
+function visibleView(frame: Frame) {
   if (
     !frame.image ||
     !frame.data ||
@@ -644,11 +644,7 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
   >;
   if (!window || typeof window !== "object" || !("hidden" in window) || window.hidden !== false)
     return;
-  const windowTitle = "title" in window ? displayName(window.title, ids, edits) : undefined;
-  const windowApp = "app" in window ? displayName(window.app, ids, edits) : undefined;
-  const selected: string[] = [];
-  let observedSelectedCount = 0;
-
+  const visible = [];
   if (
     Array.isArray(elements) &&
     typeof width === "number" &&
@@ -656,13 +652,6 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
     typeof height === "number" &&
     height > 0
   ) {
-    const targets = next.filter(
-      ({ call }) =>
-        typeof id === "string" &&
-        !!id &&
-        call.original.arguments.observation === id &&
-        Number.isSafeInteger(call.original.arguments.element),
-    );
     for (const item of elements) {
       if (
         !item ||
@@ -686,6 +675,30 @@ function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<strin
         )
       )
         continue;
+      visible.push({ item, states });
+    }
+  }
+  return { window, visible, elements, id, omitted, accessibility };
+}
+
+function readback(frame: Frame, next: Slot[], ids: Set<string>, edits: Set<string>) {
+  const view = visibleView(frame);
+  if (!view) return;
+  const { window, visible, elements, id, omitted, accessibility } = view;
+  const windowTitle = "title" in window ? displayName(window.title, ids, edits) : undefined;
+  const windowApp = "app" in window ? displayName(window.app, ids, edits) : undefined;
+  const selected: string[] = [];
+  let observedSelectedCount = 0;
+
+  if (Array.isArray(elements)) {
+    const targets = next.filter(
+      ({ call }) =>
+        typeof id === "string" &&
+        !!id &&
+        call.original.arguments.observation === id &&
+        Number.isSafeInteger(call.original.arguments.element),
+    );
+    for (const { item, states } of visible) {
       const row = /^(?:AX)?(?:row|cell|list_?item|outline_?item|icon)$/iu.test(item.role);
       const selection = row && states.includes("selected");
       if (selection) observedSelectedCount++;
@@ -1612,6 +1625,7 @@ class StepHistory {
     frames: Frame[],
     onlyReads: boolean,
     inputListed: boolean,
+    previousApp: boolean,
     lookups: LookupHistory | undefined,
     matched: "visible" | "listed" | undefined,
     failure?: WindowFailure,
@@ -1686,10 +1700,21 @@ class StepHistory {
             !step.truncated &&
             !step.continued,
         ));
+    // Only the app name survives a read without pixels. A refresh still goes
+    // through the host's current window selection and normal target checks.
+    const refresh =
+      previousApp &&
+      !frames.some((frame) => frame.image) &&
+      !verified &&
+      !performed &&
+      !failure &&
+      !reads.has("other")
+        ? " If you need the same window again, use desktop_observe({}) for a fresh view and check its identity. A document title is not an app name."
+        : "";
     const notice = (text: string) => ({
       role: "system",
       content:
-        (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : ""),
+        (change ? change.trim() + " " + text : text) + (reads.has("view") ? visualReport : refresh),
     });
     if (this.unsupportedInput(frames))
       return notice(
@@ -1698,9 +1723,25 @@ class StepHistory {
           (failure ? " " + windowNote(failure) : "") +
           (matched === "visible" ? matchedListingNote : ""),
       );
+    const filing = inputListed
+      ? "Compare the requested filenames and destination with the Save fields and actual listings. If an output is already there under the right name and you have no reason to replace it, do not save it again. For another format, use its own export control. Correct only actual mismatches. A listing proves presence, not creation, contents or reopening. "
+      : "";
+    // Dialog labels are untrusted. A visible role can only suggest where to
+    // work. It cannot identify a Save, confirm the destination or authorize it.
+    if (
+      this.canPair &&
+      !repeatedRoute &&
+      !failure &&
+      frames.some((frame) => visibleView(frame)?.visible.some(({ item }) => item.role === "dialog"))
+    )
+      return notice(
+        filing +
+          "If this is the needed file picker, navigate inside the dialog. Listing folders or windows cannot change its location. Use its controls or Go to Folder for a known destination. Keep matching fields. Check the name and folder before confirming once. A field change alone does not save or open a file. Never approve an unrequested replacement or permission.",
+      );
     if (inputListed && !repeatedRoute && !verified && !performed)
       return notice(
-        "Compare the caller’s requested names and destination with the Save field entries and actual listed names. A listing proves presence there only. An entered name may be wrong. Neither proves creation, contents or reopening. Trust checked facts unless changed or asked to recheck. Continue unfinished export or delivery in the owning app, or report the blocker." +
+        filing +
+          "Continue unfinished work in the owning app, answer if complete or report the blocker." +
           (failure ? " " + windowNote(failure) : ""),
       );
     const checkedLocation = lookups?.checkedLocation();
@@ -1846,7 +1887,7 @@ class StepHistory {
           " If a complete check rules out a required item at the requested location, answer now with [observed] and report what is missing there. Repeat a lookup only if you expect new evidence or the owner asked you to check again.",
       );
     }
-    return change;
+    return refresh ? notice("Use the checked facts. Answer now if complete.") : change;
   }
 
   add(step: PriorStep, single: boolean, capturedApp?: string) {
@@ -1989,10 +2030,7 @@ class StepHistory {
       : [];
     const history = (depth: number) => ({
       lastCapturedApp:
-        steps.some((step) => "listedFiles" in step && step.listedFiles?.length) &&
-        allowed(this.#lastCapturedApp)
-          ? this.#lastCapturedApp
-          : undefined,
+        this.canPair && allowed(this.#lastCapturedApp) ? this.#lastCapturedApp : undefined,
       firstWindowTitle: allowed(this.#firstWindowTitle) ? this.#firstWindowTitle : undefined,
       firstSelection,
       verifiedInputs: verifiedInputs.length ? verifiedInputs.slice(0, depth) : undefined,
@@ -2525,6 +2563,7 @@ export class ObservationRun {
                   frames,
                   !this.#attempted.size,
                   this.#steps.hasListedInput(frames, history),
+                  history.includes('"lastCapturedApp":'),
                   this.#lookups,
                   hasMatch
                     ? "visible"
