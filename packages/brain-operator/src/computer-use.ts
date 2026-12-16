@@ -80,6 +80,7 @@ function correctionNote(correction: Correction, image: boolean) {
   return `Adapter proposalCorrection (${reason}). None of the rejected proposal ran.${hint} Correct only the proposed calls using offered names, distinct valid IDs and matching argument schemas. Never repeat an earlier effect.`;
 }
 
+const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -93,7 +94,8 @@ function actionKeys({ name, arguments: args }: ToolCall) {
     name === "desktop_inspect_elements" ||
     name === "desktop_list_folder" ||
     name === "desktop_find_entries" ||
-    name === "desktop_entry_metadata"
+    name === "desktop_entry_metadata" ||
+    name === CLAIM_REVEALED_FILE
   )
     return [];
   // Both file operations spend the same source. A repaired proposal must not
@@ -383,7 +385,7 @@ type FileStep = {
 // Keep only the facts of this delivered result. A new handle, cursor or set of
 // earlier folder references is not new evidence. Never reissue capabilities here.
 function fileResult(
-  { original, data }: Frame,
+  { original, data, image }: Frame,
   ids: Set<string>,
   edits: Set<string>,
 ): { step: FileStep; evidence?: string } | undefined {
@@ -391,8 +393,9 @@ function fileResult(
   const input = name.slice("desktop_".length);
   const move = name === "desktop_move_file";
   const listing = name === "desktop_list_folder" || name === "desktop_find_entries";
-  if (!move && !listing && name !== "desktop_rename_file" && name !== "desktop_entry_metadata")
-    return;
+  const claim = name === CLAIM_REVEALED_FILE;
+  const metadata = claim || name === "desktop_entry_metadata";
+  if (!move && !listing && name !== "desktop_rename_file" && !metadata) return;
   const unknown = { step: { input, effect: "unknown" as const } };
   if (!data || typeof data !== "object") return unknown;
   const row = data as Record<string, unknown>;
@@ -444,18 +447,27 @@ function fileResult(
       ]),
     };
   }
-  if (name === "desktop_entry_metadata") {
+  if (metadata) {
     const entry = row.entry as Record<string, unknown> | undefined;
     if (
       row.kind !== "metadata" ||
       !entry ||
-      typeof args.entry !== "string" ||
-      entry.handle !== args.entry ||
+      typeof entry.handle !== "string" ||
+      !entry.handle ||
       (entry.type !== "file" && entry.type !== "folder") ||
       typeof entry.name !== "string" ||
       !entry.name
     )
       return unknown;
+    if (claim) {
+      if (
+        image ||
+        entry.type !== "file" ||
+        typeof args.observation !== "string" ||
+        !args.observation
+      )
+        return unknown;
+    } else if (entry.handle !== args.entry) return unknown;
     return {
       step: {
         input,
@@ -797,7 +809,13 @@ class LookupHistory {
       // prevent a terminal report even when accessibility stayed identical.
       if (frame.image && result)
         result = createHash("sha256").update(result).update(frame.image).digest("hex");
-      if (!result || (batch.has(key) && batch.get(key)?.outcome !== result)) {
+      // Only the host can resolve the current selection. Identical metadata
+      // does not imply that a later claim would return the same capability.
+      if (
+        frame.original.name === CLAIM_REVEALED_FILE ||
+        !result ||
+        (batch.has(key) && batch.get(key)?.outcome !== result)
+      ) {
         // An input may change any lookup. No stale check can stop a readback.
         this.#file = false;
         this.#reset();
@@ -1357,6 +1375,8 @@ export class ObservationRun {
     try {
       if (this.#desktop) {
         for (const key of actionKeys(pending.original)) this.#attempted.add(key);
+        // A refused claim may refer to a token absent from every result.
+        if (name === CLAIM_REVEALED_FILE) this.#rememberIds(pending.original.arguments);
         // Exclude edits from every sibling's projected labels, regardless of result order.
         const { text, value, new_name } = pending.original.arguments;
         for (const edit of [text, value, new_name]) {

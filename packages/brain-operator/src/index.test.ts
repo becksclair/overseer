@@ -5731,6 +5731,11 @@ describe("Fireworks foreground Brain", () => {
     "desktop_entry_metadata",
     '{"entry":"private-source"}',
   ];
+  const fileClaim: Proposal = [
+    "private-claim",
+    "desktop_claim_revealed_file",
+    '{"observation":"private-view-claim"}',
+  ];
   const fileMove: Proposal = [
     "private-move",
     "desktop_move_file",
@@ -6874,6 +6879,106 @@ describe("Fireworks foreground Brain", () => {
       expect(calls).toEqual([read[0], fileList[0]]);
     },
   );
+
+  const revealed = { ...metadata, root: entries.root, knownFolders: [entries.entries[1]] };
+
+  async function claimSetup(proposals: Proposal[], results: unknown[]) {
+    const h = await lookupSetup(
+      proposals.map((proposal) => [proposal]),
+      results,
+    );
+    h.tools.tools = [
+      ...h.tools.tools,
+      {
+        name: fileClaim[1],
+        description: fileClaim[1],
+        inputSchema: operatorModelSelectionSchema.pick({}).strict().extend({
+          observation: operatorModelSelectionSchema.shape.instanceId,
+        }),
+        validateRawArguments: true,
+      },
+    ];
+    return h;
+  }
+
+  test("desktop revealed file history keeps only safe metadata and refusal status", async () => {
+    const h = await claimSetup(
+      [fileClaim, fileClaim, fileClaim, fileClaim, fileClaim, list("last")],
+      [
+        revealed,
+        { ...revealed, entry: { ...metadata.entry, name: "password.txt" } },
+        { ...revealed, entry: { ...metadata.entry, name: "private-view-claim.pdf" } },
+        denial,
+        { ...denial, code: "PriorStepIncomplete" },
+        windows("Done"),
+      ],
+    );
+    const events = await h.run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    const prior = JSON.parse(h.wire.at(-1)!)
+      .at(-1)
+      .content.match(/(\{"priorSteps":.*\})<\/untrusted_data_/u);
+    const step = { input: "claim_revealed_file", captured: false };
+    expect(JSON.parse(prior[1]).priorSteps).toEqual([
+      { ...step, entryType: "file", fileName: "Report.pdf" },
+      { ...step, entryType: "file" },
+      { ...step, entryType: "file" },
+      { ...step, effect: "refused" },
+      { ...step, effect: "skipped" },
+    ]);
+    expect(prior[1]).not.toMatch(/private-|password|23154|10874|handle|verifiedInputs|image_url/u);
+    expect(h.leaked(events)).toBe(false);
+  });
+
+  test("desktop revealed file evidence credits a new name but not a fresh handle or invalid metadata", async () => {
+    for (const [result, progress] of [
+      [{ ...revealed, entry: { ...metadata.entry, name: "Second.pdf" } }, true],
+      [{ ...revealed, entry: { ...metadata.entry, handle: "private-new" } }, false],
+      [{ ...revealed, entry: { ...metadata.entry, name: "Second.pdf", handle: "" } }, false],
+      [{ ...revealed, entry: { ...metadata.entry, type: "folder" } }, false],
+      [denial, false],
+    ] as const) {
+      const h = await claimSetup(
+        [fileClaim, badId, fileClaim, badTool, fileList],
+        [revealed, result, entries],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe(progress ? "completed" : "failed");
+      expect(h.calls).toHaveLength(progress ? 3 : 2);
+    }
+  });
+
+  test("desktop revealed file reads leave the observation unspent without reviving an attempted input", async () => {
+    const input = edit("claim");
+    const first = await claimSetup([fileClaim, badId, input], [denial, typed("changed")]);
+    expect((await first.run()).at(-1)?.kind).toBe("completed");
+    expect(first.calls).toEqual([fileClaim[0], input[0]]);
+    const second = await claimSetup([input, fileClaim, badId, input], [typed("changed"), revealed]);
+    expect((await second.run()).at(-1)?.kind).toBe("failed");
+    expect(second.calls).toEqual([input[0], fileClaim[0]]);
+    expect(second.rejections).toEqual([["call_binding"]]);
+  });
+
+  test.each(["private-view-claim", "private-source", "private-root", "private-destination"])(
+    "desktop revealed file replies reject a private identifier %s",
+    async (token) => {
+      const h = await claimSetup([], [token === "private-view-claim" ? denial : revealed]);
+      h.fixture.inspect(() => {
+        if (h.fixture.requests.length === 1) return desktopProposal(fileClaim);
+        h.fixture.answer(() => "I found " + token);
+      });
+      const events = await h.run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(h.calls).toEqual([fileClaim[0]]);
+      expect(h.leaked(events)).toBe(false);
+    },
+  );
+
+  test("desktop revealed file reads always reach the host even when the file metadata repeats", async () => {
+    const h = await claimSetup([fileClaim, fileClaim, fileClaim], [revealed, revealed, revealed]);
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(3);
+    expect(h.decisions).not.toContain(true);
+  });
 
   test("desktop file history omits unsafe names, folder names, and later edits while retaining proof", async () => {
     const { wire, run } = await fileSetup(
