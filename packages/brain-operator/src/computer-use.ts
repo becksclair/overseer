@@ -415,6 +415,28 @@ type FileStep = {
   omitted?: boolean;
 };
 
+function listedFolder({ name, arguments: args }: ToolCall, row: Record<string, unknown>) {
+  const root = (row.root as { handle?: unknown } | undefined)?.handle;
+  if (args.child !== undefined)
+    return (
+      name === "desktop_list_folder" &&
+      (args.folder === undefined || args.folder === "root") &&
+      args.cursor === undefined &&
+      typeof args.child === "string" &&
+      !!args.child &&
+      args.child === row.folderName &&
+      typeof root === "string" &&
+      !!root &&
+      typeof row.folder === "string" &&
+      !!row.folder &&
+      row.folder !== "root" &&
+      row.folder !== root
+    );
+  return args.folder === "root"
+    ? typeof root === "string" && !!root && row.folder === root
+    : args.folder === undefined || args.folder === row.folder;
+}
+
 // Keep only the facts of this delivered result. A new handle, cursor or set of
 // earlier folder references is not new evidence. Never reissue capabilities here.
 function fileResult(
@@ -438,13 +460,10 @@ function fileResult(
     fileSuffix.test(value) ? displayName(value, ids, edits) : undefined;
   if (listing) {
     const { entries, truncated, omitted, omittedCount } = row;
-    const root = row.root as { handle?: unknown } | undefined;
     if (
       row.kind !== "entries" ||
       !Array.isArray(entries) ||
-      (args.folder === "root"
-        ? typeof root?.handle !== "string" || !root.handle || row.folder !== root.handle
-        : args.folder !== undefined && args.folder !== row.folder) ||
+      !listedFolder(original, row) ||
       entries.some(
         (entry) =>
           !entry ||
@@ -492,6 +511,7 @@ function fileResult(
       step,
       evidence: digest([
         "entries",
+        args.child,
         entries.map(({ type, name: label }) => [type, label]),
         step.truncated,
         step.complete,
@@ -865,6 +885,10 @@ class LookupHistory {
   #blockedWindow = false;
 
   #key({ name, arguments: args }: ToolCall) {
+    // Exact first-page selector. A child literally called "root" is not
+    // the root, and a later handle is a separate, revalidated route.
+    if (name === "desktop_list_folder" && args.child !== undefined)
+      return digest([name, "child", args.child]);
     if (name === "desktop_list_folder" || name === "desktop_find_entries") {
       // The cursor alone can select a subfolder. Only an initial page
       // defaults to root. The host matches visible names in folded NFC.
@@ -921,6 +945,10 @@ class LookupHistory {
       const key = this.#key(frame.original);
       const kind = lookupKind(frame, frame.fileStep);
       let result = kind !== "other" || row?.kind === "elements" ? frame.read : undefined;
+      // A replacement can have identical contents. Compare its identity
+      // for recurrence only. Fresh handles alone never earn a repair.
+      if (kind === "listing" && frame.original.arguments.child !== undefined && result)
+        result = digest([this.#root, row?.folder, result]);
       if (
         row?.kind === "refused" &&
         typeof row.code === "string" &&
@@ -2182,10 +2210,23 @@ export class ObservationRun {
             this.#lookups &&
             !this.#attempted.size &&
             Object.hasOwn(call.arguments, "cursor") &&
-            parsed.error.issues.every((error) => error.path[0] === "cursor")
+            // The child/continuation exclusion is an object-level refinement.
+            // Still require an actual cursor error and a valid first page.
+            parsed.error.issues.every(
+              (error) =>
+                error.path[0] === "cursor" ||
+                (call.arguments.child !== undefined && error.path.length === 0),
+            )
           ) {
             const read = this.#withoutCursor(call);
-            if (!this.#preflight([read], ctx)) issue.lookup = digest(read.arguments);
+            if (!this.#preflight([read], ctx)) {
+              const { child } = read.arguments;
+              if (child === undefined) issue.lookup = digest(read.arguments);
+              // A valid continuation plus a first-page child is ambiguous.
+              // Never infer that the first page was the intended read.
+              else if (!tool.inputSchema.safeParse({ cursor: call.arguments.cursor }).success)
+                issue.lookup = digest(["child", child]);
+            }
           }
           return issue;
         }

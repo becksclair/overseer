@@ -5788,7 +5788,13 @@ describe("Fireworks foreground Brain", () => {
     const blank = operatorModelSelectionSchema.pick({}).strict();
     const cursor = scalar.uuidv4().optional();
     const schemas = [
-      blank.extend({ folder: scalar.optional(), cursor }),
+      blank
+        .extend({ folder: scalar.optional(), child: scalar.optional(), cursor })
+        .refine(
+          (args) =>
+            args.child === undefined ||
+            (args.cursor === undefined && (args.folder === undefined || args.folder === "root")),
+        ),
       blank.extend({ name: scalar, cursor }),
       blank.extend({ entry: scalar }),
       blank.extend({ source: scalar, folder: scalar, new_name: scalar.optional() }),
@@ -7461,6 +7467,124 @@ describe("Fireworks foreground Brain", () => {
   const invalidList: Proposal = ["private-bad-list", fileList[1], '{"cursor":"null"}'];
   const badAgain: Proposal = ["private-last-list", fileList[1], '{"cursor":"private-bad-cursor"}'];
 
+  function childList(child: string, args: Record<string, string> = {}): Proposal {
+    return ["private-child", fileList[1], JSON.stringify({ child, ...args })];
+  }
+
+  test("desktop root child keeps exact selectors separate and rechecks a replacement folder", async () => {
+    const namedRoot = { ...singleChart, folderName: "root", folder: "private-old" };
+    const child = childList("root");
+    const explicit = childList("root", { folder: "root" });
+    const replaced = { ...namedRoot, folder: singleChart.folder };
+    const h = await lookupSetup(
+      [
+        [fileList],
+        [folderCheck],
+        [child],
+        [explicit],
+        [child],
+        [subfolder],
+        [subfolder],
+        [explicit],
+      ],
+      [rootListing, rootListing, namedRoot, replaced, replaced, replaced, replaced],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(7);
+    expect(h.decisions).toEqual([false, false, false, false, false, false, true]);
+  });
+
+  test("desktop root child requires literal spelling even for refused selectors", async () => {
+    const child = childList("Café");
+    const refused = { kind: "refused", code: "StaleEntry" };
+    const h = await lookupSetup(
+      [[child], [child], [childList("CAFÉ")], [childList("Cafe\u0301")], [fileList]],
+      [refused, refused, refused, refused, rootListing],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(5);
+    expect(h.decisions).not.toContain(true);
+    expect(h.wire.at(-1)).not.toMatch(/Caf|CAF|checkedFileName/u);
+  });
+
+  test("desktop root child credits only an exact returned name and distinct folder identity", async () => {
+    for (const [result, valid] of [
+      [singleChart, true],
+      [{ ...singleChart, folderName: "output" }, false],
+      [{ ...singleChart, folder: singleChart.root.handle }, false],
+      [{ ...singleChart, root: undefined }, false],
+      [{ ...singleChart, folder: undefined }, false],
+    ] as const) {
+      const h = await lookupSetup(
+        [[childList("Output", { folder: "root" })], [list("apps")]],
+        [result, windows("Editor")],
+      );
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch(
+        { ...prompt, text: "Which file is in Output?" },
+        { tools: h.tools },
+      );
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      const history = h.wire[2]!;
+      expect(history.includes("checkedFileName")).toBe(valid);
+      expect(history.includes("Chart.png")).toBe(valid);
+      expect(history).not.toMatch(/private-destination|private-root|private-source/u);
+    }
+  });
+
+  test("desktop root child allows only its exact rechecked first page after cursor repair", async () => {
+    const first = childList("Output");
+    const explicit = childList("Output", { folder: "root" });
+    const invalid = childList("Output", { cursor: "null" });
+    for (const [second, allowed] of [
+      [childList("Output", { folder: "root", cursor: "bad" }), true],
+      [childList("output", { cursor: "null" }), false],
+      [childList("Output", { cursor: crypto.randomUUID() }), false],
+      [childList("Output", { folder: "private-destination", cursor: "bad" }), false],
+      [badAgain, false],
+    ] as const) {
+      const h = await lookupSetup(
+        [[first], [explicit], [invalid], [second]],
+        [singleChart, singleChart],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe(allowed ? "completed" : "failed");
+      expect(h.calls).toHaveLength(2);
+      expect(h.decisions.includes(true)).toBe(allowed);
+      expect(h.wire.filter((text) => text.includes("proposalCorrection"))).toHaveLength(1);
+    }
+  });
+
+  test("desktop root child cursor repair cannot borrow a complete root check", async () => {
+    const invalid = childList("root", { cursor: "null" });
+    const h = await lookupSetup(
+      [[fileList], [folderCheck], [invalid], [invalid]],
+      [rootListing, rootListing],
+    );
+    expect((await h.run()).at(-1)?.kind).toBe("failed");
+    expect(h.calls).toHaveLength(2);
+    expect(h.decisions).not.toContain(true);
+  });
+
+  test("desktop root child continuation uses only the supplied cursor and optional returned handle", async () => {
+    const cursor = crypto.randomUUID();
+    for (const folder of [undefined, singleChart.folder]) {
+      const page: Proposal = ["private-more", fileList[1], JSON.stringify({ cursor, folder })];
+      const h = await lookupSetup(
+        [[childList("Output")], [page], [list("apps")]],
+        [
+          { ...singleChart, complete: false, truncated: true, cursor },
+          singleChart,
+          windows("Editor"),
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(3);
+      expect(h.wire.at(-1)).toContain("continued");
+      expect(h.wire.at(-1)).not.toContain(cursor);
+      expect(h.wire.at(-1)).not.toContain(singleChart.folder);
+    }
+  });
+
   test("desktop cursor fallback withholds only the same rechecked read after a failed repair", async () => {
     const h = await lookupSetup(
       [[fileList], [list("one")], [folderCheck, list("two")], [invalidList], [badAgain]],
@@ -7947,6 +8071,20 @@ describe("Fireworks foreground Brain", () => {
     expect((await second.run()).at(-1)?.kind).toBe("failed");
     expect(second.calls).toEqual([fileList[0], fileFind[0]]);
     expect(second.rejections).toEqual([["unknown_tool"]]);
+  });
+
+  test("desktop root child earns repair for a different checked name but never just a fresh handle", async () => {
+    for (const name of ["Output", "output"]) {
+      const h = await fileSetup(
+        [childList("Output"), badId, childList(name), badTool, fileList],
+        [
+          singleChart,
+          { ...singleChart, folder: "private-replacement", folderName: name },
+          rootListing,
+        ],
+      );
+      expect((await h.run()).at(-1)?.kind).toBe(name === "Output" ? "failed" : "completed");
+    }
   });
 
   test("desktop file results with fresh handles and cursors alone do not replenish repair", async () => {
