@@ -723,7 +723,12 @@ const DESKTOP_HOST_LABELS = {
 export type DesktopHostScope = keyof typeof DESKTOP_HOST_LABELS;
 export type DesktopHostLabel =
   | DesktopHostScope
-  | Readonly<{ scope: DesktopHostScope; moves: number; renames: number }>;
+  | Readonly<{
+      scope: DesktopHostScope;
+      moves: number;
+      renames: number;
+      blockedInput?: "drag" | "input";
+    }>;
 
 function changeCount(n: number, noun: string) {
   return Number.isSafeInteger(n) && n > 0 ? `${n} ${noun}${n === 1 ? "" : "s"}` : undefined;
@@ -778,8 +783,12 @@ function desktopStop(work: VisualTurnState) {
 // cannot tell Live whether this request placed a file there or just found it.
 function desktopHostFacts(label: DesktopHostLabel) {
   const scope = hostScope(label);
+  const refusal = typeof label === "object" && label.blockedInput;
   const intro =
     `Host label: ${scope}. Include any reported blocker.` +
+    (refusal
+      ? ` The Mac refused the ${refusal === "drag" ? "drag" : "input"}. It was not sent. State this specific blocker even if the report gives a different explanation.`
+      : "") +
     (scope === "verified"
       ? ""
       : " A refused input alone says nothing about window visibility. For exports, distinguish a preview or download from delivery to the requested destination.");
@@ -789,7 +798,7 @@ function desktopHostFacts(label: DesktopHostLabel) {
     scope === "verified"
       ? "Do not infer completion of other steps."
       : "Other outcomes remain unconfirmed.";
-  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer earlier changes or what stayed untouched. ${limit}`;
+  return `${intro} The Mac verified ${changes} performed by this request at both source and destination. This evidence takes precedence over the report. State what you did. Never say no change was needed or infer earlier changes or what stayed untouched. Omit blanket reassurances about other files, even if the report includes them. ${limit}`;
 }
 
 /** A Mac report as it is kept for status, whole. */

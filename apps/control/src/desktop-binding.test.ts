@@ -281,6 +281,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
   const state = {
     latest: undefined as string | undefined,
     stopped: [] as string[],
+    blocked: [] as ("drag" | "input" | undefined)[],
     progress: [] as string[],
     deliver: undefined as ((text: string, silent?: boolean) => boolean) | undefined,
   };
@@ -297,6 +298,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
         return true;
       },
       stopped: (reason) => state.stopped.push(reason),
+      blockedInput: (input) => state.blocked.push(input),
     },
   );
   function batch(steps: [string, object][]) {
@@ -1566,6 +1568,29 @@ function evidence(readOnly = false) {
   }
   return { ...p, play, queue: (result: object) => (next = result) };
 }
+
+test("a fresh window search cannot explain away the rejected drag, a successful input retires it", async () => {
+  const { play, state } = evidence();
+  await play([
+    look(),
+    refuse(
+      "desktop_drag",
+      {
+        observation: "last",
+        from_x: 1,
+        from_y: 1,
+        to_x: 9,
+        to_y: 9,
+      },
+      "ActionRequiresPhysicalInput",
+    ),
+    listing([draft]),
+    look(),
+  ]);
+  expect(state.blocked).toEqual(["drag"]);
+  await play([activating]);
+  expect(state.blocked).toEqual(["drag", undefined]);
+});
 
 test("a known input repeat is decidable after file lookups but not after a window read", async () => {
   const { binding, play, state } = evidence();

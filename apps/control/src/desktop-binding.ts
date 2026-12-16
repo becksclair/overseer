@@ -446,6 +446,8 @@ export function bindDesktop(
     reportScope?: (scope: "observed" | "verified" | "partial") => void;
     /** One event per checked native operation. No names or file handles. */
     verifiedChange?: (kind: "file_moved" | "file_renamed") => void;
+    /** A pre-dispatch refusal, valid until an input succeeds. No service text. */
+    blockedInput?: (input?: "drag" | "input") => void;
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
@@ -686,6 +688,15 @@ export function bindDesktop(
         group.blocked = true;
       if (group && result.kind === "refused") group.refusal ??= refusalNotice(result.code);
       const effective = evidence.record(`desktop_${operation}`, args, result);
+      if (effective) options.blockedInput?.();
+      else if (
+        result.kind === "refused" &&
+        result.code === "ActionRequiresPhysicalInput" &&
+        !isRead(`desktop_${operation}`)
+      ) {
+        // A later search for another window cannot explain why this input failed.
+        options.blockedInput?.(operation === "drag" || operation === "draw" ? "drag" : "input");
+      }
       retry =
         result.kind === "refused" || (result.kind === "action" && !effective)
           ? operation

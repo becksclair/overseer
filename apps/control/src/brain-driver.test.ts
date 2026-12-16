@@ -2400,6 +2400,7 @@ describe("brain driver", () => {
     "move-receipt",
     "move-held-final",
     "move-delivered-final",
+    "blocked-drag",
     "move-standby-uncertain",
     "move-speech-uncertain",
     "move-then-uncertain",
@@ -2563,6 +2564,30 @@ describe("brain driver", () => {
           fixture.answer(() => "");
           return;
         }
+        if (scenario === "blocked-drag" && wire.length === 2) {
+          fixture.end({
+            toolCall: "desktop_drag",
+            toolArguments: JSON.stringify({
+              observation: "fixture-417",
+              from_x: 0,
+              from_y: 0,
+              to_x: 1,
+              to_y: 1,
+            }),
+          });
+          fixture.answer(() => "");
+          return;
+        }
+        if (scenario === "blocked-drag" && wire.length === 3) {
+          fixture.end({ toolCall: "desktop_list_windows" });
+          fixture.answer(() => "");
+          return;
+        }
+        if (scenario === "blocked-drag" && wire.length === 4) {
+          fixture.end({});
+          fixture.answer(() => "[observed] I couldn't see the editor.");
+          return;
+        }
         if (
           scenario === "cycle" ||
           wire.length === 1 ||
@@ -2682,6 +2707,14 @@ describe("brain driver", () => {
                   };
                 if (scenario === "refused")
                   return { kind: "refused", code: "stale", reason: "No such target." };
+                if (scenario === "blocked-drag" && name === "desktop_drag")
+                  return {
+                    kind: "refused",
+                    code: "ActionRequiresPhysicalInput",
+                    reason: "private diagnostic",
+                  };
+                if (scenario === "blocked-drag" && name === "desktop_list_windows")
+                  return { kind: "windows", windows: [], omitted: 1 };
                 if (scenario === "unconfirmed" || scenario === "move-then-uncertain")
                   return {
                     kind: "action",
@@ -2931,6 +2964,20 @@ describe("brain driver", () => {
                 "I stopped repeating the same steps on your Mac. I couldn't confirm the result.",
             },
           });
+        } else if (scenario === "blocked-drag") {
+          await until(() => disposed, 3500);
+          const progress = deliveries.mock.calls.map(([d]) => d).find((d) => d.silent && d.partial);
+          const final = deliveries.mock.calls.map(([d]) => d).find((d) => !d.partial);
+          const receipt = { scope: "partial", moves: 0, renames: 0, blockedInput: "drag" } as const;
+          expect(progress?.hostLabel).toEqual(receipt);
+          expect(final?.hostLabel).toEqual(receipt);
+          const spoken = sent.find((e) => e.includes("The Mac refused the drag."));
+          expect(spoken).toBeDefined();
+          expect(spoken).toContain("A refused input alone says nothing about window visibility.");
+          expect(sent.join("")).not.toContain("private diagnostic");
+          expect(spoken!.indexOf("The Mac refused the drag.")).toBeLessThan(
+            spoken!.indexOf("I couldn't see the editor."),
+          );
         } else if (scenario === "no-window") {
           await until(() => disposed, 3500);
           expect(sent.join("")).toContain("I couldn't find that window on your Mac.");
@@ -2990,23 +3037,25 @@ describe("brain driver", () => {
         expect(calls).toEqual(
           scenario === "read"
             ? ["desktop_observe", "desktop_inspect_elements"]
-            : scenario === "fresh-status"
-              ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
-              : withFile
-                ? scenario === "move-then-uncertain"
-                  ? ["desktop_move_file", "desktop_activate_window"]
-                  : Array(scenario === "move-held-final" || delivered ? 2 : 1).fill(
-                      "desktop_move_file",
-                    )
-                : scenario === "cycle"
-                  ? Array(3).fill("desktop_activate_window")
-                  : isReplacement
-                    ? ["desktop_observe", "desktop_activate_window"]
-                    : [
-                        scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
-                          ? "desktop_activate_window"
-                          : "desktop_observe",
-                      ],
+            : scenario === "blocked-drag"
+              ? ["desktop_observe", "desktop_drag", "desktop_list_windows"]
+              : scenario === "fresh-status"
+                ? ["desktop_activate_window", "desktop_observe", "desktop_activate_window"]
+                : withFile
+                  ? scenario === "move-then-uncertain"
+                    ? ["desktop_move_file", "desktop_activate_window"]
+                    : Array(scenario === "move-held-final" || delivered ? 2 : 1).fill(
+                        "desktop_move_file",
+                      )
+                  : scenario === "cycle"
+                    ? Array(3).fill("desktop_activate_window")
+                    : isReplacement
+                      ? ["desktop_observe", "desktop_activate_window"]
+                      : [
+                          scenario === "act" || scenario === "refused" || scenario === "unconfirmed"
+                            ? "desktop_activate_window"
+                            : "desktop_observe",
+                        ],
         );
         if (capture) {
           await until(() => bank.records.length > 0, 3500);

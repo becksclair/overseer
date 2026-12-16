@@ -3081,6 +3081,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // Send a snapshot, never a reference that can change after a speech hold.
     let moves = 0;
     let renames = 0;
+    let blockedInput: "drag" | "input" | undefined;
     const deliver = (
       summary: string,
       partial = false,
@@ -3093,13 +3094,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnId,
         summary,
         partial,
-        ...(moves || renames
+        ...(moves || renames || blockedInput
           ? {
               hostLabel: {
                 // The counts verify those file operations, not the current GUI update.
                 scope: hostLabel ?? (partial ? "partial" : "uncertain"),
                 moves,
                 renames,
+                ...(blockedInput && { blockedInput }),
               },
             }
           : !partial && { hostLabel: hostLabel ?? "uncertain" }),
@@ -3218,6 +3220,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
+                blockedInput(input) {
+                  if (spokenDesktop?.run !== run || input === blockedInput) return;
+                  blockedInput = input;
+                  // A status question can hold the next send. Publish the host
+                  // evidence now without attempting to speak through the hold.
+                  answer("", true, true);
+                },
                 verifiedChange(kind) {
                   if (spokenDesktop?.run !== run) return;
                   if (kind === "file_moved") moves++;

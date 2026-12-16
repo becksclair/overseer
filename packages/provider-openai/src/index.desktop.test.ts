@@ -323,6 +323,24 @@ test.each(["observed", "partial", "uncertain"] as const)(
   },
 );
 
+test("a blocked drag stays distinct from a checked move in the final answer and status", async () => {
+  const report = "The editor was missing. No files moved.";
+  const { delivery, status } = await finished(report, {
+    scope: "partial",
+    moves: 1,
+    renames: 0,
+    blockedInput: "drag",
+  });
+  for (const { data, spoken } of [delivery, status]) {
+    const host = spoken.slice(0, spoken.indexOf("<<<desktop"));
+    expect(data).toBe(report);
+    expect(host).toContain("The Mac refused the drag. It was not sent.");
+    expect(host).toContain("nothing about window visibility");
+    expect(host).toContain("1 file move performed by this request");
+    expect(host).not.toContain("The editor was missing");
+  }
+});
+
 test.each(["verified", "partial", "uncertain"] as const)(
   "the %s scope preserves a checked move over a conflicting report on delivery and status",
   async (scope) => {
@@ -336,6 +354,7 @@ test.each(["verified", "partial", "uncertain"] as const)(
       expect(host).toContain("performed by this request");
       expect(host).toContain("takes precedence");
       expect(host).toContain("earlier changes");
+      expect(host).toContain("Omit blanket reassurances about other files");
       expect(host).toContain("reported blocker");
       if (scope === "verified") expect(host).toContain("completion of other steps");
       else expect(host).toContain("Other outcomes remain unconfirmed");
