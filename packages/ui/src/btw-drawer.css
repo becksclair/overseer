@@ -1,0 +1,196 @@
+.btw-drawer {
+  position: fixed;
+  z-index: 60;
+  left: 50%;
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  width: min(28rem, calc(100vw - 2rem));
+  max-height: min(72dvh, 36rem);
+  overflow: auto;
+  padding: 0.85rem 0.95rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1rem;
+  background: var(--t3-sheet-solid);
+  color: var(--t3-foreground);
+  box-shadow: 0 14px 40px var(--t3-drawer-shadow);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.btw-drawer__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.btw-drawer__badge {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 999px;
+  background: var(--t3-card-alt);
+  color: var(--t3-foreground-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.btw-drawer__dismiss {
+  flex: none;
+  color: var(--t3-foreground-secondary);
+}
+
+.btw-drawer__exchange {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.btw-drawer__question {
+  display: grid;
+  gap: 0.15rem;
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.75rem;
+  background: var(--t3-user-bubble);
+  color: var(--t3-user-bubble-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.btw-drawer__label {
+  color: var(--t3-user-bubble-foreground-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.btw-drawer__answer {
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 0.75rem;
+  background: var(--t3-card);
+  color: var(--t3-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.btw-drawer__status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--t3-foreground-secondary);
+}
+
+.btw-drawer__status > span {
+  flex: 1;
+}
+
+.btw-drawer__spinner {
+  flex: none;
+  animation: btw-drawer-spin 0.9s linear infinite;
+}
+
+.btw-drawer__error {
+  margin: 0;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--t3-danger-border);
+  border-radius: 0.75rem;
+  background: var(--t3-danger);
+  color: var(--t3-danger-foreground);
+}
+
+.btw-drawer__cancelled {
+  margin: 0;
+  color: var(--t3-foreground-secondary);
+}
+
+.btw-drawer__followup {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.btw-drawer__followup-label {
+  color: var(--t3-foreground-secondary);
+  font-size: 0.75rem;
+}
+
+.btw-drawer__followup-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.45rem;
+}
+
+.btw-drawer__input {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  min-height: 2.25rem;
+  max-height: 7rem;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 0.65rem;
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+  line-height: 1.35;
+  resize: none;
+  color-scheme: inherit;
+}
+
+.btw-drawer__input::placeholder {
+  color: var(--t3-placeholder);
+  opacity: 1;
+}
+
+.btw-drawer__input:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+
+.btw-drawer :is(button, textarea):focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .btw-drawer {
+    border-color: var(--t3-border);
+    background: var(--t3-sheet-solid);
+    color: var(--t3-foreground);
+    box-shadow: 0 16px 44px var(--t3-drawer-shadow);
+  }
+
+  .btw-drawer__badge {
+    border-color: var(--t3-border-subtle);
+    background: var(--t3-card-alt);
+    color: var(--t3-foreground-secondary);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btw-drawer__spinner {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .btw-drawer,
+  .btw-drawer__answer,
+  .btw-drawer__input {
+    border: 1px solid ButtonText;
+  }
+}
+
+@keyframes btw-drawer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

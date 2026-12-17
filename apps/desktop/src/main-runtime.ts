@@ -98,6 +98,8 @@ import {
   validateClientDesktopSpeechMessage,
 } from "./main-runtime-computer-use.ts";
 import {
+  btwAskCommandSchema,
+  btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
@@ -1605,6 +1607,16 @@ ipcMain.handle("control-send", (event, message) => {
     return { sent: false, reason: "control is disconnected" };
   const payload = JSON.stringify(message);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
+  if (message?.type === "btw.ask" || message?.type === "btw.cancel") {
+    const parsed =
+      message.type === "btw.ask"
+        ? btwAskCommandSchema.safeParse(message)
+        : btwCancelCommandSchema.safeParse(message);
+    if (!parsed.success) return { sent: false, reason: "invalid side question request" };
+    if (!record.identity || parsed.data.sessionId !== record.identity.sessionId)
+      return { sent: false, reason: "side question session is stale" };
+    return sendControlFrame(record.socket, parsed.data);
+  }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };

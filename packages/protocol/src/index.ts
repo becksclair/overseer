@@ -1,6 +1,32 @@
 import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
+  BTW_QUESTION_MAX_LENGTH,
+  BTW_REQUEST_ID_MAX_LENGTH,
+  btwAskCommandSchema,
+  btwAskFailureResponseSchema,
+  btwAskRequestSchema,
+  btwAskResponseSchema,
+  btwAskSuccessResponseSchema,
+  btwCancelCommandSchema,
+  btwClientCommandSchema,
+  btwErrorEventSchema,
+  btwResultEventSchema,
+  btwServerEventSchema,
+} from "./btw.ts";
+export type {
+  BtwAskCommand,
+  BtwAskFailureResponse,
+  BtwAskRequest,
+  BtwAskResponse,
+  BtwAskSuccessResponse,
+  BtwCancelCommand,
+  BtwClientCommand,
+  BtwErrorEvent,
+  BtwResultEvent,
+  BtwServerEvent,
+} from "./btw.ts";
+export {
   computerUseControlSchema,
   computerUseStateSchema,
   desktopSpeechSchema,

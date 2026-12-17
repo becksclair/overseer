@@ -61,9 +61,12 @@ import {
   LoaderCircle,
   Plus,
   X,
+  createBtwControlClient,
   mountActionApprovalCard,
+  mountBtwDrawer,
   mountDraftCard,
   mountReminderPauseCard,
+  parseBtwCommand,
   mountReminderCreateCard,
   mountReminderMoveCard,
   mountPausedReminders,
@@ -386,6 +389,14 @@ type ComposerAttachment = ComposerFenceFile & {
 const composerAttachments = new Map<string, ComposerAttachment>();
 /** Set when the control socket drops, even while a call keeps the old identity for recovery. */
 let controlLost = false;
+const btwClient = createBtwControlClient({
+  send: (message) => window.overseer.control.send(message),
+  sessionId: () => identity?.sessionId,
+});
+const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
+  ask: (question) => btwClient.ask(question),
+  cancel: () => btwClient.cancel(),
+});
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
@@ -1205,26 +1216,30 @@ function updateComposerAvailability() {
   const readyCount = [...composerAttachments.values()].filter(
     (item) => item.state === "ready",
   ).length;
-  const canCompose = !activeTaskId && !selectedCatalogItem()?.deletion;
+  const deleting = Boolean(selectedCatalogItem()?.deletion);
+  const canCompose = !activeTaskId && !deleting;
+  const btwQuestion = parseBtwCommand(taskInput.value);
+  const canBtw = btwQuestion !== null && !deleting;
   chatTimeline.setThinking(!!activeTaskId && !!identity && !pendingApproval && !pendingQuestion);
   chatMic.setAttribute("aria-pressed", String(running));
   chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
   chatMic.title = chatMic.getAttribute("aria-label")!;
-  sendTaskButton.hidden = !!activeTaskId;
+  sendTaskButton.hidden = !!activeTaskId && !canBtw;
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
   operatorPicker.setSession(
     sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
     !canCompose,
   );
   const hasText = taskInput.value.trim().length > 0;
-  taskInput.disabled = !canCompose;
+  // `/btw` side questions stay available while a foreground turn is running.
+  taskInput.disabled = deleting;
   commandButton.disabled = !commandScope();
-  computerUse.setSessionBlocked(Boolean(selectedCatalogItem()?.deletion));
+  computerUse.setSessionBlocked(deleting);
   chooser.current();
   lookPicker.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
-  sendTaskButton.disabled = !canCompose || !hasText || !!sendBlock;
+  sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
   else sendTaskButton.removeAttribute("title");
 }
@@ -1315,6 +1330,8 @@ function clearTimeline(message = "Start or resume a voice session.") {
   pendingQuestion = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
+  btwClient.rejectPending("Conversation changed before side question answered");
+  btwDrawer.dismiss();
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
   reminderMoveCard.show(null);
@@ -1950,6 +1967,7 @@ function receiveReminderPause(message: ReminderPauseControlMessage) {
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
+    if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
       controlLost = false;
@@ -2014,6 +2032,7 @@ window.overseer.control.onMessage((raw) => {
       const messageText = error?.message ?? "Control request failed";
       lateOutcomeClient.rejectAll(new Error(messageText));
       deliveryController.rejectPending(new Error(messageText));
+      btwClient.rejectPending(messageText);
       if (!identity) {
         rejectControlReady?.(new Error(messageText));
         return;
@@ -2043,6 +2062,8 @@ window.overseer.control.onStatus(() => {
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
+  btwClient.rejectPending("Control disconnected before side question answered");
+  btwDrawer.dismiss();
   void refreshServiceStatus();
   controlLost = true;
   if (!running) {
@@ -3118,12 +3139,28 @@ async function submitComposer(instruction: string, attachmentIds: string[]) {
   );
 }
 
+async function submitBtwQuestion(rawInstruction: string, question: string) {
+  setChatDrawer(true);
+  await ensureComposerControl();
+  btwDrawer.ask(question);
+  if (taskInput.value.trim() === rawInstruction) {
+    taskInput.value = "";
+    taskInput.dispatchEvent(new Event("input"));
+  }
+  resizeTaskInput();
+}
+
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
   // The button may be stale; never send while a shown file would be left out.
   syncComposerFence();
+  const btwQuestion = parseBtwCommand(instruction);
+  if (btwQuestion !== null) {
+    void submitBtwQuestion(instruction, btwQuestion).catch(showError);
+    return;
+  }
   const attachmentIds = composerAttachmentIds(composerAttachments.values());
   if (!instruction || !attachmentIds) return;
   void submitComposer(instruction, attachmentIds).catch(showError);

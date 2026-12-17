@@ -120,12 +120,15 @@ import {
 import { AndroidOpenAiMedia, type NativeMediaStats } from "./native-openai-media.ts";
 import { decodePcm16, pcm16Base64 } from "./gemini-media.ts";
 import {
+  createBtwControlClient,
   isPointInsideOrb,
   mountActionApprovalCard,
+  mountBtwDrawer,
   mountDraftCard,
   mountProblemReporter,
   mountPausedReminders,
   mountReminderStrip,
+  parseBtwCommand,
   readVoiceOrbBands,
   type VoiceOrbActivity,
 } from "@overseer/ui";
@@ -331,6 +334,17 @@ let catalogLoadingMore = false;
 let selectedCatalogRecord: SessionCatalogItem | undefined;
 let catalogRequestFence = createSessionCatalogRequestFence();
 const thread = new AndroidThreadConnection();
+const btwClient = createBtwControlClient({
+  send: async (message) => {
+    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    return { sent };
+  },
+  sessionId: () => thread.identity?.sessionId,
+});
+const btwDrawer = mountBtwDrawer($("#btw-drawer-root"), {
+  ask: (text) => btwClient.ask(text),
+  cancel: () => btwClient.cancel(),
+});
 let androidDeviceId: string | undefined;
 let stagedGeminiSnapshot:
   | {
@@ -996,16 +1010,18 @@ function setResult(message: string) {
 }
 $("#dismiss-result").addEventListener("click", () => setResult(""));
 function updateComposer() {
+  const instruction = taskInput.value.trim();
+  const btwQuestion = parseBtwCommand(instruction);
   taskInput.disabled =
     !enrolled ||
     voiceCall.phase === "connecting" ||
     lifecycleBusy ||
-    !!activeTaskId ||
     (!!thread.target && !thread.ready);
   const running = !!acceptedTaskId && acceptedTaskId === activeTaskId;
   const stop = stopTarget();
-  sendTaskButton.hidden = running;
-  sendTaskButton.disabled = taskInput.disabled || !taskInput.value.trim();
+  sendTaskButton.hidden = running && btwQuestion === null;
+  sendTaskButton.disabled =
+    taskInput.disabled || !instruction || (!!activeTaskId && btwQuestion === null);
   cancelButton.hidden = !stop;
   cancelButton.disabled = !stop || !thread.ready || stoppingTaskId === stop;
   chatTimeline.setThinking(running && thread.ready && !pendingQuestion && !pendingApproval);
@@ -1079,6 +1095,8 @@ function clearChat(keepComposer = false) {
   chatTimeline.clear();
   actionApprovalCard.show(null);
   draftCard.show(null);
+  btwClient.rejectPending("Conversation changed before side question answered");
+  btwDrawer.dismiss();
 }
 
 const chatDrawerController = mountChatDrawer(
@@ -1763,6 +1781,7 @@ async function onControlMessage(raw: string) {
     screenShare.receive(message);
     return;
   }
+  if (btwClient.handleMessage(message)) return;
   if (analysisModeControl.handleResult(message)) return;
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
     geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
@@ -3513,6 +3532,18 @@ taskForm.addEventListener("submit", (event) => {
 async function submitTypedTask() {
   const instruction = taskInput.value.trim();
   if (taskInput.disabled || !instruction) return;
+  const btwQuestion = parseBtwCommand(instruction);
+  if (btwQuestion !== null) {
+    chatDrawerController.open();
+    if (!thread.target) await openThread();
+    if (!thread.ready) throw new Error("Control session is not ready");
+    btwDrawer.ask(btwQuestion);
+    if (taskInput.value.trim() === instruction) {
+      taskInput.value = "";
+      updateComposer();
+    }
+    return;
+  }
   if (!thread.target) await openThread();
   if (!thread.ready || activeTaskId) return;
   const taskId = crypto.randomUUID();
@@ -3663,6 +3694,8 @@ void Native.addListener("controlStatus", (event) => {
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   analysisModeControl.rejectPending("Control disconnected before analysis mode updated");
+  btwClient.rejectPending("Control disconnected before side question answered");
+  btwDrawer.dismiss();
   thread.disconnect(message);
   if (event.terminal) {
     thread.forget();

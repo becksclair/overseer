@@ -804,6 +804,16 @@ async function startDaemon(
       affectTrace,
       spatialTrace,
     },
+    btwMode: {
+      brain: brain.manager,
+      model: brain.foreground
+        ? {
+            instanceId: brain.foreground.provider,
+            model: brain.foreground.model,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          }
+        : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+    },
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),

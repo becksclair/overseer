@@ -21,6 +21,7 @@ import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
+import { BtwCoordinator, type BtwBrainFactory, type BtwContextSnapshot } from "./btw-mode.ts";
 import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -357,6 +358,12 @@ export type OperatorRuntimeOptions = Omit<
     flightRecorder?: SessionFlightRecorder;
     affectTrace?: AffectTraceRing;
     spatialTrace?: SpatialTraceRing;
+  };
+  /** Ephemeral `/btw` side questions run on their own toolless, non-persisted Brain threads. */
+  btwMode?: {
+    brain: BtwBrainFactory;
+    model: OperatorModelSelection;
+    timeoutMs?: number;
   };
   desktop?: {
     installed: () => boolean;
@@ -1174,6 +1181,33 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const analysisCoordinator = options.analysisMode
     ? new AnalysisModeCoordinator(options.analysisMode.brain)
     : undefined;
+  const btwConfig = options.btwMode;
+  const btwCoordinator = btwConfig
+    ? new BtwCoordinator(btwConfig.brain, {
+        model: btwConfig.model,
+        ...(btwConfig.timeoutMs !== undefined ? { timeoutMs: btwConfig.timeoutMs } : {}),
+      })
+    : undefined;
+  const btwContextSnapshot = (sessionId: string): BtwContextSnapshot => {
+    try {
+      return ledger
+        .replay(sessionId, 0)
+        .events.filter(
+          (
+            event,
+          ): event is Extract<EventEnvelope, { type: "UserTurnFinal" | "AssistantTurnFinal" }> =>
+            (event.type === "UserTurnFinal" || event.type === "AssistantTurnFinal") &&
+            event.ingestionPolicy !== "exclude",
+        )
+        .slice(-12)
+        .map((event) => ({
+          role: event.type === "UserTurnFinal" ? ("user" as const) : ("assistant" as const),
+          text: event.payload.text,
+        }));
+    } catch {
+      return [];
+    }
+  };
   type OpenAiConnection = {
     callDevice?: CallDevice;
     connectionEpoch: number;
@@ -1579,6 +1613,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     // An offer belongs to the conversation Reset left behind.
     if (connection) endOffer(connection);
     bookmarks.clear(sessionId);
+    btwCoordinator?.cancelSession(sessionId);
   };
 
   function startEventLoop(
@@ -3787,6 +3822,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       prepareSession,
       afterReset,
+      ...(btwCoordinator && btwConfig
+        ? {
+            btw: {
+              ask: (request: { sessionId: string; question: string; requestId: string }) =>
+                btwCoordinator.ask({
+                  ...request,
+                  model: btwConfig.model,
+                  getContextSnapshot: () => btwContextSnapshot(request.sessionId),
+                }),
+              cancel: (request: { sessionId: string; requestId?: string }) => ({
+                cancelled: btwCoordinator.cancel(request.sessionId, request.requestId),
+              }),
+            },
+          }
+        : {}),
       executeDeletion,
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
@@ -6351,6 +6401,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       closing = true;
       unsubscribePlugins?.();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
+      await btwCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
       options.analysisMode?.affectTrace?.clearAll();
       options.analysisMode?.spatialTrace?.clearAll();

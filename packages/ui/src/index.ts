@@ -72,3 +72,18 @@ export {
   type OnePasswordPanelApi,
   type OnePasswordPanelProps,
 } from "./onepassword-panel.tsx";
+export {
+  BtwDrawer,
+  mountBtwDrawer,
+  parseBtwCommand,
+  type BtwDrawerActions,
+  type BtwDrawerController,
+  type BtwDrawerExchange,
+  type BtwDrawerProps,
+} from "./btw-drawer.tsx";
+export {
+  createBtwControlClient,
+  type BtwAskOutcome,
+  type BtwControlClient,
+  type BtwControlTransport,
+} from "./btw-client.ts";

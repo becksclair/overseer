@@ -61,6 +61,13 @@ import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
+import {
+  BTW_HTTP_BODY_MAX_BYTES,
+  handleBtwHttpRequest,
+  handleBtwWsMessage,
+  isBtwWsMessage,
+  type BtwEndpoint,
+} from "./btw-routes.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -355,6 +362,8 @@ export type ControlServiceOptions = {
     active: boolean;
     forget?: boolean;
   }) => { active: boolean } | Promise<{ active: boolean }>;
+  /** Ephemeral `/btw` side questions: never persisted to the main session transcript. */
+  btw?: BtwEndpoint;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
@@ -2892,6 +2901,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request");
         }
       }
+      const btwMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/btw$/);
+      if (btwMatch && request.method === "POST") {
+        if (!options.btw)
+          return errorResponse("unavailable", "Side questions are unavailable", 503);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(btwMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID");
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
+        if (authenticated.kind === "device")
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        try {
+          bunServer.timeout(request, 0);
+          const body = await readBoundedRequestBody(request, BTW_HTTP_BODY_MAX_BYTES);
+          return await handleBtwHttpRequest({ btw: options.btw, sessionId, body });
+        } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", "Side question request is too large", 413);
+          return requestFailure(error, "invalid_request");
+        }
+      }
       const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);
       if (sessionSettingsMatch) {
         let sessionId: string;
@@ -3434,6 +3470,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 reason: error instanceof Error ? error.message : "Analysis mode request failed",
               });
             }
+            return;
+          }
+          if (isBtwWsMessage(value)) {
+            await handleBtwWsMessage({
+              btw: options.btw,
+              value,
+              sessionId: data.sessionId,
+              authorize: (sessionId) => {
+                if (!data.epoch) throw new Error("Control session is incomplete");
+                if (data.principal.kind === "device")
+                  ledger.assertSessionAuthorized(sessionId, data.principal.deviceId);
+                const current = ledger.currentSessionConnection(sessionId);
+                if (!current || current.connectionEpoch !== data.epoch)
+                  throw new Error("Control session is stale");
+              },
+              send: (event) => {
+                if (closed || !clients.has(socket)) return false;
+                try {
+                  socket.send(JSON.stringify(event));
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            });
             return;
           }
           if (
