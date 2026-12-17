@@ -557,7 +557,23 @@ export interface MediaPipeFaceLandmarkerOptions {
   moduleLoader?: () => Promise<unknown>;
 }
 
-const DEFAULT_MEDIAPIPE_WASM_PATH = "overseer-asset://mediapipe";
+const DEFAULT_MEDIAPIPE_WASM_PATH = "overseer-mediapipe://wasm";
+
+/**
+ * Serializes `FaceLandmarker.createFromOptions` calls because `@mediapipe/tasks-vision`
+ * communicates through global `self.ModuleFactory` / `self.Module` during script load and clears
+ * them on completion; overlapping calls from rapid camera toggles would race and fail.
+ */
+let landmarkerInitQueue: Promise<void> = Promise.resolve();
+
+function serializeLandmarkerInit<T>(work: () => Promise<T>): Promise<T> {
+  const next = landmarkerInitQueue.then(work, work);
+  landmarkerInitQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 function unwrapModule<T>(module: unknown): T {
   if (module && typeof module === "object" && "default" in module) {
@@ -569,7 +585,7 @@ function unwrapModule<T>(module: unknown): T {
 
 /**
  * Runtime factory for MediaPipe Face Landmarker in VIDEO mode. Uses bundled `@mediapipe/tasks-vision`
- * and local `overseer-asset://mediapipe` WASM files (zero remote CDN fetch), falling back from GPU
+ * and local `overseer-mediapipe://wasm` assets (zero remote CDN fetch), falling back from GPU
  * to CPU delegate automatically when `delegate` is not explicitly pinned.
  */
 export async function loadMediaPipeFaceLandmarker(
@@ -614,19 +630,16 @@ export async function loadMediaPipeFaceLandmarker(
     return createOptions;
   };
 
-  let landmarker: MediaPipeFaceLandmarkerInstance;
-  if (options.delegate) {
-    landmarker = await tasks.FaceLandmarker.createFromOptions(
-      vision,
-      buildCreateOptions(options.delegate),
-    );
-  } else {
-    try {
-      landmarker = await tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("GPU"));
-    } catch {
-      landmarker = await tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("CPU"));
+  const landmarker = await serializeLandmarkerInit(async () => {
+    if (options.delegate) {
+      return tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions(options.delegate));
     }
-  }
+    try {
+      return await tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("GPU"));
+    } catch {
+      return tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("CPU"));
+    }
+  });
   return {
     detectForVideo(source, timestampMs) {
       const result = landmarker.detectForVideo(source, timestampMs);

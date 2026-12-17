@@ -462,10 +462,10 @@ describe("loadMediaPipeFaceLandmarker", () => {
     await expect(loadMediaPipeFaceLandmarker({})).rejects.toThrow("modelAssetPath");
   });
 
-  test("defaults wasmLoaderPath to local overseer-asset://mediapipe and falls back from GPU to CPU", async () => {
+  test("defaults wasmLoaderPath to local overseer-mediapipe://wasm and falls back from GPU to CPU without losing detached buffer", async () => {
     let wasmPath: string | undefined;
     const delegates: string[] = [];
-    const bufferLengths: number[] = [];
+    const seenBytes: number[][] = [];
     const fakeModule = {
       FilesetResolver: {
         async forVisionTasks(path?: string) {
@@ -477,8 +477,12 @@ describe("loadMediaPipeFaceLandmarker", () => {
         async createFromOptions(_vision: unknown, options: Record<string, unknown>) {
           const base = options.baseOptions as { delegate: string; modelAssetBuffer?: Uint8Array };
           delegates.push(base.delegate);
-          bufferLengths.push(base.modelAssetBuffer?.byteLength ?? 0);
-          if (base.delegate === "GPU") {
+          seenBytes.push([...(base.modelAssetBuffer ?? [])]);
+          if (base.delegate === "GPU" && base.modelAssetBuffer) {
+            // Simulate MediaPipe transferring/detaching the attempt's ArrayBuffer before failing.
+            structuredClone(base.modelAssetBuffer, {
+              transfer: [base.modelAssetBuffer.buffer],
+            });
             throw new Error("WebGL unavailable");
           }
           return {
@@ -490,14 +494,59 @@ describe("loadMediaPipeFaceLandmarker", () => {
       },
     };
 
+    const callerBytes = Uint8Array.of(1, 2, 3, 4);
     const backend = await loadMediaPipeFaceLandmarker({
-      modelAssetBuffer: Uint8Array.of(1, 2, 3, 4),
+      modelAssetBuffer: callerBytes,
       moduleLoader: async () => fakeModule,
     });
 
-    expect(wasmPath).toBe("overseer-asset://mediapipe");
+    expect(wasmPath).toBe("overseer-mediapipe://wasm");
     expect(delegates).toEqual(["GPU", "CPU"]);
-    expect(bufferLengths).toEqual([4, 4]);
+    expect(seenBytes).toEqual([
+      [1, 2, 3, 4],
+      [1, 2, 3, 4],
+    ]);
+    expect([...callerBytes]).toEqual([1, 2, 3, 4]);
     expect(backend.detectForVideo({}, 0).faceLandmarks).toEqual([]);
+  });
+
+  test("serializes concurrent createFromOptions calls to prevent global ModuleFactory races", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fakeModule = {
+      FilesetResolver: {
+        async forVisionTasks() {
+          return { fileset: true };
+        },
+      },
+      FaceLandmarker: {
+        async createFromOptions() {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await Bun.sleep(15);
+          inFlight -= 1;
+          return {
+            detectForVideo() {
+              return { faceLandmarks: [] };
+            },
+          };
+        },
+      },
+    };
+
+    await Promise.all([
+      loadMediaPipeFaceLandmarker({
+        modelAssetPath: "/a.task",
+        delegate: "CPU",
+        moduleLoader: async () => fakeModule,
+      }),
+      loadMediaPipeFaceLandmarker({
+        modelAssetPath: "/b.task",
+        delegate: "CPU",
+        moduleLoader: async () => fakeModule,
+      }),
+    ]);
+
+    expect(maxInFlight).toBe(1);
   });
 });

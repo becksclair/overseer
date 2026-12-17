@@ -15,6 +15,7 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
 import { version as appVersion } from "../../../package.json";
 import { createGithubPreviewLookup } from "./github-preview.ts";
 import { readLearningStatus } from "./learning-status.ts";
@@ -184,12 +185,12 @@ const launchOpenAiKey = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 
 protocol.registerSchemesAsPrivileged([
+  { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
   {
-    scheme: "overseer-asset",
+    scheme: "overseer-mediapipe",
     privileges: {
       standard: true,
       secure: true,
-      stream: true,
       supportFetchAPI: true,
       corsEnabled: true,
     },
@@ -2214,10 +2215,15 @@ if (!primaryInstance) {
     }
     const appPath = app.getAppPath();
     const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
-    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id, [
-      path.join(sourceRoot, "dist", "mediapipe-wasm"),
-      path.join(sourceRoot, "node_modules", "@mediapipe", "tasks-vision", "wasm"),
-    ]);
+    const mediapipeWasmDirs = resolveMediapipeWasmDirs({
+      sourceRoot,
+      isPackaged: app.isPackaged,
+      isDevRenderer: Boolean(developmentRendererPage("renderer.html")),
+    });
+    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+    protocol.handle("overseer-mediapipe", (request) =>
+      handleMediapipeAssetRequest(request, mediapipeWasmDirs),
+    );
     createWindow();
   });
 }
