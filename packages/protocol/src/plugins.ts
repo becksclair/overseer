@@ -21,6 +21,7 @@ export const pluginServerSummarySchema = z.strictObject({
   oauthStatus: pluginOAuthStatusSchema,
   cachedToolCount: z.number().int().min(0),
   cachedTools: z.array(z.string().min(1).max(160)).max(256).optional(),
+  secretReferences: z.array(z.string().min(5).max(512)).max(32).optional(),
   lastError: z.string().min(1).max(400).optional(),
 });
 export type PluginServerSummary = z.infer<typeof pluginServerSummarySchema>;

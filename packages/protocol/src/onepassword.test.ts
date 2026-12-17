@@ -18,6 +18,9 @@ test("onePasswordSettingsSnapshotSchema validates token-free status snapshot and
     desktopAccountName: "Personal Account",
     allowedServiceAccountVaults: ["Agents"],
     allowedDesktopVaults: ["Personal", "Private"],
+    allowedPluginSecretRefs: {
+      "my-plugin/api": ["op://Agents/MyService/api_key"],
+    },
   };
   expect(onePasswordSettingsSnapshotSchema.parse(valid)).toEqual(valid);
 
@@ -39,6 +42,9 @@ test("onePasswordSettingsUpdateSchema validates updates and rejects conflicting 
       desktopAccountName: null,
       allowedServiceAccountVaults: ["Agents"],
       allowedDesktopVaults: ["Personal"],
+      allowedPluginSecretRefs: {
+        "my-plugin/api": ["op://Agents/MyService/api_key"],
+      },
     }),
   ).toMatchObject({ enabled: true, desktopAccountName: null });
 

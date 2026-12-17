@@ -43,6 +43,30 @@ export const onePasswordDesktopAccountSchema = z
     "Desktop account name cannot contain control characters.",
   );
 
+export const onePasswordPluginServerKeySchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(160)
+  .regex(
+    /^[a-z0-9]+(?:[.-][a-z0-9]+)*\/[A-Za-z0-9._-]+$/u,
+    "Plugin server key must use <plugin>/<server>.",
+  );
+
+export const onePasswordSecretRefSchema = z
+  .string()
+  .trim()
+  .min(5)
+  .max(512)
+  .refine(
+    (value) => value.startsWith("op://") && !/[\r\n\0]/u.test(value),
+    "Secret reference must start with op:// and contain no control characters.",
+  );
+
+export const onePasswordPluginSecretRefsSchema = z
+  .record(onePasswordPluginServerKeySchema, z.array(onePasswordSecretRefSchema).max(32))
+  .refine((value) => Object.keys(value).length <= 64, "Too many plugin server bindings.");
+
 /**
  * Non-secret 1Password status & settings snapshot returned by `GET` and `PUT /v1/settings/onepassword`.
  * Never contains the raw Service Account token.
@@ -59,6 +83,7 @@ export const onePasswordSettingsSnapshotSchema = z
     desktopAccountName: onePasswordDesktopAccountSchema.nullable(),
     allowedServiceAccountVaults: z.array(onePasswordVaultNameSchema).max(64),
     allowedDesktopVaults: z.array(onePasswordVaultNameSchema).max(64),
+    allowedPluginSecretRefs: onePasswordPluginSecretRefsSchema,
   })
   .strict();
 export type OnePasswordSettingsSnapshot = z.infer<typeof onePasswordSettingsSnapshotSchema>;
@@ -82,6 +107,7 @@ export const onePasswordSettingsUpdateSchema = z
     desktopAccountName: onePasswordDesktopAccountSchema.nullable().optional(),
     allowedServiceAccountVaults: z.array(onePasswordVaultNameSchema).max(64).optional(),
     allowedDesktopVaults: z.array(onePasswordVaultNameSchema).max(64).optional(),
+    allowedPluginSecretRefs: onePasswordPluginSecretRefsSchema.optional(),
   })
   .strict()
   .superRefine((value, context) => {

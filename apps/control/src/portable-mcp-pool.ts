@@ -9,7 +9,6 @@ import { z } from "zod";
 import { protectText } from "./diagnostic-note.ts";
 import {
   containsOnePasswordReference,
-  extractOnePasswordReferences,
   OnePasswordError,
   type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
@@ -234,7 +233,7 @@ export type PortableMcpPoolOptions = {
   defaultCallTimeoutMs?: number;
   fetchFn?: typeof fetch;
   /** Optional Service-Account-only 1Password secret resolver for non-OAuth `op://` headers/env. */
-  secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginSecretReference">;
+  secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   /** Optional additional scrubber callback registered whenever a plugin secret is resolved. */
   protectSecret?: (secret: string) => void;
 };
@@ -272,7 +271,7 @@ export class PortableMcpPool {
   readonly #idleTtlMs: number;
   readonly #defaultCallTimeoutMs: number;
   readonly #fetchFn?: typeof fetch;
-  readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginSecretReference">;
+  readonly #secretPlane?: Pick<OnePasswordSecretPlane, "resolvePluginString">;
   readonly #protectSecret?: (secret: string) => void;
   readonly #connections = new Map<string, PooledConnection>();
   readonly #connecting = new Map<string, InFlightConnect>();
@@ -619,7 +618,7 @@ export class PortableMcpPool {
           this.#grants.invalidate(id, initialGrant);
           throw new PortableMcpError("The MCP transport changed. Enable the server again.");
         }
-        const resolvedEnv = await this.#resolveSecretsInRecord(target.env, "env");
+        const resolvedEnv = await this.#resolveSecretsInRecord(id, target.env, "env");
         transport = new StdioClientTransport({
           command: staged.command,
           args: target.args,
@@ -636,7 +635,7 @@ export class PortableMcpPool {
           );
         }
         const resolvedHeaders = headersHaveOpRefs
-          ? await this.#resolveSecretsInRecord(target.headers, "headers")
+          ? await this.#resolveSecretsInRecord(id, target.headers, "headers")
           : target.headers;
         const useOAuth =
           Boolean(target.oauth) || (!hasAuthorizationHeader(target.headers) && !headersHaveOpRefs);
@@ -729,6 +728,7 @@ export class PortableMcpPool {
   }
 
   async #resolveSecretsInRecord(
+    id: PortableMcpServerId,
     record: Record<string, string>,
     kind: "headers" | "env",
   ): Promise<Record<string, string>> {
@@ -745,17 +745,14 @@ export class PortableMcpPool {
         resolved[key] = rawValue;
         continue;
       }
-      const matches = extractOnePasswordReferences(rawValue);
-      let cursor = 0;
-      let substituted = "";
-      for (const match of matches) {
-        const secret = await this.#secretPlane.resolvePluginSecretReference(match.raw);
-        protectText(secret);
-        this.#protectSecret?.(secret);
-        substituted += rawValue.slice(cursor, match.start) + secret;
-        cursor = match.end;
-      }
-      substituted += rawValue.slice(cursor);
+      const { value: substituted } = await this.#secretPlane.resolvePluginString(
+        rawValue,
+        id,
+        (secret) => {
+          protectText(secret);
+          this.#protectSecret?.(secret);
+        },
+      );
       if (kind === "headers") {
         try {
           validateHeaderValue(key, substituted);

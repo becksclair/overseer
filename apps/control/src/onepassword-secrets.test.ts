@@ -251,23 +251,59 @@ test("Dual-auth routing: Path 1 plugin injection uses Service Account ONLY, Path
       desktopAccountName: "my.1password.com",
       allowedServiceAccountVaults: ["Agents"],
       allowedDesktopVaults: ["Personal"],
+      allowedPluginSecretRefs: {
+        "github-plugin/api": ["op://Agents/GitHub Bot/token"],
+      },
     });
 
-    // Path 1: Plugin op:// injection resolves SA-allowlisted vault cleanly.
-    const header = await darwinPlane.resolvePluginString("Bearer op://Agents/GitHub Bot/token");
+    // Path 1: Plugin op:// injection resolves SA-allowlisted & plugin-authorized ref cleanly.
+    const header = await darwinPlane.resolvePluginString("Bearer op://Agents/GitHub Bot/token", {
+      plugin: "github-plugin",
+      server: "api",
+    });
     expect(header).toEqual({ value: "Bearer ghs_agents_secret_9876543210", resolvedCount: 1 });
     expect(authSeen).toEqual(["sa"]);
 
+    // Path 1: Another plugin server cannot reuse a secret not bound to it.
+    await expect(
+      darwinPlane.resolvePluginSecretReference("op://Agents/GitHub Bot/token", {
+        plugin: "other-plugin",
+        server: "api",
+      }),
+    ).rejects.toMatchObject({ code: "vault_denied" });
+
     // Path 1: Plugin injection MUST reject Desktop-only vaults (never triggers Touch ID for plugins).
     await expect(
-      darwinPlane.resolvePluginSecretReference("op://Personal/Home Router/password"),
+      darwinPlane.resolvePluginSecretReference("op://Personal/Home Router/password", {
+        plugin: "github-plugin",
+        server: "api",
+      }),
     ).rejects.toMatchObject({ code: "vault_denied" });
     expect(authSeen).toEqual(["sa"]);
 
     // Path 1: Unlisted vaults fail closed.
     await expect(
-      darwinPlane.resolvePluginSecretReference("op://Unlisted/Item/secret"),
+      darwinPlane.resolvePluginSecretReference("op://Unlisted/Item/secret", {
+        plugin: "github-plugin",
+        server: "api",
+      }),
     ).rejects.toMatchObject({ code: "vault_denied" });
+
+    // Path 1: Non-op URL schemes ending in "op://" must not be misdetected as 1Password refs.
+    expect(
+      await darwinPlane.resolvePluginString("desktop://host/item/field shop://a/b/c", {
+        plugin: "github-plugin",
+        server: "api",
+      }),
+    ).toEqual({ value: "desktop://host/item/field shop://a/b/c", resolvedCount: 0 });
+
+    // S6: Token path writes/clears outside state dir or ~/.overseer or not ending in *.token fail closed.
+    await expect(
+      darwinPlane.updateSettings({
+        serviceAccountTokenPath: "~/.ssh/id_ed25519",
+        clearServiceAccountToken: true,
+      }),
+    ).rejects.toMatchObject({ code: "config_invalid" });
 
     // Path 2: Foreground tools route Personal to DesktopAuth and Agents to SA.
     const listed = await darwinPlane.listAllowlistedItems();

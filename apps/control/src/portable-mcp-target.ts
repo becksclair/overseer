@@ -30,12 +30,6 @@ export type PortableMcpTarget =
 
 export class PortableMcpError extends Error {}
 
-export function targetContainsOnePasswordReferences(target: PortableMcpTarget): boolean {
-  const values =
-    target.type === "stdio" ? Object.values(target.env) : Object.values(target.headers);
-  return values.some(containsOnePasswordReference);
-}
-
 export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value !== null && typeof value === "object") {

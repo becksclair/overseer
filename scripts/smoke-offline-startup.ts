@@ -201,8 +201,68 @@ export async function publishedToken(path: string): Promise<string> {
  * connection. The temporary directory is removed whether or not the check passes.
  */
 export async function smoke(mode: string, command: string[]): Promise<void> {
+  await checkOnePasswordWasm(mode, command);
   await startAndResume(mode, command, false);
   await startAndResume(`${mode} (Brain)`, command, true);
+}
+
+async function checkOnePasswordWasm(mode: string, command: string[]): Promise<void> {
+  const home = await mkdtemp(join(tmpdir(), "overseerd-op-wasm-"));
+  let trap: ReturnType<typeof connectionTrap> | undefined;
+  try {
+    const temporary = join(home, "tmp");
+    await mkdir(temporary);
+    trap = connectionTrap();
+    const child = Bun.spawn([...command, "onepassword", "check-wasm"], {
+      cwd: home,
+      env: {
+        PATH: "/usr/bin:/bin",
+        HOME: home,
+        TMPDIR: temporary,
+        HTTP_PROXY: trap.url,
+        HTTPS_PROXY: trap.url,
+        http_proxy: trap.url,
+        https_proxy: trap.url,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await within(
+      15_000,
+      `${mode} 1Password WASM check`,
+      Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]),
+    );
+    if (exitCode !== 0) {
+      throw new Error(`onepassword check-wasm exited with ${exitCode}: ${stderr.trim()}`);
+    }
+    const result = JSON.parse(stdout.trim()) as {
+      ok?: boolean;
+      hasDesktopAuth?: boolean;
+      info?: { compiled?: boolean; loadedFromPath?: string | null };
+    };
+    if (!result.ok || !result.hasDesktopAuth) {
+      throw new Error(`unexpected onepassword check-wasm output: ${stdout.trim()}`);
+    }
+    if (mode !== "source" && !result.info?.loadedFromPath?.startsWith("/$bunfs/")) {
+      throw new Error(`compiled helper did not load embedded core_bg.wasm: ${stdout.trim()}`);
+    }
+    if (trap.attempts > 0) {
+      throw new Error(
+        `${trap.attempts} outbound connections attempted during 1Password WASM check`,
+      );
+    }
+    console.log(
+      `${mode}: 1Password WASM core verified offline (${result.info?.loadedFromPath ?? "source"})`,
+    );
+  } finally {
+    trap?.stop();
+    await rm(home, { recursive: true, force: true });
+  }
 }
 
 async function startAndResume(mode: string, command: string[], checkBrain: boolean) {

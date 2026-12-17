@@ -2094,7 +2094,7 @@ ipcMain.handle("plugins-open-auth-url", (event, value) => {
   return shell.openExternal(value);
 });
 
-const ONEPASSWORD_TEST_TIMEOUT_MS = 30_000;
+const ONEPASSWORD_TEST_TIMEOUT_MS = 90_000;
 ipcMain.handle("onepassword-get", () => controlHttpRequest("/v1/settings/onepassword"));
 ipcMain.handle("onepassword-put", (_event, body) =>
   controlHttpRequest("/v1/settings/onepassword", {

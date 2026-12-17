@@ -20,6 +20,10 @@ import {
 } from "@overseer/protocol";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
+  containsOnePasswordReference,
+  extractOnePasswordReferences,
+} from "./onepassword-secrets.ts";
+import {
   fetchMarketplaceCatalog,
   installFromMarketplace,
   installFullPluginPackage,
@@ -275,6 +279,26 @@ export class PluginManager {
           .slice(0, 256)
           .map((t) => t.name.slice(0, 160))
           .filter(Boolean);
+        const declaredSecretRefs: string[] = [];
+        const rawSecretRecord =
+          server.declaration.type === "streamable-http"
+            ? server.declaration.headers
+            : server.declaration.env;
+        if (rawSecretRecord) {
+          const seenRefs = new Set<string>();
+          for (const rawValue of Object.values(rawSecretRecord)) {
+            if (!containsOnePasswordReference(rawValue)) continue;
+            try {
+              for (const match of extractOnePasswordReferences(rawValue)) {
+                if (seenRefs.has(match.raw) || declaredSecretRefs.length >= 32) continue;
+                seenRefs.add(match.raw);
+                declaredSecretRefs.push(match.raw.slice(0, 512));
+              }
+            } catch {
+              // Malformed op:// declarations are rejected during target resolution.
+            }
+          }
+        }
         mcpServers.push({
           name: server.name.slice(0, 120),
           type: server.declaration.type,
@@ -286,6 +310,7 @@ export class PluginManager {
           ...(cachedToolNames && cachedToolNames.length > 0
             ? { cachedTools: cachedToolNames }
             : {}),
+          ...(declaredSecretRefs.length > 0 ? { secretReferences: declaredSecretRefs } : {}),
           ...(lastError ? { lastError } : {}),
         });
       }

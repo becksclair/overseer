@@ -14,6 +14,7 @@ const noopApi: OnePasswordPanelApi = {
     desktopAccountName: null,
     allowedServiceAccountVaults: [],
     allowedDesktopVaults: [],
+    allowedPluginSecretRefs: {},
   }),
   update: async () => ({
     enabled: true,
@@ -26,6 +27,9 @@ const noopApi: OnePasswordPanelApi = {
     desktopAccountName: "my.1password.com",
     allowedServiceAccountVaults: ["Agents"],
     allowedDesktopVaults: ["Personal"],
+    allowedPluginSecretRefs: {
+      "my-plugin/api": ["op://Agents/MyService/api_key"],
+    },
   }),
   testConnection: async () => ({
     ok: true,
@@ -63,6 +67,7 @@ test("OnePasswordPanel renders accessible structure, password-masked token field
   expect(html).toContain("Test Connection");
   expect(html).toContain("Save settings");
   expect(html).toContain("Allowed Service Account vaults");
+  expect(html).toContain("Allowed plugin op:// bindings");
   expect(html).toContain("Allowed Desktop / Personal vaults");
 
   const css = await Bun.file(new URL("./onepassword-panel.css", import.meta.url)).text();

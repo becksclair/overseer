@@ -22,7 +22,7 @@ import {
 } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import projectPackage from "../../../package.json";
 import { note, protectText } from "./diagnostic-note.ts";
@@ -113,6 +113,7 @@ type PersistedOnePasswordConfig = {
   desktopAccountName: string | null;
   allowedServiceAccountVaults: string[];
   allowedDesktopVaults: string[];
+  allowedPluginSecretRefs: Record<string, string[]>;
 };
 
 const persistedConfigSchema = z
@@ -122,6 +123,9 @@ const persistedConfigSchema = z
     desktopAccountName: z.string().trim().min(1).max(128).nullable(),
     allowedServiceAccountVaults: z.array(z.string().trim().min(1).max(128)).max(64),
     allowedDesktopVaults: z.array(z.string().trim().min(1).max(128)).max(64),
+    allowedPluginSecretRefs: z
+      .record(z.string().trim().min(3).max(160), z.array(z.string().trim().min(5).max(512)).max(32))
+      .default({}),
   })
   .strict();
 
@@ -260,9 +264,37 @@ export function parseOnePasswordReference(reference: string): ParsedOnePasswordR
   };
 }
 
+function dedupePluginSecretRefs(
+  raw: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [serverKey, refs] of Object.entries(raw)) {
+    const trimmedKey = serverKey.trim();
+    if (!trimmedKey) continue;
+    const seen = new Set<string>();
+    const normalizedRefs: string[] = [];
+    for (const ref of refs) {
+      const parsed = parseOnePasswordReference(ref);
+      if (seen.has(parsed.raw)) continue;
+      seen.add(parsed.raw);
+      normalizedRefs.push(parsed.raw);
+    }
+    if (normalizedRefs.length > 0) out[trimmedKey] = normalizedRefs;
+  }
+  return out;
+}
+
+function isWithinDirectory(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+const OP_PREFIX_BOUNDARY = /(?<![A-Za-z0-9+.-])op:\/\//iu;
+const OP_REFERENCE_GLOBAL = /(?<![A-Za-z0-9+.-])op:\/\/[^\s"'`]*/giu;
+
 /** Fast check for any `op://` marker in a header or environment value. */
 export function containsOnePasswordReference(value: string): boolean {
-  return /op:\/\//iu.test(value);
+  return OP_PREFIX_BOUNDARY.test(value);
 }
 
 export type MatchedOnePasswordReference = {
@@ -277,9 +309,9 @@ export type MatchedOnePasswordReference = {
  * Fails closed if an `op://` prefix is present with invalid syntax.
  */
 export function extractOnePasswordReferences(value: string): MatchedOnePasswordReference[] {
-  const firstIdx = value.search(/op:\/\//iu);
+  const firstIdx = value.search(OP_PREFIX_BOUNDARY);
   if (firstIdx < 0) return [];
-  const hasSecond = /op:\/\//iu.test(value.slice(firstIdx + 5));
+  const hasSecond = OP_PREFIX_BOUNDARY.test(value.slice(firstIdx + 5));
   if (!hasSecond && (firstIdx === 0 || /^[A-Za-z0-9._-]+\s+$/u.test(value.slice(0, firstIdx)))) {
     const raw = value.slice(firstIdx).trimEnd();
     return [
@@ -288,8 +320,7 @@ export function extractOnePasswordReferences(value: string): MatchedOnePasswordR
   }
 
   const matches: MatchedOnePasswordReference[] = [];
-  const pattern = /op:\/\/[^\s"'`]*/giu;
-  for (const match of value.matchAll(pattern)) {
+  for (const match of value.matchAll(OP_REFERENCE_GLOBAL)) {
     const raw = match[0];
     const start = match.index ?? 0;
     const parsed = parseOnePasswordReference(raw);
@@ -590,7 +621,27 @@ export class OnePasswordSecretPlane {
       desktopAccountName: null,
       allowedServiceAccountVaults: [],
       allowedDesktopVaults: [],
+      allowedPluginSecretRefs: {},
     };
+  }
+
+  #assertAllowedTokenPath(rawPath: string): string {
+    const resolved = expandUserPath(rawPath);
+    const allowedRoots = [
+      dirname(this.#configPath),
+      dirname(this.#defaultTokenPath),
+      join(homedir(), ".overseer"),
+    ];
+    const inAllowedRoot = allowedRoots.some((root) => isWithinDirectory(root, resolved));
+    const fileName = basename(resolved);
+    if (!inAllowedRoot || !fileName.endsWith(".token") || fileName === ".token") {
+      throw new OnePasswordError(
+        "config_invalid",
+        "Service Account token path must be a *.token file inside the Overseer state directory or ~/.overseer.",
+        400,
+      );
+    }
+    return resolved;
   }
 
   /** Load non-secret persisted settings from the `0600` JSON config file. Never stores tokens. */
@@ -622,6 +673,7 @@ export class OnePasswordSecretPlane {
         ...parsed.data,
         allowedServiceAccountVaults: dedupeVaults(parsed.data.allowedServiceAccountVaults),
         allowedDesktopVaults: dedupeVaults(parsed.data.allowedDesktopVaults),
+        allowedPluginSecretRefs: dedupePluginSecretRefs(parsed.data.allowedPluginSecretRefs),
       };
       return structuredClone(this.#cachedConfig);
     } catch (error) {
@@ -642,6 +694,7 @@ export class OnePasswordSecretPlane {
       desktopAccountName: config.desktopAccountName?.trim() || null,
       allowedServiceAccountVaults: dedupeVaults(config.allowedServiceAccountVaults),
       allowedDesktopVaults: dedupeVaults(config.allowedDesktopVaults),
+      allowedPluginSecretRefs: dedupePluginSecretRefs(config.allowedPluginSecretRefs),
     };
     // Ensure configPath resolves cleanly and never includes token secrets.
     persistedConfigSchema.parse(normalized);
@@ -663,7 +716,7 @@ export class OnePasswordSecretPlane {
       );
     }
     const config = await this.loadConfig();
-    const resolved = expandUserPath(tokenPath ?? config.serviceAccountTokenPath);
+    const resolved = this.#assertAllowedTokenPath(tokenPath ?? config.serviceAccountTokenPath);
     this.#protectSecret(trimmed);
     await writeFileAtomic0600(resolved, `${trimmed}\n`, this.#platform);
     this.#serviceAccountClient = undefined;
@@ -673,7 +726,7 @@ export class OnePasswordSecretPlane {
   /** Remove the Service Account token file if present (never follows symlinks). */
   async clearServiceAccountToken(tokenPath?: string): Promise<void> {
     const config = await this.loadConfig();
-    const resolved = expandUserPath(tokenPath ?? config.serviceAccountTokenPath);
+    const resolved = this.#assertAllowedTokenPath(tokenPath ?? config.serviceAccountTokenPath);
     try {
       const stats = await lstat(resolved);
       if (!stats.isFile() || stats.isSymbolicLink()) {
@@ -714,6 +767,7 @@ export class OnePasswordSecretPlane {
       desktopAccountName: config.desktopAccountName,
       allowedServiceAccountVaults: config.allowedServiceAccountVaults,
       allowedDesktopVaults: config.allowedDesktopVaults,
+      allowedPluginSecretRefs: config.allowedPluginSecretRefs,
     });
   }
 
@@ -730,8 +784,7 @@ export class OnePasswordSecretPlane {
     const update = parsed.data;
     const current = await this.loadConfig();
     const nextTokenPath = update.serviceAccountTokenPath ?? current.serviceAccountTokenPath;
-    // Validate path before writing anything.
-    expandUserPath(nextTokenPath);
+    this.#assertAllowedTokenPath(nextTokenPath);
 
     if (update.serviceAccountToken !== undefined) {
       await this.writeServiceAccountToken(update.serviceAccountToken, nextTokenPath);
@@ -754,6 +807,10 @@ export class OnePasswordSecretPlane {
         update.allowedDesktopVaults !== undefined
           ? dedupeVaults(update.allowedDesktopVaults)
           : current.allowedDesktopVaults,
+      allowedPluginSecretRefs:
+        update.allowedPluginSecretRefs !== undefined
+          ? dedupePluginSecretRefs(update.allowedPluginSecretRefs)
+          : current.allowedPluginSecretRefs,
     };
 
     if (nextConfig.serviceAccountTokenPath !== current.serviceAccountTokenPath) {
@@ -848,10 +905,13 @@ export class OnePasswordSecretPlane {
 
   /**
    * Path 1 — Host-side silent `op://` resolution for non-OAuth plugin/MCP headers and env.
-   * Uses Service Account ONLY, enforces `allowedServiceAccountVaults`, and scrubs plaintext
-   * before returning.
+   * Uses Service Account ONLY, enforces both `allowedServiceAccountVaults` and the owner's
+   * per-plugin/server `allowedPluginSecretRefs` allowlist, and scrubs plaintext before returning.
    */
-  async resolvePluginSecretReference(reference: string): Promise<string> {
+  async resolvePluginSecretReference(
+    reference: string,
+    serverId: { plugin: string; server: string },
+  ): Promise<string> {
     const config = await this.loadConfig();
     if (!config.enabled) {
       throw new OnePasswordError(
@@ -864,6 +924,15 @@ export class OnePasswordSecretPlane {
       throw new OnePasswordError(
         "vault_denied",
         `Vault "${parsed.vault}" is not in allowedServiceAccountVaults for plugin secret injection.`,
+        403,
+      );
+    }
+    const bindingKey = `${serverId.plugin}/${serverId.server}`;
+    const authorizedRefs = config.allowedPluginSecretRefs[bindingKey] ?? [];
+    if (!authorizedRefs.includes(parsed.raw)) {
+      throw new OnePasswordError(
+        "vault_denied",
+        `Secret reference "${parsed.raw}" is not authorized in allowedPluginSecretRefs for "${bindingKey}".`,
         403,
       );
     }
@@ -884,16 +953,22 @@ export class OnePasswordSecretPlane {
 
   /**
    * Resolve all `op://...` references inside a plugin header or environment variable string
-   * using Path 1 (Service Account only). Keeps unresolved references untouched when none are present.
+   * using Path 1 (Service Account only, per-plugin allowlisted). Keeps unresolved references
+   * untouched when none are present.
    */
-  async resolvePluginString(value: string): Promise<{ value: string; resolvedCount: number }> {
+  async resolvePluginString(
+    value: string,
+    serverId: { plugin: string; server: string },
+    onSecret?: (secret: string) => void,
+  ): Promise<{ value: string; resolvedCount: number }> {
     const matches = extractOnePasswordReferences(value);
     if (matches.length === 0) return { value, resolvedCount: 0 };
 
     let cursor = 0;
     let output = "";
     for (const match of matches) {
-      const secret = await this.resolvePluginSecretReference(match.raw);
+      const secret = await this.resolvePluginSecretReference(match.raw, serverId);
+      onSecret?.(secret);
       output += value.slice(cursor, match.start) + secret;
       cursor = match.end;
     }

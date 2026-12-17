@@ -8,7 +8,6 @@
  * `node_modules`, and redirecting the one-time `core_bg.wasm` read during first SDK import keeps
  * both source and compiled runs self-contained.
  */
-import "./assets.d.ts";
 import fs from "node:fs";
 import rawCoreWasmPath from "@1password/sdk-core/nodejs/core_bg.wasm" with { type: "file" };
 
