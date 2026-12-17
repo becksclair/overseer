@@ -1233,7 +1233,7 @@ export function createTemporalAffectEngine(
       ) {
         const rate =
           (Math.max(0, fatigue.perclos30s - 0.05) * 0.9 +
-            Math.min(droop / 10_000, 1) * 0.25 +
+            Math.min(fatigue.headDroopSustainedMs / 10_000, 1) * 0.25 +
             (fatigue.slowBlinkCount30s >= 2 ? 0.05 * Math.min(fatigue.slowBlinkCount30s, 5) : 0) +
             (fatigue.yawnCount60s >= 2 ? 0.06 * Math.min(fatigue.yawnCount60s, 4) : 0)) *
           0.45;
@@ -1419,9 +1419,7 @@ export function createTemporalAffectEngine(
       cues.push("head has been drooping");
     }
     if (fatigue.yawnCount60s >= 2) cues.push("yawning repeatedly");
-    if (acoustic.pitchFlatness >= 0.65 && acoustic.longPauseMs >= 3_500) {
-      cues.push("voice sounds flat with long pauses");
-    }
+    // Acoustic prosody stays in `acousticSummary` / `contradictions` only — never narrate voice back to GPT-Live.
 
     for (const flag of activeContradictions) {
       if (flag === "smiling_while_venting")
@@ -1429,7 +1427,7 @@ export function createTemporalAffectEngine(
       else if (flag === "verbal_fine_visual_slump") {
         cues.push("said things are fine while still looking weighed down");
       } else if (flag === "flat_voice_heavy_droop") {
-        cues.push("voice sounds flat with long pauses while eyes look heavy");
+        cues.push("eyes look heavy and quieter than a couple of minutes ago");
       } else if (flag === "laughing_while_tense") {
         cues.push("smiling with a tense brow");
       }
