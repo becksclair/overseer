@@ -1,0 +1,167 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { BRAIN_PROVIDER, BrainOperatorManager } from "@overseer/brain-operator";
+import { fixtureCredentials, startCodexSseFixture } from "@overseer/brain-operator/testing";
+import { z } from "zod";
+import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { AnalysisModeCoordinator } from "./analysis-mode.ts";
+import { note } from "./diagnostic-note.ts";
+import { Ledger } from "./ledger.ts";
+
+const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
+const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length) {
+    await cleanups.pop()?.();
+  }
+});
+
+describe("AnalysisModeCoordinator", () => {
+  test("swaps in an ephemeral Analysis Brain with zero SQLite transcript writes or Hindsight capture while keeping main thread intact", async () => {
+    const fixture = startCodexSseFixture();
+    const credentialsFile = await fixtureCredentials(true);
+    const ledger = new Ledger(":memory:");
+    const capturedTurns: unknown[] = [];
+    ledger.brainTranscripts.onCommitted((turn) => capturedTurns.push(turn));
+
+    const sessionId = "analysis-test-session";
+    ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+    const manager = new BrainOperatorManager({
+      credentialsFile,
+      systemPrompt: "You are Kate's foreground Brain.",
+      baseUrl: fixture.baseUrl,
+      transcripts: ledger.brainTranscripts.transcripts,
+    });
+    const recorder = new SessionFlightRecorder({ environment: {} });
+    const affect = new AffectTraceRing();
+    const coordinator = new AnalysisModeCoordinator(manager);
+
+    cleanups.push(async () => {
+      await coordinator.close();
+      recorder.close();
+      await manager.close();
+      ledger.close();
+      fixture.stop();
+    });
+
+    // 1. Run a normal turn on the main session Brain thread so SQLite has committed rows.
+    const main = await manager.create(sessionId, 1, MODEL);
+    const mainEvents = await main.events();
+    await main.dispatch({
+      kind: "prompt",
+      text: "Hello main brain",
+      commandId: "main-1",
+      ingestionPolicy: "eligible",
+    });
+    const mainSeen: string[] = [];
+    for await (const event of mainEvents) {
+      if (event.kind === "assistant-text") mainSeen.push(event.text);
+      if (TERMINAL.has(event.kind)) break;
+    }
+    expect(mainSeen).toEqual(["Echo: Hello main brain"]);
+
+    const rowsBefore = ledger.database
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM brain_transcript_entries")
+      .get()!.count;
+    expect(rowsBefore).toBeGreaterThan(0);
+    const capturedBefore = capturedTurns.length;
+    expect(capturedBefore).toBeGreaterThan(0);
+
+    // Populate telemetry in RAM-only rings.
+    note("told", { session: sessionId, kind: "register", summary: "register: warm" });
+    affect.record(sessionId, {
+      triggerReason: "blendshape_delta",
+      baselineReady: true,
+      perceivedState: { fatigued: 0.72, neutral: 0.28 },
+      topState: "fatigued",
+      socialAction: "soft_inquire",
+      effectiveAction: "none",
+      suppressedReason: "analysis_mode",
+      ownerGateStatus: "owner",
+    });
+
+    // 2. Enter Analysis Mode and ask diagnostic questions exercising inspector + replay tools.
+    coordinator.enter(sessionId, MODEL);
+    expect(coordinator.isActive(sessionId)).toBe(true);
+
+    const replayed: Array<{ name: string; args: unknown }> = [];
+    const deps = {
+      model: MODEL,
+      flightRecorder: recorder,
+      affectTrace: affect,
+      getSessionState: () => ({
+        sessionId,
+        analysisMode: true,
+        standby: false,
+        register: "warm",
+        liveContextUsageRatio: 0.14,
+        desktopAccess: { mode: "read", expired: false, held: false },
+        camera: {
+          active: true,
+          affectEnabled: true,
+          ownerGateStatus: "owner",
+          baselineReady: true,
+        },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: ["probe_health"],
+      }),
+      getSessionToolBinding: () => ({
+        tools: [
+          {
+            name: "probe_health",
+            description: "Read health status",
+            inputSchema: z.strictObject({}),
+            validateRawArguments: true as const,
+          },
+        ],
+        async invoke(name: string, args: unknown) {
+          replayed.push({ name, args });
+          return { kind: "result", ok: true, status: "healthy" };
+        },
+      }),
+    };
+
+    const r1 = await coordinator.ask(sessionId, 'call:inspect_affect_history {"limit":5}', deps);
+    expect(r1.ok).toBe(true);
+    if (r1.ok) expect(r1.text).toContain("fatigued");
+
+    const r2 = await coordinator.ask(
+      sessionId,
+      'call:replay_tool {"toolName":"probe_health","arguments":{},"reason":"verify health"}',
+      deps,
+    );
+    expect(r2.ok).toBe(true);
+    expect(replayed).toEqual([{ name: "probe_health", args: {} }]);
+
+    // Verify ZERO SQLite brain_transcript_entries writes and ZERO Hindsight capture notifications!
+    const rowsAfterAnalysis = ledger.database
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM brain_transcript_entries")
+      .get()!.count;
+    expect(rowsAfterAnalysis).toBe(rowsBefore);
+    expect(capturedTurns.length).toBe(capturedBefore);
+
+    // 3. Exit Analysis Mode: ephemeral Brain is destroyed and main thread remains intact.
+    await coordinator.exit(sessionId);
+    expect(coordinator.isActive(sessionId)).toBe(false);
+
+    const mainEvents2 = await main.events();
+    await main.dispatch({ kind: "prompt", text: "Back to normal", commandId: "main-2" });
+    const mainSeen2: string[] = [];
+    for await (const event of mainEvents2) {
+      if (event.kind === "assistant-text") mainSeen2.push(event.text);
+      if (TERMINAL.has(event.kind)) break;
+    }
+    expect(mainSeen2).toEqual(["Echo: Back to normal"]);
+
+    // 4. Re-entering creates a brand-new ephemeral thread with no leaked history from epoch 1.
+    const epoch2 = coordinator.enter(sessionId, MODEL);
+    expect(epoch2).toBe(2);
+    const reqCountBefore = fixture.requests.length;
+    const r3 = await coordinator.ask(sessionId, "fresh diagnostic question", deps);
+    expect(r3.ok).toBe(true);
+    expect(fixture.requests[reqCountBefore]!.userTexts).toEqual(["fresh diagnostic question"]);
+  });
+});

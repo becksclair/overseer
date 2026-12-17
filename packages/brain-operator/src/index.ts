@@ -103,7 +103,11 @@ export const BRAIN_PROVIDER = "openai-codex";
  * it is asked after the credential check at admission and again just before each request leaves,
  * after the last awaited credential read, so a child whose call ended meanwhile sends nothing.
  */
-export type EphemeralOptions = { admit?: () => boolean };
+export type EphemeralOptions = {
+  admit?: () => boolean;
+  /** Opt in to tool bindings on an ephemeral Brain thread (e.g., Analysis Mode). Still never persisted. */
+  allowTools?: boolean;
+};
 
 const CHILD_NOT_ADMITTED = "the child is no longer wanted";
 
@@ -301,10 +305,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
   }
 
   /**
-   * A fresh, toolless thread for one short child run, with its own system prompt and no
-   * transcript. It shares this manager's credential store, so its turns and the foreground's
-   * refresh the credential through one owner. It is never bound or resumed, and it rejects any
-   * dispatch that brings tools.
+   * A fresh ephemeral thread for one short child or diagnostic run, with its own system prompt and
+   * no durable transcript. It shares this manager's credential store, so its turns and the
+   * foreground's refresh the credential through one owner. It is never bound or resumed, and it
+   * rejects any dispatch that brings tools unless `options.allowTools` is explicitly set.
    */
   async createEphemeral(
     childId: string,
@@ -322,7 +326,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       model,
       undefined,
       () => systemPrompt,
-      { toolless: true },
+      { toolless: !options.allowTools },
       options.admit,
     );
   }

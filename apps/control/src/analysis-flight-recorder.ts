@@ -43,6 +43,8 @@ export type FlightRecorderOptions = {
   maxAgeMs?: number; // default 10 * 60_000 (10 minutes)
   maxSessions?: number; // default 64
   now?: () => number;
+  /** Optional fallback for unscoped events (such as judge fetches outside a session scope). */
+  resolveUnscopedSession?: () => string | undefined;
 };
 
 type SessionRing = {
@@ -85,6 +87,7 @@ export class SessionFlightRecorder {
   readonly #maxAgeMs: number;
   readonly #maxSessions: number;
   readonly #now: () => number;
+  readonly #resolveUnscopedSession?: () => string | undefined;
   readonly #secrets: Set<string>;
   readonly #tasks = new Map<string, { session: string }>();
   readonly #sessions = new Map<string, SessionRing>();
@@ -100,6 +103,7 @@ export class SessionFlightRecorder {
     this.#maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_MAX_AGE_MS);
     this.#maxSessions = Math.max(1, Math.floor(options.maxSessions ?? DEFAULT_MAX_SESSIONS));
     this.#now = options.now ?? Date.now;
+    this.#resolveUnscopedSession = options.resolveUnscopedSession;
     this.#secrets = new Set(environmentSecrets(options.environment ?? process.env));
     this.#detach = addDiagnosticSink(this);
   }
@@ -123,7 +127,7 @@ export class SessionFlightRecorder {
       if (this.#tasks.size > MAX_TASK_MAPPINGS)
         this.#tasks.delete(this.#tasks.keys().next().value!);
     }
-    const sessionId = session ?? known?.session;
+    const sessionId = session ?? known?.session ?? this.#resolveUnscopedSession?.();
     if (sessionId === undefined) return;
 
     const now = this.#now();
