@@ -1,0 +1,370 @@
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export const DEFAULT_IMAGE_FIT_MAX_DIMENSION = 1568;
+export const DEFAULT_IMAGE_FIT_MAX_BYTES = 1_500_000;
+export const DEFAULT_IMAGE_FIT_QUALITY = 85;
+
+export type ImageFitPurpose = "attachment" | "mcp_image" | "desktop_cua";
+
+export type ImageFitOptions = {
+  bytes: Uint8Array;
+  mimeType: string;
+  purpose: ImageFitPurpose;
+  maxDimension?: number;
+  maxBytes?: number;
+  quality?: number;
+  sharpModulePath?: string;
+};
+
+export type ImageFitSkippedReason =
+  | "desktop_cua_exact_pixels"
+  | "sharp_unavailable"
+  | "unsupported_mime"
+  | "already_within_limits";
+
+export type ImageFitResult = {
+  bytes: Uint8Array;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  originalWidth?: number;
+  originalHeight?: number;
+  originalBytes: number;
+  fittedBytes: number;
+  resized: boolean;
+  oriented: boolean;
+  skippedReason?: ImageFitSkippedReason;
+};
+
+type SharpMetadata = {
+  width?: number;
+  height?: number;
+  orientation?: number;
+  hasAlpha?: boolean;
+  format?: string;
+};
+
+type SharpOutputInfo = {
+  width: number;
+  height: number;
+  size: number;
+  format: string;
+};
+
+type SharpInstance = {
+  metadata(): Promise<SharpMetadata>;
+  rotate(): SharpInstance;
+  resize(options: {
+    width?: number;
+    height?: number;
+    fit?: "inside" | "cover" | "contain" | "fill" | "outside";
+    withoutEnlargement?: boolean;
+  }): SharpInstance;
+  png(options?: { compressionLevel?: number; palette?: boolean; quality?: number }): SharpInstance;
+  jpeg(options?: { quality?: number; mozjpeg?: boolean }): SharpInstance;
+  webp(options?: { quality?: number }): SharpInstance;
+  toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: SharpOutputInfo }>;
+};
+
+type SharpConstructor = (input: Uint8Array | Buffer) => SharpInstance;
+
+const SUPPORTED_RASTER_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/avif",
+  "image/tiff",
+]);
+
+const SWAPPED_ORIENTATIONS = new Set([5, 6, 7, 8]);
+
+const sharpCache = new Map<string, SharpConstructor>();
+
+function normalizeMimeType(mimeType: string): string {
+  return mimeType.trim().toLowerCase().split(";")[0]?.trim() ?? "";
+}
+
+/**
+ * Resolve the bundled `sharp` directory from an explicit override or sky-cua's install root.
+ * When `overridePath` is provided, only that path is checked so callers and tests can isolate resolution.
+ */
+export function resolveSharpModulePath(overridePath?: string): string | undefined {
+  if (overridePath !== undefined) {
+    const trimmed = overridePath.trim();
+    if (!trimmed) return undefined;
+    return existsSync(join(trimmed, "package.json")) ? trimmed : undefined;
+  }
+
+  const candidates: string[] = [];
+  const skyCuaRoot = process.env.SKY_CUA_ROOT?.trim();
+  if (skyCuaRoot) {
+    candidates.push(join(skyCuaRoot, "lib", "node_modules", "sharp"));
+  }
+  candidates.push(join(homedir(), ".local", "share", "sky-cua", "lib", "node_modules", "sharp"));
+
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, "package.json"))) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function loadSharp(overridePath?: string): SharpConstructor | undefined {
+  const modulePath = resolveSharpModulePath(overridePath);
+  if (!modulePath) return undefined;
+
+  const cached = sharpCache.get(modulePath);
+  if (cached) return cached;
+
+  try {
+    const require = createRequire(join(modulePath, "package.json"));
+    const loaded: unknown = require(modulePath);
+    const fn =
+      typeof loaded === "function"
+        ? (loaded as SharpConstructor)
+        : loaded &&
+            typeof loaded === "object" &&
+            "default" in loaded &&
+            typeof (loaded as { default?: unknown }).default === "function"
+          ? (loaded as { default: SharpConstructor }).default
+          : undefined;
+    if (!fn) return undefined;
+    sharpCache.set(modulePath, fn);
+    return fn;
+  } catch {
+    return undefined;
+  }
+}
+
+function toUint8Array(buffer: Buffer): Uint8Array {
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+}
+
+function clampQuality(quality: number): number {
+  return Math.max(20, Math.min(100, Math.round(quality)));
+}
+
+/**
+ * Fit a raster image for model vision input (EXIF auto-orient, dimension cap, and byte budget).
+ * Hard invariant: `purpose: "desktop_cua"` is ALWAYS returned byte-identical untouched because
+ * desktop CUA click coordinates are bound to exact screenshot pixels.
+ */
+export async function fitImage(options: ImageFitOptions): Promise<ImageFitResult> {
+  const { bytes, mimeType, purpose } = options;
+
+  // HARD INVARIANT (see sky-desktop.ts): never modify desktop CUA screenshot pixels.
+  if (purpose === "desktop_cua") {
+    return {
+      bytes,
+      mimeType,
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "desktop_cua_exact_pixels",
+    };
+  }
+
+  const normalizedMime = normalizeMimeType(mimeType);
+  if (!SUPPORTED_RASTER_MIMES.has(normalizedMime)) {
+    return {
+      bytes,
+      mimeType,
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "unsupported_mime",
+    };
+  }
+
+  const sharp = loadSharp(options.sharpModulePath);
+  if (!sharp) {
+    return {
+      bytes,
+      mimeType,
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "sharp_unavailable",
+    };
+  }
+
+  const maxDimension = Math.max(
+    1,
+    Math.round(options.maxDimension ?? DEFAULT_IMAGE_FIT_MAX_DIMENSION),
+  );
+  const maxBytes = Math.max(1, Math.round(options.maxBytes ?? DEFAULT_IMAGE_FIT_MAX_BYTES));
+  const quality = clampQuality(options.quality ?? DEFAULT_IMAGE_FIT_QUALITY);
+
+  let metadata: SharpMetadata;
+  try {
+    metadata = await sharp(bytes).metadata();
+  } catch {
+    return {
+      bytes,
+      mimeType,
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "unsupported_mime",
+    };
+  }
+
+  const originalWidth = metadata.width;
+  const originalHeight = metadata.height;
+  const needsOrient = typeof metadata.orientation === "number" && metadata.orientation > 1;
+  const swapped =
+    typeof metadata.orientation === "number" && SWAPPED_ORIENTATIONS.has(metadata.orientation);
+  const effectiveWidth = swapped ? originalHeight : originalWidth;
+  const effectiveHeight = swapped ? originalWidth : originalHeight;
+
+  const needsResize =
+    (effectiveWidth !== undefined && effectiveWidth > maxDimension) ||
+    (effectiveHeight !== undefined && effectiveHeight > maxDimension);
+  const needsShrinkBytes = bytes.byteLength > maxBytes;
+
+  if (!needsOrient && !needsResize && !needsShrinkBytes) {
+    return {
+      bytes,
+      mimeType,
+      ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
+      ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "already_within_limits",
+    };
+  }
+
+  const buildBasePipeline = () =>
+    sharp(bytes).rotate().resize({
+      width: maxDimension,
+      height: maxDimension,
+      fit: "inside",
+      withoutEnlargement: true,
+    });
+
+  const hasAlpha = metadata.hasAlpha === true;
+  const loweredQuality = clampQuality(Math.max(40, Math.round(quality * 0.7)));
+
+  type Encoded = { data: Buffer; info: SharpOutputInfo; mimeType: string };
+
+  const encodePass = async (
+    target: "png" | "png-palette" | "jpeg" | "webp",
+    targetQuality: number,
+  ): Promise<Encoded> => {
+    const pipeline = buildBasePipeline();
+    if (target === "png") {
+      const out = await pipeline.png({ compressionLevel: 9 }).toBuffer({ resolveWithObject: true });
+      return { ...out, mimeType: "image/png" };
+    }
+    if (target === "png-palette") {
+      const out = await pipeline
+        .png({ compressionLevel: 9, palette: true, quality: targetQuality })
+        .toBuffer({ resolveWithObject: true });
+      return { ...out, mimeType: "image/png" };
+    }
+    if (target === "webp") {
+      const out = await pipeline
+        .webp({ quality: targetQuality })
+        .toBuffer({ resolveWithObject: true });
+      return { ...out, mimeType: "image/webp" };
+    }
+    const out = await pipeline
+      .jpeg({ quality: targetQuality, mozjpeg: true })
+      .toBuffer({ resolveWithObject: true });
+    return { ...out, mimeType: "image/jpeg" };
+  };
+
+  let encoded: Encoded;
+  try {
+    if (hasAlpha) {
+      if (normalizedMime === "image/webp") {
+        encoded = await encodePass("webp", quality);
+        if (encoded.data.byteLength > maxBytes && loweredQuality < quality) {
+          const retry = await encodePass("webp", loweredQuality);
+          if (retry.data.byteLength < encoded.data.byteLength) encoded = retry;
+        }
+      } else {
+        encoded = await encodePass("png", quality);
+        if (encoded.data.byteLength > maxBytes) {
+          const retry = await encodePass("png-palette", loweredQuality);
+          if (retry.data.byteLength < encoded.data.byteLength) encoded = retry;
+        }
+      }
+    } else if (normalizedMime === "image/webp") {
+      encoded = await encodePass("webp", quality);
+      if (encoded.data.byteLength > maxBytes && loweredQuality < quality) {
+        const retry = await encodePass("webp", loweredQuality);
+        if (retry.data.byteLength < encoded.data.byteLength) encoded = retry;
+      }
+    } else if (normalizedMime === "image/png" && !needsShrinkBytes) {
+      encoded = await encodePass("png", quality);
+      if (encoded.data.byteLength > maxBytes) {
+        const retry = await encodePass("jpeg", loweredQuality);
+        if (retry.data.byteLength < encoded.data.byteLength) encoded = retry;
+      }
+    } else {
+      encoded = await encodePass("jpeg", quality);
+      if (encoded.data.byteLength > maxBytes && loweredQuality < quality) {
+        const retry = await encodePass("jpeg", loweredQuality);
+        if (retry.data.byteLength < encoded.data.byteLength) encoded = retry;
+      }
+    }
+  } catch {
+    return {
+      bytes,
+      mimeType,
+      ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
+      ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "unsupported_mime",
+    };
+  }
+
+  // Never return a larger buffer than the original when no orientation or resize was needed.
+  if (!needsOrient && !needsResize && encoded.data.byteLength >= bytes.byteLength) {
+    return {
+      bytes,
+      mimeType,
+      ...(originalWidth !== undefined && { width: originalWidth, originalWidth }),
+      ...(originalHeight !== undefined && { height: originalHeight, originalHeight }),
+      originalBytes: bytes.byteLength,
+      fittedBytes: bytes.byteLength,
+      resized: false,
+      oriented: false,
+      skippedReason: "already_within_limits",
+    };
+  }
+
+  const fitted = toUint8Array(encoded.data);
+  const resized =
+    effectiveWidth !== undefined && effectiveHeight !== undefined
+      ? encoded.info.width !== effectiveWidth || encoded.info.height !== effectiveHeight
+      : needsResize;
+
+  return {
+    bytes: fitted,
+    mimeType: encoded.mimeType,
+    width: encoded.info.width,
+    height: encoded.info.height,
+    ...(originalWidth !== undefined && { originalWidth }),
+    ...(originalHeight !== undefined && { originalHeight }),
+    originalBytes: bytes.byteLength,
+    fittedBytes: fitted.byteLength,
+    resized,
+    oriented: needsOrient,
+  };
+}
