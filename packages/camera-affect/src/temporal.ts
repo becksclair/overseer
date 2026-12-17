@@ -126,6 +126,7 @@ interface HysteresisTimer {
   active: boolean;
   startedAtMs: number | null;
   durationMs: number;
+  lastStayAtMs: number | null;
 }
 
 interface MicroCandidate {
@@ -207,7 +208,7 @@ const DIALOGUE_CONTEXT_WINDOW_MS = 15_000;
 const MAX_USER_UTTERANCES = 32;
 
 const VENTING_PATTERN =
-  /\b(fuck(?:ing|ed)?|shit(?:ty)?|ugh|broken|hate|annoying|ridiculous|stressed|exhausted|can'?t stand|so done|pissed|damn|frustrat\w*)\b/iu;
+  /\b(fuck(?:ing|ed)?|shit(?:ty)?|ugh|broken|hate|annoying|ridiculous|stressed|exhausted|can'?t stand|so done|pissed|damn|frustrat\w*|a mess|awful|terrible|nightmare|disaster|burned out|burnt out|overwhelmed|fed up|falling apart|drained|sick of|tired of|nothing\b.{0,30}\b(?:works?|sticks?|goes right))\b/iu;
 
 const FINE_PATTERN =
   /\b(i'?m fine|im fine|it'?s fine|its fine|all good|no worries|i'?m okay|im okay|i'?m ok|im ok|nothing'?s wrong|nothing is wrong)\b/iu;
@@ -329,7 +330,7 @@ function makeMicroCandidateMap(): Record<MicroExpressionKind, MicroCandidate | n
 }
 
 function makeTimer(): HysteresisTimer {
-  return { active: false, startedAtMs: null, durationMs: 0 };
+  return { active: false, startedAtMs: null, durationMs: 0, lastStayAtMs: null };
 }
 
 function updateHysteresisTimer(
@@ -337,20 +338,26 @@ function updateHysteresisTimer(
   enter: boolean,
   stay: boolean,
   nowMs: SceneMs,
+  graceMs = 1_200,
 ): void {
   if (!timer.active) {
     if (enter) {
       timer.active = true;
       timer.startedAtMs = nowMs;
+      timer.lastStayAtMs = nowMs;
       timer.durationMs = 0;
     }
     return;
   }
   if (stay) {
+    timer.lastStayAtMs = nowMs;
     timer.durationMs = timer.startedAtMs === null ? 0 : Math.max(0, nowMs - timer.startedAtMs);
+  } else if (timer.lastStayAtMs !== null && nowMs - timer.lastStayAtMs <= graceMs) {
+    // Brief speech-masking or blink pause holds accumulated persistence without advancing it.
   } else {
     timer.active = false;
     timer.startedAtMs = null;
+    timer.lastStayAtMs = null;
     timer.durationMs = 0;
   }
 }
@@ -431,6 +438,10 @@ export function createTemporalAffectEngine(
   let occludedHeadInHandsActive = false;
 
   let latestDeltas: BaselineDeltas = makeFreshDeltas();
+  let smoothDeltas: BaselineDeltas = makeFreshDeltas();
+  let lastSmoothAtMs: SceneMs | null = null;
+  let smoothRms = 0.005;
+  let smoothJawRawDelta = 0;
   let latestOwnerGateStatus: OwnerGateStatus | undefined;
   let latestSpeechMasked = false;
 
@@ -469,8 +480,14 @@ export function createTemporalAffectEngine(
   };
 
   let distressStartAtMs: SceneMs | null = null;
+  let distressLastSeenAtMs: SceneMs | null = null;
   let distressSustainedMs = 0;
   let acuteDistressStage1 = false;
+  let laughingTenseStartAtMs: SceneMs | null = null;
+  let heldSmileDelta = 0;
+  let heldSmileAtMs: SceneMs | null = null;
+  let rmsBaseline = 0.008;
+  let rmsBaselineInitialized = false;
 
   const microCandidates = makeMicroCandidateMap();
   let microBursts: MicroExpressionBurst[] = [];
@@ -525,6 +542,10 @@ export function createTemporalAffectEngine(
     occludedHeadInHandsActive = false;
 
     latestDeltas = makeFreshDeltas();
+    smoothDeltas = makeFreshDeltas();
+    lastSmoothAtMs = null;
+    smoothRms = 0.005;
+    smoothJawRawDelta = 0;
     latestOwnerGateStatus = undefined;
     latestSpeechMasked = false;
 
@@ -561,8 +582,14 @@ export function createTemporalAffectEngine(
     timers.slump = makeTimer();
 
     distressStartAtMs = null;
+    distressLastSeenAtMs = null;
     distressSustainedMs = 0;
     acuteDistressStage1 = false;
+    laughingTenseStartAtMs = null;
+    heldSmileDelta = 0;
+    heldSmileAtMs = null;
+    rmsBaseline = 0.008;
+    rmsBaselineInitialized = false;
 
     const freshCandidates = makeMicroCandidateMap();
     for (const kind of Object.keys(microCandidates) as MicroExpressionKind[]) {
@@ -917,11 +944,12 @@ export function createTemporalAffectEngine(
     const noseSneerDelta = eff.noseSneer - baseline.noseSneer;
     const browOuterUpDelta = eff.browOuterUp - baseline.browOuterUp;
     const tensionDelta = eff.tension - baseline.tension;
+    const mouthDrop = max0(deltas.frownDelta) + max0(-deltas.smileDelta) * 0.85;
     const wince =
       0.4 * max0(deltas.squintDelta) +
       0.3 * max0(stretchDelta) +
       0.2 * max0(noseSneerDelta) +
-      0.25 * max0(deltas.frownDelta);
+      0.25 * mouthDrop;
     const eyebrowRaise = Math.max(browOuterUpDelta, max0(deltas.browInnerUpDelta) * 0.8);
     return {
       wince,
@@ -931,6 +959,19 @@ export function createTemporalAffectEngine(
       browOuterUpDelta,
       eyebrowRaise,
     };
+  }
+
+  function effectiveSmile(deltas: BaselineDeltas, nowMs: SceneMs, speechMasked: boolean): number {
+    const direct = max0(deltas.smileDelta);
+    if (!speechMasked) {
+      heldSmileDelta = direct;
+      heldSmileAtMs = nowMs;
+      return direct;
+    }
+    if (heldSmileAtMs !== null && nowMs - heldSmileAtMs <= 1_800) {
+      return heldSmileDelta;
+    }
+    return 0;
   }
 
   function initializeBaseline(
@@ -977,21 +1018,23 @@ export function createTemporalAffectEngine(
 
     const strongDeflection =
       distressActive ||
-      deltas.smileDelta > 0.35 ||
-      deltas.browFurrowDelta > 0.32 ||
-      deltas.browInnerUpDelta > 0.15 ||
-      deltas.frownDelta > 0.28 ||
-      deltas.jawOpenDelta > 0.35 ||
-      deltas.squintDelta > 0.42 ||
-      aux.stretchDelta > 0.3 ||
-      aux.tensionDelta > 0.25;
+      deltas.smileDelta > 0.28 ||
+      deltas.smileDelta < -0.11 ||
+      deltas.browFurrowDelta > 0.2 ||
+      deltas.browInnerUpDelta > 0.12 ||
+      deltas.frownDelta > 0.16 ||
+      deltas.jawOpenDelta > 0.3 ||
+      deltas.squintDelta > 0.35 ||
+      deltas.headPitchDroopDeg >= 3 ||
+      aux.stretchDelta > 0.25 ||
+      aux.tensionDelta > 0.22;
 
     baselineReady =
       baselineInitialized &&
       baselineStartAtMs !== null &&
       nowMs - baselineStartAtMs >= baselineMinWarmupMs;
     if (dt <= 0) return;
-    if (strongDeflection) return;
+    if (baselineReady ? strongDeflection : distressActive) return;
 
     const warmup = !baselineReady;
     const tau = warmup ? warmupTauMs : baselineWindowMs;
@@ -1018,25 +1061,75 @@ export function createTemporalAffectEngine(
     updateChannel("headRoll", raw.headRoll);
   }
 
+  function updateSmoothDeltas(
+    nowMs: SceneMs,
+    raw: FeatureValues,
+    deltas: BaselineDeltas,
+    speechMasked: boolean,
+  ): void {
+    const dt = lastSmoothAtMs === null ? 0 : clamp(nowMs - lastSmoothAtMs, 0, 2_000);
+    lastSmoothAtMs = nowMs;
+    const alpha = dt <= 0 ? 1 : 1 - Math.exp(-dt / 1_200);
+    const rawSmileDelta = raw.smile - baseline.smile;
+    const rawFrownDelta = raw.frown - baseline.frown;
+    const rawJawDelta = max0(raw.jawOpen - baseline.jawOpen);
+    // Freeze lower-face deltas while speech is active so talking motion never drives smile/frown.
+    const smileInput = speechMasked ? smoothDeltas.smileDelta : rawSmileDelta;
+    const frownInput = speechMasked ? smoothDeltas.frownDelta : rawFrownDelta;
+    smoothDeltas = {
+      smileDelta: smoothDeltas.smileDelta + alpha * (smileInput - smoothDeltas.smileDelta),
+      frownDelta: smoothDeltas.frownDelta + alpha * (frownInput - smoothDeltas.frownDelta),
+      browFurrowDelta:
+        smoothDeltas.browFurrowDelta +
+        alpha * (deltas.browFurrowDelta - smoothDeltas.browFurrowDelta),
+      browInnerUpDelta:
+        smoothDeltas.browInnerUpDelta +
+        alpha * (deltas.browInnerUpDelta - smoothDeltas.browInnerUpDelta),
+      squintDelta:
+        smoothDeltas.squintDelta + alpha * (deltas.squintDelta - smoothDeltas.squintDelta),
+      jawOpenDelta:
+        smoothDeltas.jawOpenDelta + alpha * (deltas.jawOpenDelta - smoothDeltas.jawOpenDelta),
+      eyeClosureDelta:
+        smoothDeltas.eyeClosureDelta +
+        alpha * (deltas.eyeClosureDelta - smoothDeltas.eyeClosureDelta),
+      headPitchDroopDeg:
+        smoothDeltas.headPitchDroopDeg +
+        alpha * (deltas.headPitchDroopDeg - smoothDeltas.headPitchDroopDeg),
+      gazeAwayRatio: deltas.gazeAwayRatio,
+    };
+    smoothJawRawDelta += alpha * (rawJawDelta - smoothJawRawDelta);
+  }
+
   function detectDistressEvidence(
     deltas: BaselineDeltas,
     raw: FeatureValues,
     aux: AuxEval,
     headInHands: boolean,
     sobActive: boolean,
+    nowMs: SceneMs,
+    _speechMasked: boolean,
   ): boolean {
     if (headInHands) return true;
 
     const browUp = max0(deltas.browInnerUpDelta);
+    const sBrowUp = max0(smoothDeltas.browInnerUpDelta);
+    const sBrowFurrow = max0(smoothDeltas.browFurrowDelta);
     const frown = max0(deltas.frownDelta);
+    const sMouthDrop = max0(smoothDeltas.frownDelta) + max0(-smoothDeltas.smileDelta) * 0.85;
     const squint = max0(deltas.squintDelta);
+    const elevatedVoice =
+      latestAcoustic !== null &&
+      lastAcousticAtMs !== null &&
+      nowMs - lastAcousticAtMs <= 2_500 &&
+      smoothRms >= Math.max(0.018, rmsBaseline * 3.0);
     const strongBrowUp = browUp >= 0.38;
     const strongFrown = frown >= 0.26;
     const strongWince = aux.wince >= 0.28;
     const eyesHeavy = deltas.eyeClosureDelta >= 0.4;
 
     if (strongBrowUp && (strongFrown || strongWince || sobActive || eyesHeavy)) return true;
-    if (browUp >= 0.2 && sobActive && (frown >= 0.15 || strongWince)) return true;
+    if (browUp >= 0.18 && sobActive && (frown >= 0.15 || sMouthDrop >= 0.12 || strongWince))
+      return true;
     if (sobActive && strongFrown && browUp >= 0.12) return true;
     if (eyesHeavy && (browUp >= 0.18 || strongFrown)) return true;
     if (
@@ -1049,16 +1142,29 @@ export function createTemporalAffectEngine(
     if (raw.eyeOpenness < 0.25 && closureDurationMs >= 2_000 && (browUp >= 0.1 || frown >= 0.12)) {
       return true;
     }
+    // Sustained smoothed MediaPipe acute distress signature: mouth drop + head droop/brow strain + sustained elevated vocal/jaw distress.
+    if (
+      sMouthDrop >= 0.11 &&
+      (sBrowUp >= 0.05 || sBrowFurrow >= 0.05 || smoothDeltas.headPitchDroopDeg >= 2.0) &&
+      (elevatedVoice || sobActive) &&
+      smoothJawRawDelta >= 0.05
+    ) {
+      return true;
+    }
     return false;
   }
 
   function updateDistressTimer(nowMs: SceneMs, distressNow: boolean): void {
     if (distressNow) {
       if (distressStartAtMs === null) distressStartAtMs = nowMs;
+      distressLastSeenAtMs = nowMs;
       distressSustainedMs = Math.max(0, nowMs - distressStartAtMs);
       if (distressSustainedMs >= acuteDistressMinMs) acuteDistressStage1 = true;
+    } else if (distressLastSeenAtMs !== null && nowMs - distressLastSeenAtMs <= 1_800) {
+      // Tolerate brief syllable/blink gaps during sustained acute distress without advancing timer.
     } else {
       distressStartAtMs = null;
+      distressLastSeenAtMs = null;
       distressSustainedMs = 0;
       acuteDistressStage1 = false;
     }
@@ -1109,30 +1215,45 @@ export function createTemporalAffectEngine(
     pruneMicro(nowMs);
   }
 
-  function updateSustainedTimers(nowMs: SceneMs, deltas: BaselineDeltas, aux: AuxEval): void {
-    const browFurrow = deltas.browFurrowDelta;
-    const frown = deltas.frownDelta;
-    const browUp = deltas.browInnerUpDelta;
+  function updateSustainedTimers(
+    nowMs: SceneMs,
+    deltas: BaselineDeltas,
+    aux: AuxEval,
+    _speechMasked: boolean,
+  ): void {
+    const browFurrow = smoothDeltas.browFurrowDelta;
+    const frown = smoothDeltas.frownDelta;
+    const mouthDrop = max0(smoothDeltas.frownDelta) + max0(-smoothDeltas.smileDelta) * 0.85;
+    const smile = max0(smoothDeltas.smileDelta);
+    const browUp = smoothDeltas.browInnerUpDelta;
+    const squint = smoothDeltas.squintDelta;
+    const droopDeg = smoothDeltas.headPitchDroopDeg;
     const tension = aux.tensionDelta;
     const fatigue = getFatigueMetrics(nowMs);
 
     const frustratedEnter =
       browFurrow >= 0.18 ||
       frown >= 0.16 ||
-      tension >= 0.16 ||
-      (browFurrow >= 0.12 && frown >= 0.1);
+      tension >= 0.18 ||
+      (browFurrow >= 0.13 && (frown >= 0.08 || squint >= 0.07));
     const frustratedStay =
-      browFurrow >= 0.1 || frown >= 0.1 || tension >= 0.1 || (browFurrow >= 0.07 && frown >= 0.06);
+      browFurrow >= 0.12 ||
+      frown >= 0.1 ||
+      tension >= 0.12 ||
+      (browFurrow >= 0.08 && squint >= 0.05);
 
     const sadEnter =
       browUp >= 0.16 ||
-      (browUp >= 0.11 && frown >= 0.1) ||
-      (frown >= 0.2 && deltas.headPitchDroopDeg >= 8);
+      (browUp >= 0.11 && mouthDrop >= 0.09) ||
+      (mouthDrop >= 0.12 &&
+        (droopDeg >= 1.2 || browFurrow >= 0.04 || smoothDeltas.eyeClosureDelta >= 0.04)) ||
+      mouthDrop >= 0.15;
     const sadStay =
-      browUp >= 0.09 || frown >= 0.1 || (deltas.headPitchDroopDeg >= 8 && frown >= 0.06);
+      browUp >= 0.09 || frown >= 0.1 || mouthDrop >= 0.09 || (droopDeg >= 2.5 && mouthDrop >= 0.06);
 
-    const amusedEnter = deltas.smileDelta >= 0.2 && browFurrow < 0.15 && tension < 0.15;
-    const amusedStay = deltas.smileDelta >= 0.12 && browFurrow < 0.2 && tension < 0.2;
+    const amusedEnter =
+      (smile >= 0.28 || (smile >= 0.22 && squint >= 0.08)) && browFurrow < 0.18 && tension < 0.18;
+    const amusedStay = (smile >= 0.22 || (smile >= 0.16 && squint >= 0.06)) && browFurrow < 0.22;
 
     const tiredEnter =
       fatigue.perclos30s >= 0.22 ||
@@ -1146,21 +1267,15 @@ export function createTemporalAffectEngine(
       fatigue.yawnCount60s >= 2;
 
     const slumpEnter =
-      deltas.headPitchDroopDeg >= 8 ||
-      frown >= 0.15 ||
-      browUp >= 0.16 ||
-      deltas.eyeClosureDelta >= 0.15;
+      droopDeg >= 4 || mouthDrop >= 0.1 || browUp >= 0.14 || deltas.eyeClosureDelta >= 0.14;
     const slumpStay =
-      deltas.headPitchDroopDeg >= 5 ||
-      frown >= 0.09 ||
-      browUp >= 0.1 ||
-      deltas.eyeClosureDelta >= 0.09;
+      droopDeg >= 1.5 || mouthDrop >= 0.07 || browUp >= 0.08 || deltas.eyeClosureDelta >= 0.08;
 
-    updateHysteresisTimer(timers.frustrated, frustratedEnter, frustratedStay, nowMs);
-    updateHysteresisTimer(timers.sad, sadEnter, sadStay, nowMs);
-    updateHysteresisTimer(timers.amused, amusedEnter, amusedStay, nowMs);
-    updateHysteresisTimer(timers.tired, tiredEnter, tiredStay, nowMs);
-    updateHysteresisTimer(timers.slump, slumpEnter, slumpStay, nowMs);
+    updateHysteresisTimer(timers.frustrated, frustratedEnter, frustratedStay, nowMs, 1_500);
+    updateHysteresisTimer(timers.sad, sadEnter, sadStay, nowMs, 1_800);
+    updateHysteresisTimer(timers.amused, amusedEnter, amusedStay, nowMs, 1_500);
+    updateHysteresisTimer(timers.tired, tiredEnter, tiredStay, nowMs, 1_500);
+    updateHysteresisTimer(timers.slump, slumpEnter, slumpStay, nowMs, 1_800);
   }
 
   function updateScores(
@@ -1176,71 +1291,101 @@ export function createTemporalAffectEngine(
     const dtSec = previousTick === null ? 0 : clamp(nowMs - previousTick, 0, 500) / 1000;
 
     if (dtSec > 0) {
-      const smile = max0(deltas.smileDelta);
-      const frown = max0(deltas.frownDelta);
-      const browFurrow = max0(deltas.browFurrowDelta);
-      const browUp = max0(deltas.browInnerUpDelta);
+      const smile = max0(smoothDeltas.smileDelta);
+      const frown = max0(smoothDeltas.frownDelta);
+      const mouthDrop = max0(smoothDeltas.frownDelta) + max0(-smoothDeltas.smileDelta) * 0.85;
+      const browFurrow = max0(smoothDeltas.browFurrowDelta);
+      const browUp = max0(smoothDeltas.browInnerUpDelta);
+      const squint = max0(smoothDeltas.squintDelta);
       const tension = max0(aux.tensionDelta);
-      const droop = max0(deltas.headPitchDroopDeg);
+      const droop = max0(smoothDeltas.headPitchDroopDeg);
       const fatigue = getFatigueMetrics(nowMs);
 
+      const moveToward = (perceived: PerceivedState, target: number, tauSec: number): void => {
+        const clampedTarget = clampScore(target);
+        const alpha = 1 - Math.exp(-dtSec / tauSec);
+        stateScores[perceived] = clampScore(
+          stateScores[perceived] + alpha * (clampedTarget - stateScores[perceived]),
+        );
+      };
+
+      const raiseToward = (perceived: PerceivedState, target: number, tauSec: number): void => {
+        const clampedTarget = clampScore(target);
+        if (clampedTarget > stateScores[perceived]) moveToward(perceived, clampedTarget, tauSec);
+      };
+
+      let activeNonNeutral = false;
+
       if (distressNow) {
-        const rate = 0.55 + browUp * 0.4 + frown * 0.3 + (sobActive ? 0.15 : 0);
-        stateScores.distressed = clampScore(stateScores.distressed + rate * dtSec);
+        activeNonNeutral = true;
+        const target = clampScore(
+          0.72 +
+            browUp * 0.6 +
+            mouthDrop * 0.8 +
+            (sobActive ? 0.2 : 0) +
+            (distressSustainedMs >= acuteDistressMinMs ? 0.15 : 0),
+        );
+        raiseToward("distressed", target, 2.0);
         stateEvidence.distressed = ["face looks strained and upset", "looks visibly shaken"];
       }
 
-      if (browUp > 0.08 || frown > 0.1) {
-        const rate =
-          (browUp * 0.7 +
-            frown * 0.6 +
-            Math.min(droop / 20, 1) * 0.2 +
-            max0(deltas.eyeClosureDelta) * 0.2) *
-          0.45;
-        if (rate > 0.005) {
-          stateScores.sad = clampScore(stateScores.sad + rate * dtSec);
+      if (browUp > 0.1 || mouthDrop > 0.11) {
+        activeNonNeutral = true;
+        const target = clampScore(
+          browUp * 1.6 +
+            mouthDrop * 3.2 +
+            Math.min(droop / 12, 1) * 0.25 +
+            max0(smoothDeltas.eyeClosureDelta) * 0.25,
+        );
+        if (target > 0.22) {
+          raiseToward("sad", target, 3.0);
           const evidence: string[] = [];
-          if (browUp > 0.08) evidence.push("brow pulled up toward the middle");
-          if (frown > 0.1) evidence.push("mouth turned down");
-          if (droop >= 6) evidence.push("head held low");
+          if (browUp > 0.1) evidence.push("brow pulled up toward the middle");
+          if (mouthDrop > 0.11) evidence.push("expression flattened and mouth corners dropped");
+          if (droop >= 2.0) evidence.push("head held low");
           stateEvidence.sad = evidence.length > 0 ? evidence : ["looks weighed down"];
         }
       }
 
-      if (browFurrow > 0.06 || frown > 0.08 || tension > 0.08) {
-        const rate = (browFurrow * 0.6 + frown * 0.45 + tension * 0.5) * 0.5;
-        if (rate > 0.004) {
-          stateScores.frustrated = clampScore(stateScores.frustrated + rate * dtSec);
+      if (browFurrow > 0.16 || frown > 0.13 || tension > 0.15) {
+        activeNonNeutral = true;
+        const target = clampScore(browFurrow * 2.5 + frown * 1.5 + tension * 1.4 + squint * 0.6);
+        if (target > 0.25) {
+          raiseToward("frustrated", target, 3.0);
           const evidence: string[] = [];
-          if (browFurrow > 0.08) evidence.push("brow looks furrowed");
-          if (tension > 0.08) evidence.push("mouth and jaw look tight");
-          if (frown > 0.1) evidence.push("mouth looks tense");
+          if (browFurrow > 0.16) evidence.push("brow looks furrowed");
+          if (tension > 0.15) evidence.push("mouth and jaw look tight");
+          if (frown > 0.13) evidence.push("mouth looks tense");
           stateEvidence.frustrated = evidence.length > 0 ? evidence : ["looks tense"];
         }
       }
 
-      if (smile > 0.05 && !speechMasked) {
-        const rate = smile * 0.8 * 0.45;
-        stateScores.amused = clampScore(stateScores.amused + rate * dtSec);
-        stateEvidence.amused = ["smiling warmly"];
+      if ((smile > 0.3 || (smile > 0.2 && squint > 0.06)) && browFurrow < 0.18) {
+        activeNonNeutral = true;
+        const target = clampScore((smile - 0.12) * 1.8 + squint * 1.0);
+        if (target > 0.25) {
+          raiseToward("amused", target, 2.5);
+          stateEvidence.amused = ["smiling warmly"];
+        }
       }
 
       if (
-        fatigue.perclos30s > 0.1 ||
-        droop > 5 ||
-        fatigue.slowBlinkCount30s >= 1 ||
+        fatigue.perclos30s > 0.14 ||
+        fatigue.headDroopSustainedMs >= 2_500 ||
+        fatigue.slowBlinkCount30s >= 2 ||
         fatigue.yawnCount60s >= 2
       ) {
-        const rate =
-          (Math.max(0, fatigue.perclos30s - 0.05) * 0.9 +
-            Math.min(fatigue.headDroopSustainedMs / 10_000, 1) * 0.25 +
-            (fatigue.slowBlinkCount30s >= 2 ? 0.05 * Math.min(fatigue.slowBlinkCount30s, 5) : 0) +
-            (fatigue.yawnCount60s >= 2 ? 0.06 * Math.min(fatigue.yawnCount60s, 4) : 0)) *
-          0.45;
-        if (rate > 0.003) {
-          stateScores.tired = clampScore(stateScores.tired + rate * dtSec);
+        activeNonNeutral = true;
+        const target = clampScore(
+          Math.max(0, fatigue.perclos30s - 0.05) * 2.0 +
+            Math.min(fatigue.headDroopSustainedMs / 8_000, 1) * 0.45 +
+            (fatigue.slowBlinkCount30s >= 2 ? 0.15 * Math.min(fatigue.slowBlinkCount30s, 5) : 0) +
+            (fatigue.yawnCount60s >= 2 ? 0.2 * Math.min(fatigue.yawnCount60s, 4) : 0),
+        );
+        if (target > 0.22) {
+          raiseToward("tired", target, 3.5);
           const evidence: string[] = [];
-          if (fatigue.perclos30s > 0.12 || fatigue.slowBlinkCount30s >= 1) {
+          if (fatigue.perclos30s > 0.14 || fatigue.slowBlinkCount30s >= 2) {
             evidence.push("eyes look heavy and blinking slowly");
           }
           if (droop > 5 || fatigue.headDroopSustainedMs >= 1_500) {
@@ -1251,19 +1396,38 @@ export function createTemporalAffectEngine(
         }
       }
 
-      const calm =
-        !hasShiftedSignals(deltas, fatigue, speechMasked) &&
-        activeContradictions.length === 0 &&
-        !distressNow;
-      if (calm) {
-        stateScores.focused = clampScore(stateScores.focused + 0.04 * dtSec);
-        stateScores.relaxed = clampScore(stateScores.relaxed + 0.025 * dtSec);
-        stateEvidence.focused = ["face is settled near her usual resting look"];
-        stateEvidence.relaxed = ["face looks at ease"];
+      if (activeNonNeutral) {
+        // Let neutral states step back while a genuine shift is active so calibrated probabilities stay crisp.
+        moveToward("focused", 0.08, 3.0);
+        moveToward("relaxed", 0.06, 3.0);
+        // When a contrasting emotion is active, let stale opposite emotions fade faster so transitions stay clean.
+        if (smile > 0.25) {
+          moveToward("sad", 0.05, 4.0);
+          moveToward("distressed", 0.05, 4.0);
+        }
+        if (browFurrow > 0.16) {
+          moveToward("amused", 0.05, 4.0);
+        }
+        if (mouthDrop > 0.12 && !distressNow) {
+          moveToward("amused", 0.05, 4.0);
+        }
+      } else {
+        const calm =
+          !hasShiftedSignals(deltas, fatigue, speechMasked) &&
+          activeContradictions.length === 0 &&
+          !distressNow &&
+          mouthDrop < 0.09 &&
+          browFurrow < 0.14;
+        if (calm) {
+          raiseToward("focused", 0.55, 6.0);
+          raiseToward("relaxed", 0.42, 8.0);
+          stateEvidence.focused = ["face is settled near her usual resting look"];
+          stateEvidence.relaxed = ["face looks at ease"];
+        }
       }
 
       if (activeContradictions.length > 0) {
-        stateScores.unclear = clampScore(stateScores.unclear + 0.15 * dtSec);
+        raiseToward("unclear", 0.35, 4.0);
       }
     }
 
@@ -1304,8 +1468,23 @@ export function createTemporalAffectEngine(
     const acoustic = getAcousticSummary(nowMs);
     const fatigue = getFatigueMetrics(nowMs);
     const deltas = latestDeltas;
+    const smileHeld = Math.max(
+      effectiveSmile(deltas, nowMs, latestSpeechMasked),
+      max0(smoothDeltas.smileDelta),
+    );
+    const laughingTenseNow =
+      !latestSpeechMasked && deltas.smileDelta >= 0.28 && deltas.browFurrowDelta >= 0.2;
+    if (laughingTenseNow) {
+      if (laughingTenseStartAtMs === null) laughingTenseStartAtMs = nowMs;
+    } else {
+      laughingTenseStartAtMs = null;
+    }
+    const laughingTenseSustained =
+      laughingTenseStartAtMs !== null && nowMs - laughingTenseStartAtMs >= 1_500;
+    void aux;
+
     const flags: ContradictionFlags = {
-      smiling_while_venting: deltas.smileDelta > 0.18 && hasVenting,
+      smiling_while_venting: smileHeld >= 0.2 && hasVenting,
       verbal_fine_visual_slump:
         hasFine &&
         (timers.slump.durationMs >= 600 ||
@@ -1315,8 +1494,7 @@ export function createTemporalAffectEngine(
         acoustic.pitchFlatness >= 0.65 &&
         acoustic.longPauseMs >= 4_000 &&
         (fatigue.perclos30s >= 0.2 || deltas.eyeClosureDelta >= 0.18),
-      laughing_while_tense:
-        deltas.smileDelta > 0.18 && (deltas.browFurrowDelta >= 0.15 || aux.tensionDelta >= 0.15),
+      laughing_while_tense: laughingTenseSustained,
     };
 
     const nextActive: ContradictionFlag[] = [];
@@ -1466,7 +1644,7 @@ export function createTemporalAffectEngine(
       persistenceMs: Math.max(0, Math.round(persistenceMs)),
       baselineReady,
       baselineSampleCount,
-      deltas: copyDeltas(latestDeltas),
+      deltas: copyDeltas(smoothDeltas),
       fatigue,
       microExpressions: microBursts
         .slice(Math.max(0, microBursts.length - maxMicroExpressions))
@@ -1615,7 +1793,20 @@ export function createTemporalAffectEngine(
     const ownerAllowed = status === "matched" || status === "disabled";
     const occluded = status === "occluded";
 
-    if (!occluded && (!sample.facePresent || !ownerAllowed)) return undefined;
+    if (!occluded && (!sample.facePresent || !ownerAllowed)) {
+      if (lastOwnerPresentAtMs !== null && sample.atMs - lastOwnerPresentAtMs > 3_000) {
+        timers.frustrated = makeTimer();
+        timers.sad = makeTimer();
+        timers.amused = makeTimer();
+        timers.tired = makeTimer();
+        timers.slump = makeTimer();
+        distressStartAtMs = null;
+        distressLastSeenAtMs = null;
+        distressSustainedMs = 0;
+        acuteDistressStage1 = false;
+      }
+      return undefined;
+    }
     if (ownerAllowed && !sample.facePresent) return undefined;
     if (sample.confidence < minConfidence && !occluded) return undefined;
 
@@ -1679,6 +1870,7 @@ export function createTemporalAffectEngine(
     const deltas = computeDeltas(eff, raw, nowMs);
     const aux = computeAux(eff, deltas);
     latestDeltas = deltas;
+    updateSmoothDeltas(nowMs, raw, deltas, speechMasked);
 
     const gazeAway = sample.gaze ? !sample.gaze.onScreen : false;
     gazeEntries.push({ atMs: nowMs, away: gazeAway });
@@ -1688,11 +1880,19 @@ export function createTemporalAffectEngine(
     updateDroopTimer(nowMs, deltas.headPitchDroopDeg);
     updateYawn(nowMs, deltas, speechMasked, sample.handFace);
     updateMicroExpressions(nowMs, deltas, aux);
-    updateSustainedTimers(nowMs, deltas, aux);
+    updateSustainedTimers(nowMs, deltas, aux, speechMasked);
 
     const sobActive = isSobActive(nowMs);
     const headInHands = sample.handFace?.headInHands === true;
-    const distressNow = detectDistressEvidence(deltas, raw, aux, headInHands, sobActive);
+    const distressNow = detectDistressEvidence(
+      deltas,
+      raw,
+      aux,
+      headInHands,
+      sobActive,
+      nowMs,
+      speechMasked,
+    );
     updateDistressTimer(nowMs, distressNow);
 
     updateScores(nowMs, deltas, aux, speechMasked, distressNow, sobActive);
@@ -1759,7 +1959,7 @@ export function createTemporalAffectEngine(
       baselineReady,
       baselineSampleCount,
       baseline: copyBaseline(baseline),
-      deltas: copyDeltas(latestDeltas),
+      deltas: copyDeltas(smoothDeltas),
       fatigue,
       acousticSummary: getAcousticSummary(nowMs),
       microExpressions: microBursts.map((burst) => Object.assign({}, burst)),
@@ -1789,6 +1989,15 @@ export function createTemporalAffectEngine(
     clockMs = Math.max(clockMs, nowMs);
     advanceDecay(nowMs);
     latestAcoustic = sample;
+    const rmsDt = lastAcousticAtMs === null ? 0 : clamp(nowMs - lastAcousticAtMs, 0, 2_000);
+    const rmsAlpha = rmsDt <= 0 ? 1 : 1 - Math.exp(-rmsDt / 2_500);
+    smoothRms += rmsAlpha * (Math.max(0, sample.rms) - smoothRms);
+    if (!rmsBaselineInitialized) {
+      rmsBaseline = Math.max(0.003, sample.rms);
+      rmsBaselineInitialized = true;
+    } else if (!distressStartAtMs && smoothRms < rmsBaseline * 2.2) {
+      rmsBaseline += 0.005 * (Math.max(0.003, sample.rms) - rmsBaseline);
+    }
     if (sample.speechActive) {
       if (lastSpeechActiveAtMs === null || nowMs >= lastSpeechActiveAtMs) {
         lastSpeechActiveAtMs = nowMs;

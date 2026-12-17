@@ -250,24 +250,41 @@ function loadFrameIndex(framesDir: string): FrameIndexEntry[] {
  * Build a strict replay frame loader for optional 640 px JPEG frames written by `extract-features.py`.
  * Returns the newest frame at or before the requested scene time, or undefined before the first frame.
  */
-export function createExtractedFrameLoader(framesDir: string): FrameLoader {
+export function createExtractedFrameLoader(
+  framesDir: string,
+  options: { maxFrames?: number; spacingMs?: number } = {},
+): FrameLoader {
   const index = loadFrameIndex(framesDir);
-  return (atMs: SceneMs): CameraFrame | undefined => {
-    let match: FrameIndexEntry | undefined;
-    for (const entry of index) {
-      if (entry.atMs > atMs) break;
-      match = entry;
+  const maxFrames = Math.max(1, Math.min(2, options.maxFrames ?? 2));
+  const spacingMs = Math.max(250, options.spacingMs ?? 1_500);
+  const toFrame = (entry: FrameIndexEntry): CameraFrame => ({
+    id: `frame-${entry.atMs}`,
+    atMs: entry.atMs,
+    mime: "image/jpeg",
+    bytes: readFileSync(join(framesDir, entry.file)),
+    width: entry.width,
+    height: entry.height,
+  });
+
+  return (atMs: SceneMs): CameraFrame | readonly CameraFrame[] | undefined => {
+    let newestIndex = -1;
+    for (let i = 0; i < index.length; i += 1) {
+      if (index[i]!.atMs > atMs) break;
+      newestIndex = i;
     }
-    if (!match) return undefined;
-    const bytes = readFileSync(join(framesDir, match.file));
-    return {
-      id: `frame-${match.atMs}`,
-      atMs: match.atMs,
-      mime: "image/jpeg",
-      bytes,
-      width: match.width,
-      height: match.height,
-    };
+    if (newestIndex < 0) return undefined;
+    const newest = index[newestIndex]!;
+    if (maxFrames === 1) return toFrame(newest);
+
+    let earlier: FrameIndexEntry | undefined;
+    for (let i = newestIndex - 1; i >= 0; i -= 1) {
+      const candidate = index[i]!;
+      if (newest.atMs - candidate.atMs >= spacingMs) {
+        earlier = candidate;
+        break;
+      }
+    }
+    return earlier ? [toFrame(earlier), toFrame(newest)] : toFrame(newest);
   };
 }
 

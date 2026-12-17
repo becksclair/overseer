@@ -285,16 +285,21 @@ export function scoreReplayBatch(runs: readonly ScoredReplayRun[]): ReplayScore 
       if (successful.length === 0) {
         correct = inWindow.length === 0 && allowsSilentWindow(window);
       } else {
+        const allowed = allowedActionsForWindow(window);
         const last = successful[successful.length - 1]!;
         const acceptable = window.acceptableStates ?? [window.perceivedState];
         const stateOk = acceptable.includes(last.decision!.perceivedState);
-        const actionsOk = successful.every((record) =>
-          allowedActionsForWindow(window).includes(record.decision!.effectiveAction),
+        const nonSilent = successful.filter(
+          (record) => record.decision!.effectiveAction !== "remain_silent",
         );
-        const silentSatisfied =
-          allowsSilentWindow(window) &&
-          successful.every((record) => record.decision!.effectiveAction === "remain_silent");
-        correct = (stateOk && actionsOk) || silentSatisfied;
+        const noForbiddenNonSilent = nonSilent.every((record) =>
+          allowed.includes(record.decision!.effectiveAction),
+        );
+        const hasAllowedAction = allowsSilentWindow(window)
+          ? nonSilent.every((record) => allowed.includes(record.decision!.effectiveAction))
+          : nonSilent.some((record) => allowed.includes(record.decision!.effectiveAction));
+        const silentSatisfied = allowsSilentWindow(window) && nonSilent.length === 0;
+        correct = (stateOk && noForbiddenNonSilent && hasAllowedAction) || silentSatisfied;
       }
       if (correct) {
         bucket.correct += 1;

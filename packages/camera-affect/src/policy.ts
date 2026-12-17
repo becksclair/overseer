@@ -61,7 +61,7 @@ export function createAffectPolicyController(
   const softInquireCooldownMs =
     options.softInquireCooldownMs ?? AFFECT_DEFAULTS.softInquireCooldownMs;
   const attuneCooldownMs = options.attuneCooldownMs ?? AFFECT_DEFAULTS.attuneCooldownMs;
-  const highConfidence = options.highConfidence ?? 0.72;
+  const highConfidence = options.highConfidence ?? 0.68;
   const moderateConfidence = options.moderateConfidence ?? 0.55;
 
   let lastDirectAtMs: number | undefined;

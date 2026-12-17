@@ -320,7 +320,7 @@ describe("Decisions API affect judge", () => {
     test("downgrades on low action or state confidence", async () => {
       const lowAction = makeJudge(
         "decisions-image",
-        distressReply({ direct_inquire: 0.6, remain_silent: 0.4 }, { distressed: 0.9, sad: 0.1 }),
+        distressReply({ direct_inquire: 0.52, remain_silent: 0.48 }, { distressed: 0.9, sad: 0.1 }),
       );
       const actionResult = await lowAction.judge({
         snapshot: distressedSnapshot(true),

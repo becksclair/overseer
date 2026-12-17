@@ -437,9 +437,9 @@ export function createDefaultAffectJudgeFactory(options: {
               directInquireMinConfidence: numberSetting(
                 settings,
                 "directInquireMinConfidence",
-                0.72,
+                0.55,
               ),
-              distressedMinConfidence: numberSetting(settings, "distressedMinConfidence", 0.65),
+              distressedMinConfidence: numberSetting(settings, "distressedMinConfidence", 0.55),
               confirmAcuteDistressWithFrame:
                 mode === "decisions-image"
                   ? true
@@ -450,10 +450,10 @@ export function createDefaultAffectJudgeFactory(options: {
     if (booleanSetting(settings, "disablePolicy", false)) return rawJudge;
     const policy = createAffectPolicyController({
       judge: rawJudge,
-      highConfidence: numberSetting(settings, "highConfidence", 0.72),
+      highConfidence: numberSetting(settings, "highConfidence", 0.68),
       moderateConfidence: numberSetting(settings, "moderateConfidence", 0.55),
       attuneCooldownMs: numberSetting(settings, "attuneCooldownMs", 25_000),
-      softInquireCooldownMs: numberSetting(settings, "softInquireCooldownMs", 90_000),
+      softInquireCooldownMs: numberSetting(settings, "softInquireCooldownMs", 60_000),
       directInquireCooldownMs: numberSetting(settings, "directInquireCooldownMs", 10 * 60_000),
     });
     return {
