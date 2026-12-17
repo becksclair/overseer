@@ -3781,9 +3781,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onSnapshotCleared: clearVisualContext,
       camera: options.camera,
       cameraAffect: options.cameraAffect,
-      canStartCamera: (sessionId) => {
+      canStartCamera: (sessionId, owner) => {
         const voice = openAiConnections.get(sessionId);
-        return voice?.state === "ready" && voice.owner === "desktop";
+        return voice?.state === "ready" && voice.owner === owner;
       },
       prepareSession,
       afterReset,

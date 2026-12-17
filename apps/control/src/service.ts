@@ -265,8 +265,8 @@ export type ControlServiceOptions = {
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
   /** Camera affect coordinator, gated dynamically by `/v1/settings/camera`. */
   cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll">;
-  /** Whether a voice call is up on this session for a camera to join. */
-  canStartCamera?: (sessionId: string) => boolean;
+  /** Whether a voice call is up on this session for a camera owned by `owner` to join. */
+  canStartCamera?: (sessionId: string, owner: "desktop" | "android") => boolean;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -1595,7 +1595,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!ledger.cameraSettings().cameraEnabled)
           return errorResponse("unavailable", "The camera is not available", 404);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
-        if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId))
+        const expectedOwner = authenticated.kind === "device" ? "android" : "desktop";
+        if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId, expectedOwner))
           return errorResponse("unavailable", "The camera needs a voice call", 503);
         const taken = camera.frame({
           sessionId,

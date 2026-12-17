@@ -67,6 +67,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private static let lumaTargetWidth = 160
   private static let jpegMaxWidth: CGFloat = 640
   private static let jpegQuality: CGFloat = 0.78
+  private static let maxConsecutiveUploadRejections = 3
 
   private let device: Enrollment
   private let sessionId: String
@@ -100,6 +101,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var lastUploadEnqueuedMs: Int64 = -1
   private var pendingUpload: PendingUpload?
   private var uploaderRunning = false
+  private var consecutiveUploadRejections = 0
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
   private let sensorLock = NSLock()
@@ -945,9 +947,26 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       request.httpBody = body
 
       let (_, response) = try await DeviceAPI.session.data(for: request)
-      if let http = response as? HTTPURLResponse, [401, 403, 409].contains(http.statusCode) {
-        DispatchQueue.main.async { [weak self] in
-          self?.callbacks.onStoppedByServer("server_stopped")
+      if let http = response as? HTTPURLResponse {
+        if (200..<300).contains(http.statusCode) {
+          stateLock.lock()
+          consecutiveUploadRejections = 0
+          stateLock.unlock()
+        } else if [401, 403, 404, 409].contains(http.statusCode) {
+          DispatchQueue.main.async { [weak self] in
+            self?.callbacks.onStoppedByServer("server_stopped")
+          }
+        } else {
+          stateLock.lock()
+          consecutiveUploadRejections += 1
+          let rejections = consecutiveUploadRejections
+          stateLock.unlock()
+          if rejections >= Self.maxConsecutiveUploadRejections {
+            let statusCode = http.statusCode
+            DispatchQueue.main.async { [weak self] in
+              self?.callbacks.onError("Camera upload rejected (HTTP \(statusCode))")
+            }
+          }
         }
       }
     } catch {

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { CameraUpload } from "./camera-sessions.ts";
+import { createFakeVision, createSceneWatcher } from "@overseer/camera-vision";
+import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
+import { CameraSessions, type CameraUpload } from "./camera-sessions.ts";
+import { Ledger } from "./ledger.ts";
+import { createOperatorRuntime } from "./runtime.ts";
 import { createControlService } from "./service.ts";
 
 const LUMA = { width: 16, height: 9 };
@@ -44,8 +48,14 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
     } as never);
     const ready = Promise.withResolvers<number>();
     socket.addEventListener("message", ({ data }) => {
-      const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
+      const message = JSON.parse(String(data)) as {
+        type: string;
+        connectionEpoch?: number;
+        message?: string;
+      };
+      if (message.type === "session" && typeof message.connectionEpoch === "number")
+        ready.resolve(message.connectionEpoch);
+      if (message.type === "error") ready.reject(new Error(message.message ?? String(data)));
     });
     await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     socket.send(
@@ -196,8 +206,14 @@ describe("camera route", () => {
     } as never);
     const ready = Promise.withResolvers<number>();
     socket.addEventListener("message", ({ data }) => {
-      const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
-      if (message.type === "session") ready.resolve(message.connectionEpoch);
+      const message = JSON.parse(String(data)) as {
+        type: string;
+        connectionEpoch?: number;
+        message?: string;
+      };
+      if (message.type === "session" && typeof message.connectionEpoch === "number")
+        ready.resolve(message.connectionEpoch);
+      if (message.type === "error") ready.reject(new Error(message.message ?? String(data)));
     });
     await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
     socket.send(
@@ -265,6 +281,162 @@ describe("camera route", () => {
     });
     expect(stopRes.status).toBe(204);
     expect(stopped).toContain("s26-cam-001");
+    socket.close();
+  });
+
+  test("runtime canStartCamera accepts active iPad/mobile OpenAI voice calls and activates CameraSessions", async () => {
+    const fakeOperator: OperatorContract = {
+      target: {
+        threadId: "t3-camera-test",
+        projectId: "proj-1",
+        model: { instanceId: "codex", model: "gpt-6.1-terra", options: [] },
+      },
+      async dispatch(action) {
+        return { kind: "accepted", commandId: action.commandId };
+      },
+      async reconcile() {
+        return undefined;
+      },
+      async events() {
+        return {
+          async *[Symbol.asyncIterator]() {},
+        };
+      },
+    };
+    const operators: OperatorManagerContract = {
+      create: async () => fakeOperator,
+      bind: async () => fakeOperator,
+      deleteTarget: async (target) => ({ kind: "verified-absent", target }),
+      discard: async () => {},
+      settleWhenIdle: () => {},
+      catalog: async () => ({ providers: [] }),
+    };
+    const eyes = createFakeVision(() => "A person smiling at an iPad.");
+    const camera = new CameraSessions({
+      createWatcher: (clock, onError) =>
+        createSceneWatcher({
+          approach: "reexamine",
+          clock,
+          describer: eyes,
+          examiner: eyes,
+          confirmSightings: false,
+          onError,
+        }),
+      note: () => true,
+    });
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "t3";
+    const runtime = await createOperatorRuntime({
+      port: 0,
+      ledger,
+      operators,
+      camera,
+      authenticate: (request) => {
+        const token = request.headers.get("authorization");
+        if (token === "Bearer admin") return { kind: "admin" };
+        return token === "Bearer ipad" ? { kind: "device", deviceId: "ipad-skadi" } : false;
+      },
+      openAiRealtime: {
+        createCall: async () => ({
+          answerSdp: "v=0\r\n",
+          providerSessionId: "live-ipad-1",
+        }),
+        closeCall() {},
+        closeAll() {},
+        waitUntilConnected: async () => {},
+        sendFunctionOutput: async () => {},
+        deliverVisualAnswer() {
+          return true;
+        },
+      },
+    });
+    closers.push(async () => {
+      camera.closeAll();
+      await runtime.close();
+    });
+
+    const socket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer ipad" },
+    } as never);
+    const ready = Promise.withResolvers<number>();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type: string;
+        connectionEpoch?: number;
+        message?: string;
+      };
+      if (message.type === "session" && typeof message.connectionEpoch === "number")
+        ready.resolve(message.connectionEpoch);
+      if (message.type === "error") ready.reject(new Error(message.message ?? String(data)));
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    const voiceCallId = crypto.randomUUID();
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "ipad-sess-1",
+        provider: "openai",
+        owner: "android",
+        voiceCallId,
+        callDevice: { kind: "ipad", name: "Skadi" },
+      }),
+    );
+    const epoch = await ready.promise;
+
+    const frameBody = new Uint8Array([
+      ...new Uint8Array(LUMA.width * LUMA.height).fill(4),
+      ...JPEG,
+    ]);
+    const uploadFrame = (
+      atMs: number,
+      auth = "Bearer ipad",
+      extraHeaders: Record<string, string> = {},
+    ) =>
+      fetch(`http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera`, {
+        method: "POST",
+        headers: {
+          Authorization: auth,
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+          "x-frame-at-ms": String(atMs),
+          "x-frame-size": "640x480",
+          "x-luma-size": `${LUMA.width}x${LUMA.height}`,
+          "x-camera-pose": JSON.stringify({ facing: "user", pitchDeg: 10, rollDeg: 0 }),
+          ...extraHeaders,
+        },
+        body: frameBody,
+      });
+
+    // Before the voice call is established, camera frames are rejected with 503.
+    expect((await uploadFrame(0)).status).toBe(503);
+    expect(camera.isOn("ipad-sess-1")).toBe(false);
+
+    // Establish the mobile OpenAI voice call.
+    const startCall = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer ipad",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "ipad-sess-1",
+        connectionEpoch: epoch,
+        voiceCallId,
+        sdp: "v=0\r\n",
+      }),
+    });
+    expect(startCall.status).toBe(200);
+
+    // Now iPad camera frames must be accepted and mark the camera active.
+    const accepted = await uploadFrame(250);
+    expect(accepted.status).toBe(204);
+    expect(camera.isOn("ipad-sess-1")).toBe(true);
+    expect(camera.latestPose("ipad-sess-1")).toMatchObject({ facing: "user", pitchDeg: 10 });
+
+    // A desktop caller cannot hijack the mobile camera session.
+    const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });
+    expect(desktopHijack.status).toBe(403);
+
     socket.close();
   });
 });

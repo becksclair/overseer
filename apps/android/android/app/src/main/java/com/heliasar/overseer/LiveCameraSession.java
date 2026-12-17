@@ -72,6 +72,7 @@ final class LiveCameraSession {
     private static final int LUMA_TARGET_WIDTH = 160;
     private static final int JPEG_MAX_WIDTH = 640;
     private static final int JPEG_QUALITY = 78;
+    private static final int MAX_CONSECUTIVE_UPLOAD_REJECTIONS = 3;
     private static final MediaType OCTET_STREAM = MediaType.get("application/octet-stream");
     private static final OkHttpClient UPLOAD_CLIENT = new OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -120,6 +121,7 @@ final class LiveCameraSession {
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
     private volatile long lastUploadEnqueuedMs = -1L;
+    private int consecutiveUploadRejections = 0;
     private volatile GeospatialBurstLocalizer activeBurst;
     private boolean cameraPausedForBurst = false;
     private ProcessCameraProvider cameraProvider;
@@ -830,8 +832,12 @@ final class LiveCameraSession {
         }
         try (Response response = UPLOAD_CLIENT.newCall(req.build()).execute()) {
             int code = response.code();
-            if (code == 409 || code == 403 || code == 401) {
+            if (code >= 200 && code < 300) {
+                consecutiveUploadRejections = 0;
+            } else if (code == 409 || code == 404 || code == 403 || code == 401) {
                 callbacks.onStoppedByServer("server_stopped");
+            } else if (++consecutiveUploadRejections >= MAX_CONSECUTIVE_UPLOAD_REJECTIONS) {
+                callbacks.onError("Camera upload rejected (HTTP " + code + ")");
             }
         } catch (IOException ignored) {
             // Transient tailnet blips drop one frame; next sharp frame uploads cleanly.
