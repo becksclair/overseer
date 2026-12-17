@@ -5852,11 +5852,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       };
       try {
-        if (
-          question.trigger === "voice" &&
-          !question.androidScreen &&
-          options.camera?.isOn(question.voiceSessionId)
-        ) {
+        if (question.camera && options.camera) {
           deliver(await options.camera.ask(question.voiceSessionId, question.question));
           return;
         }
