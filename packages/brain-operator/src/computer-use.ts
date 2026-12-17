@@ -464,6 +464,8 @@ function readEvidence({ original, data }: Frame) {
   return digest({
     ...data,
     observation: view,
+    inFront: undefined,
+    behind: undefined,
     activeWindow:
       active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
     repeatedRoute: undefined,

@@ -5338,6 +5338,25 @@ describe("a look at the whole display", () => {
     ]);
   });
 
+  test("tells what is in front of an observed window and behind it, nearest first", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 0, 0);
+    place(paint!, 0, 150);
+    service.windows.push(
+      place({ ...notes, window_id: "9" }, 0, 100),
+      place({ ...notes, window_id: "10", hidden: true }, 0, 100),
+      place({ ...notes, window_id: "11" }, 0, 900),
+      place({ ...notes, window_id: "12" }, 0, 160),
+    );
+    const order = async (pid: unknown, window_id: number) => {
+      const result = await invoke("desktop_observe", { pid, window_id });
+      if (result.kind !== "observation") throw new Error(result.kind);
+      return [result.inFront, result.behind].map((part) => part?.map((window) => window.window_id));
+    };
+    expect(await order(notes!.pid, 9)).toEqual([[8, 7], [12]]);
+    expect(await order(notes!.pid, 11)).toEqual([[], []]);
+  });
+
   test("passes over this app's own window to choose the display", async () => {
     const [own, paint] = service.windows;
     place(own!, 0, 0).app_id = "com.heliasar.overseer";

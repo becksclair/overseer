@@ -1528,7 +1528,7 @@ const readInstructions = [
 const questionInstructions = [
   desktopScope,
   "The owner asked a question and gave you the whole desktop to answer it. Look as often as you need. You cannot click or type.",
-  "Start from desktop_look. Find what they mean from the picture and the titles of all windows, on every display. They are speaking, so a name can be misheard, such as break for Brave. Match it to what is open. The Overseer window is this call. A window behind another one can still be observed. If a lookup finds nothing, look again another way before you answer. Once the picture and the list agree, answer. Another look at the same thing adds nothing.",
+  "Start from desktop_look. Find what they mean from the picture and the titles of all windows, on every display. They are speaking, so a name can be misheard, such as break for Brave. Match it to what is open. The Overseer window is this call. A window behind another one can still be observed. Windows on different displays are beside each other, never behind. If nothing is behind a window, say so and name what is in front of it. If a lookup finds nothing, look again another way before you answer. Once the picture and the list agree, answer. Another look at the same thing adds nothing.",
   "Observe the window for text you cannot read. If it really is not there, say so and name what is open instead.",
   desktopAnswer,
 ].join(" ");

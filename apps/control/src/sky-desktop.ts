@@ -38,6 +38,8 @@ export type SkyDesktopWindow = {
   title: string;
   focused: boolean;
   hidden: boolean;
+  /** The index of the display it is on. */
+  display?: number;
 };
 /** One whole display and the windows on all of them, front to back. */
 export type SkyDesktopScreen = {
@@ -48,7 +50,6 @@ export type SkyDesktopScreen = {
   displays: { index: number; name?: string; primary: boolean }[];
   /** `box` is left, top, width and height in the picture of the window's own `display`. */
   windows: (SkyDesktopWindow & {
-    display?: number;
     box?: [number, number, number, number];
     /** The `window_id` of each window in front that overlaps it. Empty when nothing does. */
     covered_by?: number[];
@@ -125,7 +126,13 @@ export type SkyDesktopResult =
       remaining: number;
       next?: string;
     }
-  | { kind: "observation"; observation: SkyDesktopObservation }
+  | {
+      kind: "observation";
+      observation: SkyDesktopObservation;
+      /** Shown windows that overlap the observed one, nearest first. */
+      inFront?: SkyDesktopWindow[];
+      behind?: SkyDesktopWindow[];
+    }
   | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
       kind: "action";
@@ -451,7 +458,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const found = choose(windows, args, selected);
     if ("code" in found) return refused(found.code, attached(found.windows));
     const { observed, png } = await see(found.window, live);
-    return { kind: "observation" as const, observation: view(observed, png, args.find) };
+    return {
+      kind: "observation" as const,
+      observation: view(observed, png, args.find),
+      ...around(windows, found.window),
+    };
   }
 
   /** A picture of everything, which no input can be aimed at. */
@@ -492,7 +503,6 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         })),
         windows: windows.slice(0, MAX_WINDOWS).map((window, at) =>
           Object.assign(describe(window), {
-            display: window.display,
             ...(window.display === index &&
               window.bounds && {
                 box: boxIn(window.bounds, screen),
@@ -2294,7 +2304,7 @@ function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen
   ].map(Math.round) as [number, number, number, number];
 }
 
-function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWindow) {
+function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
     pid,
     window_id: windowId,
@@ -2303,6 +2313,7 @@ function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWind
     title: clip(title),
     focused,
     hidden,
+    display,
   };
 }
 
@@ -2312,6 +2323,24 @@ function attached(windows: SkyWindow[]) {
   return {
     windows: windows.slice(0, MAX_WINDOWS).map(describe),
     ...(windowsOmitted && { windowsOmitted }),
+  };
+}
+
+/**
+ * What is in front of a window and behind it. The model keeps only its newest results, so a look
+ * at one window would otherwise cost it the order of all of them.
+ */
+function around(windows: SkyWindow[], target: SkyWindow) {
+  if (!target.bounds) return;
+  const at = windows.indexOf(target);
+  const touching = (part: SkyWindow[]) =>
+    part
+      .filter((window) => !window.hidden && overlap(window.bounds, target.bounds))
+      .slice(0, MAX_WINDOWS)
+      .map(describe);
+  return {
+    inFront: touching(windows.slice(0, at).toReversed()),
+    behind: touching(windows.slice(at + 1)),
   };
 }
 
