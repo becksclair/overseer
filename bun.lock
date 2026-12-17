@@ -84,6 +84,13 @@
         "@overseer/operator-contract": "workspace:*",
       },
     },
+    "packages/camera-affect": {
+      "name": "@overseer/camera-affect",
+      "dependencies": {
+        "@overseer/camera-vision": "workspace:*",
+        "zod": "4.6.7",
+      },
+    },
     "packages/camera-vision": {
       "name": "@overseer/camera-vision",
       "dependencies": {
@@ -286,6 +293,8 @@
     "@overseer/android": ["@overseer/android@workspace:apps/android"],
 
     "@overseer/brain-operator": ["@overseer/brain-operator@workspace:packages/brain-operator"],
+
+    "@overseer/camera-affect": ["@overseer/camera-affect@workspace:packages/camera-affect"],
 
     "@overseer/camera-vision": ["@overseer/camera-vision@workspace:packages/camera-vision"],
 
