@@ -44,9 +44,10 @@ precision mediump float;
 
 varying highp vec2 v_uv;
 uniform sampler2D u_coronaTex;
+uniform float u_coronaOpacity;
 
 void main() {
-  gl_FragColor = texture2D(u_coronaTex, v_uv);
+  gl_FragColor = texture2D(u_coronaTex, v_uv) * u_coronaOpacity;
 }
 `;
 

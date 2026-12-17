@@ -20,8 +20,8 @@
 @media (prefers-reduced-motion: no-preference) {
   .voice-orb {
     transition:
-      opacity 240ms ease,
-      filter 240ms ease;
+      opacity 420ms ease,
+      filter 420ms ease;
   }
 }
 

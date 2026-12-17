@@ -74,7 +74,9 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
   assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
 
-  // Capture unmistakable badge and dulled orb in both light and dark themes,
+  // Allow the smooth orb color/scale/corona transition to settle before capturing screenshots.
+  await delay(950);
+  // Capture unmistakable badge and dulled compact orb in both light and dark themes,
   // and verify the topbar stays on a single row with the banner cleanly below the orb.
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
@@ -100,7 +102,7 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
   assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), undefined);
   assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 0);
-  await delay(250);
+  await delay(950);
   await page.screenshot({ path: "test-results/analysis-mode-exited.png" });
 
   // Re-enter via header toggle and exit via Exit & forget.
