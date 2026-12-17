@@ -481,10 +481,10 @@ async function startDaemon(
     console.log(
       "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
     );
-  // Off unless OVERSEER_CAMERA=1. Frames are described by the Fireworks model that runs the Brain,
-  // on the same key, and stay in memory here.
+  // Enabled by default whenever a Fireworks key is available unless OVERSEER_CAMERA=0 disables it;
+  // live camera and affect awareness can also be toggled from app settings (/v1/settings/camera).
   const cameraKeyFile =
-    process.env.OVERSEER_CAMERA === "1" ? fireworksKeyFromEnvironment(process.env) : undefined;
+    process.env.OVERSEER_CAMERA === "0" ? undefined : fireworksKeyFromEnvironment(process.env);
   let cameraAffect: CameraAffectSessions | undefined;
   const lookRayPlaces = cameraKeyFile
     ? new LookRayPlacesResolver({
@@ -509,7 +509,7 @@ async function startDaemon(
         log: (message) => console.log(message),
       })
     : undefined;
-  if (camera && process.env.OVERSEER_CAMERA_AFFECT === "1") {
+  if (camera && process.env.OVERSEER_CAMERA_AFFECT !== "0") {
     cameraAffect = new CameraAffectSessions({
       createJudge: createOpenAiAffectJudgeFactory(openAiApiKey),
       recentFrames: (sessionId) => camera.recentFrames(sessionId, 2),
@@ -534,13 +534,18 @@ async function startDaemon(
           costUsd: event.costUsd,
         }),
     });
+    const savedCameraSettings = ledger.cameraSettings();
     console.log(
-      "Opt-in camera affect awareness is enabled (OVERSEER_CAMERA_AFFECT=1). Triggered snapshots use the metered OpenAI Decisions API",
+      savedCameraSettings.cameraEnabled && savedCameraSettings.affectEnabled
+        ? "Camera affect awareness is enabled. Triggered snapshots use the metered OpenAI Decisions API"
+        : "Camera affect awareness is available and currently toggled off in settings",
     );
   }
   if (camera)
     console.log(
-      "The desktop app can switch on a camera. While it is on, frames go to Fireworks to be described",
+      ledger.cameraSettings().cameraEnabled
+        ? "The desktop app can switch on a camera. While it is on, frames go to Fireworks to be described"
+        : "Live camera support is available and currently toggled off in settings",
     );
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
@@ -624,7 +629,13 @@ async function startDaemon(
       return voice.handleAnalysisQuestion(question);
     },
     cameraAffectStandingInstruction(voiceSessionId) {
-      return cameraAffect && camera?.isOn(voiceSessionId) ? AFFECT_STANDING_INSTRUCTION : undefined;
+      const settings = ledger.cameraSettings();
+      return cameraAffect &&
+        settings.cameraEnabled &&
+        settings.affectEnabled &&
+        camera?.isOn(voiceSessionId)
+        ? AFFECT_STANDING_INSTRUCTION
+        : undefined;
     },
     onTurn(turn) {
       try {

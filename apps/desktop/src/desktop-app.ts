@@ -128,6 +128,7 @@ import {
 } from "./desktop-app-computer-use.ts";
 import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
+import { cameraSettingsForm } from "./camera-settings-form.ts";
 import { operatorDriverForm } from "./operator-driver-form.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
 import {
@@ -344,6 +345,10 @@ const effortSelect = element<HTMLSelectElement>("#settings-effort");
 const driverForm = element<HTMLFormElement>("#operator-driver-form");
 const driverSelect = element<HTMLSelectElement>("#settings-driver");
 const driverNote = element<HTMLElement>("#settings-driver-note");
+const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
+const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
+const cameraAffectEnabledInput = element<HTMLInputElement>("#settings-camera-affect-enabled");
+const cameraSettingsNote = element<HTMLElement>("#settings-camera-note");
 const learningStatus = element<HTMLUListElement>("#learning-status");
 enhanceNativeSelects(document);
 const sessionList = element<HTMLElement>("#session-list");
@@ -661,6 +666,26 @@ const operatorDriver = operatorDriverForm({
   },
   note: (text) => {
     driverNote.textContent = text;
+  },
+});
+const cameraSettings = cameraSettingsForm({
+  get: () => window.overseer.settings.camera(),
+  put: (body) => window.overseer.settings.updateCamera(body),
+  render: (view) => {
+    cameraEnabledInput.checked = view.cameraChecked;
+    cameraEnabledInput.disabled = view.cameraDisabled;
+    cameraAffectEnabledInput.checked = view.affectChecked;
+    cameraAffectEnabledInput.disabled = view.affectDisabled;
+    cameraSettingsFieldset.hidden = false;
+  },
+  note: (text) => {
+    cameraSettingsNote.textContent = text;
+  },
+  onSaved: (saved) => {
+    camera.refreshAvailability();
+    camera.syncAffect(
+      saved.camera_capable && saved.affect_capable && saved.camera_enabled && saved.affect_enabled,
+    );
   },
 });
 async function loadSettings() {
@@ -3228,11 +3253,28 @@ driverForm.addEventListener("submit", (event) => {
     showError(error);
   });
 });
+cameraEnabledInput.addEventListener("change", () => {
+  void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
+    cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
+    showError(error);
+  });
+});
+cameraAffectEnabledInput.addEventListener("change", () => {
+  void cameraSettings.update({ affectEnabled: cameraAffectEnabledInput.checked }).catch((error) => {
+    cameraSettingsNote.textContent = `Error: ${error instanceof Error ? error.message : "camera setting update failed"}`;
+    showError(error);
+  });
+});
 const refreshOperatorDriver = () =>
   operatorDriver.load().catch((error) => {
     driverNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "driver request failed"}`;
   });
+const refreshCameraSettings = () =>
+  cameraSettings.load().catch((error) => {
+    cameraSettingsNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "camera settings request failed"}`;
+  });
 void refreshOperatorDriver();
+void refreshCameraSettings();
 const refreshLearningStatus = learningStatusRefresher({
   load: () => window.overseer.settings.learningStatus(),
   show: (lines) =>
@@ -3246,6 +3288,7 @@ const refreshLearningStatus = learningStatusRefresher({
 document.addEventListener("overseer-panel-change", (event) => {
   if ((event as CustomEvent<string>).detail !== "settings") return;
   void refreshOperatorDriver();
+  void refreshCameraSettings();
   void refreshLearningStatus();
 });
 void loadSettings().catch((error) => {

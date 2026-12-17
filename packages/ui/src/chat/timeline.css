@@ -1136,6 +1136,10 @@ summary.chat-agent-heading::-webkit-details-marker {
   outline: 2px solid var(--t3-focus);
   outline-offset: 2px;
 }
+.chat-preferences input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 
 /* Keep the last row and keyboard-focused controls above the floating composer. */
 .chat-timeline {

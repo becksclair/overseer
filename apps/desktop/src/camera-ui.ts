@@ -71,10 +71,16 @@ async function openStream(synthetic: boolean | undefined): Promise<MediaStream> 
   }
 }
 
-export function bindCamera(elements: CameraElements): CameraController {
+export interface BoundCameraController extends CameraController {
+  /** Immediately stops or starts the live affect pipeline when toggled in settings. */
+  syncAffect(enabled: boolean): void;
+}
+
+export function bindCamera(elements: CameraElements): BoundCameraController {
   const { button, panel, preview, title, stop, notice, live, getAudioStream } = elements;
   const affect = createBrowserCameraAffectRuntime();
   let stream: MediaStream | undefined;
+  let activeRun: { cameraId: string; synthetic: boolean } | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let shownNotice: string | undefined;
   let lastAnnouncement = "";
@@ -95,6 +101,7 @@ export function bindCamera(elements: CameraElements): CameraController {
             onFrame: (candidate) => onFrame(cameraFrameFromCandidate(candidate)),
           });
           if (cameraId) {
+            activeRun = { cameraId, synthetic: access.synthetic === true };
             affect.start({
               cameraId,
               video: preview,
@@ -105,6 +112,7 @@ export function bindCamera(elements: CameraElements): CameraController {
         },
         stop() {
           released = true;
+          activeRun = undefined;
           affect.stop();
           if (capture) capture.stop();
           else for (const track of opened.getTracks()) track.stop();
@@ -169,7 +177,23 @@ export function bindCamera(elements: CameraElements): CameraController {
   // The page going away takes its tracks with it. The main process also ends the daemon's side.
   window.addEventListener("pagehide", () => void controller.stop("window-closed"));
   render(controller.view());
-  return controller;
+  return {
+    ...controller,
+    syncAffect(enabled: boolean) {
+      if (!enabled) {
+        affect.stop();
+        return;
+      }
+      if (activeRun && !affect.active()) {
+        affect.start({
+          cameraId: activeRun.cameraId,
+          video: preview,
+          audioStream: getAudioStream?.() ?? null,
+          synthetic: activeRun.synthetic,
+        });
+      }
+    },
+  };
 }
 
 function stopReason(reason: string) {

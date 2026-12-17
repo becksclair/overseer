@@ -137,6 +137,8 @@ interface Window {
       operatorDriver(): Promise<SettingsResponse>;
       learningStatus(): Promise<import("./learning-status.ts").LearningStatusResult>;
       updateOperatorDriver(body: unknown): Promise<SettingsResponse>;
+      camera(): Promise<SettingsResponse>;
+      updateCamera(body: unknown): Promise<SettingsResponse>;
     };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;

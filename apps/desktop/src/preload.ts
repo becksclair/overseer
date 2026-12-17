@@ -112,6 +112,8 @@ contextBridge.exposeInMainWorld("overseer", {
     learningStatus: () => ipcRenderer.invoke("learning-status"),
     updateOperatorDriver: (body: unknown) =>
       ipcRenderer.invoke("settings-operator-driver-put", body),
+    camera: () => ipcRenderer.invoke("settings-camera-get"),
+    updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
   },
   devices: {
     issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),

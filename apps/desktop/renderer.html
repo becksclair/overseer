@@ -233,6 +233,20 @@
                 <li>Loading…</li>
               </ul>
             </section>
+            <fieldset id="camera-settings-form" class="chat-preferences" hidden>
+              <legend>Camera</legend>
+              <label>
+                <span>Live camera in voice calls</span>
+                <input id="settings-camera-enabled" type="checkbox" role="switch" />
+              </label>
+              <label>
+                <span>Camera affect awareness</span>
+                <input id="settings-camera-affect-enabled" type="checkbox" role="switch" />
+              </label>
+              <div class="settings-note" id="settings-camera-note" aria-live="polite">
+                Applies immediately to voice calls.
+              </div>
+            </fieldset>
             <div id="chat-preferences"></div>
             <button class="settings-link" data-open-devices type="button">
               <span>

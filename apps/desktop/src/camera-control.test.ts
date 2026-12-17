@@ -74,11 +74,12 @@ function fixture(options: { available?: boolean | Error; access?: "granted" | "d
     inFlight: 0,
     maxInFlight: 0,
     throwOnSend: false,
+    available: options.available ?? (true as boolean | Error),
   };
   const ports = {
     checkAvailable: async () => {
-      if (options.available instanceof Error) throw options.available;
-      return options.available ?? true;
+      if (state.available instanceof Error) throw state.available;
+      return state.available;
     },
     requestAccess: (): Promise<CameraAccess> => {
       if (options.access === "denied")
@@ -587,6 +588,30 @@ describe("silence", () => {
     await f.controller.stop("user");
     f.advance(60_000);
     await settle();
+    expect(f.ends).toEqual(["camera-1"]);
+  });
+
+  test("refreshAvailability shows the button when re-enabled and stops an active camera when disabled", async () => {
+    const f = fixture({ available: false, access: "granted" });
+    f.controller.update(CALL);
+    await settle();
+    expect(f.view().visible).toBe(false);
+
+    f.state.available = true;
+    f.controller.refreshAvailability();
+    await settle();
+    expect(f.view().visible).toBe(true);
+
+    const toggled = f.controller.toggle();
+    await settle();
+    await toggled;
+    expect(f.view().state).toBe("on");
+
+    f.state.available = false;
+    f.controller.refreshAvailability();
+    await settle();
+    expect(f.view().state).toBe("off");
+    expect(f.view().visible).toBe(false);
     expect(f.ends).toEqual(["camera-1"]);
   });
 });

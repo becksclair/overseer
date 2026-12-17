@@ -1999,6 +1999,14 @@ ipcMain.handle("settings-operator-driver-put", (_event, body) =>
     body: JSON.stringify(body),
   }),
 );
+ipcMain.handle("settings-camera-get", () => controlHttpRequest("/v1/settings/camera"));
+ipcMain.handle("settings-camera-put", (_event, body) =>
+  controlHttpRequest("/v1/settings/camera", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }),
+);
 
 ipcMain.handle("devices-enrollment-qr", () =>
   controlHttpRequest("/v1/android/enrollment-qr", { method: "POST" }),

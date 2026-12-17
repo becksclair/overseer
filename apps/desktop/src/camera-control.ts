@@ -261,11 +261,13 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       (available) => {
         if (round !== checking) return;
         availability = available === true;
+        if (!availability && current) void stop("user");
         render();
       },
       () => {
         if (round !== checking) return;
         availability = false;
+        if (current) void stop("user");
         render();
       },
     );
@@ -302,6 +304,11 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
     /** The main process turned this camera off. */
     stopped(cameraId: string, reason: CameraStopReason) {
       if (current?.cameraId === cameraId) return stop(reason);
+    },
+
+    /** Re-queries daemon camera availability after a live settings toggle. */
+    refreshAvailability() {
+      if (eligible()) check();
     },
 
     active: () => current !== undefined,
