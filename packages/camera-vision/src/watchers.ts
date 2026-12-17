@@ -38,7 +38,7 @@ const CONFIRM_FRAMES = 6;
 const PICKED_MOMENTS = 16;
 
 export interface WatcherOptions {
-  approach: Exclude<Approach, "scene-table">;
+  approach: Approach;
   clock: SceneClock;
   describer: VisionClient;
   examiner: VisionClient;
