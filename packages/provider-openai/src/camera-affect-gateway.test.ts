@@ -96,16 +96,20 @@ describe("OpenAiLiveGateway.noteCameraAffect", () => {
       }),
     ).toBe(true);
 
-    const instructions = socket.sent.filter((m) => m.type === "session.instructions.append");
+    const affectInstructions = socket.sent.filter(
+      (m) =>
+        m.type === "session.instructions.append" &&
+        !String(m.content).startsWith("Current live capabilities"),
+    );
     const thinking = socket.sent.filter((m) => m.type === "session.thinking.append");
     const commentary = socket.sent.filter((m) => m.type === "session.commentary.append");
 
-    expect(instructions).toHaveLength(2);
-    expect(String(instructions[0]!.content)).toContain("Never announce mood detection.");
-    expect(String(instructions[1]!.content)).toContain(
+    expect(affectInstructions).toHaveLength(2);
+    expect(String(affectInstructions[0]!.content)).toContain("Never announce mood detection.");
+    expect(String(affectInstructions[1]!.content)).toContain(
       "Tone guidance, replacing any earlier tone guidance:",
     );
-    expect(String(instructions[1]!.content)).toContain("eyes look heavy");
+    expect(String(affectInstructions[1]!.content)).toContain("eyes look heavy");
 
     expect(thinking.some((m) => String(m.content).includes("quiet slump"))).toBe(true);
     expect(commentary).toHaveLength(1);
