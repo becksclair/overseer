@@ -15,7 +15,6 @@ import type {
 import { NO_USAGE, addUsage } from "./contract.ts";
 import { createChangeFilter } from "./change-filter.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
-import type { MomentPicker, Picked } from "./frame-picker.ts";
 import { pickByWords } from "./frame-picker.ts";
 import {
   CONFIRM_INSTRUCTIONS,
@@ -35,9 +34,6 @@ const MAX_OUTPUT_TOKENS = 1_000;
 /** Most cited frames shown to the check. More frames made it overlook things that were there. */
 const CONFIRM_FRAMES = 6;
 
-/** For approaches that do not choose among earlier moments. */
-const NOT_PICKED = { latencyMs: 0, usage: NO_USAGE };
-
 /** Log entries to ask the picker for. Neighbours merge, so this is more than the frames shown. */
 const PICKED_MOMENTS = 16;
 
@@ -46,7 +42,6 @@ export interface WatcherOptions {
   clock: SceneClock;
   describer: VisionClient;
   examiner: VisionClient;
-  pick?: MomentPicker;
   filter?: ChangeFilter;
   buffer?: FrameBuffer;
   /** Least time between the starts of two descriptions. */
@@ -70,7 +65,6 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   readonly buffer: FrameBuffer;
 } {
   const { approach, clock, describer, examiner } = options;
-  const pick = options.pick ?? pickByWords;
   const filter = options.filter ?? createChangeFilter({ windowMs: 250 });
   const buffer = options.buffer ?? new FrameBuffer();
   const describeEveryMs = options.describeEveryMs ?? 1_500;
@@ -145,7 +139,6 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       observations?: readonly Observation[];
       frames: readonly CameraFrame[];
     },
-    picked: Pick<Picked, "latencyMs" | "usage">,
     signal: AbortSignal,
   ): Promise<Answer> {
     const { observations, frames } = request;
@@ -162,11 +155,9 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       questionId: question.id,
       approach,
       askedAtMs: question.askedAtMs,
-      latencyMs: picked.latencyMs + reply.latencyMs,
-      ...(reply.ok && reply.firstTextMs !== undefined
-        ? { firstTextMs: picked.latencyMs + reply.firstTextMs }
-        : {}),
-      usage: addUsage(picked.usage, reply.usage ?? NO_USAGE),
+      latencyMs: reply.latencyMs,
+      ...(reply.ok && reply.firstTextMs !== undefined ? { firstTextMs: reply.firstTextMs } : {}),
+      usage: reply.usage ?? NO_USAGE,
     };
     if (!parsed) {
       const text = reply.ok ? "The reply was not in the agreed form." : reply.message;
@@ -191,11 +182,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       ]),
     );
 
-    const picked = await pick(
-      { question: question.text, askedAtMs, observations, count: PICKED_MOMENTS },
-      signal,
-    );
-    const episodes = groupEpisodes(observations, picked.ids);
+    const picked = pickByWords({ question: question.text, observations, count: PICKED_MOMENTS });
+    const episodes = groupEpisodes(observations, picked);
     const lastMention = Math.max(0, ...episodes.map((episode) => episode.at(-1)!.toMs));
     // Whatever was last mentioned may have moved since, unnoticed by the log.
     const since = everything.filter((frame) => frame.atMs > lastMention);
@@ -216,7 +204,6 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     const answer = await look(
       question,
       { instructions: EXAMINE_INSTRUCTIONS, observations, frames },
-      picked,
       signal,
     );
     if (!confirmSightings || answer.outcome !== "answered") return answer;
@@ -297,19 +284,13 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
         };
       }
       if (approach === "latest-frame")
-        return look(
-          question,
-          { instructions: LATEST_INSTRUCTIONS, frames: [latest] },
-          NOT_PICKED,
-          combined,
-        );
+        return look(question, { instructions: LATEST_INSTRUCTIONS, frames: [latest] }, combined);
       if (approach === "reexamine") return reexamine(question, combined);
 
       const observations = buffer.observations({ knownAtMs: question.askedAtMs });
       return look(
         question,
         { instructions: TIMELINE_INSTRUCTIONS, observations, frames: [] },
-        NOT_PICKED,
         combined,
       );
     },

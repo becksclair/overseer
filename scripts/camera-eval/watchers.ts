@@ -3,7 +3,6 @@ import {
   createChangeFilter,
   createChatVision,
   createFakeVision,
-  createModelPicker,
   createResponsesVision,
   createSceneWatcher,
 } from "../../packages/camera-vision/src/index.ts";
@@ -23,14 +22,13 @@ const TIMEOUT_MS = 20_000;
 /** Change when a model's settings below change, so the cache does not mix them. */
 const SETTINGS_VERSION = "temperature-0";
 
-/** Watcher settings a run may change, with the names used by `--tune`. 0 turns confirmSightings or modelPicker off. */
+/** Watcher settings a run may change, with the names used by `--tune`. 0 turns confirmSightings off. */
 export const TUNABLE = [
   "describeEveryMs",
   "describeFrames",
   "describeHistory",
   "examineFrames",
   "confirmSightings",
-  "modelPicker",
   "windowMs",
   "threshold",
 ] as const;
@@ -129,14 +127,13 @@ export function createEvalVision(options: EvalVisionOptions): CachedVisionClient
 export function makeWatcher(
   approach: Approach,
   deps: { clock: SceneClock; describer: VisionClient; examiner: VisionClient },
-  { windowMs = 250, threshold, confirmSightings = 1, modelPicker = 0, ...tuning }: Tuning = {},
+  { windowMs = 250, threshold, confirmSightings = 1, ...tuning }: Tuning = {},
 ): SceneWatcher {
   if (approach === "scene-table") throw new Error("The scene table is not built yet");
   return createSceneWatcher({
     approach,
     ...deps,
     ...tuning,
-    pick: modelPicker === 0 ? undefined : createModelPicker(deps.describer),
     confirmSightings: confirmSightings !== 0,
     filter: createChangeFilter({ windowMs, threshold }),
     onError: (message) => console.warn(message),
