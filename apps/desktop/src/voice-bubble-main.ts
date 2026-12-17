@@ -29,6 +29,7 @@ export interface VoiceBubbleController {
   setSnapshotState(state: BubbleSnapshotState): void;
   /** Shows or hides the "Camera on" row, so a hidden main window never hides a live camera. */
   setCameraActive(active: boolean): void;
+  canShowCamera(): boolean;
   setCompact(compact: boolean): void;
 }
 
@@ -44,7 +45,7 @@ export function installVoiceBubble(options: {
   onSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onRegionSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onSnapshotClear?: () => Promise<{ available: boolean; reason?: string }>;
-  onCameraStop?: () => Promise<void>;
+  onCameraStop?: (reason: "user" | "indicator-lost") => Promise<void>;
   onBubbleExit?: () => void;
   onOwnerDestroyed(): void;
   onOwnerRendererGone(): void;
@@ -119,6 +120,7 @@ export function installVoiceBubble(options: {
           cursor: () => screen.getCursorScreenPoint(),
         })
       : createInputRegionController(bubbleWindow),
+    (reason) => void options.onCameraStop?.(reason),
   );
   let presentationEpoch = 0;
   let presentation: Omit<VoiceBubblePresentation, "epoch"> = {
@@ -136,7 +138,7 @@ export function installVoiceBubble(options: {
       : screen.getDisplayMatching(desktopWindow.getBounds()).workArea;
 
   const sendPresentation = () => {
-    if (!bubbleWindow.webContents.isDestroyed())
+    if (!bubbleWindow.isDestroyed() && !bubbleWindow.webContents.isDestroyed())
       bubbleWindow.webContents.send("voice-bubble-presentation", {
         ...presentation,
         active: host.active(),
@@ -146,16 +148,15 @@ export function installVoiceBubble(options: {
         camera: { active: cameraActive },
       });
   };
-  /** Hiding the bubble can hide the only sign of a live camera, so it turns the camera off too. */
   const hideBubble = () => {
     const hidden = host.hide();
-    if (hidden.available && cameraActive) void options.onCameraStop?.();
     sendPresentation();
     return hidden;
   };
   const ownsDesktop = (event: IpcMainInvokeEvent) =>
     event.sender.id === desktopWindow.webContents.id;
-  const ownsBubble = (event: IpcMainInvokeEvent) => event.sender.id === bubbleWindow.webContents.id;
+  const ownsBubble = (event: IpcMainInvokeEvent) =>
+    !bubbleWindow.isDestroyed() && event.sender.id === bubbleWindow.webContents.id;
 
   const trayIcon = nativeImage.createFromPath(path.join(bundleRoot, "app-icon.png"));
   if (trayIcon.isEmpty()) throw new Error("Overseer tray icon is unavailable");
@@ -272,7 +273,7 @@ export function installVoiceBubble(options: {
     const parsed = parseVoiceBubblePresentation(input, presentationEpoch, host.active());
     if (!parsed) return { available: false, reason: "invalid bubble presentation" };
     presentation = { activity: parsed.activity, text: parsed.text, audio: parsed.audio };
-    if (bubbleWindow.webContents.isDestroyed())
+    if (bubbleWindow.isDestroyed() || bubbleWindow.webContents.isDestroyed())
       return { available: false, reason: "voice bubble renderer is unavailable" };
     sendPresentation();
     return { available: true };
@@ -291,7 +292,7 @@ export function installVoiceBubble(options: {
   ipcMain.handle("voice-bubble-camera-stop", async (event) => {
     if (!ownsBubble(event) || !options.onCameraStop)
       return { available: false, reason: "camera stop is unavailable" };
-    await options.onCameraStop();
+    await options.onCameraStop("user");
     return { available: true };
   });
   ipcMain.handle("voice-bubble-clear-snapshot", async (event) => {
@@ -348,6 +349,7 @@ export function installVoiceBubble(options: {
       host.setLayout({ cameraVisible: active }, currentWorkArea());
       sendPresentation();
     },
+    canShowCamera: () => host.canShowCamera(),
     setCompact(compact: boolean) {
       const next = process.platform === "darwin" && compact;
       if (compactMode === next) return;

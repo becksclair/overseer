@@ -31,6 +31,7 @@ function fixture() {
     connection: { ...CONNECTION } as CameraConnection | undefined,
     reply: { ok: true, status: 204 } as { ok: boolean; status?: number },
     holdPosts: false,
+    canShow: true,
     release: [] as Array<() => void>,
   };
   const ports: CameraHostPorts = {
@@ -50,6 +51,7 @@ function fixture() {
     remove: async (request) => {
       log.push(`delete ${request.endpoint} ${request.headers["X-Camera-Id"]}`);
     },
+    canShowCamera: () => state.canShow,
     onActive: (active) => log.push(`active ${active}`),
     onStopped: (cameraId, reason) => {
       stopped.push([cameraId, reason]);
@@ -70,6 +72,15 @@ describe("camera host", () => {
     state.connection = undefined;
     expect(host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 }).ok).toBe(false);
     expect(host.active()).toBe(false);
+  });
+
+  test("does not begin when nothing could show that it is on", () => {
+    const { host, log, state } = fixture();
+    state.canShow = false;
+    const begun = host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    expect(begun).toMatchObject({ ok: false });
+    expect(host.active()).toBe(false);
+    expect(log).toEqual([]);
   });
 
   test("posts a frame with the contract's headers and the luma then JPEG body", async () => {
@@ -214,6 +225,7 @@ describe("camera host", () => {
       remove: async () => {
         throw new Error("offline");
       },
+      canShowCamera: () => true,
       onActive: () => {},
       onStopped: () => {},
     });

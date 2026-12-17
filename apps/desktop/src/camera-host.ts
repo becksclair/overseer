@@ -20,7 +20,12 @@ export interface CameraConnection {
   clientId: string;
 }
 
-export type CameraHostStopReason = "user" | "connection-changed" | "window-closed" | "system";
+export type CameraHostStopReason =
+  | "user"
+  | "connection-changed"
+  | "window-closed"
+  | "system"
+  | "indicator-lost";
 
 /** `ended` means this camera session is gone, so the page should stop. */
 export type CameraFrameResult = "accepted" | "refused" | "failed" | "ended";
@@ -36,6 +41,8 @@ export interface CameraHostPorts {
     signal: AbortSignal;
   }): Promise<{ ok: boolean; status?: number }>;
   remove(request: { endpoint: string; headers: Record<string, string> }): Promise<void>;
+  /** Whether the voice bubble can show that the camera is on. Without it there is no camera. */
+  canShowCamera(): boolean;
   /** Called when a session starts or ends, for the voice bubble. */
   onActive(active: boolean): void;
   /** Tells the page its camera was stopped here, so it releases the device. */
@@ -126,6 +133,11 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
         connection.connectionEpoch !== request.connectionEpoch
       )
         return { ok: false, reason: "The voice call is not connected" };
+      if (!ports.canShowCamera())
+        return {
+          ok: false,
+          reason: "The camera needs the floating voice bubble, which is not available.",
+        };
       const previous = session;
       session = { cameraId: request.cameraId, connection: { ...connection } };
       if (previous) void close(previous);

@@ -21,6 +21,7 @@ export type CameraStopReason =
   | "window-closed"
   | "track-ended"
   | "system"
+  | "indicator-lost"
   | "refused"
   | "connection-lost"
   | "start-failed";
@@ -85,6 +86,7 @@ export const CAMERA_NOTICES: Partial<Record<CameraStopReason, string>> = {
   "connection-changed": "Camera turned off. The call connection changed.",
   "track-ended": "Camera turned off. The camera stopped sending video.",
   system: "Camera turned off because the Mac slept or locked.",
+  "indicator-lost": "Camera turned off. The floating voice bubble closed.",
   refused: "Camera turned off. Overseer closed the camera session.",
   "connection-lost": "Camera turned off. The connection was lost.",
 };

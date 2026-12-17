@@ -18,8 +18,10 @@ function intersects(a: BubbleBounds, b: BubbleBounds): boolean {
 function fixture(bootstrapStatus = "ready") {
   const calls: string[] = [];
   let bounds = { x: 0, y: 0, width: 451, height: 374 };
+  const unseen: string[] = [];
   const controller: InputRegionController = {
     async set(rectangles) {
+      if (rectangles.length === 0) return { status: "invalid", reason: "fixture" };
       return { status: "submitted", generation: 1, rectCount: rectangles.length };
     },
     async restore() {
@@ -57,7 +59,11 @@ function fixture(bootstrapStatus = "ready") {
     show: () => calls.push("show"),
     showInactive: () => calls.push("show-inactive"),
   };
-  return { host: createVoiceBubbleHost(window, controller), calls, getBounds: () => bounds };
+  const host = createVoiceBubbleHost(window, controller, (reason) => {
+    unseen.push(reason);
+    host.setLayout({ cameraVisible: false });
+  });
+  return { host, calls, unseen, getBounds: () => bounds };
 }
 
 describe("voice bubble host", () => {
@@ -218,6 +224,27 @@ describe("voice bubble host", () => {
     expect(host.visible()).toBe(false);
     host.setLayout({ cameraVisible: true });
     expect(host.visible()).toBe(true);
+  });
+
+  test("turns the camera off whenever the bubble could no longer show it", async () => {
+    const region = [{ x: 0, y: 0, width: 10, height: 10 }];
+    const ways: Array<[string, (host: ReturnType<typeof fixture>["host"]) => unknown]> = [
+      ["user", (host) => host.hide()],
+      ["indicator-lost", (host) => host.exit()],
+      ["indicator-lost", (host) => host.dispose()],
+      ["indicator-lost", (host) => host.setRegions([])],
+    ];
+    for (const [reason, lose] of ways) {
+      const { host, unseen } = fixture();
+      expect(host.canShowCamera()).toBe(false);
+      await host.enter({ x: 0, y: 25, width: 1440, height: 800 }, false);
+      await host.setRegions(region);
+      expect(host.canShowCamera()).toBe(true);
+      host.setLayout({ cameraVisible: true });
+      expect(unseen).toEqual([]);
+      await lose(host);
+      expect(unseen).toEqual([reason]);
+    }
   });
 
   test("switches compact layout on and off mid-call without stealing focus or breaking hide/auto-hide", async () => {

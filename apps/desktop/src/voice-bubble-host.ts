@@ -42,6 +42,8 @@ export interface VoiceBubbleHost {
   active(): boolean;
   visible(): boolean;
   layout(): BubbleLayout;
+  /** Whether the bubble can show "Camera on" as soon as the main window is out of the way. */
+  canShowCamera(): boolean;
 }
 
 export const BUBBLE_WIDTH = 451;
@@ -93,6 +95,8 @@ function unavailable(reason: string) {
 export function createVoiceBubbleHost(
   window: BubbleWindow,
   controller: InputRegionController,
+  /** The camera is on and nothing could show it any more, so it has to go off. */
+  onCameraUnseen: (reason: "user" | "indicator-lost") => void = () => {},
 ): VoiceBubbleHost {
   let bubbleActive = false;
   let explicitlyHidden = false;
@@ -105,6 +109,11 @@ export function createVoiceBubbleHost(
   let lastWorkArea: BubbleBounds | undefined;
   let appliedBounds: BubbleBounds | undefined;
   let regionOperation: Promise<void> = Promise.resolve();
+
+  const canShowCamera = () => bubbleActive && regionsReady && !window.isDestroyed();
+  const checkCamera = () => {
+    if (cameraVisible && !canShowCamera()) onCameraUnseen("indicator-lost");
+  };
 
   function enqueueRegionOperation<T>(operation: () => Promise<T>): Promise<T> {
     const result = regionOperation.then(operation, operation);
@@ -159,9 +168,10 @@ export function createVoiceBubbleHost(
   }
 
   async function exit() {
-    if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     bubbleActive = false;
     regionsReady = false;
+    checkCamera();
+    if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     explicitlyHidden = false;
     lastWorkArea = undefined;
     appliedBounds = undefined;
@@ -180,6 +190,7 @@ export function createVoiceBubbleHost(
     window.setFocusable(false);
     window.hide();
     bubbleVisible = false;
+    if (cameraVisible) onCameraUnseen("user");
     return { available: true };
   }
 
@@ -226,6 +237,7 @@ export function createVoiceBubbleHost(
       const result = await controller.set(rectangles);
       regionsReady = result.status === "submitted";
       syncVisibility();
+      checkCamera();
       return result;
     });
   }
@@ -233,6 +245,7 @@ export function createVoiceBubbleHost(
   function dispose() {
     bubbleActive = false;
     regionsReady = false;
+    checkCamera();
     lastWorkArea = undefined;
     appliedBounds = undefined;
     if (!window.isDestroyed()) {
@@ -255,5 +268,6 @@ export function createVoiceBubbleHost(
     active: () => bubbleActive,
     visible: () => bubbleVisible,
     layout: () => ({ compact, snapshotVisible, cameraVisible }),
+    canShowCamera,
   };
 }

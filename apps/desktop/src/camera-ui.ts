@@ -165,6 +165,7 @@ function stopReason(reason: string) {
     case "system":
     case "connection-changed":
     case "window-closed":
+    case "indicator-lost":
       return reason;
     default:
       return "connection-changed";

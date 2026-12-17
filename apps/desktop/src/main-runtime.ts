@@ -931,6 +931,7 @@ function createWindow() {
         signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
       });
     },
+    canShowCamera: () => bubbleController?.canShowCamera() ?? false,
     onActive: (active) => bubbleController?.setCameraActive(active),
     onStopped: (cameraId, reason) => {
       if (!window.webContents.isDestroyed())
@@ -987,7 +988,7 @@ function createWindow() {
     onSnapshotCapture: triggerGestureSnapshot,
     onRegionSnapshotCapture: triggerGestureRegionSnapshot,
     onSnapshotClear: clearActiveSnapshot,
-    onCameraStop: () => cameraHost.stop("user"),
+    onCameraStop: (reason) => cameraHost.stop(reason),
     onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
