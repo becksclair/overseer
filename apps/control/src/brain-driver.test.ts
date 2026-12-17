@@ -2541,6 +2541,9 @@ describe("brain driver", () => {
         "base64",
       );
       const encoded = png.toString("base64");
+      // Another picture, so one window's pixels can be told from it.
+      const wholeDisplay =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQiFoAAAHQASMcErYsAAAAAElFTkSuQmCC";
       fixture.inspect((messages) => {
         wire.push(JSON.stringify(messages));
         if (correctingFile && wire.length === 2) {
@@ -2717,12 +2720,22 @@ describe("brain driver", () => {
                 if (wire.length) disposed = true;
               },
               async invoke(name) {
-                if (
-                  name === "desktop_list_windows" &&
-                  !(scenario === "blocked-drag" && wire.length)
-                ) {
+                if (name === "desktop_look") {
                   opening.push(name);
-                  return { kind: "windows", windows: [], omitted: 0 };
+                  if (scenario === "no-window")
+                    return { kind: "refused", code: "DisplayNotFound", reason: "" };
+                  return {
+                    kind: "screen",
+                    screen: {
+                      display: 0,
+                      width: 1,
+                      height: 1,
+                      displays: [{ index: 0, primary: true }],
+                      windows: [],
+                      png: Buffer.from(wholeDisplay, "base64"),
+                    },
+                    omitted: 0,
+                  };
                 }
                 calls.push(name);
                 if (name === "desktop_inspect_elements")
@@ -3103,7 +3116,7 @@ describe("brain driver", () => {
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 3 : skyDesktopTools.length);
         }
-        const lookups = ["desktop_list_windows", ...(withFile ? ["desktop_list_folder"] : [])];
+        const lookups = ["desktop_look", ...(withFile ? ["desktop_list_folder"] : [])];
         // A correction of a finished move has file tools only and makes its own checks.
         const requests =
           scenario === "read"
@@ -3113,7 +3126,7 @@ describe("brain driver", () => {
               : 1;
         // Read while the turn was judged, then erased: small talk, a question about the screen and
         // that correction, which has no use for the window list.
-        const unread = ["desktop_list_windows"];
+        const unread = ["desktop_look"];
         expect(opening).toEqual([
           ...(capture && scenario !== "read" ? unread : []),
           ...(scenario === "no-window"
