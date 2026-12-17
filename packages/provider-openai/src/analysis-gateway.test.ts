@@ -158,7 +158,6 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await ctx.speakAssistant("Tell me what happened.");
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
     expect(ctx.registerCalls.length).toBe(1);
-    const ordinaryBefore = ctx.ordinary.length;
 
     // Casual mention must NEVER enter analysis mode.
     await ctx.speakUser("We should build an analysis mode someday.");
@@ -242,6 +241,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     // User diagnostic question bypasses normal routing/register/Hindsight and routes to onAnalysisQuestion.
     const classifyBefore = ctx.classifyCalls.length;
     const registerBefore = ctx.registerCalls.length;
+    const ordinaryBefore = ctx.ordinary.length;
     const sentBeforeQuestion = ctx.socket.sent.length;
     await ctx.speakUser("What affect probabilities were detected?");
     await ctx.speakAssistant("Detected tired at 0.72.");
@@ -252,6 +252,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(ctx.registerCalls.length).toBe(registerBefore);
     expect(ctx.functionCalls).toHaveLength(0);
     expect(ctx.ordinary.length).toBe(ordinaryBefore);
+    const analysisStartTimes = new Set(ctx.turns.filter((t) => t.analysis).map((t) => t.startMs));
+    expect(ctx.ordinary.some((pair) => analysisStartTimes.has(pair.userStartMs))).toBe(false);
     expect(
       ctx.socket.sent
         .slice(sentBeforeQuestion)

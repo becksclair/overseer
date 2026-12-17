@@ -4441,6 +4441,10 @@ export class OpenAiLiveGateway {
       }
       call.ordinary?.privateContext();
       call.ordinary?.discard();
+      for (const waiting of call.unclaimed?.splice(0) ?? []) {
+        clearTimeout(waiting.timer);
+        waiting.settle();
+      }
       call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
       this.diagnose(call, "call.analysis", { active: true, forget: false, source: options.source });
       if (!already) {
