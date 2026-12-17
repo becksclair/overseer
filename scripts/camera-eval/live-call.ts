@@ -101,21 +101,30 @@ async function loadClip(page: PartnerScene["page"], path: string): Promise<void>
     });
     window.overseerSyntheticCamera = () => {
       const stream = video.captureStream();
+      // Held on its last picture rather than ended, which would turn the camera off.
+      const hold = setInterval(() => {
+        if (video.duration - video.currentTime > 0.3) return;
+        clearInterval(hold);
+        video.pause();
+        window.__clipHeldAt = Date.now();
+      }, 50);
       void video.play();
       return stream;
     };
   })()`);
 }
 
-/** The clip's clock and everything said since the last poll, stamped with clip time. */
+/** The clip's clock, which runs on while its last picture is held, and everything said since. */
 const POLL = (since: number) => `(() => {
   const clip = window.__clip;
   const now = Date.now();
+  const heldMs = window.__clipHeldAt ? now - window.__clipHeldAt : 0;
+  const nowMs = clip.currentTime * 1000 + heldMs;
   const trace = window.overseerSyntheticMic.trace;
   const words = trace.slice(${since}).map(({ at, type, transcript }) => ({
-    atMs: clip.currentTime * 1000 - (now - at), type, text: transcript ?? "",
+    atMs: nowMs - (now - at), type, text: transcript ?? "",
   }));
-  return { nowMs: clip.currentTime * 1000, ended: clip.ended, seen: trace.length, words };
+  return { nowMs, heldMs, seen: trace.length, words };
 })()`;
 
 async function main(): Promise<void> {
@@ -171,7 +180,7 @@ async function main(): Promise<void> {
     for (;;) {
       const poll = await page.evaluate<{
         nowMs: number;
-        ended: boolean;
+        heldMs: number;
         seen: number;
         words: Array<Words & { type: string }>;
       }>(POLL(seen));
@@ -195,11 +204,10 @@ async function main(): Promise<void> {
           `window.__partnerEvents.send(${JSON.stringify(JSON.stringify(cueEvent(cue)))})`,
         );
       }
-      if (poll.ended) break;
+      // Long enough to ask the last question and hear its answer.
+      if (poll.heldMs > 15_000) break;
       await Bun.sleep(150);
     }
-    // The last question can still be waiting for its answer.
-    await Bun.sleep(6_000);
     script.finish(clip.durationMs);
   };
 
