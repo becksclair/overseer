@@ -591,4 +591,71 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     ctx4.gateway.closeCall("sess-analysis");
     ctx5.gateway.closeCall("sess-analysis");
   });
+
+  test("dispatches Analysis Mode questions quickly on speech_stopped/delegation without cutting off mid-question pauses or plain exit", async () => {
+    const ctx = await setupAnalysisCall({
+      timing: {
+        userTurnGapMs: 1_200,
+        analysisPhraseGapMs: 120,
+        analysisQuestionGapMs: 140,
+        delegatedTurnGapMs: 800,
+        assistantTurnGapMs: 30,
+      },
+    });
+
+    // Real ASR garble of "Kate, freeze all motor functions" enters Analysis Mode quickly.
+    ctx.emitUserDelta("Kate, three solmotor functions");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+
+    // Diagnostic question + speech_stopped dispatches quickly (well under 1200ms userTurnGapMs).
+    const beforeFast = ctx.questions.length;
+    ctx.emitUserDelta("Why did the camera stay off?");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(200);
+    expect(ctx.questions.slice(beforeFast).map((q) => q.text)).toEqual([
+      "Why did the camera stay off?",
+    ]);
+
+    // Delegated Analysis Mode question dispatches quickly even without speech_stopped.
+    const beforeDelegated = ctx.questions.length;
+    ctx.emitUserDelta("What tools are bound?");
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-fast",
+      delegation: { id: "del-fast-1", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(220);
+    expect(ctx.questions.slice(beforeDelegated).map((q) => q.text)).toEqual([
+      "What tools are bound?",
+    ]);
+
+    // Mid-question pause followed by speech_started pushes timer out so the full question lands together.
+    const beforePaused = ctx.questions.length;
+    ctx.emitUserDelta("What did the affect judge");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(60);
+    ctx.emitSpeechStarted();
+    await Bun.sleep(140);
+    expect(ctx.questions.length).toBe(beforePaused);
+    ctx.emitUserDelta(" score just now?");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(200);
+    expect(ctx.questions.slice(beforePaused).map((q) => q.text)).toEqual([
+      "What did the affect judge score just now?",
+    ]);
+
+    // Plain "Kate, exit analysis mode" + speech_stopped STILL waits userTurnGapMs for "and forget this".
+    ctx.emitUserDelta("Kate, exit analysis mode");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(250);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx.emitUserDelta(" and forget this");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
+    ctx.gateway.closeCall("sess-analysis");
+  });
 });

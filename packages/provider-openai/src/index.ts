@@ -288,6 +288,8 @@ export const DEFAULT_TIMING = {
   userTurnGapMs: 1_600,
   /** Fast settle window for complete, non-prefix Analysis Mode triggers (enter / freeze / exit+forget). */
   analysisPhraseGapMs: 250,
+  /** Fast settle window for diagnostic questions during Analysis Mode once speech stops or delegates. */
+  analysisQuestionGapMs: 350,
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
   /**
@@ -1668,13 +1670,10 @@ export class OpenAiLiveGateway {
       call.userSpeechStopped = false;
       if (call.open.user) {
         call.open.user.speechStopped = undefined;
-        // If a fast analysis-phrase timer was armed while the user paused mid-sentence,
-        // push it back out to userTurnGapMs so continuing speech cannot falsely trigger.
+        // If a fast Analysis Mode trigger or question timer was armed while the user paused
+        // mid-sentence, push it back out to userTurnGapMs so continuing speech cannot commit early.
         const phrase = analysisModePhrase(call.open.user.text, call.assistantName);
-        if (
-          phrase &&
-          (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
-        ) {
+        if (call.analysis || phrase?.kind === "enter") {
           const extendedAt = Date.now() + this.timing.userTurnGapMs;
           if ((call.open.user.endsAt ?? 0) < extendedAt) {
             clearTimeout(call.open.user.timer);
@@ -2242,6 +2241,7 @@ export class OpenAiLiveGateway {
     const {
       userTurnGapMs,
       analysisPhraseGapMs,
+      analysisQuestionGapMs,
       delegatedTurnGapMs,
       handoffWordsMs,
       handoffSettleMs,
@@ -2252,6 +2252,16 @@ export class OpenAiLiveGateway {
       (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
     ) {
       const fastMs = turn.speechStopped ? Math.min(analysisPhraseGapMs, 100) : analysisPhraseGapMs;
+      return Math.min(userTurnGapMs, fastMs);
+    }
+    // Preserve full userTurnGapMs on plain "exit analysis mode" so "and forget this" is never cut off.
+    if (call.analysis && phrase?.kind === "exit" && !phrase.forget) {
+      return userTurnGapMs;
+    }
+    // Dispatch Analysis Mode diagnostic questions quickly once VAD stops or Live delegates.
+    if (call.analysis && (delegationId !== undefined || turn.speechStopped === true)) {
+      const fastMs =
+        delegationId !== undefined ? Math.min(analysisQuestionGapMs, 200) : analysisQuestionGapMs;
       return Math.min(userTurnGapMs, fastMs);
     }
     if (delegationId && glance?.ready && glance.text === turn.text.trim())
