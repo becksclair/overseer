@@ -7,6 +7,7 @@ import {
   globalShortcut,
   ipcMain,
   nativeTheme,
+  powerMonitor,
   protocol,
   session,
   shell,
@@ -60,6 +61,8 @@ import { installCloseToTray, showDesktopWindow } from "./desktop-window-lifecycl
 import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./owned-daemon.ts";
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
+import { resolveCameraAccess } from "./camera-access.ts";
+import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import {
   attachmentSelectionError,
@@ -131,6 +134,9 @@ type ControlHttpInit = Omit<RequestInit, "body"> & {
   duplex?: "half";
 };
 
+/** A camera request that has not been answered by now is a lost frame, well inside the 5 s limit. */
+const CAMERA_REQUEST_TIMEOUT_MS = 3_000;
+
 const packagedMac = process.platform === "darwin" && app.isPackaged;
 const primaryInstance = !packagedMac || app.requestSingleInstanceLock();
 const daemonDirectory = path.join(os.homedir(), ".overseer");
@@ -176,6 +182,8 @@ const snapshotUiByWindow = new Map<
     displayCapture(sequence: number, appName: string): void;
   }
 >();
+// Each window's open camera session, so a closing connection or window can end it.
+const cameraByWindow = new Map<number, CameraHost>();
 const openFile = promisify(execFile);
 const macMapHost = {
   systemVersion: process.getSystemVersion(),
@@ -394,6 +402,8 @@ async function captureConversationDesignQa(window: BrowserWindow) {
 
 function closeControl(webContentsId: number) {
   geminiContextStage.clear(webContentsId);
+  // The camera belongs to the connection it began on.
+  void cameraByWindow.get(webContentsId)?.stop("connection-changed");
   const record = controlSockets.get(webContentsId);
   controlSockets.delete(webContentsId);
   if (!record) return;
@@ -705,7 +715,13 @@ function createWindow() {
   );
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) =>
     callback(
-      permitsDesktopMedia(ownerWebContentsId, webContents.id, permission, details.requestingUrl),
+      permitsDesktopMedia(
+        ownerWebContentsId,
+        webContents.id,
+        permission,
+        details.requestingUrl,
+        "mediaTypes" in details ? details.mediaTypes : undefined,
+      ),
     ),
   );
   let bubbleController: VoiceBubbleController | undefined;
@@ -888,6 +904,81 @@ function createWindow() {
     setBubbleSnapshot({ active: false });
     return deleted;
   };
+  const cameraHost = createCameraHost({
+    connection: () => {
+      const record = controlSockets.get(ownerWebContentsId);
+      return record?.identity && record.socket.readyState === WebSocketClient.OPEN
+        ? {
+            sessionId: record.identity.sessionId,
+            connectionEpoch: record.identity.connectionEpoch,
+            clientId: record.clientId,
+          }
+        : undefined;
+    },
+    post: async ({ endpoint, headers, body, signal }) => {
+      const sent = await controlHttpRequest(endpoint, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS)]),
+      });
+      return sent.available ? { ok: true } : { ok: false, status: sent.status };
+    },
+    remove: async ({ endpoint, headers }) => {
+      await controlHttpRequest(endpoint, {
+        method: "DELETE",
+        headers,
+        signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
+      });
+    },
+    onActive: (active) => bubbleController?.setCameraActive(active),
+    onStopped: (cameraId, reason) => {
+      if (!window.webContents.isDestroyed())
+        window.webContents.send("camera-stopped", { cameraId, reason });
+    },
+  });
+  cameraByWindow.set(ownerWebContentsId, cameraHost);
+  const notFromDesktopCamera = "Camera requests must come from the desktop window";
+  window.webContents.ipc.handle("camera-available", async (event) => {
+    if (!fromDesktopPage(event)) return false;
+    const offered = await controlHttpRequest("/v1/camera", {
+      signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
+    });
+    return (
+      offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
+    );
+  });
+  window.webContents.ipc.handle("camera-access", (event) =>
+    fromDesktopPage(event)
+      ? resolveCameraAccess({
+          platform: process.platform,
+          preferences: systemPreferences,
+          // The same scripted-run switch as the synthetic microphone, and nothing else.
+          synthetic: process.argv.includes("--synthetic-mic"),
+        })
+      : { granted: false, reason: notFromDesktopCamera },
+  );
+  window.webContents.ipc.handle("camera-begin", (event, input) =>
+    fromDesktopPage(event) ? cameraHost.begin(input) : { ok: false, reason: notFromDesktopCamera },
+  );
+  window.webContents.ipc.handle("camera-frame", (event, frame) =>
+    fromDesktopPage(event) ? cameraHost.frame(frame) : "ended",
+  );
+  window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
+    if (fromDesktopPage(event)) await cameraHost.end(cameraId);
+  });
+  // A reload or navigation leaves the old page's camera behind unless it is ended here.
+  window.webContents.on("did-start-navigation", (navigation) => {
+    if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");
+  });
+  const stopCameraForSleep = () => void cameraHost.stop("system");
+  powerMonitor.on("suspend", stopCameraForSleep);
+  powerMonitor.on("lock-screen", stopCameraForSleep);
+  window.once("closed", () => {
+    powerMonitor.off("suspend", stopCameraForSleep);
+    powerMonitor.off("lock-screen", stopCameraForSleep);
+    cameraByWindow.delete(ownerWebContentsId);
+  });
   bubbleController = installVoiceBubble({
     desktopWindow: window,
     bundleRoot,
@@ -896,14 +987,17 @@ function createWindow() {
     onSnapshotCapture: triggerGestureSnapshot,
     onRegionSnapshotCapture: triggerGestureRegionSnapshot,
     onSnapshotClear: clearActiveSnapshot,
+    onCameraStop: () => cameraHost.stop("user"),
     onBubbleExit: resetWindowSnapshotUi,
     onOwnerDestroyed: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
     onOwnerRendererGone: () => {
       if (snapshotClearTimer) clearTimeout(snapshotClearTimer);
+      void cameraHost.stop("window-closed");
       closeGemini(ownerWebContentsId);
       closeControl(ownerWebContentsId);
     },
@@ -1236,6 +1330,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
         livePersona: message.livePersona,
       };
       record.openaiDataChannelId = message.openaiDataChannelId;
+      void cameraByWindow.get(event.sender.id)?.reconcile();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
       geminiCoordinator.controlConnected(
         event.sender.id,
@@ -1305,6 +1400,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
     });
     if (isCurrentControlRecord(controlSockets.get(event.sender.id), record)) {
       controlSockets.delete(event.sender.id);
+      void cameraByWindow.get(event.sender.id)?.stop("connection-changed");
       snapshotUiByWindow.get(event.sender.id)?.reset();
       bubbleByWindow.get(event.sender.id)?.setCompact(false);
       if (record.identity)

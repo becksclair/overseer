@@ -22,6 +22,27 @@
         <button id="interrupt-speech" type="button" hidden aria-hidden="true" disabled></button>
       </header>
 
+      <div class="camera-dock">
+        <section class="camera-panel" id="camera-panel" aria-label="Camera" hidden>
+          <video
+            id="camera-preview"
+            class="camera-panel__video"
+            muted
+            playsinline
+            autoplay
+            aria-hidden="true"
+            tabindex="-1"
+          ></video>
+          <div class="camera-panel__bar">
+            <span class="camera-panel__dot" aria-hidden="true"></span>
+            <strong id="camera-title">Camera on</strong>
+            <button class="camera-panel__stop" id="camera-stop" type="button">Stop</button>
+          </div>
+        </section>
+        <p class="camera-notice" id="camera-notice" hidden></p>
+        <span id="camera-live" class="computer-use-sr-only" role="status" aria-live="polite"></span>
+      </div>
+
       <aside class="session-library" aria-labelledby="session-library-title">
         <div class="session-library__heading">
           <div>
@@ -279,6 +300,31 @@
                     <rect x="2" y="3" width="20" height="14" rx="2" />
                     <path d="M8 21h8M12 17v4" />
                     <path d="M10 7.5l5.5 3-2.6.8-.9 2.7z" />
+                  </svg>
+                </button>
+                <button
+                  id="camera-toggle"
+                  class="icon-button icon-button--computer-use icon-button--camera"
+                  type="button"
+                  aria-label="Camera: Off"
+                  aria-pressed="false"
+                  title="Turn the camera on"
+                  hidden
+                  disabled
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M15 10.5 21 7v10l-6-3.5" />
+                    <rect x="2" y="6" width="13" height="12" rx="2" />
                   </svg>
                 </button>
                 <span id="operator-picker-root"></span>
