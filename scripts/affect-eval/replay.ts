@@ -46,6 +46,8 @@ export interface ReplayWindow {
   fromMs: SceneMs;
   toMs: SceneMs;
   perceivedState: PerceivedState;
+  /** Optional list of acceptable perceived states (defaults to `[perceivedState]`). */
+  acceptableStates?: readonly PerceivedState[];
   /** Allowed social actions for this window. `socialActions` is accepted as an alias. */
   allowedActions?: readonly SocialAction[];
   socialActions?: readonly SocialAction[];
@@ -53,6 +55,8 @@ export interface ReplayWindow {
   expectedAction?: SocialAction;
   isHardNegative?: boolean;
   ownerExpected?: boolean;
+  /** True when a repeated acute distress window is expected to be suppressed by cooldown. */
+  cooldownExpected?: boolean;
 }
 
 /** Owner-gate ground truth interval. `ownerExpected: false` means non-owner footage. */

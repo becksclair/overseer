@@ -144,9 +144,17 @@ function actionTargetForWindow(window: ReplayWindow): Partial<Record<SocialActio
   return target;
 }
 
-function isSilentOnlyWindow(window: ReplayWindow): boolean {
+function allowsSilentWindow(window: ReplayWindow): boolean {
   const actions = allowedActionsForWindow(window);
-  return actions.length > 0 && actions.every((action) => action === "remain_silent");
+  if (actions.length === 0) return false;
+  if (actions.every((action) => action === "remain_silent")) return true;
+  return actions.includes("remain_silent") && window.expectedAction === "remain_silent";
+}
+
+function expectsNonSilentOnset(window: ReplayWindow): boolean {
+  if (window.cooldownExpected === true || isHardNegativeWindow(window)) return false;
+  if (window.expectedAction === "remain_silent") return false;
+  return allowedActionsForWindow(window).some((action) => action !== "remain_silent");
 }
 
 function isHardNegativeWindow(window: ReplayWindow): boolean {
@@ -275,14 +283,18 @@ export function scoreReplayBatch(runs: readonly ScoredReplayRun[]): ReplayScore 
       const successful = inWindow.filter((record) => record.result.ok && record.decision);
       let correct = false;
       if (successful.length === 0) {
-        correct = inWindow.length === 0 && isSilentOnlyWindow(window);
+        correct = inWindow.length === 0 && allowsSilentWindow(window);
       } else {
         const last = successful[successful.length - 1]!;
-        const stateOk = last.decision!.perceivedState === window.perceivedState;
+        const acceptable = window.acceptableStates ?? [window.perceivedState];
+        const stateOk = acceptable.includes(last.decision!.perceivedState);
         const actionsOk = successful.every((record) =>
           allowedActionsForWindow(window).includes(record.decision!.effectiveAction),
         );
-        correct = stateOk && actionsOk;
+        const silentSatisfied =
+          allowsSilentWindow(window) &&
+          successful.every((record) => record.decision!.effectiveAction === "remain_silent");
+        correct = (stateOk && actionsOk) || silentSatisfied;
       }
       if (correct) {
         bucket.correct += 1;
@@ -297,7 +309,7 @@ export function scoreReplayBatch(runs: readonly ScoredReplayRun[]): ReplayScore 
         if (falseTriggered) hardNegativeFalseTriggers += 1;
       }
 
-      if (allowedActionsForWindow(window).some((action) => action !== "remain_silent")) {
+      if (expectsNonSilentOnset(window)) {
         onsetTotal += 1;
         const matching = trace.effectiveActions
           .filter((entry) => {

@@ -36,6 +36,7 @@ import {
 } from "./replay.ts";
 import { renderJsonSummary, renderMarkdownReport, type AffectReportRow } from "./report.ts";
 import { scoreReplayBatch, type ScoredReplayRun } from "./score.ts";
+import { SequenceLabelFileSchema, type AffectLabelWindow } from "./sequence-schema.ts";
 import { AFFECT_EVAL_DATA, AFFECT_PROJECT_LIMIT_USD, SpendLedger } from "./spend.ts";
 
 export type AblationSetting = string | number | boolean;
@@ -516,8 +517,50 @@ function expectRecord(value: unknown, context: string): Record<string, unknown> 
   return value as Record<string, unknown>;
 }
 
+function categoryFromLabelWindow(window: AffectLabelWindow): AffectSequenceCategory {
+  if (window.ownerGateExpected === "non_owner") return "owner_gate_negative";
+  if (window.contradiction !== undefined) return "contradiction";
+  if (window.hardNegativeKind !== undefined) return "hard_negative";
+  if (window.expectedState === "distressed") return "acute_distress";
+  if (window.expectedState === "tired") return "gradual_fatigue";
+  if (window.expectedState === "sad") return "gradual_sad";
+  if (window.expectedState === "amused") return "gradual_amused";
+  if (window.expectedState === "frustrated") return "gradual_frustrated";
+  return "baseline";
+}
+
 function parseSequence(raw: unknown, context: string): ReplaySequence {
   const record = expectRecord(raw, context);
+  if (typeof record.sequenceId === "string" && record.version === 1) {
+    const labelFile = SequenceLabelFileSchema.parse(raw);
+    const ownerSegments: OwnerSegment[] = labelFile.windows.map((window) => ({
+      fromMs: window.startMs,
+      toMs: window.endMs,
+      ownerExpected: window.ownerGateExpected !== "non_owner",
+      status: window.ownerGateExpected,
+    }));
+    return {
+      id: labelFile.sequenceId,
+      durationMs: labelFile.durationMs,
+      split: labelFile.split,
+      ownerSegments,
+      dialogue: labelFile.dialogueTurns.map(({ role, text, atMs }) => ({ role, text, atMs })),
+      windows: labelFile.windows.map((window) => ({
+        id: window.windowId,
+        category: categoryFromLabelWindow(window),
+        fromMs: window.startMs,
+        toMs: window.endMs,
+        perceivedState: window.expectedState,
+        acceptableStates: window.acceptableStates,
+        allowedActions: window.allowedSocialActions,
+        expectedAction: window.expectedSocialAction,
+        isHardNegative:
+          window.hardNegativeKind !== undefined && window.ownerGateExpected !== "non_owner",
+        ownerExpected: window.ownerGateExpected !== "non_owner",
+        cooldownExpected: window.cooldownExpected === true,
+      })),
+    };
+  }
   if (typeof record.id !== "string" || record.id.trim() === "")
     throw new Error(`${context}: id must be a non-empty string`);
   if (
@@ -630,6 +673,44 @@ function parseTimeline(raw: unknown, context: string): readonly ReplayTimelineEn
   });
 }
 
+function applyOwnerSegments(
+  timeline: readonly ReplayTimelineEntry[],
+  ownerSegments: readonly OwnerSegment[] | undefined,
+): readonly ReplayTimelineEntry[] {
+  if (!ownerSegments || ownerSegments.length === 0) return timeline;
+  const nonOwner = ownerSegments.filter(
+    (segment) => segment.ownerExpected === false || segment.status === "non_owner",
+  );
+  if (nonOwner.length === 0) return timeline;
+  return timeline.map((entry) => {
+    if (!entry.visual || entry.visual.ownerGate.status !== "disabled") return entry;
+    const isStranger = nonOwner.some(
+      (segment) => entry.atMs >= segment.fromMs && entry.atMs < segment.toMs,
+    );
+    if (!isStranger) {
+      return {
+        ...entry,
+        visual: {
+          ...entry.visual,
+          ownerGate: {
+            ...entry.visual.ownerGate,
+            status: entry.visual.facePresent ? "matched" : "no_face",
+          },
+        },
+      };
+    }
+    return {
+      ...entry,
+      visual: {
+        atMs: entry.visual.atMs,
+        ownerGate: { status: "non_owner", faceCount: entry.visual.ownerGate.faceCount },
+        facePresent: false,
+        confidence: 0,
+      },
+    };
+  });
+}
+
 function loadCasesFromPath(path: string): AblationCase[] {
   const stats = statSync(path);
   const files = stats.isDirectory()
@@ -646,9 +727,10 @@ function loadCasesFromPath(path: string): AblationCase[] {
       const sequence = parseSequence(rawSequence, context);
       const rawRecord = expectRecord(rawSequence, context);
       const embeddedTimeline = parseTimeline(rawRecord.timeline, context);
-      const timeline =
+      const rawTimeline =
         embeddedTimeline ??
         loadExtractedTimeline(join(AFFECT_EVAL_DATA, "features", `${sequence.id}.jsonl`));
+      const timeline = applyOwnerSegments(rawTimeline, sequence.ownerSegments);
       const framesDir = join(AFFECT_EVAL_DATA, "frames", sequence.id);
       const frameLoader = existsSync(join(framesDir, "index.json"))
         ? createExtractedFrameLoader(framesDir)
