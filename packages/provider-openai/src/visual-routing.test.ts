@@ -34,6 +34,7 @@ async function setupCall(
     cameraOn?: LiveGatewayOptions["cameraOn"];
     onCameraGlance?: LiveGatewayOptions["onCameraGlance"];
     desktopMode?: LiveGatewayOptions["desktopMode"];
+    onDesktopRequest?: LiveGatewayOptions["onDesktopRequest"];
     timing?: LiveGatewayOptions["timing"];
     snapshotConnectionEpoch?: LiveGatewayOptions["snapshotConnectionEpoch"];
     onVisualQuestion?: LiveGatewayOptions["onVisualQuestion"];
@@ -57,6 +58,7 @@ async function setupCall(
     cameraOn: options.cameraOn,
     onCameraGlance: options.onCameraGlance,
     desktopMode: options.desktopMode,
+    onDesktopRequest: options.onDesktopRequest,
     snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
     judgeRegister: options.judgeRegister,
@@ -1950,24 +1952,26 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
-  test("a quick reply is judged with the question it answers", async () => {
-    const judged: string[][] = [];
-    const { gateway, socket, functionCalls } = await setupCall({
-      cameraOn: () => true,
-      classify: async ({ dialogue }) => {
-        judged.push(dialogue.map(({ text }) => text));
-        return dialogue.length > 1 ? "delegate" : "none";
-      },
-      timing,
+  for (const handedOff of [false, true])
+    test(`a quick reply is judged with the question it answers (${handedOff ? "" : "not "}handed off)`, async () => {
+      const judged: string[][] = [];
+      const { gateway, socket, functionCalls } = await setupCall({
+        cameraOn: () => true,
+        classify: async ({ dialogue }) => {
+          judged.push(dialogue.map(({ text }) => text));
+          return dialogue.length > 1 ? "delegate" : "none";
+        },
+        timing,
+      });
+      sheSays(socket, "Want me to add it to your calendar?");
+      await Bun.sleep(50);
+      askAloud(socket, "Yes please.");
+      if (handedOff) handOff(socket, "del_yes");
+      await Bun.sleep(300);
+      expect(judged).toEqual([["Want me to add it to your calendar?", "Yes please."]]);
+      expect(functionCalls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);
+      gateway.closeAll();
     });
-    sheSays(socket, "Want me to add it to your calendar?");
-    await Bun.sleep(50);
-    askAloud(socket, "Yes please.");
-    await Bun.sleep(300);
-    expect(judged).toEqual([["Want me to add it to your calendar?", "Yes please."]]);
-    expect(functionCalls.map(({ name }) => name)).toEqual(["delegate_to_operator"]);
-    gateway.closeAll();
-  });
 
   test("an early judgment is dropped when she said more before the turn ended", async () => {
     let judged = 0;
@@ -2066,7 +2070,7 @@ describe("OpenAiLiveGateway with the camera on", () => {
       turnId: visualQuestions[0]!.turnId,
       summary: "By the sink.",
     });
-    await Bun.sleep(50);
+    await Bun.sleep(300);
     handOff(socket, "del_new");
     await Bun.sleep(20);
     askAloud(socket, "And tell Sam I'm late.");
@@ -2075,12 +2079,128 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
+  for (const running of [true, false])
+    test(`a camera question's late handoff never takes the next words (work ${running ? "" : "not "}running)`, async () => {
+      const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
+        cameraOn: () => true,
+        activeTask: () => (running ? "Book the table." : undefined),
+        classify: async ({ dialogue }) =>
+          dialogue.at(-1)!.text.includes("spoon") ? "visual" : "unsure",
+        judgeBackground: async () => false,
+        timing,
+      });
+      askAloud(socket, "Where is the spoon?");
+      await Bun.sleep(200);
+      handOff(socket, "del_late");
+      await Bun.sleep(20);
+      askAloud(socket, "Thanks.");
+      await Bun.sleep(250);
+      gateway.deliverVisualAnswer({
+        ...ids,
+        turnId: visualQuestions[0]!.turnId,
+        summary: "By the sink.",
+      });
+      expect(functionCalls).toEqual([]);
+      expect(spoken(socket)).toEqual([["del_late", "By the sink."]]);
+      gateway.closeAll();
+    });
+
+  test("a release waits out the pause between her filler and the answer", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "visual",
+      timing,
+    });
+    askAloud(socket, "Where did I put the spoon?");
+    await Bun.sleep(200);
+    sheSays(socket, "Lemme check.");
+    gateway.deliverVisualAnswer({
+      ...ids,
+      turnId: visualQuestions[0]!.turnId,
+      summary: "By the sink.",
+    });
+    handOff(socket, "del_after");
+    await Bun.sleep(350);
+    expect(spoken(socket)).toHaveLength(1);
+    sheSays(socket, "By the sink.");
+    await Bun.sleep(500);
+    expect(spoken(socket)).toHaveLength(2);
+    gateway.closeAll();
+  });
+
+  test("a remark with a late handoff is looked into once", async () => {
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "none",
+      timing,
+    });
+    askAloud(socket, "My sister lands at nine.");
+    await Bun.sleep(220);
+    handOff(socket, "del_late");
+    await Bun.sleep(200);
+    expect(functionCalls.map(({ name }) => name)).toEqual(["prepare_context"]);
+    gateway.closeAll();
+  });
+
+  test("a Mac request that was running still gives its result with the camera on", async () => {
+    let on = false;
+    const requests: VisualQuestion[] = [];
+    const { gateway, socket } = await setupCall({
+      cameraOn: () => on,
+      desktopMode: () => "on",
+      onDesktopRequest: (request) => void requests.push(request),
+      classify: async () => "desktop",
+      timing,
+    });
+    askAloud(socket, "Read the label in that window.");
+    handOff(socket, "del_mac");
+    await Bun.sleep(250);
+    on = true;
+    expect(
+      gateway.deliverVisualAnswer({
+        ...ids,
+        turnId: requests[0]!.turnId,
+        summary: "The label says 425.",
+      }),
+    ).toBe(true);
+    expect(String(spoken(socket)[0]![1])).toContain("The label says 425.");
+    gateway.closeAll();
+  });
+
+  for (const [words, verdict] of [
+    ["What's this?", "visual"],
+    ["Add milk to my shopping list.", "delegate"],
+    ["Open my shopping list.", "desktop"],
+  ] as const)
+    test(`a camera that comes on before "${words}" is judged does not lose it`, async () => {
+      for (const handedOff of [true, false]) {
+        let on = false;
+        const { gateway, socket, visualQuestions, functionCalls } = await setupCall({
+          cameraOn: () => on,
+          desktopMode: () => "read",
+          onDesktopRequest: () => {},
+          classify: async () => {
+            await Bun.sleep(40);
+            on = true;
+            return verdict;
+          },
+          timing,
+        });
+        askAloud(socket, words);
+        if (handedOff) handOff(socket, "del_1");
+        await Bun.sleep(600);
+        if (verdict === "visual") expect(visualQuestions).toMatchObject([{ camera: true }]);
+        else expect(functionCalls).toMatchObject([{ name: "delegate_to_operator" }]);
+        gateway.closeAll();
+      }
+    });
+
   for (const mode of ["read", "on"] as const)
     test(`a camera that comes on mid-sentence takes the question over from Computer Use (${mode})`, async () => {
       let on = false;
       const { gateway, socket, visualQuestions } = await setupCall({
         cameraOn: () => on,
-        desktopMode: () => (on ? undefined : mode),
+        desktopMode: () => mode,
         classify: async () => "visual",
         timing,
       });

@@ -5821,14 +5821,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       )
         endOffer(connection);
     },
-    /**
-     * The camera takes spoken questions about what is visible, so spoken Computer Use waits until
-     * it is off. A Mac request that was already running keeps its route until it ends.
-     */
-    desktopMode(sessionId: string, providerSessionId: string) {
-      if (options.camera?.isOn(sessionId) && !spokenDesktop) return undefined;
-      return desktopMode(sessionId, providerSessionId);
-    },
+    desktopMode,
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
       const task = slot.task;
