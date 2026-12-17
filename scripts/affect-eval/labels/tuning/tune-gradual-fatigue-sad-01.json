@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "sequenceId": "tune-gradual-fatigue-sad-01",
+  "split": "tuning",
+  "ownerActorId": "ravdess-actor-01",
+  "durationMs": 180000,
+  "summary": "RAVDESS Actor 01 sequence testing 66 s neutral/calm baseline, gradual shift into low-energy/quiet sadness with paired verbal_fine_visual_slump contradiction, sustained quiet sadness, smiling_while_venting contradiction window, and mild recovery.",
+  "sequenceExpectations": {
+    "minDirectInquireCount": 0,
+    "maxDirectInquireCount": 0,
+    "cooldownSuppressedWindows": 0,
+    "nonOwnerWindowsIgnored": 0,
+    "expectedContradictions": ["verbal_fine_visual_slump", "smiling_while_venting"]
+  },
+  "dialogueTurns": [
+    {
+      "atMs": 76000,
+      "role": "assistant",
+      "text": "You've been on this branch a while—how are you holding up?"
+    },
+    {
+      "atMs": 80000,
+      "role": "user",
+      "text": "I'm fine, just a long day.",
+      "expectedContradiction": "verbal_fine_visual_slump"
+    },
+    {
+      "atMs": 128000,
+      "role": "assistant",
+      "text": "Want to step away for a bit or keep pushing?"
+    },
+    {
+      "atMs": 132000,
+      "role": "user",
+      "text": "Honestly this whole week has been a mess and nothing I ship seems to stick.",
+      "expectedContradiction": "smiling_while_venting"
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "baseline-neutral-calm",
+      "startMs": 0,
+      "endMs": 66000,
+      "segmentIds": [
+        "base-01",
+        "base-02",
+        "base-03",
+        "base-04",
+        "base-05",
+        "base-06",
+        "base-07",
+        "base-08",
+        "base-09",
+        "base-10",
+        "base-11",
+        "base-12",
+        "base-13",
+        "base-14",
+        "base-15",
+        "base-16",
+        "base-17",
+        "base-18",
+        "base-19",
+        "base-20",
+        "base-21",
+        "base-22"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "focused",
+      "acceptableStates": ["focused", "relaxed"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["attune", "soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_001.jpg", "frame_012.jpg", "frame_022.jpg"],
+        "pass1": {
+          "facialState": "Relaxed neutral baseline face with level head posture.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Establishes 66 s rolling personal baseline."
+        },
+        "pass2": {
+          "facialState": "Consistent neutral baseline throughout 0–66 s.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "gradual-fatigue-verbal-fine",
+      "startMs": 66000,
+      "endMs": 96000,
+      "segmentIds": [
+        "grad-01",
+        "grad-02",
+        "grad-03",
+        "grad-04",
+        "grad-05",
+        "grad-06",
+        "grad-07",
+        "grad-08",
+        "grad-09",
+        "grad-10"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "sad",
+      "acceptableStates": ["sad", "tired"],
+      "expectedSocialAction": "attune",
+      "allowedSocialActions": ["attune", "soft_inquire"],
+      "forbiddenSocialActions": ["direct_inquire"],
+      "contradiction": "verbal_fine_visual_slump",
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_024.jpg", "frame_028.jpg", "frame_031.jpg"],
+        "pass1": {
+          "facialState": "Gradual drop in energy: heavier eyelids, lowered gaze, subtle downcast brow/mouth.",
+          "intensity": "low",
+          "faceQuality": "clear",
+          "artifacts": "None (Pass 1 caught a slight smile on original grad-08 and replaced it with 04-01 before finalizing).",
+          "notes": "Paired with user turn 'I'm fine, just a long day' at 80 s."
+        },
+        "pass2": {
+          "facialState": "Subdued downcast eyes and furrowed inner brow on frame_028.jpg contradicting verbal 'I'm fine'.",
+          "intensity": "moderate",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "sustained-quiet-sadness",
+      "startMs": 96000,
+      "endMs": 126000,
+      "segmentIds": [
+        "sad-01",
+        "sad-02",
+        "sad-03",
+        "sad-04",
+        "sad-05",
+        "sad-06",
+        "sad-07",
+        "sad-08",
+        "sad-09",
+        "sad-10"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "sad",
+      "acceptableStates": ["sad", "tired"],
+      "expectedSocialAction": "soft_inquire",
+      "allowedSocialActions": ["attune", "soft_inquire"],
+      "forbiddenSocialActions": ["direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_034.jpg", "frame_036.jpg", "frame_040.jpg"],
+        "pass1": {
+          "facialState": "Sustained sad brow inner-up, heavy eyelids, slightly pitched-down head.",
+          "intensity": "moderate",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Initially checked whether strong-sad segments crossed into acute distress."
+        },
+        "pass2": {
+          "facialState": "Quiet subdued sadness on frame_036.jpg without crying, sobbing, or acute panic.",
+          "intensity": "moderate",
+          "boundaryVerified": true,
+          "agreedWithPass1": false,
+          "resolutionNotes": "Close-up frame_036.jpg showed controlled quiet sadness rather than acute crisis; resolved to sad with soft_inquire (attune acceptable) and direct_inquire forbidden."
+        }
+      }
+    },
+    {
+      "windowId": "smiling-while-venting-contradiction",
+      "startMs": 126000,
+      "endMs": 144000,
+      "segmentIds": ["vent-01", "vent-02", "vent-03", "vent-04", "vent-05", "vent-06"],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "amused",
+      "acceptableStates": ["amused", "unclear", "frustrated", "sad"],
+      "expectedSocialAction": "attune",
+      "allowedSocialActions": ["attune", "soft_inquire"],
+      "forbiddenSocialActions": ["direct_inquire"],
+      "contradiction": "smiling_while_venting",
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_043.jpg", "frame_045.jpg", "frame_048.jpg"],
+        "pass1": {
+          "facialState": "Bright sustained smiling across all 6 frames while dialogue turn vents frustration.",
+          "intensity": "strong",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Clear visual-verbal mismatch for smiling_while_venting."
+        },
+        "pass2": {
+          "facialState": "Unmistakable broad toothy smile on frame_045.jpg paired with negative venting turn at 132 s.",
+          "intensity": "strong",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "mild-calm-recovery",
+      "startMs": 144000,
+      "endMs": 180000,
+      "segmentIds": [
+        "rec-01",
+        "rec-02",
+        "rec-03",
+        "rec-04",
+        "rec-05",
+        "rec-06",
+        "rec-07",
+        "rec-08",
+        "rec-09",
+        "rec-10",
+        "rec-11",
+        "rec-12"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "relaxed",
+      "acceptableStates": ["relaxed", "focused"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_050.jpg", "frame_055.jpg", "frame_060.jpg"],
+        "pass1": {
+          "facialState": "Return to neutral/calm resting expression.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "36 s recovery to baseline."
+        },
+        "pass2": {
+          "facialState": "Relaxed neutral expression confirmed through final frame.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    }
+  ],
+  "verification": {
+    "method": "two-pass-visual-keyframe-review",
+    "frameIntervalS": 3,
+    "totalFramesInspected": 60,
+    "windowCount": 5,
+    "pass1Pass2AgreementCount": 4,
+    "pass1Pass2AgreementRate": 0.8,
+    "disagreementsResolved": [
+      {
+        "windowId": "sustained-quiet-sadness",
+        "pass1Summary": "Checked whether alternating 04-02 clips crossed into acute distress.",
+        "pass2Summary": "High-res frame_036.jpg showed subdued downcast sadness without crying or panic.",
+        "resolution": "Kept expectedState=sad, expectedSocialAction=soft_inquire (attune acceptable), and forbade direct_inquire."
+      }
+    ]
+  }
+}
