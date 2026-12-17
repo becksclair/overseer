@@ -142,6 +142,9 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
     "createGeminiEphemeralToken", "uploadChatAttachment",
+    "listPlugins", "installPlugin", "uninstallPlugin", "setPluginEnabled", "setPluginPermission",
+    "startPluginOAuth", "disconnectPluginOAuth", "upsertPluginMarketplace",
+    "removePluginMarketplace", "refreshPluginMarketplace",
   ])
   weak var audio: CallAudio?
   @MainActor var foreground = true
@@ -330,4 +333,14 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func endOpenAiCall(_ call: CAPPluginCall) { execute(call) }
   @objc func createGeminiEphemeralToken(_ call: CAPPluginCall) { execute(call) }
   @objc func uploadChatAttachment(_ call: CAPPluginCall) { execute(call) }
+  @objc func listPlugins(_ call: CAPPluginCall) { execute(call) }
+  @objc func installPlugin(_ call: CAPPluginCall) { execute(call) }
+  @objc func uninstallPlugin(_ call: CAPPluginCall) { execute(call) }
+  @objc func setPluginEnabled(_ call: CAPPluginCall) { execute(call) }
+  @objc func setPluginPermission(_ call: CAPPluginCall) { execute(call) }
+  @objc func startPluginOAuth(_ call: CAPPluginCall) { execute(call) }
+  @objc func disconnectPluginOAuth(_ call: CAPPluginCall) { execute(call) }
+  @objc func upsertPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
+  @objc func removePluginMarketplace(_ call: CAPPluginCall) { execute(call) }
+  @objc func refreshPluginMarketplace(_ call: CAPPluginCall) { execute(call) }
 }

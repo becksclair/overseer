@@ -111,6 +111,46 @@ enum DeviceAPI {
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults"
       if call.methodName == "patchDefaultSettings" { method = "PATCH" }
+    case "listPlugins": path = "/v1/plugins"
+    case "installPlugin":
+      path = "/v1/plugins/install"
+      method = "POST"
+    case "uninstallPlugin":
+      path = "/v1/plugins/uninstall"
+      method = "POST"
+    case "setPluginEnabled":
+      path = "/v1/plugins/enable"
+      method = "POST"
+    case "setPluginPermission":
+      path = "/v1/plugins/permission"
+      method = "POST"
+    case "startPluginOAuth":
+      path = "/v1/plugins/oauth/start"
+      method = "POST"
+    case "disconnectPluginOAuth":
+      path = "/v1/plugins/oauth/disconnect"
+      method = "POST"
+    case "upsertPluginMarketplace":
+      path = "/v1/plugins/marketplaces"
+      method = "POST"
+    case "removePluginMarketplace":
+      let id = try call.required("id")
+      guard id.range(of: "\\A[a-z0-9]+(?:[._-][a-z0-9]+)*\\z", options: .regularExpression) != nil
+      else {
+        throw DeviceError("Invalid marketplace ID")
+      }
+      path = "/v1/plugins/marketplaces/" + (try component(id))
+      method = "DELETE"
+      body = [:]
+    case "refreshPluginMarketplace":
+      let id = try call.required("id")
+      guard id.range(of: "\\A[a-z0-9]+(?:[._-][a-z0-9]+)*\\z", options: .regularExpression) != nil
+      else {
+        throw DeviceError("Invalid marketplace ID")
+      }
+      path = "/v1/plugins/marketplaces/" + (try component(id)) + "/refresh"
+      method = "POST"
+      body = [:]
     case "getReminders": path = "/v1/reminders"
     case "ackReminderItem":
       path = try "/v1/reminder-items/" + key("itemId") + "/ack"

@@ -101,7 +101,7 @@ import Foundation
             "type": established ? "resume" : mode,
             "owner": "android", "sessionId": sessionId, "provider": provider,
             "afterSequence": cursor,
-            "actionApprovalCards": 1, "draftCards": 1,
+            "actionApprovalCards": 1, "pluginApprovalCards": 1, "draftCards": 1,
             "callDevice": ["kind": "ipad", "name": name, "timeZone": TimeZone.current.identifier],
           ]
           if let callId {

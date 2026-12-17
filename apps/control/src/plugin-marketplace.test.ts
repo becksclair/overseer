@@ -8,6 +8,8 @@ import {
   fetchMarketplaceCatalog,
   installFromMarketplace,
   installFullPluginPackage,
+  isSafeHttpsArchiveUrl,
+  parseGitHubRepoUrl,
   uninstallFullPluginPackage,
 } from "./plugin-marketplace.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -426,4 +428,223 @@ test("CLI overseerd plugins install and uninstall round-trip cleanly", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("uses selective GitHub Trees download to skip large binaries and scopes Bearer token to GitHub hosts", async () => {
+  using env = makeTempEnv();
+  const files = samplePluginFiles("sky-cua");
+  const requestedUrls: string[] = [];
+  const authHeaders = new Map<string, string | null>();
+
+  const mpSha = "deadbeef".repeat(5);
+  const privSha = "cafebabe".repeat(5);
+
+  const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = String(input);
+    requestedUrls.push(href);
+    const headers = new Headers(init?.headers);
+    authHeaders.set(href, headers.get("authorization"));
+
+    if (
+      href ===
+      "https://raw.githubusercontent.com/becksclair/heliasar-marketplace/main/.agents/plugins/marketplace.json"
+    ) {
+      return Response.json({
+        name: "Heliasar",
+        plugins: [{ name: "sky-cua", source: { source: "local", path: "./plugins/sky-cua" } }],
+      });
+    }
+    if (
+      href ===
+      "https://api.github.com/repos/becksclair/heliasar-marketplace/git/trees/main?recursive=1"
+    ) {
+      return Response.json({
+        sha: mpSha,
+        truncated: false,
+        tree: [
+          { path: "plugins/sky-cua/plugin.json", type: "blob", size: files["plugin.json"].length },
+          { path: "plugins/sky-cua/mcp.json", type: "blob", size: files["mcp.json"].length },
+          {
+            path: "plugins/sky-cua/skills/sample-skill/SKILL.md",
+            type: "blob",
+            size: files["skills/sample-skill/SKILL.md"].length,
+          },
+          // Huge binary that would exceed the 32 MiB archive limit if a tarball were downloaded.
+          { path: "plugins/sky-cua/bin/sky-cua-service", type: "blob", size: 55_000_000 },
+          { path: "plugins/other-plugin/plugin.json", type: "blob", size: 100 },
+        ],
+      });
+    }
+    if (
+      href ===
+      `https://raw.githubusercontent.com/becksclair/heliasar-marketplace/${mpSha}/plugins/sky-cua/plugin.json`
+    ) {
+      return new Response(files["plugin.json"]);
+    }
+    if (
+      href ===
+      `https://raw.githubusercontent.com/becksclair/heliasar-marketplace/${mpSha}/plugins/sky-cua/mcp.json`
+    ) {
+      return new Response(files["mcp.json"]);
+    }
+    if (
+      href ===
+      `https://raw.githubusercontent.com/becksclair/heliasar-marketplace/${mpSha}/plugins/sky-cua/skills/sample-skill/SKILL.md`
+    ) {
+      return new Response(files["skills/sample-skill/SKILL.md"]);
+    }
+    if (
+      href ===
+      "https://api.github.com/repos/becksclair/private-connector/git/trees/main?recursive=1"
+    ) {
+      return Response.json({
+        sha: privSha,
+        truncated: false,
+        tree: [
+          { path: "plugin.json", type: "blob", size: files["plugin.json"].length },
+          { path: "mcp.json", type: "blob", size: files["mcp.json"].length },
+        ],
+      });
+    }
+    if (
+      href ===
+      `https://raw.githubusercontent.com/becksclair/private-connector/${privSha}/plugin.json`
+    ) {
+      return new Response(samplePluginFiles("private-connector")["plugin.json"]);
+    }
+    if (
+      href === `https://raw.githubusercontent.com/becksclair/private-connector/${privSha}/mcp.json`
+    ) {
+      return new Response(samplePluginFiles("private-connector")["mcp.json"]);
+    }
+    if (href === "https://codeload.github.com/becksclair/redirect-repo/tar.gz/main") {
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://storage.example.test/archive.tar.gz" },
+      });
+    }
+    if (href === "https://storage.example.test/archive.tar.gz") {
+      const tar = await new Bun.Archive(samplePluginFiles("redirected-pack"), {
+        compress: "gzip",
+      }).bytes();
+      return new Response(tar, { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  const installed = await installFromMarketplace(
+    "heliasar",
+    "https://github.com/becksclair/heliasar-marketplace",
+    "sky-cua",
+    {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: mockFetch,
+    },
+  );
+  expect(installed.plugin).toBe("sky-cua");
+  expect(installed.skills).toEqual(["sample-skill"]);
+  expect(requestedUrls.some((u) => u.includes("codeload.github.com"))).toBe(false);
+  expect(requestedUrls.some((u) => u.includes("sky-cua-service"))).toBe(false);
+
+  const directRes = await installFullPluginPackage(
+    "https://github.com/becksclair/private-connector",
+    {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      githubToken: "ghp_secret_test_token",
+      fetchFn: mockFetch,
+    },
+  );
+  expect(directRes.plugin).toBe("private-connector");
+  expect(
+    authHeaders.get(
+      "https://api.github.com/repos/becksclair/private-connector/git/trees/main?recursive=1",
+    ),
+  ).toBe("Bearer ghp_secret_test_token");
+  expect(
+    authHeaders.get(
+      `https://raw.githubusercontent.com/becksclair/private-connector/${privSha}/plugin.json`,
+    ),
+  ).toBe("Bearer ghp_secret_test_token");
+
+  // Redirect from codeload.github.com to a third-party CDN must NOT carry the GitHub Bearer token.
+  const redirectRes = await installFullPluginPackage(
+    "https://codeload.github.com/becksclair/redirect-repo/tar.gz/main",
+    {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      githubToken: "ghp_secret_test_token",
+      fetchFn: mockFetch,
+    },
+  );
+  expect(redirectRes.plugin).toBe("redirected-pack");
+  expect(authHeaders.get("https://codeload.github.com/becksclair/redirect-repo/tar.gz/main")).toBe(
+    "Bearer ghp_secret_test_token",
+  );
+  expect(authHeaders.get("https://storage.example.test/archive.tar.gz")).toBeNull();
+});
+
+test("rejects GitHub path traversal, Tailscale/CGNAT/local URLs, and installs GitHub release archives verbatim", async () => {
+  using env = makeTempEnv();
+
+  // S1: GitHub release & archive URLs must NOT be parsed as repo roots.
+  expect(
+    parseGitHubRepoUrl("https://github.com/owner/repo/releases/download/v1.0.0/pack.tar.gz"),
+  ).toBeUndefined();
+  expect(
+    parseGitHubRepoUrl("https://github.com/owner/repo/archive/refs/tags/v1.0.0.tar.gz"),
+  ).toBeUndefined();
+  expect(parseGitHubRepoUrl("https://github.com/owner/repo?tab=readme")).toBeUndefined();
+  expect(parseGitHubRepoUrl("https://github.com/owner/repo/tree/main/plugins/foo")).toEqual({
+    owner: "owner",
+    repo: "repo",
+    ref: "main",
+    path: "plugins/foo",
+  });
+
+  // S2: Dot segments in owner/repo must be rejected.
+  expect(parseGitHubRepoUrl("https://github.com/../user")).toBeUndefined();
+  expect(parseGitHubRepoUrl("https://github.com/owner/..")).toBeUndefined();
+  expect(parseGitHubRepoUrl("https://github.com/.hidden/repo")).toBeUndefined();
+
+  // S10: Tailscale CGNAT, multicast, and internal/local/ts.net hostnames must be rejected.
+  for (const unsafe of [
+    "https://100.64.0.1/a.tar.gz",
+    "https://100.127.255.254/a.tar.gz",
+    "https://224.0.0.1/a.tar.gz",
+    "https://vesper.tailnet.ts.net/a.tar.gz",
+    "https://box.local/a.tar.gz",
+    "https://svc.internal/a.tar.gz",
+  ]) {
+    expect(isSafeHttpsArchiveUrl(new URL(unsafe))).toBe(false);
+  }
+
+  // Installing a GitHub Releases .tar.gz with SHA-256 downloads the release asset verbatim.
+  const releaseTar = await new Bun.Archive(samplePluginFiles("release-pack"), {
+    compress: "gzip",
+  }).bytes();
+  const sha = createHash("sha256").update(releaseTar).digest("hex");
+  const releaseUrl =
+    "https://github.com/becksclair/release-pack/releases/download/v1.0.0/pack.tar.gz";
+  const releaseFetch = (async (input: RequestInfo | URL) => {
+    if (String(input) === releaseUrl) return new Response(releaseTar, { status: 200 });
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  const installed = await installFullPluginPackage(releaseUrl, {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+    expectedSha256: sha,
+    fetchFn: releaseFetch,
+  });
+  expect(installed.plugin).toBe("release-pack");
 });

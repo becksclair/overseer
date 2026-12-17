@@ -1,3 +1,15 @@
+import { registerPlugin } from "@capacitor/core";
+import {
+  pluginOAuthStartResponseSchema,
+  pluginsSnapshotSchema,
+  type PluginEnableRequest,
+  type PluginInstallRequest,
+  type PluginMarketplaceUpsertRequest,
+  type PluginOAuthDisconnectRequest,
+  type PluginOAuthStartRequest,
+  type PluginPermissionRequest,
+  type PluginUninstallRequest,
+} from "@overseer/protocol";
 import "@overseer/ui/styles.css";
 import { GlassControls } from "@overseer/ui/glass-controls";
 import {
@@ -10,36 +22,120 @@ import {
   DropdownMenuTrigger,
   History,
   Menu,
+  PluginsPanel,
   Settings,
+  type PluginsPanelApi,
 } from "@overseer/ui";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 
-type Panel = "sessions" | "settings";
+type Panel = "sessions" | "settings" | "plugins";
+
+type PluginsNativeBridge = {
+  listPlugins(): Promise<unknown>;
+  installPlugin(options: PluginInstallRequest): Promise<unknown>;
+  uninstallPlugin(options: PluginUninstallRequest): Promise<unknown>;
+  setPluginEnabled(options: PluginEnableRequest): Promise<unknown>;
+  setPluginPermission(options: PluginPermissionRequest): Promise<unknown>;
+  startPluginOAuth(options: PluginOAuthStartRequest): Promise<unknown>;
+  disconnectPluginOAuth(options: PluginOAuthDisconnectRequest): Promise<unknown>;
+  upsertPluginMarketplace(options: PluginMarketplaceUpsertRequest): Promise<unknown>;
+  removePluginMarketplace(options: { id: string }): Promise<unknown>;
+  refreshPluginMarketplace(options: { id: string }): Promise<unknown>;
+};
+
+const NativePlugins = registerPlugin<PluginsNativeBridge>("SecureCredential");
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
   else delete document.documentElement.dataset.panel;
+  document.dispatchEvent(new CustomEvent("overseer-panel-change", { detail: panel }));
+}
+
+function usePanelActive(panel: Panel) {
+  const [active, setActive] = useState(document.documentElement.dataset.panel === panel);
+  useEffect(() => {
+    const sync = () => setActive(document.documentElement.dataset.panel === panel);
+    sync();
+    document.addEventListener("overseer-panel-change", sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-panel"],
+    });
+    return () => {
+      document.removeEventListener("overseer-panel-change", sync);
+      observer.disconnect();
+    };
+  }, [panel]);
+  return active;
+}
+
+const androidPluginsApi: PluginsPanelApi = {
+  list: async () => pluginsSnapshotSchema.parse(await NativePlugins.listPlugins()),
+  install: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.installPlugin(request)),
+  uninstall: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.uninstallPlugin(request)),
+  setEnabled: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.setPluginEnabled(request)),
+  setPermission: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.setPluginPermission(request)),
+  startOAuth: async (request) =>
+    pluginOAuthStartResponseSchema.parse(await NativePlugins.startPluginOAuth(request)),
+  disconnectOAuth: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.disconnectPluginOAuth(request)),
+  upsertMarketplace: async (request) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.upsertPluginMarketplace(request)),
+  removeMarketplace: async (id) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.removePluginMarketplace({ id })),
+  refreshMarketplace: async (id) =>
+    pluginsSnapshotSchema.parse(await NativePlugins.refreshPluginMarketplace({ id })),
+  allowLocalPaths: false,
+  subscribeChanged: (listener) => {
+    const handler = () => listener();
+    document.addEventListener("overseer-plugins-changed", handler);
+    return () => document.removeEventListener("overseer-plugins-changed", handler);
+  },
+};
+
+function AndroidPluginsPanel() {
+  const active = usePanelActive("plugins");
+  const host = document.querySelector("#app") ?? document.body;
+  return createPortal(
+    <PluginsPanel
+      active={active}
+      onBack={() => setPanel("settings")}
+      api={androidPluginsApi}
+      className="panel"
+    />,
+    host,
+  );
 }
 
 function AndroidShell() {
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" aria-label="Open Overseer menu">
-          <Menu aria-hidden="true" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent className="glass-menu" align="end">
-        <DropdownMenuLabel>Overseer</DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => setPanel("sessions")}>
-          <History aria-hidden="true" /> Sessions
-        </DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => setPanel("settings")}>
-          <Settings aria-hidden="true" /> Settings
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <>
+      <AndroidPluginsPanel />
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon" aria-label="Open Overseer menu">
+            <Menu aria-hidden="true" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent className="glass-menu" align="end">
+          <DropdownMenuLabel>Overseer</DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => setPanel("sessions")}>
+            <History aria-hidden="true" /> Sessions
+          </DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setPanel("settings")}>
+            <Settings aria-hidden="true" /> Settings
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
   );
 }
 
@@ -54,5 +150,7 @@ createRoot(root).render(
 
 document.addEventListener("click", (event) => {
   const target = event.target;
-  if (target instanceof HTMLElement && target.closest("[data-close-panel]")) setPanel();
+  if (!(target instanceof HTMLElement)) return;
+  if (target.closest("[data-close-panel]")) setPanel();
+  else if (target.closest("[data-open-plugins]")) setPanel("plugins");
 });

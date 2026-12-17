@@ -20,6 +20,7 @@ import {
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { PluginManager } from "./plugin-manager.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
@@ -409,8 +410,9 @@ async function startDaemon(
   // Any subagent left idle/running from a prior crashed/restarted daemon cannot still be live.
   ledger.subagents.abandonUnsettled();
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
+  const pluginGrants = new PortableMcpGrants(ledger.database);
   const pluginMcpPool = new PortableMcpPool({
-    grants: new PortableMcpGrants(ledger.database),
+    grants: pluginGrants,
     stateStore: ledger.plugins,
     stateDirectory: pluginStateDir,
   });
@@ -438,6 +440,13 @@ async function startDaemon(
     stateDirectory: pluginStateDir,
     resolveModel: (agentType) =>
       agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
+  });
+  const pluginManager = new PluginManager({
+    stateStore: ledger.plugins,
+    grants: pluginGrants,
+    pool: pluginMcpPool,
+    stateDirectory: pluginStateDir,
+    onPluginInvalidated: (pluginName) => brainSubagents.closeForPlugin(pluginName),
   });
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
@@ -789,6 +798,7 @@ async function startDaemon(
     gmailLabelRead,
     codingWorkers,
     brainSubagents,
+    plugins: pluginManager,
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -902,6 +912,7 @@ async function startDaemon(
         await runtime.close();
       } finally {
         try {
+          pluginManager.close();
           await pluginMcpPool.close();
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();

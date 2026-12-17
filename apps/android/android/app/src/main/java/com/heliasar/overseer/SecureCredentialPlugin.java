@@ -102,6 +102,8 @@ public class SecureCredentialPlugin extends Plugin {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     // Reminder polls must never queue ahead of voice signaling on the io thread.
     private final ExecutorService reminderIo = Executors.newSingleThreadExecutor();
+    // Plugin installs and marketplace refreshes can take up to a minute and must not block voice signaling.
+    private final ExecutorService pluginIo = Executors.newSingleThreadExecutor();
     private final NativeCallbackState<PluginCall> callbackState = new NativeCallbackState<>();
     private boolean choosingSaveLocation;
     private final Handler controlTimer = new Handler(Looper.getMainLooper());
@@ -1025,6 +1027,52 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    private void runPluginHttp(PluginCall call, String path, String method, JSONObject body) {
+        runHttp(call, pluginIo, () -> executeRequest(Clients.REPORT, config(), path, method, body, null));
+    }
+
+    private void runPluginPost(PluginCall call, String path) {
+        try {
+            runPluginHttp(call, path, "POST", new JSONObject(call.getData().toString()));
+        } catch (Exception error) {
+            call.reject("Plugin request failed", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    private static String marketplacePath(String id, String suffix) {
+        if (id == null || !id.matches("^[a-z0-9]+(?:[._-][a-z0-9]+)*$")) return null;
+        return "/v1/plugins/marketplaces/" + encodePathComponent(id) + suffix;
+    }
+
+    @PluginMethod public void listPlugins(PluginCall call) { runPluginHttp(call, "/v1/plugins", "GET", null); }
+    @PluginMethod public void installPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/install"); }
+    @PluginMethod public void uninstallPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/uninstall"); }
+    @PluginMethod public void setPluginEnabled(PluginCall call) { runPluginPost(call, "/v1/plugins/enable"); }
+    @PluginMethod public void setPluginPermission(PluginCall call) { runPluginPost(call, "/v1/plugins/permission"); }
+    @PluginMethod public void startPluginOAuth(PluginCall call) { runPluginPost(call, "/v1/plugins/oauth/start"); }
+    @PluginMethod public void disconnectPluginOAuth(PluginCall call) { runPluginPost(call, "/v1/plugins/oauth/disconnect"); }
+    @PluginMethod public void upsertPluginMarketplace(PluginCall call) { runPluginPost(call, "/v1/plugins/marketplaces"); }
+
+    @PluginMethod
+    public void removePluginMarketplace(PluginCall call) {
+        String path = marketplacePath(call.getString("id"), "");
+        if (path == null) {
+            call.reject("Invalid marketplace ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runPluginHttp(call, path, "DELETE", null);
+    }
+
+    @PluginMethod
+    public void refreshPluginMarketplace(PluginCall call) {
+        String path = marketplacePath(call.getString("id"), "/refresh");
+        if (path == null) {
+            call.reject("Invalid marketplace ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runPluginHttp(call, path, "POST", new JSONObject());
+    }
+
     @PluginMethod
     public void createOpenAiCall(PluginCall call) {
         String sessionId = call.getString("sessionId");
@@ -1680,6 +1728,7 @@ public class SecureCredentialPlugin extends Plugin {
         closeControl();
         io.shutdown(); // allow the fenced provider DELETE to finish after the WebView is gone
         reminderIo.shutdownNow();
+        pluginIo.shutdownNow();
         if (current == this) current = null;
     }
 }

@@ -13,6 +13,7 @@ public class ControlResumeTest {
         assertFalse(coPresence.has("callDevice"));
         assertEquals(1, coPresence.getInt("phoneActions"));
         assertEquals(1, coPresence.getInt("actionApprovalCards"));
+        assertEquals(1, coPresence.getInt("pluginApprovalCards"));
         assertEquals(1, coPresence.getInt("draftCards"));
 
         for (String provider : new String[]{"openai", "gemini"}) {

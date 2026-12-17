@@ -30,6 +30,47 @@ export type { ReminderMoveCard, ReminderMoveControlMessage } from "./reminder-mo
 export { isSpokenHangupRequest, SpokenFarewell } from "./spoken-farewell.ts";
 export { reminderAckPath, reminderListResponseSchema, reminderResumeRequest } from "./reminders.ts";
 export type { PausedReminder, ReminderItem, ScheduledReminder } from "./reminders.ts";
+export {
+  installedPluginSummarySchema,
+  isSafePluginAuthorizationUrl,
+  marketplaceCatalogEntrySummarySchema,
+  marketplaceIdSchema,
+  marketplaceSummarySchema,
+  pluginEnableRequestSchema,
+  pluginInstallRequestSchema,
+  pluginInstallSourceSummarySchema,
+  pluginMarketplaceUpsertRequestSchema,
+  pluginNameSchema,
+  pluginOAuthDisconnectRequestSchema,
+  pluginOAuthStartRequestSchema,
+  pluginOAuthStartResponseSchema,
+  pluginOAuthStatusSchema,
+  pluginPermissionRequestSchema,
+  pluginPermissionTierSchema,
+  pluginsChangedControlMessageSchema,
+  pluginsSnapshotSchema,
+  pluginServerSummarySchema,
+  pluginUninstallRequestSchema,
+} from "./plugins.ts";
+export type {
+  InstalledPluginSummary,
+  MarketplaceCatalogEntrySummary,
+  MarketplaceSummary,
+  PluginEnableRequest,
+  PluginInstallRequest,
+  PluginInstallSourceSummary,
+  PluginMarketplaceUpsertRequest,
+  PluginOAuthDisconnectRequest,
+  PluginOAuthStartRequest,
+  PluginOAuthStartResponse,
+  PluginOAuthStatus,
+  PluginPermissionRequest,
+  PluginPermissionTier,
+  PluginsChangedControlMessage,
+  PluginsSnapshot,
+  PluginServerSummary,
+  PluginUninstallRequest,
+} from "./plugins.ts";
 
 export {
   clearVoiceNativeState,

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { createWriteStream } from "node:fs";
 import {
   lstat,
@@ -36,6 +37,22 @@ export class PluginMarketplaceError extends Error {
   }
 }
 
+function isValidGitHubSegment(segment: string): boolean {
+  if (!segment || segment.length > 100) return false;
+  if (segment === "." || segment === ".." || segment.startsWith(".") || segment.endsWith("."))
+    return false;
+  if (segment.includes("..")) return false;
+  return /^[A-Za-z0-9_.-]+$/.test(segment);
+}
+
+function isValidGitHubRef(ref: string): boolean {
+  if (!ref || ref.length > 128) return false;
+  if (ref === "." || ref === ".." || ref.includes("..") || ref.includes("\\") || ref.includes("\0"))
+    return false;
+  if (ref.startsWith("/") || ref.endsWith("/")) return false;
+  return !ref.split("/").some((part) => part === "" || part === "." || part === "..");
+}
+
 const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
   z.strictObject({
     source: z.literal("local"),
@@ -43,8 +60,20 @@ const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
   }),
   z.strictObject({
     source: z.literal("github"),
-    repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
-    ref: z.string().trim().min(1).max(128).optional(),
+    repo: z
+      .string()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+      .refine((value) => {
+        const [owner, repo] = value.split("/");
+        return Boolean(owner && repo && isValidGitHubSegment(owner) && isValidGitHubSegment(repo));
+      }, "Invalid GitHub owner/repo."),
+    ref: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine(isValidGitHubRef, "Invalid GitHub ref.")
+      .optional(),
     path: z.string().trim().min(1).optional(),
   }),
   z.strictObject({
@@ -99,26 +128,93 @@ const MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_PACKAGE_BYTES = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
+const GITHUB_FETCH_CONCURRENCY = 6;
+const GITHUB_CLI_TOKEN_TTL_MS = 5 * 60_000;
 const PLUGIN_NAME_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
 
-function isSafeHttpsArchiveUrl(url: URL): boolean {
-  if (url.protocol !== "https:" || url.username || url.password) return false;
-  const host = url.hostname.toLowerCase();
-  if (host === "localhost" || host === "[::1]" || host.endsWith(".localhost")) return false;
-  if (isIP(host) === 4) {
-    const [a, b] = host.split(".").map(Number);
+let cachedGhCliToken: { token: string | undefined; expiresAt: number } | undefined;
+
+function isGitHubTokenHost(url: URL): boolean {
+  return (
+    url.protocol === "https:" &&
+    (url.hostname === "api.github.com" ||
+      url.hostname === "raw.githubusercontent.com" ||
+      url.hostname === "codeload.github.com")
+  );
+}
+
+async function resolveGitHubToken(
+  explicitToken: string | undefined,
+  useAmbientFallbacks: boolean,
+): Promise<string | undefined> {
+  if (explicitToken !== undefined) {
+    const trimmed = explicitToken.trim();
+    return trimmed || undefined;
+  }
+  const envToken = (process.env.OVERSEER_GITHUB_TOKEN ?? process.env.GITHUB_TOKEN)?.trim();
+  if (envToken) return envToken;
+  if (!useAmbientFallbacks) return undefined;
+  const now = Date.now();
+  if (cachedGhCliToken && now < cachedGhCliToken.expiresAt) {
+    return cachedGhCliToken.token;
+  }
+  let token: string | undefined;
+  try {
+    const proc = Bun.spawn(["gh", "auth", "token"], {
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {}
+    }, 2_000);
+    timer.unref?.();
+    try {
+      const output = await new Response(proc.stdout).text();
+      const exitCode = await proc.exited;
+      if (exitCode === 0 && output.trim()) token = output.trim();
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    token = undefined;
+  }
+  cachedGhCliToken = { token, expiresAt: now + GITHUB_CLI_TOKEN_TTL_MS };
+  return token;
+}
+
+function githubHeaders(url: URL, token: string | undefined, accept?: string): HeadersInit {
+  const headers: Record<string, string> = {
+    "user-agent": "overseer-plugin-installer",
+  };
+  if (accept) headers.accept = accept;
+  if (token && isGitHubTokenHost(url)) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+function isSafePublicIp(address: string): boolean {
+  const stripped = address.replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(stripped) === 4) {
+    const [a, b] = stripped.split(".").map(Number);
     if (
+      a === undefined ||
+      b === undefined ||
       a === 0 ||
       a === 10 ||
+      (a === 100 && b >= 64 && b <= 127) ||
       a === 127 ||
       (a === 169 && b === 254) ||
-      (a === 172 && b !== undefined && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
     ) {
       return false;
     }
+    return true;
   }
-  const stripped = host.replace(/^\[|\]$/g, "");
   if (isIP(stripped) === 6) {
     if (
       stripped === "::1" ||
@@ -126,12 +222,58 @@ function isSafeHttpsArchiveUrl(url: URL): boolean {
       stripped.startsWith("::ffff:") ||
       stripped.startsWith("fc") ||
       stripped.startsWith("fd") ||
-      /^fe[89ab]/.test(stripped)
+      /^fe[89ab]/.test(stripped) ||
+      stripped.startsWith("ff")
     ) {
       return false;
     }
+    return true;
+  }
+  return false;
+}
+
+export function isSafeHttpsArchiveUrl(url: URL): boolean {
+  if (url.protocol !== "https:" || url.username || url.password) return false;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".ts.net")
+  ) {
+    return false;
+  }
+  const stripped = host.replace(/^\[|\]$/g, "");
+  if (isIP(stripped) !== 0) {
+    return isSafePublicIp(stripped);
   }
   return true;
+}
+
+async function assertSafeDownloadTarget(url: URL, resolveDns: boolean): Promise<void> {
+  if (!isSafeHttpsArchiveUrl(url)) {
+    throw new PluginMarketplaceError(`Refused unsafe archive download URL "${url.href}".`);
+  }
+  if (!resolveDns) return;
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host) !== 0) return;
+  let records: Array<{ address: string }>;
+  try {
+    records = await dnsLookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new PluginMarketplaceError(`Could not resolve archive host "${host}".`);
+  }
+  if (records.length === 0 || records.some((r) => !isSafePublicIp(r.address))) {
+    throw new PluginMarketplaceError(`Refused unsafe archive download URL "${url.href}".`);
+  }
+}
+
+function formatLimitLabel(maxBytes: number): string {
+  const mib = maxBytes / (1024 * 1024);
+  return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
 }
 
 async function readBoundedResponseBytes(
@@ -139,14 +281,16 @@ async function readBoundedResponseBytes(
   maxBytes: number,
   label: string,
 ): Promise<Uint8Array> {
+  const limitText = formatLimitLabel(maxBytes);
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+    await response.body?.cancel().catch(() => undefined);
+    throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
   }
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer());
     if (buf.byteLength > maxBytes) {
-      throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+      throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
     }
     return buf;
   }
@@ -160,7 +304,7 @@ async function readBoundedResponseBytes(
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => undefined);
-        throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+        throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
       }
       chunks.push(value);
     }
@@ -181,18 +325,24 @@ async function downloadHttpsArchive(
   fetchFn: typeof fetch,
   signal: AbortSignal | undefined,
   label: string,
+  githubToken?: string,
+  resolveDns = false,
 ): Promise<Uint8Array> {
   let current = new URL(initialUrl);
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    if (!isSafeHttpsArchiveUrl(current)) {
-      throw new PluginMarketplaceError(`Refused unsafe archive download URL "${current.href}".`);
-    }
+    await assertSafeDownloadTarget(current, resolveDns);
+    const headers =
+      githubToken && isGitHubTokenHost(current)
+        ? { authorization: `Bearer ${githubToken}`, "user-agent": "overseer-plugin-installer" }
+        : undefined;
     const response = await fetchFn(current.href, {
       signal: signal ?? AbortSignal.timeout(30_000),
       redirect: "manual",
+      ...(headers ? { headers } : {}),
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => undefined);
       if (!location || hop === MAX_REDIRECT_HOPS) {
         throw new PluginMarketplaceError(
           `Archive download redirected too many times or lacked Location.`,
@@ -202,6 +352,7 @@ async function downloadHttpsArchive(
       continue;
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new PluginMarketplaceError(
         `Failed to download ${label.toLowerCase()} (HTTP ${response.status}).`,
       );
@@ -219,22 +370,37 @@ function isAllowedPackageFile(relPath: string): boolean {
   return ALLOWED_ARCHIVE_FILES.some((pattern) => pattern.test(normalized));
 }
 
-function parseGitHubRepoUrl(
+export function parseGitHubRepoUrl(
   rawUrl: string,
-): { owner: string; repo: string; ref?: string } | undefined {
+): { owner: string; repo: string; ref?: string; path?: string } | undefined {
   const url = URL.parse(rawUrl);
-  if (!url || url.protocol !== "https:" || url.hostname !== "github.com") return;
+  if (
+    !url ||
+    url.protocol !== "https:" ||
+    url.hostname !== "github.com" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return;
+  }
   const segments = url.pathname
     .replace(/\.git$/, "")
     .split("/")
     .filter(Boolean);
-  if (segments.length < 2) return;
-  const [owner, repo, maybeTree, ref] = segments;
-  if (!owner || !repo) return;
+  if (segments.length !== 2 && !(segments.length >= 4 && segments[2] === "tree")) {
+    return;
+  }
+  const [owner, repo, maybeTree, ref, ...rest] = segments;
+  if (!owner || !repo || !isValidGitHubSegment(owner) || !isValidGitHubSegment(repo)) return;
+  if (maybeTree === "tree" && (!ref || !isValidGitHubRef(ref))) return;
+  const subPath = maybeTree === "tree" && ref && rest.length > 0 ? rest.join("/") : undefined;
   return {
     owner,
     repo,
     ...(maybeTree === "tree" && ref ? { ref } : {}),
+    ...(subPath ? { path: subPath } : {}),
   };
 }
 
@@ -249,9 +415,10 @@ function within(root: string, path: string): boolean {
  */
 export async function fetchMarketplaceCatalog(
   marketplaceUrl: string,
-  options: { fetchFn?: typeof fetch; signal?: AbortSignal } = {},
+  options: { fetchFn?: typeof fetch; signal?: AbortSignal; githubToken?: string } = {},
 ): Promise<MarketplaceCatalog> {
   const fetchFn = options.fetchFn ?? fetch;
+  const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
 
   const github = parseGitHubRepoUrl(marketplaceUrl);
   if (github) {
@@ -259,12 +426,15 @@ export async function fetchMarketplaceCatalog(
     const candidates = [
       `https://raw.githubusercontent.com/${github.owner}/${github.repo}/${encodeURIComponent(ref)}/.agents/plugins/marketplace.json`,
       `https://raw.githubusercontent.com/${github.owner}/${github.repo}/${encodeURIComponent(ref)}/marketplace.json`,
+      `https://raw.githubusercontent.com/${github.owner}/${github.repo}/${encodeURIComponent(ref)}/.claude-plugin/marketplace.json`,
     ];
     let lastStatus = 0;
     for (const candidate of candidates) {
+      const candidateUrl = new URL(candidate);
       const response = await fetchFn(candidate, {
         signal: options.signal ?? AbortSignal.timeout(15_000),
         redirect: "error",
+        ...(token ? { headers: githubHeaders(candidateUrl, token) } : {}),
       });
       lastStatus = response.status;
       if (response.status === 404) continue;
@@ -287,7 +457,11 @@ export async function fetchMarketplaceCatalog(
   const resolved = await realpath(marketplaceUrl).catch(() => undefined);
   if (!resolved) throw new PluginMarketplaceError("Marketplace path does not exist.");
   using contained = new ContainedDirectory(resolved);
-  for (const rel of [".agents/plugins/marketplace.json", "marketplace.json"]) {
+  for (const rel of [
+    ".agents/plugins/marketplace.json",
+    "marketplace.json",
+    ".claude-plugin/marketplace.json",
+  ]) {
     try {
       await using handle = await contained.openFile(rel);
       const info = await handle.stat();
@@ -413,6 +587,8 @@ export type FullPluginInstallOptions = {
   expectedPluginName?: string;
   expectedSha256?: string;
   sourceMetadata?: PluginInstallSource;
+  githubToken?: string;
+  treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
 };
@@ -437,6 +613,21 @@ export async function installFullPluginPackage(
   sourcePathOrUrl: string,
   options: FullPluginInstallOptions,
 ): Promise<FullPluginInstallResult> {
+  const githubSource = options.treatAsArchive ? undefined : parseGitHubRepoUrl(sourcePathOrUrl);
+  if (githubSource) {
+    return installFromGitHubRepo(
+      githubSource.owner,
+      githubSource.repo,
+      githubSource.ref ?? "main",
+      githubSource.path,
+      options.expectedPluginName ?? githubSource.repo,
+      {
+        ...options,
+        sourceMetadata: options.sourceMetadata ?? { kind: "archive", path: sourcePathOrUrl },
+      },
+    );
+  }
+
   const pluginsRoot = resolve(options.pluginsRoot ?? join(homedir(), ".overseer", "plugins"));
   await mkdir(pluginsRoot, { recursive: true, mode: 0o700 });
   const realRoot = await realpath(pluginsRoot);
@@ -453,11 +644,15 @@ export async function installFullPluginPackage(
     const remoteUrl = URL.parse(sourcePathOrUrl);
     if (remoteUrl && remoteUrl.protocol === "https:") {
       const fetchFn = options.fetchFn ?? fetch;
+      const resolveDns = options.fetchFn === undefined;
+      const token = await resolveGitHubToken(options.githubToken, resolveDns);
       const bytes = await downloadHttpsArchive(
         sourcePathOrUrl,
         fetchFn,
         options.signal,
         "Plugin archive",
+        token,
+        resolveDns,
       );
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       files = await extractArchiveToStaging(bytes, staging, options.expectedSha256);
@@ -604,14 +799,152 @@ export async function installFullPluginPackage(
   }
 }
 
+const githubTreeResponseSchema = z.object({
+  sha: z.string().min(1).optional(),
+  truncated: z.boolean().optional(),
+  tree: z.array(
+    z.object({
+      path: z.string(),
+      type: z.string(),
+      size: z.number().optional(),
+    }),
+  ),
+});
+
+function normalizeRepoSubdir(subdir: string | undefined): string {
+  if (!subdir) return "";
+  const cleaned = subdir.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!cleaned || cleaned === ".") return "";
+  const relSubdir = posix.normalize(cleaned);
+  if (!relSubdir || relSubdir === "." || relSubdir.startsWith("../") || relSubdir.startsWith("/")) {
+    throw new PluginMarketplaceError(`Invalid marketplace subdirectory path "${subdir}".`);
+  }
+  return relSubdir;
+}
+
+async function packAndInstallSubset(
+  subset: Record<string, Uint8Array>,
+  pluginName: string,
+  options: FullPluginInstallOptions,
+): Promise<FullPluginInstallResult> {
+  const subArchive = new Bun.Archive(subset, { compress: "gzip" });
+  await mkdir(options.stateDirectory, { recursive: true, mode: 0o700 });
+  const tempDir = await mkdtemp(join(options.stateDirectory, "mp-sub-"));
+  try {
+    const safeName = pluginName.replace(/[^a-z0-9.-]/gi, "-") || "plugin";
+    const archiveFile = join(tempDir, `${safeName}.tar.gz`);
+    await writeFile(archiveFile, await subArchive.bytes(), { mode: 0o600 });
+    return await installFullPluginPackage(archiveFile, options);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function trySelectiveGitHubDownload(
+  owner: string,
+  repo: string,
+  ref: string,
+  relSubdir: string,
+  fetchFn: typeof fetch,
+  signal: AbortSignal | undefined,
+  token: string | undefined,
+): Promise<Record<string, Uint8Array> | undefined> {
+  const treeUrl = new URL(
+    `https://api.github.com/repos/${owner}/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+  );
+  const treeRes = await fetchFn(treeUrl.href, {
+    signal: signal ?? AbortSignal.timeout(15_000),
+    redirect: "error",
+    headers: githubHeaders(treeUrl, token, "application/vnd.github+json"),
+  });
+  if (!treeRes.ok) {
+    // Fall back to tarball on 404/403 (e.g. GitHub API rate limits or stubbed fetch in tests).
+    return undefined;
+  }
+  const parsed = githubTreeResponseSchema.safeParse(await treeRes.json().catch(() => null));
+  if (!parsed.success || parsed.data.truncated) return undefined;
+
+  const prefix = relSubdir ? `${relSubdir}/` : "";
+  const selected: Array<{ repoPath: string; rel: string; size?: number }> = [];
+  let declaredBytes = 0;
+  for (const item of parsed.data.tree) {
+    if (item.type !== "blob") continue;
+    if (prefix && !item.path.startsWith(prefix)) continue;
+    const rel = prefix ? item.path.slice(prefix.length) : item.path;
+    if (!isAllowedPackageFile(rel)) continue;
+    if (selected.length >= MAX_PACKAGE_FILES) {
+      throw new PluginMarketplaceError("Plugin package exceeds maximum allowed file count.");
+    }
+    if (item.size !== undefined) {
+      if (item.size > MAX_SINGLE_FILE_BYTES) {
+        throw new PluginMarketplaceError(`Plugin file "${rel}" exceeds the 5 MiB size limit.`);
+      }
+      declaredBytes += item.size;
+      if (declaredBytes > MAX_TOTAL_PACKAGE_BYTES) {
+        throw new PluginMarketplaceError("Plugin package exceeds the 16 MiB total size limit.");
+      }
+    }
+    selected.push({ repoPath: item.path, rel, size: item.size });
+  }
+  if (selected.length === 0) {
+    throw new PluginMarketplaceError(
+      `Repository path "${relSubdir || "."}" contained no valid plugin files.`,
+    );
+  }
+
+  const candidateSha = parsed.data.sha;
+  const downloadRef = candidateSha && /^[a-f0-9]{40}$/i.test(candidateSha) ? candidateSha : ref;
+  if (!isValidGitHubRef(downloadRef)) {
+    throw new PluginMarketplaceError("Invalid GitHub tree reference.");
+  }
+  const subset: Record<string, Uint8Array> = {};
+  let totalBytes = 0;
+  for (let i = 0; i < selected.length; i += GITHUB_FETCH_CONCURRENCY) {
+    const batch = selected.slice(i, i + GITHUB_FETCH_CONCURRENCY);
+    const downloaded = await Promise.all(
+      batch.map(async (entry) => {
+        const encodedPath = entry.repoPath.split("/").map(encodeURIComponent).join("/");
+        const rawUrl = new URL(
+          `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(downloadRef)}/${encodedPath}`,
+        );
+        const res = await fetchFn(rawUrl.href, {
+          signal: signal ?? AbortSignal.timeout(20_000),
+          redirect: "error",
+          headers: githubHeaders(rawUrl, token),
+        });
+        if (!res.ok) {
+          throw new PluginMarketplaceError(
+            `Failed to download plugin file "${entry.rel}" (HTTP ${res.status}).`,
+          );
+        }
+        const bytes = await readBoundedResponseBytes(
+          res,
+          MAX_SINGLE_FILE_BYTES,
+          `Plugin file "${entry.rel}"`,
+        );
+        return { rel: entry.rel, bytes };
+      }),
+    );
+    for (const item of downloaded) {
+      totalBytes += item.bytes.byteLength;
+      if (totalBytes > MAX_TOTAL_PACKAGE_BYTES) {
+        throw new PluginMarketplaceError("Plugin package exceeds the 16 MiB total size limit.");
+      }
+      subset[item.rel] = item.bytes;
+    }
+  }
+  return subset;
+}
+
 async function installSubdirFromRemoteTarball(
   tarballUrl: string,
   subdir: string,
   pluginName: string,
   options: FullPluginInstallOptions,
+  githubToken?: string,
 ): Promise<FullPluginInstallResult> {
-  const relSubdir = posix.normalize(subdir.replace(/^\.\//, "").replace(/\/+$/, ""));
-  if (!relSubdir || relSubdir === "." || relSubdir.startsWith("../") || relSubdir.startsWith("/")) {
+  const relSubdir = normalizeRepoSubdir(subdir);
+  if (!relSubdir) {
     throw new PluginMarketplaceError(`Invalid marketplace subdirectory path "${subdir}".`);
   }
   const fetchFn = options.fetchFn ?? fetch;
@@ -620,6 +953,8 @@ async function installSubdirFromRemoteTarball(
     fetchFn,
     options.signal,
     "Repository archive",
+    githubToken,
+    options.fetchFn === undefined,
   );
   const archive = new Bun.Archive(rawTarball);
   const entries = await archive.files();
@@ -653,16 +988,42 @@ async function installSubdirFromRemoteTarball(
       `Marketplace path "${subdir}" contained no valid plugin files.`,
     );
   }
-  const subArchive = new Bun.Archive(subset, { compress: "gzip" });
-  await mkdir(options.stateDirectory, { recursive: true, mode: 0o700 });
-  const tempDir = await mkdtemp(join(options.stateDirectory, "mp-sub-"));
-  try {
-    const archiveFile = join(tempDir, `${pluginName}.tar.gz`);
-    await writeFile(archiveFile, await subArchive.bytes(), { mode: 0o600 });
-    return await installFullPluginPackage(archiveFile, options);
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
+  return packAndInstallSubset(subset, pluginName, options);
+}
+
+async function installFromGitHubRepo(
+  owner: string,
+  repo: string,
+  ref: string,
+  subdir: string | undefined,
+  pluginName: string,
+  options: FullPluginInstallOptions,
+): Promise<FullPluginInstallResult> {
+  if (!isValidGitHubSegment(owner) || !isValidGitHubSegment(repo) || !isValidGitHubRef(ref)) {
+    throw new PluginMarketplaceError(`Invalid GitHub repository or ref "${owner}/${repo}@${ref}".`);
   }
+  const relSubdir = normalizeRepoSubdir(subdir);
+  const fetchFn = options.fetchFn ?? fetch;
+  const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
+
+  const selective = await trySelectiveGitHubDownload(
+    owner,
+    repo,
+    ref,
+    relSubdir,
+    fetchFn,
+    options.signal,
+    token,
+  );
+  if (selective) {
+    return packAndInstallSubset(selective, pluginName, options);
+  }
+
+  const tarballUrl = `https://codeload.github.com/${owner}/${repo}/tar.gz/${encodeURIComponent(ref)}`;
+  if (!relSubdir) {
+    return installFullPluginPackage(tarballUrl, { ...options, githubToken: token });
+  }
+  return installSubdirFromRemoteTarball(tarballUrl, relSubdir, pluginName, options, token);
 }
 
 /**
@@ -677,6 +1038,7 @@ export async function installFromMarketplace(
   const catalog = await fetchMarketplaceCatalog(marketplaceUrl, {
     fetchFn: options.fetchFn,
     signal: options.signal,
+    githubToken: options.githubToken,
   });
   const entry = catalog.plugins.find((item) => item.name === pluginName);
   if (!entry) {
@@ -701,24 +1063,36 @@ export async function installFromMarketplace(
     return installFullPluginPackage(entry.source.url, {
       ...nextOptions,
       expectedSha256: entry.source.sha256,
+      treatAsArchive: true,
     });
   }
 
   if (entry.source.source === "github") {
-    const ref = entry.source.ref ?? "main";
-    const tarballUrl = `https://codeload.github.com/${entry.source.repo}/tar.gz/${encodeURIComponent(ref)}`;
-    if (!entry.source.path) {
-      return installFullPluginPackage(tarballUrl, nextOptions);
+    const [owner, repo] = entry.source.repo.split("/");
+    if (!owner || !repo) {
+      throw new PluginMarketplaceError(`Invalid GitHub repository "${entry.source.repo}".`);
     }
-    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, nextOptions);
+    return installFromGitHubRepo(
+      owner,
+      repo,
+      entry.source.ref ?? "main",
+      entry.source.path,
+      pluginName,
+      nextOptions,
+    );
   }
 
   // `local` source relative to the marketplace
   const github = parseGitHubRepoUrl(marketplaceUrl);
   if (github) {
-    const ref = github.ref ?? "main";
-    const tarballUrl = `https://codeload.github.com/${github.owner}/${github.repo}/tar.gz/${encodeURIComponent(ref)}`;
-    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, nextOptions);
+    return installFromGitHubRepo(
+      github.owner,
+      github.repo,
+      github.ref ?? "main",
+      entry.source.path,
+      pluginName,
+      nextOptions,
+    );
   }
 
   const localMarketplaceRoot = await realpath(marketplaceUrl);

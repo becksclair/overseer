@@ -77,7 +77,14 @@ SOFTWARE.
 .page-header #app-chrome-root > button,
 .voice-stage #report-problem,
 #call-audio .call-audio-button,
-:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+:is(
+    .settings-panel,
+    .devices-panel,
+    .plugins-panel,
+    .session-library,
+    #sessions-panel,
+    #settings-panel
+  )
   :is(
     .button,
     .ui-button,
@@ -115,7 +122,12 @@ SOFTWARE.
 }
 .glass-titlebar .app-chrome button:hover,
 :root[data-panel="sessions"] .app-chrome button[aria-label="Open session history"],
-:root:is([data-panel="settings"], [data-panel="devices"], [data-panel="connection"])
+:root:is(
+    [data-panel="settings"],
+    [data-panel="devices"],
+    [data-panel="connection"],
+    [data-panel="plugins"]
+  )
   .app-chrome
   button[aria-label="Open voice settings"] {
   background: color-mix(in srgb, var(--glass-ink) 9%, transparent);
@@ -128,7 +140,14 @@ SOFTWARE.
   width: 17px;
   height: 17px;
 }
-:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+:is(
+    .settings-panel,
+    .devices-panel,
+    .plugins-panel,
+    .session-library,
+    #sessions-panel,
+    #settings-panel
+  )
   button:is(.panel-close, .ui-button--icon),
 .page-header #app-chrome-root > button,
 .problem-report-dialog :is(header, .report-actions) > .ui-button--icon {
@@ -139,7 +158,14 @@ SOFTWARE.
   font: 400 21px/1 system-ui;
   padding: 0;
 }
-:is(.settings-panel, .devices-panel, .session-library, #sessions-panel, #settings-panel)
+:is(
+    .settings-panel,
+    .devices-panel,
+    .plugins-panel,
+    .session-library,
+    #sessions-panel,
+    #settings-panel
+  )
   button:is(.button--danger, .danger, .ui-button--destructive) {
   color: var(--glass-danger);
 }
@@ -191,6 +217,7 @@ button[data-glass-host]:focus-visible {
   .session-library,
   .settings-panel,
   .devices-panel,
+  .plugins-panel,
   #sessions-panel,
   #settings-panel,
   .problem-report-dialog
@@ -210,7 +237,15 @@ button[data-glass-host]:focus-visible {
   --t3-foreground-muted: var(--glass-secondary);
   --t3-primary-text: var(--glass-accent);
 }
-:is(.session-library, .settings-panel, .devices-panel, #sessions-panel, .problem-report-dialog) h2,
+:is(
+    .session-library,
+    .settings-panel,
+    .devices-panel,
+    .plugins-panel,
+    #sessions-panel,
+    .problem-report-dialog
+  )
+  h2,
 #settings-panel h2 {
   margin: 0;
   color: var(--glass-ink);
@@ -227,7 +262,14 @@ button[data-glass-host]:focus-visible {
   align-content: start;
   gap: 14px;
 }
-:is(.settings-panel, .devices-panel, .session-library, #settings-panel, #sessions-panel)
+:is(
+    .settings-panel,
+    .devices-panel,
+    .plugins-panel,
+    .session-library,
+    #settings-panel,
+    #sessions-panel
+  )
   button.panel-close {
   border: 0;
   background: transparent;
@@ -341,20 +383,34 @@ button[data-glass-host]:focus-visible {
   }
 }
 @media (pointer: coarse) {
-  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
+  :is(
+      #sessions-panel,
+      #settings-panel,
+      .plugins-panel,
+      .problem-report-dialog,
+      .page-header,
+      .voice-stage
+    )
     button:not(.voice-toggle),
   .voice-stage button#report-problem {
     min-height: 34px;
     /* Expand the tap area without painting an oversized control. */
     position: relative;
   }
-  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header, .voice-stage)
+  :is(
+      #sessions-panel,
+      #settings-panel,
+      .plugins-panel,
+      .problem-report-dialog,
+      .page-header,
+      .voice-stage
+    )
     button:not(:disabled, .session-row, .voice-toggle)::before {
     content: "";
     position: absolute;
     inset: -5px 0;
   }
-  :is(#sessions-panel, #settings-panel, .problem-report-dialog, .page-header)
+  :is(#sessions-panel, #settings-panel, .plugins-panel, .problem-report-dialog, .page-header)
     :is(.panel-close, .ui-button--icon)::before {
     inset-inline: -5px;
   }
@@ -385,7 +441,7 @@ button[data-glass-host]:focus-visible {
 .session-library #check-results {
   margin-inline-end: auto;
 }
-:is(.session-library, .settings-panel, .devices-panel)
+:is(.session-library, .settings-panel, .devices-panel, .plugins-panel)
   :is(.button, .ui-button, .panel-close):hover:not(:disabled) {
   background-color: var(--glass-field);
   transform: none;

@@ -20,13 +20,17 @@ import {
   DropdownMenuTrigger,
   History,
   Menu,
+  PluginsPanel,
   RefreshCw,
   Settings,
   Smartphone,
   Trash2,
+  type PluginsPanelApi,
 } from "@overseer/ui";
 import {
   androidEnrollmentQrResponseSchema,
+  pluginOAuthStartResponseSchema,
+  pluginsSnapshotSchema,
   type AndroidEnrollmentQr,
   type EnrolledAndroidDevice,
 } from "@overseer/protocol";
@@ -41,7 +45,7 @@ import {
   shouldApplyDeviceListResponse,
 } from "./device-management.ts";
 
-type Panel = "sessions" | "settings" | "devices" | "connection";
+type Panel = "sessions" | "settings" | "devices" | "connection" | "plugins";
 
 function setPanel(panel?: Panel) {
   if (panel) document.documentElement.dataset.panel = panel;
@@ -52,10 +56,18 @@ function setPanel(panel?: Panel) {
 function usePanelActive(panel: Panel) {
   const [active, setActive] = useState(document.documentElement.dataset.panel === panel);
   useEffect(() => {
-    const listener = (event: Event) =>
-      setActive((event as CustomEvent<Panel | undefined>).detail === panel);
-    document.addEventListener("overseer-panel-change", listener);
-    return () => document.removeEventListener("overseer-panel-change", listener);
+    const sync = () => setActive(document.documentElement.dataset.panel === panel);
+    sync();
+    document.addEventListener("overseer-panel-change", sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-panel"],
+    });
+    return () => {
+      document.removeEventListener("overseer-panel-change", sync);
+      observer.disconnect();
+    };
   }, [panel]);
   return active;
 }
@@ -507,11 +519,81 @@ function ConnectionPanel() {
   );
 }
 
+async function unwrapPluginResult<T>(
+  pending: Promise<{ available: boolean; reason?: string; body?: unknown }>,
+  parse: (value: unknown) => T,
+): Promise<T> {
+  const result = await pending;
+  if (!result.available) throw new Error(result.reason ?? "Plugins request failed.");
+  return parse(result.body);
+}
+
+const desktopPluginsApi: PluginsPanelApi = {
+  list: () =>
+    unwrapPluginResult(window.overseer.plugins.list(), (b) => pluginsSnapshotSchema.parse(b)),
+  install: (request) =>
+    unwrapPluginResult(window.overseer.plugins.install(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  uninstall: (request) =>
+    unwrapPluginResult(window.overseer.plugins.uninstall(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  setEnabled: (request) =>
+    unwrapPluginResult(window.overseer.plugins.setEnabled(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  setPermission: (request) =>
+    unwrapPluginResult(window.overseer.plugins.setPermission(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  startOAuth: (request) =>
+    unwrapPluginResult(window.overseer.plugins.startOAuth(request), (b) =>
+      pluginOAuthStartResponseSchema.parse(b),
+    ),
+  disconnectOAuth: (request) =>
+    unwrapPluginResult(window.overseer.plugins.disconnectOAuth(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  upsertMarketplace: (request) =>
+    unwrapPluginResult(window.overseer.plugins.upsertMarketplace(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  removeMarketplace: (id) =>
+    unwrapPluginResult(window.overseer.plugins.removeMarketplace(id), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  refreshMarketplace: (id) =>
+    unwrapPluginResult(window.overseer.plugins.refreshMarketplace(id), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
+  openAuthorizationUrl: (url) => window.overseer.plugins.openAuthorizationUrl(url),
+  allowLocalPaths: true,
+  subscribeChanged: (listener) => {
+    const handler = () => listener();
+    document.addEventListener("overseer-plugins-changed", handler);
+    return () => document.removeEventListener("overseer-plugins-changed", handler);
+  },
+};
+
+function DesktopPluginsPanel() {
+  const active = usePanelActive("plugins");
+  return (
+    <PluginsPanel
+      active={active}
+      onBack={() => setPanel("settings")}
+      api={desktopPluginsApi}
+      className="devices-panel"
+    />
+  );
+}
+
 function DesktopShell() {
   return (
     <>
       <DeviceManagementPanel />
       <ConnectionPanel />
+      <DesktopPluginsPanel />
       <nav className="app-chrome" aria-label="Application navigation">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -567,4 +649,5 @@ document.addEventListener("click", (event) => {
   if (target.closest("[data-close-panel]")) setPanel();
   else if (target.closest("[data-open-devices]")) setPanel("devices");
   else if (target.closest("[data-open-connection]")) setPanel("connection");
+  else if (target.closest("[data-open-plugins]")) setPanel("plugins");
 });

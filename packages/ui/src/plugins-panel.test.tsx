@@ -1,0 +1,61 @@
+import { expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PluginsPanel, type PluginsPanelApi } from "./plugins-panel.tsx";
+
+const noopApi: PluginsPanelApi = {
+  list: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  install: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  uninstall: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  setEnabled: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  setPermission: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  startOAuth: async () => ({ plugin: "p", server: "s", alreadyAuthorized: true }),
+  disconnectOAuth: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  upsertMarketplace: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  removeMarketplace: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  refreshMarketplace: async () => ({ fingerprint: "abc", plugins: [], marketplaces: [] }),
+  allowLocalPaths: true,
+};
+
+test("PluginsPanel renders accessible structure and theme-aware CSS across light and dark modes", async () => {
+  const html = renderToStaticMarkup(
+    <PluginsPanel active={true} onBack={() => {}} api={noopApi} className="devices-panel" />,
+  );
+  expect(html).toContain('aria-labelledby="plugins-panel-title"');
+  expect(html).toContain("Plugins");
+  expect(html).toContain("Installed plugins");
+  expect(html).toContain("Marketplaces");
+  expect(html).toContain("Install directly");
+  expect(html).toContain('placeholder="https://github.com/owner/plugin or /path/to/plugin"');
+
+  const mobileHtml = renderToStaticMarkup(
+    <PluginsPanel
+      active={true}
+      onBack={() => {}}
+      api={{ ...noopApi, allowLocalPaths: false }}
+      className="panel"
+    />,
+  );
+  expect(mobileHtml).toContain('placeholder="https://github.com/owner/plugin"');
+  expect(mobileHtml).not.toContain("/path/to/plugin");
+
+  const css = await Bun.file(new URL("./plugins-panel.css", import.meta.url)).text();
+  expect(css).toContain("color-scheme: light dark");
+  expect(css).toContain("var(--t3-foreground)");
+  expect(css).toContain("var(--t3-grouped-card)");
+  expect(css).toContain("var(--t3-input)");
+  expect(css).toContain("var(--t3-danger)");
+  // Never hardcode hex/rgb colors inside plugins-panel.css — keep everything driven by theme.css tokens.
+  expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+  expect(css).not.toMatch(/\brgba?\(/);
+  expect(css).toContain("white-space: normal");
+
+  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
+  expect(glassCss).toContain(".plugins-panel");
+  expect(glassCss).toContain('[data-panel="plugins"]');
+
+  const androidHtml = await Bun.file(
+    new URL("../../../apps/android/index.html", import.meta.url),
+  ).text();
+  expect(androidHtml).toContain('class="plugins-setting" id="plugins-setting"');
+  expect(androidHtml).toContain("data-open-plugins");
+});

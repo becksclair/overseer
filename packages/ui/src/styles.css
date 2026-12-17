@@ -1,4 +1,5 @@
 @import "./theme.css";
+@import "./plugins-panel.css";
 
 .action-approval-card {
   display: grid;

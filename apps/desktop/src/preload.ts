@@ -120,6 +120,19 @@ contextBridge.exposeInMainWorld("overseer", {
     list: () => ipcRenderer.invoke("devices-list"),
     revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
   },
+  plugins: {
+    list: () => ipcRenderer.invoke("plugins-list"),
+    install: (body: unknown) => ipcRenderer.invoke("plugins-install", body),
+    uninstall: (body: unknown) => ipcRenderer.invoke("plugins-uninstall", body),
+    setEnabled: (body: unknown) => ipcRenderer.invoke("plugins-enable", body),
+    setPermission: (body: unknown) => ipcRenderer.invoke("plugins-permission", body),
+    startOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-start", body),
+    disconnectOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-disconnect", body),
+    upsertMarketplace: (body: unknown) => ipcRenderer.invoke("plugins-marketplace-upsert", body),
+    removeMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-remove", id),
+    refreshMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-refresh", id),
+    openAuthorizationUrl: (url: string) => ipcRenderer.invoke("plugins-open-auth-url", url),
+  },
   history: {
     page: (options?: { limit?: number; cursor?: string }) =>
       ipcRenderer.invoke("history-catalog-page", options),

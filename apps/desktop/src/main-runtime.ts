@@ -98,6 +98,8 @@ import {
   validateClientDesktopSpeechMessage,
 } from "./main-runtime-computer-use.ts";
 import {
+  isSafePluginAuthorizationUrl,
+  marketplaceIdSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
   operatorModelChoiceSchema,
   problemReportRequestSchema,
@@ -2038,6 +2040,58 @@ ipcMain.handle("devices-revoke", (_event, deviceId) => {
   return controlHttpRequest(`/v1/android/devices/${encodeURIComponent(deviceId)}`, {
     method: "DELETE",
   });
+});
+
+const PLUGIN_NETWORK_TIMEOUT_MS = 60_000;
+const postPluginJson = (endpoint: string, body: unknown, timeoutMs = 15_000) =>
+  controlHttpRequest(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+ipcMain.handle("plugins-list", () => controlHttpRequest("/v1/plugins"));
+ipcMain.handle("plugins-install", (_event, body) =>
+  postPluginJson("/v1/plugins/install", body, PLUGIN_NETWORK_TIMEOUT_MS),
+);
+ipcMain.handle("plugins-uninstall", (_event, body) =>
+  postPluginJson("/v1/plugins/uninstall", body),
+);
+ipcMain.handle("plugins-enable", (_event, body) => postPluginJson("/v1/plugins/enable", body));
+ipcMain.handle("plugins-permission", (_event, body) =>
+  postPluginJson("/v1/plugins/permission", body),
+);
+ipcMain.handle("plugins-oauth-start", (_event, body) =>
+  postPluginJson("/v1/plugins/oauth/start", body, PLUGIN_NETWORK_TIMEOUT_MS),
+);
+ipcMain.handle("plugins-oauth-disconnect", (_event, body) =>
+  postPluginJson("/v1/plugins/oauth/disconnect", body),
+);
+ipcMain.handle("plugins-marketplace-upsert", (_event, body) =>
+  postPluginJson("/v1/plugins/marketplaces", body, PLUGIN_NETWORK_TIMEOUT_MS),
+);
+ipcMain.handle("plugins-marketplace-remove", (_event, id) => {
+  if (typeof id !== "string" || !marketplaceIdSchema.safeParse(id).success)
+    return { available: false, reason: "Invalid marketplace ID." };
+  return controlHttpRequest(`/v1/plugins/marketplaces/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+});
+ipcMain.handle("plugins-marketplace-refresh", (_event, id) => {
+  if (typeof id !== "string" || !marketplaceIdSchema.safeParse(id).success)
+    return { available: false, reason: "Invalid marketplace ID." };
+  return controlHttpRequest(`/v1/plugins/marketplaces/${encodeURIComponent(id)}/refresh`, {
+    method: "POST",
+    signal: AbortSignal.timeout(PLUGIN_NETWORK_TIMEOUT_MS),
+  });
+});
+ipcMain.handle("plugins-open-auth-url", (event, value) => {
+  if (event.senderFrame !== event.sender.mainFrame || typeof value !== "string") return;
+  if (!isSafePluginAuthorizationUrl(value)) {
+    throw new Error("Refused unsafe OAuth authorization URL.");
+  }
+  return shell.openExternal(value);
 });
 
 function sessionCatalogQuery(options: unknown): string {

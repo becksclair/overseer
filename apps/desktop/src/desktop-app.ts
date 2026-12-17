@@ -26,6 +26,7 @@ import {
   deletionPreviewResponseSchema,
   MAX_ATTACHMENT_FILES,
   owningClientSessionSchema,
+  pluginsChangedControlMessageSchema,
   sessionCatalogItemSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
@@ -2004,7 +2005,10 @@ window.overseer.control.onMessage((raw) => {
       if (!state) throw new Error("Invalid computer-use.state message");
       computerUse.receiveState(state);
     } else if (message.type === "voice.draft") receiveVoiceNativeDraft(message.draft);
-    else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
+    else if (message.type === "PluginsChanged") {
+      const parsed = pluginsChangedControlMessageSchema.parse(message);
+      document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
       const messageText = error?.message ?? "Control request failed";
