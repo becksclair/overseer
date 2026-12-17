@@ -397,7 +397,7 @@ test("a disk that fails is reported once, without content, and recovers", async 
   now += 2000;
   // There is no room left to keep this one, but it must still find the disk back.
   note("too much", { text: "word ".repeat(400) });
-  await log.flushed();
+  expect(only(await written(root, log), "log.start")).toHaveLength(1);
   note("recovered");
   const events = await written(root, log);
   expect(only(events, "log.start")).toHaveLength(1);
