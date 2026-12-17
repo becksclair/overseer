@@ -197,7 +197,15 @@ export function createVoiceBubbleHost(
   function setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds) {
     if (next.compact !== undefined) compact = next.compact;
     if (next.snapshotVisible !== undefined) snapshotVisible = next.snapshotVisible;
-    if (next.cameraVisible !== undefined) cameraVisible = next.cameraVisible;
+    if (next.cameraVisible !== undefined) {
+      // A live camera always has an indicator, even if the bubble was hidden before it came on.
+      const cameOn = next.cameraVisible && !cameraVisible;
+      cameraVisible = next.cameraVisible;
+      if (cameOn && explicitlyHidden) {
+        explicitlyHidden = false;
+        syncVisibility();
+      }
+    }
     if (workArea) lastWorkArea = { ...workArea };
     if (!bubbleActive || window.isDestroyed() || !lastWorkArea) return;
     applyBounds(lastWorkArea);

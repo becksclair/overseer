@@ -146,6 +146,13 @@ export function installVoiceBubble(options: {
         camera: { active: cameraActive },
       });
   };
+  /** Hiding the bubble can hide the only sign of a live camera, so it turns the camera off too. */
+  const hideBubble = () => {
+    const hidden = host.hide();
+    if (hidden.available && cameraActive) void options.onCameraStop?.();
+    sendPresentation();
+    return hidden;
+  };
   const ownsDesktop = (event: IpcMainInvokeEvent) =>
     event.sender.id === desktopWindow.webContents.id;
   const ownsBubble = (event: IpcMainInvokeEvent) => event.sender.id === bubbleWindow.webContents.id;
@@ -176,10 +183,7 @@ export function installVoiceBubble(options: {
       },
       {
         label: "Hide voice bubble",
-        click: () => {
-          host.hide();
-          sendPresentation();
-        },
+        click: () => void hideBubble(),
       },
       { type: "separator" },
       {
@@ -248,9 +252,7 @@ export function installVoiceBubble(options: {
   ipcMain.handle("voice-bubble-hide", (event) => {
     if (!ownsDesktop(event) && !ownsBubble(event))
       return { available: false, reason: "desktop window is unavailable" };
-    const hidden = host.hide();
-    sendPresentation();
-    return hidden;
+    return hideBubble();
   });
   ipcMain.handle("voice-bubble-regions", async (event, rectangles) => {
     if (!ownsBubble(event)) return { available: false, reason: "desktop window is unavailable" };

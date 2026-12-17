@@ -209,6 +209,17 @@ describe("voice bubble host", () => {
     ).toEqual({ x: 965, y: 427, width: BUBBLE_WIDTH, height: BUBBLE_HEIGHT });
   });
 
+  test("a camera coming on brings back a bubble that was hidden", async () => {
+    const { host } = fixture();
+    await host.enter({ x: 0, y: 25, width: 1440, height: 800 }, false);
+    await host.setRegions([{ x: 0, y: 0, width: 10, height: 10 }]);
+    host.hide();
+    host.setLayout({ snapshotVisible: true });
+    expect(host.visible()).toBe(false);
+    host.setLayout({ cameraVisible: true });
+    expect(host.visible()).toBe(true);
+  });
+
   test("switches compact layout on and off mid-call without stealing focus or breaking hide/auto-hide", async () => {
     const { host, calls, getBounds } = fixture();
     const workArea = { x: 0, y: 25, width: 1440, height: 800 };
