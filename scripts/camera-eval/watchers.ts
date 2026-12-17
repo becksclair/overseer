@@ -129,7 +129,6 @@ export function makeWatcher(
   deps: { clock: SceneClock; describer: VisionClient; examiner: VisionClient },
   { windowMs = 250, threshold, confirmSightings = 1, ...tuning }: Tuning = {},
 ): SceneWatcher {
-  if (approach === "scene-table") throw new Error("The scene table is not built yet");
   return createSceneWatcher({
     approach,
     ...deps,

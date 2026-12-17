@@ -85,7 +85,6 @@ export function parseArgs(argv: readonly string[]): RunCliOptions {
   if (approaches.length === 0 || approaches.some((name) => !name))
     throw new Error("--approach requires at least one approach name");
   for (const name of approaches) {
-    if (name === "scene-table") throw new Error("The scene table is not built yet");
     if (!(APPROACHES as readonly string[]).includes(name))
       throw new Error(`Unknown approach "${name}". Expected one of ${APPROACHES.join(", ")}`);
   }
