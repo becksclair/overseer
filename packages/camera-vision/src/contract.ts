@@ -100,7 +100,7 @@ export interface VisionClient {
   look(request: VisionRequest): Promise<VisionReply>;
 }
 
-export const APPROACHES = ["latest-frame", "descriptions", "reexamine", "scene-table"] as const;
+export const APPROACHES = ["latest-frame", "descriptions", "reexamine"] as const;
 export type Approach = (typeof APPROACHES)[number];
 
 export interface AskedQuestion {
