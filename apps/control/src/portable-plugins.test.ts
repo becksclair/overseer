@@ -268,3 +268,108 @@ test("catalogs declared Cursor globs and Codex hook arrays while skipping invali
   ]);
   expect(catalog.diagnostics).toHaveLength(6);
 }, 15_000);
+
+test("discovers OpenAI interface/auth extensions, .claude-plugin manifests, and reads contained skills and references", async () => {
+  const {
+    discoverPortablePluginPackages,
+    readPortablePluginReferenceContent,
+    readPortablePluginSkillContent,
+  } = await import("./portable-plugins.ts");
+
+  using local = fixture();
+  local.put("packs/bifrost/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "sky-bifrost-mcp",
+    version: "1.0.0",
+    description: "Control Bex's TVs.",
+    extensions: {
+      "com.openai": {
+        interface: {
+          displayName: "Bifrost",
+          shortDescription: "Apple TV & Home Theater control",
+          category: "Home",
+          defaultPrompt: ["What's playing on TV?"],
+        },
+      },
+    },
+  });
+  local.put("packs/bifrost/mcp.json", {
+    $schema: `${schema}mcp.schema.json`,
+    mcpServers: {
+      "sky-bifrost": {
+        type: "streamable-http",
+        url: "https://bifrost.heliasar.com/mcp",
+        extensions: {
+          "com.openai": {
+            auth: {
+              type: "oauth",
+              client: { mode: "dcr" },
+              baseScopes: ["bifrost.read"],
+              defaultScopes: ["bifrost.read", "bifrost.control"],
+            },
+          },
+        },
+      },
+    },
+  });
+  local.put(
+    "packs/bifrost/skills/bex-tv/SKILL.md",
+    "---\nname: bex-tv\ndescription: Control Bex's Apple TV and AV receiver.\n---\nCheck power state first.\n",
+  );
+  local.put("packs/bifrost/skills/bex-tv/references/rooms.md", "Living room and bedroom TVs.\n");
+
+  local.put("packs/tidal/.claude-plugin/plugin.json", {
+    name: "tidal-connector",
+    version: "0.2.0",
+    description: "TIDAL playlist curation.",
+  });
+  local.put("packs/tidal/.mcp.json", {
+    mcpServers: {
+      tidal: {
+        type: "stdio",
+        command: "tidal-connector",
+        args: ["mcp-stdio"],
+      },
+    },
+  });
+
+  const rich = await discoverPortablePluginPackages([join(local.home, "packs")]);
+  expect(rich.diagnostics).toEqual([]);
+  expect(rich.plugins.map((p) => [p.name, p.format])).toEqual([
+    ["sky-bifrost-mcp", "agent"],
+    ["tidal-connector", "claude"],
+  ]);
+
+  const bifrost = rich.plugins[0]!;
+  expect(bifrost.interface?.displayName).toBe("Bifrost");
+  expect(bifrost.components.skills).toEqual([
+    {
+      name: "bex-tv",
+      path: "skills/bex-tv/SKILL.md",
+      description: "Control Bex's Apple TV and AV receiver.",
+    },
+  ]);
+  expect(bifrost.components.mcpServers[0]?.declaration).toEqual({
+    type: "streamable-http",
+    url: "https://bifrost.heliasar.com/mcp",
+    auth: {
+      type: "oauth",
+      client: { mode: "dcr" },
+      baseScopes: ["bifrost.read"],
+      defaultScopes: ["bifrost.read", "bifrost.control"],
+    },
+  });
+
+  const skill = await readPortablePluginSkillContent(bifrost.root, "skills/bex-tv/SKILL.md");
+  expect(skill.body).toContain("Check power state first.");
+  expect(skill.references).toEqual(["references/rooms.md"]);
+  const refText = await readPortablePluginReferenceContent(
+    bifrost.root,
+    "skills/bex-tv/SKILL.md",
+    "references/rooms.md",
+  );
+  expect(refText).toContain("Living room and bedroom TVs.");
+  await expect(
+    readPortablePluginReferenceContent(bifrost.root, "skills/bex-tv/SKILL.md", "../../plugin.json"),
+  ).rejects.toThrow("Invalid plugin reference path.");
+});

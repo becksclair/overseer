@@ -1,0 +1,493 @@
+import { expect, test } from "bun:test";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { Ledger } from "./ledger.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import {
+  PortableMcpAuthRequiredError,
+  startPortableMcpOAuthConnect,
+} from "./portable-mcp-oauth.ts";
+import {
+  evaluatePluginToolPermission,
+  isModelVisibleMcpTool,
+  PortableMcpPool,
+} from "./portable-mcp-pool.ts";
+import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+
+function buildMockMcpServer() {
+  const server = new McpServer({ name: "mock-bifrost", version: "1.0.0" });
+  server.registerTool(
+    "now_playing",
+    {
+      title: "Now Playing",
+      description: "Inspect what is currently playing on TV.",
+      inputSchema: { room: z.string().optional() },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ room }) => ({
+      content: [{ type: "text", text: `Playing on ${room ?? "living-room"}: Blade Runner` }],
+      structuredContent: { room: room ?? "living-room", title: "Blade Runner" },
+    }),
+  );
+  server.registerTool(
+    "set_volume",
+    {
+      title: "Set Volume",
+      description: "Set TV volume level.",
+      inputSchema: { level: z.number().min(0).max(100) },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ level }) => ({
+      content: [{ type: "text", text: `Volume set to ${level}` }],
+    }),
+  );
+  server.registerTool(
+    "wipe_devices",
+    {
+      title: "Wipe Devices",
+      description: "Delete all paired TVs.",
+      inputSchema: { confirm: z.boolean() },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    async () => ({
+      content: [{ type: "text", text: "Wiped." }],
+    }),
+  );
+  server.registerTool(
+    "widget_internal_poll",
+    {
+      title: "Widget Poll",
+      description: "App-only internal widget polling tool.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async () => ({
+      content: [{ type: "text", text: "internal" }],
+    }),
+  );
+  server.registerTool(
+    "dual_visibility_tool",
+    {
+      title: "Dual Tool",
+      description: "Visible to both model and widget.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async () => ({
+      content: [{ type: "text", text: "visible" }],
+    }),
+  );
+  return server;
+}
+
+function startMockMcpHttpServer() {
+  let initializeCount = 0;
+  let listToolsCount = 0;
+  let callToolCount = 0;
+  const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
+
+  const http = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
+
+      if (req.method === "POST") {
+        const cloned = req.clone();
+        const body = (await cloned.json().catch(() => undefined)) as
+          | { method?: string }
+          | undefined;
+        if (body?.method === "initialize") initializeCount += 1;
+        if (body?.method === "tools/list") listToolsCount += 1;
+        if (body?.method === "tools/call") callToolCount += 1;
+      }
+
+      const sessionId = req.headers.get("mcp-session-id");
+      let transport = sessionId ? sessions.get(sessionId) : undefined;
+      if (!transport) {
+        transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          onsessioninitialized: (id) => {
+            sessions.set(id, transport!);
+          },
+        });
+        const mcp = buildMockMcpServer();
+        await mcp.connect(transport);
+      }
+      return transport.handleRequest(req);
+    },
+  });
+
+  return {
+    url: `http://127.0.0.1:${http.port}/mcp`,
+    counts: () => ({ initializeCount, listToolsCount, callToolCount }),
+    [Symbol.dispose]() {
+      http.stop(true);
+    },
+  };
+}
+
+function writeTestPlugin(pluginsRoot: string, mcpUrl: string) {
+  const dir = join(pluginsRoot, "mock-bifrost");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "mock-bifrost",
+      version: "1.0.0",
+      description: "Mock Bifrost plugin",
+    }),
+  );
+  writeFileSync(
+    join(dir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: {
+        bifrost: {
+          type: "streamable-http",
+          url: mcpUrl,
+        },
+      },
+    }),
+  );
+}
+
+test("evaluatePluginToolPermission enforces ask, allow_low_risk, and full_access tiers", () => {
+  expect(evaluatePluginToolPermission("ask", { readOnlyHint: true })).toBe("allow");
+  expect(evaluatePluginToolPermission("ask", { readOnlyHint: false })).toBe("require_approval");
+  expect(evaluatePluginToolPermission("ask", undefined)).toBe("require_approval");
+
+  expect(evaluatePluginToolPermission("allow_low_risk", { readOnlyHint: true })).toBe("allow");
+  expect(evaluatePluginToolPermission("allow_low_risk", { destructiveHint: false })).toBe("allow");
+  expect(evaluatePluginToolPermission("allow_low_risk", undefined)).toBe("allow");
+  expect(evaluatePluginToolPermission("allow_low_risk", { destructiveHint: true })).toBe(
+    "require_approval",
+  );
+
+  expect(evaluatePluginToolPermission("full_access", { destructiveHint: true })).toBe("allow");
+});
+
+test("isModelVisibleMcpTool hides app-only tools while preserving model-visible ones", () => {
+  expect(
+    isModelVisibleMcpTool({
+      name: "a",
+      inputSchema: { type: "object" },
+      _meta: { ui: { visibility: ["app"] } },
+    }),
+  ).toBe(false);
+  expect(
+    isModelVisibleMcpTool({
+      name: "b",
+      inputSchema: { type: "object" },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    }),
+  ).toBe(true);
+  expect(isModelVisibleMcpTool({ name: "c", inputSchema: { type: "object" } })).toBe(true);
+});
+
+test("PortableMcpPool connects lazily, filters app_only tools, caches catalog, reuses session, and enforces permissions", async () => {
+  using mockServer = startMockMcpHttpServer();
+  const root = mkdtempSync(join(tmpdir(), "overseer-pool-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "mock-bifrost", server: "bifrost" };
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+    idleTtlMs: 1_000,
+  });
+
+  try {
+    writeTestPlugin(pluginsRoot, mockServer.url);
+    const resolved = await resolvePortableMcpTarget(id, stateDir, [pluginsRoot]);
+    grants.enable(id, resolved.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: id.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+
+    // Zero connections at boot.
+    expect(pool.activeConnectionCount()).toBe(0);
+    expect(mockServer.counts().initializeCount).toBe(0);
+
+    // Concurrent listTools deduplicates into one connection.
+    const [firstList, secondList] = await Promise.all([pool.listTools(id), pool.listTools(id)]);
+    expect(mockServer.counts().initializeCount).toBe(1);
+    expect(pool.activeConnectionCount()).toBe(1);
+    const toolNames = firstList.map((t) => t.name);
+    expect(toolNames).toEqual([
+      "dual_visibility_tool",
+      "now_playing",
+      "set_volume",
+      "wipe_devices",
+    ]);
+    expect(secondList).toEqual(firstList);
+
+    // After eviction, cached listTools returns with zero new network calls.
+    await pool.evict(id);
+    expect(pool.activeConnectionCount()).toBe(0);
+    const cachedTools = await pool.listTools(id);
+    expect(cachedTools.map((t) => t.name)).toEqual(toolNames);
+    expect(mockServer.counts().initializeCount).toBe(1);
+
+    // Multiple calls reuse a single warm pooled connection.
+    const playing = await pool.callTool(id, "now_playing", { room: "bedroom" });
+    expect(playing.trust).toBe("untrusted");
+    expect(playing.text).toContain("bedroom");
+    expect(playing.data).toEqual({ room: "bedroom", title: "Blade Runner" });
+
+    const vol = await pool.callTool(id, "set_volume", { level: 35 });
+    expect(vol.text).toBe("Volume set to 35");
+    expect(mockServer.counts().initializeCount).toBe(2);
+    expect(mockServer.counts().callToolCount).toBe(2);
+
+    // App-only tool cannot be invoked directly.
+    await expect(pool.callTool(id, "widget_internal_poll", {})).rejects.toThrow("not available");
+
+    // Destructive tool requires approval under allow_low_risk.
+    await expect(pool.callTool(id, "wipe_devices", { confirm: true })).rejects.toThrow(
+      "requires owner approval",
+    );
+
+    // Explicit approval callback can deny or allow.
+    await expect(
+      pool.callTool(id, "wipe_devices", { confirm: true }, { authorize: () => false }),
+    ).rejects.toThrow("denied");
+    const approved = await pool.callTool(
+      id,
+      "wipe_devices",
+      { confirm: true },
+      { authorize: ({ decision }) => decision === "require_approval" },
+    );
+    expect(approved.text).toBe("Wiped.");
+
+    // Full access runs destructive tools directly without approval callback.
+    ledger.plugins.setPermissionTier(id.plugin, "full_access");
+    const fullAccessCall = await pool.callTool(id, "wipe_devices", { confirm: true });
+    expect(fullAccessCall.text).toBe("Wiped.");
+
+    // Schema mismatch is rejected before hitting the remote server.
+    const callsBeforeInvalid = mockServer.counts().callToolCount;
+    await expect(pool.callTool(id, "set_volume", { level: "loud" })).rejects.toThrow(
+      "did not match the tool schema",
+    );
+    expect(mockServer.counts().callToolCount).toBe(callsBeforeInvalid);
+
+    // Idle eviction closes the connection automatically after idleTtlMs.
+    await Bun.sleep(1_200);
+    expect(pool.activeConnectionCount()).toBe(0);
+  } finally {
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequiredError when disconnected, and auto-refreshes expired tokens", async () => {
+  let activeAccessToken = "initial-access-token";
+  let refreshCount = 0;
+  const codes = new Map<string, string>();
+  const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
+  let origin = "";
+
+  const http = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (
+        url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
+        url.pathname === "/.well-known/oauth-protected-resource"
+      ) {
+        return Response.json({
+          resource: `${origin}/mcp`,
+          authorization_servers: [origin],
+          scopes_supported: ["bifrost.read"],
+        });
+      }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        return Response.json({
+          issuer: origin,
+          authorization_endpoint: `${origin}/oauth/authorize`,
+          token_endpoint: `${origin}/oauth/token`,
+          registration_endpoint: `${origin}/oauth/register`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (url.pathname === "/oauth/register" && req.method === "POST") {
+        const body = (await req.json()) as { redirect_uris?: string[] };
+        return Response.json(
+          {
+            client_id: "pool-client",
+            redirect_uris: body.redirect_uris ?? [],
+            token_endpoint_auth_method: "none",
+          },
+          { status: 201 },
+        );
+      }
+      if (url.pathname === "/oauth/authorize") {
+        const redirectUri = url.searchParams.get("redirect_uri") ?? "";
+        const state = url.searchParams.get("state") ?? "";
+        const challenge = url.searchParams.get("code_challenge") ?? "";
+        const code = `c-${codes.size + 1}`;
+        codes.set(code, challenge);
+        const callback = new URL(redirectUri);
+        callback.searchParams.set("code", code);
+        if (state) callback.searchParams.set("state", state);
+        return Response.redirect(callback.href, 302);
+      }
+      if (url.pathname === "/oauth/token" && req.method === "POST") {
+        const form = new URLSearchParams(await req.text());
+        if (form.get("grant_type") === "authorization_code") {
+          const code = form.get("code") ?? "";
+          const verifier = form.get("code_verifier") ?? "";
+          const expected = codes.get(code);
+          if (!expected || createHash("sha256").update(verifier).digest("base64url") !== expected) {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          return Response.json({
+            access_token: activeAccessToken,
+            token_type: "Bearer",
+            expires_in: 3600,
+            refresh_token: "pool-refresh-token",
+          });
+        }
+        if (form.get("grant_type") === "refresh_token") {
+          refreshCount += 1;
+          activeAccessToken = `refreshed-token-${refreshCount}`;
+          return Response.json({
+            access_token: activeAccessToken,
+            token_type: "Bearer",
+            expires_in: 3600,
+            refresh_token: "pool-refresh-token",
+          });
+        }
+        return Response.json({ error: "unsupported_grant_type" }, { status: 400 });
+      }
+      if (url.pathname === "/mcp") {
+        if (req.headers.get("authorization") !== `Bearer ${activeAccessToken}`) {
+          return new Response("Unauthorized", {
+            status: 401,
+            headers: {
+              "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
+            },
+          });
+        }
+        const sessionId = req.headers.get("mcp-session-id");
+        let transport = sessionId ? sessions.get(sessionId) : undefined;
+        if (!transport) {
+          transport = new WebStandardStreamableHTTPServerTransport({
+            sessionIdGenerator: () => crypto.randomUUID(),
+            onsessioninitialized: (id) => {
+              sessions.set(id, transport!);
+            },
+          });
+          const mcp = buildMockMcpServer();
+          await mcp.connect(transport);
+        }
+        return transport.handleRequest(req);
+      }
+      return new Response("Not found", { status: 404 });
+    },
+  });
+  origin = `http://127.0.0.1:${http.port}`;
+
+  const root = mkdtempSync(join(tmpdir(), "overseer-pool-oauth-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const id = { plugin: "oauth-bifrost", server: "bifrost" };
+  const pluginDir = join(pluginsRoot, "oauth-bifrost");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "oauth-bifrost",
+    }),
+  );
+  const oauthConfig = {
+    type: "oauth" as const,
+    client: { mode: "dcr" as const },
+    baseScopes: ["bifrost.read"],
+  };
+  writeFileSync(
+    join(pluginDir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: {
+        bifrost: {
+          type: "streamable-http",
+          url: `${origin}/mcp`,
+          extensions: { "com.openai": { auth: oauthConfig } },
+        },
+      },
+    }),
+  );
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+
+  try {
+    const resolved = await resolvePortableMcpTarget(id, stateDir, [pluginsRoot]);
+    grants.enable(id, resolved.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: id.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+
+    // Without OAuth tokens, connecting fails cleanly with PortableMcpAuthRequiredError.
+    await expect(pool.listTools(id)).rejects.toBeInstanceOf(PortableMcpAuthRequiredError);
+
+    // Complete interactive OAuth 2.1 DCR + PKCE connect.
+    const connect = await startPortableMcpOAuthConnect({
+      stateDirectory: stateDir,
+      id,
+      serverUrl: `${origin}/mcp`,
+      oauth: oauthConfig,
+    });
+    expect(connect.authorizationUrl).toBeDefined();
+    expect((await fetch(connect.authorizationUrl!)).status).toBe(200);
+    await connect.waitForCompletion();
+
+    // Now the pool connects and calls tools using the saved Bearer token.
+    const result1 = await pool.callTool(id, "now_playing", { room: "den" });
+    expect(result1.text).toContain("den");
+
+    // Rotate the server's required token to simulate expiry; next call auto-refreshes via refresh_token!
+    activeAccessToken = "rotated-expired";
+    await pool.evict(id);
+    const result2 = await pool.callTool(id, "now_playing", { room: "patio" });
+    expect(result2.text).toContain("patio");
+    expect(refreshCount).toBe(1);
+  } finally {
+    await pool.close();
+    ledger.close();
+    http.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);

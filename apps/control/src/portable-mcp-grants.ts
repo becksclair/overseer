@@ -93,6 +93,16 @@ export class PortableMcpGrants {
     return this.get({ plugin, server });
   }
 
+  /** Atomically update the pinned tool catalog revision on an active, non-invalidated grant. */
+  repin({ plugin, server }: PortableMcpServerId, grant: Grant, toolsRevision: string) {
+    this.database.run(
+      `UPDATE portable_mcp_grants SET tools_revision = ?
+       WHERE plugin = ? AND server = ? AND id = ? AND invalidated = 0`,
+      [toolsRevision, plugin, server, grant.id],
+    );
+    return this.get({ plugin, server });
+  }
+
   invalidate({ plugin, server }: PortableMcpServerId, grant: Grant) {
     this.database.run(
       "UPDATE portable_mcp_grants SET invalidated = 1 WHERE plugin = ? AND server = ? AND id = ?",

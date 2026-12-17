@@ -11,7 +11,7 @@ import { cliLedgerPath, overseerLedgerPath } from "./project-directory.ts";
 
 const usage =
   "Usage: overseerd plugins mcp grants\n" +
-  "Usage: overseerd plugins mcp enable|disable|tools PLUGIN SERVER [--root DIRECTORY ...]";
+  "Usage: overseerd plugins mcp enable|disable|tools|connect|disconnect PLUGIN SERVER [--root DIRECTORY ...] [--read-only] [--force] [--no-open]";
 
 async function listGrants() {
   const path = await realpath(cliLedgerPath(process.env)).catch((error) => {
@@ -66,7 +66,12 @@ export async function portableMcpCommand(args: string[]) {
       parsed = parseArgs({
         args,
         allowPositionals: true,
-        options: { root: { type: "string", multiple: true } },
+        options: {
+          root: { type: "string", multiple: true },
+          "read-only": { type: "boolean", default: false },
+          force: { type: "boolean", default: false },
+          "no-open": { type: "boolean", default: false },
+        },
       });
     } catch {
       throw new PortableMcpError(usage);
@@ -77,20 +82,82 @@ export async function portableMcpCommand(args: string[]) {
       !server?.trim() ||
       rest.length ||
       parsed.values.root?.some((root) => !root.trim()) ||
-      (action !== "enable" && action !== "disable" && action !== "tools")
+      (action !== "enable" &&
+        action !== "disable" &&
+        action !== "tools" &&
+        action !== "connect" &&
+        action !== "disconnect")
     )
       throw new PortableMcpError(usage);
 
     const { Ledger } = await import("./ledger.ts");
-    const { PortableMcp } = await import("./portable-mcp.ts");
     const databasePath = await overseerLedgerPath(process.env, false);
     ledger = new Ledger(databasePath);
-    const mcp = new PortableMcp(
-      new PortableMcpGrants(ledger.database),
-      join(dirname(databasePath), "plugin-state"),
-      parsed.values.root,
-    );
+    const stateDirectory = join(dirname(databasePath), "plugin-state");
+    const grants = new PortableMcpGrants(ledger.database);
     const id = { plugin, server };
+
+    if (action === "connect" || action === "disconnect") {
+      const { resolvePortableMcpTarget } = await import("./portable-mcp-target.ts");
+      const resolved = await resolvePortableMcpTarget(id, stateDirectory, parsed.values.root);
+      if (resolved.target.type !== "streamable-http") {
+        throw new PortableMcpError(
+          `MCP server "${plugin}/${server}" uses stdio and does not support OAuth connect.`,
+        );
+      }
+      if (action === "disconnect") {
+        const { disconnectPortableMcpOAuth } = await import("./portable-mcp-oauth.ts");
+        await disconnectPortableMcpOAuth(stateDirectory, id, resolved.target.url);
+        ledger.plugins.clearCachedTools(plugin, server);
+        console.log(JSON.stringify({ ...id, status: "disconnected" }));
+        return;
+      }
+
+      const { startPortableMcpOAuthConnect } = await import("./portable-mcp-oauth.ts");
+      const session = await startPortableMcpOAuthConnect({
+        stateDirectory,
+        id,
+        serverUrl: resolved.target.url,
+        oauth: resolved.target.oauth,
+        readOnly: parsed.values["read-only"],
+        force: parsed.values.force,
+      });
+      if (!session.alreadyAuthorized && session.authorizationUrl) {
+        console.error(
+          `Open this URL to authorize "${plugin}/${server}":\n${session.authorizationUrl}`,
+        );
+        if (!parsed.values["no-open"] && process.platform === "darwin") {
+          Bun.spawn(["open", session.authorizationUrl], { stdout: "ignore", stderr: "ignore" });
+        }
+        await session.waitForCompletion();
+      }
+      grants.enable(id, resolved.revision);
+      ledger.plugins.upsertInstallation({ plugin, enabled: true });
+      const { PortableMcpPool } = await import("./portable-mcp-pool.ts");
+      const pool = new PortableMcpPool({
+        grants,
+        stateStore: ledger.plugins,
+        stateDirectory,
+        roots: parsed.values.root,
+      });
+      try {
+        const tools = await pool.listTools(id, { refresh: true });
+        console.log(
+          JSON.stringify({
+            ...id,
+            status: "connected",
+            alreadyAuthorized: session.alreadyAuthorized,
+            toolCount: tools.length,
+          }),
+        );
+      } finally {
+        await pool.close();
+      }
+      return;
+    }
+
+    const { PortableMcp } = await import("./portable-mcp.ts");
+    const mcp = new PortableMcp(grants, stateDirectory, parsed.values.root);
     if (action === "tools") {
       console.log(JSON.stringify(await mcp.tools(id), null, 2));
       return;
