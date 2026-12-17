@@ -7,6 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { Ledger } from "./ledger.ts";
+import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { note } from "./diagnostic-note.ts";
+import { clearRuntimeSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import {
   PortableMcpAuthRequiredError,
@@ -489,6 +493,168 @@ test("PortableMcpPool enforces OAuth Bearer auth, raises PortableMcpAuthRequired
     expect(refreshCount).toBe(1);
   } finally {
     await pool.close();
+    ledger.close();
+    http.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("PortableMcpPool resolves host-side op:// references in non-OAuth headers via Service Account only, keeps fingerprints unresolved, scrubs resolved secrets, and fails closed for unlisted vaults", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-mcp-op-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const secureDir = join(root, "secure");
+  mkdirSync(secureDir, { mode: 0o700 });
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const recorder = new SessionFlightRecorder();
+  const secretToken = "op-resolved-bearer-secret-987654";
+  const receivedAuthHeaders: string[] = [];
+
+  const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
+  const http = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname !== "/mcp") return new Response("Not found", { status: 404 });
+      const auth = req.headers.get("authorization") ?? "";
+      receivedAuthHeaders.push(auth);
+      if (auth !== `Bearer ${secretToken}`) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const sid = req.headers.get("mcp-session-id");
+      let transport = sid ? sessions.get(sid) : undefined;
+      if (!transport) {
+        transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          onsessioninitialized: (id) => {
+            sessions.set(id, transport!);
+          },
+        });
+        await buildMockMcpServer().connect(transport);
+      }
+      return transport.handleRequest(req);
+    },
+  });
+
+  const pluginDir = join(pluginsRoot, "secret-header-plugin");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "secret-header-plugin",
+      description: "Non-OAuth connector using op:// header injection",
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: {
+        api: {
+          type: "streamable-http",
+          url: `http://127.0.0.1:${http.port}/mcp`,
+          headers: {
+            Authorization: "Bearer op://Agents/Bifrost/api_token",
+          },
+        },
+        unlisted: {
+          type: "streamable-http",
+          url: `http://127.0.0.1:${http.port}/mcp`,
+          headers: {
+            Authorization: "Bearer op://Personal/PrivateApi/token",
+          },
+        },
+      },
+    }),
+  );
+
+  const plane = new OnePasswordSecretPlane({
+    configPath: join(secureDir, "onepassword.json"),
+    defaultTokenPath: join(secureDir, "1password-sa.token"),
+    platform: "darwin",
+    sdkLoader: async () => ({
+      DesktopAuth: class {
+        constructor(readonly accountName: string) {}
+      },
+      async createClient() {
+        return {
+          vaults: {
+            async list() {
+              return [{ id: "v-a", title: "Agents" }];
+            },
+          },
+          items: {
+            async list() {
+              return [];
+            },
+          },
+          secrets: {
+            async resolve(ref: string) {
+              if (ref === "op://Agents/Bifrost/api_token") return secretToken;
+              throw new Error(`Unexpected ref: ${ref}`);
+            },
+          },
+        };
+      },
+    }),
+  });
+  await plane.updateSettings({
+    enabled: true,
+    serviceAccountTokenPath: join(secureDir, "1password-sa.token"),
+    serviceAccountToken: "ops_test_plugin_injection_token_123456",
+    allowedServiceAccountVaults: ["Agents"],
+    allowedDesktopVaults: ["Personal"],
+  });
+
+  const protectedSecrets: string[] = [];
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+    secretPlane: plane,
+    protectSecret: (secret) => protectedSecrets.push(secret),
+  });
+
+  try {
+    const okId = { plugin: "secret-header-plugin", server: "api" };
+    const resolvedTarget = await resolvePortableMcpTarget(okId, stateDir, [pluginsRoot]);
+    // Target and revision fingerprint MUST keep unresolved op:// references, NEVER plaintext.
+    expect(JSON.stringify(resolvedTarget.target)).toContain("op://Agents/Bifrost/api_token");
+    expect(JSON.stringify(resolvedTarget.target)).not.toContain(secretToken);
+    expect(resolvedTarget.revision).not.toContain(secretToken);
+
+    grants.enable(okId, resolvedTarget.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: okId.plugin,
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+
+    const outcome = await pool.callTool(okId, "now_playing", { room: "studio" });
+    expect(outcome.text).toContain("studio");
+    expect(receivedAuthHeaders.length).toBeGreaterThan(0);
+    expect(receivedAuthHeaders.every((h) => h === `Bearer ${secretToken}`)).toBe(true);
+    expect(protectedSecrets).toContain(secretToken);
+
+    // Live flight recorder & diagnostic-sanitize scrub the resolved secret.
+    note("plugin.test", { session: "sess-op-mcp", msg: `secret=${secretToken}` });
+    expect(JSON.stringify(recorder.query("sess-op-mcp").events)).not.toContain(secretToken);
+    expect(sanitize({ raw: `header ${secretToken}` })).toEqual({ raw: "header [redacted]" });
+
+    // Desktop-only / unlisted SA vault MUST fail closed for plugin injection.
+    const unlistedId = { plugin: "secret-header-plugin", server: "unlisted" };
+    const unlistedTarget = await resolvePortableMcpTarget(unlistedId, stateDir, [pluginsRoot]);
+    grants.enable(unlistedId, unlistedTarget.revision);
+    await expect(pool.listTools(unlistedId)).rejects.toThrow("allowedServiceAccountVaults");
+  } finally {
+    clearRuntimeSecrets();
+    recorder.close();
+    await pool.close();
+    plane.close();
     ledger.close();
     http.stop(true);
     rmSync(root, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
-import { note } from "./diagnostic-note.ts";
+import { note, protectText } from "./diagnostic-note.ts";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
@@ -79,6 +79,12 @@ import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
 import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
+import { handleOnePasswordRoute } from "./onepassword-routes.ts";
+import {
+  createOnePasswordToolBinding,
+  onePasswordToolNames,
+  type OnePasswordSecretPlane,
+} from "./onepassword-secrets.ts";
 import { pluginApprovalPrefix, PluginApprovals } from "./plugin-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
@@ -297,6 +303,12 @@ export type ControlServiceOptions = {
   brainSubagents?: BrainSubagentCoordinator;
   /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
   plugins?: PluginManager;
+  /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
+  onePassword?: OnePasswordSecretPlane;
+  /** Called when 1Password settings or credentials change so active secret-backed transports can reset. */
+  onOnePasswordSettingsChanged?: () => void | Promise<void>;
+  /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
+  excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -2653,6 +2665,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
+      if (
+        url.pathname === "/v1/settings/onepassword" ||
+        url.pathname === "/v1/settings/onepassword/test"
+      ) {
+        if (url.pathname === "/v1/settings/onepassword/test") bunServer.timeout(request, 0);
+        const handled = await handleOnePasswordRoute(request, url, options.onePassword, {
+          isAdmin: authenticated.kind === "admin",
+          onSettingsChanged: options.onOnePasswordSettingsChanged,
+        });
+        if (handled) return handled;
+      }
       if (url.pathname === "/v1/plugins" && request.method === "GET") {
         if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
         try {
@@ -3926,6 +3949,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
+            ...(!ephemeralReplay && options.onePassword?.hasForegroundToolsConfigured()
+              ? [
+                  createOnePasswordToolBinding(options.onePassword, {
+                    isCurrent: desktopBrainCurrent,
+                    sessionId,
+                    onExcludeFromHindsight: () => {
+                      if (options.excludeSessionFromHindsight) {
+                        return options.excludeSessionFromHindsight(
+                          sessionId,
+                          expected.threadGeneration,
+                        );
+                      }
+                      return options.hindsight === undefined;
+                    },
+                    onProtectSecret: (secret) => protectText(secret),
+                  }),
+                ]
+              : []),
             ...(!ephemeralReplay
               ? [
                   options.codingWorkers?.bind(
@@ -3952,6 +3993,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           hindsightToolNames.includes(name) ||
           workerLaneToolNames.includes(name) ||
           (brainSubagentToolNames as readonly string[]).includes(name) ||
+          (onePasswordToolNames as readonly string[]).includes(name) ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||

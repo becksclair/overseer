@@ -55,16 +55,19 @@ export function startLedgerCapture(
   ledger: Ledger,
   hindsight: HindsightIntegration,
   onError: () => void,
+  isExcluded?: (scope: HindsightScope) => boolean,
 ) {
   return startHindsightCapture({
     database: ledger.database,
     feed: ledger.brainTranscripts,
     hindsight,
     isCurrent: ({ sessionId, threadGeneration }) => {
+      if (isExcluded?.({ sessionId, threadGeneration })) return false;
       const generation = ledger.operatorGeneration(sessionId);
       return generation?.driver === "brain" && generation.threadGeneration === threadGeneration;
     },
     isLiveCurrent: ({ sessionId, threadGeneration }) =>
+      !isExcluded?.({ sessionId, threadGeneration }) &&
       ledger.operatorGeneration(sessionId)?.threadGeneration === threadGeneration,
     onError,
   });

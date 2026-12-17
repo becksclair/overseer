@@ -21,6 +21,7 @@ import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import { PluginManager } from "./plugin-manager.ts";
+import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
@@ -53,7 +54,7 @@ import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
-import { note } from "./diagnostic-note.ts";
+import { note, protectText } from "./diagnostic-note.ts";
 import { noteBrain, notedJudgeFetch, noteLive } from "./diagnostic-sources.ts";
 import { openDiagnostics } from "./diagnostics.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
@@ -410,12 +411,29 @@ async function startDaemon(
   // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
   // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
+  const hindsightExcludedScopes = new Set<string>();
+  const onePassword = new OnePasswordSecretPlane({
+    configPath: join(dirname(ledgerPath), "onepassword.json"),
+    defaultTokenPath: join(dirname(ledgerPath), "1password-sa.token"),
+    protectSecret: (secret) => {
+      protectText(secret);
+      flightRecorder.protect(secret);
+    },
+  });
+  await onePassword.loadConfig().catch((error: unknown) => {
+    console.error("1Password configuration", errorMessage(error));
+  });
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);
   const pluginMcpPool = new PortableMcpPool({
     grants: pluginGrants,
     stateStore: ledger.plugins,
     stateDirectory: pluginStateDir,
+    secretPlane: onePassword,
+    protectSecret: (secret) => {
+      protectText(secret);
+      flightRecorder.protect(secret);
+    },
   });
   const defaultPluginModel =
     subagents?.plugin?.model ??
@@ -800,6 +818,12 @@ async function startDaemon(
     codingWorkers,
     brainSubagents,
     plugins: pluginManager,
+    onePassword,
+    onOnePasswordSettingsChanged: () => pluginMcpPool.evictAll(),
+    excludeSessionFromHindsight: (sessionId, threadGeneration) => {
+      hindsightExcludedScopes.add(`${sessionId}/${threadGeneration}`);
+      return true;
+    },
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -912,7 +936,13 @@ async function startDaemon(
     else obsidian = read;
   });
   const stopHindsight = hindsight?.captureEnabled
-    ? startLedgerCapture(ledger, hindsight, () => console.error("Hindsight capture failed"))
+    ? startLedgerCapture(
+        ledger,
+        hindsight,
+        () => console.error("Hindsight capture failed"),
+        ({ sessionId, threadGeneration }) =>
+          hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
+      )
     : () => hindsight?.close();
   console.log(`overseerd listening on ${runtime.server.hostname}:${runtime.port}`);
   return async () => {
@@ -928,6 +958,7 @@ async function startDaemon(
       } finally {
         try {
           pluginManager.close();
+          onePassword.close();
           await pluginMcpPool.close();
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();

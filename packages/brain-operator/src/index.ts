@@ -2457,6 +2457,7 @@ const PERSONAL_SOURCES = new Set([
   "google-drive",
   "gmail",
   "coding-worker",
+  "onepassword",
 ]);
 const EXCLUDE_CAPTURE = "exclude-from-memory";
 

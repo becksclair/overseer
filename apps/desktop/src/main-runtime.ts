@@ -2094,6 +2094,22 @@ ipcMain.handle("plugins-open-auth-url", (event, value) => {
   return shell.openExternal(value);
 });
 
+const ONEPASSWORD_TEST_TIMEOUT_MS = 30_000;
+ipcMain.handle("onepassword-get", () => controlHttpRequest("/v1/settings/onepassword"));
+ipcMain.handle("onepassword-put", (_event, body) =>
+  controlHttpRequest("/v1/settings/onepassword", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }),
+);
+ipcMain.handle("onepassword-test", () =>
+  controlHttpRequest("/v1/settings/onepassword/test", {
+    method: "POST",
+    signal: AbortSignal.timeout(ONEPASSWORD_TEST_TIMEOUT_MS),
+  }),
+);
+
 function sessionCatalogQuery(options: unknown): string {
   if (options === undefined) return "?limit=50";
   if (!options || typeof options !== "object") throw new Error("invalid session catalog options");

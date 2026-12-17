@@ -22,6 +22,7 @@ const credentialShapes: [RegExp, string][] = [
   [/\bxox[abeoprs]-[\w-]{10,}/gu, "[redacted key]"],
   [/\bya29\.[\w-]{20,}/gu, "[redacted key]"],
   [/\b(?:hf_|npm_|glpat-|pypi-)[\w-]{16,}/gu, "[redacted key]"],
+  [/\bops_[A-Za-z0-9+/=_-]{20,}/gu, "[redacted key]"],
   // What a browser or a terminal shows: addresses, headers and assignments that name a secret.
   [/(\b[a-z][\w+.-]{0,30}:\/\/)[^\s/@"'`]{1,512}@/giu, "$1[redacted]@"],
   [
@@ -64,6 +65,22 @@ const affectNoteBlock = new RegExp(
   "gu",
 );
 
+/** Process-wide registry of resolved runtime secrets (e.g. 1Password secrets) to always scrub. */
+const runtimeSecrets = new Set<string>();
+
+/** Register a resolved runtime secret so every subsequent `sanitize(...)` call scrubs it. */
+export function registerRuntimeSecret(secret: string): void {
+  const trimmed = secret.trim();
+  if (trimmed.length < 4) return;
+  runtimeSecrets.add(secret);
+  if (trimmed !== secret) runtimeSecrets.add(trimmed);
+}
+
+/** Clear registered runtime secrets (for tests and daemon shutdown). */
+export function clearRuntimeSecrets(): void {
+  runtimeSecrets.clear();
+}
+
 /** The values of environment variables that hold a credential, which no shape can recognize. */
 export function environmentSecrets(environment: NodeJS.ProcessEnv): string[] {
   return Object.entries(environment).flatMap(([name, value]) =>
@@ -104,6 +121,7 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
   const text = (value: string, path: string) => {
     let safe = value;
     for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
+    for (const secret of runtimeSecrets) safe = safe.replaceAll(secret, "[redacted]");
     safe = safe
       .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
       .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)

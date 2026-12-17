@@ -81,6 +81,7 @@ SOFTWARE.
     .settings-panel,
     .devices-panel,
     .plugins-panel,
+    .onepassword-panel,
     .session-library,
     #sessions-panel,
     #settings-panel
@@ -126,7 +127,8 @@ SOFTWARE.
     [data-panel="settings"],
     [data-panel="devices"],
     [data-panel="connection"],
-    [data-panel="plugins"]
+    [data-panel="plugins"],
+    [data-panel="onepassword"]
   )
   .app-chrome
   button[aria-label="Open voice settings"] {
@@ -144,6 +146,7 @@ SOFTWARE.
     .settings-panel,
     .devices-panel,
     .plugins-panel,
+    .onepassword-panel,
     .session-library,
     #sessions-panel,
     #settings-panel
@@ -162,6 +165,7 @@ SOFTWARE.
     .settings-panel,
     .devices-panel,
     .plugins-panel,
+    .onepassword-panel,
     .session-library,
     #sessions-panel,
     #settings-panel
@@ -218,6 +222,7 @@ button[data-glass-host]:focus-visible {
   .settings-panel,
   .devices-panel,
   .plugins-panel,
+  .onepassword-panel,
   #sessions-panel,
   #settings-panel,
   .problem-report-dialog
@@ -242,6 +247,7 @@ button[data-glass-host]:focus-visible {
     .settings-panel,
     .devices-panel,
     .plugins-panel,
+    .onepassword-panel,
     #sessions-panel,
     .problem-report-dialog
   )
@@ -266,6 +272,7 @@ button[data-glass-host]:focus-visible {
     .settings-panel,
     .devices-panel,
     .plugins-panel,
+    .onepassword-panel,
     .session-library,
     #settings-panel,
     #sessions-panel
@@ -387,6 +394,7 @@ button[data-glass-host]:focus-visible {
       #sessions-panel,
       #settings-panel,
       .plugins-panel,
+      .onepassword-panel,
       .problem-report-dialog,
       .page-header,
       .voice-stage
@@ -401,6 +409,7 @@ button[data-glass-host]:focus-visible {
       #sessions-panel,
       #settings-panel,
       .plugins-panel,
+      .onepassword-panel,
       .problem-report-dialog,
       .page-header,
       .voice-stage
@@ -410,7 +419,14 @@ button[data-glass-host]:focus-visible {
     position: absolute;
     inset: -5px 0;
   }
-  :is(#sessions-panel, #settings-panel, .plugins-panel, .problem-report-dialog, .page-header)
+  :is(
+      #sessions-panel,
+      #settings-panel,
+      .plugins-panel,
+      .onepassword-panel,
+      .problem-report-dialog,
+      .page-header
+    )
     :is(.panel-close, .ui-button--icon)::before {
     inset-inline: -5px;
   }
@@ -441,7 +457,7 @@ button[data-glass-host]:focus-visible {
 .session-library #check-results {
   margin-inline-end: auto;
 }
-:is(.session-library, .settings-panel, .devices-panel, .plugins-panel)
+:is(.session-library, .settings-panel, .devices-panel, .plugins-panel, .onepassword-panel)
   :is(.button, .ui-button, .panel-close):hover:not(:disabled) {
   background-color: var(--glass-field);
   transform: none;

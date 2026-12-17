@@ -133,6 +133,11 @@ contextBridge.exposeInMainWorld("overseer", {
     refreshMarketplace: (id: string) => ipcRenderer.invoke("plugins-marketplace-refresh", id),
     openAuthorizationUrl: (url: string) => ipcRenderer.invoke("plugins-open-auth-url", url),
   },
+  onePassword: {
+    get: () => ipcRenderer.invoke("onepassword-get"),
+    update: (body: unknown) => ipcRenderer.invoke("onepassword-put", body),
+    testConnection: () => ipcRenderer.invoke("onepassword-test"),
+  },
   history: {
     page: (options?: { limit?: number; cursor?: string }) =>
       ipcRenderer.invoke("history-catalog-page", options),

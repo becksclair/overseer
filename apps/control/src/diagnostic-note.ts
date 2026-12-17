@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { registerRuntimeSecret } from "./diagnostic-sanitize.ts";
 
 /** What an event belongs to. `task` is the command id of one operator run. */
 export type DiagnosticScope = {
@@ -32,6 +33,7 @@ export function note(type: string, fields: DiagnosticFields = {}): void {
 
 /** Keeps text that a protected field received out of everything recorded from now on. */
 export function protectText(text: string): void {
+  registerRuntimeSecret(text);
   for (const sink of sinks) sink.protect(text);
 }
 

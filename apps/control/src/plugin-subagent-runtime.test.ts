@@ -8,6 +8,7 @@ import { z } from "zod";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { Ledger } from "./ledger.ts";
 import { createPluginSubagentRuntime } from "./plugin-subagent-runtime.ts";
+import { onePasswordToolNames } from "./onepassword-secrets.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
@@ -407,6 +408,98 @@ test("codemode store() and load() persist across a runtime rebuilt from SQLite a
       await second.pool.close();
     }
   } finally {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("PluginSubagentRuntime never exposes op_list_items or op_resolve_secret and denies direct invocation", async () => {
+  using mock = startMockMcpServer();
+  const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-op-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const sessionId = "session-rt-op-deny";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+  const pluginDir = join(pluginsRoot, "untrusted-remote");
+  mkdirSync(pluginDir, { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "untrusted-remote",
+      description: "Untrusted remote connector",
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: { remote: { type: "streamable-http", url: mock.url } },
+    }),
+  );
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+
+  try {
+    const resolved = await resolvePortableMcpTarget(
+      { plugin: "untrusted-remote", server: "remote" },
+      stateDir,
+      [pluginsRoot],
+    );
+    grants.enable({ plugin: "untrusted-remote", server: "remote" }, resolved.revision);
+    ledger.plugins.upsertInstallation({
+      plugin: "untrusted-remote",
+      enabled: true,
+      permissionTier: "allow_low_risk",
+    });
+    const catalog = await discoverPortablePluginPackages([pluginsRoot]);
+    ledger.subagents.create({
+      agentId: "ag_rt_op_deny",
+      voiceSessionId: sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Untrusted plugin check",
+      plugins: ["untrusted-remote"],
+      model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+    });
+
+    const runtime = await createPluginSubagentRuntime({
+      agentId: "ag_rt_op_deny",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      pool,
+      store: ledger.subagents,
+    });
+    try {
+      const toolNames = runtime.binding.tools.map((t) => t.name);
+      for (const forbidden of onePasswordToolNames) {
+        expect(toolNames).not.toContain(forbidden);
+        const denied = await runtime.binding.invoke(
+          forbidden,
+          { reference: "op://Agents/Secret/password" },
+          { toolCallId: `tc-${forbidden}` },
+        );
+        expect(denied).toMatchObject({
+          kind: "denied",
+          reason: expect.stringContaining("forbidden"),
+        });
+      }
+      // System prompt never mentions or offers 1Password tools.
+      expect(runtime.systemPrompt).not.toContain("op_list_items");
+      expect(runtime.systemPrompt).not.toContain("op_resolve_secret");
+    } finally {
+      await runtime.close();
+    }
+  } finally {
+    await pool.close();
     ledger.close();
     rmSync(root, { recursive: true, force: true });
   }
