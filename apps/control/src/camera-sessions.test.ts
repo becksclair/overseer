@@ -12,6 +12,8 @@ import {
   type CameraNote,
   type CameraUpload,
 } from "./camera-sessions.ts";
+import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
+import { LookRayPlacesResolver } from "./look-ray-places.ts";
 
 const LUMA = { width: 20, height: 10 };
 
@@ -232,6 +234,139 @@ describe("live camera sessions", () => {
     expect(all).toContain("Camera look 1: answered");
     expect(all).toContain("13 frames, 1 looks");
     expect(all).not.toMatch(/mug|table/u);
+  });
+
+  test("records privacy-safe spatial trace, injects look-ray context, and clears on stop", async () => {
+    let time = 50_000;
+    const spatialTrace = new SpatialTraceRing({ now: () => time });
+    const lookRayPlaces = new LookRayPlacesResolver({
+      now: () => time,
+      search: async () => [
+        {
+          name: "Blue Bottle Coffee",
+          address: "66 Mint St",
+          latitude: 37.7751,
+          longitude: -122.4194,
+        },
+      ],
+    });
+    const eyes = createFakeVision(
+      (request) =>
+        request.purpose === "describe"
+          ? "Sidewalk and cafe storefront."
+          : "SEEN f-000001\nThat looks like Blue Bottle Coffee.",
+      { latencyMs: 50 },
+    );
+    const cameras = new CameraSessions({
+      now: () => time,
+      note: () => true,
+      spatialTrace,
+      lookRayPlaces,
+      createWatcher: (clock, onError, hooks) =>
+        createSceneWatcher({
+          approach: "reexamine",
+          clock,
+          describer: eyes,
+          examiner: eyes,
+          confirmSightings: false,
+          onError,
+          ...hooks,
+        }),
+    });
+
+    const sendFrame = (atMs: number, pose: CameraUpload["pose"]) => {
+      time = 50_000 + atMs;
+      return cameras.frame({
+        sessionId: "walk-1",
+        connectionEpoch: 1,
+        cameraId: "s26-cam-1",
+        atMs,
+        width: 640,
+        height: 360,
+        jpeg: new Uint8Array([0xff, 0xd8, atMs % 251]),
+        luma: { ...LUMA, data: picture(atMs) },
+        pose,
+      });
+    };
+
+    // Initial sharp north-facing VPS frame.
+    sendFrame(0, {
+      facing: "environment",
+      headingDeg: 5,
+      angularVelDegPerSec: 8,
+      location: {
+        latitude: 37.7749,
+        longitude: -122.4194,
+        accuracyM: 1.5,
+        headingAccuracyDeg: 3,
+        source: "vps",
+      },
+    });
+    // Blurry mid-swing frame gets dropped by IMU blur gate.
+    sendFrame(250, {
+      facing: "environment",
+      headingDeg: 45,
+      angularVelDegPerSec: 90,
+      location: {
+        latitude: 37.7749,
+        longitude: -122.4194,
+        accuracyM: 1.5,
+        headingAccuracyDeg: 3,
+        source: "vps",
+      },
+    });
+    // Steady frame after a 90-degree turn right.
+    sendFrame(500, {
+      facing: "environment",
+      headingDeg: 95,
+      angularVelDegPerSec: 10,
+      location: {
+        latitude: 37.7749,
+        longitude: -122.4194,
+        accuracyM: 1.5,
+        headingAccuracyDeg: 3,
+        source: "vps",
+      },
+    });
+    // Turn back north to face the cafe and ask.
+    sendFrame(2_000, {
+      facing: "environment",
+      headingDeg: 2,
+      angularVelDegPerSec: 6,
+      location: {
+        latitude: 37.7749,
+        longitude: -122.4194,
+        accuracyM: 1.5,
+        headingAccuracyDeg: 3,
+        source: "vps",
+      },
+    });
+
+    await Bun.sleep(20);
+    const answer = await cameras.ask("walk-1", "What cafe is straight ahead?");
+    expect(answer).toContain("Blue Bottle Coffee");
+
+    const examineRequest = eyes.requests.find((r) => r.purpose === "examine");
+    expect(examineRequest?.context).toContain("Blue Bottle Coffee (straight ahead,");
+    expect(examineRequest?.context).not.toContain("37.7749");
+    expect(examineRequest?.context).not.toContain("-122.4194");
+
+    const brainLog = cameras.recentLog("walk-1") ?? "";
+    expect(brainLog).toContain("rear camera, facing N");
+    expect(brainLog).toContain("Blue Bottle Coffee");
+    expect(brainLog).not.toContain("37.7749");
+
+    const trace = spatialTrace.query("walk-1");
+    expect(trace.counters.vpsSamples).toBeGreaterThanOrEqual(1);
+    expect(trace.counters.blurDrops).toBe(1);
+    expect(trace.counters.significantTurns).toBeGreaterThanOrEqual(1);
+    expect(trace.counters.lookRayQueries).toBe(1);
+    expect(JSON.stringify(trace)).not.toContain("37.7749");
+    expect(JSON.stringify(trace)).not.toContain("-122.4194");
+
+    cameras.stop("walk-1", "s26-cam-1");
+    expect(spatialTrace.size("walk-1")).toBe(0);
+    expect(lookRayPlaces.peekCached("walk-1", cameras.latestPose("walk-1"))).toBeUndefined();
   });
 });
 

@@ -10,6 +10,7 @@ import {
 } from "@overseer/camera-affect";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
 import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { CameraAffectSessions, parseAffectTriggerSnapshot } from "./camera-affect-sessions.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
 
@@ -230,5 +231,102 @@ describe("CameraAffectSessions", () => {
     sessions.closeSession("s-analysis");
     expect(affectTrace.size("s-analysis")).toBe(0);
     expect(affectTrace.query("s-analysis").entries).toEqual([]);
+  });
+
+  test("pauses affect inference on rear camera and IMU shake without invoking Layer 4 judge", async () => {
+    let judgeCalls = 0;
+    let lastHeadPitchDroop = 0;
+    const notes: CameraAffectVoiceNote[] = [];
+    const affectTrace = new AffectTraceRing();
+    const spatialTrace = new SpatialTraceRing();
+    let activePose:
+      | { facing?: "user" | "environment"; angularVelDegPerSec?: number; pitchDeg?: number }
+      | undefined = { facing: "environment", angularVelDegPerSec: 5 };
+
+    const sessions = new CameraAffectSessions({
+      createJudge: () => ({
+        mode: "decisions-image",
+        async judge(input) {
+          judgeCalls += 1;
+          lastHeadPitchDroop = input.snapshot.deltas.headPitchDroopDeg;
+          return {
+            ok: true,
+            decision: {
+              atMs: input.snapshot.atMs,
+              mode: "decisions-image",
+              perceivedState: "tired",
+              stateConfidence: 0.8,
+              stateProbabilities: {
+                focused: 0.05,
+                relaxed: 0.05,
+                amused: 0,
+                tired: 0.8,
+                frustrated: 0.05,
+                sad: 0.05,
+                distressed: 0,
+                unclear: 0,
+              },
+              socialAction: "attune",
+              actionConfidence: 0.8,
+              actionProbabilities: {
+                remain_silent: 0.1,
+                attune: 0.8,
+                soft_inquire: 0.1,
+                direct_inquire: 0,
+              },
+              directInquireVerified: false,
+              effectiveAction: "attune",
+              cueText: "User looks slightly tired.",
+              latencyMs: 5,
+              usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: 0 },
+            },
+          };
+        },
+      }),
+      recentFrames: () => [],
+      latestPose: () => activePose,
+      affectTrace,
+      spatialTrace,
+      noteAffect: (_sessionId, note) => {
+        notes.push(note);
+        return true;
+      },
+    });
+
+    // Rear camera (walking outdoors) must never run affect inference on passersby.
+    const rear = await sessions.handleTrigger("s-walk", "cam-1", sampleSnapshot({ atMs: 1_000 }));
+    expect(rear).toEqual({
+      accepted: true,
+      effectiveAction: "remain_silent",
+      suppressedReason: "rear_camera",
+    });
+    expect(judgeCalls).toBe(0);
+    expect(notes).toHaveLength(0);
+
+    // Front camera with heavy walking shake holds triggers without calling Layer 4.
+    activePose = { facing: "user", angularVelDegPerSec: 42 };
+    const shook = await sessions.handleTrigger("s-walk", "cam-1", sampleSnapshot({ atMs: 2_000 }));
+    expect(shook).toEqual({
+      accepted: true,
+      effectiveAction: "remain_silent",
+      suppressedReason: "imu_shake",
+    });
+    expect(judgeCalls).toBe(0);
+
+    // Mild walking motion (25..35 deg/s) scales deltas down before passing to Layer 4.
+    activePose = { facing: "user", angularVelDegPerSec: 32.5 };
+    const gentle = await sessions.handleTrigger("s-walk", "cam-1", sampleSnapshot({ atMs: 3_000 }));
+    expect(gentle.accepted).toBe(true);
+    expect(judgeCalls).toBe(1);
+    expect(lastHeadPitchDroop).toBeCloseTo(sampleSnapshot().deltas.headPitchDroopDeg * 0.5, 4);
+
+    const spatial = spatialTrace.query("s-walk");
+    expect(spatial.counters.rearAffectPauses).toBe(1);
+    expect(spatial.counters.shakeHolds).toBe(1);
+    expect(spatial.entries.map((e) => e.affectGate?.suppressedReason)).toEqual([
+      "rear_camera",
+      "imu_shake",
+      undefined,
+    ]);
   });
 });

@@ -61,6 +61,7 @@ import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
+import { parseFramePose, type FramePose } from "@overseer/camera-vision";
 import { parseAffectTriggerSnapshot, type CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
@@ -415,6 +416,7 @@ const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
 /** A 640 by 360 JPEG is about 60 KB. The grayscale copy is a quarter of that size each way. */
 const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
 const MAX_LUMA_BYTES = 256 * 1024;
+const MAX_CAMERA_POSE_HEADER_BYTES = 2_048;
 
 class RequestBodyTooLarge extends Error {}
 
@@ -1404,8 +1406,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request", 400);
         }
       }
+      const isActiveCameraConnection = (
+        sessionId: string,
+        clientId: string,
+        epoch: number,
+        caller: typeof authenticated,
+      ) => {
+        const expectedOwner = caller.kind === "device" ? "android" : "desktop";
+        const current = ledger.currentSessionConnection(sessionId);
+        if (current?.connectionEpoch !== epoch || current.owner !== expectedOwner) return false;
+        return [...clients.values()].some(
+          (data) =>
+            data.clientId === clientId &&
+            data.sessionId === sessionId &&
+            data.epoch === epoch &&
+            (caller.kind === "device"
+              ? data.owner === "android" &&
+                data.principal.kind === "device" &&
+                data.principal.deviceId === caller.deviceId
+              : data.owner === "desktop" && data.principal.kind === "admin"),
+        );
+      };
       if (url.pathname === "/v1/camera" && request.method === "GET") {
-        const available = options.camera !== undefined && authenticated.kind === "admin";
+        const available =
+          options.camera !== undefined &&
+          (authenticated.kind === "admin" || authenticated.kind === "device");
         return json({
           available,
           ...(available && options.cameraAffect !== undefined ? { affectAvailable: true } : {}),
@@ -1413,8 +1438,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const cameraAffectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
       if (cameraAffectMatch && request.method === "POST") {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Desktop authorization required", 403);
+        if (authenticated.kind !== "admin" && authenticated.kind !== "device")
+          return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera, cameraAffect } = options;
         if (!camera || !cameraAffect)
           return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
@@ -1424,7 +1449,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
-        const clientId = request.headers.get("x-client-id");
+        const clientId =
+          authenticated.kind === "device"
+            ? `android:${authenticated.deviceId}`
+            : request.headers.get("x-client-id");
         const epoch = Number(request.headers.get("x-connection-epoch"));
         const cameraId = request.headers.get("x-camera-id") ?? "";
         if (!clientId || !Number.isInteger(epoch) || epoch < 1)
@@ -1435,8 +1463,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           );
         if (!/^[A-Za-z0-9-]{8,64}$/u.test(cameraId))
           return errorResponse("invalid_request", "x-camera-id is required", 400);
-        if (!isDesktopConnection(sessionId, clientId, epoch))
-          return errorResponse("forbidden", "This is not an active desktop connection", 403);
+        if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
+          return errorResponse("forbidden", "This is not an active camera connection", 403);
         if (!camera.isOn(sessionId))
           return errorResponse("conflict", "The camera is not active for this session", 409);
         let payload: unknown;
@@ -1457,8 +1485,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
       if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
-        if (authenticated.kind !== "admin")
-          return errorResponse("forbidden", "Desktop authorization required", 403);
+        if (authenticated.kind !== "admin" && authenticated.kind !== "device")
+          return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
         if (!camera) return errorResponse("unavailable", "The camera is not available", 404);
         let sessionId: string;
@@ -1467,7 +1495,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
         } catch {
           return errorResponse("invalid_request", "Invalid session ID", 400);
         }
-        const clientId = request.headers.get("x-client-id");
+        const clientId =
+          authenticated.kind === "device"
+            ? `android:${authenticated.deviceId}`
+            : request.headers.get("x-client-id");
         const epoch = Number(request.headers.get("x-connection-epoch"));
         const cameraId = request.headers.get("x-camera-id") ?? "";
         if (!clientId || !Number.isInteger(epoch) || epoch < 1)
@@ -1479,8 +1510,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (!/^[A-Za-z0-9-]{8,64}$/u.test(cameraId))
           return errorResponse("invalid_request", "x-camera-id is required", 400);
         const refused = () =>
-          errorResponse("forbidden", "This is not an active desktop connection", 403);
-        if (!isDesktopConnection(sessionId, clientId, epoch)) return refused();
+          errorResponse("forbidden", "This is not an active camera connection", 403);
+        if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
         if (request.method === "DELETE") {
           camera.stop(sessionId, cameraId);
           return new Response(null, { status: 204 });
@@ -1492,6 +1523,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const lumaBytes = lumaSize ? lumaSize.width * lumaSize.height : 0;
         if (!Number.isFinite(atMs) || atMs < 0 || !size || !lumaSize || lumaBytes > MAX_LUMA_BYTES)
           return errorResponse("invalid_request", "Frame time and sizes are required", 400);
+        let pose: FramePose | undefined;
+        const rawPose = request.headers.get("x-camera-pose");
+        if (rawPose !== null && rawPose.length > 0) {
+          if (rawPose.length > MAX_CAMERA_POSE_HEADER_BYTES)
+            return errorResponse("invalid_request", "Camera pose header is too large", 400);
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawPose);
+          } catch {
+            return errorResponse("invalid_request", "Invalid camera pose JSON", 400);
+          }
+          const checkedPose = parseFramePose(parsedJson);
+          if (!checkedPose.ok) return errorResponse("invalid_request", checkedPose.reason, 400);
+          pose = checkedPose.pose;
+        }
         let bytes: Uint8Array;
         try {
           bytes = await readBoundedRequestBytes(request, MAX_CAMERA_FRAME_BYTES);
@@ -1506,7 +1552,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8)
           return errorResponse("invalid_request", "A JPEG frame is required", 400);
         // The window can disconnect, or the call can end, while the frame is still arriving.
-        if (!isDesktopConnection(sessionId, clientId, epoch)) return refused();
+        if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
         if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId))
           return errorResponse("unavailable", "The camera needs a voice call", 503);
         const taken = camera.frame({
@@ -1517,6 +1563,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...size,
           jpeg,
           luma: { ...lumaSize, data: bytes.subarray(0, lumaBytes) },
+          ...(pose ? { pose } : {}),
         });
         return taken
           ? new Response(null, { status: 204 })

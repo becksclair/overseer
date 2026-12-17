@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
   "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
-  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
+  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
   "If telemetry is absent or was cleared, say so plainly.",
   "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
   "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
@@ -32,6 +33,7 @@ export type AnalysisSessionStateSnapshot = {
     affectEnabled: boolean;
     ownerGateStatus?: string | null;
     baselineReady?: boolean;
+    spatial?: SpatialPoseSummary | null;
   };
   tasks: {
     active?: { taskId?: string; commandId?: string; instruction?: string; state?: string } | null;
@@ -54,6 +56,7 @@ export type AnalysisToolDeps = {
   sessionId: string;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
+  spatialTrace?: Pick<SpatialTraceRing, "query">;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -76,6 +79,13 @@ const affectHistoryArgs = z.strictObject({
   sinceSeconds: z.number().min(0).max(3600).optional(),
   limit: z.number().int().min(1).max(40).optional(),
 });
+const spatialHistoryArgs = z.strictObject({
+  sinceSeconds: z.number().min(0).max(3600).optional(),
+  kind: z
+    .enum(["all", "pose", "blur_drop", "turn", "look_ray", "affect_pose_gate", "vps_state"])
+    .optional(),
+  limit: z.number().int().min(1).max(60).optional(),
+});
 const sessionStateArgs = z.strictObject({});
 const replayArgs = z.strictObject({
   toolName: z.string().min(1).max(128),
@@ -97,6 +107,13 @@ const inspectAffectHistoryTool = {
   inputSchema: affectHistoryArgs,
   validateRawArguments: true as const,
 };
+const inspectSpatialHistoryTool = {
+  name: "inspect_spatial_history",
+  description:
+    "Read bounded recent RAM-only mobile spatial telemetry (heading, tilt, IMU blur drops, turns, look-ray cone candidates, VPS/GPS source lock, and affect pose-gate decisions) with zero image bytes or raw coordinates.",
+  inputSchema: spatialHistoryArgs,
+  validateRawArguments: true as const,
+};
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
@@ -115,6 +132,7 @@ const replayTool = {
 const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
   inspectAffectHistoryTool.name,
+  inspectSpatialHistoryTool.name,
   inspectSessionStateTool.name,
   replayTool.name,
 ]);
@@ -310,6 +328,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
     tools: [
       inspectFlightRecorderTool,
       inspectAffectHistoryTool,
+      inspectSpatialHistoryTool,
       inspectSessionStateTool,
       replayTool,
     ],
@@ -342,6 +361,23 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             reason: "Affect trace is not available for this session.",
           };
         return deps.affectTrace.query(deps.sessionId, parsed.data);
+      }
+
+      if (name === inspectSpatialHistoryTool.name) {
+        const parsed = spatialHistoryArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.spatialTrace)
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            totalRecorded: 0,
+            retained: 0,
+            evicted: 0,
+            entries: [],
+            reason: "Spatial trace is not available for this session.",
+          };
+        return deps.spatialTrace.query(deps.sessionId, parsed.data);
       }
 
       if (name === inspectSessionStateTool.name) {

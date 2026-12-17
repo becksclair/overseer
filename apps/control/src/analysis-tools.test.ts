@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
   type AnalysisSessionStateSnapshot,
@@ -83,17 +84,65 @@ test("inspect tools return grounded JSON and reject extra or invalid arguments",
     baselineReady: true,
     topState: "focused",
   });
+  const spatialRing = new SpatialTraceRing({ now: () => 50_000 });
+  spatialRing.record("session-a", {
+    kind: "vps_state",
+    pose: {
+      facing: "environment",
+      headingDeg: 25,
+      locationSource: "vps",
+      accuracyM: 1.2,
+      headingAccuracyDeg: 3,
+      motionStable: true,
+    },
+  });
   const binding = createAnalysisToolBinding(
-    depsWith({ flightRecorder: recorder, affectTrace: affectRing }),
+    depsWith({ flightRecorder: recorder, affectTrace: affectRing, spatialTrace: spatialRing }),
   );
 
   expect(binding.tools.map((tool) => tool.name)).toEqual([
     "inspect_flight_recorder",
     "inspect_affect_history",
+    "inspect_spatial_history",
     "inspect_session_state",
     "replay_tool",
   ]);
   for (const tool of binding.tools) expect(tool.validateRawArguments).toBe(true);
+
+  const spatialHistory = await binding.invoke(
+    "inspect_spatial_history",
+    { sinceSeconds: 60, kind: "vps_state", limit: 10 },
+    call,
+  );
+  expect(spatialHistory).toMatchObject({
+    sessionId: "session-a",
+    totalRecorded: 1,
+    retained: 1,
+    counters: { vpsSamples: 1 },
+    latestPose: {
+      facing: "environment",
+      headingSector: "facing NNE (~25°)",
+      locationSource: "vps",
+    },
+    entries: [{ seq: 1, kind: "vps_state" }],
+  });
+  for (const badArgs of [{ extra: true }, { kind: "unknown" }, { limit: 61 }, { sinceSeconds: -1 }])
+    expect(await binding.invoke("inspect_spatial_history", badArgs, call)).toMatchObject({
+      ok: false,
+      outcome: "denied",
+      code: "INVALID_ARGUMENTS",
+    });
+  expect(
+    await binding.invoke(
+      "replay_tool",
+      { toolName: "inspect_spatial_history", reason: "recursive check" },
+      call,
+    ),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "ANALYSIS_TOOL_BLOCKED",
+  });
 
   expect(
     await binding.invoke(

@@ -5,6 +5,7 @@ import type {
   OperatorToolBinding,
 } from "@overseer/operator-contract";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import type { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import {
   ANALYSIS_BRAIN_SYSTEM_PROMPT,
   createAnalysisToolBinding,
@@ -18,6 +19,7 @@ export type AnalysisModeTurnDeps = {
   model: OperatorModelSelection;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
+  spatialTrace?: Pick<SpatialTraceRing, "query">;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   getSessionToolBinding?: () =>
     | OperatorToolBinding
@@ -190,6 +192,7 @@ export class AnalysisModeCoordinator {
           sessionId,
           flightRecorder: deps.flightRecorder,
           affectTrace: deps.affectTrace,
+          spatialTrace: deps.spatialTrace,
           getSessionState: deps.getSessionState,
           getSessionToolBinding: deps.getSessionToolBinding,
           getSecrets: deps.getSecrets,

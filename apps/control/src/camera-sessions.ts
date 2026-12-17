@@ -1,15 +1,25 @@
 import {
   createChatVision,
   createSceneWatcher,
+  isMotionStable,
   type Answer,
   type CameraFrame,
   type FrameBuffer,
+  type FramePose,
+  type PoseLocationSource,
   type SceneClock,
   type SceneWatcher,
   type VisionClient,
   type VisionReply,
   type VisionRequest,
+  type WatcherOptions,
 } from "@overseer/camera-vision";
+import {
+  summarizeFramePose,
+  summarizeLookRayResult,
+  type SpatialTraceRing,
+} from "./analysis-spatial-trace.ts";
+import type { LookRayPlacesResolver } from "./look-ray-places.ts";
 
 const FIREWORKS_URL = "https://api.fireworks.ai/inference/v1";
 const CAMERA_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
@@ -29,6 +39,8 @@ const FROZEN_AFTER_MS = 3_000;
 const LOST_AFTER_MS = 10_000;
 /** Least time between two scene notes to the voice model. Each one uses its context. */
 const SCENE_NOTE_EVERY_MS = 10_000;
+/** Least time between two regular pose trace samples in RAM (significant transitions log immediately). */
+const POSE_TRACE_EVERY_MS = 1_000;
 /** Log entries given to the Brain with a task, about a minute of a busy scene. */
 const LOG_ENTRIES = 40;
 /** Shared heading so diagnostics can scrub the camera log if a provider echoes its request back. */
@@ -47,18 +59,36 @@ export interface CameraUpload {
   height: number;
   jpeg: Uint8Array;
   luma: { width: number; height: number; data: Uint8Array };
+  /** Optional mobile spatial pose. Stays in memory only; never logged or persisted. */
+  pose?: FramePose;
 }
+
+export type CameraWatcherHooks = Pick<
+  WatcherOptions,
+  "onBlurDrop" | "onTurn" | "resolveSpatialContext"
+>;
 
 export type CameraNote = { kind: "on" } | { kind: "off" } | { kind: "scene"; text: string };
 
 type Watcher = SceneWatcher & { readonly buffer: FrameBuffer };
 
 export interface CameraSessionsOptions {
-  createWatcher: (clock: SceneClock, onError: (message: string) => void) => Watcher;
+  createWatcher: (
+    clock: SceneClock,
+    onError: (message: string) => void,
+    hooks?: CameraWatcherHooks,
+  ) => Watcher;
   /** Silent context for the voice model. Returns false when it could not be taken. */
   note: (sessionId: string, note: CameraNote) => boolean;
   /** Called whenever a camera session ends (stop, disconnect, timeout, or close). */
   onEnded?: (sessionId: string) => void;
+  /** Strictly RAM-only spatial trace ring for Analysis Mode `inspect_spatial_history`. */
+  spatialTrace?: Pick<SpatialTraceRing, "record" | "clearSession" | "clearAll">;
+  /** Optional cached/throttled outdoor look-ray places resolver for rear mobile cameras. */
+  lookRayPlaces?: Pick<
+    LookRayPlacesResolver,
+    "resolve" | "peekCached" | "clearSession" | "clearAll"
+  >;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -78,6 +108,9 @@ interface Camera {
   failures: number;
   notedAt: number;
   notedId?: string;
+  latestPose?: FramePose;
+  lastPoseTracedAt: number;
+  lastLocationSource?: PoseLocationSource;
   lost: Timer;
   /** A look begun before the question was over, by the words heard so far. */
   early?: { question: string; startedAt: number; answer: Promise<string>; abort: AbortController };
@@ -119,13 +152,14 @@ export function createCameraWatcher(
       return describing ? client.look(request) : lookTwice(client, request, SECOND_LOOK_AFTER_MS);
     },
   };
-  return (clock, onError) =>
+  return (clock, onError, hooks) =>
     createSceneWatcher({
       approach: "reexamine",
       clock,
       describer: eyes,
       examiner: eyes,
       onError,
+      ...hooks,
     });
 }
 
@@ -208,6 +242,34 @@ export class CameraSessions {
     camera.startedAt = Math.min(camera.startedAt, arrivedAt - upload.atMs);
     camera.frames += 1;
 
+    if (upload.pose) {
+      const previousFacing = camera.latestPose?.facing;
+      const previousSource = camera.lastLocationSource;
+      camera.latestPose = upload.pose;
+      const nextSource = upload.pose.location?.source;
+      const stable = isMotionStable(upload.pose);
+      const poseSummary = summarizeFramePose(upload.pose, stable);
+      if (poseSummary) {
+        if (nextSource && nextSource !== previousSource) {
+          camera.lastLocationSource = nextSource;
+          this.#options.spatialTrace?.record(upload.sessionId, {
+            kind: "vps_state",
+            pose: poseSummary,
+          });
+          camera.lastPoseTracedAt = arrivedAt;
+        } else if (
+          upload.pose.facing !== previousFacing ||
+          arrivedAt - camera.lastPoseTracedAt >= POSE_TRACE_EVERY_MS
+        ) {
+          this.#options.spatialTrace?.record(upload.sessionId, {
+            kind: "pose",
+            pose: poseSummary,
+          });
+          camera.lastPoseTracedAt = arrivedAt;
+        }
+      }
+    }
+
     const current = camera;
     void current.watcher
       .offer({
@@ -218,6 +280,7 @@ export class CameraSessions {
           bytes: upload.jpeg,
           width: upload.width,
           height: upload.height,
+          ...(upload.pose ? { pose: upload.pose } : {}),
         },
         luma: upload.luma,
       })
@@ -231,6 +294,11 @@ export class CameraSessions {
   /** Whether the camera is on for this session, even if its picture has just frozen. */
   isOn(sessionId: string): boolean {
     return this.#cameras.has(sessionId);
+  }
+
+  /** Latest in-memory mobile pose for this session, if the active camera sends pose telemetry. */
+  latestPose(sessionId: string): FramePose | undefined {
+    return this.#cameras.get(sessionId)?.latestPose;
   }
 
   /**
@@ -261,13 +329,15 @@ export class CameraSessions {
     if (entries.length === 0) return undefined;
     const recent = entries.slice(-LOG_ENTRIES);
     const older = entries.length - recent.length;
+    const lookRay = this.#options.lookRayPlaces?.peekCached(sessionId, camera.latestPose)?.context;
     return [
       CAMERA_LOG_HEADER,
       ...(older > 0 ? [`(${older} earlier entries are left out.)`] : []),
-      ...recent.map(
-        ({ toMs, text }) =>
-          `${Math.max(0, Math.round((now - toMs) / 1_000))} s ago: ${JSON.stringify(text)}`,
-      ),
+      ...recent.map(({ toMs, text, poseTag }) => {
+        const tag = poseTag ? ` (${poseTag})` : "";
+        return `${Math.max(0, Math.round((now - toMs) / 1_000))} s ago${tag}: ${JSON.stringify(text)}`;
+      }),
+      ...(lookRay ? ["", lookRay] : []),
     ].join("\n");
   }
 
@@ -339,6 +409,8 @@ export class CameraSessions {
 
   closeAll(): void {
     for (const camera of this.#cameras.values()) this.#end(camera);
+    this.#options.lookRayPlaces?.clearAll();
+    this.#options.spatialTrace?.clearAll();
   }
 
   #start(upload: CameraUpload): Camera {
@@ -348,11 +420,52 @@ export class CameraSessions {
       if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera);
     }, LOST_AFTER_MS);
     lost.unref?.();
+    const hooks: CameraWatcherHooks = {
+      onBlurDrop: (frame) => {
+        const poseSummary = summarizeFramePose(frame.pose, false);
+        this.#options.spatialTrace?.record(upload.sessionId, {
+          kind: "blur_drop",
+          ...(poseSummary ? { pose: poseSummary } : {}),
+        });
+      },
+      onTurn: (turn) => {
+        const poseSummary = summarizeFramePose(turn.currentPose, true);
+        this.#options.spatialTrace?.record(upload.sessionId, {
+          kind: "turn",
+          ...(poseSummary ? { pose: poseSummary } : {}),
+          turnDescription: turn.description,
+        });
+      },
+      ...(this.#options.lookRayPlaces
+        ? {
+            resolveSpatialContext: async ({ latestFrame, signal }) => {
+              const pose = latestFrame.pose ?? camera.latestPose;
+              if (!pose) return undefined;
+              const resolved = await this.#options.lookRayPlaces!.resolve(
+                upload.sessionId,
+                pose,
+                signal,
+              );
+              const poseSummary = summarizeFramePose(pose, isMotionStable(pose));
+              this.#options.spatialTrace?.record(upload.sessionId, {
+                kind: "look_ray",
+                ...(poseSummary ? { pose: poseSummary } : {}),
+                lookRay: summarizeLookRayResult(resolved.result),
+              });
+              return resolved.context;
+            },
+          }
+        : {}),
+    };
     const camera: Camera = {
       sessionId: upload.sessionId,
       connectionEpoch: upload.connectionEpoch,
       cameraId: upload.cameraId,
-      watcher: this.#options.createWatcher(clock, (message) => this.#failed(camera, message)),
+      watcher: this.#options.createWatcher(
+        clock,
+        (message) => this.#failed(camera, message),
+        hooks,
+      ),
       clock,
       startedAt: now - upload.atMs,
       lastAtMs: -1,
@@ -361,6 +474,7 @@ export class CameraSessions {
       questions: 0,
       failures: 0,
       notedAt: Number.NEGATIVE_INFINITY,
+      lastPoseTracedAt: Number.NEGATIVE_INFINITY,
       lost,
     };
     this.#cameras.set(upload.sessionId, camera);
@@ -374,6 +488,8 @@ export class CameraSessions {
     this.#cameras.delete(camera.sessionId);
     const { costUsd } = camera.watcher.usage();
     camera.watcher.close();
+    this.#options.lookRayPlaces?.clearSession(camera.sessionId);
+    this.#options.spatialTrace?.clearSession(camera.sessionId);
     this.#options.onEnded?.(camera.sessionId);
     this.#options.note(camera.sessionId, { kind: "off" });
     this.#options.log?.(
