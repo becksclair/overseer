@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "clips": [
+    {
+      "clipId": "p04-113-kitchen",
+      "sourceVideoId": "P04_113",
+      "url": "https://data.bris.ac.uk/datasets/2g1n6qdydwa9u22shpxqzp0t8m/P04/videos/P04_113.MP4",
+      "startS": 250,
+      "durationS": 240,
+      "sourceByteLength": 3581879546,
+      "sha256": "ebf84a30977ef6083d043e9db633b6057354b1295953072950720b8169ed98fe",
+      "ffmpegVersion": "9.1",
+      "ffmpegArgs": [
+        "-an",
+        "-vf",
+        "scale=1280:-2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ]
+    }
+  ]
+}

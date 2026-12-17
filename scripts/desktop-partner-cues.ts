@@ -113,7 +113,7 @@ const words = (text: string) =>
     .trim();
 const has = (heard: string, phrase: string) => ` ${words(heard)} `.includes(` ${words(phrase)} `);
 
-const endsSentence = (text: string) => /[.?!…]["'”’)]*\s*$/u.test(text);
+export const endsSentence = (text: string) => /[.?!…]["'”’)]*\s*$/u.test(text);
 /** Whether the heard sentence is one of the line's own, however the caller opens it. */
 const isFrom = (line: string, heard: string) =>
   line.split(/(?<=[.?!])\s+/u).some((sentence) => has(heard, sentence));

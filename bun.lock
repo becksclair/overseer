@@ -58,6 +58,7 @@
       "name": "@overseer/desktop",
       "dependencies": {
         "@fontsource-variable/inter": "5.3.0",
+        "@overseer/camera-vision": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@overseer/provider-gemini": "workspace:*",
         "@overseer/provider-openai": "workspace:*",
@@ -80,6 +81,12 @@
         "@earendil-works/pi-agent-core": "1.6.0",
         "@earendil-works/pi-ai": "1.6.0",
         "@overseer/operator-contract": "workspace:*",
+      },
+    },
+    "packages/camera-vision": {
+      "name": "@overseer/camera-vision",
+      "dependencies": {
+        "zod": "4.6.7",
       },
     },
     "packages/operator-contract": {
@@ -278,6 +285,8 @@
     "@overseer/android": ["@overseer/android@workspace:apps/android"],
 
     "@overseer/brain-operator": ["@overseer/brain-operator@workspace:packages/brain-operator"],
+
+    "@overseer/camera-vision": ["@overseer/camera-vision@workspace:packages/camera-vision"],
 
     "@overseer/control": ["@overseer/control@workspace:apps/control"],
 

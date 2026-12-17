@@ -10,6 +10,7 @@
     { "path": "./packages/protocol" },
     { "path": "./packages/session-core" },
     { "path": "./packages/operator-contract" },
+    { "path": "./packages/camera-vision" },
     { "path": "./packages/brain-operator" },
     { "path": "./packages/t3-operator" },
     { "path": "./packages/ui" },
