@@ -9,7 +9,14 @@ const MAX_TASK_MAPPINGS = 500;
 const DEFAULT_QUERY_LIMIT = 50;
 const MAX_QUERY_LIMIT = 300;
 
-export type FlightRecorderCategory = "gateway" | "judge" | "brain" | "tool" | "desktop" | "other";
+export type FlightRecorderCategory =
+  | "gateway"
+  | "judge"
+  | "brain"
+  | "tool"
+  | "desktop"
+  | "plugin"
+  | "other";
 
 export type FlightRecorderEvent = {
   seq: number;
@@ -55,6 +62,7 @@ type SessionRing = {
 
 export function categorizeFlightEvent(type: string): FlightRecorderCategory {
   if (type === "judge" || type.startsWith("judge.")) return "judge";
+  if (type.startsWith("plugin.") || type.startsWith("subagent.")) return "plugin";
   if (type === "tool" || type === "tool.start" || type === "tools.bound") return "tool";
   if (type.startsWith("desktop.") || type === "DESKTOP_EXPIRED") return "desktop";
   if (

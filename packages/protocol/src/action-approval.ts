@@ -74,7 +74,32 @@ const codingApproval = z.discriminatedUnion("tool", [
   }),
 ]);
 
-const actionApproval = z.union([watchApproval, codingApproval]);
+const PLUGIN_APPROVAL_PREFIX = "daemon:plugin:";
+
+const pluginApprovalId = z
+  .string()
+  .startsWith(PLUGIN_APPROVAL_PREFIX)
+  .refine((id) => uuid.safeParse(id.slice(PLUGIN_APPROVAL_PREFIX.length)).success, {
+    message: "Plugin approval ID must end with a UUID",
+  });
+
+export const pluginMcpApprovalSchema = z.strictObject({
+  state: z.literal("pending"),
+  taskId: z.string().min(1),
+  approvalId: pluginApprovalId,
+  expiresAt: z.number().int().positive(),
+  reason: z.string().min(1),
+  tool: z.literal("plugin_mcp_call"),
+  args: z.strictObject({
+    plugin: approvalLine,
+    server: approvalLine,
+    mcpTool: approvalLine,
+    summary: approvalText.max(2_000),
+    destructive: z.boolean(),
+  }),
+});
+
+const actionApproval = z.union([watchApproval, codingApproval, pluginMcpApprovalSchema]);
 
 export const actionApprovalControlMessageSchema = z.strictObject({
   type: z.literal("action.approval"),
@@ -84,5 +109,6 @@ export const actionApprovalControlMessageSchema = z.strictObject({
 });
 
 export type CodingApproval = z.infer<typeof codingApproval>;
+export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;

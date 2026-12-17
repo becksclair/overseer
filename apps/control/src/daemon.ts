@@ -19,6 +19,9 @@ import {
 } from "@overseer/provider-openai";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
@@ -246,7 +249,6 @@ async function startDaemon(
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
-  fireworksKeyFromEnvironment(process.env);
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -257,6 +259,11 @@ async function startDaemon(
   })).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
+  const allowFireworksPluginRoute = subagents?.plugin?.model.instanceId === "fireworks";
+  const validatedFireworksKeyFile = fireworksKeyFromEnvironment(
+    process.env,
+    allowFireworksPluginRoute,
+  );
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -396,7 +403,42 @@ async function startDaemon(
     brainRule,
     daemonLearning.offersProcedures,
     noteBrain,
+    true,
+    allowFireworksPluginRoute,
   );
+  // Any subagent left idle/running from a prior crashed/restarted daemon cannot still be live.
+  ledger.subagents.abandonUnsettled();
+  const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
+  const pluginMcpPool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: pluginStateDir,
+  });
+  const defaultPluginModel =
+    subagents?.plugin?.model ??
+    (brain.foreground
+      ? {
+          instanceId: brain.foreground.provider,
+          model: brain.foreground.model,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        }
+      : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] });
+  const defaultGeneralSubagentModel = brain.foreground
+    ? {
+        instanceId: brain.foreground.provider,
+        model: brain.foreground.model,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      }
+    : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
+  const brainSubagents = new BrainSubagentCoordinator({
+    brain: brain.manager,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool: pluginMcpPool,
+    stateDirectory: pluginStateDir,
+    resolveModel: (agentType) =>
+      agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
+  });
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
     const { model, fallback } = quietPrep;
@@ -483,8 +525,7 @@ async function startDaemon(
     );
   // Enabled by default whenever a Fireworks key is available unless OVERSEER_CAMERA=0 disables it;
   // live camera and affect awareness can also be toggled from app settings (/v1/settings/camera).
-  const cameraKeyFile =
-    process.env.OVERSEER_CAMERA === "0" ? undefined : fireworksKeyFromEnvironment(process.env);
+  const cameraKeyFile = process.env.OVERSEER_CAMERA === "0" ? undefined : validatedFireworksKeyFile;
   let cameraAffect: CameraAffectSessions | undefined;
   const lookRayPlaces = cameraKeyFile
     ? new LookRayPlacesResolver({
@@ -747,6 +788,7 @@ async function startDaemon(
     googleDriveRead,
     gmailLabelRead,
     codingWorkers,
+    brainSubagents,
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -860,6 +902,7 @@ async function startDaemon(
         await runtime.close();
       } finally {
         try {
+          await pluginMcpPool.close();
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();
         } finally {

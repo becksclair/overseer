@@ -1,0 +1,675 @@
+import {
+  CODEMODE_TOOL_DESCRIPTION,
+  codeModeFindToolNamed,
+  codeModeNamedNamespaces,
+  codeModePendingNamespaceOf,
+  createCodeModeDiscoveryGlobals,
+  createCodeModeSandbox,
+  parseCodeModeSource,
+  renderCodeModeSection,
+  type CodeModeDiscoveryCatalog,
+  type CodeModeDiscoveryNamespace,
+  type CodeModeDiscoveryTool,
+  type CodeModeSandbox,
+  type CodeModeTool,
+} from "@overseer/brain-operator/codemode";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
+import type { BrainSubagentStore } from "./brain-subagent-store.ts";
+import { note } from "./diagnostic-note.ts";
+import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import type { CachedMcpTool } from "./plugin-state-store.ts";
+import { PortableMcpAuthRequiredError } from "./portable-mcp-oauth.ts";
+import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import {
+  readPortablePluginReferenceContent,
+  readPortablePluginSkillContent,
+  type DiscoveredPortablePluginPackage,
+} from "./portable-plugins.ts";
+
+const CODEMODE_TOOL_NAME = "codemode";
+const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
+const READ_REFERENCE_TOOL_NAME = "read_plugin_reference";
+
+const codemodeInputSchema = z.strictObject({
+  code: z.string().min(1).max(64_000),
+});
+
+const loadSkillInputSchema = z.strictObject({
+  plugin: z.string().min(1).max(128),
+  skill: z.string().min(1).max(128),
+});
+
+const readReferenceInputSchema = z.strictObject({
+  plugin: z.string().min(1).max(128),
+  skill: z.string().min(1).max(128),
+  reference: z.string().min(1).max(256),
+});
+
+type NamespaceBinding = {
+  namespace: string;
+  plugin: DiscoveredPortablePluginPackage;
+  serverName: string;
+  tools: CachedMcpTool[];
+  warmed: boolean;
+};
+
+function toSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned) return "plugin";
+  return /^[0-9]/.test(cleaned) ? `p_${cleaned}` : cleaned;
+}
+
+function buildNamespaceBindings(
+  plugins: readonly DiscoveredPortablePluginPackage[],
+  pool: PortableMcpPool,
+): NamespaceBinding[] {
+  const counts = new Map<string, number>();
+  for (const pkg of plugins) {
+    for (const server of pkg.components.mcpServers) {
+      const slug = toSlug(server.name);
+      counts.set(slug, (counts.get(slug) ?? 0) + 1);
+    }
+  }
+
+  const used = new Set<string>();
+  const bindings: NamespaceBinding[] = [];
+  for (const pkg of plugins) {
+    for (const server of pkg.components.mcpServers) {
+      const baseSlug = toSlug(server.name);
+      let namespace =
+        (counts.get(baseSlug) ?? 0) > 1 ? `${toSlug(pkg.name)}_${baseSlug}` : baseSlug;
+      let suffix = 2;
+      while (used.has(namespace)) {
+        namespace = `${toSlug(pkg.name)}_${baseSlug}_${suffix++}`;
+      }
+      used.add(namespace);
+
+      const cached = pool.getCachedTools({ plugin: pkg.name, server: server.name });
+      bindings.push({
+        namespace,
+        plugin: pkg,
+        serverName: server.name,
+        tools: cached ?? [],
+        warmed: cached !== undefined,
+      });
+    }
+  }
+  return bindings;
+}
+
+function skillDirectoryInstructions(pkg: DiscoveredPortablePluginPackage): string | undefined {
+  if (pkg.components.skills.length === 0) return;
+  const lines = pkg.components.skills.map(
+    (skill) => `- ${pkg.name}/${skill.name}: ${skill.description ?? "Plugin guidance"}`,
+  );
+  return `Plugin "${pkg.name}" skills (call load_plugin_skill or skill("${pkg.name}/<name>") before acting):\n${lines.join("\n")}`;
+}
+
+function pickPrimarySkill(
+  skills: readonly { name: string; description?: string; path: string }[],
+  toolName: string,
+) {
+  const tokens = toolName
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+  const scored = skills.map((skill) => {
+    const haystack = `${skill.name} ${skill.description ?? ""}`.toLowerCase();
+    const hits = tokens.reduce((acc, tok) => acc + (haystack.includes(tok) ? 1 : 0), 0);
+    return { skill, hits };
+  });
+  scored.sort(
+    (a, b) =>
+      b.hits - a.hits ||
+      a.skill.name.length - b.skill.name.length ||
+      a.skill.name.localeCompare(b.skill.name, "en"),
+  );
+  return scored[0]!.skill;
+}
+
+function sanitizeEventPayload(value: Record<string, unknown>): Record<string, unknown> {
+  const secrets = new Set(environmentSecrets(process.env));
+  return sanitize(value, secrets);
+}
+
+export type PluginSubagentRuntimeOptions = {
+  agentId: string;
+  voiceSessionId: string;
+  plugins: readonly DiscoveredPortablePluginPackage[];
+  pool: PortableMcpPool;
+  store: BrainSubagentStore;
+  authorize?: PortableMcpCallAuthorization;
+  timeoutMs?: number;
+  maxConcurrentWorkers?: number;
+};
+
+export type PluginSubagentRuntime = {
+  readonly systemPrompt: string;
+  readonly binding: OperatorToolBinding;
+  readonly namespaces: readonly string[];
+  readonly loadedSkills: () => string[];
+  close(): Promise<void>;
+};
+
+/**
+ * Creates a scoped plugin subagent runtime with Pi code-mode (`codemode`), lazy MCP namespace
+ * discovery/execution via `PortableMcpPool`, automatic `SKILL.md` loading, contained reference
+ * reads, durable subagent event logging, and flight-recorder telemetry.
+ */
+export async function createPluginSubagentRuntime(
+  options: PluginSubagentRuntimeOptions,
+): Promise<PluginSubagentRuntime> {
+  const { agentId, voiceSessionId, plugins, pool, store } = options;
+  const pluginByName = new Map(plugins.map((pkg) => [pkg.name, pkg]));
+  const bindings = buildNamespaceBindings(plugins, pool);
+  const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
+  const loadedSkillKeys = new Set<string>();
+  const codeStore = Object.create(null) as Record<string, unknown>;
+  const autoLoadedSkillsOnInit: {
+    plugin: string;
+    skill: string;
+    body: string;
+    references: string[];
+  }[] = [];
+
+  const recordSkillLoad = async (
+    pkg: DiscoveredPortablePluginPackage,
+    skillName: string,
+    auto: boolean,
+    trigger: string,
+  ) => {
+    const skillMeta = pkg.components.skills.find((s) => s.name === skillName);
+    if (!skillMeta) return;
+    const loaded = await readPortablePluginSkillContent(pkg.root, skillMeta.path);
+    const key = `${pkg.name}/${loaded.name}`;
+    const firstLoad = !loadedSkillKeys.has(key);
+    loadedSkillKeys.add(key);
+    if (firstLoad) {
+      store.recordLoadedSkill(agentId, key);
+      store.appendEvent(agentId, voiceSessionId, "skill_loaded", {
+        plugin: pkg.name,
+        skill: loaded.name,
+        auto,
+        trigger,
+        references: loaded.references,
+      });
+      note("plugin.skill_loaded", {
+        session: voiceSessionId,
+        agentId,
+        plugin: pkg.name,
+        skill: loaded.name,
+        auto,
+        trigger,
+      });
+    }
+    return {
+      plugin: pkg.name,
+      skill: loaded.name,
+      description: loaded.description,
+      body: loaded.body,
+      references: loaded.references,
+    };
+  };
+
+  // Single-skill plugins auto-load their SKILL.md immediately so zero extra turns are wasted.
+  for (const pkg of plugins) {
+    if (pkg.components.skills.length === 1) {
+      const onlySkill = pkg.components.skills[0]!;
+      const loaded = await recordSkillLoad(pkg, onlySkill.name, true, "single_skill_init").catch(
+        () => undefined,
+      );
+      if (loaded) autoLoadedSkillsOnInit.push(loaded);
+    }
+  }
+
+  const warmNamespace = async (binding: NamespaceBinding, signal?: AbortSignal): Promise<void> => {
+    if (binding.warmed) return;
+    const tools = await pool.listTools(
+      { plugin: binding.plugin.name, server: binding.serverName },
+      { signal },
+    );
+    binding.tools = tools;
+    binding.warmed = true;
+  };
+
+  const getCatalog = (): CodeModeDiscoveryCatalog => {
+    const namespaces: CodeModeDiscoveryNamespace[] = bindings.map((binding) => {
+      const displayName = binding.plugin.interface?.displayName ?? binding.plugin.name;
+      const desc =
+        binding.plugin.interface?.shortDescription ??
+        binding.plugin.description ??
+        `MCP server ${binding.serverName} from plugin ${displayName}`;
+      return {
+        name: binding.namespace,
+        description: `${displayName} (${binding.plugin.name}/${binding.serverName}): ${desc}`,
+        instructions: skillDirectoryInstructions(binding.plugin),
+        pending: !binding.warmed,
+      };
+    });
+    const tools: CodeModeDiscoveryTool[] = [];
+    for (const binding of bindings) {
+      for (const tool of binding.tools) {
+        tools.push({
+          name: `${binding.namespace}__${tool.name}`,
+          namespace: binding.namespace,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          ...(tool.outputSchema && { outputSchema: tool.outputSchema }),
+        });
+      }
+    }
+    return { namespaces, tools };
+  };
+
+  const discoveryGlobals = createCodeModeDiscoveryGlobals(
+    getCatalog,
+    async (globalName, args, catalog, context) => {
+      if (globalName === "searchTools") {
+        // Warm any uncached scoped namespaces so keyword search sees all tools.
+        for (const binding of bindings) {
+          if (!binding.warmed) {
+            await warmNamespace(binding, context.signal).catch(() => undefined);
+          }
+        }
+        return;
+      }
+      const targets = codeModeNamedNamespaces(catalog, globalName, args);
+      for (const target of targets) {
+        const binding = bindingByNamespace.get(target.name);
+        if (binding && !binding.warmed) {
+          await warmNamespace(binding, context.signal);
+        }
+      }
+    },
+  );
+
+  // Read-only `skill(name)` helper inside codemode so scripts can load plugin skills inline.
+  const skillGlobal: CodeModeTool = {
+    name: "skill",
+    description: "Load a scoped plugin skill by 'plugin/skill' or unique skill name.",
+    signature:
+      "(name: string): Promise<{ plugin: string; skill: string; body: string; references: string[] }>",
+    async execute(rawArg) {
+      const query = typeof rawArg === "string" ? rawArg.trim() : "";
+      if (!query) throw new Error("Provide a skill name or 'plugin/skill'.");
+      if (query.includes("/")) {
+        const [pluginName, skillName] = query.split("/", 2);
+        const pkg = pluginName ? pluginByName.get(pluginName) : undefined;
+        if (!pkg || !skillName) throw new Error(`Unknown plugin skill "${query}".`);
+        const loaded = await recordSkillLoad(pkg, skillName, false, "codemode_skill_global");
+        if (!loaded) throw new Error(`Skill "${skillName}" not found in plugin "${pkg.name}".`);
+        return loaded;
+      }
+      const matches: { pkg: DiscoveredPortablePluginPackage; skillName: string }[] = [];
+      for (const pkg of plugins) {
+        if (pkg.components.skills.some((s) => s.name === query)) {
+          matches.push({ pkg, skillName: query });
+        }
+      }
+      if (matches.length === 0) throw new Error(`Unknown plugin skill "${query}".`);
+      if (matches.length > 1) {
+        throw new Error(
+          `Skill "${query}" matches multiple plugins (${matches.map((m) => m.pkg.name).join(", ")}); specify "plugin/${query}".`,
+        );
+      }
+      const match = matches[0]!;
+      return (await recordSkillLoad(match.pkg, match.skillName, false, "codemode_skill_global"))!;
+    },
+  };
+
+  const sandbox: CodeModeSandbox = createCodeModeSandbox({
+    globals: [...discoveryGlobals, skillGlobal],
+    timeoutMs: options.timeoutMs ?? 60_000,
+    maxConcurrentWorkers: options.maxConcurrentWorkers ?? 2,
+  });
+
+  const pendingNamespaces = bindings.map((b) => b.namespace);
+
+  // Build focused subagent system prompt with compact codemode discovery section & skill index.
+  const skillSections: string[] = [];
+  for (const pkg of plugins) {
+    if (pkg.components.skills.length === 0) continue;
+    const lines = pkg.components.skills.map((s) => {
+      const loadedMark = loadedSkillKeys.has(`${pkg.name}/${s.name}`) ? " [loaded below]" : "";
+      return `- ${pkg.name}/${s.name}${loadedMark}: ${s.description ?? "Plugin skill"}`;
+    });
+    skillSections.push(
+      `### ${pkg.interface?.displayName ?? pkg.name} (${pkg.name})\n${lines.join("\n")}`,
+    );
+  }
+
+  const preloadedSkillBodies = autoLoadedSkillsOnInit.map(
+    (item) =>
+      `### Skill ${item.plugin}/${item.skill}\n${item.body}` +
+      (item.references.length > 0
+        ? `\nAvailable references (via read_plugin_reference): ${item.references.join(", ")}`
+        : ""),
+  );
+
+  const codemodeOverview = renderCodeModeSection(getCatalog(), 4_000) ?? "";
+  const systemPrompt = [
+    "You are a focused Overseer plugin subagent executing connector work on behalf of the main Brain.",
+    "Report factual results concisely and accurately for the main Brain to relay. Never invent tool outputs, device states, or actions not confirmed by tool calls.",
+    "Workflow:",
+    "1. Before calling unfamiliar tools in a multi-skill plugin, load the matching skill with `load_plugin_skill` (or `await skill(...)` inside `codemode`) so you follow the owner's preferences and conventions.",
+    '2. Use `codemode` to inspect schemas with `await api("<namespace>")` or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>.<tool>(args)`).',
+    "3. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs OAuth connection in Settings.",
+    "4. If a tool requires owner approval and is denied, report the denial plainly without working around it.",
+    ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
+    ...(preloadedSkillBodies.length > 0
+      ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
+      : []),
+    ...(codemodeOverview ? ["## Code-Mode Tool Namespaces\n" + codemodeOverview] : []),
+  ].join("\n\n");
+
+  let closed = false;
+
+  const binding: OperatorToolBinding = {
+    tools: [
+      {
+        name: CODEMODE_TOOL_NAME,
+        description:
+          CODEMODE_TOOL_DESCRIPTION +
+          "\nScoped namespaces: " +
+          (pendingNamespaces.length > 0 ? pendingNamespaces.join(", ") : "(none)"),
+        inputSchema: codemodeInputSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: LOAD_SKILL_TOOL_NAME,
+        description:
+          "Load the full SKILL.md instructions (and list available references) for a skill in one of this subagent's scoped plugins.",
+        inputSchema: loadSkillInputSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: READ_REFERENCE_TOOL_NAME,
+        description:
+          "Read one contained reference document under a scoped plugin skill's references/ directory.",
+        inputSchema: readReferenceInputSchema,
+        validateRawArguments: true as const,
+      },
+    ],
+    async invoke(name, rawArgs, call) {
+      if (closed || call.signal?.aborted) {
+        return { kind: "denied", reason: "Plugin subagent runtime is closed or aborted." };
+      }
+
+      if (name === LOAD_SKILL_TOOL_NAME) {
+        const parsed = loadSkillInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return { kind: "denied", reason: "Invalid load_plugin_skill arguments." };
+        }
+        const pkg = pluginByName.get(parsed.data.plugin);
+        if (!pkg) {
+          return {
+            kind: "denied",
+            reason: `Plugin "${parsed.data.plugin}" is not in this subagent's scope.`,
+          };
+        }
+        try {
+          const loaded = await recordSkillLoad(pkg, parsed.data.skill, false, "tool_call");
+          if (!loaded) {
+            return {
+              kind: "denied",
+              reason: `Skill "${parsed.data.skill}" not found in plugin "${pkg.name}".`,
+            };
+          }
+          return { kind: "untrusted", source: "portable-mcp", data: loaded };
+        } catch (error) {
+          return {
+            kind: "denied",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      if (name === READ_REFERENCE_TOOL_NAME) {
+        const parsed = readReferenceInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return { kind: "denied", reason: "Invalid read_plugin_reference arguments." };
+        }
+        const pkg = pluginByName.get(parsed.data.plugin);
+        const skillMeta = pkg?.components.skills.find((s) => s.name === parsed.data.skill);
+        if (!pkg || !skillMeta) {
+          return {
+            kind: "denied",
+            reason: `Skill "${parsed.data.plugin}/${parsed.data.skill}" is not in scope.`,
+          };
+        }
+        try {
+          const content = await readPortablePluginReferenceContent(
+            pkg.root,
+            skillMeta.path,
+            parsed.data.reference,
+          );
+          store.appendEvent(agentId, voiceSessionId, "reference_loaded", {
+            plugin: pkg.name,
+            skill: skillMeta.name,
+            reference: parsed.data.reference,
+          });
+          note("plugin.reference_loaded", {
+            session: voiceSessionId,
+            agentId,
+            plugin: pkg.name,
+            skill: skillMeta.name,
+            reference: parsed.data.reference,
+          });
+          return {
+            kind: "untrusted",
+            source: "portable-mcp",
+            data: {
+              plugin: pkg.name,
+              skill: skillMeta.name,
+              reference: parsed.data.reference,
+              content,
+            },
+          };
+        } catch (error) {
+          return {
+            kind: "denied",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      if (name === CODEMODE_TOOL_NAME) {
+        const parsed = codemodeInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          return { kind: "denied", reason: "Invalid codemode arguments." };
+        }
+        const source = parsed.data.code;
+        let runTimeoutMs = options.timeoutMs ?? 60_000;
+        try {
+          const meta = parseCodeModeSource(source);
+          if (meta.options.timeoutMs !== undefined) {
+            runTimeoutMs = Math.min(120_000, Math.max(1_000, meta.options.timeoutMs));
+          }
+        } catch {
+          // Let sandbox report parse/options error cleanly.
+        }
+
+        const autoLoadedThisRun: { plugin: string; skill: string; body: string }[] = [];
+        const started = performance.now();
+
+        const result = await sandbox.execute(source, {
+          signal: call.signal,
+          timeoutMs: runTimeoutMs,
+          store: codeStore,
+          pendingNamespaces,
+          executePending: async (qualifiedName, args, toolCtx) => {
+            const ns = codeModePendingNamespaceOf(qualifiedName, pendingNamespaces);
+            const bindingForNs = ns ? bindingByNamespace.get(ns) : undefined;
+            if (!bindingForNs) {
+              throw new Error(`Unknown tool namespace for "${qualifiedName}".`);
+            }
+            if (!bindingForNs.warmed) {
+              await warmNamespace(bindingForNs, toolCtx.signal);
+            }
+            const rawToolSuffix = qualifiedName.slice(bindingForNs.namespace.length + 2);
+            const matched =
+              bindingForNs.tools.find((t) => t.name === rawToolSuffix) ??
+              codeModeFindToolNamed(bindingForNs.tools, rawToolSuffix);
+            if (!matched) {
+              throw new Error(
+                `Tool "${rawToolSuffix}" does not exist in namespace "${bindingForNs.namespace}". Call api("${bindingForNs.namespace}") to inspect available tools.`,
+              );
+            }
+
+            // Safety net: if this plugin has skills and none are loaded yet, auto-load its primary skill.
+            const pkg = bindingForNs.plugin;
+            if (
+              pkg.components.skills.length > 0 &&
+              !pkg.components.skills.some((s) => loadedSkillKeys.has(`${pkg.name}/${s.name}`))
+            ) {
+              const primary = pickPrimarySkill(pkg.components.skills, matched.name);
+              const loaded = await recordSkillLoad(
+                pkg,
+                primary.name,
+                true,
+                "first_tool_call_safety_net",
+              ).catch(() => undefined);
+              if (loaded) {
+                autoLoadedThisRun.push({
+                  plugin: loaded.plugin,
+                  skill: loaded.skill,
+                  body: loaded.body,
+                });
+              }
+            }
+
+            const callStarted = performance.now();
+            const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
+              ? async (invocation) => {
+                  const approved = await options.authorize!(invocation);
+                  if (invocation.decision === "require_approval") {
+                    const approvalDetail = sanitizeEventPayload({
+                      plugin: invocation.plugin,
+                      server: invocation.server,
+                      tool: invocation.tool.name,
+                      destructive: invocation.tool.annotations?.destructiveHint === true,
+                      permissionTier: invocation.permissionTier,
+                      approved,
+                    });
+                    store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);
+                    note("plugin.approval", {
+                      session: voiceSessionId,
+                      agentId,
+                      ...approvalDetail,
+                    });
+                  }
+                  return approved;
+                }
+              : undefined;
+
+            let outcome;
+            try {
+              outcome = await pool.callTool(
+                { plugin: pkg.name, server: bindingForNs.serverName },
+                matched.name,
+                args ?? {},
+                {
+                  signal: toolCtx.signal,
+                  authorize: wrappedAuthorize,
+                },
+              );
+            } catch (error) {
+              const durationMs = Math.round(performance.now() - callStarted);
+              const authRequired = error instanceof PortableMcpAuthRequiredError;
+              const message = error instanceof Error ? error.message : String(error);
+              const detail = sanitizeEventPayload({
+                plugin: pkg.name,
+                server: bindingForNs.serverName,
+                tool: matched.name,
+                isError: true,
+                authRequired,
+                error: message,
+                durationMs,
+              });
+              store.appendEvent(agentId, voiceSessionId, "mcp_call", detail);
+              note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
+              throw error;
+            }
+
+            const detail = sanitizeEventPayload({
+              plugin: pkg.name,
+              server: bindingForNs.serverName,
+              tool: matched.name,
+              argKeys:
+                args && typeof args === "object" && !Array.isArray(args)
+                  ? Object.keys(args as Record<string, unknown>)
+                  : [],
+              isError: outcome.isError,
+              durationMs: outcome.durationMs,
+            });
+            store.appendEvent(agentId, voiceSessionId, "mcp_call", detail);
+            note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
+            if (outcome.isError) {
+              throw new Error(outcome.text || `MCP tool "${matched.name}" returned an error.`);
+            }
+            return outcome.data;
+          },
+        });
+
+        const durationMs = Math.round(performance.now() - started);
+        if (result.ok) {
+          for (const [k, v] of Object.entries(result.storeWrites.set)) {
+            codeStore[k] = v;
+          }
+          for (const k of result.storeWrites.delete) {
+            delete codeStore[k];
+          }
+        }
+
+        const runDetail = sanitizeEventPayload({
+          ok: result.ok,
+          durationMs,
+          callCount: result.calls.length,
+          calls: result.calls.map((c) => ({
+            name: c.name,
+            status: c.status,
+            durationMs: c.durationMs,
+          })),
+          outputItems: result.output.length,
+          codePreview: source.length > 400 ? `${source.slice(0, 397)}...` : source,
+          ...(!result.ok && {
+            errorKind: result.error.kind,
+            errorMessage: result.error.message,
+          }),
+        });
+        store.appendEvent(agentId, voiceSessionId, "codemode_run", runDetail);
+        note("plugin.codemode_run", { session: voiceSessionId, agentId, ...runDetail });
+
+        return {
+          kind: "untrusted",
+          source: "portable-mcp",
+          data: {
+            ok: result.ok,
+            ...(result.ok ? { value: result.value } : { error: result.error }),
+            output: result.output,
+            calls: result.calls,
+            ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
+          },
+        };
+      }
+
+      return { kind: "denied", reason: `Unknown tool "${name}" in plugin subagent.` };
+    },
+  };
+
+  return {
+    systemPrompt,
+    binding,
+    namespaces: pendingNamespaces,
+    loadedSkills: () => [...loadedSkillKeys],
+    async close() {
+      if (closed) return;
+      closed = true;
+      await sandbox.close();
+    },
+  };
+}

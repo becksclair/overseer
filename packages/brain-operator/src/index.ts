@@ -158,6 +158,8 @@ export type BrainOperatorOptions = {
 const ROUTINE_THREAD = /^routine:[^/]+$/;
 /** An ephemeral child's thread. Like a routine run's, it is never bound or resumed. */
 const EPHEMERAL_THREAD = /^ephemeral:[^/]+$/;
+/** A Brain subagent thread. Like ephemeral threads, it is never bound as a foreground session. */
+const SUBAGENT_THREAD = /^subagent:[^/]+$/;
 
 /**
  * One committed record. `kind` and `payload` belong to this package: store them unchanged and
@@ -331,6 +333,36 @@ export class BrainOperatorManager implements OperatorManagerContract {
     );
   }
 
+  /**
+   * A reusable subagent thread (e.g., plugin worker or general Brain delegate) with its own system
+   * prompt, optional dedicated transcript store (outside main session transcripts so memory capture
+   * never ingests raw connector noise), and tools enabled by default.
+   */
+  async createSubagent(
+    agentId: string,
+    model: OperatorModelSelection,
+    systemPrompt: string,
+    options: {
+      transcripts?: BrainTranscripts;
+      admit?: () => boolean;
+      allowTools?: boolean;
+    } = {},
+  ): Promise<OperatorContract> {
+    const threadId = `subagent:${agentId}`;
+    if (!SUBAGENT_THREAD.test(threadId))
+      throw new OperatorBackendError(`Invalid subagent thread ${agentId}`);
+    if (this.#operators.has(threadId))
+      throw new OperatorBackendError(`Subagent thread ${agentId} already exists`);
+    return this.#open(
+      threadId,
+      model,
+      options.transcripts,
+      () => systemPrompt,
+      { toolless: options.allowTools === false },
+      options.admit,
+    );
+  }
+
   async bind(target: OperatorTarget): Promise<OperatorContract> {
     this.#assertOpen();
     // Before the live cache: resuming a routine run here would be a second live agent for it.
@@ -338,6 +370,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
       throw new OperatorBackendError(`brain routine thread ${target.threadId} is not bindable`);
     if (EPHEMERAL_THREAD.test(target.threadId))
       throw new OperatorBackendError(`brain ephemeral thread ${target.threadId} is not bindable`);
+    if (SUBAGENT_THREAD.test(target.threadId))
+      throw new OperatorBackendError(`brain subagent thread ${target.threadId} is not bindable`);
     const live = this.#own(target);
     if (live) {
       this.#assertPin(live, target.model);
@@ -406,7 +440,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         checkAuth: () => this.#checkAuth(undefined, model.instanceId),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: fireworks?.fetch ?? (admit ? admittedFetch(admit, pinned) : pinned),
+        fetch: admit
+          ? admittedFetch(admit, fireworks?.fetch ?? pinned)
+          : (fireworks?.fetch ?? pinned),
         ...(fireworks && {
           streamOptions: fireworks.streamOptions,
           efforts: fireworks.efforts,

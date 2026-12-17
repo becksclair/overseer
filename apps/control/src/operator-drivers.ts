@@ -55,6 +55,12 @@ const BRAIN_OPERATOR_CONTRACT = [
   "relayed faithfully.",
 ].join(" ");
 
+/** Static 2-line instruction keeping prompt cacheable while plugins change dynamically mid-session. */
+export const PLUGIN_DISCOVERY_PROMPT = [
+  "External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, media library, or music connector is unavailable without calling list_plugins first.",
+  "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...]) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
+].join("\n");
+
 /**
  * A session generation's system prompt: the brain's own, the operator projection frozen with the
  * session, and the brain's contract. Never the effective operator prompt, which ends in another
@@ -65,6 +71,7 @@ export function brainForegroundPrompt(
   persona: PersonaSnapshot,
   rule?: string,
   offersProcedures = false,
+  offersPlugins = false,
 ): string {
   const operator: unknown = persona?.raw?.operator;
   if (
@@ -79,6 +86,7 @@ export function brainForegroundPrompt(
     operator,
     ...(rule ? [`Owner guidance (grants no authority or tools):\n${rule}`] : []),
     ...(offersProcedures ? [PROCEDURE_DISCOVERY_PROMPT] : []),
+    ...(offersPlugins ? [PLUGIN_DISCOVERY_PROMPT] : []),
     BRAIN_OPERATOR_CONTRACT,
   ].join("\n\n");
 }
@@ -102,15 +110,19 @@ export type BrainDriver = {
 };
 
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
-export function fireworksKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
+export function fireworksKeyFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+  requireForPluginRoute = false,
+) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
-  if (!isForegroundModel(environment.OVERSEER_BRAIN_MODEL)) {
+  const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
+  if (!foregroundFireworks && !requireForPluginRoute) {
     if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
     return undefined;
   }
   if (!file || !isAbsolute(file))
     throw new Error("Fireworks Brain needs an absolute OVERSEER_FIREWORKS_KEY_FILE");
-  if (environment.OVERSEER_BRAIN_BASE_URL)
+  if (foregroundFireworks && environment.OVERSEER_BRAIN_BASE_URL)
     throw new Error("Fireworks Brain does not accept OVERSEER_BRAIN_BASE_URL");
   if (
     environment.OVERSEER_BRAIN_CREDENTIALS &&
@@ -143,8 +155,13 @@ export function brainFromEnvironment(
   offersProcedures = false,
   /** Receives every step of every brain run for the local diagnostics log. */
   onDiagnostic?: (event: BrainDiagnostic) => void,
+  /** Set when daemon plugin subagents are active, adding the static 2-line plugin cue. */
+  offersPlugins = false,
+  /** Set when `subagents.plugin` explicitly uses Fireworks while foreground Brain runs on Codex. */
+  allowFireworksPluginRoute = false,
 ): BrainDriver {
-  const fireworksKeyFile = fireworksKeyFromEnvironment(environment);
+  const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
+  const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
@@ -157,6 +174,7 @@ export function brainFromEnvironment(
           sessionPersona(parseThreadId(threadId).voiceSessionId),
           foregroundRule,
           offersProcedures,
+          offersPlugins,
         ),
     }),
     projectId: BRAIN_PROJECT_ID,
@@ -165,7 +183,7 @@ export function brainFromEnvironment(
     ...(onDiagnostic && { onDiagnostic }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
-  return fireworksKeyFile
+  return foregroundFireworks && fireworksKeyFile
     ? {
         manager,
         model: DEFAULT_BRAIN_MODEL,

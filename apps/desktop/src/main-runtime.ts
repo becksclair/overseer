@@ -1562,6 +1562,7 @@ ipcMain.handle("control-connect", async (event, bootstrap) => {
           callDevice: device,
           actionApprovalCards: 1,
           codingApprovalCards: 1,
+          pluginApprovalCards: 1,
           draftCards: 1,
           reminderPauseCards: 1,
           reminderCreateCards: 1,

@@ -155,6 +155,37 @@ export function ActionApprovalCard({
     );
   }
 
+  if (approval.tool === "plugin_mcp_call") {
+    const heading = approval.args.destructive
+      ? "Confirm destructive plugin action"
+      : "Confirm plugin action";
+    return (
+      <section className="action-approval-card" aria-label={heading} aria-live="polite">
+        <h2>{heading}</h2>
+        <dl>
+          <dt>Plugin</dt>
+          <dd>
+            <code>{approval.args.plugin}</code>
+          </dd>
+          <dt>Server</dt>
+          <dd>
+            <code>{approval.args.server}</code>
+          </dd>
+          <dt>Action</dt>
+          <dd>
+            <code>{approval.args.mcpTool}</code>
+          </dd>
+          <dt>Arguments</dt>
+          <dd>
+            <code>{approval.args.summary}</code>
+          </dd>
+        </dl>
+        <p>{approval.reason}</p>
+        {actions}
+      </section>
+    );
+  }
+
   const copy = codingCopy[approval.tool];
   const payload = codingPayload(approval);
   const longPayload = payload ? isLongPayload(payload.text) : false;

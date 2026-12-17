@@ -1,0 +1,503 @@
+import { expect, test } from "bun:test";
+import type {
+  OperatorAction,
+  OperatorContract,
+  OperatorDispatchContext,
+  OperatorEvent,
+  OperatorModelSelection,
+  OperatorResult,
+} from "@overseer/operator-contract";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAnalysisToolBinding } from "./analysis-tools.ts";
+import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
+import { Ledger } from "./ledger.ts";
+import { PluginApprovals } from "./plugin-approvals.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
+import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+
+/** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
+function makeFakeBrainFactory(
+  handler: (
+    agentId: string,
+    prompt: string,
+    turn: number,
+    tools?: OperatorDispatchContext["tools"],
+  ) => Promise<string> | string,
+): SubagentBrainFactory & { discarded: string[] } {
+  const discarded: string[] = [];
+  return {
+    discarded,
+    async createSubagent(agentId, model, _systemPrompt, options) {
+      let turn = 0;
+      let listeners: ((event: OperatorEvent) => void)[] = [];
+      let closed = false;
+
+      const emit = (event: OperatorEvent) => {
+        for (const fn of listeners) fn(event);
+      };
+
+      const threadId = `subagent:${agentId}`;
+      let eventSeq = 0;
+      const operator: OperatorContract = {
+        target: { projectId: "overseer:brain", threadId, model },
+        async reconcile() {
+          return undefined;
+        },
+        async dispatch(
+          action: OperatorAction,
+          context?: OperatorDispatchContext,
+        ): Promise<OperatorResult> {
+          if (closed) return { kind: "rejected", commandId: action.commandId, reason: "closed" };
+          if (action.kind === "abort") {
+            queueMicrotask(() =>
+              emit({ kind: "cancelled", eventId: `ev-${++eventSeq}`, threadId }),
+            );
+            return { kind: "accepted", commandId: action.commandId };
+          }
+          if (action.kind !== "prompt") {
+            return { kind: "rejected", commandId: action.commandId, reason: "unsupported" };
+          }
+          turn += 1;
+          const currentTurn = turn;
+          options?.transcripts?.commit(threadId, {
+            kind: "message",
+            payload: JSON.stringify({ message: { role: "user", content: action.text } }),
+          });
+          queueMicrotask(async () => {
+            try {
+              const reply = await handler(agentId, action.text, currentTurn, context?.tools);
+              options?.transcripts?.commit(threadId, {
+                kind: "message",
+                payload: JSON.stringify({ message: { role: "assistant", content: reply } }),
+                capture: { role: "assistant", text: reply },
+              });
+              emit({
+                kind: "assistant-text",
+                eventId: `ev-${++eventSeq}`,
+                threadId,
+                messageID: `msg-${currentTurn}`,
+                text: reply,
+                finalized: true,
+              });
+              emit({ kind: "completed", eventId: `ev-${++eventSeq}`, threadId });
+            } catch (error) {
+              emit({
+                kind: "failed",
+                eventId: `ev-${++eventSeq}`,
+                threadId,
+                message: error instanceof Error ? error.message : String(error),
+              });
+            }
+          });
+          return { kind: "accepted", commandId: action.commandId };
+        },
+        async events(signal) {
+          const queue: OperatorEvent[] = [];
+          let wake: (() => void) | undefined;
+          const push = (event: OperatorEvent) => {
+            queue.push(event);
+            wake?.();
+          };
+          listeners.push(push);
+          signal?.addEventListener("abort", () => wake?.(), { once: true });
+          return (async function* () {
+            try {
+              for (;;) {
+                while (queue.length > 0) yield queue.shift()!;
+                if (signal?.aborted) break;
+                await new Promise<void>((resolve) => {
+                  wake = resolve;
+                });
+                wake = undefined;
+              }
+            } finally {
+              listeners = listeners.filter((l) => l !== push);
+            }
+          })();
+        },
+      };
+      return operator;
+    },
+    async discard(operator) {
+      discarded.push(operator.target.threadId);
+    },
+  };
+}
+
+test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up send_input, session isolation, and Analysis Mode inspect_subagents", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagents-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDir = join(dir, "plugin-state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const sessionA = "session-a";
+  const sessionB = "session-b";
+  ledger.startSessionConnection(sessionA, "openai", "desktop");
+  ledger.startSessionConnection(sessionB, "openai", "desktop");
+
+  const pluginDir = join(pluginsRoot, "media-mcp");
+  mkdirSync(join(pluginDir, "skills/watch-tonight"), { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "media-mcp",
+      description: "Watchlist and library search.",
+      extensions: { "com.openai": { interface: { displayName: "Media", category: "Media" } } },
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "mcp.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: {
+        media: {
+          type: "streamable-http",
+          url: "https://media-mcp.heliasar.com/mcp",
+          extensions: { "com.openai": { auth: { type: "oauth", client: { mode: "dcr" } } } },
+        },
+      },
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "skills/watch-tonight/SKILL.md"),
+    "---\nname: watch-tonight\ndescription: Pick a movie from the Watchlist.\n---\nFilter by runtime first.\n",
+  );
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+
+  const seenModels: OperatorModelSelection[] = [];
+  const fakeBrain = makeFakeBrainFactory(
+    (_id, prompt, turn) => `turn ${turn}: handled "${prompt}"`,
+  );
+  const coordinator = new BrainSubagentCoordinator({
+    brain: fakeBrain,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: stateDir,
+    pluginsRoots: [pluginsRoot],
+    resolveModel: (agentType) => {
+      const m: OperatorModelSelection =
+        agentType === "plugin"
+          ? {
+              instanceId: "fireworks",
+              model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            }
+          : { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] };
+      seenModels.push(m);
+      return m;
+    },
+  });
+
+  try {
+    // Initial fingerprint check returns undefined; enabling a plugin mid-session triggers 1-line delta cue!
+    expect(coordinator.consumePluginDeltaCue(`${sessionA}/1`)).toBeUndefined();
+    expect(coordinator.consumePluginDeltaCue(`${sessionA}/1`)).toBeUndefined();
+
+    const bindingA = coordinator.bind({
+      sessionId: sessionA,
+      threadGeneration: 1,
+      isCurrent: () => true,
+    });
+
+    // Before enabling, list_plugins reports enabled: false and spawn_agent refuses cleanly.
+    const listedBefore = (await bindingA.invoke("list_plugins", {}, { toolCallId: "t1" })) as {
+      data: { plugins: { name: string; enabled: boolean; oauthStatus: string }[] };
+    };
+    expect(listedBefore.data.plugins[0]).toMatchObject({
+      name: "media-mcp",
+      enabled: false,
+      oauthStatus: "disconnected",
+    });
+    const deniedSpawn = (await bindingA.invoke(
+      "spawn_agent",
+      { task_name: "Pick movie", message: "Find a sci-fi movie", plugins: ["media-mcp"] },
+      { toolCallId: "t2" },
+    )) as { kind: string; reason: string };
+    expect(deniedSpawn.kind).toBe("denied");
+    expect(deniedSpawn.reason).toContain("currently disabled");
+
+    // Enable plugin mid-session: delta cue fires ONCE on next turn!
+    const resolved = await resolvePortableMcpTarget(
+      { plugin: "media-mcp", server: "media" },
+      stateDir,
+      [pluginsRoot],
+    );
+    grants.enable({ plugin: "media-mcp", server: "media" }, resolved.revision);
+    ledger.plugins.upsertInstallation({ plugin: "media-mcp", enabled: true });
+    expect(coordinator.consumePluginDeltaCue(`${sessionA}/1`)).toContain("list_plugins");
+    expect(coordinator.consumePluginDeltaCue(`${sessionA}/1`)).toBeUndefined();
+
+    // Spawn plugin subagent (defaults to fast fireworks model + wait=true)
+    const spawned = (await bindingA.invoke(
+      "spawn_agent",
+      { task_name: "Pick movie", message: "Under 2 hours", plugins: ["media-mcp"] },
+      { toolCallId: "t3" },
+    )) as {
+      kind: string;
+      data: { agentId: string; status: string; summary: string; loadedSkills: string[] };
+    };
+    expect(spawned.kind).toBe("untrusted");
+    expect(spawned.data.status).toBe("completed");
+    expect(spawned.data.summary).toBe('turn 1: handled "Under 2 hours"');
+    expect(spawned.data.loadedSkills).toEqual(["media-mcp/watch-tonight"]);
+    expect(seenModels[0]?.instanceId).toBe("fireworks");
+
+    // Follow-up send_input continues the same warm subagent thread!
+    const agentId = spawned.data.agentId;
+    const followup = (await bindingA.invoke(
+      "send_input",
+      { target: agentId, message: "Actually pick the 4K one" },
+      { toolCallId: "t4" },
+    )) as { kind: string; data: { status: string; summary: string } };
+    expect(followup.data.summary).toBe('turn 2: handled "Actually pick the 4K one"');
+
+    // Main Brain can introspect its own subagent via read_agent
+    const inspected = (await bindingA.invoke(
+      "read_agent",
+      { target: agentId },
+      { toolCallId: "t5" },
+    )) as {
+      kind: string;
+      data: { transcript: { text: string }[]; events: { eventType: string }[] };
+    };
+    expect(inspected.data.transcript.map((t) => t.text)).toContain("Actually pick the 4K one");
+    expect(inspected.data.events.map((e) => e.eventType)).toContain("spawn");
+    expect(inspected.data.events.map((e) => e.eventType)).toContain("input");
+
+    // Cross-session AND cross-generation isolation: sessionB and generation 2 cannot read/wait/close
+    const bindingB = coordinator.bind({
+      sessionId: sessionB,
+      threadGeneration: 1,
+      isCurrent: () => true,
+    });
+    const crossRead = (await bindingB.invoke(
+      "read_agent",
+      { target: agentId },
+      { toolCallId: "t6" },
+    )) as { kind: string };
+    expect(crossRead.kind).toBe("denied");
+
+    const bindingGen2 = coordinator.bind({
+      sessionId: sessionA,
+      threadGeneration: 2,
+      isCurrent: () => true,
+    });
+    expect(
+      (
+        (await bindingGen2.invoke("read_agent", { target: agentId }, { toolCallId: "t6b" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
+    expect(
+      (
+        (await bindingGen2.invoke("wait_agent", { targets: [agentId] }, { toolCallId: "t6c" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
+    expect(
+      (
+        (await bindingGen2.invoke("close_agent", { target: agentId }, { toolCallId: "t6d" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
+
+    // Analysis Mode can introspect subagents cleanly AND blocks mutating replay_tool calls
+    const analysisBinding = createAnalysisToolBinding({
+      sessionId: sessionA,
+      subagents: {
+        list: (sid, opts) => coordinator.listSubagents(sid, opts),
+        inspect: (sid, aid, opts) => coordinator.inspectSubagent(sid, aid, opts),
+      },
+      getSessionState: async () => ({
+        sessionId: sessionA,
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false, affectEnabled: false },
+        tasks: {},
+        availableReplayTools: ["list_plugins", "list_agents", "read_agent"],
+      }),
+      getSessionToolBinding: () =>
+        coordinator.bind({
+          sessionId: sessionA,
+          threadGeneration: 1,
+          isCurrent: () => true,
+          ephemeralReplay: true,
+        }),
+    });
+
+    const analysisList = (await analysisBinding.invoke(
+      "inspect_subagents",
+      {},
+      { toolCallId: "a1" },
+    )) as { agents: { agentId: string }[] };
+    expect(analysisList.agents.map((a) => a.agentId)).toEqual([agentId]);
+
+    const analysisDetail = (await analysisBinding.invoke(
+      "inspect_subagents",
+      { agentId },
+      { toolCallId: "a2" },
+    )) as { agent: { loadedSkills: string[] }; transcript: unknown[] };
+    expect(analysisDetail.agent.loadedSkills).toEqual(["media-mcp/watch-tonight"]);
+    expect(analysisDetail.transcript.length).toBeGreaterThanOrEqual(4);
+
+    for (const blockedTool of ["spawn_agent", "send_input", "wait_agent", "close_agent"]) {
+      const blockedReplay = (await analysisBinding.invoke(
+        "replay_tool",
+        { toolName: blockedTool, arguments: {}, reason: "test" },
+        { toolCallId: `a3-${blockedTool}` },
+      )) as { ok: boolean; code: string };
+      expect(blockedReplay.ok).toBe(false);
+      expect(blockedReplay.code).toBe("ANALYSIS_TOOL_BLOCKED");
+    }
+
+    const allowedReplay = (await analysisBinding.invoke(
+      "replay_tool",
+      { toolName: "list_plugins", arguments: {}, reason: "check plugins" },
+      { toolCallId: "a4" },
+    )) as { ok: boolean };
+    expect(allowedReplay.ok).toBe(true);
+
+    // Close agent cleans up live operator & sandbox
+    const closed = (await bindingA.invoke(
+      "close_agent",
+      { target: agentId },
+      { toolCallId: "t7" },
+    )) as { data: { status: string } };
+    expect(closed.data.status).toBe("closed");
+    expect(fakeBrain.discarded).toContain(`subagent:${agentId}`);
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PluginApprovals bubbles require_approval calls to native ActionApproval card and resolves on owner response", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-approvals-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const sessionId = "session-appr-1";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+  const approvals = new PluginApprovals(ledger);
+  const scope = {
+    sessionId,
+    connectionEpoch: 1,
+    ownerId: "desktop",
+    taskId: "task-1",
+    dispatchId: "cmd-1",
+    threadGeneration: 1,
+    contextEpoch: 1,
+  };
+  let refreshes = 0;
+
+  try {
+    const authorize = approvals.bind(
+      scope,
+      () => true,
+      () => true,
+      () => {
+        refreshes += 1;
+      },
+    );
+
+    // Allowed calls resolve immediately with zero approval cards
+    expect(
+      await authorize({
+        plugin: "sky-bifrost-mcp",
+        server: "sky-bifrost",
+        tool: {
+          name: "now_playing",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: true },
+        },
+        arguments: {},
+        permissionTier: "allow_low_risk",
+        decision: "allow",
+      }),
+    ).toBe(true);
+    expect(refreshes).toBe(0);
+
+    // Destructive call bubbles a daemon:plugin:* pending card
+    const pendingDecision = authorize({
+      plugin: "tidal-connector",
+      server: "tidal",
+      tool: {
+        name: "delete_playlist",
+        inputSchema: { type: "object" },
+        annotations: { destructiveHint: true },
+      },
+      arguments: { id: "pl-9" },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+    });
+
+    const card = approvals.currentCard(scope);
+    expect(card).toBeDefined();
+    expect(card?.tool).toBe("plugin_mcp_call");
+    expect(card?.args.mcpTool).toBe("delete_playlist");
+    expect(card?.args.destructive).toBe(true);
+    expect(refreshes).toBe(1);
+
+    // Owner approves the exact card
+    const receipt = approvals.respond(
+      {
+        protocolVersion: 1,
+        eventId: "ev-approve-1",
+        commandId: "cmd-approve-1",
+        type: "ApprovalRespond",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        taskId: "task-1",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: new Date().toISOString(),
+        payload: { approvalId: card!.approvalId, decision: "approve" },
+      },
+      scope,
+      false,
+    );
+    expect(receipt.outcome.status).toBe("succeeded");
+    expect(await pendingDecision).toBe(true);
+    expect(approvals.currentCard(scope)).toBeUndefined();
+
+    // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
+    const abortCtrl = new AbortController();
+    const abortedCall = authorize({
+      plugin: "tidal-connector\u200B",
+      server: "tidal",
+      tool: {
+        name: "delete_playlist",
+        inputSchema: { type: "object" },
+        annotations: { destructiveHint: true },
+      },
+      arguments: { note: "bad\u0000text\u202E" },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+      signal: abortCtrl.signal,
+    });
+    expect(approvals.currentCard(scope)?.args.plugin).toBe("tidal-connector");
+    abortCtrl.abort();
+    expect(await abortedCall).toBe(false);
+    expect(approvals.currentCard(scope)).toBeUndefined();
+  } finally {
+    approvals.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

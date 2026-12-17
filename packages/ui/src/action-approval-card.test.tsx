@@ -169,3 +169,26 @@ test("never offers a decision on an expired card", () => {
   expect(html).not.toContain(">Allow once</button>");
   expect(html).not.toContain(">Deny</button>");
 });
+
+test("renders plugin_mcp_call approvals for destructive plugin writes", () => {
+  const html = render({
+    state: "pending",
+    taskId: "task-plugin-1",
+    approvalId: "daemon:plugin:11111111-1111-4111-8111-111111111111",
+    expiresAt: Date.now() + 60_000,
+    tool: "plugin_mcp_call",
+    args: {
+      plugin: "tidal-connector",
+      server: "tidal",
+      mcpTool: "delete_playlist",
+      summary: '{"id":"pl-9"}',
+      destructive: true,
+    },
+    reason: 'Plugin "tidal-connector" wants to run destructive action "delete_playlist".',
+  });
+  expect(html).toContain("Confirm destructive plugin action");
+  expect(html).toContain("<code>tidal-connector</code>");
+  expect(html).toContain("<code>delete_playlist</code>");
+  expect(html).toContain(">Deny</button>");
+  expect(html).toContain(">Allow once</button>");
+});
