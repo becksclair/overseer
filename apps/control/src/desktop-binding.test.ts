@@ -538,6 +538,16 @@ describe("a question with Computer Use on", () => {
     ]);
   });
 
+  test("is told to settle once it has looked many times", async () => {
+    const { step } = asking();
+    for (const app of ["Terminal", "Browser", "Terminal", "Browser"])
+      expect((await step("desktop_observe", { app }))!.data).not.toHaveProperty("advice");
+    expect((await step("desktop_look"))!.data).not.toHaveProperty("advice");
+    expect((await step("desktop_observe", { app: "Browser" }))!.data).toMatchObject({
+      advice: expect.stringContaining("looked 6 times"),
+    });
+  });
+
   test("can answer honestly after a misheard name finds nothing", async () => {
     const { binding, step, state } = asking();
     expect((await step("desktop_observe", { app: "break" }))!.data).toMatchObject({

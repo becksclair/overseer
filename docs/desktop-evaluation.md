@@ -143,6 +143,34 @@ recording confirms nothing.
 Stop on a loop or timeout. Preserve the evidence from failed attempts. Never
 fill missing client audio from a provider recording to score playback.
 
+## Run the video scene
+
+This one covers finding windows that are behind Overseer and using two of them
+together. YouTube is open on the OpenAI channel in Brave and a terminal window is
+open in front of it. Joe turns Computer Use on, asks whose channel it is, asks
+for the terminal, then has Kate download the newest video with yt-dlp.
+
+1. Install `yt-dlp` and `ffmpeg` in the guest first, for example with Homebrew,
+   which also brings the `deno` that yt-dlp needs for YouTube. A missing tool is
+   not Kate's failure.
+2. Run the [video fixture](../scripts/desktop-video-fixture.ts) in the guest:
+   `desktop-video-fixture setup --manifest <new file> --folder "$HOME/Movies"`.
+   It checks the tools, proves the video can be had from there and records which
+   one is newest. Keep to a folder that macOS does not guard. Downloads, Desktop
+   and Documents would raise a permission prompt for the terminal.
+3. Use signed Brave, signed out, with only that channel's Videos page open and
+   filling the screen. Reject optional cookies. Put one Terminal window with a
+   fresh prompt in front of it. Overseer opens in front of both.
+4. Run the harness as above with `desktop-joe.md` and this manifest as
+   `--fixture`. The manifest selects Joe's lines. There is no correction and no
+   Stop in this scene, so `interruptions` stays empty.
+5. Run `desktop-video-fixture score --manifest <manifest>` in the guest. It opens
+   the file and checks for the right video, a picture, sound and the whole length.
+
+Check the answers about the channel and the terminal against the recording. The
+score covers only the file. Stage a fresh manifest and an empty folder for every
+take. The channel changes, so compare takes by their manifests.
+
 ## Check the work
 
 - Check the off-state Finder answer, the explicit switch, the correction from

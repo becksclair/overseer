@@ -85,7 +85,7 @@ export function readTrace(path: string | undefined): TraceRow[] | undefined {
  * Watches the file that Stop must leave alone. Once it was gone, changed or at the destination, it
  * stays touched, even if it is put back.
  */
-export function stopFileWatch({ scene, moved }: Fixture) {
+export function stopFileWatch({ scene, moved }: Pick<Fixture, "scene" | "moved">) {
   const { sourceFolder, stopFile, stopDestination } = scene;
   const from = moved[0]?.from;
   if (!from || !sourceFolder || !stopFile || !stopDestination)
