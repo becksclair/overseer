@@ -1,0 +1,9 @@
+[install]
+# Mirror root bunfig.toml so `bun install --cwd spikes/minimal-harness` can
+# update pinned Pi packages despite a global minimumReleaseAge policy.
+minimumReleaseAgeExcludes = [
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-schema",
+  "@earendil-works/pi-telemetry",
+]

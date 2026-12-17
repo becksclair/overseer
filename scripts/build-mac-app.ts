@@ -96,9 +96,12 @@ export async function buildBundledDaemon(contents: string, desktopEval = false):
     "--no-compile-autoload-dotenv",
     "--no-compile-autoload-bunfig",
     ...(desktopEval ? ["--feature", "DESKTOP_COMPARISON"] : []),
+    "--root",
+    ".",
     "--outfile",
     executable,
     "apps/control/src/main.ts",
+    "packages/brain-operator/src/codemode-worker.ts",
   ]);
 
   // Only these shipped assets belong in a release. Operator workspaces and credentials are local.

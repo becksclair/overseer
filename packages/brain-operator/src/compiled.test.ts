@@ -2,7 +2,7 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import {
   fixtureCredentials,
   ROTATED_REFRESH,
@@ -398,6 +398,73 @@ test(
     });
     expect(JSON.parse(await readFile(destination, "utf8"))).toEqual(stored);
     expect(await readFile(codexAuth, "utf8")).toBe('{"sentinel":true}');
+  },
+  { timeout: 60_000 },
+);
+
+test(
+  "the compiled codemode sandbox runs QuickJS with embedded wasm and worker, enforces limits, and exits",
+  async () => {
+    const repoRoot = resolvePath(import.meta.dir, "../../..");
+    const binary = join(work, "codemode-smoke");
+    const compiled = Bun.spawnSync(
+      [
+        process.execPath,
+        ...COMPILE_FLAGS,
+        "--root",
+        ".",
+        "--outfile",
+        binary,
+        "packages/brain-operator/src/testing/codemode-compiled-smoke.ts",
+        "packages/brain-operator/src/codemode-worker.ts",
+      ],
+      { cwd: repoRoot },
+    );
+    expect(compiled.stderr.toString()).not.toContain("error:");
+    expect(compiled.exitCode).toBe(0);
+
+    const child = spawn(binary, [], {
+      cwd: work,
+      env: { PATH: "/usr/bin:/bin", HOME: work },
+    });
+    let stdout = "";
+    let stderr = "";
+    let settledAt: number | undefined;
+    let exitedAt: number | undefined;
+    child.stdout.on("data", (d) => {
+      stdout += d;
+      if (settledAt === undefined && stdout.includes("SETTLED")) settledAt = performance.now();
+    });
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("exit", () => (exitedAt = performance.now()));
+    const killer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    const status = await new Promise<number | null>((resolveClose) =>
+      child.on("close", resolveClose),
+    );
+    clearTimeout(killer);
+
+    expect(stderr).toBe("");
+    expect(status).toBe(0);
+    const line = stdout.split("\n").find((l) => l.startsWith("RESULT "));
+    expect(line).toBeDefined();
+    const result = JSON.parse(line!.slice(7));
+    expect(result).toEqual({
+      chain: {
+        ok: true,
+        value: { hasDocs: true, items: ["alpha", "beta", "gamma"] },
+        output: [{ type: "text", text: "count:3" }],
+        calls: 2,
+      },
+      isolation: {
+        fetch: "undefined",
+        process: "undefined",
+        bun: "undefined",
+        require: "undefined",
+      },
+      timeout: { ok: false, kind: "timeout" },
+      oom: { ok: false, kind: "script", message: "out of memory" },
+    });
+    expect(exitedAt! - settledAt!).toBeLessThan(EXIT_DEADLINE_MS);
   },
   { timeout: 60_000 },
 );
