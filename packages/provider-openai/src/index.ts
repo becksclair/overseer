@@ -437,7 +437,7 @@ type DialogueTurn = {
   androidScreen?: AndroidScreenOffer;
   /** Finished with the camera on, so a visual question in it is for the camera. */
   camera?: true;
-  /** Already being checked for something worth looking up. */
+  /** Already looked into for something worth knowing. */
   backgroundChecked?: true;
   glance?: Glance;
 };
@@ -1630,7 +1630,11 @@ export class OpenAiLiveGateway {
    * off. A Mac request that was already open keeps its route until its result is out.
    */
   private desktopMode(call: ActiveCall): DesktopMode | undefined {
-    if (call.mobile || call.closed || (this.cameraOn(call) && !call.desktopWork)) return;
+    if (!this.cameraOn(call) || call.desktopWork) return this.grantedMode(call);
+  }
+
+  private grantedMode(call: ActiveCall): DesktopMode | undefined {
+    if (call.mobile || call.closed) return;
     return this.opts.desktopMode?.(call.voiceSessionId, call.providerSessionId);
   }
 
@@ -1764,8 +1768,8 @@ export class OpenAiLiveGateway {
       notice[source] = false;
       if (!notice.local && !notice.provider) {
         call.expiredNotice = undefined;
-        if (!call.standby && this.currentDesktopOwner(call, notice))
-          this.desktopNotice(call, DESKTOP_EXPIRED);
+        const owner = call.connected && this.sameDesktopGrant(call, notice, this.grantedMode(call));
+        if (!call.standby && owner) this.desktopNotice(call, DESKTOP_EXPIRED);
       }
       return false;
     }
@@ -2062,7 +2066,12 @@ export class OpenAiLiveGateway {
         : undefined;
     const isVisualAssistant = role === "assistant" && Boolean(turn.visualAnswer);
     const camera = role === "user" && !armedCapture && !turn.androidScreen && this.cameraOn(call);
-    if (camera) this.giveToCamera(call, turn);
+    if (camera) {
+      // The microphone can open just before the camera comes on, and the words come after.
+      if (!call.desktopWork && !call.desktopSpeech?.finished)
+        turn.desktopSpeech ??= call.desktopSpeech;
+      this.giveToCamera(call, turn);
+    }
     const desktopSpeech = !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
     if (desktopSpeech) desktopSpeech.finished = true;
     else if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech)
@@ -2148,10 +2157,8 @@ export class OpenAiLiveGateway {
       else void judgeWhenEligible();
       // A turn handed off is checked only if the hand-off is held back (see `route`): work
       // covers it otherwise.
-      if (turn.delegationId === undefined) {
-        if (camera) finished.backgroundChecked = true;
+      if (turn.delegationId === undefined)
         void this.checkBackground(call, [...context, finished], { turn: finished, routed });
-      }
     }
     // A register line held back while she was speaking goes in once she has finished.
     if (role === "assistant" && route && call.register.pending) {
@@ -2245,6 +2252,7 @@ export class OpenAiLiveGateway {
       if (!look) this.fold(call, delegationId);
       else if (look.answered) this.releaseAfterAnswer(call, delegationId);
       else if (look.failed) this.tell(call, delegationId, VISUAL_FAILED_NOTE);
+      else if (look.cleared) this.tell(call, delegationId, VISUAL_CLEARED_NOTE);
       else look.delegationIds.add(delegationId);
       return;
     }
@@ -2374,7 +2382,7 @@ export class OpenAiLiveGateway {
       return { intent: await turn.glance.intent, delegationId };
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return {
-        intent: this.judgedForCamera(call, turn, await this.classify(input)),
+        intent: this.judgedForCamera(call, turn, input, await this.classify(input)),
         delegationId,
       };
     const ids: string[] = [];
@@ -2385,17 +2393,24 @@ export class OpenAiLiveGateway {
       speech.judgment?.verdict.resolve(intent);
       delegationId ??= ids.shift();
       folded.push(...ids);
-      return { intent: this.judgedForCamera(call, turn, intent), delegationId };
+      return { intent: this.judgedForCamera(call, turn, input, intent), delegationId };
     } finally {
       speech.handoff = undefined;
     }
   }
 
   /** Without Computer Use, work on the Mac is ordinary work. */
-  private judgedForCamera(call: ActiveCall, turn: DialogueTurn, intent: TurnIntent): TurnIntent {
-    if (!this.giveToCamera(call, turn)) return intent;
+  private judgedForCamera(
+    call: ActiveCall,
+    turn: DialogueTurn,
+    input: TurnIntentRequest,
+    intent: TurnIntent,
+  ): TurnIntent {
+    // Words about a Mac request mean nothing once it is gone.
+    if (input.desktopActive || !this.giveToCamera(call, turn)) return intent;
     turn.camera = true;
-    return isDesktopAction(intent) ? "delegate" : intent;
+    if (!isDesktopAction(intent)) return intent;
+    return input.activeTask ? "steer" : "delegate";
   }
 
   private noteJudging(call: ActiveCall, speech: DesktopSpeech) {
@@ -2945,9 +2960,13 @@ export class OpenAiLiveGateway {
     return call.connected && this.sameDesktopGrant(call, state);
   }
 
-  private sameDesktopGrant(call: ActiveCall, state: DesktopSpeech | VisualTurnState) {
+  private sameDesktopGrant(
+    call: ActiveCall,
+    state: DesktopSpeech | VisualTurnState,
+    mode = this.desktopMode(call),
+  ) {
     return (
-      this.desktopMode(call) === ("mode" in state ? state.mode : state.desktopMode) &&
+      mode === ("mode" in state ? state.mode : state.desktopMode) &&
       state.connectionEpoch === this.opts.snapshotConnectionEpoch?.(call.voiceSessionId)
     );
   }
@@ -3017,9 +3036,10 @@ export class OpenAiLiveGateway {
           delegationId = work.delegationIds.values().next().value;
           if (delegationId) work.delegationIds.delete(delegationId);
         }
+        // Ending the work can hand the call over to the camera.
+        const owner = this.currentDesktopOwner(call, speech);
         this.endDesktopSpeech(call, "cancel");
-        const announce =
-          !call.standby && !call.desktopSpeech && this.currentDesktopOwner(call, speech);
+        const announce = !call.standby && !call.desktopSpeech && owner;
         return reply("stop", announce ? note : undefined);
       }
       const effect = action || intent === "resume";
@@ -3341,6 +3361,7 @@ export class OpenAiLiveGateway {
         if (call.closed || call.claimed.has(after.turn) || after.turn.visual) return;
         const wanted = await judge(dialogue.filter((entry) => !entry.visual).slice(-6));
         if (!wanted || call.closed || call.claimed.has(after.turn) || after.turn.visual) return;
+        if (after.turn.camera) after.turn.backgroundChecked = true;
         this.prepare(call, dialogue);
         return;
       }

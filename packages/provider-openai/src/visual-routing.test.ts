@@ -2128,17 +2128,110 @@ describe("OpenAiLiveGateway with the camera on", () => {
     gateway.closeAll();
   });
 
-  test("a remark with a late handoff is looked into once", async () => {
-    const { gateway, socket, functionCalls } = await setupCall({
-      cameraOn: () => true,
-      classify: async () => "none",
+  for (const checkMs of [0, 80])
+    test(`a remark with a late handoff is looked into once (check takes ${checkMs} ms)`, async () => {
+      const { gateway, socket, functionCalls } = await setupCall({
+        cameraOn: () => true,
+        classify: async () => "none",
+        judgeBackground: async () => (await Bun.sleep(checkMs), true),
+        timing,
+      });
+      askAloud(socket, "My sister lands at nine.");
+      await Bun.sleep(200);
+      handOff(socket, "del_late");
+      await Bun.sleep(300);
+      expect(functionCalls.map(({ name }) => name)).toEqual(["prepare_context"]);
+      gateway.closeAll();
+    });
+
+  test("a camera that comes on as she starts to speak leaves no handoff open", async () => {
+    let on = false;
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => on,
+      desktopMode: () => "read",
+      classify: async () => "visual",
       timing,
     });
-    askAloud(socket, "My sister lands at nine.");
-    await Bun.sleep(220);
+    gateway.desktopSpeechStarted(ids);
+    on = true;
+    askAloud(socket, "What am I holding?");
+    gateway.desktopSpeechEnded(ids);
+    await Bun.sleep(250);
     handOff(socket, "del_late");
-    await Bun.sleep(200);
-    expect(functionCalls.map(({ name }) => name)).toEqual(["prepare_context"]);
+    gateway.deliverVisualAnswer({
+      ...ids,
+      turnId: visualQuestions[0]!.turnId,
+      summary: "A red mug.",
+    });
+    expect(spoken(socket)).toEqual([["del_late", "A red mug."]]);
+    gateway.closeAll();
+  });
+
+  test("Stop is acknowledged when the camera is on", async () => {
+    const said: string[][] = [];
+    for (const camera of [false, true]) {
+      let on = false;
+      const { gateway, socket } = await setupCall({
+        cameraOn: () => on,
+        desktopMode: () => "on",
+        onDesktopRequest: () => {},
+        classify: async ({ dialogue }) =>
+          dialogue.at(-1)!.text === "Stop." ? "cancel" : "desktop",
+        timing,
+      });
+      askAloud(socket, "Rename that file.");
+      handOff(socket, "del_mac");
+      await Bun.sleep(250);
+      on = camera;
+      askAloud(socket, "Stop.");
+      await Bun.sleep(300);
+      said.push(spoken(socket).map(([, content]) => String(content)));
+      gateway.closeAll();
+    }
+    expect(said[0]!.join(" ")).not.toBe("Mm.");
+    expect(said[1]).toEqual(said[0]!);
+  });
+
+  test("a Mac action judged as the camera comes on is added to running work", async () => {
+    let on = false;
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => on,
+      desktopMode: () => "read",
+      onDesktopRequest: () => {},
+      activeTask: () => "Book the table.",
+      classify: async () => {
+        on = true;
+        return "desktop";
+      },
+      timing,
+    });
+    askAloud(socket, "Open my shopping list.");
+    await Bun.sleep(250);
+    expect(functionCalls).toMatchObject([{ name: "steer_operator" }]);
+    gateway.closeAll();
+  });
+
+  test("a correction whose Mac request is gone does not become new work", async () => {
+    let on = false;
+    const { gateway, socket, functionCalls } = await setupCall({
+      cameraOn: () => on,
+      desktopMode: () => "on",
+      onDesktopRequest: () => {},
+      classify: async ({ dialogue }) => {
+        if (dialogue.at(-1)!.text !== "Make it blue.") return "desktop";
+        socket.close();
+        await Bun.sleep(5);
+        return "desktop_followup";
+      },
+      timing,
+    });
+    askAloud(socket, "Draw a circle.");
+    handOff(socket, "del_mac");
+    await Bun.sleep(250);
+    on = true;
+    askAloud(socket, "Make it blue.");
+    await Bun.sleep(300);
+    expect(functionCalls).toEqual([]);
     gateway.closeAll();
   });
 
