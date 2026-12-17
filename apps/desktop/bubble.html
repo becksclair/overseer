@@ -25,6 +25,17 @@
         <span id="bubble-snapshot-label">Snapshot active</span>
         <button id="bubble-snapshot-clear" type="button">Clear</button>
       </div>
+      <div
+        id="bubble-camera-pill"
+        class="snapshot-pill camera-pill"
+        data-bubble-hit-region="true"
+        role="status"
+        hidden
+      >
+        <span class="camera-pill__dot" aria-hidden="true"></span>
+        <span id="bubble-camera-label">Camera on</span>
+        <button id="bubble-camera-stop" type="button" aria-label="Turn off camera">Turn off</button>
+      </div>
     </main>
     <script type="module" src="./dist/bubble-app.js"></script>
   </body>

@@ -192,6 +192,23 @@ describe("voice bubble host", () => {
     });
   });
 
+  test("makes room for the camera row under the compact bar, with or without a snapshot row", () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 800 };
+    const height = (layout: { snapshotVisible: boolean; cameraVisible?: boolean }) =>
+      resolveBubbleBounds(workArea, { compact: true, ...layout }).height;
+    expect(height({ snapshotVisible: false })).toBe(COMPACT_BUBBLE_HEIGHT);
+    expect(height({ snapshotVisible: false, cameraVisible: true })).toBe(
+      COMPACT_BUBBLE_SNAPSHOT_HEIGHT,
+    );
+    expect(height({ snapshotVisible: true, cameraVisible: true })).toBe(
+      COMPACT_BUBBLE_HEIGHT + 2 * (COMPACT_BUBBLE_SNAPSHOT_HEIGHT - COMPACT_BUBBLE_HEIGHT),
+    );
+    // The default bubble already has room for it.
+    expect(
+      resolveBubbleBounds(workArea, { compact: false, snapshotVisible: true, cameraVisible: true }),
+    ).toEqual({ x: 965, y: 427, width: BUBBLE_WIDTH, height: BUBBLE_HEIGHT });
+  });
+
   test("switches compact layout on and off mid-call without stealing focus or breaking hide/auto-hide", async () => {
     const { host, calls, getBounds } = fixture();
     const workArea = { x: 0, y: 25, width: 1440, height: 800 };

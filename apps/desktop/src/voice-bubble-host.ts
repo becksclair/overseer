@@ -14,6 +14,8 @@ export interface BubbleBounds {
 export interface BubbleLayout {
   compact: boolean;
   snapshotVisible: boolean;
+  /** The "Camera on" row is showing. */
+  cameraVisible?: boolean;
 }
 
 export interface BubbleWindow {
@@ -49,6 +51,8 @@ export const BUBBLE_MARGIN = 24;
 export const COMPACT_BUBBLE_WIDTH = 312;
 export const COMPACT_BUBBLE_HEIGHT = 48;
 export const COMPACT_BUBBLE_SNAPSHOT_HEIGHT = 84;
+/** Height of each extra row (snapshot or camera) under the compact bar. */
+export const COMPACT_BUBBLE_ROW_HEIGHT = COMPACT_BUBBLE_SNAPSHOT_HEIGHT - COMPACT_BUBBLE_HEIGHT;
 export const COMPACT_BUBBLE_MARGIN = 12;
 
 export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout): BubbleBounds {
@@ -61,9 +65,8 @@ export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout
     };
   }
   const width = Math.min(COMPACT_BUBBLE_WIDTH, Math.max(1, workArea.width));
-  const targetHeight = layout.snapshotVisible
-    ? COMPACT_BUBBLE_SNAPSHOT_HEIGHT
-    : COMPACT_BUBBLE_HEIGHT;
+  const rows = Number(layout.snapshotVisible) + Number(Boolean(layout.cameraVisible));
+  const targetHeight = COMPACT_BUBBLE_HEIGHT + rows * COMPACT_BUBBLE_ROW_HEIGHT;
   const height = Math.min(targetHeight, Math.max(1, workArea.height));
   return {
     x: Math.max(workArea.x, workArea.x + workArea.width - width - COMPACT_BUBBLE_MARGIN),
@@ -98,6 +101,7 @@ export function createVoiceBubbleHost(
   let regionsReady = false;
   let compact = false;
   let snapshotVisible = false;
+  let cameraVisible = false;
   let lastWorkArea: BubbleBounds | undefined;
   let appliedBounds: BubbleBounds | undefined;
   let regionOperation: Promise<void> = Promise.resolve();
@@ -112,7 +116,7 @@ export function createVoiceBubbleHost(
   }
 
   function applyBounds(workArea: BubbleBounds) {
-    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible });
+    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible, cameraVisible });
     if (sameBounds(appliedBounds, nextBounds)) return;
     appliedBounds = nextBounds;
     window.setBounds(nextBounds);
@@ -193,6 +197,7 @@ export function createVoiceBubbleHost(
   function setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds) {
     if (next.compact !== undefined) compact = next.compact;
     if (next.snapshotVisible !== undefined) snapshotVisible = next.snapshotVisible;
+    if (next.cameraVisible !== undefined) cameraVisible = next.cameraVisible;
     if (workArea) lastWorkArea = { ...workArea };
     if (!bubbleActive || window.isDestroyed() || !lastWorkArea) return;
     applyBounds(lastWorkArea);
@@ -241,6 +246,6 @@ export function createVoiceBubbleHost(
     dispose,
     active: () => bubbleActive,
     visible: () => bubbleVisible,
-    layout: () => ({ compact, snapshotVisible }),
+    layout: () => ({ compact, snapshotVisible, cameraVisible }),
   };
 }

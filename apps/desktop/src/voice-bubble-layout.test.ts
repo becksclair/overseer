@@ -12,6 +12,8 @@ describe("compact macOS Computer Use voice bubble presentation", () => {
     expect(html).toContain('id="bubble-end"');
     expect(html).toContain('id="bubble-snapshot-pill"');
     expect(html).toContain('id="bubble-snapshot-clear"');
+    expect(html).toContain('id="bubble-camera-pill"');
+    expect(html).toContain('id="bubble-camera-stop"');
     expect(html).toContain('id="orb-host"');
     expect(html).toContain('id="bubble-text"');
 
@@ -19,7 +21,7 @@ describe("compact macOS Computer Use voice bubble presentation", () => {
     expect(appSource).toContain('presentation.compact ? "compact" : "default"');
     expect(appSource).toContain("document.documentElement.dataset.layout = nextLayout");
     expect(appSource).toContain(
-      "if (needsRegions || visibilityChanged || layoutChanged) scheduleRegions()",
+      "if (needsRegions || visibilityChanged || cameraChanged || layoutChanged) scheduleRegions()",
     );
 
     // Compact CSS fits 100% of compact window bounds with compact orb, theme tokens, and accessible focus.

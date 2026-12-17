@@ -12,6 +12,7 @@ type BubblePresentation = {
   text: string;
   audio: { low: number; mid: number; high: number; overall: number };
   snapshot?: BubbleSnapshotState;
+  camera?: { active: boolean };
 };
 
 interface Window {
@@ -20,6 +21,7 @@ interface Window {
     end(): Promise<BubbleAvailability>;
     snap(): Promise<BubbleAvailability>;
     clearSnapshot(): Promise<BubbleAvailability>;
+    stopCamera(): Promise<BubbleAvailability>;
     regions(
       rectangles: unknown,
     ): Promise<BubbleAvailability & { status?: string; generation?: number; rectCount?: number }>;

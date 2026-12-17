@@ -27,6 +27,8 @@ export interface BubbleSnapshotState {
 
 export interface VoiceBubbleController {
   setSnapshotState(state: BubbleSnapshotState): void;
+  /** Shows or hides the "Camera on" row, so a hidden main window never hides a live camera. */
+  setCameraActive(active: boolean): void;
   setCompact(compact: boolean): void;
 }
 
@@ -42,6 +44,7 @@ export function installVoiceBubble(options: {
   onSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onRegionSnapshotCapture?: () => Promise<{ available: boolean; reason?: string }>;
   onSnapshotClear?: () => Promise<{ available: boolean; reason?: string }>;
+  onCameraStop?: () => Promise<void>;
   onBubbleExit?: () => void;
   onOwnerDestroyed(): void;
   onOwnerRendererGone(): void;
@@ -124,6 +127,7 @@ export function installVoiceBubble(options: {
     audio: { low: 0, mid: 0, high: 0, overall: 0 },
   };
   let snapshotState: BubbleSnapshotState = { active: false };
+  let cameraActive = false;
   let compactMode = false;
 
   const currentWorkArea = () =>
@@ -139,6 +143,7 @@ export function installVoiceBubble(options: {
         visible: host.visible(),
         compact: compactMode,
         snapshot: snapshotState,
+        camera: { active: cameraActive },
       });
   };
   const ownsDesktop = (event: IpcMainInvokeEvent) =>
@@ -281,6 +286,12 @@ export function installVoiceBubble(options: {
       return { available: false, reason: "snapshot capture is unavailable" };
     return await options.onSnapshotCapture();
   });
+  ipcMain.handle("voice-bubble-camera-stop", async (event) => {
+    if (!ownsBubble(event) || !options.onCameraStop)
+      return { available: false, reason: "camera stop is unavailable" };
+    await options.onCameraStop();
+    return { available: true };
+  });
   ipcMain.handle("voice-bubble-clear-snapshot", async (event) => {
     if (!ownsBubble(event) || !options.onSnapshotClear)
       return { available: false, reason: "snapshot clear is unavailable" };
@@ -328,6 +339,11 @@ export function installVoiceBubble(options: {
     setSnapshotState(state: BubbleSnapshotState) {
       snapshotState = state;
       host.setLayout({ snapshotVisible: isSnapshotVisible(state) }, currentWorkArea());
+      sendPresentation();
+    },
+    setCameraActive(active: boolean) {
+      cameraActive = active;
+      host.setLayout({ cameraVisible: active }, currentWorkArea());
       sendPresentation();
     },
     setCompact(compact: boolean) {
