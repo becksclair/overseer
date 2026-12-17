@@ -26,7 +26,6 @@ android {
         versionCode 1
         versionName "1.0"
         def arcoreApiKey = providers.environmentVariable('OVERSEER_ARCORE_API_KEY')
-            .orElse(providers.environmentVariable('OVERSEER_GOOGLE_PLACES_API_KEY'))
             .orElse('')
             .get()
             .trim()

@@ -14,11 +14,17 @@ public final class GeospatialPoseMath {
     static final double MAX_ACCEPTABLE_YAW_ACCURACY_DEG = 15.0;
     static final long MAX_VPS_LOCK_AGE_MS = 60_000L;
     static final double MAX_VPS_DRIFT_METERS = 25.0;
+    static final long MIN_SUCCESS_REBURST_COOLDOWN_MS = 12_000L;
     static final long FAILURE_COOLDOWN_MS = 30_000L;
     static final double MAX_OUTDOOR_GPS_ACCURACY_M = 100.0;
+    static final long MAX_OUTDOOR_GPS_AGE_MS = 30_000L;
 
     private GeospatialPoseMath() {}
 
+    /**
+     * Captured ARCore VPS lock alongside the live IMU heading and GPS baseline observed at lock
+     * time so urban-canyon GPS multipath offsets do not prematurely expire the VPS lock.
+     */
     public record VpsLock(
             double latitude,
             double longitude,
@@ -27,6 +33,8 @@ public final class GeospatialPoseMath {
             double headingDeg,
             double headingAccuracyDeg,
             Double imuHeadingAtLockDeg,
+            Double gpsLatAtLock,
+            Double gpsLonAtLock,
             long lockedAtMs) {}
 
     public record FusedPose(double headingDeg, CameraPoseMath.LocationFix location) {}
@@ -123,6 +131,21 @@ public final class GeospatialPoseMath {
     }
 
     /**
+     * Measures user displacement from the lock's GPS baseline (falling back to the VPS coordinates
+     * when no GPS baseline was recorded) so static urban-canyon GPS multipath does not trigger
+     * false drift.
+     */
+    static double driftFromLockMeters(VpsLock lock, double liveGpsLat, double liveGpsLon) {
+        double refLat = (lock.gpsLatAtLock() != null && Double.isFinite(lock.gpsLatAtLock()))
+                ? lock.gpsLatAtLock()
+                : lock.latitude();
+        double refLon = (lock.gpsLonAtLock() != null && Double.isFinite(lock.gpsLonAtLock()))
+                ? lock.gpsLonAtLock()
+                : lock.longitude();
+        return distanceMeters(refLat, refLon, liveGpsLat, liveGpsLon);
+    }
+
+    /**
      * Fuses a cached VPS lock with live IMU heading so subsequent CameraX frames retain
      * VPS-calibrated heading and sub-meter position without continuous ARCore SLAM drain.
      * Returns {@code null} when the lock has expired or the user moved beyond {@link #MAX_VPS_DRIFT_METERS}.
@@ -138,7 +161,7 @@ public final class GeospatialPoseMath {
         if (ageMs < 0L || ageMs > MAX_VPS_LOCK_AGE_MS) return null;
         if (liveGpsLat != null && liveGpsLon != null
                 && Double.isFinite(liveGpsLat) && Double.isFinite(liveGpsLon)) {
-            double movedM = distanceMeters(lock.latitude(), lock.longitude(), liveGpsLat, liveGpsLon);
+            double movedM = driftFromLockMeters(lock, liveGpsLat, liveGpsLon);
             if (movedM > MAX_VPS_DRIFT_METERS) return null;
         }
 
@@ -178,6 +201,7 @@ public final class GeospatialPoseMath {
                 Double gpsLat,
                 Double gpsLon,
                 Double gpsAccuracyM,
+                Long gpsAgeMs,
                 long nowMs) {
             if (!"environment".equals(facing)
                     || !arCoreConfigured
@@ -189,18 +213,24 @@ public final class GeospatialPoseMath {
             if (lastFailureAtMs != Long.MIN_VALUE && nowMs - lastFailureAtMs < FAILURE_COOLDOWN_MS) {
                 return false;
             }
-            // Require a reasonably outdoor GPS fix before pausing CameraX for a VPS burst.
+            // Require a fresh, reasonably accurate outdoor GPS fix before pausing CameraX.
             if (gpsLat == null || gpsLon == null || !Double.isFinite(gpsLat) || !Double.isFinite(gpsLon)) {
                 return false;
             }
-            if (gpsAccuracyM != null
-                    && (!Double.isFinite(gpsAccuracyM) || gpsAccuracyM > MAX_OUTDOOR_GPS_ACCURACY_M)) {
+            if (gpsAccuracyM == null
+                    || !Double.isFinite(gpsAccuracyM)
+                    || gpsAccuracyM < 0.0
+                    || gpsAccuracyM > MAX_OUTDOOR_GPS_ACCURACY_M) {
+                return false;
+            }
+            if (gpsAgeMs == null || gpsAgeMs < 0L || gpsAgeMs > MAX_OUTDOOR_GPS_AGE_MS) {
                 return false;
             }
             if (activeLock == null) return true;
             long ageMs = nowMs - activeLock.lockedAtMs();
+            if (ageMs < MIN_SUCCESS_REBURST_COOLDOWN_MS) return false;
             if (ageMs >= MAX_VPS_LOCK_AGE_MS) return true;
-            double movedM = distanceMeters(activeLock.latitude(), activeLock.longitude(), gpsLat, gpsLon);
+            double movedM = driftFromLockMeters(activeLock, gpsLat, gpsLon);
             return movedM >= MAX_VPS_DRIFT_METERS;
         }
 

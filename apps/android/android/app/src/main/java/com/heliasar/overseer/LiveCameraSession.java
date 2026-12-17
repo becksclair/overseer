@@ -236,9 +236,11 @@ final class LiveCameraSession {
         synchronized (frameFilter) {
             frameFilter.reset();
         }
+        // If CameraX is currently paused for an active ARCore burst, let the burst's onComplete
+        // rebind once session.close() releases the Camera2 hardware instead of racing it.
+        if (cameraPausedForBurst) return;
         if (cameraProvider != null) {
             try {
-                cameraPausedForBurst = false;
                 bindUseCases();
             } catch (Exception error) {
                 callbacks.onError("Unable to switch camera: " + error.getMessage());
@@ -498,6 +500,14 @@ final class LiveCameraSession {
         Double gpsLat = loc != null ? loc.getLatitude() : null;
         Double gpsLon = loc != null ? loc.getLongitude() : null;
         Double gpsAcc = (loc != null && loc.hasAccuracy()) ? (double) loc.getAccuracy() : null;
+        Long gpsAgeMs = loc != null
+            ? Math.max(
+                0L,
+                TimeUnit.NANOSECONDS.toMillis(
+                    SystemClock.elapsedRealtimeNanos() - loc.getElapsedRealtimeNanos()
+                )
+            )
+            : null;
         if (!geospatialPolicy.shouldStartBurst(
                 boundFacing,
                 BuildConfig.OVERSEER_ARCORE_CONFIGURED,
@@ -505,6 +515,7 @@ final class LiveCameraSession {
                 gpsLat,
                 gpsLon,
                 gpsAcc,
+                gpsAgeMs,
                 nowMs)) {
             return;
         }
@@ -512,7 +523,29 @@ final class LiveCameraSession {
 
         final double burstLat = gpsLat;
         final double burstLon = gpsLon;
-        activity.runOnUiThread(() -> startGeospatialBurstOnMain(burstLat, burstLon));
+        activity.runOnUiThread(() -> checkAvailabilityAndStartBurstOnMain(burstLat, burstLon));
+    }
+
+    private void checkAvailabilityAndStartBurstOnMain(double gpsLat, double gpsLon) {
+        if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
+            geospatialPolicy.recordBurstCancelled();
+            return;
+        }
+        // Resolve ARCore availability BEFORE unbinding CameraX so unsupported devices or
+        // transient UNKNOWN_CHECKING states never freeze the live camera preview.
+        GeospatialBurstLocalizer.checkAvailabilityAsync(activity, (supportedInstalled, permanentFailure) ->
+            activity.runOnUiThread(() -> {
+                if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
+                    geospatialPolicy.recordBurstCancelled();
+                    return;
+                }
+                if (!supportedInstalled) {
+                    geospatialPolicy.recordBurstFailed(permanentFailure, SystemClock.elapsedRealtime());
+                    return;
+                }
+                startGeospatialBurstOnMain(gpsLat, gpsLon);
+            })
+        );
     }
 
     private void startGeospatialBurstOnMain(double gpsLat, double gpsLon) {
@@ -520,7 +553,6 @@ final class LiveCameraSession {
             geospatialPolicy.recordBurstCancelled();
             return;
         }
-        Double imuHeading = currentImuHeading("environment");
         bindGeneration++;
         cameraPausedForBurst = true;
         try {
@@ -532,15 +564,18 @@ final class LiveCameraSession {
         localizer.runBurstAsync(
             gpsLat,
             gpsLon,
-            imuHeading,
+            displayRotation,
+            () -> currentImuHeading("environment"),
             GeospatialBurstLocalizer.MAX_BURST_DURATION_MS,
             outcome -> activity.runOnUiThread(() -> {
-                if (activeBurst == localizer) {
+                boolean wasCurrent = (activeBurst == localizer);
+                if (wasCurrent) {
                     activeBurst = null;
                 }
-                if (outcome.lock() != null && !closed.get() && "environment".equals(facing)) {
+                if (wasCurrent && !outcome.cancelled() && outcome.lock() != null
+                        && !closed.get() && "environment".equals(facing)) {
                     geospatialPolicy.recordBurstSucceeded(outcome.lock());
-                } else if (outcome.cancelled()) {
+                } else if (!wasCurrent || outcome.cancelled()) {
                     geospatialPolicy.recordBurstCancelled();
                 } else {
                     geospatialPolicy.recordBurstFailed(
