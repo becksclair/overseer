@@ -61,8 +61,13 @@ window.overseerBubble.onPresentation((presentation) => {
   document.documentElement.dataset.layout = nextLayout;
   text.textContent =
     presentation.activity === "standby" ? "Standby" : presentation.text || "Listening…";
+  const showAnalysis = Boolean(presentation.analysisMode);
   orb.setAudioBands(presentation.audio);
-  orb.setState({ phase: active ? "active" : "inactive", activity: presentation.activity });
+  orb.setState({
+    phase: active ? "active" : "inactive",
+    activity: presentation.activity,
+    analysisMode: showAnalysis,
+  });
   const snap = presentation.snapshot;
   const showSnap = Boolean(snap && (snap.active || snap.message));
   const visibilityChanged = snapshotPill.hidden === showSnap;
@@ -76,7 +81,6 @@ window.overseerBubble.onPresentation((presentation) => {
   const showCamera = Boolean(presentation.camera?.active);
   const cameraChanged = cameraPill.hidden === showCamera;
   cameraPill.hidden = !showCamera;
-  const showAnalysis = Boolean(presentation.analysisMode);
   const analysisChanged = analysisPill.hidden === showAnalysis;
   analysisPill.hidden = !showAnalysis;
   if (showAnalysis) document.documentElement.dataset.analysisMode = "true";

@@ -12,6 +12,11 @@
   filter: saturate(0.5);
 }
 
+.voice-orb[data-analysis-mode="true"] {
+  opacity: 0.82;
+  filter: saturate(0.76) contrast(0.95);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .voice-orb {
     transition:

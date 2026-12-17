@@ -71,21 +71,24 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   await page.keyboard.press("Meta+Shift+KeyA");
   await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
   assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), "true");
+  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
   assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
 
-  // Capture unmistakable badge in both light and dark themes.
+  // Capture unmistakable badge and dulled diagnostic green orb in both light and dark themes.
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
-    await delay(150);
+    await delay(220);
     const box = await page.locator("#analysis-mode-banner").boundingBox();
     assert(box && box.width > 120 && box.height >= 28, `Badge layout broken in ${theme}`);
     await page.screenshot({ path: `test-results/analysis-mode-${theme}.png` });
   }
 
-  // Exit via inline Exit button -> clears badge and root attribute.
+  // Exit via inline Exit button -> clears badge, root attribute, and restores normal orb.
   await page.locator("#analysis-mode-exit").click();
   await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
   assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), undefined);
+  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 0);
+  await delay(250);
   await page.screenshot({ path: "test-results/analysis-mode-exited.png" });
 
   // Re-enter via header toggle and exit via Exit & forget.

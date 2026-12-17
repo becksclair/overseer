@@ -209,14 +209,14 @@ uniform vec2 u_orbAnim;   // x = overallSoundScale, y = microAmp
 uniform vec3 u_mainColor;
 uniform vec3 u_lowColor;
 uniform vec3 u_midColor;
+uniform vec3 u_highColor;
 
 const highp float INV_NOISE_SIZE = 1.0 / 128.0;
 const highp float INV_FBM_PERIOD = 1.0 / 16.0;
 const highp vec2 SLICE_SHIFT = vec2(37.0, 17.0);
-const highp mat2 FBM_ROT = mat2(0.87758256, 0.47942554, -0.47942554, 0.87758256);
 // mat2(cos(-0.16), -sin(-0.16), sin(-0.16), cos(-0.16))
 const highp mat2 GRADIENT_ROT = mat2(0.98722728, 0.15931821, -0.15931821, 0.98722728);
-const vec3 HIGH_COLOR = vec3(1.0, 0.975, 0.992);
+const highp mat2 FBM_ROT = mat2(0.87758256, 0.47942554, -0.47942554, 0.87758256);
 
 // highp + 0.0001 (> fp16 min normal 6.1e-5) prevents FTZ flushing to pow(0.0, y) on mobile GPUs.
 highp float safePow(highp float base, highp float exponent) {
@@ -367,7 +367,7 @@ void main() {
 
   vec3 color = blendLinearBurn(u_mainColor, u_lowColor, 1.0 - sn2);
   color = blendLinearBurn(color, mix(u_mainColor, u_midColor, 1.0 - sn2Bis), sn2);
-  color = mix(color, mix(u_mainColor, HIGH_COLOR, 1.0 - sn2Third), sn2 * sn2Bis);
+  color = mix(color, mix(u_mainColor, u_highColor, 1.0 - sn2Third), sn2 * sn2Bis);
 
   // Subtle painterly grain (1 fetch from seamless period-16 Channel A replaces a 5-octave fbm).
   float fineColorNoise =
@@ -378,7 +378,7 @@ void main() {
     ).a;
   color = mix(
     color,
-    HIGH_COLOR,
+    u_highColor,
     smoothstep(0.58, 0.9, fineColorNoise) * (0.035 + audioEnergy * 0.025)
   );
   color = mix(

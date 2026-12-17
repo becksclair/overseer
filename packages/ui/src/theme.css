@@ -71,6 +71,8 @@
   --t3-chevron: rgba(172, 22, 104, 0.42);
   --t3-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --t3-audio-accent: oklch(0.47 0.115 237);
+  /* Diagnostic clinical green for Kate's Westworld Analysis Mode badge and orb. */
+  --t3-analysis-accent: #1f7a5c;
   /* A device is capturing: the camera indicator. */
   --t3-live: #b91c1c;
   --t3-user-quote-bg: rgb(0 0 0 / 10%);
@@ -124,6 +126,7 @@
     --t3-drawer-shadow: rgba(0, 0, 0, 0.32);
     --t3-chevron: rgba(231, 208, 221, 0.42);
     --t3-audio-accent: oklch(0.74 0.125 237);
+    --t3-analysis-accent: #42b88b;
     --t3-live: #ff8a8a;
     --t3-user-quote-bg: rgb(0 0 0 / 35%);
   }

@@ -22,6 +22,7 @@ export interface VoiceOrbState {
   activity: VoiceOrbActivity;
   audioLevel?: number;
   reduceMotion?: boolean;
+  analysisMode?: boolean;
   previewTimeMs?: number;
 }
 
@@ -340,6 +341,7 @@ interface OrbUniforms {
   mainColor: WebGLUniformLocation | null;
   lowColor: WebGLUniformLocation | null;
   midColor: WebGLUniformLocation | null;
+  highColor: WebGLUniformLocation | null;
 }
 
 interface WebGlPipeline {
@@ -377,6 +379,7 @@ export class VoiceOrb {
     activity: "idle",
     audioLevel: 0,
     reduceMotion: false,
+    analysisMode: false,
   };
   private audio = new Float32Array(4);
   private bands = new Float32Array(4);
@@ -450,16 +453,20 @@ export class VoiceOrb {
   }
 
   setState(next: VoiceOrbState) {
+    const analysisMode = next.analysisMode === true;
     this.state = {
       phase: next.phase,
       activity: next.activity,
       audioLevel: next.audioLevel ?? 0,
       reduceMotion:
         next.reduceMotion ?? window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      analysisMode,
       ...(next.previewTimeMs === undefined ? {} : { previewTimeMs: next.previewTimeMs }),
     };
     this.element.dataset.phase = next.phase;
     this.element.dataset.activity = next.activity;
+    if (analysisMode) this.element.dataset.analysisMode = "true";
+    else delete this.element.dataset.analysisMode;
     if (!this.hasState) {
       const target = resolveVoiceOrbState(next.phase, next.activity);
       this.listen = target.listen;
@@ -641,16 +648,20 @@ export class VoiceOrb {
     const invAspect = height / width;
     const minDim = Math.min(width, height);
 
+    const analysisMode = this.state.analysisMode;
     const { radiusNorm, driftX, driftY, breath, outputEnergy, stateAmount } = this.geometry;
     const sound = Math.max(this.audio[0]!, this.audio[1]!, this.audio[2]!, this.audio[3]!);
-    const audioEnergy = smoothstep(0.08, 0.72, Math.max(sound, this.mic));
+    const rawAudioEnergy = smoothstep(0.08, 0.72, Math.max(sound, this.mic));
+    const audioEnergy = analysisMode ? rawAudioEnergy * 0.25 : rawAudioEnergy;
     const thinking = this.think;
     const outerLimit = Math.min(0.495, 0.495 * aspect);
     const edgeWidth = Math.max(1.25 / minDim, 0.001);
-    const softRimWidth = Math.max(edgeWidth * 2.5, 0.014);
-    const coreOpacity = smoothstep(0, 0.18, stateAmount + 0.3);
-    const overallSoundScale = 1 + audioEnergy * 0.22;
-    const microAmp = 0.0052 + audioEnergy * 0.0024;
+    const softRimWidth = analysisMode
+      ? Math.max(edgeWidth * 1.8, 0.006)
+      : Math.max(edgeWidth * 2.5, 0.014);
+    const coreOpacity = smoothstep(0, 0.18, stateAmount + 0.3) * (analysisMode ? 0.88 : 1);
+    const overallSoundScale = analysisMode ? 1 + audioEnergy * 0.05 : 1 + audioEnergy * 0.22;
+    const microAmp = analysisMode ? 0.0018 : 0.0052 + audioEnergy * 0.0024;
 
     const energy = Math.min(
       1,
@@ -669,42 +680,54 @@ export class VoiceOrb {
     const coronaMidG = lerp(0.52, 0.54, thinkMid);
     const coronaMidB = lerp(0.79, 0.95, thinkMid);
 
-    const mainR = 1.0;
-    const mainG = lerp(0.945, 0.975, this.mic);
-    const mainB = lerp(0.98, 0.992, this.mic);
-    const lowR = lerp(0.76, 0.56, thinkDeep);
-    const lowG = lerp(0.14, 0.19, thinkDeep);
-    const lowB = lerp(0.48, 0.66, thinkDeep);
-    const midR = lerp(0.97, 1.0, this.mic);
-    const midG = lerp(0.54, 0.84, this.mic);
-    const midB = lerp(0.78, 0.94, this.mic);
+    // Analysis Mode: dulled, clinical Westworld diagnostic green matching `--t3-analysis-accent`.
+    const micCalm = this.mic * 0.25;
+    const mainR = analysisMode ? lerp(0.46, 0.5, micCalm) : 1.0;
+    const mainG = analysisMode ? lerp(0.66, 0.7, micCalm) : lerp(0.945, 0.975, this.mic);
+    const mainB = analysisMode ? lerp(0.58, 0.62, micCalm) : lerp(0.98, 0.992, this.mic);
+    const lowR = analysisMode ? 0.1 : lerp(0.76, 0.56, thinkDeep);
+    const lowG = analysisMode ? 0.29 : lerp(0.14, 0.19, thinkDeep);
+    const lowB = analysisMode ? 0.22 : lerp(0.48, 0.66, thinkDeep);
+    const midR = analysisMode ? lerp(0.18, 0.22, micCalm) : lerp(0.97, 1.0, this.mic);
+    const midG = analysisMode ? lerp(0.48, 0.53, micCalm) : lerp(0.54, 0.84, this.mic);
+    const midB = analysisMode ? lerp(0.37, 0.42, micCalm) : lerp(0.78, 0.94, this.mic);
+    const highR = analysisMode ? 0.56 : 1.0;
+    const highG = analysisMode ? 0.73 : 0.975;
+    const highB = analysisMode ? 0.66 : 0.992;
 
     const invTwoRadius = 0.5 / Math.max(radiusNorm, 0.0001);
 
-    // --- Pass 1: Low-res solar corona + subtle rim shadow into 128x128 premultiplied FBO ---
-    gl.bindFramebuffer(gl.FRAMEBUFFER, pipe.coronaFbo);
-    gl.viewport(0, 0, CORONA_FBO_SIZE, CORONA_FBO_SIZE);
-    gl.disable(gl.BLEND);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (analysisMode) {
+      // Disable exterior smoke / solar flare corona completely in Analysis Mode.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, width, height);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    } else {
+      // --- Pass 1: Low-res solar corona + subtle rim shadow into 128x128 premultiplied FBO ---
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pipe.coronaFbo);
+      gl.viewport(0, 0, CORONA_FBO_SIZE, CORONA_FBO_SIZE);
+      gl.disable(gl.BLEND);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.useProgram(pipe.coronaProgram);
-    gl.bindTexture(gl.TEXTURE_2D, pipe.noiseTexture);
-    gl.uniform4f(pipe.coronaUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
-    gl.uniform4f(pipe.coronaUniforms.coronaGeom, radiusNorm, softRimWidth, outerLimit, breath);
-    gl.uniform4f(pipe.coronaUniforms.coronaParams, energy, driftT, slowDriftX, slowDriftY);
-    gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
-    gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
-    gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
+      gl.useProgram(pipe.coronaProgram);
+      gl.bindTexture(gl.TEXTURE_2D, pipe.noiseTexture);
+      gl.uniform4f(pipe.coronaUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
+      gl.uniform4f(pipe.coronaUniforms.coronaGeom, radiusNorm, softRimWidth, outerLimit, breath);
+      gl.uniform4f(pipe.coronaUniforms.coronaParams, energy, driftT, slowDriftX, slowDriftY);
+      gl.uniform3f(pipe.coronaUniforms.coronaDeep, coronaDeepR, coronaDeepG, coronaDeepB);
+      gl.uniform3f(pipe.coronaUniforms.coronaMid, coronaMidR, coronaMidG, coronaMidB);
+      gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
 
-    // --- Pass 2a: Blit corona FBO onto main canvas with hardware GL_LINEAR upsampling ---
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, width, height);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+      // --- Pass 2a: Blit corona FBO onto main canvas with hardware GL_LINEAR upsampling ---
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, width, height);
+      gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.useProgram(pipe.blitProgram);
-    gl.bindTexture(gl.TEXTURE_2D, pipe.coronaTexture);
-    gl.uniform4f(pipe.blitUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
-    gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
+      gl.useProgram(pipe.blitProgram);
+      gl.bindTexture(gl.TEXTURE_2D, pipe.coronaTexture);
+      gl.uniform4f(pipe.blitUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
+      gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
+    }
 
     // --- Pass 2b: Tight 24-gon orb core composited over corona via premultiplied SRC-OVER ---
     gl.enable(gl.BLEND);
@@ -721,6 +744,7 @@ export class VoiceOrb {
     gl.uniform3f(pipe.orbUniforms.mainColor, mainR, mainG, mainB);
     gl.uniform3f(pipe.orbUniforms.lowColor, lowR, lowG, lowB);
     gl.uniform3f(pipe.orbUniforms.midColor, midR, midG, midB);
+    gl.uniform3f(pipe.orbUniforms.highColor, highR, highG, highB);
     gl.drawArrays(gl.TRIANGLES, CORONA_VERTEX_COUNT, ORB_VERTEX_COUNT);
   }
 
@@ -812,18 +836,21 @@ export class VoiceOrb {
     const maxDrawableRadius =
       Math.min(0.36, Math.min(0.5, (0.5 * width) / height) - 0.16) / ORB_CANVAS_BLEED;
     const baseRadius = maxDrawableRadius * (0.88 + (0.94 - 0.88) * this.think);
-    const outputEnergy = smoothstep(0.04, 0.46, this.output);
+    const analysisMode = this.state.analysisMode;
+    const outputEnergy = smoothstep(0.04, 0.46, this.output) * (analysisMode ? 0.2 : 1);
     const breath = Math.sin(time * Math.PI * 0.34) * 0.5 + 0.5;
-    const restingBreath =
-      (1 - this.think) * (1 - outputEnergy) * breath * maxDrawableRadius * 0.028;
+    const restingBreath = analysisMode
+      ? 0
+      : (1 - this.think) * (1 - outputEnergy) * breath * maxDrawableRadius * 0.028;
     const radiusNorm = Math.min(
       maxDrawableRadius,
       baseRadius * (0.82 + (1 - 0.82) * entry) +
         outputEnergy * maxDrawableRadius * 0.12 +
         restingBreath,
     );
-    const driftX = (Math.sin(time * 0.43) * 0.0028) / ORB_CANVAS_BLEED;
-    const driftY = (Math.sin(time * 0.36 + 1.7) * 0.0035) / ORB_CANVAS_BLEED;
+    const driftScale = analysisMode ? 0 : 1;
+    const driftX = ((Math.sin(time * 0.43) * 0.0028) / ORB_CANVAS_BLEED) * driftScale;
+    const driftY = ((Math.sin(time * 0.36 + 1.7) * 0.0035) / ORB_CANVAS_BLEED) * driftScale;
     this.geometry.x = width * (0.5 + driftX);
     this.geometry.y = height * (0.5 - driftY);
     this.geometry.radius = radiusNorm * resolution;
@@ -842,6 +869,7 @@ export class VoiceOrb {
     const pixelRatio = Math.min(devicePixelRatio || 1, this.maxPixelRatio);
 
     context.clearRect(0, 0, width, height);
+    if (this.state.analysisMode) return;
     context.save();
     context.fillStyle = ORB_BORDER_COLOR;
     context.shadowColor = ORB_SHADOW_COLOR;
@@ -979,6 +1007,7 @@ export class VoiceOrb {
       mainColor: gl.getUniformLocation(orbProgram, "u_mainColor"),
       lowColor: gl.getUniformLocation(orbProgram, "u_lowColor"),
       midColor: gl.getUniformLocation(orbProgram, "u_midColor"),
+      highColor: gl.getUniformLocation(orbProgram, "u_highColor"),
     };
     gl.useProgram(orbProgram);
     gl.uniform1i(orbUniforms.noiseTex, 0);
@@ -1020,9 +1049,15 @@ export class VoiceOrb {
       x + radius * 0.55,
       y + radius,
     );
-    gradient.addColorStop(0, "rgba(155, 29, 114, 1)");
-    gradient.addColorStop(0.48, "rgba(244, 114, 182, 0.98)");
-    gradient.addColorStop(1, "rgba(255, 244, 250, 0.98)");
+    if (this.state.analysisMode) {
+      gradient.addColorStop(0, "rgba(26, 74, 56, 0.92)");
+      gradient.addColorStop(0.52, "rgba(52, 126, 98, 0.9)");
+      gradient.addColorStop(1, "rgba(138, 182, 164, 0.88)");
+    } else {
+      gradient.addColorStop(0, "rgba(155, 29, 114, 1)");
+      gradient.addColorStop(0.48, "rgba(244, 114, 182, 0.98)");
+      gradient.addColorStop(1, "rgba(255, 244, 250, 0.98)");
+    }
     context.fillStyle = gradient;
     context.beginPath();
     context.arc(x, y, radius, 0, Math.PI * 2);

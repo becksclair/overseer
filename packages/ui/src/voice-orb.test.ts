@@ -1018,4 +1018,67 @@ describe("VoiceOrb", () => {
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+float\s+u_time\b/);
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+vec4\s+u_cumulativeAudio\b/);
   });
+
+  test("analysisMode disables exterior corona passes, sets data-analysis-mode, and switches to dulled diagnostic green", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    const root = orb.element as unknown as FakeElement;
+
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: false });
+    webgl.calls.length = 0;
+    harness.flush(harness.now + 16);
+    const normalDraws = webgl.calls.filter(({ name }) => name === "drawArrays");
+    expect(normalDraws).toHaveLength(3); // corona FBO + corona blit + orb core
+    expect(root.dataset.analysisMode).toBeUndefined();
+
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: true });
+    expect(root.dataset.analysisMode).toBe("true");
+    webgl.calls.length = 0;
+    harness.flush(harness.now + 32);
+    const analysisDraws = webgl.calls.filter(({ name }) => name === "drawArrays");
+    expect(analysisDraws).toHaveLength(1); // orb core only — no corona smoke/flare pass
+    const mainColorCall = webgl.calls.find(
+      ({ name, values }) =>
+        name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+    );
+    const highColorCall = webgl.calls.find(
+      ({ name, values }) =>
+        name === "uniform3f" && (values[0] as { name?: string })?.name === "u_highColor",
+    );
+    expect(mainColorCall).toBeDefined();
+    expect(highColorCall).toBeDefined();
+    const mainColor = mainColorCall!.values.slice(1) as number[];
+    const highColor = highColorCall!.values.slice(1) as number[];
+    // Dulled diagnostic green: green channel clearly leads red and blue.
+    expect(mainColor[1]!).toBeGreaterThan(mainColor[0]!);
+    expect(mainColor[1]!).toBeGreaterThan(mainColor[2]!);
+    expect(highColor[1]!).toBeGreaterThan(highColor[0]!);
+
+    // Exiting analysis mode restores the corona passes and clears the attribute.
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: false });
+    expect(root.dataset.analysisMode).toBeUndefined();
+    webgl.calls.length = 0;
+    harness.flush(harness.now + 48);
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+  });
+
+  test("analysisMode suppresses exterior glow in 2D fallback mode", () => {
+    const harness = installDomHarness({ webgl: null });
+    const orb = new VoiceOrb();
+    const effectCanvas = harness.createdCanvases.find((c) => c.className.includes("effect"));
+    const mainCanvas = harness.createdCanvases.find((c) => c.className.includes("canvas"));
+    expect(effectCanvas).toBeDefined();
+    expect(mainCanvas).toBeDefined();
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: true });
+    effectCanvas!.context2d.calls.length = 0;
+    mainCanvas!.context2d.calls.length = 0;
+    harness.flush(harness.now + 16);
+
+    // Exterior effect canvas only clears and draws nothing when analysisMode is active.
+    expect(effectCanvas!.context2d.calls).toEqual(["clearRect"]);
+    // Core fallback still renders.
+    expect(mainCanvas!.context2d.calls).toContain("arc");
+    expect(mainCanvas!.context2d.calls).toContain("fill");
+  });
 });

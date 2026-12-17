@@ -299,6 +299,7 @@ const analysisMode = createAnalysisModeController(
         showError(new Error(result.reason));
         throw new Error(result.reason);
       }
+      syncDesktopOrb(true);
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
@@ -313,6 +314,7 @@ const analysisMode = createAnalysisModeController(
         showError(new Error(result.reason));
         throw new Error(result.reason);
       }
+      syncDesktopOrb(false);
       void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);
     },
   },
@@ -751,7 +753,7 @@ function scheduleDesktopOrbStandbyPause() {
   }, DESKTOP_ORB_STANDBY_PAUSE_MS);
 }
 
-function syncDesktopOrb() {
+function syncDesktopOrb(analysisOverride?: boolean) {
   const drawerOpen = chatDrawer.dataset.open === "true";
   const paused =
     document.hidden ||
@@ -762,6 +764,7 @@ function syncDesktopOrb() {
   orb.setState({
     phase: desktopOrbPhase,
     activity: running || desktopOrbPhase === "starting" ? activity : "idle",
+    analysisMode: analysisOverride ?? analysisMode.getState().active,
     ...(paused ? { reduceMotion: true } : {}),
   });
   if (paused) clearDesktopOrbIdleTimer();
@@ -1784,6 +1787,7 @@ function handleControlEvent(event: EventEnvelope) {
   switch (event.type) {
     case "VoiceAnalysisModeChanged":
       analysisMode.setActive(event.payload.active);
+      syncDesktopOrb(event.payload.active);
       void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
       break;
     case "UserTurnFinal":
@@ -2563,6 +2567,7 @@ async function stopSession() {
   bubbleRestoreFailure = undefined;
   running = false;
   analysisMode.setCallRunning(false);
+  syncDesktopOrb(false);
   void bubbleClient.setAnalysisMode(false).catch(() => {});
   // First, so the camera is released and its session ended before anything else is torn down.
   syncCamera();
