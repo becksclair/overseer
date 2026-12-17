@@ -140,15 +140,21 @@ export function assessLookRayQuality(
   const accuracyM = location.accuracyM;
   const headingAccuracyDeg = location.headingAccuracyDeg;
 
-  if (location.source === "vps" && (accuracyM ?? 0) <= 5 && (headingAccuracyDeg ?? 0) <= 10) {
+  if (
+    location.source === "vps" &&
+    accuracyM !== undefined &&
+    accuracyM <= 5 &&
+    headingAccuracyDeg !== undefined &&
+    headingAccuracyDeg <= 10
+  ) {
     return {
       quality: "high",
-      coneHalfWidthDeg: clamp(25 + (headingAccuracyDeg ?? 5), 20, 45),
+      coneHalfWidthDeg: clamp(25 + headingAccuracyDeg, 20, 45),
     };
   }
 
   if ((accuracyM ?? 0) > 35 || (headingAccuracyDeg ?? 0) > 25) {
-    const locationPenalty = Math.min(20, ((accuracyM ?? 0) - 25) * 0.3);
+    const locationPenalty = Math.min(20, Math.max(0, ((accuracyM ?? 0) - 25) * 0.3));
     const coneHalfWidthDeg = clamp(
       45 + (headingAccuracyDeg ?? 25) * 0.75 + locationPenalty,
       45,
@@ -259,9 +265,11 @@ export function formatLookRayContext(result: LookRayResult, pose?: FramePose): s
   }
 
   for (const candidate of result.candidates) {
+    const name = candidate.name.replace(/\s+/g, " ").trim();
+    if (!name) continue;
     const address = shortAddress(candidate.address);
     const suffix = address ? ` — ${address}` : "";
-    lines.push(`- ${candidate.name} (${candidate.bucket}, ~${candidate.distanceM} m)${suffix}`);
+    lines.push(`- ${name} (${candidate.bucket}, ~${candidate.distanceM} m)${suffix}`);
   }
 
   return lines.join("\n");
