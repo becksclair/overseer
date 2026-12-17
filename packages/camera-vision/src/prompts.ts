@@ -91,8 +91,10 @@ export function questionContext(
   question: string,
   askedAtMs: SceneMs,
   observations?: readonly Observation[],
+  forgot = false,
 ): string {
-  const log = observations ? `Visual log:\n${timeline(observations)}\n\n` : "";
+  const heading = forgot ? "Visual log (anything earlier has been forgotten)" : "Visual log";
+  const log = observations ? `${heading}:\n${timeline(observations)}\n\n` : "";
   return `${log}Time now: ${sceneTime(askedAtMs)}\nQuestion: ${question}`;
 }
 

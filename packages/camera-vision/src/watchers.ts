@@ -145,7 +145,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     const reply = await examiner.look({
       purpose: "examine",
       instructions: request.instructions,
-      context: questionContext(question.text, question.askedAtMs, observations),
+      context: questionContext(question.text, question.askedAtMs, observations, buffer.forgot),
       frames,
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       signal,

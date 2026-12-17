@@ -2806,7 +2806,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 prior.epoch !== epoch
               ) {
                 prior.androidScreen?.finish();
-                if (prior.epoch) options.desktopAccess?.close(init.sessionId, prior.epoch);
+                if (prior.epoch) {
+                  options.desktopAccess?.close(init.sessionId, prior.epoch);
+                  options.camera?.closeConnection(init.sessionId, prior.epoch);
+                }
                 phoneActions.disconnect(previous);
                 sendApprovalCards(previous);
               }

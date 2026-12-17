@@ -35,6 +35,7 @@ export class FrameBuffer {
   #observations: Observation[] = [];
   #bytes = 0;
   #thinned = 0;
+  #forgot = false;
 
   constructor(options: FrameBufferOptions = {}) {
     this.#denseMs = options.denseMs ?? DEFAULT_DENSE_MS;
@@ -86,6 +87,11 @@ export class FrameBuffer {
       .map((entry) => entry.frame);
   }
 
+  /** Whether entries have been dropped for being as old as the oldest frames kept. */
+  get forgot(): boolean {
+    return this.#forgot;
+  }
+
   observations(
     options: { knownAtMs?: SceneMs; fromMs?: SceneMs; toMs?: SceneMs } = {},
   ): readonly Observation[] {
@@ -110,6 +116,7 @@ export class FrameBuffer {
     this.#observations = [];
     this.#bytes = 0;
     this.#thinned = 0;
+    this.#forgot = false;
   }
 
   stats(): FrameBufferStats {
@@ -147,6 +154,11 @@ export class FrameBuffer {
       return entry.key ? age > this.#keyMs : age > this.#denseMs;
     });
     for (const entry of expired) this.#remove(entry);
+
+    // Without its frames an entry can no longer be checked, and every look reads the whole log.
+    const kept = this.#observations.filter(({ toMs }) => newest - toMs <= this.#keyMs);
+    if (kept.length < this.#observations.length) this.#forgot = true;
+    this.#observations = kept;
   }
 
   #thin(): void {

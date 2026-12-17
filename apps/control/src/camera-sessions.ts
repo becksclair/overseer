@@ -19,6 +19,9 @@ const DESCRIBE_TIMEOUT_MS = 4_000;
 /** Nearly every look is done by now. Past it, a second request usually beats a stalled first. */
 const SECOND_LOOK_AFTER_MS = 1_800;
 
+/** How long an early look may wait for its question. Later, the scene may have changed. */
+const EARLY_LOOK_KEPT_MS = 5_000;
+
 /** Frames arrive about four times a second, so a gap this long means the picture has frozen. */
 const FROZEN_AFTER_MS = 3_000;
 /** A camera that went quiet without a stop, such as a crashed window, ends here. */
@@ -71,7 +74,7 @@ interface Camera {
   notedId?: string;
   lost: Timer;
   /** A look begun before the question was over, by the words heard so far. */
-  early?: { question: string; answer: Promise<string>; abort: AbortController };
+  early?: { question: string; startedAt: number; answer: Promise<string>; abort: AbortController };
 }
 
 /** Camera images go straight to the model's host, whatever proxy the process has set. */
@@ -122,7 +125,7 @@ export function createCameraWatcher(
 
 /**
  * Asks again when the first request stalls or fails, and takes whichever answers first. Someone is
- * waiting in silence. `latencyMs` covers the whole wait.
+ * waiting in silence. `latencyMs` covers the whole wait, and `usage` only the request that answered.
  */
 export async function lookTwice(
   client: VisionClient,
@@ -252,7 +255,8 @@ export class CameraSessions {
 
     const { early } = camera;
     camera.early = undefined;
-    const reuse = early?.question === question;
+    const reuse =
+      early?.question === question && this.#now() - early.startedAt <= EARLY_LOOK_KEPT_MS;
     if (!reuse) early?.abort.abort();
     const text = await (reuse ? early.answer : this.#look(camera, question));
     if (this.#cameras.get(sessionId) !== camera)
@@ -269,8 +273,9 @@ export class CameraSessions {
     if (!camera || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return;
     camera.early?.abort.abort();
     const abort = new AbortController();
+    const startedAt = this.#now();
     const answer = this.#look(camera, question, abort.signal);
-    camera.early = { question, answer, abort };
+    camera.early = { question, startedAt, answer, abort };
     await answer;
   }
 

@@ -38,19 +38,22 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
   });
   closers.push(() => service.close());
 
-  const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
-    headers: { Authorization: "Bearer admin", "x-client-id": "desktop-main" },
-  } as never);
-  const ready = Promise.withResolvers<number>();
-  socket.addEventListener("message", ({ data }) => {
-    const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
-    if (message.type === "session") ready.resolve(message.connectionEpoch);
-  });
-  await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
-  socket.send(
-    JSON.stringify({ type: "start", sessionId: "call-1", provider: "openai", owner: "desktop" }),
-  );
-  const epoch = await ready.promise;
+  const connect = async (clientId: string, start: Record<string, unknown>) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { Authorization: "Bearer admin", "x-client-id": clientId },
+    } as never);
+    const ready = Promise.withResolvers<number>();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
+      if (message.type === "session") ready.resolve(message.connectionEpoch);
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    socket.send(
+      JSON.stringify({ ...start, sessionId: "call-1", provider: "openai", owner: "desktop" }),
+    );
+    return { socket, epoch: await ready.promise };
+  };
+  const { socket, epoch } = await connect("desktop-main", { type: "start" });
 
   const request = (
     method: "POST" | "DELETE",
@@ -80,7 +83,7 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
         headers: { Authorization: "Bearer admin" },
       })
     ).json();
-  return { uploads, stopped, disconnected, epoch, socket, request, available };
+  return { uploads, stopped, disconnected, epoch, socket, connect, request, available };
 }
 
 describe("camera route", () => {
@@ -146,5 +149,15 @@ describe("camera route", () => {
     socket.close();
     await Bun.sleep(50);
     expect(disconnected).toContain(epoch);
+  });
+
+  test("ends when another window takes the session over", async () => {
+    const { request, disconnected, epoch, connect } = await setup();
+    await request("POST");
+    const taken = await connect("desktop-other", { type: "resume", afterSequence: 0 });
+    expect(taken.epoch).not.toBe(epoch);
+    expect(disconnected).toEqual([epoch]);
+    expect((await request("POST")).status).toBe(403);
+    taken.socket.close();
   });
 });

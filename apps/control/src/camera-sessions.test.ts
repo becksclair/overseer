@@ -192,6 +192,17 @@ describe("live camera sessions", () => {
     cameras.closeAll();
   });
 
+  test("looks again when the same question comes back after the scene may have changed", async () => {
+    const { cameras, film, eyes, wait, frame } = setup();
+    await film(0, 1_000);
+    await cameras.glance("call-1", "What's this?");
+    wait(6_000);
+    frame(7_000);
+    await cameras.ask("call-1", "What's this?");
+    expect(eyes.requests.filter(({ purpose }) => purpose === "examine")).toHaveLength(2);
+    cameras.closeAll();
+  });
+
   test("looks again when more words followed the early look", async () => {
     const { cameras, film, eyes } = setup();
     await film(0, 1_000);
