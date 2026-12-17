@@ -25,6 +25,13 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        def arcoreApiKey = providers.environmentVariable('OVERSEER_ARCORE_API_KEY')
+            .orElse(providers.environmentVariable('OVERSEER_GOOGLE_PLACES_API_KEY'))
+            .orElse('')
+            .get()
+            .trim()
+        manifestPlaceholders = [arcoreApiKey: arcoreApiKey]
+        buildConfigField "boolean", "OVERSEER_ARCORE_CONFIGURED", arcoreApiKey.isEmpty() ? "false" : "true"
         buildConfigField "String", "OVERSEER_RELEASE_TAG", '"development"'
         buildConfigField "String", "OVERSEER_RELEASE_SOURCE_COMMIT", '""'
         buildConfigField "String", "OVERSEER_UPDATES_ORIGIN", '""'
@@ -99,6 +106,7 @@ dependencies {
     implementation "androidx.camera:camera-camera2:$androidxCameraVersion"
     implementation "androidx.camera:camera-lifecycle:$androidxCameraVersion"
     implementation "androidx.camera:camera-view:$androidxCameraVersion"
+    implementation "com.google.ar:core:$arCoreVersion"
     implementation project(':capacitor-android')
     implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
     implementation 'com.google.firebase:firebase-messaging:26.0.2'

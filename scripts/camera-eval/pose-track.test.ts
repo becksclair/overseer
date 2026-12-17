@@ -2,6 +2,12 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  SpatialTraceRing,
+  summarizeFramePose,
+  summarizeLookRayResult,
+} from "../../apps/control/src/analysis-spatial-trace.ts";
+import { formatLookRayContext, rankPlacesInLookRay } from "../../apps/control/src/look-ray.ts";
 import type { FrameCandidate, FramePose } from "../../packages/camera-vision/src/index.ts";
 import {
   attachPoseTrackToCandidates,
@@ -332,4 +338,123 @@ test("resolveWalkTracePaths resolves under walks and rejects unsafe names", () =
   expect(() => resolveWalkTracePaths("a\\b")).toThrow(/separator/u);
   expect(() => resolveWalkTracePaths("..")).toThrow(/traversal/u);
   expect(() => resolveWalkTracePaths(".")).toThrow(/traversal/u);
+});
+
+test("walking pose-track replay narrows look-ray cone on ARCore VPS lock and falls back cleanly to GPS", () => {
+  const origin = { latitude: 37.7749, longitude: -122.4194 };
+  const walkJsonl = [
+    JSON.stringify({
+      atMs: 0,
+      pose: {
+        facing: "environment",
+        headingDeg: 0,
+        pitchDeg: -2,
+        rollDeg: 0,
+        angularVelDegPerSec: 3,
+        location: {
+          latitude: origin.latitude,
+          longitude: origin.longitude,
+          accuracyM: 22,
+          headingAccuracyDeg: 25,
+          ageMs: 800,
+          source: "gps",
+        },
+      },
+    }),
+    JSON.stringify({
+      atMs: 3_000,
+      pose: {
+        facing: "environment",
+        headingDeg: 0,
+        pitchDeg: -2,
+        rollDeg: 0,
+        angularVelDegPerSec: 2,
+        location: {
+          latitude: origin.latitude,
+          longitude: origin.longitude,
+          accuracyM: 1.2,
+          altitudeM: 19.4,
+          headingAccuracyDeg: 4.5,
+          ageMs: 250,
+          source: "vps",
+        },
+      },
+    }),
+    JSON.stringify({
+      atMs: 65_000,
+      pose: {
+        facing: "environment",
+        headingDeg: 0,
+        pitchDeg: -1,
+        rollDeg: 0,
+        angularVelDegPerSec: 4,
+        location: {
+          latitude: origin.latitude,
+          longitude: origin.longitude,
+          accuracyM: 48,
+          headingAccuracyDeg: 28,
+          ageMs: 1_500,
+          source: "gps",
+        },
+      },
+    }),
+  ].join("\n");
+
+  const parsed = parsePoseTrackJsonl(walkJsonl);
+  const nearby = [
+    {
+      name: "Target Espresso",
+      address: "100 Main St",
+      latitude: origin.latitude + 0.00035,
+      longitude: origin.longitude,
+    },
+    {
+      name: "Adjacent Florist",
+      address: "104 Main St",
+      latitude: origin.latitude + 0.00029,
+      longitude: origin.longitude + 0.00026,
+    },
+  ];
+  const trace = new SpatialTraceRing();
+
+  const gpsPose = interpolatePoseAt(parsed, 0)!;
+  const gpsRanked = rankPlacesInLookRay(gpsPose, nearby);
+  expect(gpsRanked.quality).toBe("medium");
+  expect(gpsRanked.source).toBe("gps");
+  expect(gpsRanked.coneHalfWidthDeg).toBeGreaterThan(45);
+  expect(gpsRanked.candidates.map((c) => c.name)).toEqual(["Target Espresso", "Adjacent Florist"]);
+
+  const vpsPose = interpolatePoseAt(parsed, 3_000)!;
+  const vpsRanked = rankPlacesInLookRay(vpsPose, nearby);
+  expect(vpsRanked.quality).toBe("high");
+  expect(vpsRanked.source).toBe("vps");
+  expect(vpsRanked.coneHalfWidthDeg).toBeLessThan(30);
+  expect(vpsRanked.candidates.map((c) => c.name)).toEqual(["Target Espresso"]);
+
+  const vpsContext = formatLookRayContext(vpsRanked, vpsPose)!;
+  expect(vpsContext).toContain("VPS");
+  expect(vpsContext).toContain("Target Espresso");
+  expect(vpsContext).not.toContain("Adjacent Florist");
+  expect(vpsContext).not.toContain("37.7749");
+
+  trace.record("s-vps", {
+    kind: "look_ray",
+    pose: summarizeFramePose(vpsPose),
+    lookRay: summarizeLookRayResult(vpsRanked),
+  });
+  const history = trace.query("s-vps", { limit: 5 });
+  expect(history.entries).toHaveLength(1);
+  expect(history.entries[0]?.pose?.locationSource).toBe("vps");
+  expect(history.entries[0]?.pose?.accuracyM).toBe(1.2);
+  expect(history.entries[0]?.pose?.headingAccuracyDeg).toBe(4.5);
+  expect(history.entries[0]?.lookRay?.topCandidates).toEqual([
+    expect.stringContaining("Target Espresso"),
+  ]);
+  expect(JSON.stringify(history)).not.toContain("37.7749");
+
+  const fallbackPose = interpolatePoseAt(parsed, 65_000)!;
+  const fallbackRanked = rankPlacesInLookRay(fallbackPose, nearby);
+  expect(fallbackRanked.quality).toBe("coarse");
+  expect(fallbackRanked.source).toBe("gps");
+  expect(fallbackRanked.coneHalfWidthDeg).toBeGreaterThan(45);
 });

@@ -109,6 +109,7 @@ final class LiveCameraSession {
     private final ExecutorService analysisExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService uploadExecutor = Executors.newSingleThreadExecutor();
     private final CameraFrameFilter<YuvSnapshot> frameFilter = new CameraFrameFilter<>();
+    private final GeospatialPoseMath.BurstPolicy geospatialPolicy = new GeospatialPoseMath.BurstPolicy();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean uploaderRunning = new AtomicBoolean(false);
     private final AtomicReference<PendingUpload> pendingUpload = new AtomicReference<>();
@@ -119,6 +120,8 @@ final class LiveCameraSession {
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
     private volatile long lastUploadEnqueuedMs = -1L;
+    private volatile GeospatialBurstLocalizer activeBurst;
+    private boolean cameraPausedForBurst = false;
     private ProcessCameraProvider cameraProvider;
     private ImageAnalysis activeImageAnalysis;
     private DisplayManager displayManager;
@@ -228,12 +231,14 @@ final class LiveCameraSession {
         String normalized = "user".equals(nextFacing) ? "user" : "environment";
         if (normalized.equals(facing)) return;
         facing = normalized;
+        cancelActiveBurst(true);
         pendingUpload.set(null);
         synchronized (frameFilter) {
             frameFilter.reset();
         }
         if (cameraProvider != null) {
             try {
+                cameraPausedForBurst = false;
                 bindUseCases();
             } catch (Exception error) {
                 callbacks.onError("Unable to switch camera: " + error.getMessage());
@@ -244,6 +249,7 @@ final class LiveCameraSession {
     String stop(boolean notifyServer) {
         if (!closed.compareAndSet(false, true)) return null;
         bindGeneration++;
+        cancelActiveBurst(true);
         pendingUpload.set(null);
         stopSensorsAndLocation();
         activeImageAnalysis = null;
@@ -260,6 +266,17 @@ final class LiveCameraSession {
         analysisExecutor.shutdown();
         uploadExecutor.shutdown();
         return traceDir;
+    }
+
+    private void cancelActiveBurst(boolean clearLock) {
+        GeospatialBurstLocalizer burst = activeBurst;
+        activeBurst = null;
+        if (burst != null) {
+            burst.cancel();
+        }
+        if (clearLock) {
+            geospatialPolicy.clearLock();
+        }
     }
 
     private void bindUseCases() {
@@ -463,11 +480,97 @@ final class LiveCameraSession {
             lastUploadEnqueuedMs = now;
             pendingUpload.set(toUpload);
             scheduleUploadDrain();
+            maybeTriggerGeospatialBurst(boundFacing, now);
         } catch (RuntimeException ignored) {
             // Skip malformed camera buffer without killing the session.
         } finally {
             image.close();
         }
+    }
+
+    private void maybeTriggerGeospatialBurst(String boundFacing, long nowMs) {
+        if (closed.get() || !"environment".equals(boundFacing) || !BuildConfig.OVERSEER_ARCORE_CONFIGURED) {
+            return;
+        }
+        boolean fine = activity.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED;
+        Location loc = lastLocation;
+        Double gpsLat = loc != null ? loc.getLatitude() : null;
+        Double gpsLon = loc != null ? loc.getLongitude() : null;
+        Double gpsAcc = (loc != null && loc.hasAccuracy()) ? (double) loc.getAccuracy() : null;
+        if (!geospatialPolicy.shouldStartBurst(
+                boundFacing,
+                BuildConfig.OVERSEER_ARCORE_CONFIGURED,
+                fine,
+                gpsLat,
+                gpsLon,
+                gpsAcc,
+                nowMs)) {
+            return;
+        }
+        if (!geospatialPolicy.tryBeginBurst()) return;
+
+        final double burstLat = gpsLat;
+        final double burstLon = gpsLon;
+        activity.runOnUiThread(() -> startGeospatialBurstOnMain(burstLat, burstLon));
+    }
+
+    private void startGeospatialBurstOnMain(double gpsLat, double gpsLon) {
+        if (closed.get() || !"environment".equals(facing) || cameraProvider == null) {
+            geospatialPolicy.recordBurstCancelled();
+            return;
+        }
+        Double imuHeading = currentImuHeading("environment");
+        bindGeneration++;
+        cameraPausedForBurst = true;
+        try {
+            cameraProvider.unbindAll();
+        } catch (RuntimeException ignored) {}
+
+        GeospatialBurstLocalizer localizer = new GeospatialBurstLocalizer(activity);
+        activeBurst = localizer;
+        localizer.runBurstAsync(
+            gpsLat,
+            gpsLon,
+            imuHeading,
+            GeospatialBurstLocalizer.MAX_BURST_DURATION_MS,
+            outcome -> activity.runOnUiThread(() -> {
+                if (activeBurst == localizer) {
+                    activeBurst = null;
+                }
+                if (outcome.lock() != null && !closed.get() && "environment".equals(facing)) {
+                    geospatialPolicy.recordBurstSucceeded(outcome.lock());
+                } else if (outcome.cancelled()) {
+                    geospatialPolicy.recordBurstCancelled();
+                } else {
+                    geospatialPolicy.recordBurstFailed(
+                        outcome.permanentFailure(),
+                        SystemClock.elapsedRealtime()
+                    );
+                }
+                if (cameraPausedForBurst && !closed.get() && cameraProvider != null) {
+                    cameraPausedForBurst = false;
+                    try {
+                        bindUseCases();
+                    } catch (Exception error) {
+                        callbacks.onError("Unable to resume camera after VPS lock: " + error.getMessage());
+                    }
+                }
+            })
+        );
+    }
+
+    private Double currentImuHeading(String activeFacing) {
+        float[] mat = null;
+        synchronized (rotationMatrix) {
+            if (hasRotation) mat = rotationMatrix.clone();
+        }
+        if (mat == null) return null;
+        return CameraPoseMath.fromRotationMatrix(
+            mat,
+            surfaceRotationToDegrees(displayRotation),
+            activeFacing
+        ).headingDeg();
     }
 
     private void scheduleUploadDrain() {
@@ -523,7 +626,21 @@ final class LiveCameraSession {
         }
         CameraPoseMath.LocationFix locFix = null;
         Location loc = lastLocation;
-        if (loc != null) {
+        Double gpsLat = loc != null ? loc.getLatitude() : null;
+        Double gpsLon = loc != null ? loc.getLongitude() : null;
+        if ("environment".equals(activeFacing)) {
+            GeospatialPoseMath.FusedPose fused = geospatialPolicy.fuse(
+                headingDeg,
+                gpsLat,
+                gpsLon,
+                SystemClock.elapsedRealtime()
+            );
+            if (fused != null) {
+                headingDeg = fused.headingDeg();
+                locFix = fused.location();
+            }
+        }
+        if (locFix == null && loc != null) {
             long ageMs = Math.max(
                 0L,
                 TimeUnit.NANOSECONDS.toMillis(
