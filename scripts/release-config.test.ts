@@ -80,3 +80,69 @@ test.each([
 ])("rejects an unsafe %s value %s", (key, value) => {
   expect(read([key], { [key]: value }).error).toStartWith(`${key} in `);
 });
+
+function readOptional(keys: string[], env: Record<string, string> = {}) {
+  const script = `import { readOptionalReleaseConfig } from ${JSON.stringify(module)};
+try { console.log(JSON.stringify(readOptionalReleaseConfig(...${JSON.stringify(keys)}))); }
+catch (error) { console.error(error.message); process.exit(1); }`;
+  const result = Bun.spawnSync([process.execPath, "-e", script], {
+    env: { PATH: process.env.PATH ?? "", HOME: home, ...env },
+  });
+  return result.success
+    ? { config: JSON.parse(result.stdout.toString()) }
+    : { error: result.stderr.toString().trim() };
+}
+
+test("readOptionalReleaseConfig omits unset ARCore key, reads release.env, and validates format", async () => {
+  expect(readOptional(["OVERSEER_ARCORE_API_KEY"])).toEqual({ config: {} });
+
+  await writeReleaseEnv('OVERSEER_ARCORE_API_KEY="AIzaSyTestKey_1234567890abcd"\n');
+  expect(readOptional(["OVERSEER_ARCORE_API_KEY"])).toEqual({
+    config: { OVERSEER_ARCORE_API_KEY: "AIzaSyTestKey_1234567890abcd" },
+  });
+
+  expect(
+    readOptional(["OVERSEER_ARCORE_API_KEY"], {
+      OVERSEER_ARCORE_API_KEY: "AIzaSyOverride_0987654321wxyz",
+    }),
+  ).toEqual({
+    config: { OVERSEER_ARCORE_API_KEY: "AIzaSyOverride_0987654321wxyz" },
+  });
+
+  expect(
+    readOptional(["OVERSEER_ARCORE_API_KEY"], {
+      OVERSEER_ARCORE_API_KEY: "   ",
+    }),
+  ).toEqual({
+    config: { OVERSEER_ARCORE_API_KEY: "AIzaSyTestKey_1234567890abcd" },
+  });
+
+  expect(
+    readOptional(["OVERSEER_ARCORE_API_KEY"], {
+      OVERSEER_ARCORE_API_KEY: "bad key with spaces",
+    }).error,
+  ).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+});
+
+function runCli(args: string[], env: Record<string, string> = {}) {
+  return Bun.spawnSync([process.execPath, "run", module, ...args], {
+    env: { PATH: process.env.PATH ?? "", HOME: home, ...env },
+  });
+}
+
+test("CLI --optional exits 0 with empty stdout when unset and prints valid values", async () => {
+  const empty = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"]);
+  expect(empty.exitCode).toBe(0);
+  expect(empty.stdout.toString().trim()).toBe("");
+
+  await writeReleaseEnv('OVERSEER_ARCORE_API_KEY="AIzaSyCliKey_1234567890abcd"\n');
+  const present = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"]);
+  expect(present.exitCode).toBe(0);
+  expect(present.stdout.toString().trim()).toBe("AIzaSyCliKey_1234567890abcd");
+
+  const invalid = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"], {
+    OVERSEER_ARCORE_API_KEY: "not valid!",
+  });
+  expect(invalid.exitCode).toBe(1);
+  expect(invalid.stderr.toString().trim()).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+});

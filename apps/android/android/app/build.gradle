@@ -25,12 +25,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
-        def arcoreApiKey = providers.environmentVariable('OVERSEER_ARCORE_API_KEY')
-            .orElse('')
-            .get()
-            .trim()
-        manifestPlaceholders = [arcoreApiKey: arcoreApiKey]
-        buildConfigField "boolean", "OVERSEER_ARCORE_CONFIGURED", arcoreApiKey.isEmpty() ? "false" : "true"
+        def arcoreKey = arcoreApiKey.get()
+        manifestPlaceholders = [arcoreApiKey: arcoreKey]
+        buildConfigField "boolean", "OVERSEER_ARCORE_CONFIGURED", arcoreKey.isEmpty() ? "false" : "true"
         buildConfigField "String", "OVERSEER_RELEASE_TAG", '"development"'
         buildConfigField "String", "OVERSEER_RELEASE_SOURCE_COMMIT", '""'
         buildConfigField "String", "OVERSEER_UPDATES_ORIGIN", '""'

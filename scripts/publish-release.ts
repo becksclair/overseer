@@ -8,7 +8,7 @@ import {
   inspectAndroidReleaseIdentity,
   type AndroidReleaseIdentity,
 } from "./android-release-version";
-import { readReleaseConfig } from "./release-config";
+import { readOptionalReleaseConfig, readReleaseConfig } from "./release-config";
 
 const root = resolve(import.meta.dir, "..");
 const arch = process.arch;
@@ -82,6 +82,7 @@ async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentit
   if (!tools) throw new Error("Android SDK Build Tools are missing");
   const tool = (name: string) => join(sdk, "build-tools", tools, name);
   // Both builds embed the origin this publish verifies, whatever their own config says.
+  const optional = readOptionalReleaseConfig("OVERSEER_ARCORE_API_KEY");
   const env = { ...process.env, OVERSEER_UPDATES_ORIGIN: baseUrl };
   await $`bun run release:mac --publishable --output ${mac}`.cwd(root).env(env);
   const macRequirement = (await $`codesign -dr- ${join(mac, "Overseer.app")}`.quiet())
@@ -92,7 +93,13 @@ async function build({ baseUrl }: PublishConfig, identity: AndroidReleaseIdentit
   await $`bun run android:sync`.cwd(root);
   await $`mise exec -- ./apps/android/android/gradlew -p apps/android/android :app:assembleRelease --console=plain -PoverseerReleaseTag=${releaseTag} -PoverseerReleaseSourceCommit=${sourceCommit}`
     .cwd(root)
-    .env({ ...env, OVERSEER_ANDROID_SIGNING_PROPERTIES: properties });
+    .env({
+      ...env,
+      OVERSEER_ANDROID_SIGNING_PROPERTIES: properties,
+      ...(optional.OVERSEER_ARCORE_API_KEY
+        ? { OVERSEER_ARCORE_API_KEY: optional.OVERSEER_ARCORE_API_KEY }
+        : {}),
+    });
 
   const apkName = `Overseer-${versionName}.apk`;
   const apk = join(files, apkName);

@@ -17,20 +17,29 @@ const RULES = {
   OVERSEER_UPDATES_REMOTE_ROOT: /^(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)+$/,
 } as const;
 
+const OPTIONAL_RULES = {
+  OVERSEER_ARCORE_API_KEY: /^[A-Za-z0-9_-]{16,128}$/,
+} as const;
+
 export type ReleaseKey = keyof typeof RULES;
+export type OptionalReleaseKey = keyof typeof OPTIONAL_RULES;
 
 export function releaseEnvPath(): string {
   return join(homedir(), ".overseer", "release.env");
 }
 
-export function readReleaseConfig<K extends ReleaseKey>(...keys: K[]): Record<K, string> {
-  const path = releaseEnvPath();
-  let file: Record<string, string | undefined> = {};
+function readReleaseEnvFile(path: string): Record<string, string | undefined> {
   try {
-    file = parseEnv(readFileSync(path, "utf8"));
+    return parseEnv(readFileSync(path, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return {};
   }
+}
+
+export function readReleaseConfig<K extends ReleaseKey>(...keys: K[]): Record<K, string> {
+  const path = releaseEnvPath();
+  const file = readReleaseEnvFile(path);
 
   const config = {} as Record<K, string>;
   for (const key of keys) {
@@ -42,17 +51,52 @@ export function readReleaseConfig<K extends ReleaseKey>(...keys: K[]): Record<K,
   return config;
 }
 
-// The Android release build reads its origin through this, so both builds share one parser.
-if (import.meta.main) {
-  const key = process.argv[2] as ReleaseKey;
-  if (!Object.hasOwn(RULES, key)) {
-    console.error(`usage: bun scripts/release-config.ts <${Object.keys(RULES).join("|")}>`);
-    process.exit(2);
+export function readOptionalReleaseConfig<K extends OptionalReleaseKey>(
+  ...keys: K[]
+): Partial<Record<K, string>> {
+  const path = releaseEnvPath();
+  const file = readReleaseEnvFile(path);
+
+  const config: Partial<Record<K, string>> = {};
+  for (const key of keys) {
+    const value = process.env[key]?.trim() || file[key]?.trim() || "";
+    if (!value) continue;
+    if (!OPTIONAL_RULES[key].test(value)) {
+      throw new Error(`${key} in ${path} or the environment is invalid`);
+    }
+    config[key] = value;
   }
-  try {
-    console.log(readReleaseConfig(key)[key]);
-  } catch (error) {
-    console.error((error as Error).message);
-    process.exit(1);
+  return config;
+}
+
+// The Android release build reads its config through this, so both builds share one parser.
+if (import.meta.main) {
+  const optional = process.argv[2] === "--optional";
+  const key = optional ? process.argv[3] : process.argv[2];
+  if (optional) {
+    if (!key || !Object.hasOwn(OPTIONAL_RULES, key)) {
+      console.error(
+        `usage: bun scripts/release-config.ts --optional <${Object.keys(OPTIONAL_RULES).join("|")}>`,
+      );
+      process.exit(2);
+    }
+    try {
+      const value = readOptionalReleaseConfig(key as OptionalReleaseKey)[key as OptionalReleaseKey];
+      if (value) console.log(value);
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exit(1);
+    }
+  } else {
+    if (!key || !Object.hasOwn(RULES, key)) {
+      console.error(`usage: bun scripts/release-config.ts <${Object.keys(RULES).join("|")}>`);
+      process.exit(2);
+    }
+    try {
+      console.log(readReleaseConfig(key as ReleaseKey)[key as ReleaseKey]);
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exit(1);
+    }
   }
 }
