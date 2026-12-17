@@ -49,10 +49,6 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
-# ---------------------------------------------------------------------------
-# Configuration validation
-# ---------------------------------------------------------------------------
-
 RESTIC_HOST="${RESTIC_HOST:-$(hostname)}"
 RESTIC_TAGS="${RESTIC_TAGS-overseer,vesper}"
 KEEP_DAILY="${KEEP_DAILY:-14}"
@@ -115,10 +111,6 @@ fi
 if [[ "$DRY_RUN" -eq 0 ]]; then
 	command -v restic >/dev/null 2>&1 || die "restic is not installed"
 fi
-
-# ---------------------------------------------------------------------------
-# Staging
-# ---------------------------------------------------------------------------
 
 SQLITE_INPUTS=()
 add_sqlite_list() {
@@ -307,10 +299,6 @@ stage_hindsight_postgres() {
 	fi
 }
 stage_hindsight_postgres
-
-# ---------------------------------------------------------------------------
-# Restic backup and scoped retention
-# ---------------------------------------------------------------------------
 
 RESTIC_TAG_ARGS=()
 RESTIC_FORGET_TAGS=()

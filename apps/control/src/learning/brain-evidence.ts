@@ -398,11 +398,9 @@ function trimEvidenceToBudget<T>(
   const truncatedFields: string[] = [];
   if (estimateEvidenceTokens(value) <= targetTokens) return { value, truncatedFields };
 
-  // First trim oversized free-text fields without touching identity fields.
   value = trimFreeText(value, targetTokens, 32, truncatedFields) as T;
   if (estimateEvidenceTokens(value) <= targetTokens) return { value, truncatedFields };
 
-  // Next thin oversized action arrays deterministically so identity fields stay intact.
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const record = value as Record<string, unknown>;
     const previous =
