@@ -267,6 +267,8 @@ async function main(): Promise<void> {
       });
       ledger.recordCall(`live-${clipId}`, JUDGE_MODEL, usage);
       Object.assign(entry, { verdict, reason });
+    } else if (truth && !answer.said) {
+      Object.assign(entry, { verdict: "missed", reason: "She said nothing after the question." });
     }
     answers.push(entry);
   }
@@ -282,6 +284,10 @@ async function main(): Promise<void> {
     );
   const missed = receipts.cues.filter(({ status }) => status === "missed").map(({ id }) => id);
   if (missed.length > 0) console.log(`Not asked: ${missed.join(", ")}`);
+  if (report.error) {
+    console.error(`The call failed: ${String(report.error)}`);
+    process.exitCode = 1;
+  }
 }
 
 if (import.meta.main) await main();
