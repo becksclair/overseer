@@ -72,6 +72,15 @@ export type TurnIntentRequest = {
   desktopAsked?: readonly string[];
   /** What the assistant asked right before this turn, which a plain yes accepts. */
   assistantAsked?: string;
+  /** Receives the judge's raw answer, for the host's local log only. */
+  onAnswer?: (answer: TurnAnswer | undefined) => void;
+};
+
+/** What the judge chose, how sure it was, and how likely it found each other choice. */
+export type TurnAnswer = {
+  choice: string;
+  confidence: number;
+  probabilities: Record<string, number>;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
@@ -159,9 +168,7 @@ async function decideWithConfidence(
   input: readonly Message[],
   questions: readonly Question[],
   signal?: AbortSignal,
-): Promise<
-  Array<{ choice: string; confidence: number; probabilities: Record<string, number> } | undefined>
-> {
+): Promise<Array<TurnAnswer | undefined>> {
   const response = await (options.fetch ?? fetch)("https://api.openai.com/v1/decisions", {
     method: "POST",
     redirect: "error",
@@ -253,6 +260,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     desktopFileVerified,
     desktopAsked,
     assistantAsked,
+    onAnswer,
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
@@ -484,6 +492,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           },
         ],
       );
+      onAnswer?.(answer);
       if (!answer) return "unsure";
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,

@@ -21,6 +21,7 @@ import {
   type SkyShot,
   type SkyWindow,
 } from "./sky-desktop-native.ts";
+import { note } from "./diagnostic-note.ts";
 import {
   elementOperations,
   parseSkyDesktopCall,
@@ -1005,6 +1006,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           return await act(call, live, onCause);
       }
     } catch (error) {
+      note("service.failed", { name: call.name, error });
       // Every request after input handles its own failure, so nothing was delivered here.
       if (!isLive(live)) return cancelled(false);
       return refused(error instanceof SkyRefusal ? error.code : "ServiceUnavailable");

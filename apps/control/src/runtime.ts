@@ -16,6 +16,8 @@ import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
+import { note } from "./diagnostic-note.ts";
+import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
@@ -2097,7 +2099,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         !claimed.cancelledBy &&
         service.ownsDesktopBrain(scope, true) &&
         (isCurrent?.() ?? true);
-      const binding = current() && desktop.bind(Promise.resolve(true), current);
+      const binding = withToolDiagnostics(
+        current() && desktop.bind(Promise.resolve(true), current),
+        claimed,
+      );
       if ((binding && (await local(claimed, binding))) || !isActive(claimed)) return;
     }
     if (!result) {
@@ -2196,12 +2201,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               result =
                 tools || effort
                   ? await operator.dispatch(action, {
-                      ...(tools ? { tools } : {}),
+                      ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
                       ...(effort ? { effort } : {}),
                     })
                   : await operator.dispatch(action);
             }
-          } catch {
+          } catch (error) {
+            note("dispatch.failed", { task: claimed.commandId, error });
             result = {
               kind: "indeterminate",
               commandId: claimed.commandId,

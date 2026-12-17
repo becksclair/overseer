@@ -24,6 +24,7 @@ import {
   type BackgroundJudge,
   type Register,
   type RegisterJudge,
+  type TurnAnswer,
   type TurnClassifier,
   type TurnIntent,
   type TurnIntentRequest,
@@ -271,6 +272,9 @@ export const DEFAULT_TIMING = {
   recordingPollMs: 3_000,
 };
 
+/** One step of a call for the host's private, local log. It carries what was said. */
+export type LiveDiagnostic = { type: string; voiceSessionId: string } & Record<string, unknown>;
+
 export type LiveGatewayOptions = {
   apiKey: string;
   onFunctionCall: (call: FunctionCall) => void | Promise<void>;
@@ -363,6 +367,8 @@ export type LiveGatewayOptions = {
     wav: Uint8Array;
   }) => void;
   onError?: (error: unknown) => void;
+  /** Receives every step of a call for a private, local log. Never send it to a service. */
+  onDiagnostic?: (event: LiveDiagnostic) => void;
   fetch?: Fetcher;
   socketFactory?: SocketFactory;
   timing?: Partial<typeof DEFAULT_TIMING>;
@@ -1068,6 +1074,11 @@ export class OpenAiLiveGateway {
       throw new Error("Invalid SDP offer");
     if (this.calls.has(input.voiceSessionId) || this.creating.has(input.voiceSessionId))
       throw new Error("voice session already has an active call");
+    this.diagnose(input, "call.start", {
+      device: input.callDevice?.kind,
+      voice: input.persona.voice,
+      reconnect: !!input.isMediaReconnect,
+    });
     let snapshot: ContextSnapshot | undefined;
     if (input.contextSnapshot !== undefined) {
       snapshot = contextSnapshotSchema.parse(input.contextSnapshot);
@@ -1253,8 +1264,10 @@ export class OpenAiLiveGateway {
       signal.throwIfAborted();
       if (!call.connected) throw new Error("Live call closed during startup");
       this.calls.set(input.voiceSessionId, call);
+      this.diagnose(call, "call.ready", { providerSessionId });
       return { answerSdp, providerSessionId };
     } catch (error) {
+      this.diagnose(input, "call.failed", { error });
       abandoned = true;
       await hangup();
       throw error;
@@ -1323,6 +1336,7 @@ export class OpenAiLiveGateway {
           }
           call.socket = socket;
           call.connected = true;
+          this.diagnose(call, "call.connected", { attempts: call.reconnectAttempt });
           call.reconnectAttempt = 0;
           const notice = call.androidScreenNotice;
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
@@ -1344,6 +1358,7 @@ export class OpenAiLiveGateway {
         },
         close: (socket) => {
           detached = true;
+          this.diagnose(call, "call.disconnected", { ended: call.closed });
           if (call.socket === socket) {
             call.ordinary?.lostSideband();
             call.farewell?.reset();
@@ -1578,6 +1593,7 @@ export class OpenAiLiveGateway {
   private setStandby(call: ActiveCall, standby: boolean, eventId: unknown): void {
     if (call.standby === standby) return;
     call.standby = standby;
+    this.diagnose(call, "call.standby", { standby });
     if (!standby) call.lastTranscriptAt = Date.now();
     this.scheduleIdleNudge(call);
     this.opts.onStandby?.({
@@ -1596,7 +1612,21 @@ export class OpenAiLiveGateway {
     return this.opts.desktopMode?.(call.voiceSessionId, call.providerSessionId);
   }
 
-  private desktopRoute(reason: DesktopRouteReason): void {
+  /** Offers one step to the host's local log. It can never affect the call. */
+  private diagnose(
+    call: { voiceSessionId: string },
+    type: string,
+    fields?: Record<string, unknown>,
+  ): void {
+    try {
+      this.opts.onDiagnostic?.({ ...fields, type, voiceSessionId: call.voiceSessionId });
+    } catch {
+      // The log counts its own failures.
+    }
+  }
+
+  private desktopRoute(reason: DesktopRouteReason, call: ActiveCall, turn?: DialogueTurn): void {
+    this.diagnose(call, "turn.route", { reason, startMs: turn?.startMs });
     try {
       this.opts.onDesktopRoute?.(reason);
     } catch {
@@ -1605,6 +1635,7 @@ export class OpenAiLiveGateway {
   }
 
   private desktopPhase(call: ActiveCall, phase: DesktopPhase, turnId?: string): void {
+    this.diagnose(call, "speech", { phase, turnId });
     this.opts.onDesktopSpeech?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
@@ -1744,7 +1775,7 @@ export class OpenAiLiveGateway {
       speech.noTranscript = setTimeout(() => {
         if (call.desktopSpeech !== speech) return;
         const stopped = !!call.desktopWork;
-        this.desktopRoute("no_transcript");
+        this.desktopRoute("no_transcript", call);
         this.endDesktopSpeech(call, "cancel");
         if (stopped)
           this.append(
@@ -1766,7 +1797,7 @@ export class OpenAiLiveGateway {
       const announce = !call.standby && this.currentDesktopOwner(call, work);
       const speech = call.desktopSpeech;
       this.clearDesktop(call);
-      this.desktopRoute("expired");
+      this.desktopRoute("expired", call);
       if (!announce) return;
       if (speech?.local || speech?.provider) {
         const { turnId, mode, startedAt, local, provider, connectionEpoch } = speech;
@@ -1881,6 +1912,12 @@ export class OpenAiLiveGateway {
         call.expectVisualAssistantTurn = undefined;
       }
       call.open[role] = turn;
+      const other = call.open[role === "user" ? "assistant" : "user"];
+      this.diagnose(call, "turn.start", {
+        role,
+        startMs: turn.startMs,
+        ...(other && { interrupts: other.text }),
+      });
     }
     if (speech) {
       turn.desktopSpeech = speech;
@@ -1948,6 +1985,16 @@ export class OpenAiLiveGateway {
     clearTimeout(turn.timer);
     const text = turn.text.trim();
     if (!text) return;
+    this.diagnose(call, "turn", {
+      role,
+      text,
+      startMs: turn.startMs,
+      endMs: turn.endMs,
+      handedOff: turn.delegationId !== undefined,
+      screen: turn.visualAnswer,
+      computerUse: turn.desktopSpeech?.mode,
+      ...(!route && { atHangUp: true }),
+    });
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     if (role === "assistant") call.asked = lastQuestion(text);
@@ -2245,6 +2292,32 @@ export class OpenAiLiveGateway {
     };
   }
 
+  /** The classifier's verdict, with how sure it was kept for the host's log. */
+  private async judge(call: ActiveCall, turn: DialogueTurn, input: TurnIntentRequest) {
+    if (!this.opts.onDiagnostic) return this.classify(input);
+    const started = performance.now();
+    let answer: TurnAnswer | undefined;
+    const report = (outcome: Record<string, unknown>) =>
+      this.diagnose(call, "turn.verdict", {
+        text: turn.text,
+        startMs: turn.startMs,
+        ...outcome,
+        choice: answer?.choice,
+        confidence: answer?.confidence,
+        probabilities: answer?.probabilities,
+        latencyMs: Math.round(performance.now() - started),
+        input,
+      });
+    try {
+      const intent = await this.classify({ ...input, onAnswer: (given) => (answer = given) });
+      report({ intent });
+      return intent;
+    } catch (error) {
+      report({ error });
+      throw error;
+    }
+  }
+
   /** IDs correlate commentary only. Never wait for one or use it to decide intent. */
   private async judgeTurn(
     call: ActiveCall,
@@ -2255,12 +2328,12 @@ export class OpenAiLiveGateway {
   ) {
     const speech = turn.desktopSpeech;
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
-      return { intent: await this.classify(input), delegationId };
+      return { intent: await this.judge(call, turn, input), delegationId };
     const ids: string[] = [];
     speech.handoff = ids;
     this.noteJudging(call, speech);
     try {
-      const intent = await this.classify(input);
+      const intent = await this.judge(call, turn, input);
       speech.judgment?.verdict.resolve(intent);
       delegationId ??= ids.shift();
       folded.push(...ids);
@@ -2352,7 +2425,7 @@ export class OpenAiLiveGateway {
       if (delegationId) this.tell(call, delegationId, DESKTOP_RETIRED);
     } else if (question && work) work.detailQuestion = undefined;
     for (const id of folded) this.tell(call, id, DESKTOP_RETIRED);
-    this.desktopRoute(reason);
+    this.desktopRoute(reason, call, turn);
     return true;
   }
 
@@ -2634,8 +2707,19 @@ export class OpenAiLiveGateway {
         unclaimed.push(waiting);
       });
     } catch (error) {
+      this.diagnose(call, "turn.route_failed", { startMs: request.turn.startMs, error });
       this.opts.onError?.(error);
     } finally {
+      const { turn } = request;
+      this.diagnose(call, "turn.routed", {
+        startMs: turn.startMs,
+        text: turn.text,
+        acted: call.claimed.has(turn),
+        heldBack: call.heldBack.get(turn),
+        screen: !!turn.visual,
+        phrase: turn.desktopPhrase?.kind,
+        handedOff: delegationId !== undefined,
+      });
       const speech = request.turn.desktopSpeech;
       if (speech?.judgment) {
         // A turn that bypassed judgment cannot authorize a change or release the hold.
@@ -2849,7 +2933,7 @@ export class OpenAiLiveGateway {
                 delegationId &&
                 intent === "none");
         if (!ordinary) return reply("stale");
-        this.desktopRoute("ordinary");
+        this.desktopRoute("ordinary", call, turn);
         this.promoteNonVisualTurn(call, turn);
         return false;
       }
@@ -2958,7 +3042,7 @@ export class OpenAiLiveGateway {
       }
       if (!work) call.desktopRequest = undefined;
       this.endDesktopSpeech(call, "resume");
-      this.desktopRoute("ordinary");
+      this.desktopRoute("ordinary", call, turn);
     }
     const text = turn.text.trim();
     const explicitReference =
@@ -3168,11 +3252,12 @@ export class OpenAiLiveGateway {
         )
           this.append(call, "thinking", undefined, DESKTOP_PENDING);
         const action = turn.desktopPhrase ? "instant" : "action";
-        if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read");
+        if (desktopMode) this.desktopRoute(route === "desktop" ? action : "read", call, turn);
         return result;
       })
       .catch((error) => {
         failVisualTurn();
+        this.diagnose(call, "turn.route_failed", { startMs: turn.startMs, error });
         this.opts.onError?.(desktopMode ? new Error("Desktop voice request failed") : error);
       });
   }
@@ -3340,6 +3425,7 @@ export class OpenAiLiveGateway {
         call.ordinary?.discard();
         call.ordinary?.privateContext();
         call.open.user = undefined;
+        this.diagnose(call, "turn.dropped", { role: "user", text: user.text, reason });
         for (const id of [user.delegationId, ...(user.folded ?? [])])
           if (id) this.tell(call, id, DESKTOP_RETIRED);
       } else if (user) this.armTurn(call, "user", user);
@@ -3595,6 +3681,7 @@ export class OpenAiLiveGateway {
       call.work = { callId: providerCallId, folded: [...folded], nudges: 0 };
       this.scheduleNudge(call, call.work);
     }
+    this.diagnose(call, "request", { name, providerCallId, instruction, ...target });
     const sent = (async () =>
       this.opts.onFunctionCall({
         voiceSessionId: call.voiceSessionId,
@@ -3608,6 +3695,7 @@ export class OpenAiLiveGateway {
     try {
       await sent;
     } catch (error) {
+      this.diagnose(call, "request.failed", { name, providerCallId, error });
       this.opts.onError?.(error);
       // Retry the receipt only. Never dispatch the underlying work again.
       if (error instanceof AcknowledgementFailed) {
@@ -3827,7 +3915,12 @@ export class OpenAiLiveGateway {
     delegationId: string | undefined,
     content: string,
   ): boolean {
-    if (!call.connected || !call.socket) return false;
+    const told = (sent: boolean, error?: unknown) =>
+      this.diagnose(call, "told", { kind, content, delegationId, sent, error });
+    if (!call.connected || !call.socket) {
+      told(false);
+      return false;
+    }
     if (kind !== "instructions" || !content.startsWith(REGISTER_PREFIX)) {
       call.ordinary?.privateContext();
       if (kind === "commentary" || kind === "conclude" || delegationId) call.ordinary?.discard();
@@ -3859,8 +3952,10 @@ export class OpenAiLiveGateway {
       if (kind === "commentary" && nativeId && !pending) call.delegations.set(nativeId, "released");
       call.ordinary?.sent(kind, id);
       if (kind === "commentary") call.lastTranscriptAt = Date.now();
+      told(true);
       return true;
     } catch (error) {
+      told(false, error);
       this.opts.onError?.(error);
       return false;
     }
@@ -4015,6 +4110,7 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call) return;
     this.calls.delete(voiceSessionId);
+    this.diagnose(call, "call.end", { providerEnded: !!call.providerEnded });
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
     call.farewell?.close();

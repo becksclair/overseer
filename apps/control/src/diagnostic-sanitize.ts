@@ -1,0 +1,138 @@
+/** Longest text kept from one field. A longer one is cut and its full length recorded. */
+export const FIELD_CHARS = 256 * 1024;
+/** Most text and values kept from one event, so one result cannot fill the log. */
+const EVENT_CHARS = 2 * 1024 * 1024;
+const EVENT_VALUES = 50_000;
+const MAX_DEPTH = 24;
+
+const sensitiveKey =
+  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|[a-z_-]*(?:api[-_]?key|private[-_]?key|password|passwd|secret|credentials?|capability|sdp)|(?:[a-z_-]*[-_])?token|(?:access|refresh|id|auth|bearer|api|control|session|client|device)token)$/iu;
+
+const credentialShapes: [RegExp, string][] = [
+  [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],
+  [/\bBasic\s+[A-Za-z0-9+/]{16,}={0,2}/gu, "Basic [redacted]"],
+  [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/gu, "[redacted token]"],
+  [/\b(?:sk|fw|ek|rk|pk)[-_][\w-]{16,}/gu, "[redacted key]"],
+  [/\b(?:gh[opsur]_[A-Za-z0-9]{16,}|github_pat_\w{16,})/gu, "[redacted key]"],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/gu, "[redacted key]"],
+  [/\bAIza[\w-]{30,}/gu, "[redacted key]"],
+  [/\bxox[abeoprs]-[\w-]{10,}/gu, "[redacted key]"],
+  [/\bya29\.[\w-]{20,}/gu, "[redacted key]"],
+  [/\bop:\/\/[^\s"'`]+/gu, "[redacted op reference]"],
+  [
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
+    "[redacted key]",
+  ],
+  // The part of a WebRTC description that lets another client join the call.
+  [/\ba=(?:ice-pwd|ice-ufrag|fingerprint|crypto):[^\r\n"\\]*/gu, "a=[redacted]"],
+];
+const dataUri = /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
+// Pictures and sound reach JSON as one unbroken run. Prose, paths and identifiers never do.
+const encodedBytes = /[A-Za-z0-9+/_-]{2048,}={0,2}/gu;
+
+/** The values of environment variables that hold a credential, which no shape can recognize. */
+export function environmentSecrets(environment: NodeJS.ProcessEnv): string[] {
+  return Object.entries(environment).flatMap(([name, value]) =>
+    /(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS?)$/u.test(name) &&
+    value &&
+    value.length >= 12 &&
+    !value.startsWith("/")
+      ? [value]
+      : [],
+  );
+}
+
+export function errorDetail(error: unknown, depth = 0): unknown {
+  if (!(error instanceof Error)) return error;
+  const { name, message, cause } = error;
+  const code = (error as { code?: unknown }).code;
+  const nested = error instanceof AggregateError ? error.errors.slice(0, 5) : [];
+  return {
+    name,
+    message,
+    ...((typeof code === "string" || typeof code === "number") && { code }),
+    ...(cause !== undefined && depth < 5 && { cause: errorDetail(cause, depth + 1) }),
+    ...(nested.length &&
+      depth < 5 && { errors: nested.map((each) => errorDetail(each, depth + 1)) }),
+  };
+}
+
+/**
+ * A copy of `fields` that is safe to keep: no credentials, image or sound bytes, and bounded.
+ * Anything cut is listed by path with its full length, so a reader can tell it is incomplete.
+ */
+export function sanitize(fields: Record<string, unknown>, secrets: Iterable<string> = []) {
+  const truncated: Record<string, { length: number; kept: number }> = {};
+  const open = new Set<object>();
+  let chars = EVENT_CHARS;
+  let values = EVENT_VALUES;
+
+  const text = (value: string, path: string) => {
+    let safe = value;
+    for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
+    safe = safe
+      .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
+      .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`);
+    for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
+    const kept = Math.min(safe.length, FIELD_CHARS, chars);
+    chars -= kept;
+    if (kept === safe.length) return safe;
+    truncated[path] = { length: safe.length, kept };
+    return safe.slice(0, kept);
+  };
+
+  const copy = (value: unknown, path: string, depth: number): unknown => {
+    if (typeof value === "string") return text(value, path);
+    if (typeof value === "bigint") return String(value);
+    if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+    if (typeof value !== "object") return undefined;
+    if (value instanceof Error) return copy(errorDetail(value), path, depth);
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
+      return `[omitted ${value.byteLength} bytes]`;
+    if (open.has(value)) return "[circular]";
+    if (depth >= MAX_DEPTH) return "[omitted: nested too deeply]";
+    open.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const kept: unknown[] = [];
+        for (const [index, item] of value.entries()) {
+          if (--values < 0) break;
+          kept.push(copy(item, `${path}[${index}]`, depth + 1) ?? null);
+        }
+        if (kept.length < value.length)
+          truncated[path] = { length: value.length, kept: kept.length };
+        return kept;
+      }
+      const entries = Object.entries(
+        value instanceof Map
+          ? Object.fromEntries(value)
+          : value instanceof Set
+            ? [...value]
+            : value,
+      );
+      const kept: Record<string, unknown> = {};
+      let count = 0;
+      for (const [key, item] of entries) {
+        if (--values < 0) {
+          truncated[path] = { length: entries.length, kept: count };
+          break;
+        }
+        count++;
+        const hidden =
+          sensitiveKey.test(key) && item !== null && /^(?:string|object)$/u.test(typeof item);
+        kept[text(key, `${path} name`)] = hidden
+          ? "[redacted]"
+          : copy(item, path ? `${path}.${key}` : key, depth + 1);
+      }
+      return kept;
+    } catch {
+      return "[unreadable]";
+    } finally {
+      open.delete(value);
+    }
+  };
+
+  const safe = copy(fields, "", 0) as Record<string, unknown>;
+  return Object.keys(truncated).length ? { ...safe, truncated } : safe;
+}

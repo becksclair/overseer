@@ -8,6 +8,7 @@ import {
   FOREGROUND_PROVIDER,
   isForegroundModel,
   BrainOperatorManager,
+  type BrainDiagnostic,
   type BrainTranscripts,
   OllamaCloudChildManager,
   ollamaCloudAmbientSettings,
@@ -140,6 +141,8 @@ export function brainFromEnvironment(
   foregroundRule?: string,
   /** Set when the service may offer saved procedures, so a new session generation looks for them. */
   offersProcedures = false,
+  /** Receives every step of every brain run for the local diagnostics log. */
+  onDiagnostic?: (event: BrainDiagnostic) => void,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment);
   const manager = new BrainOperatorManager({
@@ -159,6 +162,7 @@ export function brainFromEnvironment(
     projectId: BRAIN_PROJECT_ID,
     transcripts,
     ...(routineTranscripts && { routineTranscripts }),
+    ...(onDiagnostic && { onDiagnostic }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
   return fireworksKeyFile

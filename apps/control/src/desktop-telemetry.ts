@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRouteReason } from "@overseer/provider-openai";
+import { note } from "./diagnostic-note.ts";
 import type { SkyCause } from "./sky-desktop-native.ts";
 
 const kinds = [
@@ -201,6 +202,10 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
 
 /** Synthetic runs only. A missing, full or unusable trace must never affect the call. */
 export function desktopTelemetry(event: DesktopEvent): void {
+  const { kind, id: task, stepId: step, ...detail } = event;
+  // The gateway gives the local log its routes itself, with the turn they belong to.
+  if (kind !== "route")
+    note(`desktop.${kind}`, { ...(task && { task }), ...(step && { step }), ...detail });
   const safe = projectDesktopEvent(event);
   if (safe) appendEvidence(safe);
 }

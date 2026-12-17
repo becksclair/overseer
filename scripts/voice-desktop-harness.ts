@@ -53,7 +53,7 @@
  *     scripts/voice-desktop-harness.ts --outfile dist/voice-desktop-harness
  */
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
-import { copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -532,6 +532,10 @@ async function main() {
     await app.exited;
   };
   const keepTrace = () => {
+    // The log the released app keeps, so a call here can be read the way one of the owner's is.
+    const diagnostics = join(daemonDirectory, "diagnostics");
+    if (existsSync(diagnostics))
+      cpSync(diagnostics, join(selected.evidence, "diagnostics"), { recursive: true });
     report.desktopTrace = trace !== undefined && existsSync(trace);
     if (report.desktopTrace) copyFileSync(trace!, join(selected.evidence, "desktop-trace.jsonl"));
     // What she was told about the work, beside the trace, which never holds any words.
