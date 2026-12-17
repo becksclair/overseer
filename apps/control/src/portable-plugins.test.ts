@@ -373,3 +373,72 @@ test("discovers OpenAI interface/auth extensions, .claude-plugin manifests, and 
     readPortablePluginReferenceContent(bifrost.root, "skills/bex-tv/SKILL.md", "../../plugin.json"),
   ).rejects.toThrow("Invalid plugin reference path.");
 });
+
+test("parses plugin skill execution overrides and reports warnings through diagnostics", async () => {
+  const { discoverPortablePluginPackages, readPortablePluginSkillContent } =
+    await import("./portable-plugins.ts");
+  using local = fixture();
+  local.put("packs/overrides/plugin.json", {
+    $schema: `${schema}plugin.schema.json`,
+    name: "overrides",
+  });
+  local.put(
+    "packs/overrides/skills/fast/SKILL.md",
+    "---\nname: fast\ndescription: Fast skill\nmodel: gpt-6.2-sol\neffort: max\n---\nBody\n",
+  );
+  local.put(
+    "packs/overrides/skills/conflict/SKILL.md",
+    "---\nname: conflict\ndescription: Conflict skill\nmodel: inherit\neffort: high\nthinking: true\n---\nBody\n",
+  );
+  local.put(
+    "packs/overrides/skills/invalid/SKILL.md",
+    "---\nname: invalid\ndescription: Invalid skill\nmodel: 'bad model'\neffort: extreme\n---\nBody\n",
+  );
+
+  const rich = await discoverPortablePluginPackages([join(local.home, "packs")]);
+  expect(rich.plugins[0]?.components.skills).toEqual([
+    {
+      name: "conflict",
+      description: "Conflict skill",
+      path: "skills/conflict/SKILL.md",
+    },
+    {
+      name: "fast",
+      description: "Fast skill",
+      path: "skills/fast/SKILL.md",
+      executionOverride: { model: "gpt-6.2-sol", effort: "xhigh" },
+    },
+    {
+      name: "invalid",
+      description: "Invalid skill",
+      path: "skills/invalid/SKILL.md",
+    },
+  ]);
+  expect(rich.diagnostics.map(({ message }) => message)).toEqual([
+    'Skill frontmatter sets both "effort" and "thinking"; ignored both overrides.',
+    'Ignored invalid "model" frontmatter override.',
+    'Ignored invalid "effort" frontmatter override.',
+  ]);
+
+  const listed = await import("./portable-plugins.ts").then((mod) =>
+    mod.discoverPortablePlugins([join(local.home, "packs")]),
+  );
+  expect(listed.plugins[0]?.components.skills).toEqual([
+    { name: "conflict", path: "skills/conflict/SKILL.md" },
+    {
+      name: "fast",
+      path: "skills/fast/SKILL.md",
+      executionOverride: { model: "gpt-6.2-sol", effort: "xhigh" },
+    },
+    { name: "invalid", path: "skills/invalid/SKILL.md" },
+  ]);
+
+  const warnings: string[] = [];
+  const content = await readPortablePluginSkillContent(
+    join(local.home, "packs/overrides"),
+    "skills/fast/SKILL.md",
+    (warning) => warnings.push(warning),
+  );
+  expect(content.executionOverride).toEqual({ model: "gpt-6.2-sol", effort: "xhigh" });
+  expect(warnings).toEqual([]);
+});

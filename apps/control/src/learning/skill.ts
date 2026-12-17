@@ -5,6 +5,7 @@ import { lstat, mkdir, open, readFile, readdir, realpath, rm, stat } from "node:
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { operatorSkillsDirectory } from "@overseer/t3-operator";
+import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
 
 /** Skills the scheduled review may create or replace; everything else stays hand-maintained. */
 export const LEARNED_AUTHOR = "kate-learning";
@@ -38,6 +39,7 @@ export type SkillMetadata = {
   author: string | null;
   learned: boolean;
   hidden?: true;
+  executionOverride?: SkillModelEffortOverride;
 };
 
 export type SkillSummary = {
@@ -95,7 +97,10 @@ function hasControlChars(value: string): boolean {
 }
 
 /** Parse YAML frontmatter safely into normalized skill metadata, or `null` when absent/malformed. */
-export function parseSkillFrontmatter(content: string): SkillMetadata | null {
+export function parseSkillFrontmatter(
+  content: string,
+  onWarning?: (message: string) => void,
+): SkillMetadata | null {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) return null;
   let parsed: unknown;
@@ -107,12 +112,15 @@ export function parseSkillFrontmatter(content: string): SkillMetadata | null {
   if (!isPlainObject(parsed)) return null;
   const metadata = isPlainObject(parsed.metadata) ? parsed.metadata : null;
   const author = typeof metadata?.author === "string" ? metadata.author : null;
+  const parsedOverride = parseSkillModelEffort(parsed);
+  for (const warning of parsedOverride.warnings) onWarning?.(warning);
   return {
     name: typeof parsed.name === "string" ? parsed.name : null,
     description: typeof parsed.description === "string" ? parsed.description.trim() : "",
     author,
     learned: author === LEARNED_AUTHOR,
     ...(parsed["disable-model-invocation"] === true && { hidden: true }),
+    ...(parsedOverride.override && { executionOverride: parsedOverride.override }),
   };
 }
 

@@ -93,6 +93,9 @@ export const skillMetadata = z.object({
     .max(64)
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   description: text.max(1024),
+  model: z.unknown().optional(),
+  effort: z.unknown().optional(),
+  thinking: z.unknown().optional(),
 });
 
 export const agentMcpConfig = z.strictObject({

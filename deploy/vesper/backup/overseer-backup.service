@@ -1,0 +1,21 @@
+[Unit]
+Description=Back up Overseer and Hindsight data to Restic on Vesper
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=bex
+Group=bex
+UMask=0077
+EnvironmentFile=/srv/vesper/overseer-backup/backup.env
+ExecStart=/srv/vesper/overseer-backup/vesper-backup.sh
+Environment=RESTIC_CACHE_DIR=/tmp/vesper-backup-restic-cache
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
