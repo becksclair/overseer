@@ -866,7 +866,7 @@ async function startDaemon(
             ...(quietPrepFallback && { fallback: quietPrepFallback }),
           },
         }
-      : brain.foreground
+      : operatorDriver === "brain" && !process.env.OVERSEER_BACKGROUND_INSTANCE && brain.foreground
         ? {
             quietPrep: {
               brain: brain.manager,

@@ -95,7 +95,25 @@ export class PluginApprovals {
       decision,
       signal: callSignal,
     }) => {
-      const destructive = tool.annotations?.destructiveHint === true;
+      const destructive =
+        tool.annotations?.readOnlyHint !== true && tool.annotations?.destructiveHint !== false;
+      const session = scope.sessionId;
+      const signals: AbortSignal[] = [this.#shutdown.signal];
+      if (options.signal) signals.push(options.signal);
+      if (callSignal) signals.push(callSignal);
+      const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+      const valid = () => !signal.aborted && current();
+      if (!valid()) {
+        options.onDecision?.({
+          plugin,
+          server,
+          mcpTool: tool.name,
+          destructive,
+          decision,
+          approved: false,
+        });
+        return false;
+      }
       if (decision === "allow") {
         options.onDecision?.({
           plugin,
@@ -108,13 +126,7 @@ export class PluginApprovals {
         return true;
       }
 
-      const session = scope.sessionId;
-      const signals: AbortSignal[] = [this.#shutdown.signal];
-      if (options.signal) signals.push(options.signal);
-      if (callSignal) signals.push(callSignal);
-      const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
-      const valid = () => !signal.aborted && current();
-      if (!valid() || !canShow() || this.#pending.has(session)) {
+      if (!canShow() || this.#pending.has(session)) {
         options.onDecision?.({
           plugin,
           server,

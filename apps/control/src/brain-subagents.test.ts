@@ -478,6 +478,62 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     expect(await pendingDecision).toBe(true);
     expect(approvals.currentCard(scope)).toBeUndefined();
 
+    // Unannotated non-read-only tool is treated as destructive per MCP default semantics.
+    const unannotatedCall = authorize({
+      plugin: "media-mcp",
+      server: "media",
+      tool: {
+        name: "add_transfer",
+        inputSchema: { type: "object" },
+      },
+      arguments: { url: "magnet:?xt=urn:btih:123" },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+    });
+    expect(approvals.currentCard(scope)?.args.destructive).toBe(true);
+    approvals.respond(
+      {
+        protocolVersion: 1,
+        eventId: "ev-deny-unannotated",
+        commandId: "cmd-deny-unannotated",
+        type: "ApprovalRespond",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        taskId: "task-1",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: new Date().toISOString(),
+        payload: { approvalId: approvals.currentCard(scope)!.approvalId, decision: "deny" },
+      },
+      scope,
+      false,
+    );
+    expect(await unannotatedCall).toBe(false);
+
+    // Even decision="allow" must be denied once the parent dispatch is no longer current.
+    let active = false;
+    const staleAuthorize = approvals.bind(
+      scope,
+      () => active,
+      () => true,
+      () => {},
+    );
+    expect(
+      await staleAuthorize({
+        plugin: "sky-bifrost-mcp",
+        server: "sky-bifrost",
+        tool: {
+          name: "now_playing",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: true },
+        },
+        arguments: {},
+        permissionTier: "allow_low_risk",
+        decision: "allow",
+      }),
+    ).toBe(false);
+
     // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
     const abortCtrl = new AbortController();
     const abortedCall = authorize({
@@ -568,12 +624,29 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
       contextEpoch: generation.contextEpoch,
     };
 
-    // Voice delegation uses trigger="read-only": must expose list_plugins + spawn_agent.
+    // Generic read-only turns (e.g., wakes or attachment-downgraded turns) do NOT get subagents.
+    const genericReadOnly = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+    );
+    expect(genericReadOnly).toBeDefined();
+    const genericNames = genericReadOnly!.tools.map((t) => t.name);
+    expect(genericNames).not.toContain("list_plugins");
+    expect(genericNames).not.toContain("spawn_agent");
+    expect(genericNames).not.toContain("send_input");
+
+    // Live voice delegations opt in via allowVoicePlugins=true and expose list_plugins + spawn_agent.
     const voiceTools = service.bindOperatorTools(
       activeScope,
       "read-only",
       Promise.resolve(true),
       () => true,
+      undefined,
+      undefined,
+      false,
+      true,
     );
     expect(voiceTools).toBeDefined();
     const voiceNames = voiceTools!.tools.map((t) => t.name);

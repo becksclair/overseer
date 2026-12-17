@@ -3781,6 +3781,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
       lookup?: DesktopLookup,
       ephemeralReplay = false,
+      allowVoicePlugins = false,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
@@ -3950,8 +3951,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
       }
+      // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
+      // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
+      // Analysis Mode read-only replay.
       const subagentBinding =
-        !lookup && options.brainSubagents
+        !lookup &&
+        options.brainSubagents &&
+        (trigger === "user" || allowVoicePlugins || ephemeralReplay)
           ? options.brainSubagents.bind({
               sessionId,
               threadGeneration: expected.threadGeneration,

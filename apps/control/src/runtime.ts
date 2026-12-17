@@ -158,8 +158,8 @@ type ActiveTask = TaskDispatch & {
   latestAcceptedFollowup?: string;
   /** The initial run ended or handed over to another turn of this task. */
   foregroundToolsClosed?: boolean;
-  /** Trust level of the initial foreground tool binding (`"user"` vs `"read-only"`). */
-  foregroundToolsTrigger?: DaemonToolTrigger;
+  /** True only for live voice delegations (no untrusted attachments) bound with voice plugin tools. */
+  foregroundToolsVoiceOnly?: boolean;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -2087,6 +2087,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       foregroundTools?: {
         scope: DaemonToolScope;
         trigger: DaemonToolTrigger;
+        allowVoicePlugins?: boolean;
         lookup?: DesktopLookup;
         isCurrent?: () => boolean;
         /** Takes the task without the operator. False only when nothing was sent. */
@@ -2239,7 +2240,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 ? "read-only"
                 : foregroundTools.trigger
               : undefined;
-            if (effectiveTrigger) claimed.foregroundToolsTrigger = effectiveTrigger;
+            const allowVoicePlugins = Boolean(
+              foregroundTools?.allowVoicePlugins && !attachments!.length,
+            );
+            claimed.foregroundToolsVoiceOnly =
+              allowVoicePlugins && effectiveTrigger === "read-only";
             const tools =
               admission &&
               foregroundTools &&
@@ -2256,6 +2261,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   (foregroundTools.isCurrent?.() ?? true),
                 callWeather,
                 foregroundTools.lookup,
+                false,
+                allowVoicePlugins,
               );
             // A correction of a completed file change has only file tools.
             // Its independent Finder check replaces the window observation.
@@ -2621,9 +2628,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
-    // Keep same-trust read-only voice tools open across a mid-turn voice steer so in-flight
-    // subagent/tool results are not discarded; close tools on privileged tasks or queued turns.
-    if (action.delivery !== "steer" || task.foregroundToolsTrigger !== "read-only") {
+    // Keep live voice read-only/plugin tools open across a mid-turn voice steer so in-flight
+    // subagent/tool results are not discarded; close tools on privileged, attachment, or queued turns.
+    if (action.delivery !== "steer" || !task.foregroundToolsVoiceOnly) {
       task.foregroundToolsClosed = true;
     }
     try {
@@ -5833,6 +5840,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           ? {
               scope: { ...toolContext, taskId: delegatedTaskId, dispatchId: commandId },
               trigger: "read-only",
+              allowVoicePlugins: true,
               isCurrent: isCurrentCall,
             }
           : undefined,

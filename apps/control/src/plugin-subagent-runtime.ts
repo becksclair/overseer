@@ -551,7 +551,9 @@ export async function createPluginSubagentRuntime(
                       plugin: invocation.plugin,
                       server: invocation.server,
                       tool: invocation.tool.name,
-                      destructive: invocation.tool.annotations?.destructiveHint === true,
+                      destructive:
+                        invocation.tool.annotations?.readOnlyHint !== true &&
+                        invocation.tool.annotations?.destructiveHint !== false,
                       permissionTier: invocation.permissionTier,
                       approved,
                     });

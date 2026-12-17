@@ -60,12 +60,14 @@ type Snapshot = {
 
 function options(argv: string[]) {
   const says: string[] = [];
+  const seedPlugins: string[] = [];
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
     if (argument === "--no-build" || argument === "--no-record") flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
+    else if (argument === "--seed-plugin") seedPlugins.push(argv[++index] ?? "");
     else if (argument.startsWith("--")) values.set(argument, argv[++index] ?? "");
     else throw new Error(`Unexpected argument: ${argument}`);
   }
@@ -98,6 +100,7 @@ function options(argv: string[]) {
         }
       : undefined,
     seedPluginsFrom: values.get("--seed-plugins-from"),
+    seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
   };
@@ -529,13 +532,13 @@ export async function placeCall(
     }
   };
   // Children outlive this process if it is killed, so stop them on a signal too.
-  for (const signal of ["SIGINT", "SIGTERM"] as const)
-    process.once(signal, () => {
-      page?.close();
-      void stopChildren()
-        .then(() => rm(scratch, { recursive: true, force: true }))
-        .finally(() => process.exit(1));
-    });
+  const onSignal = () => {
+    page?.close();
+    void stopChildren()
+      .then(() => rm(scratch, { recursive: true, force: true }))
+      .finally(() => process.exit(1));
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
     if (selected.build) {
       const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
@@ -556,7 +559,7 @@ export async function placeCall(
       const oauthSource = join(selected.seedPluginsFrom, "oauth");
       const oauthDest = join(scratch, "plugin-state", "oauth");
       await mkdir(join(scratch, "plugin-state"), { recursive: true, mode: 0o700 });
-      await cp(oauthSource, oauthDest, { recursive: true }).catch(() => undefined);
+      await cp(oauthSource, oauthDest, { recursive: true });
     }
 
     const [controlPort, debugPort] = [await freePort(), await freePort()];
@@ -597,7 +600,9 @@ export async function placeCall(
       const snap = (await listRes.json()) as {
         plugins: Array<{ name: string; enabled: boolean }>;
       };
+      const allowlist = selected.seedPlugins.length > 0 ? new Set(selected.seedPlugins) : undefined;
       for (const plugin of snap.plugins) {
+        if (allowlist && !allowlist.has(plugin.name)) continue;
         const enableRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/enable`, {
           method: "POST",
           headers,
@@ -608,11 +613,16 @@ export async function placeCall(
             `Failed to enable seeded plugin "${plugin.name}": HTTP ${enableRes.status}`,
           );
         }
-        await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/permission`, {
+        const permRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/permission`, {
           method: "POST",
           headers,
           body: JSON.stringify({ plugin: plugin.name, permissionTier: "allow_low_risk" }),
         });
+        if (!permRes.ok) {
+          throw new Error(
+            `Failed to set permission tier for seeded plugin "${plugin.name}": HTTP ${permRes.status}`,
+          );
+        }
       }
       const afterRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
       if (afterRes.ok) report.seededPlugins = await afterRes.json();
@@ -939,6 +949,7 @@ export async function placeCall(
     // No ledger means the daemon never got as far as creating it.
     report.ledgerError = error instanceof Error ? error.message : String(error);
   } finally {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, onSignal);
     page?.close();
     await stopChildren();
     await rm(scratch, { recursive: true, force: true });
