@@ -150,6 +150,25 @@ function declined(answer: AssistantMessage) {
   return /\[unfinished\]/iu.test(text) || !text.replaceAll(/unfinished|[^\p{L}\p{N}]/giu, "");
 }
 
+/**
+ * An answer about a browser or a terminal often quotes an address. Keep the answer, with each
+ * address cut to the site's name: nothing in it can be followed, and a site is what she would say.
+ */
+function withoutLinks(text: string) {
+  return text
+    .replaceAll(/\[([^\]\n]*)\]\([^)\n]*\)/gu, "$1")
+    .replaceAll(
+      /\b(?:([a-z][a-z0-9+.-]*):\/\/|www\.)([^\s<>"'`)\]]*)/giu,
+      (_, scheme: string | undefined, rest: string) => {
+        const site = /^https?$/iu.test(scheme ?? "http")
+          ? /^(?:[^/?#@]*@)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)/iu.exec(rest)?.[1]
+          : undefined;
+        return (site ?? "a link") + (/[.,;:!?]+$/u.exec(rest)?.[0] ?? "");
+      },
+    )
+    .replaceAll(/\bmailto:/giu, "");
+}
+
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 
@@ -3652,17 +3671,19 @@ export class ObservationRun {
       // Remove the marker here, before either Live or history sees the reply.
       const observed = /^[*_]*\[observed\]/iu.test(text);
       const marked = text;
-      text = text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, "").trim();
+      text = withoutLinks(
+        text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, ""),
+      ).trim();
       if (!text) {
         // A repeated decline carries no answer. Ask once for the blocker instead.
         if (mayClarify && /\[unfinished\]/iu.test(marked) && desktop.observationOnly?.())
           return "report";
         throw unavailable();
       }
-      // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
+      // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

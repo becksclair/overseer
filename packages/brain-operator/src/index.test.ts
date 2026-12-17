@@ -11971,7 +11971,6 @@ describe("Fireworks foreground Brain", () => {
     ["route", "recentViews"],
     ["repeat", "repeated_input"],
     ["call id", "private-call-0"],
-    ["link", "https://example.test/private-link"],
     ["arguments", '{"text":"private-text"}'],
     ["encoded image", sample],
     ["old image fragment", sample.slice(18, 82)],
@@ -11983,6 +11982,29 @@ describe("Fireworks foreground Brain", () => {
     expect(texts(events)).toEqual([]);
     expect(rejections).toEqual([["invalid_output"]]);
     expect(JSON.stringify(transcripts.commits)).not.toContain(echo);
+  });
+
+  test.each([
+    [
+      "I ran yt-dlp -I 1 https://www.youtube.com/@OpenAI/videos. It finished.",
+      "I ran yt-dlp -I 1 youtube.com. It finished.",
+    ],
+    [
+      'The command was `yt-dlp "https://user:word@www.example.test:8080/a?b=private-link"`.',
+      'The command was `yt-dlp "example.test"`.',
+    ],
+    ["See [the channel](https://example.test/private-link) page.", "See the channel page."],
+    [
+      "Open at www.example.test/private-link, or file:///private-link.",
+      "Open at example.test, or a link.",
+    ],
+    ["Saved Title [QVjQIHkpx1I] (38 MB).", "Saved Title [QVjQIHkpx1I] (38 MB)."],
+    ["The result is [open](private-link).", "The result is open."],
+  ])("desktop keeps an answer that quotes an address: %s", async (answer, spoken) => {
+    const { run, state, rejections } = await desktopSetup();
+    state.final = answer;
+    expect(texts(await run())).toEqual([spoken]);
+    expect(rejections).toEqual([]);
   });
 
   test.each([
@@ -12067,7 +12089,6 @@ describe("Fireworks foreground Brain", () => {
     ["line-wrapped observation id", "private-\ntoken"],
     ["line-wrapped call id", "private-\ncall-0"],
     ["untrusted fence tag", `<untrusted_data_${"a".repeat(32)}>`],
-    ["markdown link", "[open](private-link)"],
   ])("desktop suppresses malformed echo, token or wrapped id (%s)", async (_kind, echo) => {
     const { run, state, transcripts, rejections } = await desktopSetup();
     state.final = `The result is ${echo}`;
