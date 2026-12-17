@@ -32,11 +32,19 @@ test("a request needs the expected words and Mac work that did not fail", () => 
   const trace = [
     row(11_000, "request", "start", "a"),
     row(12_000, "delivery", "final", "a"),
+    row(51_000, "request", "start", "c"),
+    row(52_000, "cancellation", undefined, "c"),
     row(31_000, "request", "start", "b"),
     { ...row(40_000, "failure", "failed", "b"), operation: "invalid_output" },
     row(40_001, "delivery", "final", "b"),
   ];
-  const lines = [request(10_000, "find-page"), request(30_000, "download"), asked(35_000)];
+  const lines = [
+    request(10_000, "find-page"),
+    request(30_000, "download"),
+    asked(35_000),
+    request(50_000, "check"),
+    request(60_000, "thanks"),
+  ];
   const judged = (words: string, says = ["OpenAI"], line = "find-page") =>
     requestAnswers({
       trace,
@@ -54,9 +62,11 @@ test("a request needs the expected words and Mac work that did not fail", () => 
   expect(judged("It's Open AI's channel.")).toEqual([
     { label: "find-page", missing: null, failed: null },
     { label: "download", missing: null, failed: "invalid_output" },
+    { label: "check", missing: null, failed: "never finished" },
+    { label: "thanks", missing: null, failed: "never started" },
   ]);
   expect(judged("I can't find that window.")[0]).toMatchObject({ missing: ["OpenAI"] });
-  expect(judged("Yes.", ["YouTube"], "find-behind")[2]).toEqual({
+  expect(judged("Yes.", ["YouTube"], "find-behind")[4]).toEqual({
     label: "find-behind",
     missing: ["YouTube"],
     failed: null,

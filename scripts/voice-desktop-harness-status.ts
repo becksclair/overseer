@@ -96,7 +96,7 @@ export type RequestAnswer = {
   label: string;
   /** None of the expected words were heard before the caller's next request. */
   missing: string[] | null;
-  /** Why the Mac work behind it ended without an answer of its own. */
+  /** Why no Mac work behind it ended in an answer of its own. */
   failed: string | null;
 };
 
@@ -130,9 +130,10 @@ export function requestAnswers({
         )
         .map(({ id }) => id),
     );
-    const failure = trace.find(
-      ({ kind, status, id }) => kind === "failure" && status === "failed" && started.has(id),
-    );
+    const own = trace.filter(({ id }) => started.has(id));
+    const failure = own.find(({ kind, status }) => kind === "failure" && status === "failed");
+    const delivered = own.some(({ kind, status }) => kind === "delivery" && status === "final");
+    const why = !started.size ? "never started" : delivered ? null : "never finished";
     const heard = spelled(
       voiceEvents
         .filter(
@@ -149,7 +150,7 @@ export function requestAnswers({
       {
         label,
         missing: says && !says.some((words) => heard.includes(spelled(words))) ? says : null,
-        failed: failure ? (failure.operation ?? "failed") : null,
+        failed: failure ? (failure.operation ?? "failed") : why,
       },
     ];
   });

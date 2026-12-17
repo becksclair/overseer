@@ -395,6 +395,11 @@ test("the reader picks calls by number, session or file, and says what is missin
   expect(last).toContain("[900 characters, --all prints them]");
   expect(last).toContain("[text: 900 of 5000 kept in the log]");
   expect(last).toContain("1 incomplete line skipped.");
+  // A desktop that only connected is no call.
+  const connected = join(root, "diagnostics-20260102T000000Z-1-0.jsonl");
+  writeFileSync(connected, text(event(9000, "computer_use.state", { session: "c" })));
+  expect(await read([], root)).toContain("Call b");
+  expect(await read(["--session", "c"], root)).toContain("Call c");
   expect(await read(["--last", "2"], root)).toContain("Caller: First");
   expect(await read(["--session", "a"], root)).not.toContain("Call b");
   expect(await read(["--file", join(root, name), "--all"])).toContain("x".repeat(900));

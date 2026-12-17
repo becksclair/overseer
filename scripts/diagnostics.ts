@@ -222,7 +222,9 @@ export async function read(args: string[], folder?: string): Promise<string> {
   const calls = callsIn(events).filter(
     (call) => values.session === undefined || call.session === values.session,
   );
-  const chosen = values.session === undefined ? calls.slice(-last) : calls;
+  // A desktop that only connected has a session too. It is shown when there is nothing better.
+  const real = calls.filter(({ events: own }) => own.some(({ type }) => type === "call.start"));
+  const chosen = values.session === undefined ? (real.length ? real : calls).slice(-last) : calls;
   return [
     ...(chosen.length ? chosen.map((call) => timeline(call, values.all)) : ["No matching call."]),
     ...(unreadable ? [`${unreadable} incomplete line${unreadable > 1 ? "s" : ""} skipped.`] : []),
