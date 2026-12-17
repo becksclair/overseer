@@ -275,7 +275,7 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
     expect(inspected.data.events.map((e) => e.eventType)).toContain("spawn");
     expect(inspected.data.events.map((e) => e.eventType)).toContain("input");
 
-    // Cross-session isolation: sessionB cannot read or close sessionA's subagent
+    // Cross-session AND cross-generation isolation: sessionB and generation 2 cannot read/wait/close
     const bindingB = coordinator.bind({
       sessionId: sessionB,
       threadGeneration: 1,
@@ -287,6 +287,33 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
       { toolCallId: "t6" },
     )) as { kind: string };
     expect(crossRead.kind).toBe("denied");
+
+    const bindingGen2 = coordinator.bind({
+      sessionId: sessionA,
+      threadGeneration: 2,
+      isCurrent: () => true,
+    });
+    expect(
+      (
+        (await bindingGen2.invoke("read_agent", { target: agentId }, { toolCallId: "t6b" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
+    expect(
+      (
+        (await bindingGen2.invoke("wait_agent", { targets: [agentId] }, { toolCallId: "t6c" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
+    expect(
+      (
+        (await bindingGen2.invoke("close_agent", { target: agentId }, { toolCallId: "t6d" })) as {
+          kind: string;
+        }
+      ).kind,
+    ).toBe("denied");
 
     // Analysis Mode can introspect subagents cleanly AND blocks mutating replay_tool calls
     const analysisBinding = createAnalysisToolBinding({
@@ -328,13 +355,15 @@ test("BrainSubagentCoordinator handles list_plugins, delta cues, warm follow-up 
     expect(analysisDetail.agent.loadedSkills).toEqual(["media-mcp/watch-tonight"]);
     expect(analysisDetail.transcript.length).toBeGreaterThanOrEqual(4);
 
-    const blockedReplay = (await analysisBinding.invoke(
-      "replay_tool",
-      { toolName: "spawn_agent", arguments: {}, reason: "test" },
-      { toolCallId: "a3" },
-    )) as { ok: boolean; code: string };
-    expect(blockedReplay.ok).toBe(false);
-    expect(blockedReplay.code).toBe("ANALYSIS_TOOL_BLOCKED");
+    for (const blockedTool of ["spawn_agent", "send_input", "wait_agent", "close_agent"]) {
+      const blockedReplay = (await analysisBinding.invoke(
+        "replay_tool",
+        { toolName: blockedTool, arguments: {}, reason: "test" },
+        { toolCallId: `a3-${blockedTool}` },
+      )) as { ok: boolean; code: string };
+      expect(blockedReplay.ok).toBe(false);
+      expect(blockedReplay.code).toBe("ANALYSIS_TOOL_BLOCKED");
+    }
 
     const allowedReplay = (await analysisBinding.invoke(
       "replay_tool",
@@ -445,6 +474,26 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     );
     expect(receipt.outcome.status).toBe("succeeded");
     expect(await pendingDecision).toBe(true);
+    expect(approvals.currentCard(scope)).toBeUndefined();
+
+    // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
+    const abortCtrl = new AbortController();
+    const abortedCall = authorize({
+      plugin: "tidal-connector\u200B",
+      server: "tidal",
+      tool: {
+        name: "delete_playlist",
+        inputSchema: { type: "object" },
+        annotations: { destructiveHint: true },
+      },
+      arguments: { note: "bad\u0000text\u202E" },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+      signal: abortCtrl.signal,
+    });
+    expect(approvals.currentCard(scope)?.args.plugin).toBe("tidal-connector");
+    abortCtrl.abort();
+    expect(await abortedCall).toBe(false);
     expect(approvals.currentCard(scope)).toBeUndefined();
   } finally {
     approvals.close();

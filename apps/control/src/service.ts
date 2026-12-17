@@ -170,6 +170,7 @@ type SocketData = {
   desktopSnapshotActions?: boolean;
   actionApprovalCards?: boolean;
   codingApprovalCards?: boolean;
+  pluginApprovalCards?: boolean;
   draftCards?: boolean;
   reminderPauseCards?: boolean;
   reminderCreateCards?: boolean;
@@ -1013,7 +1014,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
               : undefined) ??
-            (scope ? pluginApprovals.currentCard(scope) : undefined) ??
+            (socket.data.pluginApprovalCards && scope
+              ? pluginApprovals.currentCard(scope)
+              : undefined) ??
             (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
@@ -2989,6 +2992,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               init.owner === "desktop" &&
               data.principal.kind === "admin" &&
               value.codingApprovalCards === 1;
+            data.pluginApprovalCards = data.actionApprovalCards && value.pluginApprovalCards === 1;
             data.draftCards = value.draftCards === 1;
             data.reminderPauseCards =
               data.principal.kind === "admin" &&
@@ -3443,8 +3447,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
             command.type === "ApprovalRespond" &&
             command.payload.approvalId.startsWith(pluginApprovalPrefix)
           ) {
-            if (!data.actionApprovalCards && !lookup)
-              throw new Error("No action card is available");
+            if (!data.pluginApprovalCards && !lookup)
+              throw new Error("No plugin approval card is available");
             if (!data.epoch) throw new Error("Control session is incomplete");
             ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
             if (!daemonToolOwner(command.sessionId, socket))
@@ -3840,7 +3844,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     isCurrent,
                     () =>
                       targetFor(ledger.actionSession(sessionId), false)?.socket?.data
-                        .actionApprovalCards === true &&
+                        .pluginApprovalCards === true &&
                       !codingApprovals.currentCard(expected) &&
                       daemonTools.currentCard(expected, expected)?.state !== "pending",
                     refreshCards,

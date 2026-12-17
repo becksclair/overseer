@@ -11,6 +11,7 @@ export {
   actionApprovalControlMessageSchema,
   codingInstructionSchema,
   isDaemonApprovalId,
+  pluginMcpApprovalSchema,
 } from "./action-approval.ts";
 export type {
   ActionApproval,

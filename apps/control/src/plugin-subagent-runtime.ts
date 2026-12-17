@@ -168,7 +168,7 @@ export async function createPluginSubagentRuntime(
   const bindings = buildNamespaceBindings(plugins, pool);
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
   const loadedSkillKeys = new Set<string>();
-  const codeStore: Record<string, unknown> = {};
+  const codeStore = Object.create(null) as Record<string, unknown>;
   const autoLoadedSkillsOnInit: {
     plugin: string;
     skill: string;
@@ -543,33 +543,40 @@ export async function createPluginSubagentRuntime(
             }
 
             const callStarted = performance.now();
+            const wrappedAuthorize: PortableMcpCallAuthorization | undefined = options.authorize
+              ? async (invocation) => {
+                  const approved = await options.authorize!(invocation);
+                  if (invocation.decision === "require_approval") {
+                    const approvalDetail = sanitizeEventPayload({
+                      plugin: invocation.plugin,
+                      server: invocation.server,
+                      tool: invocation.tool.name,
+                      destructive: invocation.tool.annotations?.destructiveHint === true,
+                      permissionTier: invocation.permissionTier,
+                      approved,
+                    });
+                    store.appendEvent(agentId, voiceSessionId, "approval", approvalDetail);
+                    note("plugin.approval", {
+                      session: voiceSessionId,
+                      agentId,
+                      ...approvalDetail,
+                    });
+                  }
+                  return approved;
+                }
+              : undefined;
+
+            let outcome;
             try {
-              const outcome = await pool.callTool(
+              outcome = await pool.callTool(
                 { plugin: pkg.name, server: bindingForNs.serverName },
                 matched.name,
                 args ?? {},
                 {
                   signal: toolCtx.signal,
-                  authorize: options.authorize,
+                  authorize: wrappedAuthorize,
                 },
               );
-              const detail = sanitizeEventPayload({
-                plugin: pkg.name,
-                server: bindingForNs.serverName,
-                tool: matched.name,
-                argKeys:
-                  args && typeof args === "object" && !Array.isArray(args)
-                    ? Object.keys(args as Record<string, unknown>)
-                    : [],
-                isError: outcome.isError,
-                durationMs: outcome.durationMs,
-              });
-              store.appendEvent(agentId, voiceSessionId, "mcp_call", detail);
-              note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
-              if (outcome.isError) {
-                throw new Error(outcome.text || `MCP tool "${matched.name}" returned an error.`);
-              }
-              return outcome.data;
             } catch (error) {
               const durationMs = Math.round(performance.now() - callStarted);
               const authRequired = error instanceof PortableMcpAuthRequiredError;
@@ -587,6 +594,24 @@ export async function createPluginSubagentRuntime(
               note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
               throw error;
             }
+
+            const detail = sanitizeEventPayload({
+              plugin: pkg.name,
+              server: bindingForNs.serverName,
+              tool: matched.name,
+              argKeys:
+                args && typeof args === "object" && !Array.isArray(args)
+                  ? Object.keys(args as Record<string, unknown>)
+                  : [],
+              isError: outcome.isError,
+              durationMs: outcome.durationMs,
+            });
+            store.appendEvent(agentId, voiceSessionId, "mcp_call", detail);
+            note("plugin.mcp_call", { session: voiceSessionId, agentId, ...detail });
+            if (outcome.isError) {
+              throw new Error(outcome.text || `MCP tool "${matched.name}" returned an error.`);
+            }
+            return outcome.data;
           },
         });
 

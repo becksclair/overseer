@@ -168,11 +168,13 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
           options: [{ id: "reasoningEffort", value: "high" }],
         },
       };
-    } else {
+    } else if (entry.provider === "openai-codex") {
       config.plugin = {
         tandem,
         model: resolveTandem(source, tandem, entry, catalog).model,
       };
+    } else {
+      throw new Error(`${source}: plugin subagents require an openai-codex or fireworks tandem`);
     }
   }
   if (quiet?.adaptive) {

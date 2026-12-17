@@ -645,5 +645,22 @@ tandem = "plugin-fast"
         options: [{ id: "reasoningEffort", value: "high" }],
       },
     });
+    expect(() =>
+      parseSubagentsConfig(
+        `
+version = 1
+
+[tandems.plugin-bad]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+effort = "low"
+description = "Unsupported plugin provider"
+
+[subagents.plugin]
+tandem = "plugin-bad"
+`,
+        { providers: [...catalog.providers, ...anthropicCatalog().providers] },
+      ),
+    ).toThrow("openai-codex or fireworks");
   });
 });

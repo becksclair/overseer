@@ -83,7 +83,7 @@ const pluginApprovalId = z
     message: "Plugin approval ID must end with a UUID",
   });
 
-const pluginMcpApproval = z.strictObject({
+export const pluginMcpApprovalSchema = z.strictObject({
   state: z.literal("pending"),
   taskId: z.string().min(1),
   approvalId: pluginApprovalId,
@@ -99,7 +99,7 @@ const pluginMcpApproval = z.strictObject({
   }),
 });
 
-const actionApproval = z.union([watchApproval, codingApproval, pluginMcpApproval]);
+const actionApproval = z.union([watchApproval, codingApproval, pluginMcpApprovalSchema]);
 
 export const actionApprovalControlMessageSchema = z.strictObject({
   type: z.literal("action.approval"),
@@ -109,6 +109,6 @@ export const actionApprovalControlMessageSchema = z.strictObject({
 });
 
 export type CodingApproval = z.infer<typeof codingApproval>;
-export type PluginMcpApproval = z.infer<typeof pluginMcpApproval>;
+export type PluginMcpApproval = z.infer<typeof pluginMcpApprovalSchema>;
 export type ActionApproval = z.infer<typeof actionApproval>;
 export type ActionApprovalControlMessage = z.infer<typeof actionApprovalControlMessageSchema>;

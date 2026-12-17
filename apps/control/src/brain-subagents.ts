@@ -48,6 +48,7 @@ export const brainSubagentToolNames = [
 export const mutatingSubagentToolNames = new Set<string>([
   SPAWN_AGENT_TOOL_NAME,
   SEND_INPUT_TOOL_NAME,
+  WAIT_AGENT_TOOL_NAME,
   CLOSE_AGENT_TOOL_NAME,
 ]);
 
@@ -144,6 +145,7 @@ type LiveSubagent = {
   currentAuthorize?: PortableMcpCallAuthorization;
   activeRun?: Promise<void>;
   activeAbort?: AbortController;
+  turnLock: Promise<void>;
   closing: boolean;
   commandSeq: number;
 };
@@ -151,6 +153,10 @@ type LiveSubagent = {
 function sanitizeRecord<T extends Record<string, unknown>>(value: T): T {
   const secrets = new Set(environmentSecrets(process.env));
   return sanitize(value, secrets) as T;
+}
+
+function sanitizeText(text: string): string {
+  return sanitizeRecord({ text }).text as string;
 }
 
 function summarizeOAuthStatus(statuses: readonly PortableMcpOAuthStatus[]): PortableMcpOAuthStatus {
@@ -182,6 +188,9 @@ function summarizeAgent(record: BrainSubagentRecord) {
 export class BrainSubagentCoordinator {
   readonly #options: BrainSubagentCoordinatorOptions;
   readonly #live = new Map<string, LiveSubagent>();
+  readonly #reservedSpawnsBySession = new Map<string, number>();
+  readonly #sessionCloseEpoch = new Map<string, number>();
+  readonly #pluginCloseEpoch = new Map<string, number>();
   readonly #seenFingerprintBySession = new Map<string, string>();
   #closed = false;
 
@@ -271,10 +280,22 @@ export class BrainSubagentCoordinator {
   inspectSubagent(
     voiceSessionId: string,
     agentId: string,
-    options: { includeTranscript?: boolean; includeEvents?: boolean; eventLimit?: number } = {},
+    options: {
+      threadGeneration?: number;
+      includeTranscript?: boolean;
+      includeEvents?: boolean;
+      eventLimit?: number;
+    } = {},
   ): SubagentIntrospectionResult | undefined {
     const record = this.#options.store.get(agentId);
-    if (!record || record.voiceSessionId !== voiceSessionId) return undefined;
+    if (
+      !record ||
+      record.voiceSessionId !== voiceSessionId ||
+      (options.threadGeneration !== undefined &&
+        record.threadGeneration !== options.threadGeneration)
+    ) {
+      return undefined;
+    }
     const result: SubagentIntrospectionResult = { agent: record };
     if (options.includeEvents !== false) {
       result.events = this.#options.store.listEvents(agentId, options.eventLimit ?? 40);
@@ -295,6 +316,10 @@ export class BrainSubagentCoordinator {
 
   /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
   async closeForSession(voiceSessionId: string): Promise<void> {
+    this.#sessionCloseEpoch.set(
+      voiceSessionId,
+      (this.#sessionCloseEpoch.get(voiceSessionId) ?? 0) + 1,
+    );
     const matching = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === voiceSessionId,
     );
@@ -307,6 +332,7 @@ export class BrainSubagentCoordinator {
   }
 
   async closeForPlugin(pluginName: string): Promise<void> {
+    this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
   }
@@ -427,6 +453,7 @@ export class BrainSubagentCoordinator {
           const parsed = readAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid read_agent arguments." };
           const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
+            threadGeneration,
             includeTranscript: parsed.data.include_transcript ?? true,
             includeEvents: parsed.data.include_events ?? true,
             eventLimit: parsed.data.event_limit ?? 40,
@@ -448,7 +475,11 @@ export class BrainSubagentCoordinator {
           const parsed = closeAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid close_agent arguments." };
           const record = this.#options.store.get(parsed.data.target);
-          if (!record || record.voiceSessionId !== sessionId) {
+          if (
+            !record ||
+            record.voiceSessionId !== sessionId ||
+            record.threadGeneration !== threadGeneration
+          ) {
             return {
               kind: "denied",
               reason: `Subagent "${parsed.data.target}" was not found in this session.`,
@@ -495,7 +526,7 @@ export class BrainSubagentCoordinator {
         if (name === WAIT_AGENT_TOOL_NAME) {
           const parsed = waitAgentArgsSchema.safeParse(rawArgs ?? {});
           if (!parsed.success) return { kind: "denied", reason: "Invalid wait_agent arguments." };
-          return this.#handleWait(sessionId, parsed.data, call.signal);
+          return this.#handleWait(sessionId, threadGeneration, parsed.data, call.signal);
         }
 
         return { kind: "denied", reason: `Unknown subagent tool "${name}".` };
@@ -513,7 +544,8 @@ export class BrainSubagentCoordinator {
     const activeCount = [...this.#live.values()].filter(
       (entry) => entry.voiceSessionId === sessionId && !entry.closing,
     ).length;
-    if (activeCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+    const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
+    if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
       return {
         kind: "denied" as const,
         reason: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent or reuse one with send_input.`,
@@ -523,53 +555,80 @@ export class BrainSubagentCoordinator {
     const requestedPlugins = [...new Set(input.plugins ?? [])];
     const agentType: BrainSubagentType =
       input.agent_type ?? (requestedPlugins.length > 0 ? "plugin" : "general");
-
-    let scopedPackages: DiscoveredPortablePluginPackage[] = [];
-    if (agentType === "plugin") {
-      if (requestedPlugins.length === 0) {
-        return {
-          kind: "denied" as const,
-          reason:
-            'Plugin subagents require at least one enabled plugin name in "plugins". Call list_plugins first.',
-        };
-      }
-      const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
-      const byName = new Map(discovered.plugins.map((pkg) => [pkg.name, pkg]));
-      for (const name of requestedPlugins) {
-        const pkg = byName.get(name);
-        if (!pkg) {
-          return {
-            kind: "denied" as const,
-            reason: `Plugin "${name}" is not installed. Install it in Settings -> Plugins or call list_plugins.`,
-          };
-        }
-        const install = this.#options.stateStore.getInstallation(name);
-        if (!install?.enabled) {
-          return {
-            kind: "denied" as const,
-            reason: `Plugin "${name}" is installed but currently disabled. Enable it in Settings -> Plugins first.`,
-          };
-        }
-        scopedPackages.push(pkg);
-      }
+    if (agentType === "plugin" && requestedPlugins.length === 0) {
+      return {
+        kind: "denied" as const,
+        reason:
+          'Plugin subagents require at least one enabled plugin name in "plugins". Call list_plugins first.',
+      };
     }
 
-    const agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    const model = this.#options.resolveModel(agentType);
-    this.#options.store.create({
-      agentId,
-      voiceSessionId: sessionId,
-      threadGeneration,
-      agentType,
-      taskName: input.task_name,
-      plugins: requestedPlugins,
-      model,
-    });
+    // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
+    this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
+    const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
+    const pluginEpochs = new Map(
+      requestedPlugins.map((name) => [name, this.#pluginCloseEpoch.get(name) ?? 0]),
+    );
+    const isSpawnInvalidated = () =>
+      this.#closed ||
+      parentSignal?.aborted === true ||
+      (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
+      requestedPlugins.some(
+        (name) => (this.#pluginCloseEpoch.get(name) ?? 0) !== pluginEpochs.get(name),
+      );
 
+    let agentId: string | undefined;
     let pluginRuntime: PluginSubagentRuntime | undefined;
     let operator: OperatorContract | undefined;
     let liveRef: LiveSubagent | undefined;
+    let reservationReleased = false;
+    const releaseReservation = () => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      const cur = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
+      if (cur <= 1) this.#reservedSpawnsBySession.delete(sessionId);
+      else this.#reservedSpawnsBySession.set(sessionId, cur - 1);
+    };
+
     try {
+      const scopedPackages: DiscoveredPortablePluginPackage[] = [];
+      if (agentType === "plugin") {
+        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+        if (isSpawnInvalidated()) {
+          return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+        }
+        const byName = new Map(discovered.plugins.map((pkg) => [pkg.name, pkg]));
+        for (const name of requestedPlugins) {
+          const pkg = byName.get(name);
+          if (!pkg) {
+            return {
+              kind: "denied" as const,
+              reason: `Plugin "${name}" is not installed. Install it in Settings -> Plugins or call list_plugins.`,
+            };
+          }
+          const install = this.#options.stateStore.getInstallation(name);
+          if (!install?.enabled) {
+            return {
+              kind: "denied" as const,
+              reason: `Plugin "${name}" is installed but currently disabled. Enable it in Settings -> Plugins first.`,
+            };
+          }
+          scopedPackages.push(pkg);
+        }
+      }
+
+      agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      const model = this.#options.resolveModel(agentType);
+      this.#options.store.create({
+        agentId,
+        voiceSessionId: sessionId,
+        threadGeneration,
+        agentType,
+        taskName: input.task_name,
+        plugins: requestedPlugins,
+        model,
+      });
+
       let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
       if (agentType === "plugin") {
         pluginRuntime = await createPluginSubagentRuntime({
@@ -584,14 +643,25 @@ export class BrainSubagentCoordinator {
             return invocation.decision === "allow";
           },
         });
+        if (isSpawnInvalidated()) {
+          await pluginRuntime.close().catch(() => undefined);
+          this.#options.store.updateStatus(agentId, "cancelled");
+          return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+        }
         systemPrompt = pluginRuntime.systemPrompt;
       }
 
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
         transcripts: this.#options.store.transcripts,
         allowTools: true,
-        admit: () => !this.#closed && !(this.#live.get(agentId)?.closing ?? false),
+        admit: () => !this.#closed && !(this.#live.get(agentId!)?.closing ?? false),
       });
+      if (isSpawnInvalidated()) {
+        await pluginRuntime?.close().catch(() => undefined);
+        await this.#options.brain.discard(operator).catch(() => undefined);
+        this.#options.store.updateStatus(agentId, "cancelled");
+        return { kind: "denied" as const, reason: "Subagent spawn was cancelled." };
+      }
 
       const live: LiveSubagent = {
         agentId,
@@ -602,11 +672,13 @@ export class BrainSubagentCoordinator {
         operator,
         pluginRuntime,
         currentAuthorize: authorizePluginCall,
+        turnLock: Promise.resolve(),
         closing: false,
         commandSeq: 0,
       };
       liveRef = live;
       this.#live.set(agentId, live);
+      releaseReservation();
 
       this.#options.store.appendEvent(agentId, sessionId, "spawn", {
         taskName: input.task_name,
@@ -623,33 +695,50 @@ export class BrainSubagentCoordinator {
         model: `${model.instanceId}/${model.model}`,
       });
 
-      const runPromise = this.#startTurn(live, input.message, false);
+      const runPromise = this.#startTurn(live, input.message);
       if (input.wait === false) {
+        const record = this.#options.store.get(agentId);
+        if (!record)
+          return { kind: "denied" as const, reason: "Subagent record is no longer present." };
         return {
           kind: "untrusted" as const,
           source: "portable-mcp",
-          data: summarizeAgent(this.#options.store.get(agentId)!),
+          data: summarizeAgent(record),
         };
       }
 
       const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
       await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+      const record = this.#options.store.get(agentId);
+      if (!record)
+        return { kind: "denied" as const, reason: "Subagent record is no longer present." };
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: summarizeAgent(this.#options.store.get(agentId)!),
+        data: summarizeAgent(record),
       };
     } catch (error) {
       await pluginRuntime?.close().catch(() => undefined);
       if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
-      this.#live.delete(agentId);
-      const message = error instanceof Error ? error.message : String(error);
-      this.#options.store.updateStatus(agentId, "failed", { lastError: message });
-      this.#options.store.appendEvent(agentId, sessionId, "failed", { error: message });
+      if (agentId) {
+        this.#live.delete(agentId);
+        const safeErr = sanitizeText(error instanceof Error ? error.message : String(error));
+        if (this.#options.store.get(agentId)) {
+          this.#options.store.updateStatus(agentId, "failed", { lastError: safeErr });
+          this.#options.store.appendEvent(agentId, sessionId, "failed", { error: safeErr });
+        }
+        return {
+          kind: "denied" as const,
+          reason: `Could not start subagent "${input.task_name}": ${safeErr}`,
+        };
+      }
+      const safeErr = sanitizeText(error instanceof Error ? error.message : String(error));
       return {
         kind: "denied" as const,
-        reason: `Could not start subagent "${input.task_name}": ${message}`,
+        reason: `Could not start subagent "${input.task_name}": ${safeErr}`,
       };
+    } finally {
+      releaseReservation();
     }
   }
 
@@ -672,50 +761,95 @@ export class BrainSubagentCoordinator {
         reason: `Subagent "${input.target}" is not active in this session. Spawn a new one with spawn_agent.`,
       };
     }
-    live.currentAuthorize = authorizePluginCall;
 
-    if (live.activeRun) {
-      if (!input.interrupt) {
+    // Serialize interrupt/start transitions per live subagent so concurrent send_input calls cannot race.
+    const previousLock = live.turnLock;
+    const release = Promise.withResolvers<void>();
+    live.turnLock = previousLock.then(() => release.promise);
+    await previousLock;
+
+    let runPromise: Promise<void>;
+    try {
+      if (
+        this.#closed ||
+        live.closing ||
+        parentSignal?.aborted ||
+        this.#live.get(live.agentId) !== live
+      ) {
         return {
           kind: "denied" as const,
-          reason: `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
+          reason: `Subagent "${input.target}" is no longer active.`,
         };
       }
-      live.activeAbort?.abort();
-      await live.operator
-        .dispatch({
-          kind: "abort",
-          commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
-        })
-        .catch(() => undefined);
-      await live.activeRun.catch(() => undefined);
+
+      if (live.activeRun) {
+        if (!input.interrupt) {
+          return {
+            kind: "denied" as const,
+            reason: `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
+          };
+        }
+        // Dispatch operator abort WITHOUT closing the event stream first, so the prior turn's
+        // #startTurn consumes its terminal cancelled/completed event cleanly before turn 2 starts.
+        await live.operator
+          .dispatch({
+            kind: "abort",
+            commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+          })
+          .catch(() => undefined);
+        await live.activeRun.catch(() => undefined);
+      }
+
+      if (
+        this.#closed ||
+        live.closing ||
+        parentSignal?.aborted ||
+        live.activeRun ||
+        this.#live.get(live.agentId) !== live
+      ) {
+        return {
+          kind: "denied" as const,
+          reason: `Subagent "${input.target}" is no longer active.`,
+        };
+      }
+
+      live.currentAuthorize = authorizePluginCall;
+      this.#options.store.appendEvent(live.agentId, sessionId, "input", {
+        interrupt: input.interrupt === true,
+        messagePreview: sanitizeText(input.message.slice(0, 240)),
+      });
+
+      runPromise = this.#startTurn(live, input.message);
+    } finally {
+      release.resolve();
     }
 
-    this.#options.store.appendEvent(live.agentId, sessionId, "input", {
-      interrupt: input.interrupt === true,
-      messagePreview: input.message.slice(0, 240),
-    });
-
-    const runPromise = this.#startTurn(live, input.message, false);
     if (input.wait === false) {
+      const record = this.#options.store.get(live.agentId);
+      if (!record)
+        return { kind: "denied" as const, reason: "Subagent record is no longer present." };
       return {
         kind: "untrusted" as const,
         source: "portable-mcp",
-        data: summarizeAgent(this.#options.store.get(live.agentId)!),
+        data: summarizeAgent(record),
       };
     }
 
     const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
     await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+    const record = this.#options.store.get(live.agentId);
+    if (!record)
+      return { kind: "denied" as const, reason: "Subagent record is no longer present." };
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      data: summarizeAgent(this.#options.store.get(live.agentId)!),
+      data: summarizeAgent(record),
     };
   }
 
   async #handleWait(
     sessionId: string,
+    threadGeneration: number,
     input: z.infer<typeof waitAgentArgsSchema>,
     parentSignal: AbortSignal | undefined,
   ) {
@@ -723,7 +857,11 @@ export class BrainSubagentCoordinator {
     const validIds: string[] = [];
     for (const id of targets) {
       const record = this.#options.store.get(id);
-      if (!record || record.voiceSessionId !== sessionId) {
+      if (
+        !record ||
+        record.voiceSessionId !== sessionId ||
+        record.threadGeneration !== threadGeneration
+      ) {
         return {
           kind: "denied" as const,
           reason: `Subagent "${id}" was not found in this session.`,
@@ -759,7 +897,6 @@ export class BrainSubagentCoordinator {
       }
       if (parentSignal?.aborted) {
         for (const entry of running) {
-          entry.activeAbort?.abort();
           void entry.operator
             .dispatch({
               kind: "abort",
@@ -770,16 +907,18 @@ export class BrainSubagentCoordinator {
       }
     }
 
+    const agents = validIds
+      .map((id) => this.#options.store.get(id))
+      .filter((rec): rec is BrainSubagentRecord => rec !== undefined)
+      .map(summarizeAgent);
     return {
       kind: "untrusted" as const,
       source: "portable-mcp",
-      data: {
-        agents: validIds.map((id) => summarizeAgent(this.#options.store.get(id)!)),
-      },
+      data: { agents },
     };
   }
 
-  #startTurn(live: LiveSubagent, message: string, _steer: boolean): Promise<void> {
+  #startTurn(live: LiveSubagent, message: string): Promise<void> {
     const abort = new AbortController();
     live.activeAbort = abort;
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
@@ -787,8 +926,11 @@ export class BrainSubagentCoordinator {
     const commandId = `subagent-${live.agentId}-${++live.commandSeq}`;
     let run!: Promise<void>;
     run = (async () => {
+      let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
+      let settled = false;
       try {
-        const stream = await live.operator.events(abort.signal);
+        const events = await live.operator.events(abort.signal);
+        iterator = events[Symbol.asyncIterator]();
         const dispatch = await live.operator.dispatch(
           {
             kind: "prompt",
@@ -799,7 +941,8 @@ export class BrainSubagentCoordinator {
           live.pluginRuntime ? { tools: live.pluginRuntime.binding } : undefined,
         );
         if (dispatch.kind !== "accepted") {
-          const reason = `Subagent dispatch rejected: ${dispatch.reason}`;
+          settled = true;
+          const reason = sanitizeText(`Subagent dispatch rejected: ${dispatch.reason}`);
           this.#options.store.updateStatus(live.agentId, "failed", { lastError: reason });
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
             error: reason,
@@ -813,16 +956,14 @@ export class BrainSubagentCoordinator {
         }
 
         let answerText = "";
-        for await (const event of stream) {
-          if (abort.signal.aborted || live.closing || this.#closed) {
-            this.#options.store.updateStatus(live.agentId, "cancelled");
-            this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
-            note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
-            return;
-          }
+        for (;;) {
+          const step = await iterator.next();
+          if (step.done) break;
+          const event = step.value;
           if (event.kind === "assistant-text") {
             answerText = event.text.trim();
           } else if (event.kind === "completed") {
+            settled = true;
             this.#options.store.updateStatus(live.agentId, "completed", {
               summary: answerText || "(no text summary)",
               lastError: null,
@@ -839,7 +980,8 @@ export class BrainSubagentCoordinator {
             });
             return;
           } else if (event.kind === "failed") {
-            const msg = event.message || "Subagent run failed.";
+            settled = true;
+            const msg = sanitizeText(event.message || "Subagent run failed.");
             this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
               error: msg,
@@ -851,15 +993,23 @@ export class BrainSubagentCoordinator {
             });
             return;
           } else if (event.kind === "cancelled") {
+            settled = true;
             this.#options.store.updateStatus(live.agentId, "cancelled");
             this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
             note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
             return;
           }
         }
+        if (!settled && !live.closing) {
+          settled = true;
+          this.#options.store.updateStatus(live.agentId, "cancelled");
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
+          note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
+        }
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        if (!live.closing) {
+        const msg = sanitizeText(error instanceof Error ? error.message : String(error));
+        if (!live.closing && !settled && this.#options.store.get(live.agentId)) {
+          settled = true;
           this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
           this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
             error: msg,
@@ -871,6 +1021,7 @@ export class BrainSubagentCoordinator {
           });
         }
       } finally {
+        await iterator?.return?.(undefined).catch(() => undefined);
         if (live.activeRun === run) live.activeRun = undefined;
         if (live.activeAbort === abort) live.activeAbort = undefined;
       }
@@ -892,7 +1043,7 @@ export class BrainSubagentCoordinator {
       timer.unref?.();
     });
     const onParentAbort = () => {
-      live.activeAbort?.abort();
+      // Request operator abort without prematurely terminating the event reader so SQLite settles cleanly.
       void live.operator
         .dispatch({
           kind: "abort",
@@ -916,17 +1067,19 @@ export class BrainSubagentCoordinator {
     if (live.closing) return;
     live.closing = true;
     this.#live.delete(live.agentId);
-    live.activeAbort?.abort();
     await live.operator
       .dispatch({
         kind: "abort",
         commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
       })
       .catch(() => undefined);
+    live.activeAbort?.abort();
     await live.activeRun?.catch(() => undefined);
     await live.pluginRuntime?.close().catch(() => undefined);
     await this.#options.brain.discard(live.operator).catch(() => undefined);
-    this.#options.store.updateStatus(live.agentId, "closed");
-    this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
+    if (this.#options.store.get(live.agentId)) {
+      this.#options.store.updateStatus(live.agentId, "closed");
+      this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
+    }
   }
 }

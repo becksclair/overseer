@@ -1666,6 +1666,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (operation.state !== "backend-verified")
       return ledger.deletionResult(operation.deletionOperationId, duplicate);
 
+    // Close live subagents before cascade-deleting session rows so in-flight writes never fail FK constraints.
+    for (const sessionId of sessionIds) {
+      await options.brainSubagents?.closeForSession(sessionId).catch(() => undefined);
+    }
+
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
     await service.attachments.sweep();
     const committed = duplicate ? { ...finalized, duplicate: true } : finalized;

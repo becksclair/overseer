@@ -332,6 +332,19 @@ export class BrainSubagentStore {
     return this.get(agentId);
   }
 
+  /** Marks any in-memory subagents left `idle`/`running` by a prior crashed/restarted daemon as cancelled. */
+  abandonUnsettled(now = new Date().toISOString()): number {
+    const result = this.database.run(
+      `UPDATE brain_subagents
+       SET status = 'cancelled',
+           last_error = COALESCE(last_error, 'Daemon restarted before subagent completed.'),
+           updated_at = ?
+       WHERE status IN ('idle', 'running')`,
+      [now],
+    );
+    return result.changes;
+  }
+
   recordLoadedSkill(agentId: string, skillKey: string, now = new Date().toISOString()): void {
     this.database.transaction(() => {
       const existing = this.get(agentId);

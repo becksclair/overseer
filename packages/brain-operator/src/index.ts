@@ -351,6 +351,8 @@ export class BrainOperatorManager implements OperatorManagerContract {
     const threadId = `subagent:${agentId}`;
     if (!SUBAGENT_THREAD.test(threadId))
       throw new OperatorBackendError(`Invalid subagent thread ${agentId}`);
+    if (this.#operators.has(threadId))
+      throw new OperatorBackendError(`Subagent thread ${agentId} already exists`);
     return this.#open(
       threadId,
       model,
@@ -438,7 +440,9 @@ export class BrainOperatorManager implements OperatorManagerContract {
         checkAuth: () => this.#checkAuth(undefined, model.instanceId),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
-        fetch: fireworks?.fetch ?? (admit ? admittedFetch(admit, pinned) : pinned),
+        fetch: admit
+          ? admittedFetch(admit, fireworks?.fetch ?? pinned)
+          : (fireworks?.fetch ?? pinned),
         ...(fireworks && {
           streamOptions: fireworks.streamOptions,
           efforts: fireworks.efforts,

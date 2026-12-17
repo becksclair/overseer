@@ -205,6 +205,7 @@ export type PortableMcpCallAuthorization = (invocation: {
   arguments: Record<string, unknown>;
   permissionTier: PluginPermissionTier;
   decision: PluginToolPermissionDecision;
+  signal?: AbortSignal;
 }) => Promise<boolean> | boolean;
 
 export type PortableMcpCallOutcome = {
@@ -359,7 +360,11 @@ export class PortableMcpPool {
         arguments: structuredClone(parsedArgs.data),
         permissionTier: installation.permissionTier,
         decision,
+        ...(options.signal && { signal: options.signal }),
       });
+      if (options.signal?.aborted) {
+        throw new PortableMcpError(`MCP tool "${toolName}" was aborted.`);
+      }
       if (!allowed) {
         throw new PortableMcpError(`MCP tool "${toolName}" was denied by policy or approval.`);
       }

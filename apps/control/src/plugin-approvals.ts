@@ -1,15 +1,19 @@
-import type { PluginMcpApproval } from "@overseer/protocol";
+import { pluginMcpApprovalSchema, type PluginMcpApproval } from "@overseer/protocol";
 import {
   daemonToolScopeKey,
   type DaemonApprovalCommand,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
+import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import type { Ledger } from "./ledger.ts";
 import type { PortableMcpCallAuthorization } from "./portable-mcp-pool.ts";
 
 export const pluginApprovalPrefix = "daemon:plugin:";
 
 const APPROVAL_TTL_MS = 2 * 60_000;
+const HIDDEN_CONTROL_CHARS =
+  /(?![\t\r\n\u200C\u200D])[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034F\u115F\u1160\u3164\uFFA0]/gu;
+const LINE_BREAK_CHARS = /[\t\r\n\p{Zl}\p{Zp}]+/gu;
 
 type Pending = {
   scopeKey: string;
@@ -18,21 +22,27 @@ type Pending = {
   finish(approved: boolean): void;
 };
 
-function sanitizeApprovalLine(text: string): string {
-  return (
-    text
-      .replace(/[\r\n\t]+/g, " ")
-      .trim()
-      .slice(0, 160) || "unknown"
-  );
+function sanitizeApprovalLine(text: string, fallback = "unknown"): string {
+  const cleaned = text.replace(HIDDEN_CONTROL_CHARS, "").replace(LINE_BREAK_CHARS, " ").trim();
+  const sliced = Array.from(cleaned).slice(0, 160).join("").trim();
+  return sliced && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(sliced) ? sliced : fallback;
 }
 
 function summarizeArgs(args: Record<string, unknown>): string {
   const keys = Object.keys(args);
   if (keys.length === 0) return "(no arguments)";
   try {
-    const raw = JSON.stringify(args);
-    return raw.length > 1_800 ? `${raw.slice(0, 1_797)}...` : raw;
+    const secrets = new Set(environmentSecrets(process.env));
+    const scrubbed = sanitize(args, secrets);
+    const raw = JSON.stringify(scrubbed)
+      .replace(HIDDEN_CONTROL_CHARS, "")
+      .replace(/[\p{Zl}\p{Zp}]/gu, " ");
+    const points = Array.from(raw);
+    const truncated = points.length > 1_800 ? `${points.slice(0, 1_797).join("")}...` : raw;
+    const trimmed = truncated.trim();
+    return trimmed && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(trimmed)
+      ? trimmed
+      : `(${keys.length} arguments)`;
   } catch {
     return `(${keys.length} arguments)`;
   }
@@ -76,7 +86,15 @@ export class PluginApprovals {
       }) => void;
     } = {},
   ): PortableMcpCallAuthorization {
-    return async ({ plugin, server, tool, arguments: toolArgs, permissionTier, decision }) => {
+    return async ({
+      plugin,
+      server,
+      tool,
+      arguments: toolArgs,
+      permissionTier,
+      decision,
+      signal: callSignal,
+    }) => {
       const destructive = tool.annotations?.destructiveHint === true;
       if (decision === "allow") {
         options.onDecision?.({
@@ -91,9 +109,10 @@ export class PluginApprovals {
       }
 
       const session = scope.sessionId;
-      const signal = options.signal
-        ? AbortSignal.any([options.signal, this.#shutdown.signal])
-        : this.#shutdown.signal;
+      const signals: AbortSignal[] = [this.#shutdown.signal];
+      if (options.signal) signals.push(options.signal);
+      if (callSignal) signals.push(callSignal);
+      const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
       const valid = () => !signal.aborted && current();
       if (!valid() || !canShow() || this.#pending.has(session)) {
         options.onDecision?.({
@@ -107,23 +126,41 @@ export class PluginApprovals {
         return false;
       }
 
-      const card: PluginMcpApproval = {
+      const safePlugin = sanitizeApprovalLine(plugin, "plugin");
+      const safeServer = sanitizeApprovalLine(server, "server");
+      const safeTool = sanitizeApprovalLine(tool.name, "tool");
+      const safeSummary = summarizeArgs(toolArgs);
+      const candidate: PluginMcpApproval = {
         state: "pending",
         taskId: scope.taskId,
         approvalId: pluginApprovalPrefix + crypto.randomUUID(),
         expiresAt: Date.now() + APPROVAL_TTL_MS,
         tool: "plugin_mcp_call",
         args: {
-          plugin: sanitizeApprovalLine(plugin),
-          server: sanitizeApprovalLine(server),
-          mcpTool: sanitizeApprovalLine(tool.name),
-          summary: summarizeArgs(toolArgs),
+          plugin: safePlugin,
+          server: safeServer,
+          mcpTool: safeTool,
+          summary: safeSummary,
           destructive,
         },
         reason: destructive
-          ? `Plugin "${plugin}" wants to run destructive action "${tool.name}" (permission tier: ${permissionTier}).`
-          : `Plugin "${plugin}" wants to run "${tool.name}" (permission tier: ${permissionTier}).`,
+          ? `Plugin "${safePlugin}" wants to run destructive action "${safeTool}" (permission tier: ${permissionTier}).`
+          : `Plugin "${safePlugin}" wants to run "${safeTool}" (permission tier: ${permissionTier}).`,
       };
+      const parsedCard = pluginMcpApprovalSchema.safeParse(candidate);
+      const card: PluginMcpApproval = parsedCard.success
+        ? parsedCard.data
+        : pluginMcpApprovalSchema.parse({
+            ...candidate,
+            args: {
+              plugin: "plugin",
+              server: "server",
+              mcpTool: "tool",
+              summary: "(arguments redacted for approval display)",
+              destructive,
+            },
+            reason: `Plugin action requires owner approval (permission tier: ${permissionTier}).`,
+          });
 
       const approved = await new Promise<boolean>((resolve) => {
         let settled = false;

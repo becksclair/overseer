@@ -110,15 +110,19 @@ export type BrainDriver = {
 };
 
 /** Validate the pair before opening the ledger. A stray key never switches providers. */
-export function fireworksKeyFromEnvironment(environment: NodeJS.ProcessEnv) {
+export function fireworksKeyFromEnvironment(
+  environment: NodeJS.ProcessEnv,
+  requireForPluginRoute = false,
+) {
   const file = environment.OVERSEER_FIREWORKS_KEY_FILE;
-  if (!isForegroundModel(environment.OVERSEER_BRAIN_MODEL)) {
+  const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
+  if (!foregroundFireworks && !requireForPluginRoute) {
     if (file) throw new Error("OVERSEER_FIREWORKS_KEY_FILE requires the Fireworks Brain model");
     return undefined;
   }
   if (!file || !isAbsolute(file))
     throw new Error("Fireworks Brain needs an absolute OVERSEER_FIREWORKS_KEY_FILE");
-  if (environment.OVERSEER_BRAIN_BASE_URL)
+  if (foregroundFireworks && environment.OVERSEER_BRAIN_BASE_URL)
     throw new Error("Fireworks Brain does not accept OVERSEER_BRAIN_BASE_URL");
   if (
     environment.OVERSEER_BRAIN_CREDENTIALS &&
@@ -153,8 +157,11 @@ export function brainFromEnvironment(
   onDiagnostic?: (event: BrainDiagnostic) => void,
   /** Set when daemon plugin subagents are active, adding the static 2-line plugin cue. */
   offersPlugins = false,
+  /** Set when `subagents.plugin` explicitly uses Fireworks while foreground Brain runs on Codex. */
+  allowFireworksPluginRoute = false,
 ): BrainDriver {
-  const fireworksKeyFile = fireworksKeyFromEnvironment(environment);
+  const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
+  const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
   const manager = new BrainOperatorManager({
     ...(fireworksKeyFile && { fireworksKeyFile }),
     ...(environment.OVERSEER_BRAIN_CREDENTIALS && {
@@ -176,7 +183,7 @@ export function brainFromEnvironment(
     ...(onDiagnostic && { onDiagnostic }),
     ...(environment.OVERSEER_BRAIN_BASE_URL && { baseUrl: environment.OVERSEER_BRAIN_BASE_URL }),
   });
-  return fireworksKeyFile
+  return foregroundFireworks && fireworksKeyFile
     ? {
         manager,
         model: DEFAULT_BRAIN_MODEL,

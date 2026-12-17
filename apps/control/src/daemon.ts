@@ -249,7 +249,6 @@ async function startDaemon(
   let obsidian: Awaited<ReturnType<typeof configureObsidianRead>>;
   // A malformed selector stops startup before anything is created on the wrong driver.
   const operatorDriver = operatorDriverFromEnvironment(process.env);
-  fireworksKeyFromEnvironment(process.env);
   // Check all routes before T3 or any ledger migration that would prevent a rollback.
   const subagents = await subagentsConfigFromEnvironment(process.env, async () => ({
     providers: [
@@ -260,6 +259,8 @@ async function startDaemon(
   })).catch((error: unknown) => {
     throw new StartupError(errorMessage(error), { cause: error });
   });
+  const allowFireworksPluginRoute = subagents?.plugin?.model.instanceId === "fireworks";
+  fireworksKeyFromEnvironment(process.env, allowFireworksPluginRoute);
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -400,7 +401,10 @@ async function startDaemon(
     daemonLearning.offersProcedures,
     noteBrain,
     true,
+    allowFireworksPluginRoute,
   );
+  // Any subagent left idle/running from a prior crashed/restarted daemon cannot still be live.
+  ledger.subagents.abandonUnsettled();
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginMcpPool = new PortableMcpPool({
     grants: new PortableMcpGrants(ledger.database),
