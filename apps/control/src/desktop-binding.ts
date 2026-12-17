@@ -7,7 +7,7 @@ import {
   type DesktopFiles,
   type DesktopFilesResult,
 } from "./desktop-files.ts";
-import { openingReads } from "./desktop-ahead.ts";
+import { openingReads, type EarlyReads } from "./desktop-ahead.ts";
 import type { Live, SkyCause } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
@@ -710,6 +710,8 @@ export function bindDesktop(
     references?: readonly string[];
     /** Read the screen and folder before the first inference, so it doesn't start blind. */
     lookFirst?: boolean;
+    /** Results of those reads, if they were started ahead. They serve nothing else. */
+    early?: EarlyReads;
     /** Silent updates change status only. False leaves an announcement eligible on fresh proof. */
     progress: (text: string, silent?: boolean) => boolean | void;
     reportScope?: (scope: "observed" | "verified" | "partial") => void;
@@ -782,6 +784,7 @@ export function bindDesktop(
   };
   const id = run.id;
   function dispose() {
+    options.early?.drop();
     native.dispose();
     files?.dispose();
     listingPages.clear();
@@ -1016,13 +1019,9 @@ export function bindDesktop(
           cause,
         });
       }
-      const { exact, replan, repeatedRefusal } = repetition.record(
-        request,
-        result,
-        `desktop_${operation}`,
-        args,
-        cause,
-      );
+      const { exact, replan, repeatedRefusal } = guess
+        ? { exact: false, replan: false, repeatedRefusal: false }
+        : repetition.record(request, result, `desktop_${operation}`, args, cause);
       const refusedGesture = result.kind === "refused" && result.repeatedGesture;
       // Older sibling frames are useful to the Brain, but only the latest can describe now.
       const currentProgress = () =>
@@ -1177,7 +1176,10 @@ export function bindDesktop(
     },
     async invoke(name, args, call) {
       const step = call.desktopBatch;
-      if (!step?.index) opening = opening === "next" ? "now" : undefined;
+      if (!step?.index) {
+        opening = opening === "next" ? "now" : undefined;
+        if (!opening) options.early?.drop();
+      }
       if (!step || step.size === 1) {
         proposal = undefined;
         return perform(name, args, call);
@@ -1369,12 +1371,15 @@ export function bindDesktop(
         ? native.fileContext?.(handle, run.speechEpoch())
         : undefined;
     let cause: SkyCause | undefined;
-    const result = await native.invoke(name, args, {
-      ...live,
-      onCause: (value) => {
-        cause = value;
-      },
-    });
+    const early = opening && (await options.early?.take(name, args));
+    const result =
+      early ||
+      (await native.invoke(name, args, {
+        ...live,
+        onCause: (value) => {
+          cause = value;
+        },
+      }));
     if (
       browser?.kind === "safari" &&
       checkedAt !== undefined &&

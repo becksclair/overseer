@@ -35,7 +35,7 @@ export type DesktopAhead = {
   stop: () => void;
 };
 /** The screen has moved on by then, whatever the verdict. */
-const aheadMs = 3000;
+export const aheadMs = 3000;
 
 export type DesktopRun = {
   id: string;

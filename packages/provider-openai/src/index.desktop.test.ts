@@ -1,6 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import {
   createDecisionsClassifier,
+  DEFAULT_TIMING,
   type DesktopHostLabel,
   OpenAiLiveGateway,
   type DesktopRouteReason,
@@ -26,7 +27,7 @@ async function fixture(
   missedDelegationMs = 12,
   desktopClarificationMs = 120_000,
   userTurnGapMs = 12,
-  delegatedTurnGapMs = 10,
+  pauses: LiveGatewayOptions["timing"] = {},
 ) {
   const sent: { type: string; event_id: string; delegation_id: string | null; content: string }[] =
     [];
@@ -73,12 +74,14 @@ async function fixture(
     },
     timing: {
       userTurnGapMs,
-      delegatedTurnGapMs,
+      delegatedTurnGapMs: 10,
+      handoffWordsMs: 10,
       handoffSettleMs: 10,
       assistantTurnGapMs: 10,
       missedDelegationMs,
       desktopClarificationMs,
       orphanDelegationMs,
+      ...pauses,
     },
     onTurn(turn) {
       turns.push(turn);
@@ -1577,7 +1580,7 @@ test("words that arrive after the handoff are still part of the same request", a
 });
 
 test("each late chunk of words gets time for the next one after a handoff", async () => {
-  const f = await fixture("on", "desktop", 15, 12, 120_000, SLOW, 150);
+  const f = await fixture("on", "desktop", 15, 12, 120_000, SLOW, { handoffWordsMs: 150 });
   f.state.intent = "desktop";
   f.gateway.desktopSpeechStarted(session);
   f.speak("Move");
@@ -1592,6 +1595,106 @@ test("each late chunk of words gets time for the next one after a handoff", asyn
   f.speak(" into Archive");
   await Bun.sleep(200);
   expect(f.actions.map(({ question }) => question)).toEqual(["Move the report into Archive"]);
+});
+
+type Moment = [at: number, what: "close" | "reopen" | "handoff" | { words: string }];
+
+/** Plays a request at the pauses a real call uses and returns when each turn was judged. */
+async function atRealPace(mode: "read" | "on", moments: Moment[]) {
+  const f = await fixture(mode, "desktop", 15, 12, 120_000, 12, DEFAULT_TIMING);
+  const judged: [at: number, text: string][] = [];
+  let now = 0;
+  f.state.classify = async ({ dialogue }) => {
+    judged.push([now, dialogue.at(-1)!.text]);
+    return "desktop";
+  };
+  jest.useFakeTimers();
+  try {
+    f.gateway.desktopSpeechStarted(session);
+    for (; now < 6_000; now += 10) {
+      for (const [at, what] of moments) {
+        if (at !== now) continue;
+        if (what === "close") f.gateway.desktopSpeechEnded(session);
+        else if (what === "reopen") f.gateway.desktopSpeechStarted(session);
+        else if (what === "handoff") f.delegate("handoff-" + at);
+        else f.speak(what.words);
+      }
+      jest.advanceTimersByTime(10);
+      await Promise.resolve();
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+  return judged;
+}
+
+test.each<[string, string, Moment[]]>([
+  [
+    "words a second behind the last ones",
+    "Delete the draft copy only",
+    [
+      [10, "close"],
+      [20, { words: "Delete the draft" }],
+      [620, "handoff"],
+      [1_000, { words: " copy only" }],
+    ],
+  ],
+  [
+    "an immediate handoff",
+    "Move the report into Archive",
+    [
+      [50, "close"],
+      [60, "handoff"],
+      [200, { words: "Move the report" }],
+      [1_150, { words: " into Archive" }],
+    ],
+  ],
+  [
+    "a pause that was handed off",
+    "Move the report into Archive",
+    [
+      [50, { words: "Move the report" }],
+      [100, "close"],
+      [300, "handoff"],
+      [1_100, "reopen"],
+      [1_500, { words: " into Archive" }],
+      [1_600, "close"],
+    ],
+  ],
+  [
+    "a late handoff for the words before a pause",
+    "Move the report into Archive",
+    [
+      [50, { words: "Move the report" }],
+      [100, "close"],
+      [600, "reopen"],
+      [1_200, "close"],
+      [1_250, "handoff"],
+      [2_180, { words: " into Archive" }],
+    ],
+  ],
+])("at real pace, %s keeps one request whole", async (_, whole, moments) => {
+  expect((await atRealPace("on", moments)).map(([, text]) => text)).toEqual([whole]);
+});
+
+test("at real pace, a handoff saves most of the pause, and only with Computer Use on", async () => {
+  const moments: Moment[] = [
+    [10, { words: "Open the export dialog" }],
+    [100, "close"],
+    [400, "handoff"],
+  ];
+  const [[on]] = (await atRealPace("on", moments)) as [[number, string]];
+  expect(on).toBeWithin(1_090, 1_131);
+
+  // What an ordinary call did before: the pause after a handoff starts again with new words.
+  const [[off, text]] = (await atRealPace("read", [
+    [10, "close"],
+    [20, { words: "Delete the draft" }],
+    [620, "handoff"],
+    [1_000, { words: " copy only" }],
+  ])) as [[number, string]];
+  expect(text).toBe("Delete the draft copy only");
+  expect(off).toBeWithin(1_880, 1_921);
 });
 
 test("a finished turn is announced as it is judged, under the id its request will carry", async () => {

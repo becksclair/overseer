@@ -1,3 +1,4 @@
+import { aheadMs, type DesktopAhead } from "./desktop-access.ts";
 import { OVERSEER_APP, SECRET_APPS, type DesktopPreviewWindow } from "./desktop-preview.ts";
 import type { SkyDesktop, SkyDesktopResult } from "./sky-desktop.ts";
 
@@ -22,51 +23,63 @@ export function openingReads(front: DesktopPreviewWindow | undefined, folder: bo
   return reads;
 }
 
+const key = (name: string, args: unknown) => JSON.stringify([name, args]);
+
 function erase(result: SkyDesktopResult) {
   if ("observation" in result) result.observation?.png.fill(0);
 }
 
-const key = (name: string, args: unknown) => JSON.stringify([name, args]);
+/** Window reads made before the request that may want them. Only memory ever holds them. */
+export type EarlyReads = {
+  /** This same read, if it still shows the Mac as it is. Each one is handed over once. */
+  take: (name: string, args: unknown) => Promise<SkyDesktopResult | undefined>;
+  /** Erases whatever was not taken, including a read that is still under way. */
+  drop: () => void;
+};
 
 /**
- * Starts window reads before the request that may want them. The same reads then get these results
- * instead of new ones. Anything else that is asked for first erases them, and so does `dispose` or
- * the end of `live`. Only memory ever holds them.
+ * Starts the reads now. They are worth nothing once she has spoken again, another window has come
+ * to the front or `aheadMs` has passed, and are then erased instead of handed over.
  */
 export function readAhead(
   native: SkyDesktop,
   reads: readonly Read[],
-  live: Parameters<SkyDesktop["invoke"]>[2] & { signal: AbortSignal },
-): SkyDesktop {
+  live: DesktopAhead,
+): EarlyReads {
+  const { signal, current: isCurrent, speechEpoch, preview } = live;
+  const since = { at: Date.now(), epoch: speechEpoch(), front: preview() };
+  function fresh() {
+    const front = preview();
+    return (
+      isCurrent() &&
+      Date.now() - since.at < aheadMs &&
+      speechEpoch() === since.epoch &&
+      front?.pid === since.front?.pid &&
+      front?.windowId === since.front?.windowId &&
+      front?.title === since.front?.title
+    );
+  }
+  const input = { ready: async () => isCurrent(), dispatchable: () => false, speechEpoch };
   const started = new Map(
-    reads.map(({ name, arguments: args }) => [key(name, args), native.invoke(name, args, live)]),
+    reads.map(({ name, arguments: args }) => [
+      key(name, args),
+      native.invoke(name, args, { signal, isCurrent, input }),
+    ]),
   );
   function drop() {
     for (const result of started.values()) void result.then(erase, () => {});
     started.clear();
   }
-  function dispose() {
-    drop();
-    native.dispose();
-  }
-  if (live.signal.aborted) dispose();
-  else live.signal.addEventListener("abort", dispose, { once: true });
-
   return {
-    ...native,
-    async invoke(name, args, call) {
-      const request = key(name, args);
-      const early = started.get(request);
-      if (!early) {
-        drop();
-        return native.invoke(name, args, call);
-      }
-      started.delete(request);
-      const result = await early;
-      if (result.kind !== "cancelled" && !call.signal?.aborted && call.isCurrent()) return result;
+    async take(name, args) {
+      if (!fresh()) drop();
+      const early = started.get(key(name, args));
+      started.delete(key(name, args));
+      const result = await early?.catch(() => undefined);
+      if (!result || (result.kind !== "cancelled" && fresh())) return result;
       erase(result);
-      return native.invoke(name, args, call);
+      return undefined;
     },
-    dispose,
+    drop,
   };
 }

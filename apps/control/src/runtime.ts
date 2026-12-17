@@ -11,7 +11,7 @@ import {
   type DesktopOwner,
   type DesktopRun,
 } from "./desktop-access.ts";
-import { openingReads, readAhead } from "./desktop-ahead.ts";
+import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
@@ -3015,6 +3015,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         turnId: string;
         ahead: DesktopAhead;
         native: SkyDesktop;
+        early: EarlyReads;
         folder?: Promise<FinderScope["reopen"]>;
       }
     | undefined;
@@ -3042,7 +3043,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           if (!task || task.sessionId !== sessionId || task.commandId !== id || closing) return;
           // The grant has already been withdrawn. Use the same durable cancellation and settling
           // barrier as Stop, so a replacement can never share the interrupted turn.
-          waitForDesktopStop = (async () => {
+          const stopping = (async () => {
             try {
               const outcome = await commitVoiceControl(
                 { voiceSessionId: sessionId },
@@ -3075,6 +3076,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               desktopTelemetry({ kind: "cancellation", id, status: "failed" });
             }
           })();
+          waitForDesktopStop = stopping;
+          void stopping.then(() => {
+            if (waitForDesktopStop === stopping) waitForDesktopStop = undefined;
+          });
         },
       })
     : undefined;
@@ -3122,34 +3127,34 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   }) {
     const owner = desktopOwner(turn.voiceSessionId, turn.providerSessionId);
     const desktop = options.desktop;
-    if (!owner || !desktop || !slot.free || spokenDesktop || waitForDesktopStop) return;
+    if (!owner || !desktop || !slot.free || spokenDesktop) return;
+    // Earlier work can still be on its last input.
+    if (waitForDesktopStop || phraseSettled) return;
     const ahead = desktopAccess?.ahead(owner, turn.turnId);
     if (!ahead) return;
-    const opened = desktop.open();
-    if (!opened) return ahead.stop();
-    const { signal, current: isCurrent, speechEpoch } = ahead;
-    const ready = async () => isCurrent();
+    const native = desktop.open();
+    if (!native) return ahead.stop();
+    const { signal, current } = ahead;
     desktopTelemetry({ kind: "ahead", status: "start" });
+    // Only what the request would look up first. Its folder listing needs the request's own grant.
+    const reads = openingReads(ahead.preview(), true).filter(
+      ({ name }) => name !== "desktop_list_folder",
+    );
+    const early = readAhead(native, reads, ahead);
     signal.addEventListener(
       "abort",
       () => {
+        early.drop();
+        native.dispose();
         desktopTelemetry({ kind: "ahead", status: "cancelled" });
         if (preparedDesktop?.ahead === ahead) preparedDesktop = undefined;
       },
       { once: true },
     );
-    // Only what the request would look up first. Its folder listing needs the request's own grant.
-    const reads = openingReads(ahead.preview(), true).filter(
-      ({ name }) => name !== "desktop_list_folder",
-    );
-    const native = readAhead(opened, reads, {
-      signal,
-      isCurrent,
-      input: { ready, dispatchable: () => false, speechEpoch },
-    });
     const scope: FinderScope = {};
+    const ready = async () => current();
     const folder = desktop
-      .files?.({ mode: "on", signal, dispatchable: isCurrent, ready, fileScope: scope })
+      .files?.({ mode: "on", signal, dispatchable: current, ready, fileScope: scope })
       .then(
         (files) => {
           files?.dispose();
@@ -3157,7 +3162,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         },
         () => undefined,
       );
-    preparedDesktop = { turnId: turn.turnId, ahead, native, folder };
+    preparedDesktop = { turnId: turn.turnId, ahead, native, early, folder };
   }
 
   function allowDesktopPhrase(request: {
@@ -3189,6 +3194,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return { answer: undefined };
     });
     phraseSettled = running;
+    void running.then(() => {
+      if (phraseSettled === running) phraseSettled = undefined;
+    });
     const outcome = await running;
     if (closing || slot.task !== task) return true;
     if (task.cancelledBy) {
@@ -3289,8 +3297,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       prepared = undefined;
     }
     if (prepared) {
-      const { native } = prepared;
-      run.signal.addEventListener("abort", () => native.dispose(), { once: true });
+      const { native, early } = prepared;
+      const discard = () => {
+        early.drop();
+        native.dispose();
+      };
+      run.signal.addEventListener("abort", discard, { once: true });
       desktopTelemetry({ kind: "ahead", id, status: "ok" });
     }
     const { phrase } = q;
@@ -3371,6 +3383,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           lookup: {
             kind: "desktop",
             bind: (admitted, current) => {
+              const early = prepared?.early;
               const native = prepared?.native ?? options.desktop?.open();
               prepared = undefined;
               if (!native) return;
@@ -3379,6 +3392,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 references: q.desktopReferences,
                 files,
                 lookFirst: true,
+                early,
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),

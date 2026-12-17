@@ -229,7 +229,7 @@ export type VisualQuestion = {
   connectionEpoch?: number;
 };
 
-const DEFAULT_TIMING = {
+export const DEFAULT_TIMING = {
   startupMs: 8_000,
   closeDrainMs: 5_000,
   /** A clarification may hold the existing run for at most one native frame lifetime. */
@@ -243,7 +243,12 @@ const DEFAULT_TIMING = {
   userTurnGapMs: 1_600,
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
-  /** Quiet after a handoff that followed the microphone closing, on top of `delegatedTurnGapMs`. */
+  /**
+   * With Computer Use on, a request that was handed off ends after `delegatedTurnGapMs` without a
+   * microphone edge, this long without new words and `handoffSettleMs` after the handoff. The
+   * provider sends words about once a second, so the last ones can be that far behind.
+   */
+  handoffWordsMs: 1_100,
   handoffSettleMs: 250,
   assistantTurnGapMs: 1_500,
   /** How long to wait for a delegation before judging a turn ourselves. */
@@ -374,8 +379,8 @@ type DesktopSpeech = {
   early?: string[];
   /** When the last open microphone edge closed. Unset while she is speaking. */
   endedAt?: number;
-  /** She spoke again after a pause, so a late handoff may belong to the words before it. */
-  resumed?: boolean;
+  /** When she last spoke again after a pause. A late handoff may belong to the words before it. */
+  resumedAt?: number;
   /** The voice model handed off these words and no speech has started since. */
   handedOff?: boolean;
   finished?: boolean;
@@ -1700,7 +1705,7 @@ export class OpenAiLiveGateway {
     speech[source] = start;
     // A handoff made before she spoke again says nothing about where these words end.
     if (start) {
-      speech.resumed ||= speech.endedAt !== undefined;
+      if (speech.endedAt !== undefined) speech.resumedAt = Date.now();
       speech.handedOff = false;
     }
     speech.endedAt = speech.local || speech.provider ? undefined : Date.now();
@@ -1903,16 +1908,16 @@ export class OpenAiLiveGateway {
 
   /**
    * A handoff after the microphone closed means the voice model also heard the end of the request.
-   * A pause can still look like an end and words can still be arriving, so the quiet since the last
-   * edge and the last words counts too.
+   * A pause can still look like an end and words can still be arriving, so both need their quiet.
+   * When she spoke again and none of it has arrived, words are certainly missing.
    */
   private userQuietMs({ desktopSpeech: speech, delegationId, heardAt = 0 }: OpenTurn): number {
-    const { userTurnGapMs, delegatedTurnGapMs, handoffSettleMs } = this.timing;
-    if (speech?.handedOff && speech.endedAt !== undefined) {
-      const left = Math.max(speech.endedAt, heardAt) + delegatedTurnGapMs - Date.now();
-      return Math.min(userTurnGapMs, Math.max(handoffSettleMs, left));
-    }
-    return delegationId && speech?.mode !== "on" ? delegatedTurnGapMs : userTurnGapMs;
+    const { userTurnGapMs, delegatedTurnGapMs, handoffWordsMs, handoffSettleMs } = this.timing;
+    if (speech?.mode !== "on") return delegationId ? delegatedTurnGapMs : userTurnGapMs;
+    const { handedOff, endedAt, resumedAt = 0 } = speech;
+    if (!handedOff || endedAt === undefined || heardAt < resumedAt) return userTurnGapMs;
+    const quietAt = Math.max(endedAt + delegatedTurnGapMs, heardAt + handoffWordsMs);
+    return Math.min(userTurnGapMs, Math.max(handoffSettleMs, quietAt - Date.now()));
   }
 
   private finishTurn(call: ActiveCall, role: "user" | "assistant", route = true): void {
@@ -2080,7 +2085,7 @@ export class OpenAiLiveGateway {
     call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
     const speech = call.desktopSpeech;
-    if (speech && !speech.finished && (!speech.resumed || speech.endedAt !== undefined))
+    if (speech && !speech.finished && (!speech.resumedAt || speech.endedAt !== undefined))
       speech.handedOff = true;
     if (speaking) {
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);

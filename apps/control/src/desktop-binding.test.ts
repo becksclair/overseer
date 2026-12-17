@@ -294,7 +294,7 @@ const draft = {
   hidden: false,
 };
 
-function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
+function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false, lookFirst = false) {
   const access = new DesktopAccess({
     preview: { start() {}, stop() {}, latest: () => undefined },
     available: () => true,
@@ -323,6 +323,7 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
       admitted: Promise.resolve(true),
       current: () => true,
       readOnly,
+      lookFirst,
       progress(text, silent) {
         if (state.deliver?.(text, silent) === false) return false;
         if (!silent) state.progress.push(text);
@@ -517,6 +518,19 @@ test.each([
       }
   },
 );
+
+test("a refused opening look uses none of the Brain's own attempts", async () => {
+  let reached = 0;
+  const busy = { kind: "refused", code: "DesktopBusy", reason: "" } as const;
+  const { binding, batch } = proposalFixture(async () => (reached++, busy), false, true);
+  const look = () => Promise.allSettled(batch([["desktop_list_windows", {}]]));
+  expect(binding.desktop!.openWith!()).toHaveLength(1);
+  await look();
+  for (let attempt = 1; attempt <= 3; attempt++) await look();
+  expect(reached).toBe(4);
+  await look();
+  expect(reached).toBe(4);
+});
 
 const inspectStep = async (token: unknown) =>
   consumeComputerObservation(

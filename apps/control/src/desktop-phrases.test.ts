@@ -223,6 +223,8 @@ async function call({ on = true } = {}) {
     /** The folder in front, pinned by the first lookup that finds it. */
     folder: undefined as FinderScope["reopen"],
     lookups: 0,
+    /** Holds every lookup back until it settles. */
+    ready: undefined as Promise<void> | undefined,
   };
   let watching = false;
   runtime = await createOperatorRuntime({
@@ -237,6 +239,7 @@ async function call({ on = true } = {}) {
       open: () => skyDesktop(native),
       files: async ({ fileScope }) => {
         files.opened++;
+        await files.ready;
         if (files.folder && fileScope && fileScope.reopen === undefined) {
           files.lookups++;
           fileScope.reopen = files.folder;
@@ -827,7 +830,78 @@ test("a request never starts from an early look at a window that is no longer in
   await until(() => c.outcomes().length > 0, "the answer");
   expect(c.mac.captures).toBe(2);
   expect(c.prompts[0]).toContain("private-second");
+  expect(c.prompts[0]).not.toContain("private-title");
   expect(erased(c)).toBe(true);
+});
+
+test("a request held by new speech starts from the screen as it is afterwards", async () => {
+  const c = await call();
+  const lookup = Promise.withResolvers<void>();
+  c.files.ready = lookup.promise;
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  answerAtOnce(c);
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  verdict.resolve("desktop");
+  await until(() => ahead(c).includes("ok"), "the request to take the early look");
+
+  // She talks before the request has used it, and it turns out to be nothing to do with it.
+  c.state.intent = "none";
+  c.speech("start");
+  c.hear("What a private day this was.");
+  c.speech("end");
+  lookup.resolve();
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.mac.captures).toBe(2);
+  expect(erased(c)).toBe(true);
+});
+
+test("a look the opening skipped is never served to the Brain later", async () => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  const { window } = c.mac;
+  const { pid, windowId: window_id } = window;
+  c.brain.inspect((messages) => {
+    c.prompts.push(JSON.stringify(messages));
+    const first = c.prompts.length === 1;
+    c.mac.window = window;
+    const toolArguments = JSON.stringify({ pid, window_id });
+    c.brain.end(first ? { toolCall: "desktop_observe", toolArguments } : {});
+    c.brain.answer(() => (first ? "" : "[observed] The Brain answered."));
+  });
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  c.mac.window = { ...window, appId: "com.heliasar.overseer" };
+  verdict.resolve("desktop");
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.prompts).toHaveLength(2);
+  expect(c.mac.captures).toBe(2);
+});
+
+test("stopping a request leaves the next one free to read ahead", async () => {
+  const c = await call();
+  c.brain.inspect((messages) => {
+    c.prompts.push(JSON.stringify(messages));
+    // Still thinking when she stops it.
+    return new Response(new ReadableStream(), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.prompts.length === 1, "the first Brain request");
+  c.state.intent = "cancel";
+  c.speech("start");
+  c.hear("Stop.");
+  c.speech("end");
+  await until(() => c.outcomes().length === 1, "the request to stop");
+
+  const before = ahead(c).length;
+  c.state.intent = "desktop";
+  answerAtOnce(c);
+  await c.ask("Tidy up the private drawing again.");
+  expect(ahead(c).slice(before)).toEqual(["start", "ok"]);
 });
 
 test("the folder found while judging is the request's folder, and is looked up once", async () => {
