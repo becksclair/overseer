@@ -201,19 +201,20 @@ export async function publishedToken(path: string): Promise<string> {
  * connection. The temporary directory is removed whether or not the check passes.
  */
 export async function smoke(mode: string, command: string[]): Promise<void> {
-  await checkOnePasswordWasm(mode, command);
   await startAndResume(mode, command, false);
   await startAndResume(`${mode} (Brain)`, command, true);
+  await checkOnePasswordWasm(mode, command);
 }
 
 async function checkOnePasswordWasm(mode: string, command: string[]): Promise<void> {
   const home = await mkdtemp(join(tmpdir(), "overseerd-op-wasm-"));
   let trap: ReturnType<typeof connectionTrap> | undefined;
+  let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   try {
     const temporary = join(home, "tmp");
     await mkdir(temporary);
     trap = connectionTrap();
-    const child = Bun.spawn([...command, "onepassword", "check-wasm"], {
+    child = Bun.spawn([...command, "onepassword", "check-wasm"], {
       cwd: home,
       env: {
         PATH: "/usr/bin:/bin",
@@ -260,6 +261,7 @@ async function checkOnePasswordWasm(mode: string, command: string[]): Promise<vo
       `${mode}: 1Password WASM core verified offline (${result.info?.loadedFromPath ?? "source"})`,
     );
   } finally {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
     trap?.stop();
     await rm(home, { recursive: true, force: true });
   }
