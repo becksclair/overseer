@@ -2,7 +2,11 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  createAffectPolicyController,
+  createDecisionsAffectJudge,
   createFakeAffectJudge,
+  createLocalOnlyAffectJudge,
+  createTemporalAffectEngine,
   makeAcousticSample,
   makeVisualSample,
   PERCEIVED_STATES,
@@ -10,6 +14,7 @@ import {
   type AcousticSample,
   type AffectDecisionMode,
   type AffectJudge,
+  type AffectTriggerSnapshot,
   type DialogueTurn,
   type PerceivedState,
   type SocialAction,
@@ -51,7 +56,7 @@ export interface AblationJob {
 export interface RunAblationOptions {
   cases: readonly AblationCase[];
   jobs: readonly AblationJob[];
-  makeJudge: (mode: AffectDecisionMode) => AffectJudge;
+  makeJudge: (mode: AffectDecisionMode, settings?: AblationSettings) => AffectJudge;
   makeProcessor: (settings: AblationSettings) => TemporalProcessor;
   ledger?: SpendLedger;
   runName?: string;
@@ -103,7 +108,7 @@ export async function runAblation(options: RunAblationOptions): Promise<Ablation
   for (const job of options.jobs) {
     const scoredRuns: ScoredReplayRun[] = [];
     for (const testCase of options.cases) {
-      const baseJudge = options.makeJudge(job.mode);
+      const baseJudge = options.makeJudge(job.mode, job.settings);
       const judge = options.ledger
         ? createMeteredAffectJudge(baseJudge, {
             ledger: options.ledger,
@@ -368,6 +373,93 @@ export function createFakeProcessorFactory(): (settings: AblationSettings) => Te
       eyeClosedThreshold: numberSetting(settings, "eyeClosedThreshold", 0.55),
       allowNonOwner: booleanSetting(settings, "allowNonOwner", false),
     });
+}
+
+/** Adapter wrapping Layer 3 `createTemporalAffectEngine` as a replay `TemporalProcessor`. */
+export function createRealTemporalProcessorFactory(): (
+  settings: AblationSettings,
+) => TemporalProcessor {
+  return (settings) => {
+    const engine = createTemporalAffectEngine({
+      baselineWindowMs: numberSetting(settings, "baselineWindowMs", 60_000),
+      baselineMinWarmupMs: numberSetting(settings, "baselineMinWarmupMs", 8_000),
+      acuteDistressMinMs: numberSetting(settings, "acuteDistressMinMs", 4_500),
+      sustainedDeltaMinMs: numberSetting(settings, "sustainedDeltaMinMs", 5_000),
+      nonAcuteCooldownMs: numberSetting(settings, "nonAcuteCooldownMs", 12_000),
+      acuteCooldownMs: numberSetting(settings, "acuteCooldownMs", 4_000),
+      fatiguePerclosThreshold: numberSetting(settings, "fatiguePerclosThreshold", 0.22),
+      fatiguePerclosMinMs: numberSetting(settings, "fatiguePerclosMinMs", 6_000),
+    });
+    let pending: AffectTriggerSnapshot | undefined;
+    return {
+      pushVisual(sample) {
+        const snapshot = engine.pushVisual(sample);
+        if (snapshot) pending = snapshot;
+      },
+      pushAcoustic(sample) {
+        engine.pushAcoustic(sample);
+      },
+      pushDialogue(turn) {
+        const snapshot = engine.pushDialogue(turn);
+        if (snapshot) pending = snapshot;
+      },
+      tick() {
+        const current = pending;
+        pending = undefined;
+        return current;
+      },
+    };
+  };
+}
+
+/** Default production judge factory combining Layer 4 judges with the stateful policy controller. */
+export function createDefaultAffectJudgeFactory(options: {
+  apiKey?: string;
+}): (mode: AffectDecisionMode, settings?: AblationSettings) => AffectJudge {
+  return (mode, settings = {}) => {
+    const rawJudge: AffectJudge =
+      mode === "local-only"
+        ? createLocalOnlyAffectJudge({
+            allowUnverifiedDirectInquireForAblation: booleanSetting(
+              settings,
+              "allowUnverifiedDirectInquire",
+              false,
+            ),
+          })
+        : (() => {
+            if (!options.apiKey)
+              throw new Error(`OPENAI_API_KEY is required for ${mode} ablation runs`);
+            return createDecisionsAffectJudge({
+              mode,
+              apiKey: options.apiKey,
+              detail: settings.detail === "high" ? "high" : "low",
+              directInquireMinConfidence: numberSetting(
+                settings,
+                "directInquireMinConfidence",
+                0.72,
+              ),
+              distressedMinConfidence: numberSetting(settings, "distressedMinConfidence", 0.65),
+              confirmAcuteDistressWithFrame:
+                mode === "decisions-image"
+                  ? true
+                  : booleanSetting(settings, "confirmAcuteDistressWithFrame", false),
+            });
+          })();
+
+    if (booleanSetting(settings, "disablePolicy", false)) return rawJudge;
+    const policy = createAffectPolicyController({
+      judge: rawJudge,
+      highConfidence: numberSetting(settings, "highConfidence", 0.72),
+      moderateConfidence: numberSetting(settings, "moderateConfidence", 0.55),
+      attuneCooldownMs: numberSetting(settings, "attuneCooldownMs", 25_000),
+      softInquireCooldownMs: numberSetting(settings, "softInquireCooldownMs", 90_000),
+      directInquireCooldownMs: numberSetting(settings, "directInquireCooldownMs", 10 * 60_000),
+    });
+    return {
+      mode: rawJudge.mode,
+      judge: (input) => policy.evaluate(input),
+    };
+  };
 }
 
 function parseScalar(raw: string): AblationSetting {
@@ -644,17 +736,16 @@ async function main(): Promise<void> {
   const cases = sequencePath ? loadCasesFromPath(sequencePath) : dryRun ? [createDryRunCase()] : [];
   if (cases.length === 0) throw new Error("Provide --sequences <path> or use --dry-run");
 
-  let makeJudge: (mode: AffectDecisionMode) => AffectJudge;
+  let makeJudge: (mode: AffectDecisionMode, settings?: AblationSettings) => AffectJudge;
   let ledger: SpendLedger | undefined;
+  const useFakeProcessor = dryRun && !args.includes("--real-temporal");
   if (dryRun) {
     makeJudge = (mode) => createFakeAffectJudge({ mode, costUsd: 0 });
   } else {
     const judgeModule = valueAfter(args, "--judge-module");
-    if (!judgeModule)
-      throw new Error(
-        "Real judging needs --judge-module <file exporting createAffectJudge(mode)>; use --dry-run for a $0 smoke test",
-      );
-    makeJudge = await loadJudgeFactory(judgeModule);
+    makeJudge = judgeModule
+      ? await loadJudgeFactory(judgeModule)
+      : createDefaultAffectJudgeFactory({ apiKey: process.env.OPENAI_API_KEY });
     const laneLimitRaw = valueAfter(args, "--lane-limit-usd");
     const laneLimit = laneLimitRaw === undefined ? AFFECT_PROJECT_LIMIT_USD : Number(laneLimitRaw);
     if (!Number.isFinite(laneLimit) || laneLimit <= 0)
@@ -668,7 +759,9 @@ async function main(): Promise<void> {
     cases,
     jobs,
     makeJudge,
-    makeProcessor: createFakeProcessorFactory(),
+    makeProcessor: useFakeProcessor
+      ? createFakeProcessorFactory()
+      : createRealTemporalProcessorFactory(),
     ...(ledger ? { ledger } : {}),
     ...(estimatedCallUsd === undefined ? {} : { estimatedCallUsd }),
     runName: dryRun ? "dry-run" : "ablation",
