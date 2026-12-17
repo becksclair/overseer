@@ -264,6 +264,9 @@ function toolResultCallIdOf(message: unknown): string | undefined {
   return typeof msg.toolCallId === "string" && msg.toolCallId !== "" ? msg.toolCallId : undefined;
 }
 
+const FENCED_COMPACTION =
+  /^<untrusted_data_([0-9a-f]{32}) source="compaction">([\s\S]*)<\/untrusted_data_\1>$/;
+
 export function isCompactionSummaryMessage(message: unknown): boolean {
   const msg = asMessage(message);
   if (msg?.role !== "user") return false;
@@ -289,8 +292,19 @@ export function extractPreviousCompactionSummary(messages: readonly unknown[]): 
         : typeof (msg.content as Array<{ text?: unknown }>)[0]?.text === "string"
           ? ((msg.content as Array<{ text: string }>)[0]!.text as string)
           : "";
-    const stripped = text.slice(COMPACTION_SUMMARY_PREFIX.length).trim();
-    if (stripped) return stripped;
+    const body = text.slice(COMPACTION_SUMMARY_PREFIX.length).trim();
+    if (!body) continue;
+    const fenced = FENCED_COMPACTION.exec(body);
+    if (fenced?.[2]) {
+      try {
+        const parsed: unknown = JSON.parse(fenced[2]);
+        if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
+      } catch {
+        // Fall through to raw fenced text.
+      }
+      return fenced[2].trim();
+    }
+    return body;
   }
   return undefined;
 }
@@ -408,11 +422,15 @@ export function isContextOverflowError(errorOrMessage: unknown): boolean {
   return OVERFLOW_PATTERNS.some((pattern) => pattern.test(text));
 }
 
-function snippetOf(message: unknown, maxPerMessage: number): string {
+function snippetOf(message: unknown, maxPerMessage: number, includeToolResults = true): string {
   const msg = asMessage(message);
   if (!msg) return "";
   const role = typeof msg.role === "string" ? msg.role : "unknown";
   if (role === "system") return "";
+  if (role === "toolResult" && !includeToolResults) {
+    const toolName = typeof msg.toolName === "string" ? msg.toolName : "unknown";
+    return `tool:${toolName}: [result omitted]`;
+  }
 
   const parts: string[] = [];
   if (typeof msg.content === "string") {
@@ -484,7 +502,7 @@ export function extractiveCompactionSummary(
   const maxPerLine = 240;
   for (const message of messages) {
     if (isCompactionSummaryMessage(message)) continue;
-    const line = snippetOf(message, maxPerLine);
+    const line = snippetOf(message, maxPerLine, false);
     if (!line) continue;
     if (used + line.length + 1 > budget) {
       lines.push("…(earlier turns condensed)");

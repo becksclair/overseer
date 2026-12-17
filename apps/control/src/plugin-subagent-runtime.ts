@@ -649,7 +649,14 @@ export async function createPluginSubagentRuntime(
           }
           try {
             // Scrubbed and size-checked before anything is written; a refusal changes nothing.
-            codeStore = plainScratchpad(store.setScratchpad(agentId, candidate));
+            const persisted = store.setScratchpad(agentId, candidate);
+            codeStore = plainScratchpad(candidate);
+            const redactedKeys = Object.keys(result.storeWrites.set).filter(
+              (k) => JSON.stringify(persisted[k]) !== JSON.stringify(candidate[k]),
+            );
+            if (redactedKeys.length > 0) {
+              storeWarning = `Persisted scratchpad sanitized values in keys (${redactedKeys.join(", ")}); full values stay in memory for this session but will load sanitized after a restart.`;
+            }
           } catch (error) {
             storeWarning = `store() writes were discarded and earlier stored values are unchanged: ${error instanceof Error ? error.message : String(error)}`;
           }

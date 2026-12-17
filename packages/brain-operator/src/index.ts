@@ -513,8 +513,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
     const { onDiagnostic } = this.#options;
     const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
     const models = fireworks?.models ?? this.#models;
-    const maxTurns = policy.maxTurns ?? this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS;
-    if (!Number.isInteger(maxTurns) || maxTurns < 1) {
+    const maxTurns =
+      policy.maxTurns ??
+      (policy.budget ? undefined : (this.#options.maxTurns ?? DEFAULT_BRAIN_MAX_TURNS));
+    if (maxTurns !== undefined && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
       throw new OperatorBackendError("maxTurns must be a positive integer");
     }
     // From here to the insert nothing awaits, so concurrent opens share one operator.
@@ -526,7 +528,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
         thinkingLevel: thinkingLevel(model),
         systemPrompt,
         ...policy,
-        maxTurns,
+        ...(maxTurns !== undefined && { maxTurns }),
         checkAuth: () => this.#checkAuth(undefined, model.instanceId),
         ...(admit && { admit }),
         // Pi reads the credential again inside the request, so a child is admitted at the fetch.
@@ -980,10 +982,15 @@ function maxMessageTimestamp(messages: readonly AgentMessage[]): number {
   return max;
 }
 
-function syntheticCompactionMessage(summary: string, timestamp = Date.now()): AgentMessage {
+function syntheticCompactionMessage(
+  summary: string,
+  nonce: string | undefined,
+  timestamp = Date.now(),
+): AgentMessage {
+  const body = nonce ? fence(nonce, "compaction", summary) : summary;
   return {
     role: "user",
-    content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${summary}` }],
+    content: [{ type: "text", text: `${COMPACTION_SUMMARY_PREFIX}${body}` }],
     timestamp,
   };
 }
@@ -1099,6 +1106,8 @@ class BrainOperator implements OperatorContract {
   // a successor. Only the gateway can supply relevant earlier caller words again.
   readonly #abandonedDesktop = new WeakSet<object>();
   #desktopStart?: number;
+  #desktopBatchSize = 0;
+  #observationStarted = false;
   #terminal: OperatorEvent | undefined;
   #idle: Array<() => void> = [];
   #closing: Promise<void> | undefined;
@@ -1168,7 +1177,26 @@ class BrainOperator implements OperatorContract {
       sessionId: this.#sessionId,
       identity: { attribution: null },
       prepareRequest: async ({ context }, signal) => {
-        if (this.#observation) return undefined;
+        if (this.#observation) {
+          if (this.#observationStarted) return undefined;
+          this.#observationStarted = true;
+          if (!this.#compactionEnabled()) return undefined;
+          const thresholds = this.#compactionThresholds();
+          if (estimateMessagesTokens(context.messages) < thresholds.backgroundTriggerTokens) {
+            return undefined;
+          }
+          const compacted = await this.#compactMessages(context.messages, {
+            force: false,
+            signal,
+            reason: "threshold",
+          });
+          if (!compacted) return undefined;
+          this.#agent.state.messages = compacted;
+          if (this.#desktopStart !== undefined) {
+            this.#desktopStart = Math.max(0, compacted.length - this.#desktopBatchSize);
+          }
+          return { context: { ...context, messages: compacted } };
+        }
         if (this.#pendingCompactedMessages) {
           const synced = this.#syncContextAfterOverflowCompaction(context.messages);
           this.#pendingCompactedMessages = undefined;
@@ -1559,6 +1587,8 @@ class BrainOperator implements OperatorContract {
     this.#pendingCompactedMessages = undefined;
     this.#agent.state.tools = tools?.definitions ?? [];
     this.#observation = tools?.observation;
+    this.#observationStarted = false;
+    this.#desktopBatchSize = messages.length;
     this.#desktopStart = this.#observation?.binding.desktop
       ? this.#agent.state.messages.length
       : undefined;
@@ -1869,7 +1899,7 @@ class BrainOperator implements OperatorContract {
   }
 
   #compactionEnabled(): boolean {
-    return this.#deps.compaction?.enabled !== false;
+    return !this.#deps.budget && this.#deps.compaction?.enabled !== false;
   }
 
   #compactionThresholds(): CompactionThresholds {
@@ -1904,7 +1934,24 @@ class BrainOperator implements OperatorContract {
     const cut = selectCut(messages, thresholds.keepRecentTokens);
     if (!cut) return;
     const firstKeptSequence = this.#firstKeptSequenceFor(cut.toKeep);
-    if (this.#preparedCompaction?.firstKeptSequence === firstKeptSequence) return;
+    const existingPrepared = this.#preparedCompaction;
+    if (existingPrepared) {
+      if (existingPrepared.firstKeptSequence === firstKeptSequence) return;
+      const existingIdx = messages.findIndex(
+        (message) => this.#messageSequences.get(message) === existingPrepared.firstKeptSequence,
+      );
+      if (existingIdx > 0 && existingIdx < messages.length) {
+        const candidateKeep = messages.slice(existingIdx);
+        const prefixSystem = getCurrentSystemMessage(messages.slice(0, existingIdx));
+        const candidateTs = Math.max(Date.now(), maxMessageTimestamp(candidateKeep) + 1);
+        const candidate: AgentMessage[] = [
+          ...(prefixSystem ? [prefixSystem] : []),
+          syntheticCompactionMessage(existingPrepared.summary, this.#nonce, candidateTs),
+          ...candidateKeep,
+        ];
+        if (estimateMessagesTokens(candidate) < thresholds.compactAtTokens) return;
+      }
+    }
     const previousSummary = extractPreviousCompactionSummary(messages);
     const controller = new AbortController();
     this.#backgroundCompactionAbort = controller;
@@ -2026,7 +2073,7 @@ class BrainOperator implements OperatorContract {
         const candidateTs = Math.max(Date.now(), maxMessageTimestamp(candidateKeep) + 1);
         const candidate: AgentMessage[] = [
           ...(prefixSystem ? [prefixSystem] : []),
-          syntheticCompactionMessage(prepared.summary, candidateTs),
+          syntheticCompactionMessage(prepared.summary, this.#nonce, candidateTs),
           ...candidateKeep,
         ];
         const candidateTokens = estimateMessagesTokens(candidate);
@@ -2064,7 +2111,7 @@ class BrainOperator implements OperatorContract {
     const prefixSystem = getCurrentSystemMessage(messages.slice(0, cutIndex));
     const compactedMs = Math.max(Date.now(), maxMessageTimestamp(toKeep) + 1);
     const compactedAt = new Date(compactedMs).toISOString();
-    const summaryMessage = syntheticCompactionMessage(summary, compactedMs);
+    const summaryMessage = syntheticCompactionMessage(summary, this.#nonce, compactedMs);
     const compacted: AgentMessage[] = [
       ...(prefixSystem ? [prefixSystem] : []),
       summaryMessage,
@@ -2915,9 +2962,10 @@ function restore(records: BrainTranscriptRecord[]) {
     const prefixSystem = getCurrentSystemMessage(allMessages.slice(0, firstKeptIndex));
     const parsedTs = Date.parse(latestCompaction.compactedAt);
     const summaryTs = Number.isFinite(parsedTs) ? parsedTs : Date.now();
+    const restoreNonce = recordedNonce(allMessages[0]);
     messages = [
       ...(prefixSystem ? [prefixSystem] : []),
-      syntheticCompactionMessage(latestCompaction.summary, summaryTs),
+      syntheticCompactionMessage(latestCompaction.summary, restoreNonce, summaryTs),
       ...allMessages.slice(firstKeptIndex),
     ];
   }

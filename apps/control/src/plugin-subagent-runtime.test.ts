@@ -357,6 +357,23 @@ test("codemode store() and load() persist across a runtime rebuilt from SQLite a
       expect(
         (await run(first.runtime, `return [load("cursor"), load("a") ?? null];`)).data.value,
       ).toEqual(["page-2", null]);
+
+      // Values containing URL query parameters stay lossless in memory for the current session
+      // while SQLite stores the sanitized copy and surfaces a storeWarning naming the key.
+      const sanitized = await run(
+        first.runtime,
+        `store("nextUrl", "https://api.example.com/items?pageToken=tok123&code=abc"); return load("nextUrl");`,
+      );
+      expect(sanitized.data).toMatchObject({
+        ok: true,
+        value: "https://api.example.com/items?pageToken=tok123&code=abc",
+      });
+      expect(sanitized.data.storeWarning).toContain("nextUrl");
+      expect((await run(first.runtime, `return load("nextUrl");`)).data.value).toBe(
+        "https://api.example.com/items?pageToken=tok123&code=abc",
+      );
+      expect(String(ledger.subagents.getScratchpad("ag_store").nextUrl)).not.toContain("abc");
+      await run(first.runtime, `store("nextUrl", undefined); return true;`);
     } finally {
       await first.runtime.close();
       await first.pool.close();
