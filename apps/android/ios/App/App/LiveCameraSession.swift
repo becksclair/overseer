@@ -1,0 +1,1000 @@
+import AVFoundation
+import CoreImage
+import CoreLocation
+import CoreMotion
+import Foundation
+import UIKit
+
+/// Owns iPadOS `AVCaptureSession` (~4 fps, front Center Stage / rear wide — no LiDAR/TrueDepth),
+/// `CMMotionManager` attitude/gravity/gyroscope, optional foreground `CLLocationManager`,
+/// on-device `CameraFrameFilter`, optional local dev trace recording, and single-flight uploads to
+/// `/v1/sessions/:id/camera` with `X-Camera-Pose`.
+final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
+  struct Callbacks {
+    let onStoppedByServer: (String) -> Void
+    let onError: (String) -> Void
+  }
+
+  /// Immutable per-bind sample forwarder so stale buffers from an older camera configuration can
+  /// never be mislabeled with a newer lens's `facing`.
+  private final class SampleForwarder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    weak var session: LiveCameraSession?
+    let boundFacing: String
+    let generation: Int64
+
+    init(session: LiveCameraSession, boundFacing: String, generation: Int64) {
+      self.session = session
+      self.boundFacing = boundFacing
+      self.generation = generation
+    }
+
+    func captureOutput(
+      _ output: AVCaptureOutput,
+      didOutput sampleBuffer: CMSampleBuffer,
+      from connection: AVCaptureConnection
+    ) {
+      session?.handleSampleBuffer(
+        sampleBuffer,
+        connection: connection,
+        boundFacing: boundFacing,
+        generation: generation
+      )
+    }
+  }
+
+  private struct EncodedFrame {
+    let jpeg: Data
+    let width: Int
+    let height: Int
+  }
+
+  private struct FramePayload {
+    let jpeg: Data
+    let width: Int
+    let height: Int
+    let pose: CameraPoseMath.FramePoseSnapshot
+  }
+
+  private struct PendingUpload {
+    let atMs: Int64
+    let payload: FramePayload
+    let luma: CameraFrameFilter<FramePayload>.LumaPlane
+  }
+
+  private static let minFrameIntervalMs: Int64 = 230 // ~4 fps target
+  private static let keepaliveIntervalMs: Int64 = 2_000 // Stay below server FROZEN_AFTER_MS (3s)
+  private static let maxCachedLocationAgeSec: TimeInterval = 15 * 60
+  private static let lumaTargetWidth = 160
+  private static let jpegMaxWidth: CGFloat = 640
+  private static let jpegQuality: CGFloat = 0.78
+
+  private let device: Enrollment
+  private let sessionId: String
+  private let connectionEpoch: Int
+  let cameraId: String
+  private let callbacks: Callbacks
+  private weak var previewLayer: AVCaptureVideoPreviewLayer?
+  private let traceRecorder: CameraTraceRecorder?
+
+  private let captureSession = AVCaptureSession()
+  private let sessionQueue = DispatchQueue(label: "com.heliasar.overseer.camera.session")
+  private let sampleQueue = DispatchQueue(label: "com.heliasar.overseer.camera.sample")
+  private let motionQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "com.heliasar.overseer.camera.motion"
+    q.maxConcurrentOperationCount = 1
+    return q
+  }()
+  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+  private let videoOutput = AVCaptureVideoDataOutput()
+  private let frameFilter = CameraFrameFilter<FramePayload>()
+  private var activeForwarder: SampleForwarder?
+
+  private let stateLock = NSLock()
+  private var closed = false
+  private var currentFacing: String
+  private var bindGeneration: Int64 = 0
+  private var displayRotationDeg: Int = 0
+  private var firstFrameMonotonicMs: Int64 = -1
+  private var lastSampleMonotonicMs: Int64 = 0
+  private var lastUploadEnqueuedMs: Int64 = -1
+  private var pendingUpload: PendingUpload?
+  private var uploaderRunning = false
+
+  // CoreMotion + CoreLocation state protected by `sensorLock`.
+  private let sensorLock = NSLock()
+  private let motionManager = CMMotionManager()
+  private var motionReferenceChain: [(CMAttitudeReferenceFrame, Bool)] = []
+  private var motionChainIndex = 0
+  private var northReferencedMotion = false
+  private var lastMotionMatrix: CameraPoseMath.RotationMatrix3x3?
+  private var lastGravity: (Double, Double, Double)?
+  private var peakAngularVelDegPerSec: Double = 0
+  private var hasGyro = false
+  private var locationManager: CLLocationManager?
+  private var lastLocation: CLLocation?
+
+  // Main-thread UI/Notification resources cleaned up synchronously or via captured references.
+  private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+  private var previewAngleObservation: NSKeyValueObservation?
+  private var captureAngleObservation: NSKeyValueObservation?
+  private var interruptionObserver: NSObjectProtocol?
+  private var runtimeErrorObserver: NSObjectProtocol?
+  private var orientationObserver: NSObjectProtocol?
+  private var didBeginDeviceOrientation = false
+
+  var facing: String {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return currentFacing
+  }
+
+  var isRecordingTrace: Bool { traceRecorder != nil }
+
+  init(
+    device: Enrollment,
+    sessionId: String,
+    connectionEpoch: Int,
+    cameraId: String,
+    initialFacing: String,
+    recordTrace: Bool,
+    previewLayer: AVCaptureVideoPreviewLayer,
+    initialDisplayRotationDeg: Int,
+    callbacks: Callbacks
+  ) {
+    let normalized = initialFacing == "user" ? "user" : "environment"
+    self.device = device
+    self.sessionId = sessionId
+    self.connectionEpoch = connectionEpoch
+    self.cameraId = cameraId
+    self.currentFacing = normalized
+    self.displayRotationDeg = initialDisplayRotationDeg
+    self.previewLayer = previewLayer
+    self.callbacks = callbacks
+    self.traceRecorder = recordTrace ? (try? CameraTraceRecorder.create()) : nil
+    super.init()
+  }
+
+  deinit {
+    motionManager.stopDeviceMotionUpdates()
+    let obs1 = interruptionObserver
+    let obs2 = runtimeErrorObserver
+    let obs3 = orientationObserver
+    let kvo1 = previewAngleObservation
+    let kvo2 = captureAngleObservation
+    let loc = locationManager
+    let endOrient = didBeginDeviceOrientation
+    let cleanup = {
+      kvo1?.invalidate()
+      kvo2?.invalidate()
+      if let obs1 { NotificationCenter.default.removeObserver(obs1) }
+      if let obs2 { NotificationCenter.default.removeObserver(obs2) }
+      if let obs3 { NotificationCenter.default.removeObserver(obs3) }
+      loc?.stopUpdatingLocation()
+      loc?.delegate = nil
+      if endOrient { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
+    }
+    if Thread.isMainThread {
+      cleanup()
+    } else {
+      DispatchQueue.main.async(execute: cleanup)
+    }
+  }
+
+  func start(onReady: @escaping @MainActor () -> Void) {
+    startSensorsAndObservers()
+    sessionQueue.async { [weak self] in
+      guard let self, !self.isClosed() else { return }
+      do {
+        try self.configureSession(requestedFacing: self.facing)
+        guard !self.isClosed() else { return }
+        self.captureSession.startRunning()
+        DispatchQueue.main.async {
+          if !self.isClosed() { onReady() }
+        }
+      } catch {
+        let message = (error as? DeviceError)?.message ?? error.localizedDescription
+        DispatchQueue.main.async {
+          self.callbacks.onError("Unable to open camera: \(message)")
+        }
+      }
+    }
+  }
+
+  func switchFacing(
+    _ nextFacing: String,
+    completion: (@MainActor (Result<String, Error>) -> Void)? = nil
+  ) {
+    let normalized = nextFacing == "user" ? "user" : "environment"
+    stateLock.lock()
+    if closed {
+      stateLock.unlock()
+      if let completion {
+        DispatchQueue.main.async { completion(.failure(DeviceError("Camera is closed", "CANCELLED"))) }
+      }
+      return
+    }
+    if currentFacing == normalized {
+      let active = currentFacing
+      stateLock.unlock()
+      if let completion { DispatchQueue.main.async { completion(.success(active)) } }
+      return
+    }
+    pendingUpload = nil
+    stateLock.unlock()
+
+    sessionQueue.async { [weak self] in
+      guard let self else {
+        if let completion {
+          DispatchQueue.main.async { completion(.failure(DeviceError("Camera is closed", "CANCELLED"))) }
+        }
+        return
+      }
+      guard !self.isClosed() else {
+        if let completion {
+          DispatchQueue.main.async { completion(.failure(DeviceError("Camera is closed", "CANCELLED"))) }
+        }
+        return
+      }
+      do {
+        try self.configureSession(requestedFacing: normalized)
+        let resolvedFacing = self.facing
+        if let completion {
+          DispatchQueue.main.async { completion(.success(resolvedFacing)) }
+        }
+      } catch {
+        let message = (error as? DeviceError)?.message ?? error.localizedDescription
+        if let completion {
+          DispatchQueue.main.async { completion(.failure(error)) }
+        }
+        DispatchQueue.main.async {
+          self.callbacks.onError("Unable to switch camera: \(message)")
+        }
+      }
+    }
+  }
+
+  func updateDisplayRotation(_ rotationDeg: Int) {
+    stateLock.lock()
+    displayRotationDeg = rotationDeg
+    stateLock.unlock()
+  }
+
+  func stop(notifyServer: Bool) -> String? {
+    stateLock.lock()
+    if closed {
+      stateLock.unlock()
+      return nil
+    }
+    closed = true
+    bindGeneration += 1
+    pendingUpload = nil
+    stateLock.unlock()
+
+    stopSensorsAndObservers()
+
+    sessionQueue.async { [captureSession, videoOutput] in
+      videoOutput.setSampleBufferDelegate(nil, queue: nil)
+      if captureSession.isRunning {
+        captureSession.stopRunning()
+      }
+    }
+
+    let tracePath = traceRecorder?.closeAndGetPath()
+    if notifyServer {
+      Task.detached(priority: .utility) { [device, sessionId, connectionEpoch, cameraId] in
+        await Self.sendDeleteToServer(
+          device: device,
+          sessionId: sessionId,
+          connectionEpoch: connectionEpoch,
+          cameraId: cameraId
+        )
+      }
+    }
+    return tracePath
+  }
+
+  private func isClosed() -> Bool {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return closed
+  }
+
+  private func configureSession(requestedFacing: String) throws {
+    let (captureDevice, resolvedFacing) = try selectCamera(preferredFacing: requestedFacing)
+
+    // 1. Detach delegate and bump generation BEFORE reconfiguring so in-flight samples from the
+    //    previous lens can never be tagged with the new facing.
+    videoOutput.setSampleBufferDelegate(nil, queue: nil)
+    activeForwarder = nil
+    stateLock.lock()
+    bindGeneration += 1
+    let gen = bindGeneration
+    pendingUpload = nil
+    stateLock.unlock()
+
+    // 2. Reconfigure inputs, device-supported preset, output, and initial capture rotation +
+    //    unmirrored orientation atomically before any new samples can flow.
+    captureSession.beginConfiguration()
+    var committed = false
+    defer {
+      if !committed {
+        captureSession.commitConfiguration()
+        videoOutput.setSampleBufferDelegate(nil, queue: nil)
+        activeForwarder = nil
+      }
+    }
+
+    for input in captureSession.inputs {
+      captureSession.removeInput(input)
+    }
+
+    let preferredPresets: [AVCaptureSession.Preset] = [.vga640x480, .medium, .hd1280x720, .high]
+    if let preset = preferredPresets.first(where: {
+      captureDevice.supportsSessionPreset($0) && captureSession.canSetSessionPreset($0)
+    }) {
+      captureSession.sessionPreset = preset
+    }
+
+    let input = try AVCaptureDeviceInput(device: captureDevice)
+    guard captureSession.canAddInput(input) else {
+      throw DeviceError("Camera input unavailable")
+    }
+    captureSession.addInput(input)
+
+    if !captureSession.outputs.contains(videoOutput) {
+      videoOutput.alwaysDiscardsLateVideoFrames = true
+      videoOutput.videoSettings = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+      ]
+      guard captureSession.canAddOutput(videoOutput) else {
+        throw DeviceError("Camera output unavailable")
+      }
+      captureSession.addOutput(videoOutput)
+    }
+
+    let initialCoordinator = AVCaptureDevice.RotationCoordinator(
+      device: captureDevice,
+      previewLayer: nil
+    )
+    applyCaptureRotation(initialCoordinator.videoRotationAngleForHorizonLevelCapture)
+    captureSession.commitConfiguration()
+    committed = true
+
+    // 3. Drain any already-queued samples from the previous lens and reset the filter cleanly
+    //    before attaching the new per-bind forwarder. (sampleQueue never syncs to sessionQueue.)
+    sampleQueue.sync {
+      self.frameFilter.reset()
+    }
+
+    guard !isClosed() else { return }
+
+    stateLock.lock()
+    currentFacing = resolvedFacing
+    stateLock.unlock()
+
+    let forwarder = SampleForwarder(session: self, boundFacing: resolvedFacing, generation: gen)
+    activeForwarder = forwarder
+    videoOutput.setSampleBufferDelegate(forwarder, queue: sampleQueue)
+
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.isClosed() else { return }
+      self.previewLayer?.session = self.captureSession
+      self.installRotationCoordinator(device: captureDevice)
+    }
+  }
+
+  @MainActor
+  private func installRotationCoordinator(device captureDevice: AVCaptureDevice) {
+    previewAngleObservation?.invalidate()
+    captureAngleObservation?.invalidate()
+    previewAngleObservation = nil
+    captureAngleObservation = nil
+
+    let coordinator = AVCaptureDevice.RotationCoordinator(
+      device: captureDevice,
+      previewLayer: previewLayer
+    )
+    rotationCoordinator = coordinator
+
+    applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview, to: previewLayer)
+    let initialCaptureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+    updateDisplayRotation(Self.currentPhysicalRotationDeg(fallback: displayRotationDeg))
+    sessionQueue.async { [weak self] in
+      self?.applyCaptureRotation(initialCaptureAngle)
+    }
+
+    previewAngleObservation = coordinator.observe(
+      \.videoRotationAngleForHorizonLevelPreview,
+      options: [.new]
+    ) { [weak self] _, change in
+      guard let angle = change.newValue else { return }
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.applyPreviewRotation(angle, to: self.previewLayer)
+      }
+    }
+    captureAngleObservation = coordinator.observe(
+      \.videoRotationAngleForHorizonLevelCapture,
+      options: [.new]
+    ) { [weak self] _, change in
+      guard let angle = change.newValue else { return }
+      Task { @MainActor [weak self] in
+        guard let self, !self.isClosed() else { return }
+        self.updateDisplayRotation(Self.currentPhysicalRotationDeg(fallback: self.displayRotationDeg))
+      }
+      self?.sessionQueue.async { [weak self] in
+        self?.applyCaptureRotation(angle)
+      }
+    }
+  }
+
+  @MainActor
+  private func applyPreviewRotation(_ angle: CGFloat, to layer: AVCaptureVideoPreviewLayer?) {
+    guard let connection = layer?.connection, connection.isVideoRotationAngleSupported(angle) else {
+      return
+    }
+    connection.videoRotationAngle = angle
+  }
+
+  private func applyCaptureRotation(_ angle: CGFloat) {
+    guard let connection = videoOutput.connection(with: .video) else { return }
+    if connection.isVideoRotationAngleSupported(angle) {
+      connection.videoRotationAngle = angle
+    }
+    if connection.isVideoMirroringSupported {
+      connection.automaticallyAdjustsVideoMirroring = false
+      // Always deliver unmirrored buffers so front-camera roll matches MediaPipe / device-pose.ts.
+      connection.isVideoMirrored = false
+    }
+  }
+
+  private func selectCamera(preferredFacing: String) throws -> (AVCaptureDevice, String) {
+    let preferredPosition: AVCaptureDevice.Position = preferredFacing == "user" ? .front : .back
+    let alternatePosition: AVCaptureDevice.Position = preferredPosition == .front ? .back : .front
+
+    if let primary = findCamera(position: preferredPosition) {
+      return (primary, preferredPosition == .front ? "user" : "environment")
+    }
+    if let fallback = findCamera(position: alternatePosition) {
+      return (fallback, alternatePosition == .front ? "user" : "environment")
+    }
+    throw DeviceError("No camera available on this device")
+  }
+
+  private func findCamera(position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+    // Prefer standard wide-angle camera, falling back to ultra-wide (Center Stage on iPad Mini 8).
+    let discovery = AVCaptureDevice.DiscoverySession(
+      deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera],
+      mediaType: .video,
+      position: position
+    )
+    return discovery.devices.first
+  }
+
+  private func startSensorsAndObservers() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, !self.isClosed() else { return }
+      let locationStatus = CLLocationManager().authorizationStatus
+      let locationAuthorized = locationStatus == .authorizedWhenInUse || locationStatus == .authorizedAlways
+
+      self.startCoreMotion(allowTrueNorth: locationAuthorized)
+      if locationAuthorized {
+        self.startForegroundLocation()
+      }
+
+      UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+      self.didBeginDeviceOrientation = true
+      self.updateDisplayRotation(Self.currentPhysicalRotationDeg(fallback: self.displayRotationDeg))
+
+      self.interruptionObserver = NotificationCenter.default.addObserver(
+        forName: AVCaptureSession.wasInterruptedNotification,
+        object: self.captureSession,
+        queue: .main
+      ) { [weak self] _ in
+        self?.callbacks.onStoppedByServer("camera_interrupted")
+      }
+      self.runtimeErrorObserver = NotificationCenter.default.addObserver(
+        forName: AVCaptureSession.runtimeErrorNotification,
+        object: self.captureSession,
+        queue: .main
+      ) { [weak self] note in
+        let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        self?.callbacks.onError(err?.localizedDescription ?? "Camera session error")
+      }
+      self.orientationObserver = NotificationCenter.default.addObserver(
+        forName: UIDevice.orientationDidChangeNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        Task { @MainActor [weak self] in
+          guard let self, !self.isClosed() else { return }
+          self.updateDisplayRotation(Self.currentPhysicalRotationDeg(fallback: self.displayRotationDeg))
+        }
+      }
+    }
+  }
+
+  private func startCoreMotion(allowTrueNorth: Bool) {
+    guard motionManager.isDeviceMotionAvailable else { return }
+    let available = CMMotionManager.availableAttitudeReferenceFrames()
+    var chain: [(CMAttitudeReferenceFrame, Bool)] = []
+    if allowTrueNorth && available.contains(.xTrueNorthZVertical) {
+      chain.append((.xTrueNorthZVertical, true))
+    }
+    if available.contains(.xMagneticNorthZVertical) {
+      chain.append((.xMagneticNorthZVertical, true))
+    }
+    if available.contains(.xArbitraryCorrectedZVertical) {
+      chain.append((.xArbitraryCorrectedZVertical, false))
+    }
+    if available.contains(.xArbitraryZVertical) {
+      chain.append((.xArbitraryZVertical, false))
+    }
+    guard !chain.isEmpty else { return }
+
+    sensorLock.lock()
+    motionReferenceChain = chain
+    motionChainIndex = 0
+    sensorLock.unlock()
+
+    startMotionUpdatesAtCurrentIndex()
+  }
+
+  private func startMotionUpdatesAtCurrentIndex() {
+    guard !isClosed() else { return }
+    sensorLock.lock()
+    guard motionChainIndex < motionReferenceChain.count else {
+      sensorLock.unlock()
+      return
+    }
+    let (frame, isNorthRef) = motionReferenceChain[motionChainIndex]
+    let currentIndex = motionChainIndex
+    northReferencedMotion = isNorthRef
+    sensorLock.unlock()
+
+    motionManager.deviceMotionUpdateInterval = 1.0 / 30.0
+    motionManager.startDeviceMotionUpdates(using: frame, to: motionQueue) { [weak self] motion, error in
+      guard let self, !self.isClosed() else { return }
+      if error != nil {
+        // Step down the attitude reference chain (e.g., TrueNorth -> MagneticNorth -> Arbitrary)
+        // instead of silently dropping IMU/gyro samples for the session.
+        self.motionManager.stopDeviceMotionUpdates()
+        self.sensorLock.lock()
+        let canAdvance = self.motionChainIndex == currentIndex
+          && (currentIndex + 1) < self.motionReferenceChain.count
+        if canAdvance {
+          self.motionChainIndex = currentIndex + 1
+        }
+        self.sensorLock.unlock()
+        if canAdvance {
+          self.startMotionUpdatesAtCurrentIndex()
+        }
+        return
+      }
+      guard let motion else { return }
+      let rm = motion.attitude.rotationMatrix
+      let mat = CameraPoseMath.RotationMatrix3x3(
+        m11: rm.m11, m12: rm.m12, m13: rm.m13,
+        m21: rm.m21, m22: rm.m22, m23: rm.m23,
+        m31: rm.m31, m32: rm.m32, m33: rm.m33
+      )
+      let vel = CameraPoseMath.angularVelocityDegPerSec(
+        wx: motion.rotationRate.x,
+        wy: motion.rotationRate.y,
+        wz: motion.rotationRate.z
+      )
+      self.sensorLock.lock()
+      self.lastMotionMatrix = mat
+      self.lastGravity = (motion.gravity.x, motion.gravity.y, motion.gravity.z)
+      if !self.hasGyro || vel > self.peakAngularVelDegPerSec {
+        self.peakAngularVelDegPerSec = vel
+      }
+      self.hasGyro = true
+      self.sensorLock.unlock()
+    }
+  }
+
+  @MainActor
+  private func startForegroundLocation() {
+    let manager = CLLocationManager()
+    manager.delegate = self
+    manager.desiredAccuracy = kCLLocationAccuracyBest
+    manager.distanceFilter = 1.0
+    if let cached = manager.location,
+      cached.horizontalAccuracy >= 0,
+      abs(cached.timestamp.timeIntervalSinceNow) <= Self.maxCachedLocationAgeSec
+    {
+      sensorLock.lock()
+      lastLocation = cached
+      sensorLock.unlock()
+    }
+    manager.startUpdatingLocation()
+    locationManager = manager
+  }
+
+  private func stopSensorsAndObservers() {
+    motionManager.stopDeviceMotionUpdates()
+    sensorLock.lock()
+    lastMotionMatrix = nil
+    lastGravity = nil
+    lastLocation = nil
+    hasGyro = false
+    peakAngularVelDegPerSec = 0
+    sensorLock.unlock()
+
+    let teardown = {
+      self.previewAngleObservation?.invalidate()
+      self.captureAngleObservation?.invalidate()
+      self.previewAngleObservation = nil
+      self.captureAngleObservation = nil
+      self.rotationCoordinator = nil
+      if let obs = self.interruptionObserver {
+        NotificationCenter.default.removeObserver(obs)
+        self.interruptionObserver = nil
+      }
+      if let obs = self.runtimeErrorObserver {
+        NotificationCenter.default.removeObserver(obs)
+        self.runtimeErrorObserver = nil
+      }
+      if let obs = self.orientationObserver {
+        NotificationCenter.default.removeObserver(obs)
+        self.orientationObserver = nil
+      }
+      self.locationManager?.stopUpdatingLocation()
+      self.locationManager?.delegate = nil
+      self.locationManager = nil
+      if self.didBeginDeviceOrientation {
+        self.didBeginDeviceOrientation = false
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+      }
+    }
+    if Thread.isMainThread {
+      teardown()
+    } else {
+      // Strong capture guarantees cleanup runs even if the caller immediately drops `self`.
+      DispatchQueue.main.async(execute: teardown)
+    }
+  }
+
+  func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard !isClosed(), let fix = locations.last, fix.horizontalAccuracy >= 0 else { return }
+    sensorLock.lock()
+    lastLocation = fix
+    sensorLock.unlock()
+  }
+
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    // Location is optional; never disrupt live camera capture.
+  }
+
+  private func handleSampleBuffer(
+    _ sampleBuffer: CMSampleBuffer,
+    connection: AVCaptureConnection,
+    boundFacing: String,
+    generation: Int64
+  ) {
+    // Defense-in-depth: confirm the sample's hardware port position matches `boundFacing`.
+    if let sourcePos = connection.inputPorts.first?.sourceDevicePosition, sourcePos != .unspecified {
+      let expectedPos: AVCaptureDevice.Position = boundFacing == "user" ? .front : .back
+      if sourcePos != expectedPos { return }
+    }
+
+    let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
+
+    stateLock.lock()
+    if closed || generation != bindGeneration {
+      stateLock.unlock()
+      return
+    }
+    if lastSampleMonotonicMs > 0 && nowMs - lastSampleMonotonicMs < Self.minFrameIntervalMs {
+      stateLock.unlock()
+      return
+    }
+    lastSampleMonotonicMs = nowMs
+    if firstFrameMonotonicMs < 0 { firstFrameMonotonicMs = nowMs }
+    let atMs = max(Int64(0), nowMs - firstFrameMonotonicMs)
+    let keepaliveDue = lastUploadEnqueuedMs >= 0
+      && (nowMs - lastUploadEnqueuedMs) >= Self.keepaliveIntervalMs
+    let dispRot = displayRotationDeg
+    stateLock.unlock()
+
+    let pose = capturePoseSnapshot(facing: boundFacing, displayRotationDeg: dispRot)
+    let motionStable = CameraFrameFilter<FramePayload>.isMotionStable(pose.angularVelDegPerSec)
+
+    // Fast path: skip luma/JPEG work when a motion-blurred frame would be dropped anyway.
+    if traceRecorder == nil && !keepaliveDue && !motionStable {
+      return
+    }
+
+    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    guard let luma = extractLuma(from: pixelBuffer) else { return }
+
+    // Lazily encode JPEG at most once per frame: only when tracing, keeping alive, or when the
+    // filter actually accepts the frame against the post-window-close `lastKept`.
+    var encodedCache: EncodedFrame?
+    var encodeAttempted = false
+    let ensureEncoded: () -> EncodedFrame? = {
+      if !encodeAttempted {
+        encodeAttempted = true
+        encodedCache = self.encodeJpeg(from: pixelBuffer)
+      }
+      return encodedCache
+    }
+
+    if let traceRecorder, let encoded = ensureEncoded() {
+      traceRecorder.record(
+        atMs: atMs,
+        jpeg: encoded.jpeg,
+        poseTrackJsonLine: CameraPoseMath.toPoseTrackJsonLine(atMs: atMs, pose: pose)
+      )
+    }
+
+    let kept = frameFilter.offer(
+      luma: luma,
+      atMs: atMs,
+      angularVelDegPerSec: pose.angularVelDegPerSec
+    ) {
+      guard let encoded = ensureEncoded() else { return nil }
+      return FramePayload(
+        jpeg: encoded.jpeg,
+        width: encoded.width,
+        height: encoded.height,
+        pose: pose
+      )
+    }
+
+    let keepalivePayload: FramePayload?
+    if kept == nil && keepaliveDue, let encoded = ensureEncoded() {
+      keepalivePayload = FramePayload(
+        jpeg: encoded.jpeg,
+        width: encoded.width,
+        height: encoded.height,
+        pose: pose
+      )
+    } else {
+      keepalivePayload = nil
+    }
+
+    stateLock.lock()
+    if closed || generation != bindGeneration {
+      stateLock.unlock()
+      return
+    }
+    let upload: PendingUpload?
+    if let kept {
+      upload = PendingUpload(atMs: kept.atMs, payload: kept.payload, luma: kept.luma)
+    } else if let keepalivePayload {
+      upload = PendingUpload(atMs: atMs, payload: keepalivePayload, luma: luma)
+    } else {
+      upload = nil
+    }
+    guard let upload else {
+      stateLock.unlock()
+      return
+    }
+    lastUploadEnqueuedMs = nowMs
+    pendingUpload = upload
+    let shouldStartDrain = !uploaderRunning
+    if shouldStartDrain { uploaderRunning = true }
+    stateLock.unlock()
+
+    if shouldStartDrain {
+      drainUploads()
+    }
+  }
+
+  private func dequeueNextUpload() -> PendingUpload? {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    if closed {
+      pendingUpload = nil
+      uploaderRunning = false
+      return nil
+    }
+    guard let next = pendingUpload else {
+      uploaderRunning = false
+      return nil
+    }
+    pendingUpload = nil
+    return next
+  }
+
+  private func drainUploads() {
+    Task.detached(priority: .userInitiated) { [weak self] in
+      guard let self else { return }
+      while let next = self.dequeueNextUpload() {
+        await self.uploadFrame(next)
+      }
+    }
+  }
+
+  private func capturePoseSnapshot(
+    facing: String,
+    displayRotationDeg: Int
+  ) -> CameraPoseMath.FramePoseSnapshot {
+    sensorLock.lock()
+    let mat = lastMotionMatrix
+    let grav = lastGravity
+    let northRef = northReferencedMotion
+    var angularVel: Double?
+    if hasGyro {
+      angularVel = peakAngularVelDegPerSec
+      peakAngularVelDegPerSec = 0
+    }
+    let loc = lastLocation
+    sensorLock.unlock()
+
+    var headingDeg: Double?
+    var pitchDeg: Double?
+    var rollDeg: Double?
+    if let mat,
+      let orient = CameraPoseMath.fromCoreMotionMatrix(
+        mat,
+        displayRotationDeg: displayRotationDeg,
+        facing: facing,
+        northReferenced: northRef
+      )
+    {
+      headingDeg = orient.headingDeg
+      pitchDeg = orient.pitchDeg
+      rollDeg = orient.rollDeg
+    } else if let grav,
+      let orient = CameraPoseMath.fromGravity(
+        gx: grav.0,
+        gy: grav.1,
+        gz: grav.2,
+        displayRotationDeg: displayRotationDeg,
+        facing: facing
+      )
+    {
+      pitchDeg = orient.pitchDeg
+      rollDeg = orient.rollDeg
+    }
+
+    var locFix: CameraPoseMath.LocationFix?
+    if let loc, loc.horizontalAccuracy >= 0 {
+      let ageMs = Int64(max(0.0, -loc.timestamp.timeIntervalSinceNow * 1000.0))
+      locFix = CameraPoseMath.LocationFix(
+        latitude: loc.coordinate.latitude,
+        longitude: loc.coordinate.longitude,
+        accuracyM: loc.horizontalAccuracy,
+        altitudeM: loc.verticalAccuracy >= 0 ? loc.altitude : nil,
+        headingAccuracyDeg: nil,
+        source: "gps",
+        ageMs: ageMs
+      )
+    }
+
+    return CameraPoseMath.FramePoseSnapshot(
+      facing: facing,
+      headingDeg: headingDeg,
+      pitchDeg: pitchDeg,
+      rollDeg: rollDeg,
+      angularVelDegPerSec: angularVel,
+      location: locFix
+    )
+  }
+
+  private func extractLuma(
+    from pixelBuffer: CVPixelBuffer
+  ) -> CameraFrameFilter<FramePayload>.LumaPlane? {
+    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+    guard CVPixelBufferIsPlanar(pixelBuffer),
+      let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+    else { return nil }
+
+    let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+    let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+    let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+    let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+    return CameraFrameFilter<FramePayload>.downsampleLuma(
+      yBytes: ptr,
+      length: height * bytesPerRow,
+      srcWidth: width,
+      srcHeight: height,
+      bytesPerRow: bytesPerRow,
+      targetWidth: Self.lumaTargetWidth
+    )
+  }
+
+  private func encodeJpeg(from pixelBuffer: CVPixelBuffer) -> EncodedFrame? {
+    var image = CIImage(cvPixelBuffer: pixelBuffer)
+    let extent = image.extent
+    guard extent.width > 0, extent.height > 0 else { return nil }
+    if extent.width > Self.jpegMaxWidth {
+      let scale = Self.jpegMaxWidth / extent.width
+      image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let options: [CIImageRepresentationOption: Any] = [
+      kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: Self.jpegQuality
+    ]
+    guard let jpeg = ciContext.jpegRepresentation(of: image, colorSpace: colorSpace, options: options)
+    else { return nil }
+    let finalExtent = image.extent.integral
+    return EncodedFrame(
+      jpeg: jpeg,
+      width: max(1, Int(finalExtent.width)),
+      height: max(1, Int(finalExtent.height))
+    )
+  }
+
+  private func uploadFrame(_ item: PendingUpload) async {
+    guard !isClosed() else { return }
+    do {
+      let encodedSession = try DeviceAPI.component(sessionId)
+      var request = try device.request("/v1/sessions/\(encodedSession)/camera")
+      request.httpMethod = "POST"
+      request.timeoutInterval = 5
+      request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+      request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
+      request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
+      request.setValue(String(item.atMs), forHTTPHeaderField: "X-Frame-At-Ms")
+      request.setValue("\(item.payload.width)x\(item.payload.height)", forHTTPHeaderField: "X-Frame-Size")
+      request.setValue("\(item.luma.width)x\(item.luma.height)", forHTTPHeaderField: "X-Luma-Size")
+      if let poseHeader = CameraPoseMath.toPoseJsonString(item.payload.pose) {
+        request.setValue(poseHeader, forHTTPHeaderField: "X-Camera-Pose")
+      }
+      var body = Data(capacity: item.luma.data.count + item.payload.jpeg.count)
+      body.append(item.luma.data)
+      body.append(item.payload.jpeg)
+      request.httpBody = body
+
+      let (_, response) = try await DeviceAPI.session.data(for: request)
+      if let http = response as? HTTPURLResponse, [401, 403, 409].contains(http.statusCode) {
+        DispatchQueue.main.async { [weak self] in
+          self?.callbacks.onStoppedByServer("server_stopped")
+        }
+      }
+    } catch {
+      // Transient tailnet blips drop one frame; next sharp/keepalive frame uploads cleanly.
+    }
+  }
+
+  private static func sendDeleteToServer(
+    device: Enrollment,
+    sessionId: String,
+    connectionEpoch: Int,
+    cameraId: String
+  ) async {
+    do {
+      let encodedSession = try DeviceAPI.component(sessionId)
+      var request = try device.request("/v1/sessions/\(encodedSession)/camera")
+      request.httpMethod = "DELETE"
+      request.timeoutInterval = 5
+      request.setValue(String(connectionEpoch), forHTTPHeaderField: "X-Connection-Epoch")
+      request.setValue(cameraId, forHTTPHeaderField: "X-Camera-Id")
+      _ = try await DeviceAPI.session.data(for: request)
+    } catch {
+      // Best-effort stop signal; daemon also closes camera on connection loss or timeout.
+    }
+  }
+
+  /// Matches `videoRotationAngleForHorizonLevelCapture` (physical gravity orientation, independent
+  /// of Rotation Lock). Falls back to `interfaceOrientation` when flat or unknown.
+  @MainActor
+  static func currentPhysicalRotationDeg(fallback: Int? = nil) -> Int {
+    switch UIDevice.current.orientation {
+    case .portrait: return 0
+    case .landscapeLeft: return 90 // 90 deg CCW: top edge on left, bottom/home on right
+    case .portraitUpsideDown: return 180
+    case .landscapeRight: return 270 // 90 deg CW: top edge on right, bottom/home on left
+    default:
+      if let fallback { return fallback }
+      let orientation = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .first { $0.activationState == .foregroundActive }?
+        .interfaceOrientation
+      switch orientation {
+      case .landscapeRight: return 90
+      case .portraitUpsideDown: return 180
+      case .landscapeLeft: return 270
+      default: return 0
+      }
+    }
+  }
+}

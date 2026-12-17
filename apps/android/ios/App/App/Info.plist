@@ -7,7 +7,9 @@
 	<key>NSLocationDefaultAccuracyReduced</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Scan an Overseer pairing code or take a photo to attach to a message.</string>
+	<string>Scan an Overseer pairing code, attach a photo, or share live camera frames with Kate when you turn on the camera during a voice call.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Measure device orientation and stability while you explicitly share the live camera during a voice call.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Speak to Kate during a voice call you start.</string>
 	<key>UIBackgroundModes</key>
