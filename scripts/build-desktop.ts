@@ -117,6 +117,15 @@ export async function buildDesktopRendererArtifacts(
   for (const filename of ["vision_wasm_internal.js", "vision_wasm_internal.wasm"]) {
     await copyFile(resolve(mediapipePkg, "wasm", filename), resolve(mediapipeOut, filename));
   }
+  const onnxPkg = resolve(
+    Bun.resolveSync("onnxruntime-web/package.json", resolve(projectRoot, "apps/desktop")),
+    "..",
+  );
+  const onnxOut = resolve(rendererOutputRoot, "onnx-wasm");
+  await mkdir(onnxOut, { recursive: true });
+  for (const filename of ["ort-wasm-simd-threaded.mjs", "ort-wasm-simd-threaded.wasm"]) {
+    await copyFile(resolve(onnxPkg, "dist", filename), resolve(onnxOut, filename));
+  }
   run([
     "bun",
     "build",

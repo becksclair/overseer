@@ -331,6 +331,8 @@ export function boundingBoxIou(a: FaceBox, b: FaceBox): number {
 
 export interface FaceEmbedder {
   readonly model?: string;
+  /** Input pixel normalization expected by this model (SFace uses `"raw"` 0..255 RGB). */
+  readonly normalize?: FaceCropNormalization;
   embed(tensor: Float32Array): Promise<readonly number[]> | readonly number[];
   close?(): Promise<void> | void;
 }
@@ -408,19 +410,26 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
   const trackingIouThreshold = clamp01(options.trackingIouThreshold ?? 0.45);
   const stickySlack = Math.max(0, options.stickySlack ?? 0.03);
   const occlusionGraceMs = Math.max(0, options.occlusionGraceMs ?? 1_000);
+  const maxVerifyAgeMs = Math.max(reverifyIntervalMs * 2, reverifyIntervalMs + occlusionGraceMs);
 
   let enabled = options.enabled ?? true;
   let embedding = validateEmbeddingVector(options.embedding ?? null);
   let lastVerifyAtMs: number | undefined;
-  let verification: { atMs: SceneMs; boxes: FaceBox[]; similarities: number[] } | undefined;
+  let lastAppliedVerifyToken: number | undefined;
+  let verification:
+    | { token: number; atMs: SceneMs; boxes: FaceBox[]; similarities: number[] }
+    | undefined;
   let pending: { token: number; boxes: FaceBox[] } | undefined;
   let tokenSeq = 0;
   let generation = 0;
-  let matchedTrack: { box: FaceBox; similarity: number; lastMatchedAtMs: SceneMs } | undefined;
+  let matchedTrack:
+    | { box: FaceBox; similarity: number; lastMatchedAtMs: SceneMs; verifiedAtMs: SceneMs }
+    | undefined;
 
   const resetTransient = () => {
     generation += 1;
     lastVerifyAtMs = undefined;
+    lastAppliedVerifyToken = undefined;
     verification = undefined;
     pending = undefined;
     matchedTrack = undefined;
@@ -456,7 +465,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
         const matrix = computeSimilarityTransform112(keypoints);
         const tensor = warpFaceCrop112(frame.rgba!, frame.width, frame.height, matrix, {
           layout: "NCHW",
-          normalize: "minusOneToOne",
+          normalize: embedder.normalize ?? "minusOneToOne",
         });
         return embedder.embed(tensor);
       });
@@ -469,7 +478,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
       const similarities = results.map((result) => similarityFor(result as readonly number[]));
       pending = undefined;
       if (similarities.some((value) => Number.isFinite(value) && value > -1)) {
-        verification = { atMs: frame.atMs, boxes, similarities };
+        verification = { token, atMs: frame.atMs, boxes, similarities };
       } else {
         lastVerifyAtMs = undefined;
       }
@@ -484,7 +493,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
           if (currentGeneration !== generation || pending?.token !== token) return;
           pending = undefined;
           if (similarities.some((value) => Number.isFinite(value) && value > -1)) {
-            verification = { atMs: frame.atMs, boxes, similarities };
+            verification = { token, atMs: frame.atMs, boxes, similarities };
           } else {
             lastVerifyAtMs = undefined;
           }
@@ -519,11 +528,38 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
       if (!embedding || !embedder) return { status: "unenrolled", faceCount };
 
       if (faceCount === 0) {
-        if (matchedTrack && frame.atMs - matchedTrack.lastMatchedAtMs <= occlusionGraceMs) {
+        if (
+          matchedTrack &&
+          frame.atMs - matchedTrack.lastMatchedAtMs <= occlusionGraceMs &&
+          frame.atMs - matchedTrack.verifiedAtMs <= maxVerifyAgeMs &&
+          frame.atMs >= matchedTrack.verifiedAtMs
+        ) {
           return { status: "occluded", faceCount };
         }
         matchedTrack = undefined;
+        verification = undefined;
+        lastAppliedVerifyToken = undefined;
+        if (pending) {
+          generation += 1;
+          pending = undefined;
+        }
+        lastVerifyAtMs = undefined;
         return { status: "no_face", faceCount };
+      }
+
+      if (
+        verification &&
+        (frame.atMs - verification.atMs > maxVerifyAgeMs || frame.atMs < verification.atMs)
+      ) {
+        verification = undefined;
+        lastAppliedVerifyToken = undefined;
+      }
+      if (
+        matchedTrack &&
+        (frame.atMs - matchedTrack.verifiedAtMs > maxVerifyAgeMs ||
+          frame.atMs < matchedTrack.verifiedAtMs)
+      ) {
+        matchedTrack = undefined;
       }
 
       const usableIndices: number[] = [];
@@ -576,10 +612,17 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
         if (marginOk || stickySame) accepted = top;
       }
 
-      const freshVerification = verification !== undefined && verification.atMs === frame.atMs;
+      const freshVerification =
+        verification !== undefined && verification.token !== lastAppliedVerifyToken;
+      if (freshVerification && verification) {
+        lastAppliedVerifyToken = verification.token;
+      }
+
       if (!accepted && matchedTrack && matchedTrack.similarity >= threshold && trackedNow) {
-        const trackedSimilarity = bestByFace.get(trackedNow.index) ?? matchedTrack.similarity;
-        if (!freshVerification || trackedSimilarity >= threshold) {
+        const trackedSimilarity = bestByFace.get(trackedNow.index);
+        const rejectedByVerification =
+          freshVerification && (trackedSimilarity === undefined || trackedSimilarity < threshold);
+        if (!rejectedByVerification) {
           accepted = { faceIndex: trackedNow.index, similarity: matchedTrack.similarity };
         }
       }
@@ -590,6 +633,7 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
           box,
           similarity: accepted.similarity,
           lastMatchedAtMs: frame.atMs,
+          verifiedAtMs: verification?.atMs ?? matchedTrack?.verifiedAtMs ?? frame.atMs,
         };
         return {
           status: "matched",
@@ -614,6 +658,8 @@ export function createOwnerFaceGate(options: OwnerFaceGateOptions = {}): OwnerFa
 
       if (matchedTrack && frame.atMs - matchedTrack.lastMatchedAtMs > occlusionGraceMs) {
         matchedTrack = undefined;
+        verification = undefined;
+        lastAppliedVerifyToken = undefined;
       }
 
       return {
@@ -897,11 +943,20 @@ export interface OnnxTensorLike {
 }
 
 export interface OnnxSessionLike {
+  readonly inputNames?: readonly string[];
+  readonly outputNames?: readonly string[];
   run(feeds: Record<string, unknown>): Promise<Record<string, OnnxTensorLike | undefined>>;
   release?(): Promise<void> | void;
 }
 
 export interface OnnxRuntimeLike {
+  env?: {
+    wasm?: {
+      wasmPaths?: string | Record<string, string>;
+      numThreads?: number;
+      proxy?: boolean;
+    };
+  };
   Tensor: new (type: "float32", data: Float32Array, dims: readonly number[]) => unknown;
   InferenceSession: {
     create(model: string | Uint8Array, options?: Record<string, unknown>): Promise<OnnxSessionLike>;
@@ -912,6 +967,8 @@ export interface OnnxFaceEmbedderOptions {
   modelUrl?: string;
   modelBytes?: Uint8Array;
   modelName?: string;
+  normalize?: FaceCropNormalization;
+  wasmPaths?: string;
   inputName?: string;
   outputName?: string;
   executionProviders?: readonly string[];
@@ -923,9 +980,12 @@ export interface OnnxFaceEmbedderOptions {
 
 export interface OnnxFaceEmbedder extends FaceEmbedder {
   readonly model: string;
+  readonly normalize: FaceCropNormalization;
   ready(): Promise<void>;
   close(): Promise<void>;
 }
+
+const DEFAULT_ONNX_WASM_PATH = "overseer-onnx://wasm/";
 
 function defaultModelName(modelUrl: string | undefined): string {
   if (!modelUrl) return "onnx-face-embedding";
@@ -935,8 +995,9 @@ function defaultModelName(modelUrl: string | undefined): string {
   return name || "onnx-face-embedding";
 }
 
-function dynamicImport(specifier: string): Promise<unknown> {
-  return import(/* @vite-ignore */ specifier);
+function defaultNormalizationForModel(modelName: string): FaceCropNormalization {
+  // OpenCV Zoo SFace bakes `(x - 127.5) / 128` inside the ONNX graph and expects raw 0..255 RGB.
+  return modelName.toLowerCase().includes("sface") ? "raw" : "minusOneToOne";
 }
 
 function unwrapRuntimeModule(module: unknown): OnnxRuntimeLike {
@@ -950,30 +1011,61 @@ function unwrapRuntimeModule(module: unknown): OnnxRuntimeLike {
 }
 
 /**
- * Lazy dynamic loader for an ONNX face embedding model via `onnxruntime-web`.
- * The input tensor is the normalized 112x112 NCHW crop produced by `warpFaceCrop112`.
+ * Lazy loader for an ONNX face embedding model via bundled `onnxruntime-web/wasm` and local
+ * `overseer-onnx://wasm/` assets (zero remote CDN fetch).
+ * The input tensor is the 112x112 NCHW crop produced by `warpFaceCrop112`.
  */
 export function loadOnnxFaceEmbedder(options: OnnxFaceEmbedderOptions = {}): OnnxFaceEmbedder {
   const model = options.modelName ?? defaultModelName(options.modelUrl);
-  const inputName = options.inputName ?? "input";
+  const normalize = options.normalize ?? defaultNormalizationForModel(model);
   let runtime: OnnxRuntimeLike | undefined = options.runtime;
+  let runtimePromise: Promise<OnnxRuntimeLike> | undefined;
   let session: OnnxSessionLike | undefined = options.session;
   let sessionPromise: Promise<OnnxSessionLike> | undefined;
+  let opQueue: Promise<void> = Promise.resolve();
+  let closePromise: Promise<void> | undefined;
   let closed = false;
 
-  const loadRuntime = async (): Promise<OnnxRuntimeLike> => {
-    if (runtime) return runtime;
-    const loader = options.moduleLoader ?? (() => dynamicImport("onnxruntime-web"));
-    const loaded = unwrapRuntimeModule(await loader());
-    if (
-      !loaded ||
-      typeof loaded.Tensor !== "function" ||
-      typeof loaded.InferenceSession?.create !== "function"
-    ) {
-      throw new Error("onnxruntime-web module is missing Tensor or InferenceSession");
-    }
-    runtime = loaded;
-    return loaded;
+  const enqueueOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = opQueue.then(fn, fn);
+    opQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  const loadRuntime = (): Promise<OnnxRuntimeLike> => {
+    if (runtime) return Promise.resolve(runtime);
+    if (runtimePromise) return runtimePromise;
+    const pendingRuntime = Promise.resolve()
+      .then(() => {
+        const loader = options.moduleLoader ?? (() => import("onnxruntime-web/wasm"));
+        return loader();
+      })
+      .then((module) => {
+        const loaded = unwrapRuntimeModule(module);
+        if (
+          !loaded ||
+          typeof loaded.Tensor !== "function" ||
+          typeof loaded.InferenceSession?.create !== "function"
+        ) {
+          throw new Error("onnxruntime-web module is missing Tensor or InferenceSession");
+        }
+        if (loaded.env?.wasm) {
+          loaded.env.wasm.wasmPaths = options.wasmPaths ?? DEFAULT_ONNX_WASM_PATH;
+          loaded.env.wasm.numThreads = 1;
+          loaded.env.wasm.proxy = false;
+        }
+        runtime = loaded;
+        return loaded;
+      })
+      .catch((error) => {
+        if (runtimePromise === pendingRuntime) runtimePromise = undefined;
+        throw error;
+      });
+    runtimePromise = pendingRuntime;
+    return pendingRuntime;
   };
 
   const ensureSession = async (): Promise<{
@@ -981,40 +1073,55 @@ export function loadOnnxFaceEmbedder(options: OnnxFaceEmbedderOptions = {}): Onn
     session: OnnxSessionLike;
   }> => {
     const loadedRuntime = await loadRuntime();
+    if (closed) throw new Error("Face embedder is closed");
     if (session) return { runtime: loadedRuntime, session };
-    if (sessionPromise) return { runtime: loadedRuntime, session: await sessionPromise };
-    const modelSource = options.modelBytes ?? options.modelUrl;
+    if (sessionPromise) {
+      const resolved = await sessionPromise;
+      if (closed) throw new Error("Face embedder is closed");
+      return { runtime: loadedRuntime, session: resolved };
+    }
+    const modelSource = options.modelBytes ? new Uint8Array(options.modelBytes) : options.modelUrl;
     if (!modelSource) throw new Error("loadOnnxFaceEmbedder requires modelUrl or modelBytes");
     const sessionOptions: Record<string, unknown> = {
+      logSeverityLevel: 3,
       ...(options.executionProviders
         ? { executionProviders: [...options.executionProviders] }
         : { executionProviders: ["wasm"] }),
       ...options.sessionOptions,
     };
-    sessionPromise = loadedRuntime.InferenceSession.create(modelSource, sessionOptions);
-    session = await sessionPromise;
-    return { runtime: loadedRuntime, session };
-  };
-
-  const ensureReady = async (): Promise<void> => {
-    await ensureSession();
+    const pending = loadedRuntime.InferenceSession.create(modelSource, sessionOptions);
+    sessionPromise = pending;
+    try {
+      const created = await pending;
+      session = created;
+      if (closed) throw new Error("Face embedder is closed");
+      return { runtime: loadedRuntime, session: created };
+    } catch (error) {
+      if (sessionPromise === pending && !session) sessionPromise = undefined;
+      throw error;
+    }
   };
 
   return {
     model,
+    normalize,
     embed(tensor: Float32Array): Promise<readonly number[]> {
-      return (async () => {
+      if (closed) return Promise.reject(new Error("Face embedder is closed"));
+      return enqueueOp(async () => {
         if (closed) throw new Error("Face embedder is closed");
         const { runtime: ort, session: activeSession } = await ensureSession();
+        if (closed) throw new Error("Face embedder is closed");
         const inputTensor = new ort.Tensor("float32", tensor, [
           1,
           3,
           FACE_CROP_SIZE,
           FACE_CROP_SIZE,
         ]);
-        const outputs = await activeSession.run({ [inputName]: inputTensor });
+        const resolvedInputName = options.inputName ?? activeSession.inputNames?.[0] ?? "input";
+        const outputs = await activeSession.run({ [resolvedInputName]: inputTensor });
         const outputKey =
           options.outputName ??
+          activeSession.outputNames?.[0] ??
           Object.keys(outputs).find((key) => outputs[key]?.data !== undefined);
         if (!outputKey) throw new Error("Face embedder returned no output tensor");
         const data = outputs[outputKey]?.data;
@@ -1028,20 +1135,27 @@ export function loadOnnxFaceEmbedder(options: OnnxFaceEmbedderOptions = {}): Onn
           result[index] = value;
         }
         return result;
-      })();
+      });
     },
 
-    async ready(): Promise<void> {
-      await ensureReady();
+    ready(): Promise<void> {
+      if (closed) return Promise.reject(new Error("Face embedder is closed"));
+      return enqueueOp(async () => {
+        if (closed) throw new Error("Face embedder is closed");
+        await ensureSession();
+      });
     },
 
-    async close(): Promise<void> {
-      if (closed) return;
+    close(): Promise<void> {
+      if (closePromise) return closePromise;
       closed = true;
-      const active = session;
-      session = undefined;
-      sessionPromise = undefined;
-      if (active?.release) await active.release();
+      closePromise = enqueueOp(async () => {
+        const active = session;
+        session = undefined;
+        sessionPromise = undefined;
+        if (active?.release) await active.release();
+      });
+      return closePromise;
     },
   };
 }

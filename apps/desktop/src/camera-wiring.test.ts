@@ -123,15 +123,19 @@ describe("camera packaging and page", () => {
     expect(theme.match(/--t3-live:/g)).toHaveLength(2);
   });
 
-  test("MediaPipe affect WASM runs strictly offline on its own isolated scheme and CSP", async () => {
+  test("MediaPipe and ONNX affect WASM run strictly offline on isolated schemes and CSP", async () => {
     const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
     const visual = await read("camera-affect-visual.ts");
+    const ownerGate = await read("camera-affect-owner-gate.ts");
     const main = await read("main-runtime.ts");
     const csp = html.match(/content="(default-src[^"]*)"/)?.[1] ?? "";
-    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/;");
-    expect(csp).toContain("connect-src 'self' overseer-mediapipe://wasm/;");
+    expect(csp).toContain(
+      "script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/ overseer-onnx://wasm/;",
+    );
+    expect(csp).toContain("connect-src 'self' overseer-mediapipe://wasm/ overseer-onnx://wasm/;");
     expect(visual).not.toContain("cdn.jsdelivr.net");
     expect(visual).toContain('overseer-mediapipe://wasm"');
+    expect(ownerGate).toContain('overseer-onnx://wasm/"');
     // Keep chat asset scheme narrower (no CORS/FetchAPI widening).
     expect(main).toContain(
       '{ scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } }',

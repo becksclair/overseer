@@ -20,6 +20,7 @@
     "@overseer/provider-openai": "workspace:*",
     "@overseer/ui": "workspace:*",
     "electron-wayland-clickthrough": "workspace:*",
+    "onnxruntime-web": "1.31.1",
     "qrcode": "1.5.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",

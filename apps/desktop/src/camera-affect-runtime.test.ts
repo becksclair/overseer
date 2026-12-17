@@ -6,7 +6,7 @@ import {
   type AffectTriggerSnapshot,
   type VisualSample,
 } from "@overseer/camera-affect";
-import { createCameraAffectRuntime } from "./camera-affect-runtime.ts";
+import { createCameraAffectRuntime, defaultCreateEmbedder } from "./camera-affect-runtime.ts";
 
 describe("createCameraAffectRuntime", () => {
   test("stays inactive when affectAvailable is false", async () => {
@@ -167,5 +167,26 @@ describe("createCameraAffectRuntime", () => {
     await Bun.sleep(20);
     expect(backendClosed).toBe(true);
     expect(runtime.active()).toBe(false);
+  });
+
+  test("defaultCreateEmbedder forwards embedderModelName and selects SFace raw vs minusOneToOne normalization", () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const defaultSface = defaultCreateEmbedder({ embedderBytes: bytes });
+    expect(defaultSface?.model).toBe("face_recognition_sface_2021dec.onnx");
+    expect(defaultSface?.normalize).toBe("raw");
+
+    const customArcface = defaultCreateEmbedder({
+      embedderBytes: bytes,
+      embedderModelName: "arcface_w600k_r50.onnx",
+    });
+    expect(customArcface?.model).toBe("arcface_w600k_r50.onnx");
+    expect(customArcface?.normalize).toBe("minusOneToOne");
+
+    const urlSface = defaultCreateEmbedder({
+      embedderUrl: "/models/face_recognition_sface_2021dec.onnx",
+    });
+    expect(urlSface?.normalize).toBe("raw");
+
+    expect(defaultCreateEmbedder({})).toBeNull();
   });
 });

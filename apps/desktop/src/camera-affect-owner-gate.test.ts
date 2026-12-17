@@ -513,6 +513,159 @@ describe("createOwnerFaceGate", () => {
     expect(calls).toBe(1);
   });
 
+  test("revokes sticky owner match when async re-verification sees a stranger in the same box", async () => {
+    const resolvers: Array<(vector: readonly number[]) => void> = [];
+    const seenTensors: Float32Array[] = [];
+    const asyncEmbedder: FaceEmbedder = {
+      normalize: "raw",
+      embed(tensor) {
+        seenTensors.push(new Float32Array(tensor));
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    };
+    const gate = createOwnerFaceGate({
+      embedder: asyncEmbedder,
+      embedding: makeEmbedding([1, 0, 0]),
+      reverifyIntervalMs: 500,
+      occlusionGraceMs: 1_000,
+    });
+    const rgba = solidRgba(64, 64, 200, 120, 40);
+    const frame = {
+      atMs: 0,
+      faces: [{ landmarks: testLandmarks(), faceBox: FACE_BOX_A }],
+      width: 64,
+      height: 64,
+      rgba,
+    };
+
+    expect(gate.evaluate(frame).status).toBe("non_owner");
+    expect(resolvers).toHaveLength(1);
+    // Raw SFace normalization preserves [0..255] channel values instead of [-1..1].
+    expect(Math.max(...seenTensors[0]!)).toBeGreaterThan(100);
+
+    resolvers[0]!([1, 0, 0]);
+    await Bun.sleep(0);
+    expect(gate.evaluate({ ...frame, atMs: 66 }).status).toBe("matched");
+
+    // Next re-verify triggers asynchronously in the exact same bounding box.
+    expect(gate.evaluate({ ...frame, atMs: 600 }).status).toBe("matched");
+    expect(resolvers).toHaveLength(2);
+
+    // Async re-verification completes with a stranger vector on an earlier frame timestamp (600ms),
+    // then the next frame arrives at 666ms -> sticky match MUST be revoked immediately.
+    resolvers[1]!([0, 1, 0]);
+    await Bun.sleep(0);
+    const revoked = gate.evaluate({ ...frame, atMs: 666 });
+    expect(revoked.status).toBe("non_owner");
+    expect(revoked.similarity).toBeCloseTo(0, 5);
+    expect(gate.evaluate({ ...frame, atMs: 733 }).status).toBe("non_owner");
+  });
+
+  test("clears stale verification after no_face so a stranger in the same box never leaks while async verification is pending", async () => {
+    const resolvers: Array<(vector: readonly number[]) => void> = [];
+    const asyncEmbedder: FaceEmbedder = {
+      embed() {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    };
+    const gate = createOwnerFaceGate({
+      embedder: asyncEmbedder,
+      embedding: makeEmbedding([1, 0, 0]),
+      reverifyIntervalMs: 500,
+      occlusionGraceMs: 1_000,
+    });
+    const rgba = solidRgba(64, 64, 120, 120, 120);
+    const faceFrame = (atMs: number) => ({
+      atMs,
+      faces: [{ landmarks: testLandmarks(), faceBox: FACE_BOX_A }],
+      width: 64,
+      height: 64,
+      rgba,
+    });
+
+    // Owner matches at t=0..66.
+    gate.evaluate(faceFrame(0));
+    resolvers[0]!([1, 0, 0]);
+    await Bun.sleep(0);
+    expect(gate.evaluate(faceFrame(66)).status).toBe("matched");
+
+    // Owner leaves past occlusionGraceMs -> no_face clears stale verification.
+    expect(gate.evaluate({ atMs: 1_200, faces: [], ...FRAME_SIZE }).status).toBe("no_face");
+
+    // Stranger sits in the exact same bounding box while async verification is pending -> must fail closed.
+    const pendingStranger = gate.evaluate(faceFrame(1_250));
+    expect(pendingStranger.status).toBe("non_owner");
+    expect(resolvers).toHaveLength(2);
+    resolvers[1]!([0, 1, 0]);
+    await Bun.sleep(0);
+    expect(gate.evaluate(faceFrame(1_316)).status).toBe("non_owner");
+  });
+
+  test("expires sticky verification and fails closed when async re-verification rejects or stalls past the freshness ceiling", async () => {
+    let calls = 0;
+    const rejectingEmbedder: FaceEmbedder = {
+      embed() {
+        calls += 1;
+        if (calls === 1) return Promise.resolve([1, 0, 0]);
+        return Promise.reject(new Error("session failed"));
+      },
+    };
+    const gate = createOwnerFaceGate({
+      embedder: rejectingEmbedder,
+      embedding: makeEmbedding([1, 0, 0]),
+      reverifyIntervalMs: 500,
+      occlusionGraceMs: 1_000,
+    });
+    const rgba = solidRgba(64, 64, 120, 120, 120);
+    const frame = (atMs: number) => ({
+      atMs,
+      faces: [{ landmarks: testLandmarks(), faceBox: FACE_BOX_A }],
+      width: 64,
+      height: 64,
+      rgba,
+    });
+
+    gate.evaluate(frame(0));
+    await Bun.sleep(0);
+    expect(gate.evaluate(frame(66)).status).toBe("matched");
+
+    // Re-verification at t=500 fails, resetting lastVerifyAtMs while keeping match only within freshness ceiling.
+    expect(gate.evaluate(frame(500)).status).toBe("matched");
+    await Bun.sleep(0);
+
+    // Past maxVerifyAgeMs (1_500 ms), stale verification and matchedTrack expire -> fails closed.
+    const expired = gate.evaluate(frame(1_600));
+    expect(expired.status).toBe("non_owner");
+    await Bun.sleep(0);
+
+    // Also verify a permanently stalled async re-verification fails closed past freshness ceiling.
+    let stallCalls = 0;
+    const stallingEmbedder: FaceEmbedder = {
+      embed() {
+        stallCalls += 1;
+        if (stallCalls === 1) return Promise.resolve([1, 0, 0]);
+        return new Promise(() => {
+          // Intentionally never settles.
+        });
+      },
+    };
+    const stallGate = createOwnerFaceGate({
+      embedder: stallingEmbedder,
+      embedding: makeEmbedding([1, 0, 0]),
+      reverifyIntervalMs: 500,
+      occlusionGraceMs: 1_000,
+    });
+    stallGate.evaluate(frame(0));
+    await Bun.sleep(0);
+    expect(stallGate.evaluate(frame(66)).status).toBe("matched");
+    expect(stallGate.evaluate(frame(500)).status).toBe("matched");
+    expect(stallGate.evaluate(frame(1_600)).status).toBe("non_owner");
+  });
+
   test("reports occluded when the tracked owner face drops, then no_face after grace", () => {
     const rig = queuedEmbedder([[1, 0, 0]]);
     const gate = createOwnerFaceGate({
@@ -875,7 +1028,10 @@ describe("loadOnnxFaceEmbedder", () => {
     await embedder.ready();
     expect(loaderCalls).toBe(1);
     expect(createArgs?.model).toBe("/models/arcface-w600k.onnx");
-    expect(createArgs?.options).toEqual({ executionProviders: ["webgpu", "wasm"] });
+    expect(createArgs?.options).toEqual({
+      executionProviders: ["webgpu", "wasm"],
+      logSeverityLevel: 3,
+    });
     expect(await embedder.embed(new Float32Array(10))).toEqual([1, 0, 0, 0]);
     expect(loaderCalls).toBe(1);
   });
@@ -932,5 +1088,199 @@ describe("loadOnnxFaceEmbedder", () => {
       },
     });
     await expect(badOutput.embed(new Float32Array(4))).rejects.toThrow("non-finite");
+  });
+
+  test("configures local overseer-onnx://wasm/, SFace raw normalization, dynamic input/output names, and safe byte copies", async () => {
+    const wasmEnv: {
+      wasmPaths?: string | Record<string, string>;
+      numThreads?: number;
+      proxy?: boolean;
+    } = {};
+    let seenFeedKey: string | undefined;
+    let released = 0;
+    const callerBytes = Uint8Array.of(9, 8, 7, 6);
+
+    const embedder = loadOnnxFaceEmbedder({
+      modelBytes: callerBytes,
+      modelName: "face_recognition_sface_2021dec.onnx",
+      moduleLoader: async () => ({
+        env: { wasm: wasmEnv },
+        Tensor: class FakeTensor {
+          constructor(
+            readonly type: string,
+            readonly data: Float32Array,
+            readonly dims: readonly number[],
+          ) {}
+        },
+        InferenceSession: {
+          async create(model: string | Uint8Array) {
+            if (model instanceof Uint8Array) {
+              // Simulate ORT transferring/detaching the buffer passed to create().
+              structuredClone(model, { transfer: [model.buffer] });
+            }
+            return {
+              inputNames: ["data"],
+              outputNames: ["fc1"],
+              async run(feeds: Record<string, unknown>) {
+                seenFeedKey = Object.keys(feeds)[0];
+                return { fc1: { data: Float32Array.from([0.5, 0.5, 0.5, 0.5]) } };
+              },
+              async release() {
+                released += 1;
+              },
+            };
+          },
+        },
+      }),
+    });
+
+    expect(embedder.normalize).toBe("raw");
+    const vec = await embedder.embed(new Float32Array(112 * 112 * 3));
+    expect(wasmEnv).toEqual({
+      wasmPaths: "overseer-onnx://wasm/",
+      numThreads: 1,
+      proxy: false,
+    });
+    expect(seenFeedKey).toBe("data");
+    expect(vec).toEqual([0.5, 0.5, 0.5, 0.5]);
+    expect([...callerBytes]).toEqual([9, 8, 7, 6]);
+    await embedder.close();
+    expect(released).toBe(1);
+  });
+
+  test("serializes concurrent embed() calls, deduplicates moduleLoader, and waits for in-flight work before release on close()", async () => {
+    let loaderCalls = 0;
+    let createCalls = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let released = 0;
+    const runResolvers: Array<() => void> = [];
+
+    const embedder = loadOnnxFaceEmbedder({
+      modelBytes: Uint8Array.of(1, 2, 3, 4),
+      modelName: "face_recognition_sface_2021dec.onnx",
+      moduleLoader: async () => {
+        loaderCalls += 1;
+        await Bun.sleep(5);
+        return {
+          Tensor: class FakeTensor {
+            constructor(
+              readonly type: string,
+              readonly data: Float32Array,
+              readonly dims: readonly number[],
+            ) {}
+          },
+          InferenceSession: {
+            async create() {
+              createCalls += 1;
+              return {
+                inputNames: ["data"],
+                outputNames: ["fc1"],
+                async run() {
+                  inFlight += 1;
+                  maxInFlight = Math.max(maxInFlight, inFlight);
+                  await new Promise<void>((resolve) => {
+                    runResolvers.push(resolve);
+                  });
+                  inFlight -= 1;
+                  return { fc1: { data: Float32Array.from([1, 0, 0, 0]) } };
+                },
+                async release() {
+                  expect(inFlight).toBe(0);
+                  released += 1;
+                },
+              };
+            },
+          },
+        };
+      },
+    });
+
+    const tensor = new Float32Array(112 * 112 * 3);
+    const p1 = embedder.embed(tensor);
+    const p2 = embedder.embed(tensor);
+    const p3 = embedder.embed(tensor);
+
+    // Wait for the first run to enter while p2 and p3 remain queued.
+    while (runResolvers.length < 1) await Bun.sleep(1);
+    expect(loaderCalls).toBe(1);
+    expect(createCalls).toBe(1);
+    expect(inFlight).toBe(1);
+
+    // Finish p1, let p2 start, then call close() while p2 is in flight and p3 is still queued.
+    runResolvers[0]!();
+    expect(await p1).toEqual([1, 0, 0, 0]);
+    while (runResolvers.length < 2) await Bun.sleep(1);
+    expect(inFlight).toBe(1);
+
+    let closeFinished = false;
+    const closePromise = embedder.close().then(() => {
+      closeFinished = true;
+    });
+    await Bun.sleep(5);
+    expect(released).toBe(0);
+    expect(closeFinished).toBe(false);
+
+    // Finishing p2 lets p3 reject immediately without invoking run(), then release() runs once.
+    runResolvers[1]!();
+    expect(await p2).toEqual([1, 0, 0, 0]);
+    await expect(p3).rejects.toThrow("closed");
+    await closePromise;
+    expect(maxInFlight).toBe(1);
+    expect(runResolvers).toHaveLength(2);
+    expect(released).toBe(1);
+  });
+
+  test("waits for an in-flight InferenceSession.create() and releases it cleanly when close() races init", async () => {
+    let released = 0;
+    let resolveCreate: (() => void) | undefined;
+    let markCreateEntered: (() => void) | undefined;
+    const createEntered = new Promise<void>((resolve) => {
+      markCreateEntered = resolve;
+    });
+    const embedder = loadOnnxFaceEmbedder({
+      modelBytes: Uint8Array.of(5, 6, 7, 8),
+      modelName: "face_recognition_sface_2021dec.onnx",
+      moduleLoader: async () => ({
+        Tensor: Float32Array as unknown as new (
+          type: "float32",
+          data: Float32Array,
+          dims: readonly number[],
+        ) => unknown,
+        InferenceSession: {
+          async create() {
+            await new Promise<void>((resolve) => {
+              resolveCreate = resolve;
+              markCreateEntered?.();
+            });
+            return {
+              async run() {
+                return { fc1: { data: Float32Array.from([1, 0]) } };
+              },
+              async release() {
+                released += 1;
+              },
+            };
+          },
+        },
+      }),
+    });
+
+    const readyPromise = embedder.ready();
+    await createEntered;
+
+    let closeResolved = false;
+    const closePromise = embedder.close().then(() => {
+      closeResolved = true;
+    });
+    await Bun.sleep(5);
+    expect(closeResolved).toBe(false);
+    expect(released).toBe(0);
+
+    resolveCreate?.();
+    await expect(readyPromise).rejects.toThrow("closed");
+    await closePromise;
+    expect(closeResolved).toBe(true);
+    expect(released).toBe(1);
   });
 });

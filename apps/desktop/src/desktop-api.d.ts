@@ -85,6 +85,7 @@ interface Window {
       affectModels(): Promise<{
         landmarkerBytes?: Uint8Array;
         embedderBytes?: Uint8Array;
+        embedderModelName?: string;
       }>;
       ownerProfile(): Promise<import("@overseer/camera-affect").OwnerEmbedding | null>;
       saveOwnerProfile(

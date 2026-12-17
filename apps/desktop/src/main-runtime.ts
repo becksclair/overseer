@@ -16,6 +16,7 @@ import {
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
+import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
 import { version as appVersion } from "../../../package.json";
 import { createGithubPreviewLookup } from "./github-preview.ts";
 import { readLearningStatus } from "./learning-status.ts";
@@ -144,14 +145,17 @@ type ControlHttpInit = Omit<RequestInit, "body"> & {
 /** A camera request that has not been answered by now is a lost frame, well inside the 5 s limit. */
 const CAMERA_REQUEST_TIMEOUT_MS = 3_000;
 
-async function readFirstModelBytes(
+async function readFirstModelFile(
   candidates: ReadonlyArray<string | undefined>,
-): Promise<Uint8Array | undefined> {
+): Promise<{ bytes: Uint8Array; name: string } | undefined> {
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
       const bytes = await readFile(candidate);
-      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      return {
+        bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        name: path.basename(candidate),
+      };
     } catch {
       // Try next local model path.
     }
@@ -188,6 +192,15 @@ protocol.registerSchemesAsPrivileged([
   { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
   {
     scheme: "overseer-mediapipe",
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+    },
+  },
+  {
+    scheme: "overseer-onnx",
     privileges: {
       standard: true,
       secure: true,
@@ -1018,14 +1031,14 @@ function createWindow() {
     const userDataModels = path.join(app.getPath("userData"), "models");
     const homeModels = path.join(os.homedir(), ".overseer", "models");
     const evalModels = path.join(os.homedir(), ".local", "share", "overseer-affect-eval", "models");
-    const [landmarkerBytes, embedderBytes] = await Promise.all([
-      readFirstModelBytes([
+    const [landmarker, embedder] = await Promise.all([
+      readFirstModelFile([
         process.env.OVERSEER_AFFECT_FACE_LANDMARKER_PATH,
         path.join(userDataModels, "face_landmarker.task"),
         path.join(homeModels, "face_landmarker.task"),
         path.join(evalModels, "face_landmarker.task"),
       ]),
-      readFirstModelBytes([
+      readFirstModelFile([
         process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
         path.join(userDataModels, "face_recognition_sface_2021dec.onnx"),
         path.join(homeModels, "face_recognition_sface_2021dec.onnx"),
@@ -1033,8 +1046,8 @@ function createWindow() {
       ]),
     ]);
     return {
-      ...(landmarkerBytes ? { landmarkerBytes } : {}),
-      ...(embedderBytes ? { embedderBytes } : {}),
+      ...(landmarker ? { landmarkerBytes: landmarker.bytes } : {}),
+      ...(embedder ? { embedderBytes: embedder.bytes, embedderModelName: embedder.name } : {}),
     };
   });
   window.webContents.ipc.handle("camera-owner-profile-get", async (event) => {
@@ -2229,15 +2242,22 @@ if (!primaryInstance) {
     }
     const appPath = app.getAppPath();
     const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
+    const isDevRenderer = Boolean(developmentRendererPage("renderer.html"));
     const mediapipeWasmDirs = resolveMediapipeWasmDirs({
       sourceRoot,
       isPackaged: app.isPackaged,
-      isDevRenderer: Boolean(developmentRendererPage("renderer.html")),
+      isDevRenderer,
+    });
+    const onnxWasmDirs = resolveOnnxWasmDirs({
+      sourceRoot,
+      isPackaged: app.isPackaged,
+      isDevRenderer,
     });
     registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
     protocol.handle("overseer-mediapipe", (request) =>
       handleMediapipeAssetRequest(request, mediapipeWasmDirs),
     );
+    protocol.handle("overseer-onnx", (request) => handleOnnxAssetRequest(request, onnxWasmDirs));
     createWindow();
   });
 }
