@@ -27,10 +27,11 @@ final class CameraTraceRecorder {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
-    formatter.dateFormat = "yyyyMMdd-HHmmss"
+    formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+    let suffix = String(UUID().uuidString.prefix(4)).lowercased()
     let dir = docs
       .appendingPathComponent("camera-eval/walks", isDirectory: true)
-      .appendingPathComponent("walk-\(formatter.string(from: Date()))", isDirectory: true)
+      .appendingPathComponent("walk-\(formatter.string(from: Date()))-\(suffix)", isDirectory: true)
     let frames = dir.appendingPathComponent("frames", isDirectory: true)
     try fm.createDirectory(at: frames, withIntermediateDirectories: true)
     let posesUrl = dir.appendingPathComponent("poses.jsonl")

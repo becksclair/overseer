@@ -40,7 +40,7 @@ final class OverseerViewController: CAPBridgeViewController {
   }
 
   func resignActive() {
-    liveCamera.stopFromSystem("backgrounded")
+    liveCamera.resignActive()
   }
 
   func background() {

@@ -18,6 +18,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   @MainActor private var activeSession: LiveCameraSession?
   @MainActor private var activeOverlay: LiveCameraOverlay?
   @MainActor private var pendingStartCall: CAPPluginCall?
+  @MainActor private var awaitingCameraPermission = false
   @MainActor private var startToken: Int = 0
   private var lockObserver: NSObjectProtocol?
 
@@ -39,6 +40,19 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
     }
   }
 
+  /// Called on `sceneWillResignActive`. Immediately stops any live capture, while letting an
+  /// active OS camera-permission prompt finish without cancelling the pending start call.
+  @MainActor
+  func resignActive() {
+    if activeSession != nil {
+      _ = stopInternal(reason: "backgrounded", notifyServer: true, errorMessage: nil)
+      return
+    }
+    if !awaitingCameraPermission {
+      _ = stopInternal(reason: "backgrounded", notifyServer: true, errorMessage: nil)
+    }
+  }
+
   @MainActor
   func stopFromSystem(_ reason: String) {
     _ = stopInternal(reason: reason, notifyServer: true, errorMessage: nil)
@@ -51,7 +65,8 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
           call.resolve(["available": false, "reason": "not_enrolled"])
           return
         }
-        let request = try device.request("/v1/camera")
+        var request = try device.request("/v1/camera")
+        request.timeoutInterval = 5
         let (data, response) = try await DeviceAPI.session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
           let code = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -104,6 +119,8 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
       if status == .authorized {
         granted = true
       } else if status == .notDetermined {
+        self.awaitingCameraPermission = true
+        defer { self.awaitingCameraPermission = false }
         granted = await AVCaptureDevice.requestAccess(for: .video)
       } else {
         granted = false
@@ -115,6 +132,14 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         call.reject("Camera permission is required", "PERMISSION_DENIED")
         return
       }
+
+      // Immediately after tapping "Allow" on the OS permission alert, applicationState can briefly
+      // remain `.inactive` while the alert dismisses. Wait briefly for `.active` before gating.
+      if UIApplication.shared.applicationState == .inactive {
+        await self.waitForApplicationActive(timeoutMs: 1_000)
+        guard token == self.startToken, self.pendingStartCall === call else { return }
+      }
+
       guard self.isForegroundActive(), self.audio?.id != nil else {
         self.pendingStartCall = nil
         call.reject("Return to the active voice call to start the camera", "NOT_FOREGROUND")
@@ -174,11 +199,12 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         initialFacing: requestedFacing,
         recordTrace: recordTrace,
         previewLayer: overlay.previewLayer,
-        initialDisplayRotationDeg: LiveCameraSession.currentInterfaceRotationDeg(),
+        initialDisplayRotationDeg: LiveCameraSession.currentPhysicalRotationDeg(),
         callbacks: LiveCameraSession.Callbacks(
           onStoppedByServer: { [weak self] reason in
             Task { @MainActor in
-              _ = self?.stopInternal(
+              guard let self, self.activeSession?.cameraId == cameraId else { return }
+              _ = self.stopInternal(
                 reason: reason,
                 notifyServer: reason == "camera_interrupted",
                 errorMessage: nil
@@ -187,7 +213,7 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
           },
           onError: { [weak self] message in
             Task { @MainActor in
-              guard let self else { return }
+              guard let self, self.activeSession?.cameraId == cameraId else { return }
               if let pending = self.pendingStartCall {
                 self.pendingStartCall = nil
                 pending.reject(message, "CAMERA_ERROR")
@@ -219,23 +245,33 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         return
       }
       let nextFacing = call.getString("facing") == "user" ? "user" : "environment"
-      session.switchFacing(nextFacing) { [weak self] resolvedFacing in
+      session.switchFacing(nextFacing) { [weak self] result in
         guard let self, self.activeSession === session else {
           call.reject("Camera stopped during switch", "CANCELLED")
           return
         }
-        self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
-        let payload = Self.statePayload(active: true, session: session, reason: nil)
-        self.notifyListeners("state", data: payload)
-        call.resolve(payload)
+        switch result {
+        case .success(let resolvedFacing):
+          self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
+          let payload = Self.statePayload(active: true, session: session, reason: nil)
+          self.notifyListeners("state", data: payload)
+          call.resolve(payload)
+        case .failure(let error):
+          let message = (error as? DeviceError)?.message ?? error.localizedDescription
+          call.reject(message, "CAMERA_ERROR")
+        }
       }
     }
   }
 
   @objc func stop(_ call: CAPPluginCall) {
-    Task { @MainActor in
+    Task { @MainActor [weak self] in
+      guard let self else {
+        call.resolve(["stopped": true])
+        return
+      }
       let reason = call.getString("reason") ?? "user"
-      let traceDir = stopInternal(reason: reason, notifyServer: true, errorMessage: nil)
+      let traceDir = self.stopInternal(reason: reason, notifyServer: true, errorMessage: nil)
       var result: [String: Any] = ["stopped": true]
       if let traceDir { result["traceDir"] = traceDir }
       call.resolve(result)
@@ -246,10 +282,12 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   private func flipActive() {
     guard let session = activeSession else { return }
     let nextFacing = session.facing == "user" ? "environment" : "user"
-    session.switchFacing(nextFacing) { [weak self] resolvedFacing in
+    session.switchFacing(nextFacing) { [weak self] result in
       guard let self, self.activeSession === session else { return }
-      self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
-      self.notifyListeners("state", data: Self.statePayload(active: true, session: session, reason: nil))
+      if case .success(let resolvedFacing) = result {
+        self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
+        self.notifyListeners("state", data: Self.statePayload(active: true, session: session, reason: nil))
+      }
     }
   }
 
@@ -290,7 +328,36 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
 
   @MainActor
   private func isForegroundActive() -> Bool {
-    UIApplication.shared.applicationState == .active
+    UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable
+  }
+
+  @MainActor
+  private func waitForApplicationActive(timeoutMs: UInt64) async {
+    if UIApplication.shared.applicationState == .active { return }
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      var resumed = false
+      var observer: NSObjectProtocol?
+      let finish: @MainActor () -> Void = {
+        guard !resumed else { return }
+        resumed = true
+        if let obs = observer {
+          NotificationCenter.default.removeObserver(obs)
+          observer = nil
+        }
+        continuation.resume()
+      }
+      observer = NotificationCenter.default.addObserver(
+        forName: UIApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { _ in
+        Task { @MainActor in finish() }
+      }
+      Task { @MainActor in
+        try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000)
+        finish()
+      }
+    }
   }
 
   private static func statePayload(

@@ -239,6 +239,26 @@ private func testFrameFilter() {
   check(ch1 == nil, "changed frame buffers in window")
   let emitted = filter.offer(payload: "ch2", luma: p2Changed, atMs: 900, angularVelDegPerSec: 3.0)
   check(emitted?.payload == "ch1" && filter.keptCount == 2, "window closes and emits changed frame")
+
+  // 3. Threshold parity (0.04) and partial right/bottom edge block coverage (non-multiple-of-10).
+  checkClose(CameraFrameFilter<String>.defaultThreshold, 0.04, "default threshold matches 0.04")
+  let edgeA = makePlane(width: 25, height: 25, fill: 40)
+  var edgeBytes = [UInt8](edgeA.data)
+  for y in 20..<25 {
+    for x in 20..<25 {
+      edgeBytes[y * 25 + x] = 220
+    }
+  }
+  let edgeB = CameraFrameFilter<String>.LumaPlane(width: 25, height: 25, data: Data(edgeBytes))
+  let edgeChange = CameraFrameFilter<String>.changeBetween(edgeA, edgeB, maxShift: 0)
+  check(edgeChange > 0.3, "partial edge block change detected (\(edgeChange))")
+
+  // 4. wouldAccept matches change threshold.
+  let filter2 = CameraFrameFilter<String>()
+  check(filter2.wouldAccept(p1), "wouldAccept true before first frame")
+  _ = filter2.offer(payload: "f0", luma: p1, atMs: 0, angularVelDegPerSec: 1.0)
+  check(!filter2.wouldAccept(p1Same), "wouldAccept false for static frame")
+  check(filter2.wouldAccept(p2Changed), "wouldAccept true for changed frame")
 }
 
 @main

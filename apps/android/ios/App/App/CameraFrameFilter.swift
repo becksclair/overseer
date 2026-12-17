@@ -7,7 +7,7 @@ import Foundation
 /// scoring (worst 10x10 block), Laplacian sharpness selection over a 250 ms window, and IMU
 /// angular-velocity motion-blur rejection.
 public final class CameraFrameFilter<Payload> {
-  public static var defaultThreshold: Double { 0.06 }
+  public static var defaultThreshold: Double { 0.04 }
   public static var defaultMaxShift: Int { 2 }
   public static var defaultWindowMs: Int64 { 250 }
   public static var defaultMaxAngularVelDegPerSec: Double { 45.0 }
@@ -47,7 +47,7 @@ public final class CameraFrameFilter<Payload> {
   public private(set) var keptCount: Int64 = 0
 
   public init(
-    threshold: Double = 0.06,
+    threshold: Double = 0.04,
     maxShift: Int = 2,
     windowMs: Int64 = 250,
     maxAngularVelDegPerSec: Double = 45.0
@@ -179,30 +179,35 @@ public final class CameraFrameFilter<Payload> {
 
     let overlapW = x1 - x0
     let overlapH = y1 - y0
-    if overlapW < blockSize || overlapH < blockSize {
-      return min(1.0, bestMean / 255.0)
+    let blocksX = (overlapW + blockSize - 1) / blockSize
+    let blocksY = (overlapH + blockSize - 1) / blockSize
+    var blockSums = [Double](repeating: 0.0, count: blocksX * blocksY)
+    var blockCounts = [Int](repeating: 0, count: blocksX * blocksY)
+
+    for y in y0..<y1 {
+      let rowA = y * w
+      let rowB = (y + bestDy) * w + bestDx
+      let blockRow = ((y - y0) / blockSize) * blocksX
+      for x in x0..<x1 {
+        let blockIdx = blockRow + (x - x0) / blockSize
+        blockSums[blockIdx] += Double(abs(centeredA[rowA + x] - centeredB[rowB + x]))
+        blockCounts[blockIdx] += 1
+      }
     }
 
     var worstBlock = 0.0
-    var by = y0
-    while by + blockSize <= y1 {
-      var bx = x0
-      while bx + blockSize <= x1 {
-        var sum = 0.0
-        for y in by..<(by + blockSize) {
-          let rowA = y * w
-          let rowB = (y + bestDy) * w + bestDx
-          for x in bx..<(bx + blockSize) {
-            sum += Double(abs(centeredA[rowA + x] - centeredB[rowB + x]))
-          }
-        }
-        let blockMean = sum / Double(blockSize * blockSize)
-        if blockMean > worstBlock { worstBlock = blockMean }
-        bx += blockSize
-      }
-      by += blockSize
+    for i in 0..<blockSums.count where blockCounts[i] > 0 {
+      let blockMean = blockSums[i] / Double(blockCounts[i])
+      if blockMean > worstBlock { worstBlock = blockMean }
     }
     return min(1.0, worstBlock / 255.0)
+  }
+
+  /// Returns true when this luma plane would pass the change threshold (or is the first frame),
+  /// letting callers skip expensive JPEG encoding for static frames that will never be emitted.
+  public func wouldAccept(_ luma: LumaPlane) -> Bool {
+    guard let last = lastKept else { return true }
+    return Self.changeBetween(luma, last.luma, maxShift: maxShift) >= threshold
   }
 
   public func offer(
