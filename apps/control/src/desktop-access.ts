@@ -1,6 +1,7 @@
 import type { ComputerUseState } from "@overseer/protocol";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
+import { note } from "./diagnostic-note.ts";
 import type { FinderScope } from "./finder-files.ts";
 
 export type DesktopOwner = Omit<DaemonToolScope, "taskId" | "dispatchId">;
@@ -77,7 +78,7 @@ export class DesktopAccess {
     this.close();
     const connection = { owner, current, state, enabled: false, speechEpoch: 0 };
     this.#connection = connection;
-    this.#publish(connection);
+    this.#publish(connection, "connected");
   }
 
   #active(c: Connection) {
@@ -88,8 +89,10 @@ export class DesktopAccess {
     }
   }
 
-  #publish(c: Connection) {
+  #publish(c: Connection, reason: string) {
     const available = this.#active(c);
+    const { enabled, owner } = c;
+    note("computer_use.state", { session: owner.sessionId, enabled, available, reason });
     c.state({
       type: "computer-use.state",
       sessionId: c.owner.sessionId,
@@ -124,6 +127,8 @@ export class DesktopAccess {
     )
       return;
     this.#connection = undefined;
+    const reason = sessionId === undefined ? "replaced or shut down" : "owner left";
+    note("computer_use.closed", { session: c.owner.sessionId, enabled: c.enabled, reason });
     this.#revoke(c);
   }
 
@@ -142,7 +147,7 @@ export class DesktopAccess {
       c.enabled = true;
       this.options.preview.start(() => c.enabled && this.#active(c));
     }
-    this.#publish(c);
+    this.#publish(c, enabled ? "turned on" : "turned off");
     return true;
   }
 
@@ -150,6 +155,8 @@ export class DesktopAccess {
   speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace", turnId?: string) {
     const c = this.#connection;
     if (!c || !matches(c.owner, owner)) return;
+    const held = !!c.hold;
+    note("computer_use.speech", { session: owner.sessionId, task: c.run?.id, phase, turnId, held });
     // The verdict on that turn is in, or she is speaking again. Only its own request may go on.
     if (phase !== "replace" || turnId !== c.ahead?.turnId) c.ahead?.stop();
     c.replacement = undefined;
@@ -249,6 +256,7 @@ export class DesktopAccess {
     const previousChanges = fileScope?.verified?.length ?? 0;
     const finish: DesktopRun["finish"] = (answer) => {
       if (c.run !== run) return;
+      if (answer) note("computer_use.finished", { session: owner.sessionId, task: id, ...answer });
       // Speech and standby can delay delivery of an already checked change.
       // Preserve its receipt separately from the scope of any current hold.
       if (answer?.verified && fileScope?.verified?.length && !fileScope.unconfirmed && current())
@@ -279,11 +287,13 @@ export class DesktopAccess {
       finish,
       cancel: () => {
         if (c.run !== run) return;
+        note("computer_use.stopped", { session: owner.sessionId, task: id, held: !!c.hold });
         finish();
         this.options.interrupt(owner.sessionId, id);
       },
     };
     c.run = run;
+    note("computer_use.run", { session: owner.sessionId, task: id, mode, dependentTurn });
     return run;
   }
 }

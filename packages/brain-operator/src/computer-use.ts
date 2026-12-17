@@ -2730,6 +2730,8 @@ export class ObservationRun {
   #unfinished = false;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
+  /** Host diagnostics only: the error behind a rejection, which nothing else reports. */
+  onError?: (stage: string, error: unknown) => void;
 
   constructor(
     readonly route: ReturnType<typeof fireworksRoute>,
@@ -3481,8 +3483,9 @@ export class ObservationRun {
         content,
       });
       return clean;
-    } catch {
+    } catch (error) {
       const rejection = signal?.aborted || !this.current() ? "authority" : this.#stage;
+      this.onError?.(rejection, error);
       attemptRecord?.({ rejection });
       this.reportRejection(rejection);
       throw unavailable();

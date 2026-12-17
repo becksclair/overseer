@@ -6,6 +6,7 @@ import {
   exchange,
   removeSkyCuaServiceCopy,
 } from "./sky-cua-client.ts";
+import { note } from "./diagnostic-note.ts";
 
 /**
  * The sky-cua macOS service contract that desktop input needs, checked against 0.12.11 and 0.12.14:
@@ -301,6 +302,7 @@ function shotSchema(requestId: string, sessionId: string, target: SkyWindow) {
 
 function refusal(response: unknown) {
   const code = errorSchema.safeParse(response).data?.code;
+  if (code !== undefined) note("service.refused", { code, reason: messageOf(response) });
   return code === undefined ? undefined : /^\w{1,64}$/.test(code) ? code : "Internal";
 }
 
@@ -460,7 +462,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         stop,
         () => (sent = checkInput(stop, live)),
       );
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
     }
     const code = refusal(response);
@@ -540,7 +543,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         undefined,
         withdraw.signal,
       );
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return { verified: 0, uncertain: sent ? all : [], code: "NoAnswer" };
     } finally {
       clearInterval(watch);
@@ -612,7 +616,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     let response: unknown;
     try {
       response = await Promise.race([cleaned, stopped.promise]);
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
     } finally {
       stop.removeEventListener("abort", onStop);
@@ -674,6 +679,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 function settled(outcome: z.infer<typeof outcomeSchema>): SkyOutcome {
   if (outcome.success)
     return { kind: "confirmed", codes: outcome.diagnostics.map(({ code }) => code) };
+  note("service.refused", { code: outcome.code, reason: outcome.message });
   return failed(outcome.code, false, outcome.message);
 }
 

@@ -183,8 +183,10 @@ each claim to its request and readback. A reviewer cannot manufacture a missing
 native readback. Retain the original recording and the review separately.
 
 Keep recordings, trace data and fixture artifacts private and outside the
-repository. Production trace collection is off by default. The opt-in control
-trace contains timing, operation categories, hashed identifiers, usage and
+repository. The control trace described here is for synthetic runs only, and
+nothing collects it in production. It is separate from the released Mac app's
+[local diagnostics log](diagnostics-log.md), which is on by default, stays on
+that Mac and does hold call content. The opt-in control trace contains timing, operation categories, hashed identifiers, usage and
 verified outcomes. For blocked steps it can include a recognized refusal code.
 Treat a missing code as unknown. An input check alone cannot show whether
 the input arrived. The trace excludes raw prompts, tool arguments, service
