@@ -418,6 +418,7 @@ export type OperatorRuntimeOptions = Omit<
     }): boolean;
     desktopSpeechStarted?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
     desktopSpeechEnded?(input: { voiceSessionId: string; providerSessionId: string }): boolean;
+    noteDesktopMode?(voiceSessionId: string): boolean;
     deliverVisualAnswer?(input: {
       hostLabel?: DesktopHostLabel;
       partial?: boolean;
@@ -688,9 +689,12 @@ function operatorUnreachable(error: unknown): boolean {
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
 /** A few words, such as "Yes, do that", mean nothing without the question that they answer. */
-function spokenInstruction({ question, desktopOffer }: VisualQuestion) {
+function spokenInstruction({ question, desktopOffer, desktopRecentAction }: VisualQuestion) {
   if (!desktopOffer || question.length > 60) return question;
-  return `${question}\n(You had just asked: ${JSON.stringify(desktopOffer)})`;
+  const recent = desktopRecentAction
+    ? `; previous Mac request: ${JSON.stringify(desktopRecentAction)}`
+    : "";
+  return `${question}\n(You had just asked: ${JSON.stringify(desktopOffer)}${recent})`;
 }
 
 function isVisualTask(task: TaskDispatch) {
@@ -3058,6 +3062,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             voiceSessionId: sessionId,
             preserveArm: true,
           });
+        },
+        onState(sessionId) {
+          options.openAiRealtime?.noteDesktopMode?.(sessionId);
         },
         interrupt(sessionId, id) {
           const task = slot.task;

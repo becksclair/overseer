@@ -698,7 +698,7 @@ test("an uncertain classification keeps the ordinary handoff and steer when Comp
   expect(f.reads).toEqual([]);
 });
 
-test("a wordless interruption that cancels ongoing desktop work tells the caller", async () => {
+test("a wordless interruption resumes ongoing desktop work without hard-aborting it", async () => {
   const f = await fixture();
   f.state.intent = "desktop";
   f.speak("Open Notes", "notes");
@@ -706,13 +706,10 @@ test("a wordless interruption that cancels ongoing desktop work tells the caller
   f.gateway.desktopSpeechStarted(session);
   f.gateway.desktopSpeechEnded(session);
   await Bun.sleep(40);
-  expect(f.phases.at(-1)?.phase).toBe("cancel");
-  expect(f.sent.filter((item) => item.content.includes("stopped"))).toHaveLength(1);
-  expect(f.result(f.actions[0]!, "stale")).toBe(false);
-  f.gateway.desktopSpeechStarted(session);
-  f.gateway.desktopSpeechEnded(session);
-  await Bun.sleep(40);
-  expect(f.sent.filter((item) => item.content.includes("stopped"))).toHaveLength(1);
+  expect(f.phases.at(-1)?.phase).toBe("resume");
+  expect(f.routes).toContain("no_transcript");
+  expect(f.sent.filter((item) => item.content.includes("stopped"))).toHaveLength(0);
+  expect(f.result(f.actions[0]!, "Opened Notes.")).toBe(true);
 });
 
 test("losing desktop eligibility mid-speech does not mute ordinary requests", async () => {
@@ -1045,17 +1042,17 @@ test("delegation alone, quoted output, ambiguity, read-only mode and guesses can
   expect(f.sent.at(-1)?.content).toContain("Computer Use is off");
 });
 
-test("a missing transcript never resumes work, even after a result arrives", async () => {
+test("a missing transcript holds while open, then resumes work and flushes a held result", async () => {
   const f = await fixture();
   f.speak("Read the highlighted text", "highlight");
   await Bun.sleep(30);
   expect(f.gateway.desktopSpeechStarted({ ...session, providerSessionId: "other" })).toBe(false);
   f.emit({ type: "session.input_audio.speech_started" });
-  expect(f.result(f.reads[0]!, "stale")).toBe(false);
+  expect(f.result(f.reads[0]!, "highlighted result")).toBe(false);
   f.emit({ type: "session.input_audio.speech_stopped" });
   await Bun.sleep(30);
-  expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "cancel"]);
-  expect(JSON.stringify(f.sent)).not.toContain("stale");
+  expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "resume"]);
+  expect(JSON.stringify(f.sent)).toContain("highlighted result");
 });
 
 test("an unrelated turn releases a held result just once, without replay or tool context", async () => {
@@ -1865,7 +1862,7 @@ test("a wordless edge times out closed and cannot donate a handoff to later spee
   f.delegate("empty");
   f.gateway.desktopSpeechEnded(session);
   await Bun.sleep(65);
-  expect(f.phases.at(-1)?.phase).toBe("cancel");
+  expect(f.phases.at(-1)?.phase).toBe("resume");
   expect(f.sent.filter((m) => m.delegation_id === "empty")).toHaveLength(1);
   f.speak(finderMove);
   await Bun.sleep(85);
@@ -4218,4 +4215,189 @@ test("the host can keep the exact status text as trial evidence", async () => {
   expect(f.statuses.map(({ kind }) => kind)).toEqual(["context", "reply"]);
   expect(f.statuses[0]!.content).toBe(silent(f.sent).at(-1)!.content);
   expect(f.statuses[1]!.content).toBe(status);
+});
+
+test("un-transcribed VAD edges during standby are ignored without aborting running desktop work", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Download the video using yt-dlp", "dl");
+  await Bun.sleep(30);
+  const action = f.actions[0]!;
+  f.emit({ type: "session.paused" });
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  f.emit({ type: "session.input_audio.speech_started" });
+  f.emit({ type: "session.input_audio.speech_stopped" });
+  await Bun.sleep(40);
+  expect(f.routes).not.toContain("no_transcript");
+  expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace"]);
+  expect(f.sent.some((m) => m.content.includes("stopped working on your Mac"))).toBe(false);
+  f.emit({ type: "session.resumed" });
+  expect(f.result(action, "Downloaded the video.")).toBe(true);
+});
+
+test("outside standby, a no_transcript VAD edge resumes desktop work instead of hard-aborting it", async () => {
+  const f = await fixture();
+  f.state.intent = "desktop";
+  f.speak("Download the video using yt-dlp", "dl");
+  await Bun.sleep(30);
+  const action = f.actions[0]!;
+  f.gateway.desktopSpeechStarted(session);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(40);
+  expect(f.routes).toContain("no_transcript");
+  expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "resume"]);
+  expect(f.sent.some((m) => m.content.includes("stopped working on your Mac"))).toBe(false);
+  expect(f.result(action, "Downloaded the video.")).toBe(true);
+});
+
+test("a short confirmation after an ended desktop action carries recent action context to the judge and Brain", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 12);
+  f.state.intent = "desktop";
+  f.speak("Download the translation video using yt-dlp", "dl");
+  await Bun.sleep(30);
+  // Abort via spoken Stop
+  f.state.intent = "cancel";
+  f.speak("Stop.");
+  await Bun.sleep(30);
+  f.emit({
+    type: "session.output_transcript.delta",
+    delta: "Right, the download. Do you want me to try again?",
+  });
+  await Bun.sleep(30);
+  f.state.intent = "desktop";
+  f.speak("Yes, please", "retry");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)).toMatchObject({
+    assistantAsked: "Do you want me to try again?",
+    recentDesktopAction: "Download the translation video using yt-dlp",
+  });
+  expect(f.actions.at(-1)).toMatchObject({
+    question: "Yes, please",
+    desktopOffer: "Do you want me to try again?",
+    desktopRecentAction: "Download the translation video using yt-dlp",
+  });
+
+  // Decisions classifier prompt includes recentDesktopAction and routes confirming a retry to desktop.
+  const bodies: Record<string, unknown>[] = [];
+  const classify = createDecisionsClassifier({
+    apiKey: "dummy",
+    fetch: (async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ answers: [{ choice: "desktop", confidence: 0.9 }] });
+    }) as typeof fetch,
+  });
+  expect(
+    await classify({
+      dialogue: [{ role: "user", text: "Yes, please" }],
+      allowVisual: true,
+      desktopMode: "on",
+      assistantName: "Kate",
+      assistantAsked: "Do you want me to try again?",
+      recentDesktopAction: "Download the translation video using yt-dlp",
+    }),
+  ).toBe("desktop");
+  const prompt = JSON.stringify(bodies[0]);
+  expect(prompt).toContain("Download the translation video using yt-dlp");
+  expect(prompt).toContain("retry");
+  expect(prompt).not.toContain("There is no earlier desktop request to continue.");
+});
+
+test("recentDesktopAction expires after its window and is cleared when Computer Use is revoked", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 12, { recentDesktopActionMs: 40 });
+  f.state.intent = "desktop";
+  f.speak("Download the video", "dl");
+  await Bun.sleep(30);
+  // Abort so desktopRequest is cleared while recentDesktopAction is populated.
+  f.state.intent = "cancel";
+  f.speak("Stop.");
+  await Bun.sleep(30);
+  // Wait past recentDesktopActionMs so it expires.
+  await Bun.sleep(50);
+  f.emit({ type: "session.output_transcript.delta", delta: "Do you want me to try again?" });
+  await Bun.sleep(30);
+  f.state.intent = "none";
+  f.speak("Yes, please");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.desktopReference).toBe(false);
+  expect(f.judged.at(-1)?.recentDesktopAction).toBeUndefined();
+
+  // Revoking Computer Use clears recentDesktopAction even while still within the window.
+  const fresh = await fixture("on", "desktop", 15, 12, 120_000, 12, {
+    recentDesktopActionMs: 120_000,
+  });
+  fresh.state.intent = "desktop";
+  fresh.speak("Open Terminal", "term");
+  await Bun.sleep(30);
+  fresh.state.intent = "cancel";
+  fresh.speak("Stop.");
+  await Bun.sleep(30);
+  fresh.gateway.clearVisualSnapshot({ voiceSessionId: session.voiceSessionId, preserveArm: true });
+  fresh.emit({ type: "session.output_transcript.delta", delta: "Do you want me to try again?" });
+  await Bun.sleep(30);
+  fresh.state.intent = "none";
+  fresh.speak("Yes, please");
+  await Bun.sleep(30);
+  expect(fresh.judged.at(-1)?.desktopReference).toBe(false);
+  expect(fresh.judged.at(-1)?.recentDesktopAction).toBeUndefined();
+});
+
+test("live capabilities state is grounded on camera/CU transitions, standby wake, and mid-call context drops", async () => {
+  const f = await fixture();
+  const instructions = () =>
+    f.sent.filter((m) => m.type === "session.instructions.append").map((m) => m.content);
+
+  expect(f.gateway.noteCamera(session.voiceSessionId, { kind: "on" })).toBe(true);
+  expect(instructions().at(-1)).toContain("Camera is ON");
+  expect(instructions().at(-1)).toContain("Computer Use is ON");
+
+  expect(f.gateway.noteCamera(session.voiceSessionId, { kind: "off" })).toBe(true);
+  expect(instructions().at(-1)).toContain("Camera is OFF");
+  expect(instructions().at(-1)).toContain("Computer Use is ON");
+
+  // Computer Use toggles off and back on.
+  f.state.mode = "read";
+  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
+  expect(instructions().at(-1)).toContain("Camera is OFF");
+  expect(instructions().at(-1)).toContain("Computer Use is OFF");
+
+  f.state.mode = "on";
+  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
+  expect(instructions().at(-1)).toContain("Camera is OFF");
+  expect(instructions().at(-1)).toContain("Computer Use is ON");
+
+  // Standby wake re-asserts live capabilities.
+  const beforeWake = instructions().length;
+  f.emit({ type: "session.usage.updated", context_window: { usage_ratio: 0.21 } });
+  f.emit({ type: "session.paused" });
+  f.emit({ type: "session.resumed" });
+  expect(instructions().length).toBeGreaterThan(beforeWake);
+  expect(instructions().at(-1)).toContain("Camera is OFF");
+  expect(instructions().at(-1)).toContain("Computer Use is ON");
+
+  // Mid-call context drop (0.21 -> 0.068) also re-asserts live capabilities.
+  const beforeDrop = instructions().length;
+  f.emit({ type: "session.usage.updated", context_window: { usage_ratio: 0.068 } });
+  expect(instructions().length).toBeGreaterThan(beforeDrop);
+  expect(instructions().at(-1)).toContain("Camera is OFF");
+  expect(instructions().at(-1)).toContain("Computer Use is ON");
+
+  // Defers while assistant is speaking so it never cuts her short, then flushes on turn end.
+  const beforeSpeaking = instructions().length;
+  f.emit({ type: "session.output_transcript.delta", delta: "Hang on, checking that." });
+  f.state.mode = "read";
+  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(false);
+  expect(instructions()).toHaveLength(beforeSpeaking);
+  await Bun.sleep(30);
+  expect(instructions().length).toBe(beforeSpeaking + 1);
+  expect(instructions().at(-1)).toContain("Computer Use is OFF");
+
+  // Losing Computer Use availability altogether on a desktop call still states Computer Use is OFF.
+  f.state.mode = undefined;
+  expect(f.gateway.noteDesktopMode(session.voiceSessionId)).toBe(true);
+  expect(instructions().at(-1)).toContain("Computer Use is OFF");
+
+  for (const content of instructions()) {
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(1600);
+  }
 });

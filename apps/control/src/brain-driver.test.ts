@@ -2627,7 +2627,9 @@ describe("brain driver", () => {
           fixture.answer(() => "");
         } else {
           fixture.end({});
-          fixture.answer(() => (scenario === "look" ? `[observed] ${answer}` : answer));
+          fixture.answer(() =>
+            scenario === "look" || scenario === "stop" ? `[observed] ${answer}` : answer,
+          );
         }
       });
       runtime = (
@@ -3085,17 +3087,23 @@ describe("brain driver", () => {
           );
           expect(wire).toHaveLength(1);
           expect(sent.join("")).not.toContain(answer);
-        } else if (scenario === "revoke" || scenario === "stop") {
-          if (scenario === "revoke") toggle(false);
-          else owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
-          if (scenario === "stop") {
-            owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
-            await until(() => disposed);
-          } else await until(() => !active && disposed);
+        } else if (scenario === "revoke") {
+          toggle(false);
+          await until(() => !active && disposed);
           release.resolve();
           await until(() => png.every((b) => b === 0));
           expect(wire.length).toBe(1);
           expect(sent.join("")).not.toContain(answer);
+        } else if (scenario === "stop") {
+          // A wordless speech edge holds briefly then resumes instead of hard-aborting the run.
+          owner.send({ ...identity, type: "client.desktop-speech", phase: "start" });
+          owner.send({ ...identity, type: "client.desktop-speech", phase: "end" });
+          await Bun.sleep(100);
+          expect(disposed).toBe(false);
+          release.resolve();
+          await until(() => sent.some((e) => e.includes(answer)));
+          expect(disposed).toBe(true);
+          expect(png.every((b) => b === 0)).toBe(true);
         } else {
           await until(() => sent.some((e) => e.includes(answer)), 3000);
           expect(wire).toHaveLength(scenario === "read" ? 3 : 2);

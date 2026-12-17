@@ -270,6 +270,7 @@ const MAX_WINDOWS = 100;
 /** Bounds the text of one list or page. The number of elements is not bounded. */
 const MAX_ELEMENT_CHARS = 16_000;
 const MAX_LABEL_CHARS = 200;
+const MAX_TERMINAL_CHARS = 800;
 
 /** The most elements a window may have for the service to run a sequence in it. */
 const MAX_SEQUENCE_ELEMENTS = 96;
@@ -395,9 +396,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   let captured = written;
   let idle = written;
   let listing = 0;
-  /** The one observation an action may use. Every action takes it before any input. */
+  /** The service's newest snapshot. Other observed windows stay in `byWindow` and rebase on act. */
   let latest: Observed | undefined;
-  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const byWindow = new Map<string, { observed: Observed; expiry: ReturnType<typeof setTimeout> }>();
   let selected: SkyWindow | undefined;
   let refusedGesture: string | undefined;
   // Only fingerprints of attempted inputs in this task, never the field contents.
@@ -425,13 +426,31 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     return { observed, png };
   }
 
+  function findObservation(id: string): Observed | undefined {
+    for (const { observed } of byWindow.values()) {
+      if (observed.id === id) return observed;
+    }
+  }
+
   function keep(observed: Observed | undefined) {
-    clearTimeout(expiry);
+    if (!observed) {
+      for (const entry of byWindow.values()) clearTimeout(entry.expiry);
+      byWindow.clear();
+      latest = undefined;
+      return;
+    }
+    const key = windowKey(observed.window);
+    const previous = byWindow.get(key);
+    if (previous) clearTimeout(previous.expiry);
     latest = observed;
-    if (!observed) return;
     selected = observed.window;
-    expiry = setTimeout(() => (latest = undefined), OBSERVATION_LIFETIME_MS);
+    const expiry = setTimeout(() => {
+      const current = byWindow.get(key);
+      if (current?.observed === observed) byWindow.delete(key);
+      if (latest === observed) latest = undefined;
+    }, OBSERVATION_LIFETIME_MS);
     expiry.unref();
+    byWindow.set(key, { observed, expiry });
   }
 
   async function see(window: SkyWindow, live: Live) {
@@ -524,8 +543,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
   ): Promise<SkyDesktopResult> {
     if (!(await inputGrant(live))) return cancelled(false);
-    const held = latest;
-    if (held?.id !== observation) return refused("StaleObservation");
+    const held = findObservation(observation);
+    if (!held) return refused("StaleObservation");
     const place = cursor ? held.pages.get(cursor) : { find, element: 0, offset: 0 };
     if (!place || (find && find !== place.find)) return refused("UnknownCursor");
 
@@ -551,8 +570,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
     onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult | Sent> {
-    const before = latest;
-    if (!before || before.id !== call.args.observation) return refused("StaleObservation");
+    const before = findObservation(call.args.observation);
+    if (!before) return refused("StaleObservation");
     const chosen = planned(call, before);
     if ("code" in chosen)
       return refused(chosen.code, chosen.reason ? { reason: chosen.reason } : {});
@@ -561,6 +580,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     const spent = spentPress(call, button);
     if (spent) return refused(spent);
 
+    let serviceCurrent = before === latest;
     // From here the observation is spent, whatever happens to this action.
     keep(undefined);
     let outcome: SkyOutcome = { kind: "not_sent" };
@@ -573,9 +593,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       const step = plan.steps[index]!;
       const issued = await inputGrant(live);
       if (!issued) return cancelled(delivered > 0);
-      // Another client can retire the snapshot. A speech hold can leave it current
-      // in the service even though the window changed while the caller was talking.
-      if (base.speechEpoch === (live.input?.speechEpoch() ?? 0)) {
+      // Another client (or observing another window) can retire the service snapshot. A speech
+      // hold can leave it current in the service even though the window changed while talking.
+      if (serviceCurrent && base.speechEpoch === (live.input?.speechEpoch() ?? 0)) {
         outcome =
           "input" in step
             ? await native.input(base.window, base.shot, step.input, issued, step.effect)
@@ -586,6 +606,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         }
         if (outcome.kind !== "stale" || delivered || rebased) break;
         if (notRetried.has(outcome.cause)) break;
+        rebased = true;
+      } else if (!serviceCurrent) {
         rebased = true;
       }
       // After a partial delivery even losing the window is not a refusal.
@@ -614,6 +636,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         return refused("SnapshotStale", { observation });
       }
       base = fresh.observed;
+      serviceCurrent = true;
       aimed = moved?.call ?? call;
       // A screen that went back to how it was has its old element numbers again.
       plan = moved?.plan ?? chosen;
@@ -739,8 +762,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
     onCause?: (cause: SkyCause) => void,
   ): Promise<SkyDesktopResult> {
-    const before = latest;
-    if (!before || before.id !== observation) return refused("StaleObservation");
+    const before = findObservation(observation);
+    if (!before) return refused("StaleObservation");
     const denied = planDenied(steps, before);
     if (denied) return refused("PlanNotAllowed", { reason: denied });
 
@@ -821,6 +844,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
 
   /** One request for the whole plan, where the service allows it. Undefined when it was not tried. */
   async function pressSequence(steps: PlannedPress[], before: Observed, live: Live) {
+    if (before !== latest) return;
     const titles = sequenceOf(steps, before);
     if (!titles) return;
     const { window, shot } = before;
@@ -870,7 +894,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
   ): Promise<Judged> {
     const knownBefore = known;
     let last = await readBack(before.window, live);
-    let proof = receipt ?? (last.observed && prove(call, before.shot, last.observed.shot));
+    let proof =
+      receipt ?? (last.observed && prove(call, before.shot, last.observed.shot, before.window));
     // A new title means the window now shows something else, which may not have drawn yet.
     if (
       last.observed &&
@@ -884,7 +909,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         const again = await readBack(before.window, live);
         last.png?.fill(0);
         last = again;
-        proof = last.observed && prove(call, before.shot, last.observed.shot);
+        proof = last.observed && prove(call, before.shot, last.observed.shot, before.window);
       }
     }
 
@@ -1060,9 +1085,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       }
       return result;
     },
-    isLatest: (id) => latest?.id === id,
-    fileContext: (id, epoch) =>
-      latest?.id === id && latest.speechEpoch === epoch ? fileContext(latest) : undefined,
+    isLatest: (id) => (id === undefined ? byWindow.size === 0 : findObservation(id) !== undefined),
+    fileContext: (id, epoch) => {
+      const held = findObservation(id);
+      return held && held.speechEpoch === epoch ? fileContext(held) : undefined;
+    },
     invalidate: () => {
       refusedGesture = undefined;
       keep(undefined);
@@ -1115,6 +1142,10 @@ function refused(
   > = {},
 ): Refused {
   return { kind: "refused" as const, code, reason: reasons[code] ?? unavailable, ...extra };
+}
+
+function windowKey({ appId, pid, windowId }: SkyWindow) {
+  return `${appId}:${pid}:${windowId}`;
 }
 
 function sameWindow(a: SkyWindow, b: SkyWindow) {
@@ -1767,6 +1798,7 @@ function prove(
   call: SkyDesktopCall,
   before: Observed["shot"],
   after: Observed["shot"],
+  window?: SkyWindow,
 ): SkyDesktopProof | undefined {
   if (call.name === "desktop_type_text") {
     const typed = plain(call.args.text);
@@ -1778,10 +1810,11 @@ function prove(
       return now.split(typed).length > was.split(typed).length;
     });
     if (!field) return;
+    const fieldValue = valueOf(field) ?? "";
     const named = namesFile(call, field.element_index, before, after);
     return {
       kind: "text",
-      observed: clip(valueOf(field) ?? ""),
+      observed: isTerminalText(field, fieldValue, window) ? clipTail(fieldValue) : clip(fieldValue),
       ...(named && { fileNameField: true }),
     };
   }
@@ -2283,8 +2316,42 @@ function sameField(previous: SkyElement, after: Observed["shot"]) {
 
 const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");
 
+const terminalPattern =
+  /\b(?:terminal|console|shell|iterm2?|rex|ghostty|warp|kitty|alacritty|wezterm|hyper)\b/iu;
+const addressBarLabel =
+  /\b(?:address(?: and search)? bar|smart search field|enter address|location bar|url bar)\b|^(?:address|location|url)$/iu;
+
+function isTerminalText(element: SkyElement, value: string, window?: SkyWindow) {
+  if (element.role !== "text" && element.role !== "text_area") return false;
+  if (/\b(?:terminal|console|shell)\b/iu.test(`${element.name ?? ""} ${element.description ?? ""}`))
+    return true;
+  return value.includes("\n") && !!window && terminalPattern.test(`${window.app} ${window.appId}`);
+}
+
+function isAddressBar(element: SkyElement, shot: Observed["shot"]) {
+  if (!textFields.has(element.role) || !isVisible(element, shot) || isConcealed(element))
+    return false;
+  if (![element.name, element.description].some((label) => label && addressBarLabel.test(label)))
+    return false;
+  // Stay outside web page documents so in-page inputs never pose as browser chrome.
+  let node = element;
+  while (node.parent_index != null) {
+    if (node.parent_index >= node.element_index) return false;
+    node = shot.elements[node.parent_index]!;
+    if (node.role === "document") return false;
+  }
+  return true;
+}
+
 function clip(text: string) {
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS)}…` : text;
+}
+
+function clipTail(text: string, max = MAX_LABEL_CHARS) {
+  if (text.length <= max) return text;
+  let start = text.length - max;
+  if (/[\uDC00-\uDFFF]/.test(text.charAt(start))) start++;
+  return `…${text.slice(start)}`;
 }
 
 function overlap(a: SkyWindow["bounds"], b: SkyWindow["bounds"]) {
@@ -2347,7 +2414,7 @@ function around(windows: SkyWindow[], target: SkyWindow) {
 function view(observed: Observed, png: Uint8Array, find?: string) {
   const { id, window, shot } = observed;
   const { width, height, accessibility } = shot;
-  const listed = listElements(shot, find);
+  const listed = listElements(shot, find, window);
   return {
     id,
     window: describe({ ...window, title: shot.title }),
@@ -2730,22 +2797,28 @@ function overlayLayout(shot: Observed["shot"]) {
  * controls of the frontmost open dialog, menu or popover get their detail before the window behind
  * it is listed at all.
  */
-function listElements(shot: Observed["shot"], find: string | undefined) {
+function listElements(shot: Observed["shot"], find: string | undefined, window?: SkyWindow) {
   const { ranks, top, layers } = overlayLayout(shot);
   const useful = eligible(shot, find).map((item) => {
     const { element, label, value, actions, states, selection } = item;
     const box = boxOf(element);
     const layer = layers[element.element_index];
+    const terminal = value !== undefined && isTerminalText(element, value, window);
+    const valueLimit = terminal ? MAX_TERMINAL_CHARS : MAX_LABEL_CHARS;
+    const shownValue =
+      value === undefined ? undefined : terminal ? clipTail(value, valueLimit) : clip(value);
+    const addressBar = value !== undefined && isAddressBar(element, shot);
     const short: SkyDesktopElement = {
       id: element.element_index,
       role: clip(element.role),
-      ...(label ? { label: clip(label) } : value && { value: clip(value) }),
+      ...(label ? { label: clip(label) } : shownValue && { value: shownValue }),
+      ...(addressBar && shownValue && { value: shownValue }),
       ...(states.length && { states }),
       ...(layer && { layer }),
     };
     const full: SkyDesktopElement = {
       ...short,
-      ...(value && { value: clip(value) }),
+      ...(shownValue && { value: shownValue }),
       ...(actions.length && { actions }),
       ...(selection && { selection }),
       ...(box && { box }),
@@ -2759,12 +2832,18 @@ function listElements(shot: Observed["shot"], find: string | undefined) {
       full,
       listed: complete ? full : brief,
       size: complete ? fullSize : briefSize,
-      cut: [label, value].some((text) => text && text.length > MAX_LABEL_CHARS),
+      cut:
+        (!!label && label.length > MAX_LABEL_CHARS) ||
+        (value !== undefined && value.length > valueLimit),
       detail: complete ? 0 : fullSize - briefSize,
       visible,
       rank: visible ? ranks[element.element_index]! : 0,
       top: visible && top[element.element_index]!,
-      holds: element.role === "dialog" || states.includes("selected") || states.includes("focused"),
+      holds:
+        element.role === "dialog" ||
+        addressBar ||
+        states.includes("selected") ||
+        states.includes("focused"),
     };
   });
 

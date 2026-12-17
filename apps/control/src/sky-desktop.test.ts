@@ -2049,7 +2049,7 @@ describe("input", () => {
       ).toHaveLength(1);
       expect(desktop.isLatest(id)).toBe(true);
       const stalePress = await invoke(call, {
-        observation: other,
+        observation: sent.observation!.id,
         ...args,
         repeat_for: "requested_repeat",
       });
@@ -5428,5 +5428,145 @@ describe("a look at the whole display", () => {
     displays = root;
     expect(await invoke("desktop_look", {})).toMatchObject({ code: "ServiceUnavailable" });
     expect(readdirSync(root).some((name) => name.endsWith(".webp"))).toBe(true);
+  });
+});
+
+describe("multi-window observation, terminal tail truncation, and browser address bar", () => {
+  test("observing window B does not invalidate window A's observation for inspect or unchanged actions", async () => {
+    const [notes, paint] = service.windows;
+    const [obsA, obsB] = await Promise.all([
+      observe({ pid: notes!.pid, window_id: Number(notes!.window_id) }),
+      observe({ pid: paint!.pid, window_id: Number(paint!.window_id) }),
+    ]);
+    expect(desktop.isLatest(obsA.id)).toBe(true);
+    expect(desktop.isLatest(obsB.id)).toBe(true);
+
+    // Inspecting elements of window A still works after window B was observed.
+    expect(await inspect({ observation: obsA.id })).toMatchObject({
+      kind: "elements",
+      observationId: obsA.id,
+    });
+
+    // Acting on window A seamlessly re-captures A if unchanged instead of StaleObservation.
+    const acted = await invoke("desktop_type_text", { observation: obsA.id, text: "yt-dlp" });
+    expect(acted).toMatchObject({ kind: "action", completed: true });
+    expect(desktop.isLatest(obsA.id)).toBe(false);
+    expect(desktop.isLatest(obsB.id)).toBe(false);
+
+    // If window A changed after window B was observed, acting on A returns SnapshotStale + fresh observation.
+    const [obsA2] = await Promise.all([
+      observe({ pid: notes!.pid, window_id: Number(notes!.window_id) }),
+      observe({ pid: paint!.pid, window_id: Number(paint!.window_id) }),
+    ]);
+    service.elements[0]!.name = "Changed";
+    const changed = await invoke("desktop_type_text", { observation: obsA2.id, text: "yt-dlp" });
+    expect(changed).toMatchObject({ kind: "refused", code: "SnapshotStale" });
+    if (changed.kind !== "refused") throw new Error(changed.kind);
+    expect(changed.observation?.elements[0]?.label).toBe("Changed");
+  });
+
+  test("terminal element truncation preserves the newest tail lines and active prompt", async () => {
+    service.windows[0] = {
+      ...service.windows[0],
+      app_id: "com.superlogical.rex",
+      wm_class: "Rex",
+      title: "zsh ~/Downloads",
+    };
+    const oldLines = Array.from({ length: 40 }, (_, i) => `old-line-${i} ${"x".repeat(40)}`).join(
+      "\n",
+    );
+    const tail = "[download] 100% of 42MiB\n~/Downloads ➜ : ";
+    service.elements = [
+      element(0, "window", "zsh ~/Downloads"),
+      element(1, "text", "Terminal", {
+        parent_index: 0,
+        state_flags: ["ax", "enabled", "focused", "readonly"],
+        value: `${oldLines}\n${tail}`,
+      }),
+    ];
+    const observation = await observe();
+    const terminal = observation.elements.find((el) => el.label === "Terminal")!;
+    expect(terminal.value).toStartWith("…");
+    expect(terminal.value).toEndWith(tail);
+    expect(terminal.value).not.toContain("old-line-0");
+    expect(observation.note).toContain("Longer labels and values are cut");
+  });
+
+  test("non-terminal multi-line readonly text keeps head truncation and 200-char bound, while iTerm2 uses tail truncation", async () => {
+    service.windows[0] = {
+      ...service.windows[0],
+      app_id: "com.apple.mail",
+      wm_class: "Mail",
+      title: "Inbox",
+    };
+    const body = `Opening line of email\n${"m".repeat(500)}\nClosing signature`;
+    service.elements = [
+      element(0, "window", "Inbox"),
+      element(1, "text", "Message Body", {
+        parent_index: 0,
+        state_flags: ["ax", "enabled", "readonly"],
+        value: body,
+      }),
+    ];
+    const mailObs = await observe();
+    const message = mailObs.elements.find((el) => el.label === "Message Body")!;
+    expect(message.value).toStartWith("Opening line of email");
+    expect(message.value).toEndWith("…");
+    expect(message.value!.length).toBeLessThanOrEqual(201);
+
+    service.windows[0] = {
+      ...service.windows[0],
+      app_id: "com.googlecode.iterm2",
+      wm_class: "iTerm2",
+      title: "zsh",
+    };
+    const scrollback = `${"o".repeat(900)}\n~/Downloads % `;
+    service.elements = [
+      element(0, "window", "zsh"),
+      element(1, "text_area", "Session", {
+        parent_index: 0,
+        state_flags: ["ax", "enabled", "focused"],
+        value: scrollback,
+      }),
+    ];
+    const itermObs = await observe({ app: "iTerm2" });
+    const pane = itermObs.elements.find((el) => el.label === "Session")!;
+    expect(pane.value).toStartWith("…");
+    expect(pane.value).toEndWith("~/Downloads % ");
+  });
+
+  test("dense browser observation preserves the address bar URL even when elements are brief", async () => {
+    service.windows[0] = {
+      ...service.windows[0],
+      app_id: "com.brave.Browser.nightly",
+      wm_class: "Brave Browser Nightly",
+      title: "YouTube - Brave",
+    };
+    service.elements = [
+      element(0, "window", "YouTube - Brave"),
+      element(1, "tool_bar", "ax_role=AXToolbar", { parent_index: 0 }),
+      element(2, "text", "Address and search bar", {
+        parent_index: 1,
+        value: "youtube.com/watch?v=8wvDmeVVdVY",
+        semantic_actions: ["click", "focus", "activate", "set_value"],
+      }),
+      element(3, "document", "YouTube", { parent_index: 0 }),
+      element(4, "text", "Address", {
+        parent_index: 3,
+        value: "123 Page Street",
+        semantic_actions: ["click", "set_value"],
+      }),
+      ...Array.from({ length: 400 }, (_, i) =>
+        entry(i + 5, { parent_index: 3, name: `Video item ${i} ${"a".repeat(30)}` }),
+      ),
+    ];
+    const observation = await observe();
+    const addr = observation.elements.find((el) => el.id === 2)!;
+    expect(addr).toBeDefined();
+    expect(addr.label).toBe("Address and search bar");
+    expect(addr.value).toBe("youtube.com/watch?v=8wvDmeVVdVY");
+    // In-page Address field inside document must not be promoted with its value in brief mode.
+    const pageField = observation.elements.find((el) => el.id === 4);
+    if (pageField?.brief) expect(pageField.value).toBeUndefined();
   });
 });
