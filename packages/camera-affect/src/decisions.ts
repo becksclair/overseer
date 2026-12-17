@@ -55,6 +55,11 @@ export interface DecisionsAffectJudgeOptions {
   directInquireMinConfidence?: number;
   /** Minimum `stateProbabilities.distressed` required for Stage 2 verification. */
   distressedMinConfidence?: number;
+  /**
+   * In `decisions-text` mode, whether Stage-1 acute distress candidates still attach 1–2 frames
+   * for Stage-2 safety confirmation. Default `true` (safety-first); set `false` for pure text-only ablation.
+   */
+  confirmAcuteDistressWithFrame?: boolean;
 }
 
 const STATE_CHOICES: ReadonlyArray<{ value: PerceivedState; description: string }> = [
@@ -287,6 +292,7 @@ export function createDecisionsAffectJudge(options: DecisionsAffectJudgeOptions)
   const mode: DecisionsAffectJudgeMode = options.mode ?? "decisions-image";
   const directInquireMinConfidence = options.directInquireMinConfidence ?? 0.72;
   const distressedMinConfidence = options.distressedMinConfidence ?? 0.65;
+  const confirmAcuteDistressWithFrame = options.confirmAcuteDistressWithFrame ?? true;
   const decide: DecisionsDecide =
     options.decide ??
     (() => {
@@ -312,7 +318,8 @@ export function createDecisionsAffectJudge(options: DecisionsAffectJudgeOptions)
       const rawFrames = input.frames?.slice(0, 2) ?? [];
       const attachFrames =
         rawFrames.length > 0 &&
-        (mode === "decisions-image" || snapshot.acuteDistressStage1 === true);
+        (mode === "decisions-image" ||
+          (confirmAcuteDistressWithFrame && snapshot.acuteDistressStage1 === true));
       const attachedFrames = attachFrames ? rawFrames : [];
       const request: DecisionRequest = {
         instructions: TRUSTED_INSTRUCTIONS,

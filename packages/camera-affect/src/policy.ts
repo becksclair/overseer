@@ -99,6 +99,7 @@ export function createAffectPolicyController(
         decision = suppress(original, "standby");
       } else if (proposed === "remain_silent") {
         lastModerateAttuneState = undefined;
+        if (snapshot.reason === "recovery_to_baseline") currentAttuneState = undefined;
         decision = { ...original, directInquireVerified: false };
       } else if (proposed === "direct_inquire") {
         lastModerateAttuneState = undefined;
