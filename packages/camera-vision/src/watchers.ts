@@ -7,6 +7,7 @@ import type {
   FrameCandidate,
   Observation,
   SceneClock,
+  SceneMs,
   SceneWatcher,
   VisionClient,
   VisionReply,
@@ -16,6 +17,14 @@ import { NO_USAGE, addUsage } from "./contract.ts";
 import { createChangeFilter } from "./change-filter.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
 import { pickByWords } from "./frame-picker.ts";
+import {
+  DEFAULT_MOTION_STABLE_DEG_PER_SEC,
+  DEFAULT_TURN_THRESHOLD_DEG,
+  type FramePose,
+  describeTurnBetween,
+  formatPoseTag,
+  isMotionStable,
+} from "./pose.ts";
 import {
   CONFIRM_INSTRUCTIONS,
   DESCRIBE_INSTRUCTIONS,
@@ -54,6 +63,25 @@ export interface WatcherOptions {
   examineFrames?: number;
   /** Check a claimed sighting against its frames, without the log, before answering. On by default. */
   confirmSightings?: boolean;
+  /** Rotational speed cutoff in deg/s above which frames are dropped before buffering. */
+  motionStableDegPerSec?: number;
+  /** Heading delta cutoff in degrees for emitting a turn note into the scene log. */
+  turnThresholdDeg?: number;
+  /** Called whenever a frame is dropped by the IMU motion-blur gate. */
+  onBlurDrop?: (frame: CameraFrame) => void;
+  /** Called whenever the camera turns significantly relative to the previous stable pose. */
+  onTurn?: (turn: {
+    description: string;
+    previousPose: FramePose;
+    currentPose: FramePose;
+    atMs: SceneMs;
+  }) => void;
+  /** Optional untrusted spatial hint block (e.g. look-ray nearby places) appended to examine context. */
+  resolveSpatialContext?: (input: {
+    question: AskedQuestion;
+    latestFrame: CameraFrame;
+    signal: AbortSignal;
+  }) => string | undefined | Promise<string | undefined>;
   onError?: (message: string) => void;
 }
 
@@ -72,6 +100,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   const describeHistory = options.describeHistory ?? 4;
   const examineFrames = options.examineFrames ?? 8;
   const confirmSightings = options.confirmSightings ?? true;
+  const motionStableDegPerSec = options.motionStableDegPerSec ?? DEFAULT_MOTION_STABLE_DEG_PER_SEC;
+  const turnThresholdDeg = options.turnThresholdDeg ?? DEFAULT_TURN_THRESHOLD_DEG;
 
   const stop = new AbortController();
   let waiting: CameraFrame[] = [];
@@ -79,6 +109,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   let nextDescribeAtMs = 0;
   let described = 0;
   let background: VisionUsage = NO_USAGE;
+  let lastStablePose: FramePose | undefined;
+  let pendingTurnNote: string | undefined;
 
   async function describe(): Promise<void> {
     const requestedAtMs = clock.now();
@@ -89,12 +121,20 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
 
     const frames = spread(batch, describeFrames);
     const history = buffer.observations({ knownAtMs: requestedAtMs }).slice(-describeHistory);
+    const latestPoseTag = formatPoseTag(frames.at(-1)?.pose);
+    const turnNote = pendingTurnNote;
+    pendingTurnNote = undefined;
+    const contextParts = [`Earlier log:\n${timeline(history)}`];
+    if (latestPoseTag || turnNote) {
+      const orientation = [latestPoseTag, turnNote].filter(Boolean).join("; ");
+      contextParts.push(`Camera orientation: ${orientation}`);
+    }
     let reply: VisionReply;
     try {
       reply = await describer.look({
         purpose: "describe",
         instructions: DESCRIBE_INSTRUCTIONS,
-        context: `Earlier log:\n${timeline(history)}`,
+        context: contextParts.join("\n\n"),
         frames,
         maxOutputTokens: MAX_OUTPUT_TOKENS,
         signal: stop.signal,
@@ -111,6 +151,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       // The frames go back in line. They are still evidence, and the next attempt may succeed. Those
       // the buffer has dropped stay dropped, so a long failure cannot pile frames up here.
       waiting = [...batch, ...waiting].filter((frame) => buffer.frame(frame.id));
+      if (turnNote && !pendingTurnNote) pendingTurnNote = turnNote;
       options.onError?.(`Description failed: ${reply.reason}`);
       return;
     }
@@ -121,6 +162,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       toMs: frames.at(-1)!.atMs,
       frameIds: frames.map((frame) => frame.id),
       text: reply.text.replace(/\s+/gu, " ").trim(),
+      ...(latestPoseTag ? { poseTag: latestPoseTag } : {}),
       requestedAtMs,
       availableAtMs,
       model: reply.model,
@@ -132,12 +174,27 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     waiting.push(kept.candidate.frame);
   }
 
+  async function resolveSpatial(
+    question: AskedQuestion,
+    latestFrame: CameraFrame,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!options.resolveSpatialContext) return undefined;
+    try {
+      return await options.resolveSpatialContext({ question, latestFrame, signal });
+    } catch {
+      return undefined;
+    }
+  }
+
   async function look(
     question: AskedQuestion,
     request: {
       instructions: string;
       observations?: readonly Observation[];
       frames: readonly CameraFrame[];
+      forgot?: boolean;
+      spatialContext?: string;
     },
     signal: AbortSignal,
   ): Promise<Answer> {
@@ -145,7 +202,13 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     const reply = await examiner.look({
       purpose: "examine",
       instructions: request.instructions,
-      context: questionContext(question.text, question.askedAtMs, observations, buffer.forgot),
+      context: questionContext(
+        question.text,
+        question.askedAtMs,
+        observations,
+        request.forgot ?? buffer.forgot,
+        request.spatialContext,
+      ),
       frames,
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       signal,
@@ -171,8 +234,13 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     };
   }
 
-  async function reexamine(question: AskedQuestion, signal: AbortSignal): Promise<Answer> {
+  async function reexamine(
+    question: AskedQuestion,
+    latestFrame: CameraFrame,
+    signal: AbortSignal,
+  ): Promise<Answer> {
     const { askedAtMs } = question;
+    const forgot = buffer.forgot;
     const observations = buffer.observations({ knownAtMs: askedAtMs });
     const everything = buffer.between(0, askedAtMs);
     const framesOf = new Map(
@@ -201,9 +269,24 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     for (const frame of spread(everything, examineFrames).toReversed()) add(frame);
 
     const frames = [...chosen.values()].toSorted((a, b) => a.atMs - b.atMs);
+    const spatialContext = options.resolveSpatialContext
+      ? await resolveSpatial(question, latestFrame, signal)
+      : undefined;
+    if (signal.aborted) {
+      return {
+        questionId: question.id,
+        approach,
+        askedAtMs: question.askedAtMs,
+        outcome: "failed",
+        text: "The question was cancelled.",
+        frameIds: [],
+        latencyMs: 0,
+        usage: NO_USAGE,
+      };
+    }
     const answer = await look(
       question,
-      { instructions: EXAMINE_INSTRUCTIONS, observations, frames },
+      { instructions: EXAMINE_INSTRUCTIONS, observations, frames, forgot, spatialContext },
       signal,
     );
     if (!confirmSightings || answer.outcome !== "answered") return answer;
@@ -255,6 +338,29 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
 
     async offer(candidate: FrameCandidate) {
       if (stop.signal.aborted) return;
+      if (!isMotionStable(candidate.frame.pose, motionStableDegPerSec)) {
+        options.onBlurDrop?.(candidate.frame);
+        return;
+      }
+      if (candidate.frame.pose) {
+        const turnDescription = describeTurnBetween(
+          lastStablePose,
+          candidate.frame.pose,
+          turnThresholdDeg,
+        );
+        if (turnDescription && lastStablePose) {
+          pendingTurnNote = turnDescription;
+          options.onTurn?.({
+            description: turnDescription,
+            previousPose: lastStablePose,
+            currentPose: candidate.frame.pose,
+            atMs: candidate.frame.atMs,
+          });
+        }
+        if (candidate.frame.pose.headingDeg !== undefined) {
+          lastStablePose = candidate.frame.pose;
+        }
+      }
       if (approach === "latest-frame") {
         buffer.add(candidate.frame);
         return;
@@ -283,14 +389,56 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
           usage: NO_USAGE,
         };
       }
-      if (approach === "latest-frame")
-        return look(question, { instructions: LATEST_INSTRUCTIONS, frames: [latest] }, combined);
-      if (approach === "reexamine") return reexamine(question, combined);
+      if (approach === "latest-frame") {
+        if (!options.resolveSpatialContext) {
+          return look(question, { instructions: LATEST_INSTRUCTIONS, frames: [latest] }, combined);
+        }
+        const spatialContext = await resolveSpatial(question, latest, combined);
+        if (combined.aborted) {
+          return {
+            questionId: question.id,
+            approach,
+            askedAtMs: question.askedAtMs,
+            outcome: "failed",
+            text: "The question was cancelled.",
+            frameIds: [],
+            latencyMs: 0,
+            usage: NO_USAGE,
+          };
+        }
+        return look(
+          question,
+          { instructions: LATEST_INSTRUCTIONS, frames: [latest], spatialContext },
+          combined,
+        );
+      }
+      if (approach === "reexamine") return reexamine(question, latest, combined);
 
+      const forgot = buffer.forgot;
       const observations = buffer.observations({ knownAtMs: question.askedAtMs });
+      if (!options.resolveSpatialContext) {
+        return look(
+          question,
+          { instructions: TIMELINE_INSTRUCTIONS, observations, frames: [], forgot },
+          combined,
+        );
+      }
+      const spatialContext = await resolveSpatial(question, latest, combined);
+      if (combined.aborted) {
+        return {
+          questionId: question.id,
+          approach,
+          askedAtMs: question.askedAtMs,
+          outcome: "failed",
+          text: "The question was cancelled.",
+          frameIds: [],
+          latencyMs: 0,
+          usage: NO_USAGE,
+        };
+      }
       return look(
         question,
-        { instructions: TIMELINE_INSTRUCTIONS, observations, frames: [] },
+        { instructions: TIMELINE_INSTRUCTIONS, observations, frames: [], forgot, spatialContext },
         combined,
       );
     },
@@ -300,6 +448,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     close() {
       stop.abort();
       waiting = [];
+      lastStablePose = undefined;
+      pendingTurnNote = undefined;
       filter.reset();
       buffer.clear();
     },

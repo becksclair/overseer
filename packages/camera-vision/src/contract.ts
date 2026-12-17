@@ -10,6 +10,8 @@
  * - A description counts as known only once `availableAtMs <= now`, which is the time it was
  *   requested plus the time the model really took.
  */
+import type { FramePose } from "./pose.ts";
+
 export type SceneMs = number;
 
 export interface SceneClock {
@@ -25,6 +27,8 @@ export interface CameraFrame {
   bytes: Uint8Array;
   width: number;
   height: number;
+  /** Optional mobile spatial pose. Stays in memory only; never log or persist coordinates. */
+  pose?: FramePose;
 }
 
 /** A small grayscale copy of a frame, one byte per pixel, row by row. Used only to compare frames. */
@@ -48,6 +52,8 @@ export interface Observation {
   toMs: SceneMs;
   frameIds: readonly string[];
   text: string;
+  /** Optional privacy-safe orientation tag (never raw coordinates), e.g. `"rear camera, facing NNE (~25°)"`. */
+  poseTag?: string;
   requestedAtMs: SceneMs;
   availableAtMs: SceneMs;
   model: string;
