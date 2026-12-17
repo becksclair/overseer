@@ -1,3 +1,4 @@
+platforms = ["macos", "linux"]
 build = ["sh", "-ec", "bun install --frozen-lockfile && bun run scripts/desktop-qa/build.ts"]
 stage = [
   "apps/desktop/dist",
@@ -13,3 +14,8 @@ test = ["node", "scripts/desktop-qa/run.mjs"]
 launch = ["node", "scripts/desktop-qa/run.mjs", "--interactive"]
 ready_signal = true
 artifacts = ["test-results"]
+
+[linux]
+test = ["dist/desktop-qa/bun", "scripts/desktop-qa/run.mjs"]
+launch = ["dist/desktop-qa/bun", "scripts/desktop-qa/run.mjs", "--interactive"]
+resolution = "1440x900"
