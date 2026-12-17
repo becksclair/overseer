@@ -10,6 +10,7 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
 import { fingerprint, PortableMcpError, type PortableMcpServerId } from "./portable-mcp-target.ts";
@@ -66,13 +67,26 @@ async function readStoredState(path: string): Promise<StoredOAuthState | undefin
   }
 }
 
+export function isSafeAuthorizationUrl(url: URL): boolean {
+  if (url.username || url.password) return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol !== "http:") return false;
+  const host = url.hostname;
+  return host === "localhost" || host === "[::1]" || (isIP(host) === 4 && host.startsWith("127."));
+}
+
 async function writeStoredState(path: string, state: StoredOAuthState): Promise<void> {
   const dir = join(path, "..");
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
-  await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-  await chmod(temp, 0o600);
-  await rename(temp, path);
+  try {
+    await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    await chmod(temp, 0o600);
+    await rename(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export function requestedScopesForAuth(
@@ -179,7 +193,20 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       return { client_id: this.#options.oauth.client.clientId };
     }
     const stored = await readStoredState(this.#path);
-    return stored?.clientInformation as OAuthClientInformationMixed | undefined;
+    const info = stored?.clientInformation as OAuthClientInformationMixed | undefined;
+    if (
+      info &&
+      this.#options.interactive &&
+      this.#options.redirectUrl &&
+      this.#options.oauth?.client?.mode !== "cimd" &&
+      !stored?.tokens?.access_token
+    ) {
+      const uris = Array.isArray((info as { redirect_uris?: unknown }).redirect_uris)
+        ? ((info as { redirect_uris: unknown[] }).redirect_uris as unknown[])
+        : undefined;
+      if (uris && !uris.includes(this.#options.redirectUrl)) return undefined;
+    }
+    return info;
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
@@ -319,6 +346,7 @@ export async function startPortableMcpOAuthConnect(options: {
   let capturedAuthUrl: URL | undefined;
   let provider!: OverseerMcpOAuthProvider;
   const callbackPromise = Promise.withResolvers<{ code: string; state: string | null }>();
+  callbackPromise.promise.catch(() => undefined);
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -330,7 +358,14 @@ export async function startPortableMcpOAuthConnect(options: {
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
       const expected = provider.expectedState();
-      if (error || !code || (expected && state !== expected)) {
+      // Fail closed on uninitialized or mismatched CSRF state without aborting an active session.
+      if (!expected || state !== expected) {
+        return new Response(CALLBACK_ERROR_HTML, {
+          status: 400,
+          headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
+        });
+      }
+      if (error || !code) {
         callbackPromise.reject(
           new PortableMcpError(
             error ? `OAuth authorization denied (${error}).` : "Invalid OAuth callback parameters.",
@@ -338,13 +373,13 @@ export async function startPortableMcpOAuthConnect(options: {
         );
         return new Response(CALLBACK_ERROR_HTML, {
           status: 400,
-          headers: { "content-type": "text/html; charset=utf-8" },
+          headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
         });
       }
       callbackPromise.resolve({ code, state });
       return new Response(CALLBACK_SUCCESS_HTML, {
         status: 200,
-        headers: { "content-type": "text/html; charset=utf-8" },
+        headers: { "content-type": "text/html; charset=utf-8", connection: "close" },
       });
     },
   });
@@ -359,20 +394,25 @@ export async function startPortableMcpOAuthConnect(options: {
     redirectUrl,
     interactive: true,
     onRedirect(url) {
+      if (!isSafeAuthorizationUrl(url)) {
+        throw new PortableMcpError(
+          `Refused unsafe OAuth authorization URL scheme "${url.protocol}".`,
+        );
+      }
       capturedAuthUrl = url;
     },
   });
 
   let closed = false;
-  const cleanup = () => {
+  const cleanup = (force = false) => {
     if (closed) return;
     closed = true;
-    server.stop(true);
+    server.stop(force);
   };
 
   try {
     if (options.force) {
-      await provider.invalidateCredentials("tokens");
+      await provider.invalidateCredentials("all");
     }
     const initial = await auth(provider, {
       serverUrl: options.serverUrl,
@@ -380,7 +420,7 @@ export async function startPortableMcpOAuthConnect(options: {
       fetchFn: options.fetchFn,
     });
     if (initial === "AUTHORIZED") {
-      cleanup();
+      cleanup(true);
       return {
         alreadyAuthorized: true,
         waitForCompletion: async () => {},
@@ -388,11 +428,11 @@ export async function startPortableMcpOAuthConnect(options: {
       };
     }
     if (!capturedAuthUrl) {
-      cleanup();
+      cleanup(true);
       throw new PortableMcpError("OAuth server did not provide an authorization URL.");
     }
   } catch (error) {
-    cleanup();
+    cleanup(true);
     throw error instanceof PortableMcpError
       ? error
       : new PortableMcpError(
@@ -404,12 +444,14 @@ export async function startPortableMcpOAuthConnect(options: {
   const cancel = () => {
     clearTimeout(timer);
     callbackPromise.reject(new PortableMcpError("OAuth connection was cancelled."));
-    cleanup();
+    cleanup(true);
   };
 
   const waitForCompletion = async () => {
+    let timedOut = false;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
+        timedOut = true;
         reject(new PortableMcpError("OAuth connection timed out waiting for browser approval."));
       }, timeoutMs);
       timer.unref?.();
@@ -427,7 +469,7 @@ export async function startPortableMcpOAuthConnect(options: {
       }
     } finally {
       clearTimeout(timer);
-      cleanup();
+      cleanup(timedOut);
     }
   };
 

@@ -198,26 +198,28 @@ export class PluginStateStore {
     source?: PluginInstallSource;
     now?: string;
   }): PluginInstallationRecord {
-    const timestamp = input.now ?? new Date().toISOString();
-    const existing = this.getInstallation(input.plugin);
-    const enabled = input.enabled ?? existing?.enabled ?? false;
-    const permissionTier = pluginPermissionTierSchema.parse(
-      input.permissionTier ?? existing?.permissionTier ?? "allow_low_risk",
-    );
-    const source = input.source ?? existing?.source;
-    const sourceJson = source ? JSON.stringify(pluginInstallSourceSchema.parse(source)) : null;
+    return this.database.transaction(() => {
+      const timestamp = input.now ?? new Date().toISOString();
+      const existing = this.getInstallation(input.plugin);
+      const enabled = input.enabled ?? existing?.enabled ?? false;
+      const permissionTier = pluginPermissionTierSchema.parse(
+        input.permissionTier ?? existing?.permissionTier ?? "allow_low_risk",
+      );
+      const source = input.source ?? existing?.source;
+      const sourceJson = source ? JSON.stringify(pluginInstallSourceSchema.parse(source)) : null;
 
-    this.database.run(
-      `INSERT INTO plugin_installations (plugin, enabled, permission_tier, source_json, installed_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (plugin) DO UPDATE SET
-         enabled = excluded.enabled,
-         permission_tier = excluded.permission_tier,
-         source_json = COALESCE(excluded.source_json, plugin_installations.source_json),
-         updated_at = excluded.updated_at`,
-      [input.plugin, enabled ? 1 : 0, permissionTier, sourceJson, timestamp, timestamp],
-    );
-    return this.getInstallation(input.plugin)!;
+      this.database.run(
+        `INSERT INTO plugin_installations (plugin, enabled, permission_tier, source_json, installed_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (plugin) DO UPDATE SET
+           enabled = excluded.enabled,
+           permission_tier = excluded.permission_tier,
+           source_json = COALESCE(excluded.source_json, plugin_installations.source_json),
+           updated_at = excluded.updated_at`,
+        [input.plugin, enabled ? 1 : 0, permissionTier, sourceJson, timestamp, timestamp],
+      );
+      return this.getInstallation(input.plugin)!;
+    })();
   }
 
   setEnabled(
@@ -237,8 +239,10 @@ export class PluginStateStore {
   }
 
   removeInstallation(plugin: string): void {
-    this.database.run("DELETE FROM plugin_installations WHERE plugin = ?", [plugin]);
-    this.database.run("DELETE FROM portable_mcp_tool_cache WHERE plugin = ?", [plugin]);
+    this.database.transaction(() => {
+      this.database.run("DELETE FROM plugin_installations WHERE plugin = ?", [plugin]);
+      this.database.run("DELETE FROM portable_mcp_tool_cache WHERE plugin = ?", [plugin]);
+    })();
   }
 
   listMarketplaces(): PluginMarketplaceRecord[] {
@@ -262,13 +266,24 @@ export class PluginStateStore {
   }
 
   upsertMarketplace(input: { id: string; name: string; url: string }): PluginMarketplaceRecord {
-    this.database.run(
-      `INSERT INTO plugin_marketplaces (id, name, url, builtin)
-       VALUES (?, ?, ?, 0)
-       ON CONFLICT (id) DO UPDATE SET name = excluded.name, url = excluded.url`,
-      [input.id, input.name, input.url],
-    );
-    return this.getMarketplace(input.id)!;
+    return this.database.transaction(() => {
+      const existing = this.getMarketplace(input.id);
+      if (existing?.builtin) {
+        throw new Error(`Built-in marketplace "${input.id}" cannot be overwritten.`);
+      }
+      const urlChanged = existing !== undefined && existing.url !== input.url;
+      this.database.run(
+        `INSERT INTO plugin_marketplaces (id, name, url, builtin)
+         VALUES (?, ?, ?, 0)
+         ON CONFLICT (id) DO UPDATE SET
+           name = excluded.name,
+           url = excluded.url,
+           cached_catalog_json = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.cached_catalog_json END,
+           refreshed_at = CASE WHEN ? THEN NULL ELSE plugin_marketplaces.refreshed_at END`,
+        [input.id, input.name, input.url, urlChanged ? 1 : 0, urlChanged ? 1 : 0],
+      );
+      return this.getMarketplace(input.id)!;
+    })();
   }
 
   saveMarketplaceCatalog(

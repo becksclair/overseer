@@ -183,9 +183,20 @@ type PooledConnection = {
   transport: StdioClientTransport | StreamableHTTPClientTransport;
   stagedCleanup?: () => Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
+  inFlightCalls: number;
   closed: boolean;
   dirtyCatalog: boolean;
 };
+
+type InFlightConnect = {
+  promise: Promise<PooledConnection>;
+  grantId: string;
+  epoch: number;
+};
+
+function hasAuthorizationHeader(headers: Record<string, string>): boolean {
+  return Object.keys(headers).some((name) => name.toLowerCase() === "authorization");
+}
 
 export type PortableMcpCallAuthorization = (invocation: {
   plugin: string;
@@ -248,7 +259,9 @@ export class PortableMcpPool {
   readonly #defaultCallTimeoutMs: number;
   readonly #fetchFn?: typeof fetch;
   readonly #connections = new Map<string, PooledConnection>();
-  readonly #connecting = new Map<string, Promise<PooledConnection>>();
+  readonly #connecting = new Map<string, InFlightConnect>();
+  readonly #evictEpoch = new Map<string, number>();
+  readonly #pluginEvictEpoch = new Map<string, number>();
   #closed = false;
 
   constructor(options: PortableMcpPoolOptions) {
@@ -355,16 +368,28 @@ export class PortableMcpPool {
       );
     }
 
-    // Re-check grant & enablement immediately before wire execution (TOCTOU guard).
+    // Re-check connection state, grant, enablement, and permission tier immediately before wire execution (TOCTOU guard).
     const latestGrant = this.#grants.get(id);
+    const latestInstallation = this.#stateStore.getInstallation(id.plugin);
     if (
+      conn.closed ||
+      conn.dirtyCatalog ||
       !latestGrant ||
       latestGrant.invalidated ||
       latestGrant.id !== conn.grantId ||
-      !this.#stateStore.getInstallation(id.plugin)?.enabled
+      !latestInstallation?.enabled
     ) {
       await this.evict(id);
       throw new PortableMcpError("The MCP server grant or plugin enablement changed.");
+    }
+    const latestDecision = evaluatePluginToolPermission(
+      latestInstallation.permissionTier,
+      cachedTool.annotations,
+    );
+    if (latestDecision === "require_approval" && decision !== "require_approval") {
+      throw new PortableMcpError(
+        `MCP tool "${toolName}" permission policy tightened during call; retry required.`,
+      );
     }
 
     const timeoutMs = Math.min(
@@ -372,14 +397,14 @@ export class PortableMcpPool {
       Math.max(1_000, options.timeoutMs ?? this.#defaultCallTimeoutMs),
     );
     const started = performance.now();
-    this.#touchIdleTimer(conn);
+    conn.inFlightCalls += 1;
+    this.#clearIdleTimer(conn);
     try {
       const result = await conn.client.callTool(
         { name: rawTool.name, arguments: parsedArgs.data },
         undefined,
         { timeout: timeoutMs, ...(options.signal && { signal: options.signal }) },
       );
-      this.#touchIdleTimer(conn);
       const durationMs = Math.round(performance.now() - started);
       if (
         rawTool.outputSchema &&
@@ -399,6 +424,10 @@ export class PortableMcpPool {
         durationMs,
       };
     } catch (error) {
+      if (error instanceof PortableMcpAuthRequiredError) {
+        await this.evict(id);
+        throw error;
+      }
       if (error instanceof UnauthorizedError) {
         await this.evict(id);
         throw new PortableMcpAuthRequiredError(id);
@@ -409,6 +438,9 @@ export class PortableMcpPool {
       throw new PortableMcpError(
         `Plugin MCP call "${toolName}" failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      conn.inFlightCalls = Math.max(0, conn.inFlightCalls - 1);
+      this.#touchIdleTimer(conn);
     }
   }
 
@@ -416,9 +448,16 @@ export class PortableMcpPool {
   async evict(id: PortableMcpServerId | { plugin: string }): Promise<void> {
     const targets: PooledConnection[] = [];
     if ("server" in id) {
-      const conn = this.#connections.get(serverKey(id));
+      const key = serverKey(id);
+      this.#evictEpoch.set(key, (this.#evictEpoch.get(key) ?? 0) + 1);
+      this.#connecting.delete(key);
+      const conn = this.#connections.get(key);
       if (conn) targets.push(conn);
     } else {
+      this.#pluginEvictEpoch.set(id.plugin, (this.#pluginEvictEpoch.get(id.plugin) ?? 0) + 1);
+      for (const [key] of this.#connecting) {
+        if (key.startsWith(`${id.plugin}\0`)) this.#connecting.delete(key);
+      }
       for (const conn of this.#connections.values()) {
         if (conn.id.plugin === id.plugin) targets.push(conn);
       }
@@ -426,16 +465,27 @@ export class PortableMcpPool {
     await Promise.all(targets.map((conn) => this.#closeConnection(conn)));
   }
 
-  /** Tear down every active MCP connection and clear all idle timers. */
+  /** Tear down every active MCP connection, await in-flight connects, and clear all idle timers. */
   async close(): Promise<void> {
     this.#closed = true;
+    const inflight = [...this.#connecting.values()].map((entry) => entry.promise);
+    this.#connecting.clear();
     const all = [...this.#connections.values()];
     this.#connections.clear();
-    await Promise.all(all.map((conn) => this.#closeConnection(conn)));
+    await Promise.all([
+      ...all.map((conn) => this.#closeConnection(conn)),
+      Promise.allSettled(inflight),
+    ]);
   }
 
   activeConnectionCount(): number {
     return this.#connections.size;
+  }
+
+  #currentEpoch(id: PortableMcpServerId): number {
+    return (
+      (this.#evictEpoch.get(serverKey(id)) ?? 0) + (this.#pluginEvictEpoch.get(id.plugin) ?? 0)
+    );
   }
 
   async #ensureConnected(
@@ -465,20 +515,27 @@ export class PortableMcpPool {
       await this.#closeConnection(existing);
     }
 
+    const epoch = this.#currentEpoch(id);
     let inflight = this.#connecting.get(key);
-    if (!inflight) {
-      const promise = this.#connect(id, grant).finally(() => {
-        if (this.#connecting.get(key) === promise) this.#connecting.delete(key);
+    if (!inflight || inflight.grantId !== grant.id || inflight.epoch !== epoch) {
+      const entry: InFlightConnect = {
+        grantId: grant.id,
+        epoch,
+        promise: undefined as unknown as Promise<PooledConnection>,
+      };
+      entry.promise = this.#connect(id, grant, epoch).finally(() => {
+        if (this.#connecting.get(key) === entry) this.#connecting.delete(key);
       });
-      this.#connecting.set(key, promise);
-      inflight = promise;
+      this.#connecting.set(key, entry);
+      inflight = entry;
     }
-    return awaitWithAbort(inflight, options.signal);
+    return awaitWithAbort(inflight.promise, options.signal);
   }
 
   async #connect(
     id: PortableMcpServerId,
     initialGrant: NonNullable<ReturnType<PortableMcpGrants["get"]>>,
+    connectEpoch: number,
   ): Promise<PooledConnection> {
     const resolved = await resolvePortableMcpTarget(id, this.#stateDirectory, this.#roots).catch(
       () => undefined,
@@ -507,6 +564,17 @@ export class PortableMcpPool {
     });
 
     try {
+      const preConnectGrant = this.#grants.get(id);
+      if (
+        this.#closed ||
+        this.#currentEpoch(id) !== connectEpoch ||
+        !preConnectGrant ||
+        preConnectGrant.invalidated ||
+        preConnectGrant.id !== initialGrant.id
+      ) {
+        throw new PortableMcpError("The MCP server grant changed.");
+      }
+
       if (target.type === "stdio") {
         if (!staged) {
           this.#grants.invalidate(id, initialGrant);
@@ -521,7 +589,8 @@ export class PortableMcpPool {
           maxBufferSize: 2 * 1024 * 1024,
         });
       } else {
-        const authProvider = target.oauth
+        const useOAuth = Boolean(target.oauth) || !hasAuthorizationHeader(target.headers);
+        const authProvider = useOAuth
           ? createRuntimeOAuthProvider({
               stateDirectory: this.#stateDirectory,
               id,
@@ -529,7 +598,7 @@ export class PortableMcpPool {
               oauth: target.oauth,
             })
           : undefined;
-        if (authProvider && !(await authProvider.tokens())) {
+        if (target.oauth && authProvider && !(await authProvider.tokens())) {
           throw new PortableMcpAuthRequiredError(id);
         }
         const baseFetch = this.#fetchFn ?? fetch;
@@ -572,12 +641,15 @@ export class PortableMcpPool {
         client,
         transport,
         stagedCleanup: staged?.cleanup,
+        inFlightCalls: 0,
         closed: false,
         dirtyCatalog,
       };
-      if (this.#closed) {
+      if (this.#closed || this.#currentEpoch(id) !== connectEpoch) {
         await this.#closeConnection(conn);
-        throw new PortableMcpError("The MCP pool is closed.");
+        throw new PortableMcpError(
+          this.#closed ? "The MCP pool is closed." : "The MCP server connection was evicted.",
+        );
       }
       this.#connections.set(conn.key, conn);
       this.#touchIdleTimer(conn);
@@ -598,8 +670,16 @@ export class PortableMcpPool {
     }
   }
 
+  #clearIdleTimer(conn: PooledConnection): void {
+    if (conn.idleTimer) {
+      clearTimeout(conn.idleTimer);
+      conn.idleTimer = undefined;
+    }
+  }
+
   #touchIdleTimer(conn: PooledConnection): void {
-    if (conn.idleTimer) clearTimeout(conn.idleTimer);
+    this.#clearIdleTimer(conn);
+    if (conn.closed || this.#closed || conn.inFlightCalls > 0) return;
     conn.idleTimer = setTimeout(() => {
       void this.#closeConnection(conn);
     }, this.#idleTtlMs);

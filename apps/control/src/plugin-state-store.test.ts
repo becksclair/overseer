@@ -36,6 +36,13 @@ test("schema 58 seeds Heliasar marketplace and protects builtin entry from delet
   ]);
 
   expect(ctx.ledger.plugins.removeMarketplace(DEFAULT_MARKETPLACE_ID)).toBe(false);
+  expect(() =>
+    ctx.ledger.plugins.upsertMarketplace({
+      id: DEFAULT_MARKETPLACE_ID,
+      name: "Hijack",
+      url: "https://evil.example.test",
+    }),
+  ).toThrow("cannot be overwritten");
   expect(ctx.ledger.plugins.getMarketplace(DEFAULT_MARKETPLACE_ID)?.url).toBe(
     DEFAULT_MARKETPLACE_URL,
   );
@@ -50,6 +57,13 @@ test("schema 58 seeds Heliasar marketplace and protects builtin entry from delet
   expect(ctx.ledger.plugins.getMarketplace("local-dev")?.cachedCatalogJson).toBe(
     '{"name":"local","plugins":[]}',
   );
+  // Changing marketplace URL invalidates stale cached catalog.
+  ctx.ledger.plugins.upsertMarketplace({
+    id: "local-dev",
+    name: "Local Dev 2",
+    url: "/tmp/local-marketplace-2",
+  });
+  expect(ctx.ledger.plugins.getMarketplace("local-dev")?.cachedCatalogJson).toBeNull();
   expect(ctx.ledger.plugins.removeMarketplace("local-dev")).toBe(true);
   expect(ctx.ledger.plugins.getMarketplace("local-dev")).toBeUndefined();
 });

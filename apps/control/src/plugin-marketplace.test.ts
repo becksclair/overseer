@@ -270,6 +270,94 @@ test("installs from mock GitHub marketplace with local subdir, github repo, and 
     plugin: "gh-one",
     url: "https://github.com/becksclair/heliasar-marketplace",
   });
+
+  // Marketplace entry whose archive declares a different plugin name must be rejected.
+  const mismatchArchive = await new Bun.Archive(
+    {
+      "plugin.json": samplePluginFiles("unrelated-plugin")["plugin.json"],
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const mismatchFetch = (async (input: RequestInfo | URL) => {
+    const href = String(input);
+    if (href.endsWith("/marketplace.json")) {
+      return Response.json({
+        name: "bad",
+        plugins: [
+          {
+            name: "expected-plugin",
+            source: { source: "archive", url: "https://files.example.test/p.tar.gz" },
+          },
+        ],
+      });
+    }
+    if (href === "https://files.example.test/p.tar.gz") {
+      return new Response(mismatchArchive, { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+  await expect(
+    installFromMarketplace("bad", "https://github.com/becksclair/bad-mp", "expected-plugin", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: mismatchFetch,
+    }),
+  ).rejects.toThrow('declared name "unrelated-plugin", expected "expected-plugin"');
+
+  // HTTP downgrade / loopback redirect during archive download must be rejected.
+  const redirectFetch = (async () =>
+    new Response(null, {
+      status: 302,
+      headers: { location: "http://127.0.0.1:8080/secret.tar.gz" },
+    })) as unknown as typeof fetch;
+  await expect(
+    installFullPluginPackage("https://files.example.test/redirect.tar.gz", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: redirectFetch,
+    }),
+  ).rejects.toThrow("Refused unsafe archive download URL");
+
+  // Archive containing .claude-plugin/README.md + .claude-plugin/plugin.json keeps .claude-plugin prefix.
+  const claudeArchive = await new Bun.Archive(
+    {
+      ".claude-plugin/README.md": "# Notes",
+      ".claude-plugin/plugin.json": JSON.stringify({ name: "claude-pack", version: "1.0.0" }),
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const claudeTar = join(env.dir, "claude-pack.tar.gz");
+  writeFileSync(claudeTar, claudeArchive);
+  const claudeRes = await installFullPluginPackage(claudeTar, {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(claudeRes.plugin).toBe("claude-pack");
+
+  // Uninstalling a plugin whose directory is already gone still clears orphaned SQLite grants.
+  env.grants.enable({ plugin: "ghost-plugin", server: "s1" }, "rev-1");
+  await expect(
+    uninstallFullPluginPackage("../escape", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+    }),
+  ).rejects.toThrow("Invalid plugin name");
+  const ghostRemoved = await uninstallFullPluginPackage("ghost-plugin", {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(ghostRemoved).toEqual({ removed: false });
+  expect(env.grants.get({ plugin: "ghost-plugin", server: "s1" })).toBeNull();
 });
 
 test("CLI overseerd plugins install and uninstall round-trip cleanly", () => {

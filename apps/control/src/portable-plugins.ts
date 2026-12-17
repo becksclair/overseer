@@ -517,7 +517,7 @@ export async function discoverPortablePlugins(configuredRoots?: readonly string[
 }
 
 const MAX_PLUGIN_SKILL_BYTES = 64 * 1024;
-const FRONTMATTER_BLOCK = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const FRONTMATTER_BLOCK = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
 
 async function readBoundedUtf8(handle: FileHandle, maxBytes: number): Promise<string> {
   const stats = await handle.stat();
@@ -529,7 +529,7 @@ async function readBoundedUtf8(handle: FileHandle, maxBytes: number): Promise<st
     if (bytesRead === 0) break;
     offset += bytesRead;
   }
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
 }
 
 /** Read a discovered plugin skill's markdown body and list any contained `references/` files. */

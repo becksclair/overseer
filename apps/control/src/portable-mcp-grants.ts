@@ -75,6 +75,11 @@ export class PortableMcpGrants {
     ]);
   }
 
+  /** Remove every MCP grant belonging to one plugin (even if its manifest is no longer on disk). */
+  disablePlugin(plugin: string) {
+    this.database.run("DELETE FROM portable_mcp_grants WHERE plugin = ?", [plugin]);
+  }
+
   get({ plugin, server }: PortableMcpServerId) {
     return this.database
       .query<Grant, [string, string]>(

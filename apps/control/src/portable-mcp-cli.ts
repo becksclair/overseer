@@ -113,7 +113,8 @@ export async function portableMcpCommand(args: string[]) {
         return;
       }
 
-      const { startPortableMcpOAuthConnect } = await import("./portable-mcp-oauth.ts");
+      const { isSafeAuthorizationUrl, startPortableMcpOAuthConnect } =
+        await import("./portable-mcp-oauth.ts");
       const session = await startPortableMcpOAuthConnect({
         stateDirectory,
         id,
@@ -123,6 +124,10 @@ export async function portableMcpCommand(args: string[]) {
         force: parsed.values.force,
       });
       if (!session.alreadyAuthorized && session.authorizationUrl) {
+        if (!isSafeAuthorizationUrl(new URL(session.authorizationUrl))) {
+          session.cancel();
+          throw new PortableMcpError("OAuth server returned an unsafe authorization URL.");
+        }
         console.error(
           `Open this URL to authorize "${plugin}/${server}":\n${session.authorizationUrl}`,
         );

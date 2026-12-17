@@ -12,6 +12,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -97,6 +98,117 @@ const MAX_PACKAGE_FILES = 128;
 const MAX_SINGLE_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_PACKAGE_BYTES = 16 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_REDIRECT_HOPS = 5;
+const PLUGIN_NAME_PATTERN = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
+
+function isSafeHttpsArchiveUrl(url: URL): boolean {
+  if (url.protocol !== "https:" || url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host === "[::1]" || host.endsWith(".localhost")) return false;
+  if (isIP(host) === 4) {
+    const [a, b] = host.split(".").map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b !== undefined && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return false;
+    }
+  }
+  const stripped = host.replace(/^\[|\]$/g, "");
+  if (isIP(stripped) === 6) {
+    if (
+      stripped === "::1" ||
+      stripped === "::" ||
+      stripped.startsWith("fc") ||
+      stripped.startsWith("fd") ||
+      stripped.startsWith("fe80")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  label: string,
+): Promise<Uint8Array> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+  }
+  if (!response.body) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+    }
+    return buf;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function downloadHttpsArchive(
+  initialUrl: string,
+  fetchFn: typeof fetch,
+  signal: AbortSignal | undefined,
+  label: string,
+): Promise<Uint8Array> {
+  let current = new URL(initialUrl);
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    if (!isSafeHttpsArchiveUrl(current)) {
+      throw new PluginMarketplaceError(`Refused unsafe archive download URL "${current.href}".`);
+    }
+    const response = await fetchFn(current.href, {
+      signal: signal ?? AbortSignal.timeout(30_000),
+      redirect: "manual",
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location || hop === MAX_REDIRECT_HOPS) {
+        throw new PluginMarketplaceError(
+          `Archive download redirected too many times or lacked Location.`,
+        );
+      }
+      current = new URL(location, current);
+      continue;
+    }
+    if (!response.ok) {
+      throw new PluginMarketplaceError(
+        `Failed to download ${label.toLowerCase()} (HTTP ${response.status}).`,
+      );
+    }
+    return readBoundedResponseBytes(response, MAX_DOWNLOAD_BYTES, label);
+  }
+  throw new PluginMarketplaceError(`Failed to download ${label.toLowerCase()}.`);
+}
 
 function isAllowedPackageFile(relPath: string): boolean {
   if (!relPath || relPath.includes("\\") || relPath.startsWith("/") || relPath.includes("\0"))
@@ -173,12 +285,13 @@ export async function fetchMarketplaceCatalog(
   // Local filesystem marketplace directory
   const resolved = await realpath(marketplaceUrl).catch(() => undefined);
   if (!resolved) throw new PluginMarketplaceError("Marketplace path does not exist.");
+  using contained = new ContainedDirectory(resolved);
   for (const rel of [".agents/plugins/marketplace.json", "marketplace.json"]) {
-    const file = join(resolved, rel);
     try {
-      const info = await lstat(file);
-      if (!info.isFile() || info.isSymbolicLink()) continue;
-      const raw = JSON.parse(await readFile(file, "utf8"));
+      await using handle = await contained.openFile(rel);
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > MAX_SINGLE_FILE_BYTES) continue;
+      const raw = JSON.parse(await handle.readFile("utf8"));
       const parsed = marketplaceCatalogSchema.safeParse(raw);
       if (!parsed.success) throw new PluginMarketplaceError("Marketplace catalog JSON is invalid.");
       return parsed.data;
@@ -234,7 +347,7 @@ async function extractArchiveToStaging(
     firstSegment !== undefined &&
     rawNames.length > 0 &&
     rawNames.every((name) => name.startsWith(`${firstSegment}/`)) &&
-    !isAllowedPackageFile(rawNames[0]!);
+    !rawNames.some(isAllowedPackageFile);
 
   const written: string[] = [];
   let totalBytes = 0;
@@ -296,6 +409,7 @@ export type FullPluginInstallOptions = {
   enable?: boolean;
   permissionTier?: PluginPermissionTier;
   replace?: boolean;
+  expectedPluginName?: string;
   expectedSha256?: string;
   sourceMetadata?: PluginInstallSource;
   fetchFn?: typeof fetch;
@@ -327,6 +441,9 @@ export async function installFullPluginPackage(
   const realRoot = await realpath(pluginsRoot);
   const staging = await mkdtemp(join(realRoot, ".overseer-pkg-"));
 
+  let destinationPlaced: string | undefined;
+  let backupDir: string | undefined;
+
   try {
     let files: string[];
     let sourceMetadata = options.sourceMetadata;
@@ -334,18 +451,12 @@ export async function installFullPluginPackage(
     const remoteUrl = URL.parse(sourcePathOrUrl);
     if (remoteUrl && remoteUrl.protocol === "https:") {
       const fetchFn = options.fetchFn ?? fetch;
-      const response = await fetchFn(sourcePathOrUrl, {
-        signal: options.signal ?? AbortSignal.timeout(30_000),
-      });
-      if (!response.ok) {
-        throw new PluginMarketplaceError(
-          `Failed to download plugin archive (HTTP ${response.status}).`,
-        );
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength > MAX_DOWNLOAD_BYTES) {
-        throw new PluginMarketplaceError("Plugin archive exceeds the 32 MiB download limit.");
-      }
+      const bytes = await downloadHttpsArchive(
+        sourcePathOrUrl,
+        fetchFn,
+        options.signal,
+        "Plugin archive",
+      );
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       files = await extractArchiveToStaging(bytes, staging, options.expectedSha256);
       sourceMetadata ??= { kind: "archive", path: sourcePathOrUrl, sha256 };
@@ -359,6 +470,9 @@ export async function installFullPluginPackage(
         files = await copyDirectoryToStaging(resolvedSource, staging);
         sourceMetadata ??= { kind: "local", path: resolvedSource };
       } else if (info.isFile()) {
+        if (info.size > MAX_DOWNLOAD_BYTES) {
+          throw new PluginMarketplaceError("Plugin archive exceeds the 32 MiB size limit.");
+        }
         const bytes = new Uint8Array(await readFile(resolvedSource));
         const sha256 = createHash("sha256").update(bytes).digest("hex");
         files = await extractArchiveToStaging(bytes, staging, options.expectedSha256);
@@ -380,6 +494,11 @@ export async function installFullPluginPackage(
     }
 
     const pluginName = manifest.manifest.name;
+    if (options.expectedPluginName && pluginName !== options.expectedPluginName) {
+      throw new PluginMarketplaceError(
+        `Plugin package declared name "${pluginName}", expected "${options.expectedPluginName}".`,
+      );
+    }
     const destination = join(realRoot, pluginName);
     if (!within(realRoot, destination) || basename(destination) !== pluginName) {
       throw new PluginMarketplaceError("Invalid plugin destination name.");
@@ -390,7 +509,7 @@ export async function installFullPluginPackage(
       throw new PluginMarketplaceError(`Plugin "${pluginName}" is already installed.`);
     }
 
-    // Validate components cleanly inside staging before replacing an existing destination.
+    // Validate components inside staging, then swap atomically with rollback backup if replacing.
     const stagingVerifyRoot = await mkdtemp(join(realRoot, ".overseer-verify-"));
     try {
       const verifyTarget = join(stagingVerifyRoot, pluginName);
@@ -401,14 +520,16 @@ export async function installFullPluginPackage(
         throw new PluginMarketplaceError(`Staged plugin "${pluginName}" failed validation.`);
       }
       if (exists) {
-        await rm(destination, { recursive: true, force: true });
+        backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
+        await rename(destination, join(backupDir, pluginName));
       }
       await rename(verifyTarget, destination);
+      destinationPlaced = destination;
     } finally {
       await rm(stagingVerifyRoot, { recursive: true, force: true });
     }
 
-    // Discover the newly installed package at its final destination.
+    // Discover and resolve all MCP targets at the final destination before mutating SQLite.
     const catalog = await discoverPortablePluginPackages([realRoot]);
     const pkg = catalog.plugins.find((entry) => entry.name === pluginName);
     if (!pkg) {
@@ -416,13 +537,7 @@ export async function installFullPluginPackage(
     }
 
     const enable = options.enable ?? true;
-    const record = options.stateStore.upsertInstallation({
-      plugin: pluginName,
-      enabled: enable,
-      permissionTier: options.permissionTier,
-      source: sourceMetadata,
-    });
-
+    const resolvedServers: { name: string; revision: string }[] = [];
     const serverNames: string[] = [];
     for (const server of pkg.components.mcpServers) {
       serverNames.push(server.name);
@@ -432,8 +547,27 @@ export async function installFullPluginPackage(
           options.stateDirectory,
           [realRoot],
         );
-        options.grants.enable({ plugin: pluginName, server: server.name }, revision);
+        resolvedServers.push({ name: server.name, revision });
       }
+    }
+
+    // All async checks passed; update state store, stale cache, and grants cleanly.
+    if (exists) {
+      options.grants.disablePlugin(pluginName);
+      options.stateStore.clearCachedTools(pluginName);
+    }
+    const record = options.stateStore.upsertInstallation({
+      plugin: pluginName,
+      enabled: enable,
+      permissionTier: options.permissionTier,
+      source: sourceMetadata,
+    });
+    for (const server of resolvedServers) {
+      options.grants.enable({ plugin: pluginName, server: server.name }, server.revision);
+    }
+
+    if (backupDir) {
+      await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
     }
 
     return {
@@ -448,7 +582,18 @@ export async function installFullPluginPackage(
       permissionTier: record.permissionTier,
     };
   } catch (error) {
-    await rm(staging, { recursive: true, force: true });
+    if (destinationPlaced) {
+      await rm(destinationPlaced, { recursive: true, force: true }).catch(() => undefined);
+      if (backupDir) {
+        await rename(join(backupDir, basename(destinationPlaced)), destinationPlaced).catch(
+          () => undefined,
+        );
+      }
+    }
+    if (backupDir) {
+      await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
     if (error instanceof PluginMarketplaceError || error instanceof ContainedFileError) {
       throw new PluginMarketplaceError(error.message);
     }
@@ -467,21 +612,17 @@ async function installSubdirFromRemoteTarball(
     throw new PluginMarketplaceError(`Invalid marketplace subdirectory path "${subdir}".`);
   }
   const fetchFn = options.fetchFn ?? fetch;
-  const response = await fetchFn(tarballUrl, {
-    signal: options.signal ?? AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
-    throw new PluginMarketplaceError(
-      `Failed to download repository archive (HTTP ${response.status}).`,
-    );
-  }
-  const rawTarball = new Uint8Array(await response.arrayBuffer());
-  if (rawTarball.byteLength > MAX_DOWNLOAD_BYTES) {
-    throw new PluginMarketplaceError("Repository archive exceeds the 32 MiB download limit.");
-  }
+  const rawTarball = await downloadHttpsArchive(
+    tarballUrl,
+    fetchFn,
+    options.signal,
+    "Repository archive",
+  );
   const archive = new Bun.Archive(rawTarball);
   const entries = await archive.files();
   const subset: Record<string, Uint8Array> = {};
+  let fileCount = 0;
+  let totalBytes = 0;
   for (const [entryPath, file] of entries) {
     const slash = entryPath.indexOf("/");
     if (slash < 0) continue;
@@ -489,9 +630,22 @@ async function installSubdirFromRemoteTarball(
     const prefix = `${relSubdir}/`;
     if (!insideRepo.startsWith(prefix)) continue;
     const rel = insideRepo.slice(prefix.length);
-    if (isAllowedPackageFile(rel)) subset[rel] = await file.bytes();
+    if (!isAllowedPackageFile(rel)) continue;
+    fileCount += 1;
+    if (fileCount > MAX_PACKAGE_FILES) {
+      throw new PluginMarketplaceError("Plugin package exceeds maximum allowed file count.");
+    }
+    const bytes = await file.bytes();
+    if (bytes.byteLength > MAX_SINGLE_FILE_BYTES) {
+      throw new PluginMarketplaceError(`Plugin file "${rel}" exceeds the 5 MiB size limit.`);
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > MAX_TOTAL_PACKAGE_BYTES) {
+      throw new PluginMarketplaceError("Plugin package exceeds the 16 MiB total size limit.");
+    }
+    subset[rel] = bytes;
   }
-  if (Object.keys(subset).length === 0) {
+  if (fileCount === 0) {
     throw new PluginMarketplaceError(
       `Marketplace path "${subdir}" contained no valid plugin files.`,
     );
@@ -534,12 +688,16 @@ export async function installFromMarketplace(
     plugin: pluginName,
     url: marketplaceUrl,
   };
+  const nextOptions: FullPluginInstallOptions = {
+    ...options,
+    expectedPluginName: pluginName,
+    sourceMetadata,
+  };
 
   if (entry.source.source === "archive") {
     return installFullPluginPackage(entry.source.url, {
-      ...options,
+      ...nextOptions,
       expectedSha256: entry.source.sha256,
-      sourceMetadata,
     });
   }
 
@@ -547,15 +705,9 @@ export async function installFromMarketplace(
     const ref = entry.source.ref ?? "main";
     const tarballUrl = `https://codeload.github.com/${entry.source.repo}/tar.gz/${encodeURIComponent(ref)}`;
     if (!entry.source.path) {
-      return installFullPluginPackage(tarballUrl, {
-        ...options,
-        sourceMetadata,
-      });
+      return installFullPluginPackage(tarballUrl, nextOptions);
     }
-    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, {
-      ...options,
-      sourceMetadata,
-    });
+    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, nextOptions);
   }
 
   // `local` source relative to the marketplace
@@ -563,10 +715,7 @@ export async function installFromMarketplace(
   if (github) {
     const ref = github.ref ?? "main";
     const tarballUrl = `https://codeload.github.com/${github.owner}/${github.repo}/tar.gz/${encodeURIComponent(ref)}`;
-    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, {
-      ...options,
-      sourceMetadata,
-    });
+    return installSubdirFromRemoteTarball(tarballUrl, entry.source.path, pluginName, nextOptions);
   }
 
   const localMarketplaceRoot = await realpath(marketplaceUrl);
@@ -578,7 +727,7 @@ export async function installFromMarketplace(
       `Marketplace plugin path "${entry.source.path}" is missing or escapes the marketplace.`,
     );
   }
-  return installFullPluginPackage(pluginDir, { ...options, sourceMetadata });
+  return installFullPluginPackage(pluginDir, nextOptions);
 }
 
 /**
@@ -595,18 +744,21 @@ export async function uninstallFullPluginPackage(
     onBeforeDelete?: (pluginName: string) => Promise<void> | void;
   },
 ): Promise<{ removed: boolean }> {
+  if (!PLUGIN_NAME_PATTERN.test(pluginName)) {
+    throw new PluginMarketplaceError("Invalid plugin name.");
+  }
+
   const pluginsRoot = resolve(options.pluginsRoot ?? join(homedir(), ".overseer", "plugins"));
   const realRoot = await realpath(pluginsRoot).catch(() => undefined);
 
   await options.onBeforeDelete?.(pluginName);
 
-  // Discover any MCP servers first so we can clean up grants & OAuth token files.
+  // Discover any HTTP MCP servers first so we can remove their OAuth token files.
   if (realRoot) {
     const catalog = await discoverPortablePluginPackages([realRoot]);
     const pkg = catalog.plugins.find((entry) => entry.name === pluginName);
     if (pkg) {
       for (const server of pkg.components.mcpServers) {
-        options.grants.disable({ plugin: pluginName, server: server.name });
         if (server.declaration.type === "streamable-http") {
           await disconnectPortableMcpOAuth(
             options.stateDirectory,
@@ -618,6 +770,8 @@ export async function uninstallFullPluginPackage(
     }
   }
 
+  // Always clear every SQLite grant and cached record, even if the on-disk directory is gone/broken.
+  options.grants.disablePlugin(pluginName);
   options.stateStore.removeInstallation(pluginName);
 
   if (!realRoot) return { removed: false };

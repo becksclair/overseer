@@ -182,6 +182,13 @@ test("OAuth 2.1 DCR + PKCE loopback connect saves 0600 credentials and supports 
     expect(session.authorizationUrl).toContain(`${mockAs.origin}/oauth/authorize`);
     expect(session.authorizationUrl).toContain("code_challenge_method=S256");
 
+    // Simulate mismatched CSRF state probe hitting loopback callback — must fail closed (400)
+    // WITHOUT aborting the real session!
+    const authUrl = new URL(session.authorizationUrl!);
+    const redirectUri = authUrl.searchParams.get("redirect_uri")!;
+    const badStateResp = await fetch(`${redirectUri}?code=forged&state=wrong-state`);
+    expect(badStateResp.status).toBe(400);
+
     // Simulate user approving in browser (follows redirect to loopback callback).
     const response = await fetch(session.authorizationUrl!);
     expect(response.status).toBe(200);
