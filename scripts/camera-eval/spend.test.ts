@@ -2,18 +2,18 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SpendLedger } from "./spend.ts";
+import { PROJECT_LIMIT_USD, SpendLedger } from "./spend.ts";
 
 test("lanes share one project total and stop at their own limit", () => {
   const folder = mkdtempSync(join(tmpdir(), "camera-spend-"));
   try {
     const path = join(folder, "spend.jsonl");
     const probe = new SpendLedger("probe", 2, path);
-    const replay = new SpendLedger("replay", 30, path);
+    const replay = new SpendLedger("replay", PROJECT_LIMIT_USD + 10, path);
     probe.record({ run: "a", model: "m", calls: 3, usd: 1.5 });
-    replay.record({ run: "b", model: "m", calls: 1, usd: 18 });
+    replay.record({ run: "b", model: "m", calls: 1, usd: PROJECT_LIMIT_USD - 2 });
 
-    expect(probe.totals()).toEqual({ project: 19.5, lane: 1.5 });
+    expect(probe.totals()).toEqual({ project: PROJECT_LIMIT_USD - 0.5, lane: 1.5 });
     expect(() => probe.assertRoom(0.6)).toThrow("Lane probe");
     expect(() => replay.assertRoom(0.6)).toThrow("The project");
     expect(() => replay.assertRoom(0.4)).not.toThrow();

@@ -2101,16 +2101,6 @@ export class OpenAiLiveGateway {
     clearTimeout(turn.glanceTimer);
     const text = turn.text.trim();
     if (!text) return;
-    this.diagnose(call, "turn", {
-      role,
-      text,
-      startMs: turn.startMs,
-      endMs: turn.endMs,
-      handedOff: turn.delegationId !== undefined,
-      screen: turn.visualAnswer,
-      computerUse: turn.desktopSpeech?.mode,
-      ...(!route && { atHangUp: true }),
-    });
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
     if (role === "assistant") call.asked = lastQuestion(text);
@@ -2130,6 +2120,17 @@ export class OpenAiLiveGateway {
       this.giveToCamera(call, turn);
     }
     const desktopSpeech = !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
+    this.diagnose(call, "turn", {
+      role,
+      text,
+      startMs: turn.startMs,
+      endMs: turn.endMs,
+      handedOff: turn.delegationId !== undefined,
+      screen: turn.visualAnswer,
+      computerUse: desktopSpeech?.mode,
+      ...(camera && !desktopSpeech && { camera: true }),
+      ...(!route && { atHangUp: true }),
+    });
     if (desktopSpeech) desktopSpeech.finished = true;
     else if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech)
       this.endDesktopSpeech(call, "cancel");

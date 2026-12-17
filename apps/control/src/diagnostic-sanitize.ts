@@ -1,3 +1,5 @@
+import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
+
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
 export const FIELD_CHARS = 256 * 1024;
 /** Most text and values kept from one event, so one result cannot fill the log. */
@@ -44,6 +46,15 @@ const credentialShapes: [RegExp, string][] = [
 const dataUri = /\bdata:[\w.+-]+\/[\w.+-]+(?:;[\w=.-]+)*;base64,[A-Za-z0-9+/=_-]*/gu;
 // Pictures and sound reach JSON as one unbroken run. Prose, paths and identifiers never do.
 const encodedBytes = /[A-Za-z0-9+/_-]{2048,}={0,2}/gu;
+const escapedCameraLogHeader = CAMERA_LOG_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+// Matches both raw newlines/quotes and JSON-escaped request bodies echoed inside provider errors,
+// including a final line cut short by a provider error length limit.
+const rawSceneEntry = String.raw`"(?:\\.|[^"\\\r\n])*"?`;
+const jsonSceneEntry = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|[^"\\\r\n])*(?:\\")?`;
+const cameraSceneLog = new RegExp(
+  `${escapedCameraLogHeader}(?:(?:\\r?\\n|\\\\n)(?:\\(\\d+ earlier entries are left out\\.\\)|\\d+ s ago: (?:${rawSceneEntry}|${jsonSceneEntry})))*`,
+  "gu",
+);
 
 /** The values of environment variables that hold a credential, which no shape can recognize. */
 export function environmentSecrets(environment: NodeJS.ProcessEnv): string[] {
@@ -87,7 +98,8 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     for (const secret of secrets) safe = safe.replaceAll(secret, "[redacted]");
     safe = safe
       .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
-      .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`);
+      .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
+      .replace(cameraSceneLog, "[omitted camera log]");
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
     const kept = Math.min(safe.length, FIELD_CHARS, chars);
     chars -= kept;
