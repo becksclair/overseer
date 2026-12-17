@@ -3,7 +3,7 @@
  * engine to the daemon's opt-in `/camera/affect` route.
  *
  * Strictly in-memory: never logs frames, blendshapes, embeddings, or affect cues.
- * Off unless the daemon reports `affectAvailable === true` (`OVERSEER_CAMERA_AFFECT=1`).
+ * Active whenever the daemon reports `affectAvailable === true` (default on; toggleable in settings).
  */
 import {
   createTemporalAffectEngine,
@@ -123,7 +123,6 @@ export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): Came
     start({ cameraId, video, audioStream, synthetic }) {
       stop();
       const token = ++runToken;
-      running = true;
 
       void (async () => {
         let available = false;
@@ -136,6 +135,7 @@ export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): Came
           if (token === runToken) running = false;
           return;
         }
+        running = true;
 
         const engine = createTemporalAffectEngine();
         const forward = (snapshot: AffectTriggerSnapshot | undefined) => {

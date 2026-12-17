@@ -681,10 +681,13 @@ const cameraSettings = cameraSettingsForm({
   note: (text) => {
     cameraSettingsNote.textContent = text;
   },
-  onSaved: (saved) => {
-    camera.refreshAvailability();
+  onSync: (setting) => {
+    camera.setAvailable(setting.camera_capable && setting.camera_enabled);
     camera.syncAffect(
-      saved.camera_capable && saved.affect_capable && saved.camera_enabled && saved.affect_enabled,
+      setting.camera_capable &&
+        setting.affect_capable &&
+        setting.camera_enabled &&
+        setting.affect_enabled,
     );
   },
 });

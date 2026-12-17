@@ -63,6 +63,8 @@ describe("camera main process", () => {
       "camera-owner-profile-save",
       "camera-owner-profile-clear",
       "camera-end",
+      "settings-camera-get",
+      "settings-camera-put",
     ]) {
       const at = main.indexOf(`ipc.handle("${channel}"`);
       expect(at, channel).toBeGreaterThan(-1);

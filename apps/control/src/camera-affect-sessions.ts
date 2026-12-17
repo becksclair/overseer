@@ -1,7 +1,8 @@
 /**
- * Opt-in per-session camera affect coordinator on the control daemon.
+ * Per-session camera affect coordinator on the control daemon.
  *
- * Off by default (`OVERSEER_CAMERA_AFFECT=1` alongside `OVERSEER_CAMERA=1`).
+ * Enabled by default alongside live camera support (hard-disable with `OVERSEER_CAMERA_AFFECT=0`
+ * or toggle live via `/v1/settings/camera`).
  * Receives compact Layer 3 `AffectTriggerSnapshot`s from the desktop renderer only when a local
  * sustained delta, fatigue trend, contradiction, or acute-distress candidate fires (~1-2x/min),
  * attaches up to 2 recent in-memory 640 px frames already held by `CameraSessions`, calls the
@@ -152,6 +153,8 @@ export interface CameraAffectSessionsOptions {
   ownerGateStatus?: (sessionId: string) => string | undefined;
   /** Delivers the chosen tier (`enabled`, `attune`, `soft_inquire`, `direct_inquire`) to the voice gateway. */
   noteAffect: (sessionId: string, note: CameraAffectVoiceNote) => boolean;
+  /** Clears buffered gateway affect cues when affect stops for one session or globally. */
+  onCleared?: (sessionId?: string) => void;
   /** Strictly non-content diagnostic sink (tier, suppressedReason, latencyMs, costUsd only). */
   onDiagnostic?: (sessionId: string, event: AffectDiagnosticEvent) => void;
 }
@@ -366,6 +369,7 @@ export class CameraAffectSessions {
 
   closeSession(sessionId: string): void {
     this.#options.affectTrace?.clearSession(sessionId);
+    this.#options.onCleared?.(sessionId);
     const entry = this.#sessions.get(sessionId);
     if (!entry) return;
     entry.policy.reset();
@@ -374,6 +378,7 @@ export class CameraAffectSessions {
 
   closeAll(): void {
     this.#options.affectTrace?.clearAll();
+    this.#options.onCleared?.();
     for (const entry of this.#sessions.values()) entry.policy.reset();
     this.#sessions.clear();
   }

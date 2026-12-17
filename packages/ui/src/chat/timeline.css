@@ -1077,6 +1077,9 @@ summary.chat-agent-heading::-webkit-details-marker {
   --chat-provider-mark: url("./provider-icons/provider-pi.png");
 }
 
+.chat-preferences[hidden] {
+  display: none;
+}
 .chat-preferences {
   display: grid;
   min-width: 0;
@@ -1138,6 +1141,10 @@ summary.chat-agent-heading::-webkit-details-marker {
 }
 .chat-preferences input[type="checkbox"]:disabled {
   opacity: 0.45;
+  cursor: not-allowed;
+}
+.chat-preferences label:has(input:disabled) {
+  color: var(--t3-foreground-muted);
   cursor: not-allowed;
 }
 

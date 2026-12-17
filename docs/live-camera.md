@@ -4,7 +4,7 @@ With the camera on, Kate can answer spoken questions about what the desktop webc
 
 ## Turn it on
 
-Live camera support and camera affect awareness are enabled by default whenever `overseerd` has a Fireworks key configured (`OVERSEER_BRAIN_MODEL` and an absolute `OVERSEER_FIREWORKS_KEY_FILE`, or `OVERSEER_BRAIN_CREDENTIALS`). Both can be toggled live at any time from **Voice settings → Camera** in the desktop app (persisted in `overseerd` via `/v1/settings/camera`), or hard-disabled at startup with `OVERSEER_CAMERA=0` / `OVERSEER_CAMERA_AFFECT=0`.
+Live camera support and camera affect awareness are enabled by default whenever `overseerd` has a Fireworks key configured (`OVERSEER_BRAIN_MODEL` set to a Fireworks model and an absolute `OVERSEER_FIREWORKS_KEY_FILE`). Both can be toggled live at any time from **Voice settings → Camera** in the desktop app (persisted in `overseerd` via `/v1/settings/camera`), or hard-disabled at startup with `OVERSEER_CAMERA=0` / `OVERSEER_CAMERA_AFFECT=0`.
 
 When enabled, the composer shows a camera button during OpenAI voice calls. Each camera session starts only from that button. While it is on, the main window shows a live preview and the floating voice bubble shows **Camera on** with a way to turn it off. If neither can show it, the camera turns off. macOS asks for camera access the first time.
 

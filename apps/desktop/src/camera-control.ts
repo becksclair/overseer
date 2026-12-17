@@ -306,7 +306,15 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       if (current?.cameraId === cameraId) return stop(reason);
     },
 
-    /** Re-queries daemon camera availability after a live settings toggle. */
+    /** Synchronously applies a known daemon availability state (e.g. from `/v1/settings/camera`). */
+    setAvailable(available: boolean) {
+      checking += 1;
+      availability = available;
+      if (!available && current) void stop("user");
+      render();
+    },
+
+    /** Re-queries daemon camera availability when the caller does not already hold CameraSettings. */
     refreshAvailability() {
       if (eligible()) check();
     },

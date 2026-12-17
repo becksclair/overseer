@@ -520,6 +520,7 @@ async function startDaemon(
       spatialTrace,
       latestPose: (sessionId) => camera.latestPose(sessionId),
       noteAffect: (sessionId, affectNote) => openAiRealtime.noteCameraAffect(sessionId, affectNote),
+      onCleared: (sessionId) => openAiRealtime.clearCameraAffect(sessionId),
       onDiagnostic: (sessionId, event) =>
         note("camera.affect", {
           session: sessionId,

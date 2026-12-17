@@ -18,10 +18,10 @@ export function cameraSettingsView(setting: CameraSettings, busy = false): Camer
   let note = "Applies immediately to voice calls.";
   if (!setting.camera_capable) {
     note = "Unavailable — configure a Fireworks key in daemon.env (or remove OVERSEER_CAMERA=0).";
-  } else if (!setting.affect_capable) {
-    note = "Affect awareness unavailable (disabled via OVERSEER_CAMERA_AFFECT=0).";
   } else if (!setting.camera_enabled) {
     note = "Camera and affect awareness are off.";
+  } else if (!setting.affect_capable) {
+    note = "Camera is on; affect awareness is unavailable (disabled via OVERSEER_CAMERA_AFFECT=0).";
   } else if (!setting.affect_enabled) {
     note = "Camera is on; affect awareness is off.";
   }
@@ -41,10 +41,11 @@ export function cameraSettingsForm(io: {
   put(body: unknown): Promise<ControlResponse>;
   render(view: CameraSettingsView): void;
   note(text: string): void;
-  onSaved?(setting: CameraSettings): void;
+  onSync?(setting: CameraSettings): void;
 }) {
   let current: CameraSettings | undefined;
   let saving = false;
+  let epoch = 0;
 
   const show = (body: unknown, busy = false): CameraSettings => {
     const setting = cameraSettingsSchema.parse(body);
@@ -53,18 +54,27 @@ export function cameraSettingsForm(io: {
     return setting;
   };
 
-  async function load(): Promise<CameraSettings> {
+  async function loadInternal(allowDuringSave: boolean): Promise<CameraSettings | undefined> {
+    const loadEpoch = ++epoch;
     const result = await io.get();
+    if (loadEpoch !== epoch || (saving && !allowDuringSave)) return undefined;
     if (!result.available) throw new Error(result.reason);
-    const setting = show(result.body);
+    const setting = show(result.body, false);
     io.note(cameraSettingsView(setting).note);
+    io.onSync?.(setting);
     return setting;
+  }
+
+  async function load(): Promise<CameraSettings | undefined> {
+    if (saving) return undefined;
+    return loadInternal(false);
   }
 
   async function update(next: { cameraEnabled?: boolean; affectEnabled?: boolean }): Promise<void> {
     if (!current || saving) return;
     const cameraEnabled = next.cameraEnabled ?? current.camera_enabled;
     const affectEnabled = next.affectEnabled ?? current.affect_enabled;
+    epoch += 1;
     saving = true;
     io.render(cameraSettingsView(current, true));
     io.note("Saving…");
@@ -77,11 +87,11 @@ export function cameraSettingsForm(io: {
       if (result.available) {
         const saved = show(result.body, false);
         io.note(`Saved · ${cameraSettingsView(saved).note}`);
-        io.onSaved?.(saved);
+        io.onSync?.(saved);
         return;
       }
       if (result.code === "revision_conflict") {
-        await load();
+        await loadInternal(true);
         io.note("Changed elsewhere; review the current setting and try again.");
         return;
       }

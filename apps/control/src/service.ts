@@ -250,7 +250,7 @@ export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
-  /** Opt-in camera affect coordinator. Off by default unless OVERSEER_CAMERA_AFFECT=1. */
+  /** Camera affect coordinator, gated dynamically by `/v1/settings/camera`. */
   cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll">;
   /** Whether a voice call is up on this session for a camera to join. */
   canStartCamera?: (sessionId: string) => boolean;
@@ -1489,6 +1489,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const checked = parseAffectTriggerSnapshot(payload);
         if (!checked.ok) return errorResponse("invalid_request", checked.reason, 400);
+        // Settings or the camera can turn off while the JSON body is arriving.
+        const currentSettings = ledger.cameraSettings();
+        if (!currentSettings.cameraEnabled || !currentSettings.affectEnabled)
+          return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
+        if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
+          return errorResponse("forbidden", "This is not an active camera connection", 403);
+        if (!camera.isOn(sessionId))
+          return errorResponse("conflict", "The camera is not active for this session", 409);
         const outcome = await cameraAffect.handleTrigger(sessionId, cameraId, checked.snapshot);
         return json(outcome, 200);
       }
@@ -1561,7 +1569,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const jpeg = bytes.subarray(lumaBytes);
         if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8)
           return errorResponse("invalid_request", "A JPEG frame is required", 400);
-        // The window can disconnect, or the call can end, while the frame is still arriving.
+        // The window can disconnect, settings can disable the camera, or the call can end while the frame is still arriving.
+        if (!ledger.cameraSettings().cameraEnabled)
+          return errorResponse("unavailable", "The camera is not available", 404);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
         if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId))
           return errorResponse("unavailable", "The camera needs a voice call", 503);

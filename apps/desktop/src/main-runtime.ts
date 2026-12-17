@@ -1068,6 +1068,20 @@ function createWindow() {
   window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
     if (fromDesktopPage(event)) await cameraHost.end(cameraId);
   });
+  window.webContents.ipc.handle("settings-camera-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/camera")
+      : { available: false, reason: notFromDesktopCamera },
+  );
+  window.webContents.ipc.handle("settings-camera-put", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/settings/camera", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : { available: false, reason: notFromDesktopCamera },
+  );
   // A reload or navigation leaves the old page's camera behind unless it is ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
     if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");
@@ -1994,14 +2008,6 @@ ipcMain.handle("settings-operator-driver-get", () =>
 );
 ipcMain.handle("settings-operator-driver-put", (_event, body) =>
   controlHttpRequest("/v1/settings/operator-driver", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }),
-);
-ipcMain.handle("settings-camera-get", () => controlHttpRequest("/v1/settings/camera"));
-ipcMain.handle("settings-camera-put", (_event, body) =>
-  controlHttpRequest("/v1/settings/camera", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

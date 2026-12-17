@@ -614,6 +614,22 @@ describe("silence", () => {
     expect(f.view().visible).toBe(false);
     expect(f.ends).toEqual(["camera-1"]);
   });
+
+  test("setAvailable updates visibility and stops an active camera synchronously without flashing a notice", async () => {
+    const f = fixture({ available: true, access: "granted" });
+    await f.turnOn();
+    expect(f.view().state).toBe("on");
+
+    f.controller.setAvailable(false);
+    await settle();
+    expect(f.view().state).toBe("off");
+    expect(f.view().visible).toBe(false);
+    expect(f.view().notice).toBeUndefined();
+    expect(f.ends).toEqual(["camera-1"]);
+
+    f.controller.setAvailable(true);
+    expect(f.view().visible).toBe(true);
+  });
 });
 
 describe("frames from the capture", () => {
