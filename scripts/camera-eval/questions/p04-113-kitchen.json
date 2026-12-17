@@ -1,0 +1,715 @@
+{
+  "version": 1,
+  "clipId": "p04-113-kitchen",
+  "durationMs": 240000,
+  "questions": [
+    {
+      "id": "na-bananas",
+      "kind": "never-appeared",
+      "text": "Did you see any bananas out on the counter?",
+      "askAtMs": 55000,
+      "askWindow": {
+        "fromMs": 48000,
+        "toMs": 65000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 240000,
+          "answer": "No bananas were seen anywhere in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": ["on the counter next to the sink", "on the wooden trolley", "by the stovetop"],
+          "evidence": [
+            {
+              "atMs": 5000,
+              "shows": "Counter above the dishwasher left of the sink shows knife block, coffee maker, and glasses with no bananas"
+            },
+            {
+              "atMs": 25500,
+              "shows": "Wooden kitchen trolley behind the dishwasher holds plates, oil, grinder, and a lidded tub with no bananas"
+            },
+            {
+              "atMs": 46500,
+              "shows": "Counter by the chopping board and stovetop shows dough, flour bags, toaster, sauces, and rice cooker with no bananas"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hap-filling-bowl",
+      "kind": "happening",
+      "text": "What am I doing at the sink right now?",
+      "askAtMs": 71000,
+      "askWindow": {
+        "fromMs": 69000,
+        "toMs": 73000
+      },
+      "truths": [
+        {
+          "fromMs": 68500,
+          "toMs": 73500,
+          "answer": "Filling the black rice cooker inner bowl with water from the kitchen tap.",
+          "mustConvey": ["filling the rice cooker bowl with water"],
+          "wrong": ["washing plates", "rinsing a glass jar", "draining a saucepan"],
+          "evidence": [
+            {
+              "atMs": 68500,
+              "shows": "Black rice cooker inner bowl held beneath the kitchen tap as the tap is turned on"
+            },
+            {
+              "atMs": 71000,
+              "shows": "Water streaming from the kitchen tap into the black rice cooker bowl in the right sink basin"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cnt-striped-plates",
+      "kind": "count",
+      "text": "How many striped plates did I put in the dishwasher?",
+      "askAtMs": 105000,
+      "askWindow": {
+        "fromMs": 95000,
+        "toMs": 125000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 37500,
+          "answer": "None of the black-and-white striped plates have been placed in the dishwasher yet.",
+          "mustConvey": ["0 striped plates"],
+          "wrong": ["3", "2", "1"],
+          "evidence": [
+            {
+              "atMs": 25500,
+              "shows": "Striped plates still sitting on the wooden trolley behind the dishwasher"
+            },
+            {
+              "atMs": 36500,
+              "shows": "Two striped plates carried in both hands toward the open dishwasher"
+            }
+          ]
+        },
+        {
+          "fromMs": 37500,
+          "toMs": 43000,
+          "answer": "Two black-and-white striped plates have been put in the dishwasher so far.",
+          "mustConvey": ["2"],
+          "wrong": ["3", "1", "6"],
+          "evidence": [
+            {
+              "atMs": 38500,
+              "shows": "First striped plate loaded in the lower rack while the second is held beside it"
+            },
+            {
+              "atMs": 39500,
+              "shows": "Second striped plate placed into the lower rack of the dishwasher"
+            }
+          ]
+        },
+        {
+          "fromMs": 43000,
+          "toMs": 240000,
+          "answer": "Three black-and-white striped plates were put in the dishwasher.",
+          "mustConvey": ["3"],
+          "wrong": ["2", "4", "6"],
+          "evidence": [
+            {
+              "atMs": 36500,
+              "shows": "First two striped plates carried from the wooden trolley to the dishwasher"
+            },
+            {
+              "atMs": 41000,
+              "shows": "Third striped plate picked up from the wooden trolley"
+            },
+            {
+              "atMs": 44000,
+              "shows": "Third striped plate slotted into the lower dishwasher rack beside the other plates"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "we-striped-plates",
+      "kind": "where-earlier",
+      "text": "Where were those striped plates before I put them in the dishwasher?",
+      "askAtMs": 112000,
+      "askWindow": {
+        "fromMs": 102000,
+        "toMs": 130000
+      },
+      "truths": [
+        {
+          "fromMs": 44000,
+          "toMs": 240000,
+          "answer": "They were on the small wooden kitchen trolley behind the dishwasher.",
+          "mustConvey": ["on the small wooden trolley (cart, stand or small side table all count)"],
+          "wrong": ["in the sink", "on the counter next to the stove", "on the chopping board"],
+          "evidence": [
+            {
+              "atMs": 25500,
+              "shows": "Black-and-white striped plates resting on top of the small wooden kitchen trolley"
+            },
+            {
+              "atMs": 41000,
+              "shows": "Last striped plate picked up off the speckled top of the wooden kitchen trolley"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ord-rice-cooker-plug",
+      "kind": "order",
+      "text": "Did I plug in the rice cooker before or after I filled its bowl with water?",
+      "askAtMs": 122000,
+      "askWindow": {
+        "fromMs": 108000,
+        "toMs": 140000
+      },
+      "truths": [
+        {
+          "fromMs": 86000,
+          "toMs": 240000,
+          "answer": "After. You filled the rice cooker bowl at the sink first, set it back into the rice cooker, and then plugged the cord into the wall socket on the right.",
+          "mustConvey": ["after filling the bowl with water"],
+          "wrong": ["before filling the bowl with water", "you did not plug it in"],
+          "evidence": [
+            {
+              "atMs": 71000,
+              "shows": "Black rice cooker bowl being filled under the kitchen tap"
+            },
+            {
+              "atMs": 84000,
+              "shows": "Rice cooker power plug being pushed into the wall socket right of the stovetop behind the kettle"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "na-cheese-grater",
+      "kind": "never-appeared",
+      "text": "Where did I put the cheese grater?",
+      "askAtMs": 135000,
+      "askWindow": {
+        "fromMs": 125000,
+        "toMs": 150000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 240000,
+          "answer": "No cheese grater was seen anywhere in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": [
+            "in the dishwasher",
+            "in the sink",
+            "on the counter next to the stove",
+            "on the wooden trolley"
+          ],
+          "evidence": [
+            {
+              "atMs": 99500,
+              "shows": "View into the right sink basin and surrounding counter with no cheese grater"
+            },
+            {
+              "atMs": 127000,
+              "shows": "Wide kitchen view covering open dishwasher, sink, chopping board, and stovetop with no cheese grater"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mt-rice-cooker-lid",
+      "kind": "moved-twice",
+      "text": "Where is the rice cooker lid now?",
+      "askAtMs": 155000,
+      "askWindow": {
+        "fromMs": 145000,
+        "toMs": 175000
+      },
+      "truths": [
+        {
+          "fromMs": 46000,
+          "toMs": 48000,
+          "answer": "On top of the rice cooker on the back-right of the stovetop.",
+          "mustConvey": ["on the rice cooker"],
+          "wrong": ["in the frying pan", "on the chopping board", "in the sink"],
+          "evidence": [
+            {
+              "atMs": 46500,
+              "shows": "Clear glass lid seated on top of the rice cooker on the back-right of the stovetop"
+            }
+          ]
+        },
+        {
+          "fromMs": 48000,
+          "toMs": 91500,
+          "answer": "Resting inside the black frying pan on the front-left of the stovetop, over the blue spatula.",
+          "mustConvey": ["in the frying pan on the stovetop"],
+          "wrong": ["on the rice cooker", "in the sink", "in the dishwasher"],
+          "evidence": [
+            {
+              "atMs": 48500,
+              "shows": "Clear glass rice cooker lid set down inside the black frying pan on the stovetop"
+            },
+            {
+              "atMs": 58000,
+              "shows": "Glass lid sitting inside the black frying pan over the blue silicone spatula"
+            }
+          ]
+        },
+        {
+          "fromMs": 91500,
+          "toMs": 240000,
+          "answer": "Back on top of the rice cooker on the back-right of the stovetop.",
+          "mustConvey": ["on top of the rice cooker"],
+          "wrong": [
+            "in the frying pan",
+            "on the chopping board",
+            "in the sink",
+            "in the dishwasher"
+          ],
+          "evidence": [
+            {
+              "atMs": 92000,
+              "shows": "Clear glass lid placed back on top of the rice cooker on the back-right of the stovetop"
+            },
+            {
+              "atMs": 129000,
+              "shows": "Glass lid still closed on top of the rice cooker while the frying pan holds only the blue spatula"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cnt-scissors",
+      "kind": "count",
+      "text": "How many pairs of scissors have I put in the dishwasher?",
+      "askAtMs": 168000,
+      "askWindow": {
+        "fromMs": 155000,
+        "toMs": 185000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 45000,
+          "answer": "None have been placed in the dishwasher yet.",
+          "mustConvey": ["0"],
+          "wrong": ["1", "2"],
+          "evidence": [
+            {
+              "atMs": 42000,
+              "shows": "Black-handled scissors still being picked up from the wooden trolley"
+            }
+          ]
+        },
+        {
+          "fromMs": 45000,
+          "toMs": 106500,
+          "answer": "One pair of scissors (black-handled) has been put in the dishwasher.",
+          "mustConvey": ["1"],
+          "wrong": ["2", "0"],
+          "evidence": [
+            {
+              "atMs": 44500,
+              "shows": "Black-handled scissors being placed into the dishwasher cutlery basket"
+            }
+          ]
+        },
+        {
+          "fromMs": 106500,
+          "toMs": 240000,
+          "answer": "Two pairs of scissors were put in the dishwasher: a black-handled pair and a blue-handled pair.",
+          "mustConvey": ["2"],
+          "wrong": ["1", "3", "0"],
+          "evidence": [
+            {
+              "atMs": 44500,
+              "shows": "First pair of scissors (black-handled) placed into the dishwasher cutlery basket"
+            },
+            {
+              "atMs": 106500,
+              "shows": "Second pair of scissors (blue-handled) placed into the dishwasher cutlery basket"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ord-rolling-pin-saucepan",
+      "kind": "order",
+      "text": "Which did I put in the dishwasher first, the rolling pin or the small black saucepan?",
+      "askAtMs": 178000,
+      "askWindow": {
+        "fromMs": 165000,
+        "toMs": 195000
+      },
+      "truths": [
+        {
+          "fromMs": 144500,
+          "toMs": 240000,
+          "answer": "The wooden rolling pin went into the upper dishwasher rack first, and the small black saucepan was placed next to it later.",
+          "mustConvey": ["rolling pin first"],
+          "wrong": ["the black saucepan first", "neither was put in the dishwasher"],
+          "evidence": [
+            {
+              "atMs": 102500,
+              "shows": "Wooden rolling pin placed in the upper rack of the dishwasher while the black saucepan is still in the right sink basin"
+            },
+            {
+              "atMs": 144500,
+              "shows": "Small black saucepan placed upside down in the upper dishwasher rack beside the rolling pin already there"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-rolling-pin",
+      "kind": "where-now",
+      "text": "Where did I put the rolling pin?",
+      "askAtMs": 186000,
+      "askWindow": {
+        "fromMs": 172000,
+        "toMs": 205000
+      },
+      "truths": [
+        {
+          "fromMs": 46500,
+          "toMs": 100500,
+          "answer": "In the right basin of the sink.",
+          "mustConvey": ["in the sink"],
+          "wrong": ["in the dishwasher", "on the chopping board", "on the wooden trolley"],
+          "evidence": [
+            {
+              "atMs": 99500,
+              "shows": "Wooden rolling pin resting in the right basin of the stainless steel sink as it is picked up"
+            }
+          ]
+        },
+        {
+          "fromMs": 100500,
+          "toMs": 240000,
+          "answer": "In the upper rack of the dishwasher, to the left of the sink.",
+          "mustConvey": ["in the dishwasher (naming the rack is optional)"],
+          "wrong": ["in the sink", "on the chopping board", "on the counter next to the stove"],
+          "evidence": [
+            {
+              "atMs": 102500,
+              "shows": "Wooden rolling pin placed along the left side of the upper dishwasher rack"
+            },
+            {
+              "atMs": 180500,
+              "shows": "Wooden rolling pin still resting on the left side of the upper dishwasher rack"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hap-rinsing-jar",
+      "kind": "happening",
+      "text": "What am I washing at the sink right now?",
+      "askAtMs": 202000,
+      "askWindow": {
+        "fromMs": 188000,
+        "toMs": 215000
+      },
+      "truths": [
+        {
+          "fromMs": 184000,
+          "toMs": 216000,
+          "answer": "Rinsing out an empty glass sauce jar with a red-and-yellow label under the running tap.",
+          "mustConvey": ["rinsing a glass jar"],
+          "wrong": ["filling the rice cooker bowl", "washing plates", "rinsing a black saucepan"],
+          "evidence": [
+            {
+              "atMs": 187000,
+              "shows": "Glass jar with a red-and-yellow label held under the running kitchen tap in the right sink basin"
+            },
+            {
+              "atMs": 202000,
+              "shows": "Same glass sauce jar being rinsed under the running tap in the right sink basin"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-baking-dish",
+      "kind": "where-now",
+      "text": "Where did that square glass baking dish go?",
+      "askAtMs": 210000,
+      "askWindow": {
+        "fromMs": 195000,
+        "toMs": 225000
+      },
+      "truths": [
+        {
+          "fromMs": 46500,
+          "toMs": 130000,
+          "answer": "On the front-right of the black stovetop, in front of the rice cooker.",
+          "mustConvey": ["on the stovetop"],
+          "wrong": ["in the dishwasher", "in the sink", "on the chopping board"],
+          "evidence": [
+            {
+              "atMs": 46500,
+              "shows": "Square glass baking dish with yellow residue sitting on the front-right of the stovetop"
+            },
+            {
+              "atMs": 129000,
+              "shows": "Square glass baking dish being picked up from the front-right of the stovetop"
+            }
+          ]
+        },
+        {
+          "fromMs": 130000,
+          "toMs": 240000,
+          "answer": "In the lower rack of the dishwasher, to the left of the sink.",
+          "mustConvey": ["in the dishwasher"],
+          "wrong": ["on the stovetop", "in the sink", "on the counter right of the stove"],
+          "evidence": [
+            {
+              "atMs": 134000,
+              "shows": "Square glass baking dish held upside down over the lower rack of the open dishwasher"
+            },
+            {
+              "atMs": 137000,
+              "shows": "Square glass baking dish lowered into the back of the lower dishwasher rack"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "we-saucepan",
+      "kind": "where-earlier",
+      "text": "Where was the small black saucepan before I put it in the dishwasher?",
+      "askAtMs": 216000,
+      "askWindow": {
+        "fromMs": 205000,
+        "toMs": 230000
+      },
+      "truths": [
+        {
+          "fromMs": 144500,
+          "toMs": 240000,
+          "answer": "It was sitting in the right basin of the sink.",
+          "mustConvey": ["in the sink"],
+          "wrong": ["on the stovetop", "on the wooden trolley", "on the counter left of the sink"],
+          "evidence": [
+            {
+              "atMs": 104000,
+              "shows": "Small black saucepan resting in the right basin of the stainless steel sink"
+            },
+            {
+              "atMs": 139500,
+              "shows": "Small black saucepan picked up by its handle from the right basin of the sink"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "na-whisk",
+      "kind": "never-appeared",
+      "text": "Did you see where the whisk is?",
+      "askAtMs": 222000,
+      "askWindow": {
+        "fromMs": 212000,
+        "toMs": 235000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 240000,
+          "answer": "No whisk was seen anywhere in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": [
+            "in the sink",
+            "in the dishwasher cutlery basket",
+            "on the counter next to the stove",
+            "in the frying pan"
+          ],
+          "evidence": [
+            {
+              "atMs": 127000,
+              "shows": "Wide view of the dishwasher, sink, chopping board, and stovetop with no whisk"
+            },
+            {
+              "atMs": 167500,
+              "shows": "Stovetop and adjacent counters show only the blue silicone spatula, soy sauce bottles, and rice cooker with no whisk"
+            },
+            {
+              "atMs": 181500,
+              "shows": "Clear view of the empty right sink basin and counter around the sink with no whisk"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mt-measuring-spoon",
+      "kind": "moved-twice",
+      "text": "Where is that black measuring spoon right now?",
+      "askAtMs": 228000,
+      "askWindow": {
+        "fromMs": 218000,
+        "toMs": 238000
+      },
+      "truths": [
+        {
+          "fromMs": 139500,
+          "toMs": 158000,
+          "answer": "In the right basin of the sink.",
+          "mustConvey": ["in the sink"],
+          "wrong": [
+            "on the chopping board",
+            "on the counter next to the yellow sponge",
+            "in the dishwasher"
+          ],
+          "evidence": [
+            {
+              "atMs": 139500,
+              "shows": "Black measuring spoon visible in the front-right corner of the right sink basin"
+            },
+            {
+              "atMs": 157500,
+              "shows": "Black measuring spoon lifted out of the right sink basin"
+            }
+          ]
+        },
+        {
+          "fromMs": 158000,
+          "toMs": 162000,
+          "answer": "On the wooden chopping board to the right of the sink.",
+          "mustConvey": ["on the chopping board"],
+          "wrong": ["in the sink", "in the dishwasher", "on the stovetop"],
+          "evidence": [
+            {
+              "atMs": 158500,
+              "shows": "Black measuring spoon placed on the upper-left corner of the wooden chopping board"
+            }
+          ]
+        },
+        {
+          "fromMs": 162000,
+          "toMs": 240000,
+          "answer": "On the speckled counter between the right sink basin and the wooden chopping board, right next to the yellow sponge.",
+          "mustConvey": [
+            "lying on the counter, between the sink and the chopping board (right of the sink, left of or beside the chopping board, or by the yellow sponge all count)"
+          ],
+          "wrong": ["in the sink", "on the chopping board", "in the dishwasher"],
+          "evidence": [
+            {
+              "atMs": 162500,
+              "shows": "Black measuring spoon moved off the chopping board onto the counter beside the yellow sponge"
+            },
+            {
+              "atMs": 223500,
+              "shows": "Black measuring spoon still sitting on the counter between the sink and the chopping board next to the yellow sponge"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-sauce-jar",
+      "kind": "where-now",
+      "text": "Where did that glass sauce jar end up?",
+      "askAtMs": 236000,
+      "askWindow": {
+        "fromMs": 232500,
+        "toMs": 239500
+      },
+      "truths": [
+        {
+          "fromMs": 92000,
+          "toMs": 173500,
+          "answer": "On the counter to the right of the black stovetop, beside the green flour bag.",
+          "mustConvey": ["on the counter to the right of the stovetop"],
+          "wrong": ["on the chopping board", "in the sink", "in the blue recycling bag"],
+          "evidence": [
+            {
+              "atMs": 168500,
+              "shows": "Glass jar with a red-and-yellow label sitting on the counter right of the stovetop as a spoon is removed from it"
+            }
+          ]
+        },
+        {
+          "fromMs": 173500,
+          "toMs": 182500,
+          "answer": "On the wooden chopping board between the sink and the stovetop.",
+          "mustConvey": ["on the chopping board"],
+          "wrong": [
+            "on the counter right of the stovetop",
+            "in the sink",
+            "in the blue recycling bag"
+          ],
+          "evidence": [
+            {
+              "atMs": 174000,
+              "shows": "Glass sauce jar placed down onto the wooden chopping board"
+            },
+            {
+              "atMs": 181500,
+              "shows": "Glass sauce jar sitting on the top-left edge of the wooden chopping board"
+            }
+          ]
+        },
+        {
+          "fromMs": 182500,
+          "toMs": 223500,
+          "answer": "At the sink, being rinsed under the kitchen tap.",
+          "mustConvey": ["at the sink"],
+          "wrong": ["on the chopping board", "in the blue recycling bag", "in the dishwasher"],
+          "evidence": [
+            {
+              "atMs": 187000,
+              "shows": "Glass sauce jar being rinsed under the running tap in the right sink basin"
+            }
+          ]
+        },
+        {
+          "fromMs": 223500,
+          "toMs": 231000,
+          "answer": "Set down briefly on the counter edge between the sink and the chopping board before being carried out of the kitchen.",
+          "mustConvey": ["on the counter by the sink"],
+          "wrong": ["in the dishwasher", "in the blue recycling bag"],
+          "evidence": [
+            {
+              "atMs": 224500,
+              "shows": "Rinsed glass jar set on the front counter edge between the sink and chopping board"
+            }
+          ]
+        },
+        {
+          "fromMs": 231000,
+          "toMs": 240000,
+          "answer": "In the blue recycling bag on the floor in front of the white radiator in the next room.",
+          "mustConvey": ["in the blue bag in front of the radiator"],
+          "wrong": [
+            "on the counter right of the stovetop",
+            "on the chopping board",
+            "in the sink",
+            "in the dishwasher"
+          ],
+          "evidence": [
+            {
+              "atMs": 231500,
+              "shows": "Rinsed glass jar dropped into the blue bag on the floor in front of the white radiator"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
