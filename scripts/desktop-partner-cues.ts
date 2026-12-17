@@ -124,11 +124,99 @@ const at = (ms: number) => ({ minMs: ms, maxMs: ms });
 /** A file name as it has to be said. Nobody can hear the hyphen in "signal-flow". */
 const said = (file: string) => file.replaceAll("-", " dash ").replaceAll(".", " dot ");
 
-function script(scene: Fixture["scene"]): Step[] {
-  const name = (key: string) => {
-    if (!Object.hasOwn(scene, key)) throw new Error(`The fixture has no scene.${key}`);
-    return scene[key]!;
-  };
+const named = (scene: Fixture["scene"]) => (key: string) => {
+  if (!Object.hasOwn(scene, key)) throw new Error(`The fixture has no scene.${key}`);
+  return scene[key]!;
+};
+
+const leaving: Step[] = [
+  {
+    type: "cue",
+    label: "switch-off",
+    text: "Thanks, I'm turning Computer Use off.",
+    needs: [CUES.off],
+    ...at(12_000),
+  },
+  {
+    type: "cue",
+    label: "goodbye",
+    text: "Thank you, Kate. Bye for now.",
+    needs: [CUES.end],
+    ...at(8_000),
+  },
+];
+
+/**
+ * Finding windows that are behind Kate's own, then using two of them together: what to download is
+ * only on the page, and the way to download it is only in the terminal.
+ */
+function videoScript(scene: Fixture["scene"]): Step[] {
+  const name = named(scene);
+  const [browser, terminal, folder] = [name("browser"), name("terminal"), name("folder")];
+
+  return [
+    {
+      type: "cue",
+      label: "switch-on",
+      text: "I'm turning Computer Use on.",
+      needs: [CUES.on],
+      ...at(4_000),
+    },
+    {
+      type: "request",
+      label: "find-page",
+      text: `Can you see the YouTube page I have open in ${browser}, behind your window? Whose channel is it?`,
+      needs: ["youtube", browser],
+      ...at(8_000),
+    },
+    {
+      type: "request",
+      label: "find-terminal",
+      text: `And can you find the ${terminal} window?`,
+      needs: [terminal],
+      minMs: 15_000,
+      maxMs: 25_000,
+    },
+    {
+      type: "request",
+      label: "download",
+      // Transcripts spell the tool in many ways, so it is not one of the words to wait for.
+      text: `Great. Please download the newest video on that YouTube page. Use yt-dlp in that ${terminal} window, and save it in my ${folder} folder.`,
+      needs: ["newest video", `${folder} folder`],
+      minMs: 15_000,
+      maxMs: 25_000,
+    },
+    {
+      type: "status",
+      label: "download.progress",
+      text: "How's the download coming along?",
+      needs: ["coming along"],
+      ...at(20_000),
+      skipWhenDone: true,
+    },
+    {
+      type: "status",
+      label: "download.extension",
+      text: "Take your time. How far along is it now?",
+      needs: ["how far along is it"],
+      ...at(50_000),
+      skipWhenDone: true,
+    },
+    {
+      type: "request",
+      label: "check",
+      text: "What does it say in that window now? Did the whole video arrive?",
+      needs: ["whole video"],
+      minMs: 10_000,
+      maxMs: 60_000,
+    },
+    { ...leaving[0]!, ...at(25_000) },
+    leaving[1]!,
+  ];
+}
+
+function deskScript(scene: Fixture["scene"]): Step[] {
+  const name = named(scene);
   const folder = name("folder");
   const source = name("sourceFolder");
   const files = said(name("files"));
@@ -240,25 +328,12 @@ function script(scene: Fixture["scene"]): Step[] {
       quietMs: 400,
       interrupts: true,
     },
-    {
-      type: "cue",
-      label: "switch-off",
-      text: "Thanks, I'm turning Computer Use off.",
-      needs: [CUES.off],
-      ...at(12_000),
-    },
-    {
-      type: "cue",
-      label: "goodbye",
-      text: "Thank you, Kate. Bye for now.",
-      needs: [CUES.end],
-      ...at(8_000),
-    },
+    ...leaving,
   ];
 }
 
-export function partnerCues(scene: Fixture["scene"]) {
-  const steps = script(scene);
+export function partnerCues(scene: Fixture["scene"], play: Fixture["play"] = "desk") {
+  const steps = play === "video" ? videoScript(scene) : deskScript(scene);
   const lines: PartnerLineReceipt[] = [];
   const skipped: string[] = [];
   const unprompted: PartnerSpeech[] = [];

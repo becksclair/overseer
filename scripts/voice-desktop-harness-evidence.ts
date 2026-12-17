@@ -4,8 +4,8 @@
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { verifyExcalidrawScene } from "./desktop-fixture-drawing.ts";
 import { PAUSE_MS, type VoiceEvent } from "./voice-transcript.ts";
 
@@ -143,6 +143,8 @@ export function parseKeys(text: string): Keys {
  * the verdict on the result; these checks date each outcome and catch a call that only sounded done.
  */
 export type Fixture = {
+  /** Which lines the caller is given. `desk` unless the fixture says otherwise. */
+  play: "desk" | "video";
   /** Spoken names that fill `{{placeholders}}` in the scene. */
   scene: Record<string, string>;
   moved: Array<{ from: string; to: string }>;
@@ -155,7 +157,11 @@ export type Fixture = {
     /** Only when the caller asks for the capitalization of `contains` in an Excalidraw drawing. */
     exactCase: boolean;
   }>;
+  downloaded: Video[];
 };
+
+/** A video the caller asks to have downloaded, and the folder it belongs in. */
+export type Video = { folder: string; id: string; title: string };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -170,6 +176,19 @@ export function parseFixture(text: string): Fixture {
     !Object.values(value.scene).every((words) => typeof words === "string" && words.trim())
   )
     throw new Error("The fixture needs `scene`: spoken text for each placeholder");
+  const { play = "desk", downloaded = [] } = value;
+  if (play !== "desk" && play !== "video")
+    throw new Error("The fixture's `play` must be desk or video");
+  if (
+    !Array.isArray(downloaded) ||
+    !downloaded.every(
+      (item) =>
+        isRecord(item) &&
+        absolute(item.folder) &&
+        [item.id, item.title].every((field) => typeof field === "string" && field.trim()),
+    )
+  )
+    throw new Error("The fixture needs `downloaded`: [{ folder, id, title }] with absolute paths");
   if (
     !Array.isArray(value.moved) ||
     !value.moved.every((item) => isRecord(item) && absolute(item.from) && absolute(item.to))
@@ -193,9 +212,10 @@ export function parseFixture(text: string): Fixture {
     throw new Error(
       "The fixture needs `created`: [{ path, type, contains?, optional?, exactCase? }] with absolute paths, and exactCase only for excalidraw",
     );
-  if (value.moved.length + value.created.length === 0)
+  if (value.moved.length + value.created.length + downloaded.length === 0)
     throw new Error("The fixture names no outcome to check");
   return {
+    play,
     scene: value.scene as Fixture["scene"],
     moved: value.moved.map(({ from, to }) => ({ from, to })),
     created: value.created.map(({ path, type, contains, optional, exactCase }) => ({
@@ -205,6 +225,7 @@ export function parseFixture(text: string): Fixture {
       optional: optional ?? false,
       exactCase: exactCase ?? false,
     })),
+    downloaded: downloaded.map(({ folder, id, title }: Video) => ({ folder, id, title })),
   };
 }
 
@@ -260,6 +281,33 @@ const settled = (check: () => boolean) => () => {
   }
 };
 
+const letters = (text: string) => text.toLowerCase().replaceAll(/[^\p{L}\p{N}]+/gu, "");
+
+/**
+ * The finished download of this video, if it has arrived. yt-dlp first writes the picture and the
+ * sound to files of their own ("title [id].f399.mp4"), which are whole files but not the video.
+ */
+export function findVideo({ folder, id, title }: Video): string | undefined {
+  const name = readdirSync(folder).find(
+    (file) =>
+      /\.(?:mp4|m4v|mov|webm|mkv)$/iu.test(file) &&
+      !/\.(?:f\d+(?:-\w+)?|temp)\.\w+$/iu.test(file) &&
+      (file.includes(id) || letters(file).includes(letters(title))),
+  );
+  if (!name) return undefined;
+  const start = Buffer.alloc(8);
+  const file = openSync(join(folder, name), "r");
+  try {
+    readSync(file, start, 0, 8, 0);
+  } finally {
+    closeSync(file);
+  }
+  const isVideo =
+    start.subarray(4).toString("latin1") === "ftyp" ||
+    start.subarray(0, 4).equals(Buffer.from("1a45dfa3", "hex"));
+  return isVideo ? join(folder, name) : undefined;
+}
+
 /** Checks what the operator really did to the files, independently of what anyone said. */
 export function outcomeChecks(fixture: Fixture) {
   for (const { from, to } of fixture.moved) {
@@ -268,6 +316,8 @@ export function outcomeChecks(fixture: Fixture) {
   }
   if (fixture.created.some(({ path }) => existsSync(path)))
     throw new Error("A fixture export already exists; stage a fresh fixture");
+  if (fixture.downloaded.some(findVideo))
+    throw new Error("The video is already there; stage a fresh fixture");
   return [
     ...fixture.moved.map(({ from, to }, index) => {
       const before = hash(from);
@@ -281,6 +331,11 @@ export function outcomeChecks(fixture: Fixture) {
       name: `created.${index}`,
       optional,
       check: settled(() => isExport(readFileSync(path), expected)),
+    })),
+    ...fixture.downloaded.map((video, index) => ({
+      name: `downloaded.${index}`,
+      optional: false,
+      check: settled(() => findVideo(video) !== undefined),
     })),
   ];
 }

@@ -458,9 +458,10 @@ async function main() {
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
-  const partner = partnerCues(fixture.scene);
+  const partner = partnerCues(fixture.scene, fixture.play);
   const outcomes = outcomeChecks(fixture);
-  const stopFileUntouched = stopFileWatch(fixture);
+  /** The video scene has nothing to correct or stop. */
+  const stopFileUntouched = fixture.play === "desk" ? stopFileWatch(fixture) : undefined;
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
   // A new folder, so nothing from another run is mistaken for this one's evidence.
@@ -558,7 +559,9 @@ async function main() {
     if (finished && selected.live && failure === undefined && missed.length)
       failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
     const caller = partner.receipts();
-    const missedCuts = (["correction", "stop"] as const).filter((name) => !cuts?.[name].passed);
+    const missedCuts = (["correction", "stop"] as const).filter(
+      (name) => stopFileUntouched && !cuts?.[name].passed,
+    );
     if (finished && selected.live && failure === undefined && missedCuts.length)
       failure = new Error(
         `Not shown to cut off pending Mac work: ${missedCuts
@@ -761,7 +764,7 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
-        stopFileUntouched();
+        stopFileUntouched?.();
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -1086,6 +1089,7 @@ async function main() {
   if (partnerJoinedAt !== undefined) {
     const joinedAtMs = partnerJoinedAt;
     await collect("interruptions", () => {
+      if (!stopFileUntouched) return;
       const { lines } = partner.receipts();
       cuts = interruptions({
         trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
