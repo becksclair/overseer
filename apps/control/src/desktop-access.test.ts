@@ -286,3 +286,23 @@ test("the grant checks the exact owner and both generation counters through deli
   expect(run.current()).toBe(false);
   expect(run.dispatchable()).toBe(false);
 });
+
+test("closing an enabled Computer Use connection notifies onState", () => {
+  const notified: string[] = [];
+  const access = new DesktopAccess({
+    preview: { start() {}, stop() {}, latest: () => undefined },
+    available: () => true,
+    invalidate() {},
+    interrupt() {},
+    onState: (sessionId) => notified.push(sessionId),
+  });
+  access.attach(
+    owner,
+    () => true,
+    () => {},
+  );
+  access.set(owner, true);
+  expect(notified).toEqual([owner.sessionId]);
+  access.close(owner.sessionId, owner.connectionEpoch);
+  expect(notified).toEqual([owner.sessionId, owner.sessionId]);
+});

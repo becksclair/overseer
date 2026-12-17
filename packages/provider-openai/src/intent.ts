@@ -72,6 +72,8 @@ export type TurnIntentRequest = {
   desktopFileVerified?: boolean;
   /** Questions about the screen the caller asked shortly before. They are answered separately. */
   desktopAsked?: readonly string[];
+  /** Most recent ended/aborted Mac action request, so confirming a retry resolves cleanly. */
+  recentDesktopAction?: string;
   /** What the assistant asked right before this turn, which a plain yes accepts. */
   assistantAsked?: string;
   /** Receives the judge's raw answer, for the host's local log only. */
@@ -269,6 +271,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     desktopReference,
     desktopFileVerified,
     desktopAsked,
+    recentDesktopAction,
     assistantAsked,
     onAnswer,
   }) => {
@@ -455,7 +458,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                       ? "The earlier file request ended. Use it only to resolve an explicit correction. A doubtful reference or a value alone is unsure."
                       : desktopReference
                         ? "Use earlier requests only to resolve references. The task already supplies the operation. Changing one of its details is a complete correction, even if the caller only supplies the replacement. Use the newest detail."
-                        : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
+                        : recentDesktopAction && assistantAsked
+                          ? `A moment ago the caller asked for a Mac task that has since ended: ${JSON.stringify(recentDesktopAction)}. No Mac task is currently running. Only an acceptance of the assistant's offer to retry or continue that Mac task is desktop; a remark about it is none, and an ambiguous fragment is ${unclearTarget}. A progress question never authorizes an interaction.`
+                          : `There is no earlier desktop request to continue. An interaction with an unidentified object, such as a relative reference without an antecedent, requires ${unclearTarget}. A progress question never authorizes an interaction.`,
                     canFollowUp || canCorrect
                       ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
                       : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
@@ -468,7 +473,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                       : []),
                     ...(assistantAsked
                       ? [
-                          `Right before the final utterance the assistant asked: ${JSON.stringify(assistantAsked)}. If that offered to look at something on the screen, a plain yes is visual. If it offered to do something on the Mac, a plain yes is desktop. A yes to any other question keeps its ordinary meaning.`,
+                          `Right before the final utterance the assistant asked: ${JSON.stringify(assistantAsked)}. If that offered to look at something on the screen, a plain yes is visual. If it offered to do, retry or continue something on the Mac, a plain yes is desktop. A yes to any other question keeps its ordinary meaning.`,
                         ]
                       : []),
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",

@@ -71,6 +71,7 @@ export class DesktopAccess {
       available: (sessionId: string) => boolean;
       invalidate: (sessionId: string) => void;
       interrupt: (sessionId: string, id: string) => void;
+      onState?: (sessionId: string) => void;
     },
   ) {}
 
@@ -103,6 +104,7 @@ export class DesktopAccess {
         reason: "Use the local Mac app with Sky CUA and Fireworks Brain on high.",
       }),
     });
+    if (reason === "turned on" || reason === "turned off") this.options.onState?.(owner.sessionId);
   }
 
   #revoke(c: Connection) {
@@ -127,9 +129,11 @@ export class DesktopAccess {
     )
       return;
     this.#connection = undefined;
+    const wasEnabled = c.enabled;
     const reason = sessionId === undefined ? "replaced or shut down" : "owner left";
     note("computer_use.closed", { session: c.owner.sessionId, enabled: c.enabled, reason });
     this.#revoke(c);
+    if (wasEnabled) this.options.onState?.(c.owner.sessionId);
   }
 
   mode(owner?: DesktopOwner): DesktopMode | undefined {

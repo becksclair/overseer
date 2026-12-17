@@ -3467,3 +3467,104 @@ test.each<[string, Scene[], string, string[]]>([
   else expect(JSON.stringify(events)).not.toContain("All done.");
   expect(JSON.stringify(events)).not.toContain("private-");
 });
+
+test("alternating desktop_observe ping-pong across two windows with changing video pixels triggers replan then stops", async () => {
+  const abort = new AbortController();
+  let videoFrame = 0;
+  let calls = 0;
+  let stops = 0;
+  let latest: string | undefined;
+  const braveWindow = {
+    pid: 11462,
+    window_id: 99846,
+    app: "Brave Browser Nightly",
+    bundle_id: "com.brave.Browser.nightly",
+    title: "YouTube",
+    focused: false,
+    hidden: false,
+  };
+  const rexWindow = {
+    pid: 52109,
+    window_id: 119386,
+    app: "Rex",
+    bundle_id: "com.superlogical.rex",
+    title: "zsh ~/Downloads",
+    focused: true,
+    hidden: false,
+  };
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      async invoke(name, args) {
+        calls++;
+        const { pid, window_id } = args as { pid: number; window_id: number };
+        const isBrave = pid === braveWindow.pid && window_id === braveWindow.window_id;
+        const id = `obs-${calls}`;
+        latest = id;
+        return {
+          kind: "observation",
+          observation: {
+            id,
+            window: isBrave ? braveWindow : rexWindow,
+            width: 1200,
+            height: 800,
+            elements: [{ id: 0, role: "window", label: isBrave ? "YouTube" : "zsh ~/Downloads" }],
+            omitted: 0,
+            accessibility: "complete",
+            // Brave plays a live video so its PNG bytes change every capture.
+            png: new Uint8Array([isBrave ? ++videoFrame : 1, 2, 3]),
+          },
+        };
+      },
+      isLatest: (id) => (id === undefined ? latest === undefined : latest === id),
+      dispose() {},
+    },
+    {
+      id: "observe-loop-test",
+      mode: "on",
+      signal: abort.signal,
+      current: () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      ready: async () => true,
+      preview: () => undefined,
+      finish() {},
+      cancel() {},
+    },
+    {
+      readOnly: false,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+      stopped() {
+        stops++;
+      },
+    },
+  );
+  const obs = async (win: typeof braveWindow) => {
+    const token = await binding.invoke(
+      "desktop_observe",
+      { pid: win.pid, window_id: win.window_id },
+      { toolCallId: `call-${calls}`, signal: abort.signal },
+    );
+    return consumeComputerObservation(token, async ({ data }) => data, "desktop");
+  };
+  // Pass 1: no replan warning
+  expect(await obs(braveWindow)).not.toHaveProperty("repeatedRoute");
+  expect(await obs(rexWindow)).not.toHaveProperty("repeatedRoute");
+  // Pass 2: identical controls across both windows despite changing video pixels -> replan hint
+  expect(await obs(braveWindow)).not.toHaveProperty("repeatedRoute");
+  expect(await obs(rexWindow)).toHaveProperty("repeatedRoute", true);
+  // Pass 3: triggers repeated block on next attempt
+  await obs(braveWindow);
+  await obs(rexWindow);
+  expect(
+    binding.desktop!.finishOnRepeat!([
+      {
+        name: "desktop_observe",
+        arguments: { pid: braveWindow.pid, window_id: braveWindow.window_id },
+      },
+    ]),
+  ).toBe(true);
+  expect(stops).toBe(1);
+});

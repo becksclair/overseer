@@ -221,7 +221,7 @@ const physicalCauses = new Set<SkyCause | undefined>(["front", "dialog"]);
  */
 function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
   const maxPeriod = 8;
-  const recent: { request: string; result: string; controls: string }[] = [];
+  const recent: { request: string; result: string; controls: string; observe: boolean }[] = [];
   const path: string[] = [];
   const structural: { window: string; action: string; state: string }[] = [];
   let structuralTarget: ReturnType<typeof structuralView>;
@@ -262,9 +262,18 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
     return false;
   }
 
-  function cycle(copies: number, comparison: "result" | "controls" = "result") {
-    for (let width = 1; width <= maxPeriod && copies * width <= recent.length; width++) {
+  function cycle(
+    copies: number,
+    comparison: "result" | "controls" = "result",
+    observeOnly = false,
+  ) {
+    for (
+      let width = observeOnly ? 2 : 1;
+      width <= maxPeriod && copies * width <= recent.length;
+      width++
+    ) {
       const start = recent.length - width * copies;
+      if (observeOnly && !recent.slice(start).every((step) => step.observe)) continue;
       // Changing pixels can be the only indication that a canvas command or
       // scroll is working. The weaker check needs a sequence of distinct steps.
       if (
@@ -424,19 +433,23 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
       // Waiting for a command that says nothing is not going round in circles.
       const waited =
         name === OBSERVE && !!(args as { wait_seconds?: number | null } | null)?.wait_seconds;
+      const observe = name === OBSERVE && result.kind === "observation";
       if (!waited) {
-        recent.push({ request, controls, result: pixels });
+        recent.push({ request, controls, result: pixels, observe });
         if (recent.length > maxPeriod * 3) recent.shift();
       }
-      repeated = cycle(3);
+      const observeRepeat = !waited && observe;
+      repeated = cycle(3) ?? (observeRepeat ? cycle(3, "controls", true) : undefined);
       const actionWithView = result.kind === "action" && result.completed && !!view;
       const revisited = result.kind === "windows" ? false : returned(view);
       const exact = repeated !== undefined || cycle(2) !== undefined;
+      const observeReplan = observeRepeat && cycle(2, "controls", true) !== undefined;
       return {
         exact,
         replan:
-          actionWithView &&
-          (exact || revisited || cycle(2, "controls") !== undefined || structuralCycle()),
+          observeReplan ||
+          (actionWithView &&
+            (exact || revisited || cycle(2, "controls") !== undefined || structuralCycle())),
         repeatedRefusal,
       };
     },
