@@ -78,6 +78,13 @@ public final class CallAudioPlugin extends Plugin {
 
     static boolean isInterrupted(String id) { return ownsCall(id) && current.interrupted; }
 
+    static void setCameraActive(boolean active) {
+        CallAudioPlugin owner = current;
+        if (owner == null) return;
+        VoiceCallService svc = owner.service;
+        if (svc != null) svc.setCameraActive(active);
+    }
+
     @PluginMethod public void start(PluginCall call) {
         main.post(() -> {
             if (!BuildConfig.DEBUG && ReleaseUpdates.installInProgress(getContext())) {
@@ -251,6 +258,7 @@ public final class CallAudioPlugin extends Plugin {
     private void release(String reason) { release(reason, false); }
 
     private void release(String reason, boolean keepPlayback) {
+        LiveCameraPlugin.stopFromSystem("call_ended");
         if (!keepPlayback && getActivity() instanceof MainActivity activity) activity.phoneActions.discardPlayback();
         String endedId = callId;
         outputMenuBack.setEnabled(false);

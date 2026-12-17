@@ -1,0 +1,374 @@
+import { expect, test } from "bun:test";
+import {
+  createLiveCameraControls,
+  type CameraFacing,
+  type LiveCameraAvailability,
+  type LiveCameraState,
+  type NativeLiveCamera,
+} from "./live-camera.ts";
+
+type StartRequest = {
+  sessionId: string;
+  connectionEpoch: number;
+  facing: CameraFacing;
+  recordTrace?: boolean;
+};
+
+function element() {
+  const attrs = new Map<string, string>();
+  return Object.assign(new EventTarget(), {
+    hidden: false,
+    textContent: "",
+    attrs,
+    setAttribute(name: string, value: string) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name: string) {
+      return attrs.get(name) ?? null;
+    },
+  });
+}
+
+async function tick() {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function click(target: EventTarget) {
+  target.dispatchEvent(new Event("click"));
+  await tick();
+}
+
+function setup(
+  overrides: {
+    start?: (request: StartRequest) => Promise<LiveCameraState>;
+    availability?: () => Promise<LiveCameraAvailability>;
+    switchFacing?: (request: { facing: CameraFacing }) => Promise<LiveCameraState>;
+    stop?: (request?: { reason?: string }) => Promise<{ stopped: boolean; traceDir?: string }>;
+    defaultFacing?: CameraFacing;
+  } = {},
+) {
+  const toggleButton = element();
+  const indicator = element();
+  const facingLabel = element();
+  const flipButton = element();
+  const stopButton = element();
+  const starts: StartRequest[] = [];
+  const switches: CameraFacing[] = [];
+  const stops: (string | undefined)[] = [];
+  const errors: unknown[] = [];
+  const states: LiveCameraState[] = [];
+  let availabilityCalls = 0;
+  let canCapture = true;
+  let session: { sessionId: string; connectionEpoch: number } | undefined = {
+    sessionId: "call-1",
+    connectionEpoch: 4,
+  };
+  let recordTrace = false;
+  let onState: ((state: LiveCameraState) => void) | undefined;
+  let listenerRemoved = false;
+  let startImpl =
+    overrides.start ??
+    (async (request: StartRequest): Promise<LiveCameraState> => ({
+      active: true,
+      facing: request.facing,
+      recordingTrace: request.recordTrace,
+    }));
+  let availabilityImpl = overrides.availability ?? (async () => ({ available: true }));
+  let switchImpl =
+    overrides.switchFacing ??
+    (async (request: { facing: CameraFacing }): Promise<LiveCameraState> => ({
+      active: true,
+      facing: request.facing,
+    }));
+  let stopImpl = overrides.stop ?? (async () => ({ stopped: true }));
+
+  const native: NativeLiveCamera = {
+    async availability() {
+      availabilityCalls++;
+      return availabilityImpl();
+    },
+    async start(request) {
+      starts.push(request);
+      return startImpl(request);
+    },
+    async switchFacing(request) {
+      switches.push(request.facing);
+      return switchImpl(request);
+    },
+    async stop(request) {
+      stops.push(request?.reason);
+      return stopImpl(request);
+    },
+    async addListener(_event, listener) {
+      onState = listener;
+      return {
+        async remove() {
+          listenerRemoved = true;
+        },
+      };
+    },
+  };
+
+  const controls = createLiveCameraControls(
+    {
+      toggleButton: toggleButton as unknown as HTMLButtonElement,
+      indicator: indicator as unknown as HTMLElement,
+      facingLabel: facingLabel as unknown as HTMLElement,
+      flipButton: flipButton as unknown as HTMLButtonElement,
+      stopButton: stopButton as unknown as HTMLButtonElement,
+      ...(overrides.defaultFacing ? { defaultFacing: overrides.defaultFacing } : {}),
+      recordTraceEnabled: () => recordTrace,
+      activeSession: () => session,
+      canCapture: () => canCapture,
+      onStateChange: (state) => states.push(state),
+      onError: (error) => errors.push(error),
+    },
+    native,
+  );
+
+  return {
+    controls,
+    toggleButton,
+    indicator,
+    facingLabel,
+    flipButton,
+    stopButton,
+    starts,
+    switches,
+    stops,
+    errors,
+    states,
+    get availabilityCalls() {
+      return availabilityCalls;
+    },
+    listenerRemoved: () => listenerRemoved,
+    setCanCapture(value: boolean) {
+      canCapture = value;
+    },
+    setSession(value: { sessionId: string; connectionEpoch: number } | undefined) {
+      session = value;
+    },
+    setRecordTrace(value: boolean) {
+      recordTrace = value;
+    },
+    setAvailability(impl: () => Promise<LiveCameraAvailability>) {
+      availabilityImpl = impl;
+    },
+    setStart(impl: (request: StartRequest) => Promise<LiveCameraState>) {
+      startImpl = impl;
+    },
+    setSwitchFacing(impl: (request: { facing: CameraFacing }) => Promise<LiveCameraState>) {
+      switchImpl = impl;
+    },
+    emitState(state: LiveCameraState) {
+      onState?.(state);
+    },
+  };
+}
+
+test("stays off by default and only shows the toggle when available during a capturable call", async () => {
+  const {
+    controls,
+    toggleButton,
+    indicator,
+    facingLabel,
+    starts,
+    stops,
+    setCanCapture,
+    setAvailability,
+  } = setup();
+  expect(toggleButton.hidden).toBe(true);
+  expect(indicator.hidden).toBe(true);
+  expect(facingLabel.textContent).toBe("Rear");
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+
+  setCanCapture(false);
+  await controls.syncAvailability();
+  expect(toggleButton.hidden).toBe(true);
+  expect(indicator.hidden).toBe(true);
+  expect(starts).toEqual([]);
+
+  setCanCapture(true);
+  await controls.syncAvailability();
+  expect(toggleButton.hidden).toBe(false);
+  expect(indicator.hidden).toBe(true);
+  expect(starts).toEqual([]);
+
+  await click(toggleButton);
+  expect(starts).toEqual([
+    { sessionId: "call-1", connectionEpoch: 4, facing: "environment", recordTrace: false },
+  ]);
+  expect(indicator.hidden).toBe(false);
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("true");
+
+  setAvailability(async () => ({ available: false, reason: "permission_denied" }));
+  await controls.syncAvailability();
+  expect(toggleButton.hidden).toBe(true);
+  expect(indicator.hidden).toBe(true);
+  expect(stops).toEqual(["unavailable"]);
+});
+
+test("toggle starts only on tap, ignores double taps, and stops with the user reason", async () => {
+  let resolveStart!: (state: LiveCameraState) => void;
+  const {
+    controls,
+    toggleButton,
+    indicator,
+    facingLabel,
+    stopButton,
+    starts,
+    stops,
+    setRecordTrace,
+  } = setup({
+    start: () =>
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+  });
+  setRecordTrace(true);
+  await controls.syncAvailability();
+
+  toggleButton.dispatchEvent(new Event("click"));
+  toggleButton.dispatchEvent(new Event("click"));
+  expect(starts).toEqual([
+    { sessionId: "call-1", connectionEpoch: 4, facing: "environment", recordTrace: true },
+  ]);
+  resolveStart({
+    active: true,
+    cameraId: "back-0",
+    facing: "environment",
+    recordingTrace: true,
+  });
+  await tick();
+  expect(indicator.hidden).toBe(false);
+  expect(indicator.textContent).toBe("Camera on");
+  expect(facingLabel.textContent).toBe("Rear · Rec");
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("true");
+
+  await click(toggleButton);
+  expect(stops).toEqual(["user"]);
+  expect(indicator.hidden).toBe(true);
+  expect(facingLabel.textContent).toBe("Rear");
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+
+  await click(toggleButton);
+  await tick();
+  resolveStart({ active: true, facing: "environment" });
+  await tick();
+  await click(stopButton);
+  expect(stops).toEqual(["user", "user"]);
+  expect(indicator.hidden).toBe(true);
+});
+
+test("flip flips between rear and front only while active", async () => {
+  const { controls, toggleButton, facingLabel, flipButton, switches, setRecordTrace } = setup();
+  setRecordTrace(true);
+  await click(flipButton);
+  expect(switches).toEqual([]);
+
+  await controls.syncAvailability();
+  await click(toggleButton);
+  expect(facingLabel.textContent).toBe("Rear · Rec");
+  expect(switches).toEqual([]);
+
+  await click(flipButton);
+  expect(switches).toEqual(["user"]);
+  expect(facingLabel.textContent).toBe("Front · Rec");
+
+  await click(flipButton);
+  expect(switches).toEqual(["user", "environment"]);
+  expect(facingLabel.textContent).toBe("Rear · Rec");
+});
+
+test("lifecycle hooks stop idempotently with their reasons and hide the toggle on end or disconnect", async () => {
+  const { controls, toggleButton, indicator, starts, stops } = setup();
+  const startCamera = async () => {
+    await controls.syncAvailability();
+    await click(toggleButton);
+    expect(indicator.hidden).toBe(false);
+  };
+
+  await startCamera();
+  await controls.onCallEnded();
+  expect(stops).toEqual(["call_ended"]);
+  expect(indicator.hidden).toBe(true);
+  expect(toggleButton.hidden).toBe(true);
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+  await controls.onCallEnded();
+  expect(stops).toEqual(["call_ended"]);
+
+  await startCamera();
+  await controls.onStandby();
+  expect(stops).toEqual(["call_ended", "standby"]);
+  expect(indicator.hidden).toBe(true);
+  await controls.onStandby();
+  expect(stops).toEqual(["call_ended", "standby"]);
+
+  await startCamera();
+  await controls.onForegroundLost();
+  expect(stops).toEqual(["call_ended", "standby", "backgrounded"]);
+
+  await startCamera();
+  await controls.onDisconnected();
+  expect(stops).toEqual(["call_ended", "standby", "backgrounded", "disconnected"]);
+  expect(toggleButton.hidden).toBe(true);
+  await controls.onDisconnected();
+  expect(stops).toEqual(["call_ended", "standby", "backgrounded", "disconnected"]);
+  expect(starts.length).toBe(4);
+
+  await controls.stop();
+  expect(stops.length).toBe(4);
+});
+
+test("native state events immediately clear the live UI, and dispose removes listeners", async () => {
+  const { controls, toggleButton, indicator, facingLabel, starts, states, emitState } = setup();
+  await tick();
+  await controls.syncAvailability();
+  await click(toggleButton);
+  expect(indicator.hidden).toBe(false);
+
+  const stopped: LiveCameraState = {
+    active: false,
+    facing: "environment",
+    reason: "preview_detached",
+    error: "preview detached",
+  };
+  emitState(stopped);
+  expect(indicator.hidden).toBe(true);
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+  expect(facingLabel.textContent).toBe("Rear");
+  expect(states.at(-1)).toEqual(stopped);
+
+  await click(toggleButton);
+  const startsBeforeDispose = starts.length;
+  controls.dispose();
+  expect(toggleButton.hidden).toBe(true);
+  expect(indicator.hidden).toBe(true);
+  expect(starts.length).toBe(startsBeforeDispose);
+  await click(toggleButton);
+  expect(starts.length).toBe(startsBeforeDispose);
+});
+
+test("start errors reset the UI and dispose removes the native listener", async () => {
+  const { controls, toggleButton, indicator, errors, setStart, listenerRemoved } = setup({
+    start: async () => {
+      throw new Error("camera busy");
+    },
+  });
+  await tick();
+  await controls.syncAvailability();
+  await click(toggleButton);
+  expect(errors.length).toBe(1);
+  expect(indicator.hidden).toBe(true);
+  expect(toggleButton.getAttribute("aria-pressed")).toBe("false");
+
+  setStart(async (request) => ({ active: true, facing: request.facing }));
+  await click(toggleButton);
+  expect(indicator.hidden).toBe(false);
+
+  controls.dispose();
+  await tick();
+  expect(listenerRemoved()).toBe(true);
+});

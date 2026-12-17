@@ -70,6 +70,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SecureCredentialPlugin.class);
         registerPlugin(AssistantScreenPlugin.class);
         registerPlugin(CallAudioPlugin.class);
+        registerPlugin(LiveCameraPlugin.class);
         registerPlugin(NativeOpenAiMediaPlugin.class);
         // BridgeActivity.load() dispatches getIntent() through onNewIntent() during super.onCreate().
         creatingFromSavedState = savedInstanceState != null;
@@ -301,6 +302,7 @@ public class MainActivity extends BridgeActivity {
             deferredBackground = true;
         } else {
             deferredBackground = false;
+            LiveCameraPlugin.stopFromSystem("screen_locked");
             SecureCredentialPlugin.foregroundChanged(false);
         }
         super.onPause();
@@ -308,6 +310,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onStop() {
+        LiveCameraPlugin.stopFromSystem("backgrounded");
         phoneActions.stopped();
         assistantLaunch.clear();
         if (deferredBackground) {
@@ -319,6 +322,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        LiveCameraPlugin.stopFromSystem("destroyed");
         if (assistantTicket != null) AssistantScreenPlugin.clearCapture(assistantTicket);
         cancelSystemSplashExit();
         if (launchFadeCover != null) {

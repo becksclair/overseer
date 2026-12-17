@@ -1,0 +1,256 @@
+package com.heliasar.overseer;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+public class CameraPoseMathTest {
+    private static final double EPS = 1e-4;
+
+    /** Builds a row-major rotation matrix from device axes expressed in ENU each as [E, N, U]. */
+    private static float[] matrix(double[] xDev, double[] yDev, double[] zDev) {
+        return new float[] {
+            (float) xDev[0], (float) yDev[0], (float) zDev[0],
+            (float) xDev[1], (float) yDev[1], (float) zDev[1],
+            (float) xDev[2], (float) yDev[2], (float) zDev[2],
+        };
+    }
+
+    private static double[] unit(double e, double n, double u) {
+        double norm = Math.sqrt(e * e + n * n + u * u);
+        return new double[] {e / norm, n / norm, u / norm};
+    }
+
+    private static double[] cross(double[] a, double[] b) {
+        return new double[] {
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        };
+    }
+
+    /** Right-handed device frame with +Y_dev up and +Z_dev along the given ENU direction. */
+    private static float[] uprightWithZ(double[] zDev) {
+        double[] yDev = {0.0, 0.0, 1.0};
+        double[] xDev = cross(yDev, zDev);
+        return matrix(xDev, yDev, zDev);
+    }
+
+    private static double deg(double value) {
+        return Math.toDegrees(value);
+    }
+
+    @Test
+    public void portraitRearCameraFacingNorth() {
+        float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 0, 1}, new double[] {0, -1, 0});
+        CameraPoseMath.Orientation o = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
+        assertEquals(0.0, o.headingDeg(), EPS);
+        assertEquals(0.0, o.pitchDeg(), EPS);
+        assertEquals(0.0, o.rollDeg(), EPS);
+    }
+
+    @Test
+    public void portraitFrontCameraFacesOppositeDirection() {
+        float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 0, 1}, new double[] {0, -1, 0});
+        CameraPoseMath.Orientation o = CameraPoseMath.fromRotationMatrix(r, 0, "user");
+        assertEquals(180.0, o.headingDeg(), EPS);
+        assertEquals(0.0, o.pitchDeg(), EPS);
+        assertEquals(0.0, o.rollDeg(), EPS);
+    }
+
+    @Test
+    public void rearCameraFacingEastHasHeading90() {
+        // Rear optical axis -Z_dev = East => Z_dev = West.
+        float[] r = uprightWithZ(new double[] {-1, 0, 0});
+        CameraPoseMath.Orientation o = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
+        assertEquals(90.0, o.headingDeg(), EPS);
+        assertEquals(0.0, o.pitchDeg(), EPS);
+        assertEquals(0.0, o.rollDeg(), EPS);
+    }
+
+    @Test
+    public void frontCameraOnDeskStandPitchedUp25HeadingSouth() {
+        double lean = Math.toRadians(25.0);
+        // Phone upright facing South (+Z_dev toward user).
+        double[] xDev = {1, 0, 0};
+        double[] yDev = {0, Math.sin(lean), Math.cos(lean)};
+        double[] zDev = {0, -Math.cos(lean), Math.sin(lean)};
+        float[] r = matrix(xDev, yDev, zDev);
+
+        CameraPoseMath.Orientation front = CameraPoseMath.fromRotationMatrix(r, 0, "user");
+        assertEquals(180.0, front.headingDeg(), EPS);
+        assertEquals(25.0, front.pitchDeg(), EPS);
+        assertEquals(0.0, front.rollDeg(), EPS);
+
+        CameraPoseMath.Orientation rear = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
+        assertEquals(0.0, rear.headingDeg(), EPS);
+        assertEquals(-25.0, rear.pitchDeg(), EPS);
+        assertEquals(0.0, rear.rollDeg(), EPS);
+    }
+
+    @Test
+    public void clockwiseTiltGivesPositiveRollForBothLenses() {
+        double tilt = Math.toRadians(20.0);
+        // Upright portrait facing South (rear faces North). Top of phone tilts toward +X_dev (East).
+        double[] xDev = {Math.cos(tilt), 0, -Math.sin(tilt)};
+        double[] yDev = {Math.sin(tilt), 0, Math.cos(tilt)};
+        double[] zDev = {0, -1, 0};
+        float[] r = matrix(xDev, yDev, zDev);
+
+        CameraPoseMath.Orientation rear = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
+        assertEquals(20.0, rear.rollDeg(), EPS);
+
+        CameraPoseMath.Orientation front = CameraPoseMath.fromRotationMatrix(r, 0, "user");
+        assertEquals(20.0, front.rollDeg(), EPS);
+    }
+
+    @Test
+    public void displayRotationRotatesImageAxesRelativeToGravity() {
+        float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 0, 1}, new double[] {0, -1, 0});
+        int[] rotations = {0, 90, 180, 270};
+        double[] expectedRolls = {0.0, -90.0, -180.0, 90.0};
+        for (int i = 0; i < rotations.length; i++) {
+            CameraPoseMath.Orientation rear =
+                CameraPoseMath.fromRotationMatrix(r, rotations[i], "environment");
+            assertEquals(0.0, rear.headingDeg(), EPS);
+            assertEquals(0.0, rear.pitchDeg(), EPS);
+            assertEquals(expectedRolls[i], rear.rollDeg(), EPS);
+        }
+    }
+
+    @Test
+    public void displayRotationNormalizesToQuadrants() {
+        float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 0, 1}, new double[] {0, -1, 0});
+        assertEquals(0.0, CameraPoseMath.fromRotationMatrix(r, 45, "environment").rollDeg(), EPS);
+        assertEquals(0.0, CameraPoseMath.fromRotationMatrix(r, 100, "environment").rollDeg(), EPS);
+        assertEquals(0.0, CameraPoseMath.fromRotationMatrix(r, -45, "environment").rollDeg(), EPS);
+        // Multiples of 90 wrap into the nearest valid quadrant: -270 -> 90, 540 -> 180, 630 -> 270.
+        assertEquals(-90.0, CameraPoseMath.fromRotationMatrix(r, -270, "environment").rollDeg(), EPS);
+        assertEquals(-180.0, CameraPoseMath.fromRotationMatrix(r, 540, "environment").rollDeg(), EPS);
+        assertEquals(90.0, CameraPoseMath.fromRotationMatrix(r, 630, "environment").rollDeg(), EPS);
+    }
+
+    @Test
+    public void flatOnTableUsesHeadingFallbackAndZeroRoll() {
+        // Screen up, top of phone pointing North: X_dev=East, Y_dev=North, Z_dev=Up.
+        float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 1, 0}, new double[] {0, 0, 1});
+
+        CameraPoseMath.Orientation front = CameraPoseMath.fromRotationMatrix(r, 0, "user");
+        assertEquals(90.0, front.pitchDeg(), EPS);
+        assertEquals(180.0, front.headingDeg(), EPS);
+        assertEquals(0.0, front.rollDeg(), EPS);
+
+        CameraPoseMath.Orientation rear = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
+        assertEquals(-90.0, rear.pitchDeg(), EPS);
+        assertEquals(0.0, rear.headingDeg(), EPS);
+        assertEquals(0.0, rear.rollDeg(), EPS);
+    }
+
+    @Test
+    public void rejectsMissingOrInvalidRotationMatrix() {
+        assertThrows(IllegalArgumentException.class,
+            () -> CameraPoseMath.fromRotationMatrix(null, 0, "user"));
+        assertThrows(IllegalArgumentException.class,
+            () -> CameraPoseMath.fromRotationMatrix(new float[8], 0, "user"));
+        float[] nonFinite = new float[9];
+        nonFinite[0] = Float.NaN;
+        assertThrows(IllegalArgumentException.class,
+            () -> CameraPoseMath.fromRotationMatrix(nonFinite, 0, "user"));
+    }
+
+    @Test
+    public void angularVelocityIsMagnitudeInDegreesPerSecond() {
+        assertEquals(0.0, CameraPoseMath.angularVelocityDegPerSec(0, 0, 0), 0.0);
+        assertEquals(90.0, CameraPoseMath.angularVelocityDegPerSec(0, 0, Math.toRadians(90.0)), EPS);
+        assertEquals(deg(5.0), CameraPoseMath.angularVelocityDegPerSec(3.0, 4.0, 0.0), EPS);
+        assertEquals(0.0, CameraPoseMath.angularVelocityDegPerSec(Double.NaN, 0, 0), 0.0);
+        assertEquals(0.0, CameraPoseMath.angularVelocityDegPerSec(0, Double.POSITIVE_INFINITY, 0), 0.0);
+    }
+
+    @Test
+    public void normalizeHeadingWrapsIntoHalfOpenRange() {
+        assertEquals(0.0, CameraPoseMath.normalizeHeadingDeg(0.0), 0.0);
+        assertEquals(0.0, CameraPoseMath.normalizeHeadingDeg(360.0), 0.0);
+        assertEquals(0.0, CameraPoseMath.normalizeHeadingDeg(-360.0), 0.0);
+        assertEquals(270.0, CameraPoseMath.normalizeHeadingDeg(-90.0), 0.0);
+        assertEquals(10.0, CameraPoseMath.normalizeHeadingDeg(370.0), 0.0);
+        assertEquals(350.0, CameraPoseMath.normalizeHeadingDeg(-10.0), 0.0);
+        assertTrue(Double.isNaN(CameraPoseMath.normalizeHeadingDeg(Double.NaN)));
+        assertTrue(Double.isNaN(CameraPoseMath.normalizeHeadingDeg(Double.POSITIVE_INFINITY)));
+    }
+
+    @Test
+    public void serializesPoseJsonWithRoundingAndOmittedNulls() throws Exception {
+        CameraPoseMath.LocationFix location = new CameraPoseMath.LocationFix(
+            41.456789, -2.345678, 12.5, 650.0, 5.126, "gps", 1200L);
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "user", 359.996, 12.345, -3.456, 45.678, location);
+
+        JSONObject json = CameraPoseMath.toPoseJson(snapshot);
+        assertEquals("user", json.getString("facing"));
+        assertEquals(0.0, json.getDouble("headingDeg"), 0.0);
+        assertEquals(12.35, json.getDouble("pitchDeg"), 0.0);
+        assertEquals(-3.46, json.getDouble("rollDeg"), 0.0);
+        assertEquals(45.68, json.getDouble("angularVelDegPerSec"), 0.0);
+
+        JSONObject loc = json.getJSONObject("location");
+        assertEquals(41.456789, loc.getDouble("latitude"), 1e-9);
+        assertEquals(-2.345678, loc.getDouble("longitude"), 1e-9);
+        assertEquals(12.5, loc.getDouble("accuracyM"), 0.0);
+        assertEquals(650.0, loc.getDouble("altitudeM"), 0.0);
+        assertEquals(5.13, loc.getDouble("headingAccuracyDeg"), 0.0);
+        assertEquals("gps", loc.getString("source"));
+        assertEquals(1200L, loc.getLong("ageMs"));
+
+        // All-optional fields null/omitted.
+        CameraPoseMath.FramePoseSnapshot sparse = new CameraPoseMath.FramePoseSnapshot(
+            null, null, Double.NaN, 0.0, Double.POSITIVE_INFINITY,
+            new CameraPoseMath.LocationFix(10.0, 20.0, null, null, null, "vps", null));
+        JSONObject sparseJson = CameraPoseMath.toPoseJson(sparse);
+        assertFalse(sparseJson.has("facing"));
+        assertFalse(sparseJson.has("headingDeg"));
+        assertFalse(sparseJson.has("pitchDeg"));
+        assertEquals(0.0, sparseJson.getDouble("rollDeg"), 0.0);
+        assertFalse(sparseJson.has("angularVelDegPerSec"));
+        JSONObject sparseLoc = sparseJson.getJSONObject("location");
+        assertFalse(sparseLoc.has("accuracyM"));
+        assertFalse(sparseLoc.has("altitudeM"));
+        assertFalse(sparseLoc.has("headingAccuracyDeg"));
+        assertFalse(sparseLoc.has("ageMs"));
+        assertEquals("vps", sparseLoc.getString("source"));
+    }
+
+    @Test
+    public void omitsInvalidFacingAndLocationSource() {
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "front", null, null, null, null,
+            new CameraPoseMath.LocationFix(10.0, 20.0, null, null, null, "unknown", null));
+        JSONObject json = CameraPoseMath.toPoseJson(snapshot);
+        assertFalse(json.has("facing"));
+        assertFalse(json.has("location"));
+        assertEquals(0, CameraPoseMath.toPoseJson(null).length());
+    }
+
+    @Test
+    public void poseTrackJsonLineMatchesExpectedShapeAndIsSingleLine() throws Exception {
+        CameraPoseMath.FramePoseSnapshot snapshot = new CameraPoseMath.FramePoseSnapshot(
+            "environment", 123.456, -5.678, 1.234, 2.5, null);
+        String line = CameraPoseMath.toPoseTrackJsonLine(1500L, snapshot);
+        assertFalse(line.contains("\n"));
+        assertFalse(line.contains("\r"));
+
+        JSONObject parsed = new JSONObject(line);
+        assertEquals(1500L, parsed.getLong("atMs"));
+        JSONObject pose = parsed.getJSONObject("pose");
+        assertEquals("environment", pose.getString("facing"));
+        assertEquals(123.46, pose.getDouble("headingDeg"), 0.0);
+        assertEquals(-5.68, pose.getDouble("pitchDeg"), 0.0);
+        assertEquals(1.23, pose.getDouble("rollDeg"), 0.0);
+        assertEquals(2.5, pose.getDouble("angularVelDegPerSec"), 0.0);
+        assertFalse(pose.has("location"));
+    }
+}

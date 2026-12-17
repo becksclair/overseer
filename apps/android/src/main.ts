@@ -102,6 +102,7 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
+import { createLiveCameraControls } from "./live-camera.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
@@ -500,6 +501,39 @@ const callAudio = createCallAudioControls({
   },
   ended: () => void stopVoice(false, true).catch(showError),
   error: showError,
+});
+const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
+const liveCameraBar = $("#live-camera-bar");
+try {
+  cameraTraceEnabled.checked = localStorage.getItem("overseer:cameraTraceDev") === "1";
+} catch {}
+cameraTraceEnabled.addEventListener("change", () => {
+  try {
+    localStorage.setItem("overseer:cameraTraceDev", cameraTraceEnabled.checked ? "1" : "0");
+  } catch {}
+});
+const liveCamera = createLiveCameraControls({
+  toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
+  indicator: $("#live-camera-indicator"),
+  facingLabel: $("#live-camera-facing"),
+  flipButton: $<HTMLButtonElement>("#live-camera-flip"),
+  stopButton: $<HTMLButtonElement>("#live-camera-stop"),
+  defaultFacing: isIPad ? "user" : "environment",
+  recordTraceEnabled: () => cameraTraceEnabled.checked,
+  activeSession: () =>
+    thread.ready && thread.identity
+      ? { sessionId: thread.identity.sessionId, connectionEpoch: thread.identity.connectionEpoch }
+      : undefined,
+  canCapture: () =>
+    voiceCall.phase === "active" &&
+    !suspended &&
+    liveSpeaking?.activity !== "standby" &&
+    thread.ready &&
+    thread.identity !== undefined,
+  onStateChange: (next) => {
+    liveCameraBar.hidden = !next.active;
+  },
+  onError: showError,
 });
 const renderedLateOutcomeDeliveries = new Set<string>();
 const spokenLateOutcomeDeliveries = new Set<string>();
@@ -1787,6 +1821,8 @@ async function startOpenAiMedia(
   const speaking = new LiveSpeakingState((next) => {
     if (!isCurrent() || liveSpeaking !== speaking) return;
     interruptButton.disabled = next === "standby";
+    if (next === "standby") void liveCamera.onStandby();
+    else void liveCamera.syncAvailability();
     setActivity(next);
   });
   liveSpeaking = speaking;
@@ -2421,6 +2457,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         }
         voiceCall.assertCurrent(generation);
         callAudio.showControls(options?.assistant === true);
+        void liveCamera.syncAvailability();
         interruptButton.disabled =
           current.provider === "openai" &&
           (!openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby");
@@ -2452,9 +2489,11 @@ async function releaseVoice(
   playAfterCall = false,
 ) {
   screenShare.clear();
+  void liveCamera.onForegroundLost();
   spokenFarewell?.close();
   spokenFarewell = undefined;
   callAudio.hideControls();
+  void liveCamera.onCallEnded();
   pendingOutcomeSpeech.clear();
   const repair = mediaRecovery;
   clearTimeout(repair?.retry);
@@ -3416,6 +3455,7 @@ void Native.addListener("controlStatus", (event) => {
     actionApprovalCard.show(null);
     draftCard.show(null);
     screenShare.clear();
+    void liveCamera.onForegroundLost();
     void thread
       .connect(
         {
@@ -3447,6 +3487,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   screenShare.clear();
+  void liveCamera.onForegroundLost();
   actionApprovalCard.show(null);
   draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
@@ -3470,6 +3511,7 @@ void Native.addListener("controlStatus", (event) => {
     void stopVoice().then(reconnectThread).catch(showError);
   }
   updateComposer();
+  if (!openAiMedia?.sessionStarted) void liveCamera.onDisconnected();
   setSessionConnection(
     openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Disconnected",
   );
@@ -3478,6 +3520,7 @@ void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
   draftCard.show(null);
   screenShare.clear();
+  void liveCamera.onForegroundLost();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;

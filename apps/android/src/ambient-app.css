@@ -451,6 +451,44 @@ h2 {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+#call-audio #live-camera-toggle[aria-pressed="true"] {
+  background: var(--t3-accent-soft, rgba(214, 71, 134, 0.22));
+  border-color: var(--t3-accent, #d64786);
+  color: var(--t3-accent, #d64786);
+}
+.live-camera-bar:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  margin-top: 0.45rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  background: var(--t3-surface-elevated, rgba(255, 255, 255, 0.08));
+  border: 1px solid var(--t3-border, rgba(214, 71, 134, 0.35));
+  color: var(--t3-fg, inherit);
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+.live-camera-bar__dot {
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-radius: 50%;
+  background: var(--t3-accent, #e13b72);
+  flex: none;
+}
+.live-camera-bar__facing {
+  opacity: 0.8;
+}
+.live-camera-bar__action {
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  line-height: 1.2;
+}
+.live-camera-bar__stop {
+  color: var(--t3-danger, #d9385a);
+}
 #mute-microphone[aria-pressed="false"] .mic-slash {
   display: none;
 }
