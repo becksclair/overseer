@@ -7,8 +7,6 @@ final class OverseerViewController: CAPBridgeViewController {
   private let media = VoicePeer()
   private let device = DevicePlugin()
 
-  override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
-
   override func capacitorDidLoad() {
     // Capacitor installs its handler on all frames. Chat artifacts run in child frames.
     if let webView {

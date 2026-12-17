@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { VoiceOrb, getVoiceOrbNoiseTexturePixels } from "./voice-orb.ts";
+import { VoiceOrb, computeCoronaTopFade, getVoiceOrbNoiseTexturePixels } from "./voice-orb.ts";
 import {
+  CORONA_BLIT_FRAGMENT_SHADER,
   CORONA_FRAGMENT_SHADER,
   ORB_CORE_FRAGMENT_SHADER,
   VOICE_ORB_NOISE_SIZE,
@@ -1015,6 +1016,7 @@ describe("VoiceOrb", () => {
     }
     // Unbounded time and cumulative audio uniforms must remain highp under mediump shaders.
     expect(CORONA_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+vec4\s+u_coronaParams\b/);
+    expect(CORONA_BLIT_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+vec2\s+u_topFade\b/);
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+float\s+u_time\b/);
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+vec4\s+u_cumulativeAudio\b/);
   });
@@ -1148,5 +1150,47 @@ describe("VoiceOrb", () => {
       )!
       .values.slice(1) as number[];
     expect(mainColor[0]!).toBeCloseTo(1, 2);
+  });
+
+  test("feathers the corona before it reaches the viewport top edge without clipping the orb core", () => {
+    // Unmounted / zero-height canvas disables the fade.
+    expect(computeCoronaTopFade(0, 0, 0.71)).toEqual([2, 2.1]);
+
+    // Plenty of headroom below the top edge leaves every corona pixel untouched.
+    const [headroomStart, headroomEnd] = computeCoronaTopFade(100, 440, 0.71);
+    expect(headroomStart).toBeGreaterThan(1);
+    expect(headroomEnd).toBeGreaterThan(headroomStart);
+
+    // Canvas extending past y=0 fades smoothly to zero before y=0 and stays above the orb rim.
+    const [clipStart, clipEnd] = computeCoronaTopFade(-37, 434, 0.71);
+    const viewportTopV = 1 - 37 / 434;
+    expect(clipEnd).toBeLessThan(viewportTopV);
+    expect(clipStart).toBeGreaterThanOrEqual(0.71);
+    expect(clipStart).toBeLessThan(clipEnd);
+
+    // Even when pushed far above y=0, fadeStart stays strictly below fadeEnd for GLSL smoothstep.
+    const [extremeStart, extremeEnd] = computeCoronaTopFade(-160, 434, 0.71);
+    expect(extremeStart).toBeLessThan(extremeEnd);
+
+    // Live WebGL render forwards the canvas viewport rect to u_topFade.
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    const glCanvas = harness.createdCanvases[1]! as FakeCanvas & {
+      getBoundingClientRect?: () => { top: number; height: number };
+    };
+    glCanvas.getBoundingClientRect = () => ({ top: -40, height: 440 });
+
+    orb.setState({ phase: "active", activity: "speaking", previewTimeMs: 750 });
+
+    const topFadeCall = webgl.calls.findLast(
+      ({ name, values }) =>
+        name === "uniform2f" && (values[0] as { name?: string })?.name === "u_topFade",
+    );
+    expect(topFadeCall).toBeDefined();
+    const fadeStart = topFadeCall!.values[1] as number;
+    const fadeEnd = topFadeCall!.values[2] as number;
+    expect(fadeStart).toBeLessThan(fadeEnd);
+    expect(fadeEnd).toBeLessThan(1 - 40 / 440);
   });
 });

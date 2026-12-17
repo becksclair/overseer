@@ -6,7 +6,6 @@
 
 :root {
   --titlebar-height: calc(3.4rem + env(safe-area-inset-top));
-  --titlebar-sky-height: calc(var(--titlebar-height) * 1.85);
 
   color: var(--t3-foreground);
   background: var(--t3-screen);
@@ -59,25 +58,10 @@ main:has(.voice-stage:not([hidden])) {
   padding: env(safe-area-inset-top)
     max(0.8rem, env(safe-area-inset-right), calc((100% - 42rem) / 2)) 0
     max(0.8rem, env(safe-area-inset-left), calc((100% - 42rem) / 2));
-  background:
-    linear-gradient(#291830 65%, transparent) top / 100% env(safe-area-inset-top) no-repeat,
-    var(--glass-canvas),
-    var(--t3-screen);
-  background-attachment: fixed;
   display: flex;
   align-items: center;
   justify-content: space-between;
   min-height: var(--titlebar-height);
-}
-/* Fullscreen dialogs also extend behind Android's light status icons. */
-.operator-picker-dialog::before,
-.chat-viewer::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: env(safe-area-inset-top);
-  background: var(--overseer-titlebar-sky) left top / 100% var(--titlebar-sky-height) no-repeat;
-  pointer-events: none;
 }
 .page-header > div:first-child {
   min-width: 0;
@@ -184,7 +168,6 @@ h2 {
   height: 100%;
   min-height: min-content;
   padding: 0.75rem 0.75rem clamp(1rem, 5dvh, 3rem);
-  overflow: clip;
 }
 /* Short landscape WebViews have space beside the orb instead of below it. */
 @media (min-width: 32rem) and (max-height: 30rem) {
@@ -209,7 +192,7 @@ h2 {
 .voice-stage::before,
 .voice-stage::after {
   content: "";
-  position: absolute;
+  position: fixed;
   left: 50%;
   z-index: -1;
   border-radius: 50%;

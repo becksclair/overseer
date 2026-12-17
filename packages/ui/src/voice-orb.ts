@@ -91,6 +91,8 @@ const ACTIVE_MIN_FRAME_MS = 11.6;
 const IDLE_MIN_FRAME_MS = 31; // Standby slow-breathing animation runs at a silky 30 FPS.
 const IDLE_SLEEP_MS = 28; // Sleep past intermediate 60/90/120Hz vsyncs so rAF lands on the 33.3ms slot.
 const ORB_CANVAS_BLEED = 1.75;
+const CORONA_TOP_EDGE_MARGIN = 0.008;
+const CORONA_TOP_EDGE_FEATHER = 0.16;
 const ORB_BORDER_COLOR = "rgba(219, 39, 119, 0.08)";
 const ORB_SHADOW_COLOR = "rgba(219, 39, 119, 0.1)";
 
@@ -262,6 +264,18 @@ export function getVoiceOrbNoiseTexturePixels(): Uint8Array<ArrayBuffer> {
   return pixels;
 }
 
+export function computeCoronaTopFade(
+  rectTop: number,
+  rectHeight: number,
+  orbTopV: number,
+): [number, number] {
+  if (!(rectHeight > 0) || !Number.isFinite(rectTop)) return [2, 2.1];
+  const viewportTopV = 1 + rectTop / rectHeight;
+  const fadeEnd = viewportTopV - CORONA_TOP_EDGE_MARGIN;
+  const fadeStart = Math.min(fadeEnd - 0.004, Math.max(orbTopV, fadeEnd - CORONA_TOP_EDGE_FEATHER));
+  return [fadeStart, fadeEnd];
+}
+
 export function isPointInsideOrb(
   target: Pick<Element, "getBoundingClientRect">,
   point: Pick<MouseEvent, "clientX" | "clientY">,
@@ -328,6 +342,7 @@ interface BlitUniforms {
   discTransform: WebGLUniformLocation | null;
   coronaTex: WebGLUniformLocation | null;
   coronaOpacity: WebGLUniformLocation | null;
+  topFade: WebGLUniformLocation | null;
 }
 
 interface OrbUniforms {
@@ -729,10 +744,20 @@ export class VoiceOrb {
       gl.viewport(0, 0, width, height);
       gl.clear(gl.COLOR_BUFFER_BIT);
 
+      const orbTopV = 0.5 + driftY + radiusNorm + softRimWidth;
+      const rect =
+        typeof this.canvas.getBoundingClientRect === "function"
+          ? this.canvas.getBoundingClientRect()
+          : null;
+      const [topFadeStart, topFadeEnd] = rect
+        ? computeCoronaTopFade(rect.top, rect.height, orbTopV)
+        : ([2, 2.1] as const);
+
       gl.useProgram(pipe.blitProgram);
       gl.bindTexture(gl.TEXTURE_2D, pipe.coronaTexture);
       gl.uniform4f(pipe.blitUniforms.discTransform, driftX, driftY, outerLimit, invAspect);
       gl.uniform1f(pipe.blitUniforms.coronaOpacity, coronaOpacity);
+      gl.uniform2f(pipe.blitUniforms.topFade, topFadeStart, topFadeEnd);
       gl.drawArrays(gl.TRIANGLES, 0, CORONA_VERTEX_COUNT);
     }
 
@@ -1008,6 +1033,7 @@ export class VoiceOrb {
       discTransform: gl.getUniformLocation(blitProgram, "u_discTransform"),
       coronaTex: gl.getUniformLocation(blitProgram, "u_coronaTex"),
       coronaOpacity: gl.getUniformLocation(blitProgram, "u_coronaOpacity"),
+      topFade: gl.getUniformLocation(blitProgram, "u_topFade"),
     };
     gl.useProgram(blitProgram);
     gl.uniform1i(blitUniforms.coronaTex, 0);

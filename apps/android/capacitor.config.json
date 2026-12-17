@@ -5,7 +5,7 @@
   "loggingBehavior": "none",
   "cordova": {
     "preferences": {
-      "StatusBarBackgroundColor": "#2f1d50"
+      "StatusBarBackgroundColor": "#f6f6f8"
     }
   }
 }

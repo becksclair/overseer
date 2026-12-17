@@ -45,9 +45,11 @@ precision mediump float;
 varying highp vec2 v_uv;
 uniform sampler2D u_coronaTex;
 uniform float u_coronaOpacity;
+uniform highp vec2 u_topFade; // x = fadeStart, y = fadeEnd in v_uv.y (1.0 = canvas top)
 
 void main() {
-  gl_FragColor = texture2D(u_coronaTex, v_uv) * u_coronaOpacity;
+  float topGuard = 1.0 - smoothstep(u_topFade.x, u_topFade.y, v_uv.y);
+  gl_FragColor = texture2D(u_coronaTex, v_uv) * (u_coronaOpacity * topGuard);
 }
 `;
 
