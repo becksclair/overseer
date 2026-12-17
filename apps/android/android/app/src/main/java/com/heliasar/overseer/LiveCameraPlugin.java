@@ -208,10 +208,14 @@ public final class LiveCameraPlugin extends Plugin {
             recordTrace,
             new LiveCameraSession.Callbacks() {
                 @Override public void onStoppedByServer(String reason) {
-                    main.post(() -> stopInternal(reason, false, null));
+                    main.post(() -> {
+                        if (activeSession == null || !cameraId.equals(activeSession.cameraId())) return;
+                        stopInternal(reason, false, null);
+                    });
                 }
                 @Override public void onError(String message) {
                     main.post(() -> {
+                        if (activeSession == null || !cameraId.equals(activeSession.cameraId())) return;
                         PluginCall pending = pendingReadyStart;
                         pendingReadyStart = null;
                         if (pending != null) {

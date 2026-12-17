@@ -102,6 +102,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var pendingUpload: PendingUpload?
   private var uploaderRunning = false
   private var consecutiveUploadRejections = 0
+  private var terminalCallbackSent = false
 
   // CoreMotion + CoreLocation state protected by `sensorLock`.
   private let sensorLock = NSLock()
@@ -685,7 +686,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
 
     stateLock.lock()
-    if closed || generation != bindGeneration {
+    if closed || terminalCallbackSent || generation != bindGeneration {
       stateLock.unlock()
       return
     }
@@ -759,7 +760,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
 
     stateLock.lock()
-    if closed || generation != bindGeneration {
+    if closed || terminalCallbackSent || generation != bindGeneration {
       stateLock.unlock()
       return
     }
@@ -789,7 +790,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private func dequeueNextUpload() -> PendingUpload? {
     stateLock.lock()
     defer { stateLock.unlock() }
-    if closed {
+    if closed || terminalCallbackSent {
       pendingUpload = nil
       uploaderRunning = false
       return nil
@@ -806,7 +807,14 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     Task.detached(priority: .userInitiated) { [weak self] in
       guard let self else { return }
       while let next = self.dequeueNextUpload() {
-        await self.uploadFrame(next)
+        let shouldContinue = await self.uploadFrame(next)
+        if !shouldContinue {
+          self.stateLock.lock()
+          self.pendingUpload = nil
+          self.uploaderRunning = false
+          self.stateLock.unlock()
+          break
+        }
       }
     }
   }
@@ -925,8 +933,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     )
   }
 
-  private func uploadFrame(_ item: PendingUpload) async {
-    guard !isClosed() else { return }
+  private func uploadFrame(_ item: PendingUpload) async -> Bool {
+    guard !isClosed() else { return false }
     do {
       let encodedSession = try DeviceAPI.component(sessionId)
       var request = try device.request("/v1/sessions/\(encodedSession)/camera")
@@ -947,30 +955,45 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       request.httpBody = body
 
       let (_, response) = try await DeviceAPI.session.data(for: request)
-      if let http = response as? HTTPURLResponse {
-        if (200..<300).contains(http.statusCode) {
-          stateLock.lock()
-          consecutiveUploadRejections = 0
-          stateLock.unlock()
-        } else if [401, 403, 404, 409].contains(http.statusCode) {
-          DispatchQueue.main.async { [weak self] in
-            self?.callbacks.onStoppedByServer("server_stopped")
-          }
-        } else {
-          stateLock.lock()
-          consecutiveUploadRejections += 1
-          let rejections = consecutiveUploadRejections
-          stateLock.unlock()
-          if rejections >= Self.maxConsecutiveUploadRejections {
-            let statusCode = http.statusCode
-            DispatchQueue.main.async { [weak self] in
-              self?.callbacks.onError("Camera upload rejected (HTTP \(statusCode))")
-            }
-          }
-        }
+      guard let http = response as? HTTPURLResponse else { return true }
+
+      stateLock.lock()
+      if closed || terminalCallbackSent {
+        stateLock.unlock()
+        return false
       }
+      if (200..<300).contains(http.statusCode) {
+        consecutiveUploadRejections = 0
+        stateLock.unlock()
+        return true
+      }
+      if [401, 403, 404, 409].contains(http.statusCode) {
+        terminalCallbackSent = true
+        pendingUpload = nil
+        stateLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+          self?.callbacks.onStoppedByServer("server_stopped")
+        }
+        return false
+      }
+      consecutiveUploadRejections += 1
+      let reachedLimit = consecutiveUploadRejections >= Self.maxConsecutiveUploadRejections
+      if reachedLimit {
+        terminalCallbackSent = true
+        pendingUpload = nil
+      }
+      stateLock.unlock()
+      if reachedLimit {
+        let statusCode = http.statusCode
+        DispatchQueue.main.async { [weak self] in
+          self?.callbacks.onError("Camera upload rejected (HTTP \(statusCode))")
+        }
+        return false
+      }
+      return true
     } catch {
       // Transient tailnet blips drop one frame; next sharp/keepalive frame uploads cleanly.
+      return !isClosed()
     }
   }
 

@@ -37,7 +37,7 @@ async function setup(options: { camera?: boolean; call?: boolean } = {}) {
         closeConnection: (_: string, epoch: number) => void disconnected.push(epoch),
         closeAll() {},
       },
-      canStartCamera: () => options.call !== false,
+      canStartCamera: (_sessionId, owner) => options.call !== false && owner === "desktop",
     }),
   });
   closers.push(() => service.close());
@@ -173,6 +173,7 @@ describe("camera route", () => {
 
   test("accepts enrolled mobile device camera uploads with validated x-camera-pose", async () => {
     const { uploads, stopped } = await setup();
+    const canStartOwners: Array<"desktop" | "android"> = [];
     const service = createControlService({
       port: 0,
       authenticate: (request) =>
@@ -190,7 +191,10 @@ describe("camera route", () => {
         closeConnection() {},
         closeAll() {},
       },
-      canStartCamera: () => true,
+      canStartCamera: (_sessionId, owner) => {
+        canStartOwners.push(owner);
+        return owner === "android";
+      },
     });
     closers.push(() => service.close());
 
@@ -247,6 +251,7 @@ describe("camera route", () => {
       body: frameBody,
     });
     expect(ok.status).toBe(204);
+    expect(canStartOwners).toEqual(["android"]);
     expect(uploads.at(-1)?.pose).toMatchObject({
       facing: "environment",
       headingDeg: 350,
@@ -437,6 +442,81 @@ describe("camera route", () => {
     const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });
     expect(desktopHijack.status).toBe(403);
 
+    // Ending the mobile voice call closes the camera and returns 503 for subsequent starts.
+    const endCall = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "DELETE",
+      headers: {
+        Authorization: "Bearer ipad",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "ipad-sess-1",
+        connectionEpoch: epoch,
+        voiceCallId,
+      }),
+    });
+    expect(endCall.status).toBe(200);
+    expect(camera.isOn("ipad-sess-1")).toBe(false);
+    expect((await uploadFrame(750)).status).toBe(503);
+
+    // Desktop OpenAI voice calls continue to start the camera normally.
+    const desktopSocket = new WebSocket(`ws://127.0.0.1:${runtime.port}/v1/control`, {
+      headers: { Authorization: "Bearer admin", "x-client-id": "desktop-cam-1" },
+    } as never);
+    const desktopReady = Promise.withResolvers<number>();
+    desktopSocket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as {
+        type: string;
+        connectionEpoch?: number;
+        message?: string;
+      };
+      if (message.type === "session" && typeof message.connectionEpoch === "number")
+        desktopReady.resolve(message.connectionEpoch);
+      if (message.type === "error") desktopReady.reject(new Error(message.message ?? String(data)));
+    });
+    await new Promise((resolve) => desktopSocket.addEventListener("open", resolve, { once: true }));
+    desktopSocket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId: "desk-sess-1",
+        provider: "openai",
+        owner: "desktop",
+      }),
+    );
+    const desktopEpoch = await desktopReady.promise;
+    const startDesktopCall = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer admin",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        sessionId: "desk-sess-1",
+        connectionEpoch: desktopEpoch,
+        sdp: "v=0\r\n",
+      }),
+    });
+    expect(startDesktopCall.status).toBe(200);
+    const desktopUpload = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/desk-sess-1/camera`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer admin",
+          "x-client-id": "desktop-cam-1",
+          "x-connection-epoch": String(desktopEpoch),
+          "x-camera-id": "desk-cam-01",
+          "x-frame-at-ms": "250",
+          "x-frame-size": "640x360",
+          "x-luma-size": `${LUMA.width}x${LUMA.height}`,
+        },
+        body: frameBody,
+      },
+    );
+    expect(desktopUpload.status).toBe(204);
+    expect(camera.isOn("desk-sess-1")).toBe(true);
+
+    desktopSocket.close();
     socket.close();
   });
 });
