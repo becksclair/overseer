@@ -59,6 +59,7 @@ describe("Android T3 Chat theme", () => {
     expect(ambientCss).not.toMatch(/\.voice-stage\s*\{[^}]*overflow:\s*clip/s);
     expect(mainActivity).toContain("bars.setAppearanceLightStatusBars(pageReady && light);");
     expect(ipadController).not.toContain("preferredStatusBarStyle");
+    expect(ipadController).toContain("webView.scrollView.topEdgeEffect.isHidden = true");
   });
 
   test("keeps touch controls, composer peek drawer, and compact layout fallbacks", async () => {
