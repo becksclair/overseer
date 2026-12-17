@@ -6,6 +6,7 @@ final class OverseerViewController: CAPBridgeViewController {
   private let audio = CallAudio()
   private let media = VoicePeer()
   private let device = DevicePlugin()
+  private let liveCamera = LiveCameraPlugin()
 
   override func capacitorDidLoad() {
     // Capacitor installs its handler on all frames. Chat artifacts run in child frames.
@@ -21,8 +22,13 @@ final class OverseerViewController: CAPBridgeViewController {
     bridge?.registerPluginInstance(device)
     bridge?.registerPluginInstance(audio)
     bridge?.registerPluginInstance(media)
+    bridge?.registerPluginInstance(liveCamera)
     device.audio = audio
     media.audio = audio
+    liveCamera.audio = audio
+    audio.onCallEnded = { [weak self] in
+      Task { @MainActor in self?.liveCamera.stopFromSystem("call_ended") }
+    }
   }
 
   override func webViewConfiguration(for instanceConfiguration: InstanceConfiguration)
@@ -33,7 +39,12 @@ final class OverseerViewController: CAPBridgeViewController {
     return config
   }
 
+  func resignActive() {
+    liveCamera.stopFromSystem("backgrounded")
+  }
+
   func background() {
+    liveCamera.stopFromSystem("backgrounded")
     device.foreground = false
     device.locality.cancel()
     if audio.id == nil { device.suspend() }

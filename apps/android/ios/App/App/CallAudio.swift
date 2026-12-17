@@ -10,6 +10,7 @@ final class CallAudio: CAPPlugin, CAPBridgedPlugin {
   ])
   private let session = AVAudioSession.sharedInstance()
   private(set) var id: String?
+  var onCallEnded: (() -> Void)?
   private var interrupted = false
   private var speaker = false
 
@@ -53,6 +54,7 @@ final class CallAudio: CAPPlugin, CAPBridgedPlugin {
         guard AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume),
           (try? self.session.setActive(true)) != nil
         else {
+          self.onCallEnded?()
           self.notifyListeners("ended", data: ["id": id])
           return
         }
@@ -99,6 +101,7 @@ final class CallAudio: CAPPlugin, CAPBridgedPlugin {
     DispatchQueue.main.async { [self] in
       if id != nil && call.getString("id") == id {
         id = nil
+        onCallEnded?()
         try? session.setPreferredInput(nil)
         try? session.overrideOutputAudioPort(.none)
         try? session.setActive(false, options: .notifyOthersOnDeactivation)

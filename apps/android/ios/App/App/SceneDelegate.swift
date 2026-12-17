@@ -6,6 +6,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
   private let client = OverseerViewController()
 
+  func sceneWillResignActive(_ scene: UIScene) { client.resignActive() }
   func sceneDidEnterBackground(_ scene: UIScene) { client.background() }
   func sceneWillEnterForeground(_ scene: UIScene) { client.foreground() }
 

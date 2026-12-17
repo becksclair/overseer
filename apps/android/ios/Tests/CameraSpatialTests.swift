@@ -1,0 +1,256 @@
+import Foundation
+
+private var failures = 0
+private var passed = 0
+
+private func check(_ condition: Bool, _ message: String, file: StaticString = #file, line: UInt = #line) {
+  if condition {
+    passed += 1
+  } else {
+    failures += 1
+    fputs("FAIL \(file):\(line): \(message)\n", stderr)
+  }
+}
+
+private func checkClose(
+  _ actual: Double?,
+  _ expected: Double,
+  eps: Double = 1e-4,
+  _ label: String,
+  file: StaticString = #file,
+  line: UInt = #line
+) {
+  guard let actual else {
+    check(false, "\(label): expected \(expected), got nil", file: file, line: line)
+    return
+  }
+  check(
+    abs(actual - expected) <= eps,
+    "\(label): expected \(expected) (±\(eps)), got \(actual)",
+    file: file,
+    line: line
+  )
+}
+
+/// Builds a CoreMotion rotation matrix (device -> reference where +X=North, +Y=West, +Z=Up)
+/// from device axes expressed in ENU `[E, N, U]`.
+private func cmMatrixFromEnu(_ xDev: [Double], _ yDev: [Double], _ zDev: [Double])
+  -> CameraPoseMath.RotationMatrix3x3
+{
+  // In CoreMotion ref: X_ref = North = enu[1], Y_ref = West = -enu[0], Z_ref = Up = enu[2].
+  return CameraPoseMath.RotationMatrix3x3(
+    m11: xDev[1], m12: yDev[1], m13: zDev[1],
+    m21: -xDev[0], m22: -yDev[0], m23: -zDev[0],
+    m31: xDev[2], m32: yDev[2], m33: zDev[2]
+  )
+}
+
+private func testPoseMath() {
+  // 1. Portrait upright, rear facing North, front facing South.
+  let uprightNorth = cmMatrixFromEnu([1, 0, 0], [0, 0, 1], [0, -1, 0])
+  let rear = CameraPoseMath.fromCoreMotionMatrix(
+    uprightNorth, displayRotationDeg: 0, facing: "environment", northReferenced: true
+  )
+  checkClose(rear?.headingDeg, 0.0, "portrait rear heading North")
+  checkClose(rear?.pitchDeg, 0.0, "portrait rear pitch")
+  checkClose(rear?.rollDeg, 0.0, "portrait rear roll")
+
+  let front = CameraPoseMath.fromCoreMotionMatrix(
+    uprightNorth, displayRotationDeg: 0, facing: "user", northReferenced: true
+  )
+  checkClose(front?.headingDeg, 180.0, "portrait front heading South")
+  checkClose(front?.pitchDeg, 0.0, "portrait front pitch")
+  checkClose(front?.rollDeg, 0.0, "portrait front roll")
+
+  // 2. iPad Mini 8 on tilted desk stand (+25 deg upward front camera).
+  let lean = 25.0 * .pi / 180.0
+  let stand = cmMatrixFromEnu(
+    [1, 0, 0],
+    [0, sin(lean), cos(lean)],
+    [0, -cos(lean), sin(lean)]
+  )
+  let standFront = CameraPoseMath.fromCoreMotionMatrix(
+    stand, displayRotationDeg: 0, facing: "user", northReferenced: true
+  )
+  checkClose(standFront?.headingDeg, 180.0, "desk stand front heading")
+  checkClose(standFront?.pitchDeg, 25.0, "desk stand front pitch +25")
+  checkClose(standFront?.rollDeg, 0.0, "desk stand front roll 0")
+
+  let standRear = CameraPoseMath.fromCoreMotionMatrix(
+    stand, displayRotationDeg: 0, facing: "environment", northReferenced: true
+  )
+  checkClose(standRear?.headingDeg, 0.0, "desk stand rear heading")
+  checkClose(standRear?.pitchDeg, -25.0, "desk stand rear pitch -25")
+  checkClose(standRear?.rollDeg, 0.0, "desk stand rear roll 0")
+
+  // 3. Gravity fallback matches matrix pitch/roll for tilted desk stand.
+  let gravFront = CameraPoseMath.fromGravity(
+    gx: 0.0, gy: -cos(lean), gz: -sin(lean), displayRotationDeg: 0, facing: "user"
+  )
+  check(gravFront?.headingDeg == nil, "gravity-only heading is nil")
+  checkClose(gravFront?.pitchDeg, 25.0, "gravity fallback front pitch +25")
+  checkClose(gravFront?.rollDeg, 0.0, "gravity fallback front roll 0")
+
+  // 4. Clockwise tilt (+20 deg): rear reports +20 deg, unmirrored front reports -20 deg
+  //    (matching device-pose.ts camToWorld = Rx(pitch) * Rz(-roll)).
+  let tilt = 20.0 * .pi / 180.0
+  let tilted = cmMatrixFromEnu(
+    [cos(tilt), 0, -sin(tilt)],
+    [sin(tilt), 0, cos(tilt)],
+    [0, -1, 0]
+  )
+  let tiltedRear = CameraPoseMath.fromCoreMotionMatrix(
+    tilted, displayRotationDeg: 0, facing: "environment", northReferenced: true
+  )
+  let tiltedFront = CameraPoseMath.fromCoreMotionMatrix(
+    tilted, displayRotationDeg: 0, facing: "user", northReferenced: true
+  )
+  checkClose(tiltedRear?.rollDeg, 20.0, "CW tilt rear roll +20")
+  checkClose(tiltedFront?.rollDeg, -20.0, "CW tilt front roll -20")
+
+  // 5. Level landscapeRight (90 deg CCW) and landscapeLeft (270 deg CCW) report 0 roll.
+  let rot90 = cmMatrixFromEnu([0, 0, 1], [-1, 0, 0], [0, -1, 0])
+  let landRightFront = CameraPoseMath.fromCoreMotionMatrix(
+    rot90, displayRotationDeg: 90, facing: "user", northReferenced: true
+  )
+  checkClose(landRightFront?.headingDeg, 180.0, "landscapeRight front heading")
+  checkClose(landRightFront?.pitchDeg, 0.0, "landscapeRight front pitch")
+  checkClose(landRightFront?.rollDeg, 0.0, "landscapeRight front roll")
+
+  let rot270 = cmMatrixFromEnu([0, 0, -1], [1, 0, 0], [0, -1, 0])
+  let landLeftRear = CameraPoseMath.fromCoreMotionMatrix(
+    rot270, displayRotationDeg: 270, facing: "environment", northReferenced: true
+  )
+  checkClose(landLeftRear?.headingDeg, 0.0, "landscapeLeft rear heading")
+  checkClose(landLeftRear?.pitchDeg, 0.0, "landscapeLeft rear pitch")
+  checkClose(landLeftRear?.rollDeg, 0.0, "landscapeLeft rear roll")
+
+  // 6. Arbitrary (non-north-referenced) frame omits headingDeg while keeping pitch/roll.
+  let arb = CameraPoseMath.fromCoreMotionMatrix(
+    stand, displayRotationDeg: 0, facing: "user", northReferenced: false
+  )
+  check(arb?.headingDeg == nil, "non-north-referenced omits headingDeg")
+  checkClose(arb?.pitchDeg, 25.0, "non-north-referenced keeps pitchDeg")
+
+  // 7. Wire JSON schema bounds clamping and stale location rejection.
+  let stale = CameraPoseMath.FramePoseSnapshot(
+    facing: "user",
+    headingDeg: 359.996,
+    pitchDeg: 120.0,
+    rollDeg: -220.0,
+    angularVelDegPerSec: 4_500.0,
+    location: CameraPoseMath.LocationFix(
+      latitude: 41.4,
+      longitude: -2.1,
+      accuracyM: 8.0,
+      altitudeM: 50.0,
+      headingAccuracyDeg: 10.0,
+      source: "gps",
+      ageMs: 86_400_001
+    )
+  )
+  let dict = CameraPoseMath.toPoseDictionary(stale)
+  check(dict["facing"] as? String == "user", "facing serialized")
+  checkClose(dict["headingDeg"] as? Double, 0.0, "359.996 wraps to 0.0")
+  checkClose(dict["pitchDeg"] as? Double, 90.0, "pitch clamped to 90")
+  checkClose(dict["rollDeg"] as? Double, -180.0, "roll clamped to -180")
+  checkClose(dict["angularVelDegPerSec"] as? Double, 3_600.0, "angularVel clamped to 3600")
+  check(dict["location"] == nil, "stale >24h location dropped")
+
+  let valid = CameraPoseMath.FramePoseSnapshot(
+    facing: "environment",
+    headingDeg: 90.125,
+    pitchDeg: -4.5,
+    rollDeg: 1.25,
+    angularVelDegPerSec: 12.34,
+    location: CameraPoseMath.LocationFix(
+      latitude: 41.387,
+      longitude: 2.170,
+      accuracyM: 6.5,
+      altitudeM: 22.0,
+      headingAccuracyDeg: 8.0,
+      source: "gps",
+      ageMs: 500
+    )
+  )
+  let line = CameraPoseMath.toPoseTrackJsonLine(atMs: 1250, pose: valid)
+  check(line != nil && !(line!.contains("\n")), "pose track JSONL is single-line")
+}
+
+private func makePlane(width: Int, height: Int, fill: UInt8, stripeX: Int? = nil)
+  -> CameraFrameFilter<String>.LumaPlane
+{
+  var bytes = [UInt8](repeating: fill, count: width * height)
+  if let sx = stripeX {
+    for y in 0..<height {
+      for x in sx..<min(width, sx + 12) {
+        bytes[y * width + x] = 240
+      }
+    }
+  }
+  return CameraFrameFilter<String>.LumaPlane(width: width, height: height, data: Data(bytes))
+}
+
+private func testFrameFilter() {
+  // 1. Luma downsampling with row stride padding.
+  let srcW = 40
+  let srcH = 20
+  let stride = 48
+  var raw = [UInt8](repeating: 0, count: srcH * stride)
+  for y in 0..<srcH {
+    for x in 0..<srcW {
+      raw[y * stride + x] = x < 20 ? 40 : 200
+    }
+  }
+  let down = raw.withUnsafeBufferPointer { buf in
+    CameraFrameFilter<String>.downsampleLuma(
+      yBytes: buf.baseAddress!,
+      length: buf.count,
+      srcWidth: srcW,
+      srcHeight: srcH,
+      bytesPerRow: stride,
+      targetWidth: 20
+    )
+  }
+  check(down?.width == 20 && down?.height == 10, "downsampled dimensions 20x10")
+  check(down?.data[0] == 40 && down?.data[19] == 200, "downsampled halves match 40 and 200")
+
+  // 2. Motion stability gate & change detection.
+  check(CameraFrameFilter<String>.isMotionStable(nil), "nil angularVel is stable")
+  check(CameraFrameFilter<String>.isMotionStable(45.0), "45 deg/s is stable")
+  check(!CameraFrameFilter<String>.isMotionStable(45.1), "45.1 deg/s is rejected")
+
+  let filter = CameraFrameFilter<String>()
+  let p1 = makePlane(width: 40, height: 30, fill: 30, stripeX: 4)
+  let p1Same = makePlane(width: 40, height: 30, fill: 30, stripeX: 4)
+  let p2Changed = makePlane(width: 40, height: 30, fill: 30, stripeX: 24)
+
+  let first = filter.offer(payload: "f0", luma: p1, atMs: 0, angularVelDegPerSec: 2.0)
+  check(first?.payload == "f0", "first stable frame kept")
+
+  let blurred = filter.offer(payload: "blur", luma: p2Changed, atMs: 100, angularVelDegPerSec: 90.0)
+  check(blurred == nil && filter.blurDropCount == 1, "fast motion frame dropped")
+
+  let dup1 = filter.offer(payload: "dup1", luma: p1Same, atMs: 200, angularVelDegPerSec: 1.0)
+  let dup2 = filter.offer(payload: "dup2", luma: p1Same, atMs: 500, angularVelDegPerSec: 1.0)
+  check(dup1 == nil && dup2 == nil, "static duplicates suppressed")
+
+  let ch1 = filter.offer(payload: "ch1", luma: p2Changed, atMs: 600, angularVelDegPerSec: 3.0)
+  check(ch1 == nil, "changed frame buffers in window")
+  let emitted = filter.offer(payload: "ch2", luma: p2Changed, atMs: 900, angularVelDegPerSec: 3.0)
+  check(emitted?.payload == "ch1" && filter.keptCount == 2, "window closes and emits changed frame")
+}
+
+@main
+enum CameraSpatialTestsMain {
+  static func main() {
+    testPoseMath()
+    testFrameFilter()
+
+    if failures > 0 {
+      fputs("CameraSpatialTests: \(passed) passed, \(failures) failed\n", stderr)
+      exit(1)
+    }
+    print("CameraSpatialTests: \(passed) passed, 0 failed")
+  }
+}
