@@ -8,7 +8,7 @@ export const EVAL_DATA =
   process.env.OVERSEER_CAMERA_EVAL_DIR ?? join(homedir(), ".local/share/overseer-camera-eval");
 
 /** The whole project stops here until the owner approves more. */
-export const PROJECT_LIMIT_USD = 20;
+export const PROJECT_LIMIT_USD = 40;
 
 /** Entered for a call of unknown cost. One that timed out or was cut off may still be billed. */
 const UNKNOWN_CALL_USD = 0.02;

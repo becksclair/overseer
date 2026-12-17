@@ -19,6 +19,7 @@ import {
   type OperatorToolBinding,
   desktopObservation,
 } from "@overseer/operator-contract";
+import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
 import { diagnosticsOn, note } from "./diagnostic-note.ts";
 import { FIELD_CHARS, sanitize } from "./diagnostic-sanitize.ts";
 import { noteBrain, notedJudgeFetch } from "./diagnostic-sources.ts";
@@ -447,4 +448,28 @@ test("a disk that fails is reported once, without content, and recovers", async 
   expect(only(events, "log.start")).toHaveLength(1);
   expect(only(events, "log.dropped")[0]!.count).toBeGreaterThan(0);
   expect(only(events, "recovered").length).toBeGreaterThan(0);
+});
+
+test("camera scene log echoed in a Brain error is scrubbed from diagnostics", () => {
+  const scene = [
+    CAMERA_LOG_HEADER,
+    "(2 earlier entries are left out.)",
+    `12 s ago: ${JSON.stringify('Private letter "for Alice" on the oak desk\\')}`,
+    `2 s ago: ${JSON.stringify("A kettle sits beside the sink.")}`,
+  ].join("\n");
+  const clean = sanitize({
+    error: new Error(`Bad request: ${scene}\nTrailing detail`),
+    quoted: `Provider echoed ${JSON.stringify({ prompt: scene })} back`,
+    truncatedRaw: `Bad request: ${scene.slice(0, scene.length - 12)}`,
+    truncatedJson: `Provider echoed ${JSON.stringify({ prompt: scene.slice(0, scene.length - 12) })} back`,
+  });
+  const text = JSON.stringify(clean);
+  expect(text).not.toContain("Private letter");
+  expect(text).not.toContain("kettle");
+  expect(text).toContain("[omitted camera log]");
+  expect(text).toContain("Trailing detail");
+  expect((clean as { quoted: string }).quoted).toContain('"prompt":"[omitted camera log]"');
+  expect((clean as { truncatedJson: string }).truncatedJson).toContain(
+    '"prompt":"[omitted camera log]"',
+  );
 });

@@ -2375,4 +2375,23 @@ describe("OpenAiLiveGateway with the camera on", () => {
     expect(silentNotes(sockets.at(-1)!).some((note) => note.includes("camera is off"))).toBe(true);
     gateway.closeAll();
   });
+
+  test("logs a camera turn handed off during Computer Use as camera, not computerUse", async () => {
+    const logged: Array<Record<string, unknown>> = [];
+    const { gateway, socket } = await setupCall({
+      cameraOn: () => true,
+      desktopMode: () => "on",
+      classify: async () => "visual",
+      onDiagnostic: (event) => logged.push(event),
+      timing,
+    });
+    gateway.desktopSpeechStarted(ids);
+    askAloud(socket, "Where are the scissors?");
+    gateway.desktopSpeechEnded(ids);
+    await Bun.sleep(250);
+    const turn = logged.find((event) => event.type === "turn" && event.role === "user");
+    expect(turn).toMatchObject({ role: "user", text: "Where are the scissors?", camera: true });
+    expect(turn?.computerUse).toBeUndefined();
+    gateway.closeAll();
+  });
 });
