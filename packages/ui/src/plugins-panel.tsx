@@ -72,7 +72,8 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
   const [loading, setLoading] = useState(false);
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const [error, setError] = useState<string>();
+  const [loadError, setLoadError] = useState<string>();
+  const [actionError, setActionError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
   const [pendingUninstall, setPendingUninstall] = useState<InstalledPluginSummary>();
   const [uninstallError, setUninstallError] = useState<string>();
@@ -82,6 +83,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const [marketplaceUrl, setMarketplaceUrl] = useState("");
   const [pendingAuthUrls, setPendingAuthUrls] = useState<Record<string, string>>({});
   const loadSequence = useRef(0);
+  const activeLoads = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
 
@@ -107,25 +109,29 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
 
   const refreshList = useCallback(async () => {
     const seq = ++loadSequence.current;
+    activeLoads.current += 1;
     setLoading(true);
     try {
       const next = pluginsSnapshotSchema.parse(await api.list());
       if (!activeRef.current || seq !== loadSequence.current) return;
       setSnapshot(next);
-      setError(undefined);
+      setLoadError(undefined);
     } catch (cause) {
       if (!activeRef.current || seq !== loadSequence.current) return;
-      setError(cause instanceof Error ? cause.message : "Could not load plugins.");
+      setLoadError(cause instanceof Error ? cause.message : "Could not load plugins.");
     } finally {
-      if (activeRef.current && seq === loadSequence.current) setLoading(false);
+      activeLoads.current = Math.max(0, activeLoads.current - 1);
+      if (activeRef.current) setLoading(activeLoads.current > 0);
     }
   }, [api]);
 
   useEffect(() => {
     if (!active) {
       loadSequence.current += 1;
+      activeLoads.current = 0;
       setLoading(false);
-      setError(undefined);
+      setLoadError(undefined);
+      setActionError(undefined);
       setStatusMessage(undefined);
       setPendingUninstall(undefined);
       setUninstallError(undefined);
@@ -151,7 +157,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   ): Promise<boolean> => {
     const seq = ++loadSequence.current;
     addBusy(key);
-    setError(undefined);
+    setActionError(undefined);
     setStatusMessage(undefined);
     try {
       const next = pluginsSnapshotSchema.parse(await action());
@@ -159,6 +165,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       if (seq >= loadSequence.current) {
         loadSequence.current = seq;
         setSnapshot(next);
+        setLoadError(undefined);
       }
       if (options.successText) setStatusMessage(options.successText);
       return true;
@@ -166,7 +173,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       const message = cause instanceof Error ? cause.message : "Plugin update failed.";
       if (activeRef.current) {
         if (options.onError) options.onError(message);
-        else setError(message);
+        else setActionError(message);
       }
       return false;
     } finally {
@@ -181,7 +188,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       return true;
     } catch (cause) {
       if (activeRef.current) {
-        setError(cause instanceof Error ? cause.message : "Could not open sign-in URL.");
+        setActionError(cause instanceof Error ? cause.message : "Could not open sign-in URL.");
       }
       return false;
     }
@@ -210,7 +217,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   ) => {
     const key = `oauth:${plugin.name}:${serverName}`;
     addBusy(key);
-    setError(undefined);
+    setActionError(undefined);
     setStatusMessage(undefined);
     try {
       const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
@@ -239,7 +246,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       await refreshList();
     } catch (cause) {
       if (activeRef.current) {
-        setError(cause instanceof Error ? cause.message : "Could not start sign-in.");
+        setActionError(cause instanceof Error ? cause.message : "Could not start sign-in.");
       }
     } finally {
       removeBusy(key);
@@ -315,6 +322,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     }
   };
 
+  const displayError = actionError ?? loadError;
   const plugins = snapshot?.plugins ?? [];
   const marketplaces: MarketplaceSummary[] = snapshot?.marketplaces ?? [];
 
@@ -336,7 +344,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           size="icon"
           aria-label="Refresh plugins"
           disabled={loading || anyBusy}
-          onClick={() => void refreshList()}
+          onClick={() => {
+            setActionError(undefined);
+            void refreshList();
+          }}
         >
           <RefreshCw aria-hidden="true" />
         </Button>
@@ -346,9 +357,9 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       </div>
 
       <div className="plugins-panel__body">
-        {error ? (
+        {displayError ? (
           <p className="plugins-panel__error" role="alert">
-            {error}
+            {displayError}
           </p>
         ) : null}
         {statusMessage ? (

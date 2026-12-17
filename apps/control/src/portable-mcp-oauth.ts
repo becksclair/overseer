@@ -348,6 +348,7 @@ export async function startPortableMcpOAuthConnect(options: {
   readOnly?: boolean;
   force?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   fetchFn?: typeof fetch;
 }): Promise<OAuthConnectSession> {
   const scope = requestedScopesForAuth(options.oauth, options.readOnly);
@@ -355,6 +356,11 @@ export async function startPortableMcpOAuthConnect(options: {
   let capturedAuthUrl: URL | undefined;
   let provider!: OverseerMcpOAuthProvider;
   const cancelAbort = new AbortController();
+  const onExternalAbort = () => cancelAbort.abort();
+  if (options.signal?.aborted) {
+    throw new PortableMcpError("OAuth connection was cancelled.");
+  }
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const baseFetch = options.fetchFn ?? fetch;
   const cancellableFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     if (cancelAbort.signal.aborted) {
@@ -428,18 +434,38 @@ export async function startPortableMcpOAuthConnect(options: {
   const cleanup = (force = false) => {
     if (closed) return;
     closed = true;
+    options.signal?.removeEventListener("abort", onExternalAbort);
     server.stop(force);
   };
 
   try {
+    if (cancelAbort.signal.aborted) {
+      throw new PortableMcpError("OAuth connection was cancelled.");
+    }
     if (options.force) {
       await provider.invalidateCredentials("all");
     }
+    if (cancelAbort.signal.aborted) {
+      throw new PortableMcpError("OAuth connection was cancelled.");
+    }
+    const discoveryTimeout = AbortSignal.timeout(Math.min(timeoutMs, 30_000));
+    const discoveryFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      if (cancelAbort.signal.aborted) {
+        return Promise.reject(new PortableMcpError("OAuth connection was cancelled."));
+      }
+      const signals = init?.signal
+        ? [init.signal, cancelAbort.signal, discoveryTimeout]
+        : [cancelAbort.signal, discoveryTimeout];
+      return baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+    }) as typeof fetch;
     const initial = await auth(provider, {
       serverUrl: options.serverUrl,
       scope,
-      fetchFn: cancellableFetch,
+      fetchFn: discoveryFetch,
     });
+    if (cancelAbort.signal.aborted) {
+      throw new PortableMcpError("OAuth connection was cancelled.");
+    }
     if (initial === "AUTHORIZED") {
       cleanup(true);
       return {

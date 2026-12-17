@@ -205,6 +205,7 @@ export class PluginManager {
   readonly #pluginsRoot: string;
   readonly #discoveryRoots: readonly string[] | undefined;
   readonly #pendingOAuth = new Map<string, PendingOAuthEntry>();
+  readonly #pendingOAuthAborts = new Map<string, AbortController>();
   readonly #oauthGeneration = new Map<string, number>();
   readonly #pluginOAuthGeneration = new Map<string, number>();
   readonly #lastErrors = new Map<string, string>();
@@ -454,6 +455,8 @@ export class PluginManager {
   }
 
   async uninstall(request: PluginUninstallRequest): Promise<PluginsSnapshot> {
+    this.#assertOpen();
+    this.#cancelPendingOAuthForPlugin(request.plugin);
     return this.#runSerialized(async () => {
       this.#assertOpen();
       this.#cancelPendingOAuthForPlugin(request.plugin);
@@ -476,6 +479,8 @@ export class PluginManager {
   }
 
   async setEnabled(request: PluginEnableRequest): Promise<PluginsSnapshot> {
+    this.#assertOpen();
+    if (!request.enabled) this.#cancelPendingOAuthForPlugin(request.plugin);
     return this.#runSerialized(async () => {
       this.#assertOpen();
       const pkg = await this.#requirePackage(request.plugin);
@@ -519,6 +524,26 @@ export class PluginManager {
 
   async startOAuth(request: PluginOAuthStartRequest): Promise<PluginOAuthStartResponse> {
     this.#assertOpen();
+    const key = serverKey(request.plugin, request.server);
+    const generation = this.#bumpOAuthGeneration(key);
+    const pluginGen = this.#pluginOAuthGeneration.get(request.plugin) ?? 0;
+    this.#cancelPendingOAuthKey(key, false);
+    const attemptAbort = new AbortController();
+    this.#pendingOAuthAborts.set(key, attemptAbort);
+    this.#lastErrors.delete(key);
+
+    const isCurrent = () =>
+      !this.#closed &&
+      !attemptAbort.signal.aborted &&
+      this.#oauthGeneration.get(key) === generation &&
+      (this.#pluginOAuthGeneration.get(request.plugin) ?? 0) === pluginGen;
+
+    const releaseAttemptAbort = () => {
+      if (this.#pendingOAuthAborts.get(key) === attemptAbort) {
+        this.#pendingOAuthAborts.delete(key);
+      }
+    };
+
     let resolved;
     try {
       resolved = await resolvePortableMcpTarget(
@@ -527,26 +552,25 @@ export class PluginManager {
         this.#rootsForDiscovery(),
       );
     } catch (error) {
+      releaseAttemptAbort();
       throw this.#wrapError(error, 404);
     }
+    if (!isCurrent()) {
+      releaseAttemptAbort();
+      throw new PluginManagerError(
+        "conflict",
+        "OAuth sign-in was superseded or cancelled before starting.",
+        409,
+      );
+    }
     if (resolved.target.type !== "streamable-http") {
+      releaseAttemptAbort();
       throw new PluginManagerError(
         "invalid_request",
         `MCP server "${request.plugin}/${request.server}" uses stdio and does not support OAuth.`,
         400,
       );
     }
-
-    const key = serverKey(request.plugin, request.server);
-    const generation = this.#bumpOAuthGeneration(key);
-    const pluginGen = this.#pluginOAuthGeneration.get(request.plugin) ?? 0;
-    this.#cancelPendingOAuthKey(key, false);
-    this.#lastErrors.delete(key);
-
-    const isCurrent = () =>
-      !this.#closed &&
-      this.#oauthGeneration.get(key) === generation &&
-      (this.#pluginOAuthGeneration.get(request.plugin) ?? 0) === pluginGen;
 
     let session: OAuthConnectSession;
     try {
@@ -558,9 +582,11 @@ export class PluginManager {
         readOnly: request.readOnly,
         force: request.force,
         timeoutMs: this.options.oauthTimeoutMs,
+        signal: attemptAbort.signal,
         fetchFn: this.options.fetchFn,
       });
     } catch (error) {
+      releaseAttemptAbort();
       const wrapped = this.#wrapError(error, 502);
       if (isCurrent()) {
         this.#lastErrors.set(key, wrapped.message.slice(0, 300));
@@ -570,6 +596,7 @@ export class PluginManager {
     }
 
     if (!isCurrent()) {
+      releaseAttemptAbort();
       session.cancel();
       throw new PluginManagerError(
         "conflict",
@@ -579,6 +606,7 @@ export class PluginManager {
     }
 
     if (session.alreadyAuthorized) {
+      releaseAttemptAbort();
       await this.#warmToolsAfterAuth(request.plugin, request.server).catch(() => undefined);
       if (isCurrent()) void this.#emitChange().catch(() => undefined);
       return {
@@ -600,6 +628,7 @@ export class PluginManager {
 
     void session.waitForCompletion().then(
       async () => {
+        releaseAttemptAbort();
         if (!isCurrent() || this.#pendingOAuth.get(key)?.connectId !== connectId) return;
         this.#pendingOAuth.delete(key);
         this.#lastErrors.delete(key);
@@ -607,6 +636,7 @@ export class PluginManager {
         if (!this.#closed) await this.#emitChange().catch(() => undefined);
       },
       async (error: unknown) => {
+        releaseAttemptAbort();
         if (!isCurrent() || this.#pendingOAuth.get(key)?.connectId !== connectId) return;
         this.#pendingOAuth.delete(key);
         const msg = error instanceof Error ? error.message : "OAuth sign-in did not complete.";
@@ -626,6 +656,8 @@ export class PluginManager {
   }
 
   async disconnectOAuth(request: PluginOAuthDisconnectRequest): Promise<PluginsSnapshot> {
+    this.#assertOpen();
+    this.#cancelPendingOAuthKey(serverKey(request.plugin, request.server));
     return this.#runSerialized(async () => {
       this.#assertOpen();
       let resolved;
@@ -761,6 +793,11 @@ export class PluginManager {
 
   close(): void {
     this.#closed = true;
+    for (const [key, abort] of this.#pendingOAuthAborts) {
+      this.#bumpOAuthGeneration(key);
+      abort.abort();
+    }
+    this.#pendingOAuthAborts.clear();
     for (const [key, entry] of this.#pendingOAuth) {
       this.#bumpOAuthGeneration(key);
       entry.session.cancel();
@@ -820,6 +857,11 @@ export class PluginManager {
 
   #cancelPendingOAuthKey(key: string, bumpGeneration = true): void {
     if (bumpGeneration) this.#bumpOAuthGeneration(key);
+    const abort = this.#pendingOAuthAborts.get(key);
+    if (abort) {
+      this.#pendingOAuthAborts.delete(key);
+      abort.abort();
+    }
     const pending = this.#pendingOAuth.get(key);
     if (!pending) return;
     this.#pendingOAuth.delete(key);
@@ -831,6 +873,12 @@ export class PluginManager {
     const prefix = `${plugin}\0`;
     for (const key of this.#oauthGeneration.keys()) {
       if (key.startsWith(prefix)) this.#bumpOAuthGeneration(key);
+    }
+    for (const [key, abort] of this.#pendingOAuthAborts) {
+      if (key.startsWith(prefix)) {
+        this.#pendingOAuthAborts.delete(key);
+        abort.abort();
+      }
     }
     for (const [key, entry] of this.#pendingOAuth) {
       if (entry.plugin === plugin) {
