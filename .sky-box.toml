@@ -6,6 +6,7 @@ stage = [
   "apps/desktop/bubble.html",
   "dist/desktop-qa",
   "scripts/desktop-qa/run.mjs",
+  "scripts/desktop-qa/camera.mjs",
 ]
 test = ["node", "scripts/desktop-qa/run.mjs"]
 launch = ["node", "scripts/desktop-qa/run.mjs", "--interactive"]

@@ -450,6 +450,8 @@ export async function startPartner(
     body: JSON.stringify({
       session: {
         model: "gpt-live-1.1",
+        // Only Kate's call is recorded. It already has both voices.
+        store: false,
         instructions: `${scene.trim()}\n\nYou are on a voice call with Kate. Stay in character the whole time and speak like a real person on the phone: short turns, natural reactions, and let her talk. Never say you are an AI, and never mention a scene, a test or these instructions.`,
         audio: { output: { voice: partner.voice } },
         input: [
@@ -490,8 +492,22 @@ const heardSince = (since: number) => `(() => {
   };
 })()`;
 
-async function main() {
-  const selected = options(process.argv.slice(2));
+/** What a caller-supplied partner scene is given once the partner has joined. */
+export type PartnerScene = {
+  page: Awaited<ReturnType<typeof attach>>;
+  /** Saved as `report.json` when the run ends. */
+  report: Record<string, unknown>;
+};
+
+/**
+ * Place one call. `direct` takes over a `--partner` call after the partner joins, and the call ends
+ * when it settles. Returns the evidence folder and the report.
+ */
+export async function placeCall(
+  argv: string[],
+  direct?: (scene: PartnerScene) => Promise<void>,
+): Promise<{ evidence: string; report: Record<string, unknown> }> {
+  const selected = options(argv);
   // Runs started together get their own folders; the time comes first, so folders sort by it.
   const stamp = `${new Date().toISOString().replace(/[:.]/gu, "-")}-${crypto.randomUUID().slice(0, 8)}`;
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
@@ -722,7 +738,8 @@ async function main() {
     }
     if (selected.partner) {
       const deadline = Date.now() + selected.partner.seconds * 1_000;
-      while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
+      if (direct) await direct({ page, report });
+      else while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
       await page.evaluate("window.__partner?.close()");
       // Let her finish whatever she was saying before hanging up.
       await Bun.sleep(2_000);
@@ -849,10 +866,11 @@ async function main() {
   if (report.recording) console.log(`Recording: ${report.recording}`);
   if (report.recordingTight) console.log(`Without the pauses: ${report.recordingTight}`);
   console.log(`Evidence: ${evidence}`);
-  if (failure) {
-    console.error(`FAILED: ${report.error}`);
-    process.exit(1);
-  }
+  if (failure) console.error(`FAILED: ${report.error}`);
+  return { evidence, report };
 }
 
-if (import.meta.main) await main();
+if (import.meta.main) {
+  const { report } = await placeCall(process.argv.slice(2));
+  if (report.error) process.exit(1);
+}

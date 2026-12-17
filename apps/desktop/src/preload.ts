@@ -47,6 +47,22 @@ contextBridge.exposeInMainWorld("overseer", {
     provider: () => ipcRenderer.invoke("voice-provider"),
     microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
   },
+  camera: {
+    available: () => ipcRenderer.invoke("camera-available"),
+    access: () => ipcRenderer.invoke("camera-access"),
+    begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
+      ipcRenderer.invoke("camera-begin", input),
+    frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
+    end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
+    onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        stopped: { cameraId: string; reason: string },
+      ) => listener(stopped);
+      ipcRenderer.on("camera-stopped", handler);
+      return () => ipcRenderer.removeListener("camera-stopped", handler);
+    },
+  },
   service: {
     health: () => ipcRenderer.invoke("service-health"),
   },

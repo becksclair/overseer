@@ -58,16 +58,24 @@ export function requireDaemonGemini(
   };
 }
 
+/**
+ * Microphone and camera access go to the desktop window's own page and nowhere else. A request
+ * that says which devices it wants (`mediaTypes`) may ask only for audio and video.
+ */
 export function permitsDesktopMedia(
   windowWebContentsId: number,
   requesterWebContentsId: number | undefined,
   permission: string,
   requestingUrl: string,
+  mediaTypes?: readonly string[],
 ): boolean {
   return (
     requesterWebContentsId === windowWebContentsId &&
     permission === "media" &&
-    requestingUrl.startsWith("file://")
+    requestingUrl.startsWith("file://") &&
+    (mediaTypes === undefined ||
+      (mediaTypes.length > 0 &&
+        mediaTypes.every((mediaType) => mediaType === "audio" || mediaType === "video")))
   );
 }
 

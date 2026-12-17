@@ -37,6 +37,7 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { CameraSessions, createCameraWatcher } from "./camera-sessions.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
@@ -72,6 +73,7 @@ import {
   OLLAMA_CLOUD_PROVIDER,
   ollamaCloudAmbientSettings,
   ollamaCloudCatalog,
+  fireworksKeyReader,
 } from "@overseer/brain-operator";
 import { OperatorUnavailableError } from "@overseer/operator-contract";
 import {
@@ -462,6 +464,26 @@ async function startDaemon(
     console.log(
       "Coding intent checks send eligible typed Brain requests and action metadata to the metered OpenAI Decisions API",
     );
+  // Off unless OVERSEER_CAMERA=1. Frames are described by the Fireworks model that runs the Brain,
+  // on the same key, and stay in memory here.
+  const cameraKeyFile =
+    process.env.OVERSEER_CAMERA === "1" ? fireworksKeyFromEnvironment(process.env) : undefined;
+  const camera = cameraKeyFile
+    ? new CameraSessions({
+        createWatcher: createCameraWatcher(
+          fireworksKeyReader(
+            cameraKeyFile,
+            process.env.OVERSEER_BRAIN_CREDENTIALS ? [process.env.OVERSEER_BRAIN_CREDENTIALS] : [],
+          ),
+        ),
+        note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
+        log: (message) => console.log(message),
+      })
+    : undefined;
+  if (camera)
+    console.log(
+      "The desktop app can switch on a camera. While it is on, frames go to Fireworks to be described",
+    );
   const openAiRealtime = new OpenAiLiveGateway({
     apiKey: openAiApiKey,
     async onFunctionCall(call) {
@@ -489,6 +511,9 @@ async function startDaemon(
       ledger.currentSessionConnection(voiceSessionId)?.connectionEpoch,
     canInspectScreen: (voiceSessionId) =>
       voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
+    cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
+    onCameraGlance: async ({ voiceSessionId, question }) =>
+      camera?.glance(voiceSessionId, question),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),
@@ -611,6 +636,7 @@ async function startDaemon(
     t3Inspector: t3Operators.readOnlyInspector(),
     openAiRealtime,
     visionLane,
+    camera,
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),

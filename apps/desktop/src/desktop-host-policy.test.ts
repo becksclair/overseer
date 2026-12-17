@@ -82,6 +82,24 @@ describe("desktop host policy", () => {
     );
   });
 
+  test("allows the camera and the microphone to the desktop page and to no other window", () => {
+    const page = "file:///opt/overseer/renderer.html";
+    for (const mediaTypes of [["video"], ["audio"], ["audio", "video"]]) {
+      expect(permitsDesktopMedia(7, 7, "media", page, mediaTypes)).toBe(true);
+      expect(permitsDesktopMedia(7, 8, "media", page, mediaTypes)).toBe(false);
+      expect(permitsDesktopMedia(7, undefined, "media", page, mediaTypes)).toBe(false);
+      expect(permitsDesktopMedia(7, 7, "media", "https://example.test/", mediaTypes)).toBe(false);
+    }
+  });
+
+  test("refuses a media request for anything but audio and video", () => {
+    const page = "file:///opt/overseer/renderer.html";
+    expect(permitsDesktopMedia(7, 7, "media", page, [])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "media", page, ["video", "screen"])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "media", page, ["unknown"])).toBe(false);
+    expect(permitsDesktopMedia(7, 7, "display-capture", page, ["video"])).toBe(false);
+  });
+
   test("publishes a control close only for the current socket record", () => {
     const current = { socket: "replacement" };
     const superseded = { socket: "old" };

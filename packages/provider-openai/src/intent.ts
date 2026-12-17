@@ -57,6 +57,8 @@ export type TurnIntentRequest = {
   waitingTask?: WaitingTask;
   /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
+  /** The user's camera is on. `visual` then means a question about what it shows. */
+  cameraOn?: boolean;
   /** The user explicitly offered screen context for this turn. */
   screenOffered?: boolean;
   /** Offered only on an app-owned desktop call. Routing does not grant permission. */
@@ -128,6 +130,13 @@ const IDLE_CHOICES = [
       "Small talk, a backchannel, an unfinished thought, an opinion, a feeling, a question solely about the kind or name of the device this call comes from, a general-knowledge question or a request for advice the assistant can answer from what it knows, such as a recipe or how to do something, or a question about what was just said",
   },
 ];
+
+/** Replaces the screen wording while her camera is on. */
+const CAMERA_CHOICE = {
+  value: "visual",
+  description:
+    "Asks about something the camera shows or has shown: what or who is there, where something is or went, what she or someone else is holding, doing or just did, how many, what colour, what a label says, or simply to look (such as 'where did I put the spoon?', 'is the tap still running?' or 'what do you think of this?')",
+};
 
 /** What she can say about a request that could not start, by whether she has said yes to it. */
 const WAITING_CONTEXT = {
@@ -251,6 +260,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     activeTask,
     waitingTask,
     allowVisual,
+    cameraOn,
     screenOffered,
     desktopMode,
     desktopActive,
@@ -276,7 +286,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       }),
       ...(waitingTask ? WAITING_CHOICES[waitingTask.state] : []),
     ];
-    let choices = activeTask ? activeChoices : idleChoices;
+    let choices: Choice[] = activeTask ? activeChoices : idleChoices;
+    const askCamera = cameraOn && allowVisual && !desktopMode;
+    if (askCamera)
+      choices = choices.map((choice) => (choice.value === "visual" ? CAMERA_CHOICE : choice));
     const ordinaryContext =
       desktopMode === "read" &&
       !desktopActive &&
@@ -414,6 +427,14 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                 {
                   role: "developer" as const,
                   text: "The user just offered her phone screen for this turn. A reference such as ‘what does this mean?’ about that screen is visual. Classify an unrelated request normally.",
+                },
+              ]
+            : []),
+          ...(askCamera
+            ? [
+                {
+                  role: "developer" as const,
+                  text: "Her camera is on, and the assistant can see what it shows and look back over the last several minutes. Anything she asks about the things, places, people or events around her is visual.",
                 },
               ]
             : []),

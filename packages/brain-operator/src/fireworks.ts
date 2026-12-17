@@ -20,6 +20,7 @@ import {
 import { pinnedCompletionsFetch, PrivateApiKeyFile, storedKeyOnly } from "./chat-completions.ts";
 
 export const FIREWORKS_PROVIDER = "fireworks";
+const FIREWORKS_KEY = /^fw_[A-Za-z0-9._~+/-]+=*$/u;
 // The experiment and native tool capture code are excluded from release binaries.
 const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARISON")
   ? require("./testing/desktop-experiment.ts").guestExperiment()
@@ -30,6 +31,22 @@ export const FOREGROUND_MODEL = evaluation?.model ?? FIREWORKS_BRAIN_MODEL;
 /** Synthetic evaluation permits exactly one arm. Production can also resume the earlier router. */
 export function isForegroundModel(id: string | undefined): boolean {
   return id === FOREGROUND_MODEL || (!evaluation && id === FIREWORKS_1017_MODEL);
+}
+
+/** Reads the Fireworks key afresh each time, under the same file checks as the foreground Brain. */
+export function fireworksKeyReader(
+  keyFile: string,
+  excluded: readonly string[] = [],
+): () => Promise<string | undefined> {
+  const file = new PrivateApiKeyFile(keyFile, FIREWORKS_PROVIDER, excluded, {
+    label: "Fireworks",
+    format: "plain",
+    keyPattern: FIREWORKS_KEY,
+  });
+  return async () => {
+    const credential = await file.read(FIREWORKS_PROVIDER);
+    return credential?.type === "api_key" ? credential.key : undefined;
+  };
 }
 
 export function isForegroundSelection(selection: OperatorModelSelection): boolean {
@@ -145,7 +162,7 @@ export function fireworksRoute(
           credentials: new PrivateApiKeyFile(keyFile, FOREGROUND_PROVIDER, excluded, {
             label,
             format: "plain",
-            keyPattern: terra ? /^sk-[A-Za-z0-9._~+/-]+=*$/u : /^fw_[A-Za-z0-9._~+/-]+=*$/u,
+            keyPattern: terra ? /^sk-[A-Za-z0-9._~+/-]+=*$/u : FIREWORKS_KEY,
           }),
         }
       : {},

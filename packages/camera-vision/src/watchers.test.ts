@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { FrameCandidate, Observation, VisionClient } from "./contract.ts";
 import { createFakeVision } from "./fake-vision.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
-import { createModelPicker, pickByWords } from "./frame-picker.ts";
+import { pickByWords } from "./frame-picker.ts";
 import { CONFIRM_INSTRUCTIONS, parseAnswer } from "./prompts.ts";
 import { createSceneWatcher, groupEpisodes, spread } from "./watchers.ts";
 
@@ -307,7 +307,7 @@ describe("answer form", () => {
   });
 });
 
-test("the word picker prefers rare shared words, then later mentions", async () => {
+test("the word picker prefers rare shared words, then later mentions", () => {
   const observations = [
     "You open a cupboard.",
     "You put the jar on the counter.",
@@ -323,30 +323,10 @@ test("the word picker prefers rare shared words, then later mentions", async () 
     availableAtMs: 0,
     model: "m",
   }));
-  const request = { askedAtMs: 5_000, observations, count: 2 };
+  const request = { observations, count: 2 };
 
-  const jars = await pickByWords({ ...request, question: "Where are my jars?" });
-  expect(jars.ids).toEqual(["log-4", "log-2"]);
-  expect((await pickByWords({ ...request, question: "Where is the cat?" })).ids).toEqual([]);
-
-  // The model finds a thing under another name. Ids it made up are dropped.
-  const reader = createFakeVision(() => "log-99, log-3", { latencyMs: 250 });
-  const question = "Where are my jars?";
-  expect(await createModelPicker(reader)({ ...request, question })).toMatchObject({
-    ids: ["log-3", "log-4"],
-    latencyMs: 250,
-  });
-  const broken = createFakeVision(() => ({
-    ok: false,
-    reason: "timeout",
-    message: "Timed out",
-    model: "m",
-    latencyMs: 900,
-  }));
-  expect(await createModelPicker(broken)({ ...request, question })).toMatchObject({
-    ids: ["log-4", "log-2"],
-    latencyMs: 900,
-  });
+  expect(pickByWords({ ...request, question: "Where are my jars?" })).toEqual(["log-4", "log-2"]);
+  expect(pickByWords({ ...request, question: "Where is the cat?" })).toEqual([]);
 });
 
 test("neighbouring picks form one episode, best first", () => {

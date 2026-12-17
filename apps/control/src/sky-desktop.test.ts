@@ -5284,6 +5284,12 @@ const place = (window: Json, index: number, x: number) =>
     display: { index },
   });
 
+const neighbors = async (pid: unknown, window_id: number) => {
+  const result = await invoke("desktop_observe", { pid, window_id });
+  if (result.kind !== "observation") throw new Error(result.kind);
+  return [result.inFront, result.behind].map((part) => part?.map((window) => window.window_id));
+};
+
 describe("a look at the whole display", () => {
   test("shows every window, front to back, and where it is in the picture", async () => {
     const [notes, paint] = service.windows;
@@ -5348,13 +5354,8 @@ describe("a look at the whole display", () => {
       place({ ...notes, window_id: "11" }, 0, 900),
       place({ ...notes, window_id: "12" }, 0, 160),
     );
-    const order = async (pid: unknown, window_id: number) => {
-      const result = await invoke("desktop_observe", { pid, window_id });
-      if (result.kind !== "observation") throw new Error(result.kind);
-      return [result.inFront, result.behind].map((part) => part?.map((window) => window.window_id));
-    };
-    expect(await order(notes!.pid, 9)).toEqual([[8, 7], [12]]);
-    expect(await order(notes!.pid, 11)).toEqual([[], []]);
+    expect(await neighbors(notes!.pid, 9)).toEqual([[8, 7], [12]]);
+    expect(await neighbors(notes!.pid, 11)).toEqual([[], []]);
   });
 
   test("passes over this app's own window to choose the display", async () => {

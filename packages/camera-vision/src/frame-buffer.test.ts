@@ -117,6 +117,18 @@ describe("FrameBuffer", () => {
     });
   });
 
+  test("observations go when they are older than any frame kept, and the buffer says so", () => {
+    const buffer = new FrameBuffer({ denseMs: 100, keyMs: 1_000 });
+    buffer.add(makeFrame("a", 0));
+    buffer.note(makeObservation("o1", { fromMs: 0, toMs: 40, availableAtMs: 50 }));
+    buffer.add(makeFrame("b", 1_040));
+    expect(buffer.observations()).toHaveLength(1);
+    expect(buffer.forgot).toBe(false);
+    buffer.add(makeFrame("c", 1_041));
+    expect(buffer.observations()).toHaveLength(0);
+    expect(buffer.forgot).toBe(true);
+  });
+
   test("rejects backwards frames and oversized single frames", () => {
     const buffer = new FrameBuffer({ maxBytes: 100 });
     buffer.add(makeFrame("a", 10, 100));
