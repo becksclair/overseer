@@ -4975,6 +4975,90 @@ describe("Fireworks foreground Brain", () => {
     expect(JSON.stringify([seen, transcripts.commits])).not.toContain("private-");
   });
 
+  test("desktop opens with the host's reads, then sends the first request with their results", async () => {
+    const { desktop, run, calls, wire, fixture, encoded, usage, rejections, transcripts } =
+      await desktopSetup();
+    desktop.openWith = () => [
+      { name: "desktop_list_windows", arguments: {} },
+      { name: "desktop_observe", arguments: { app: "private-window" } },
+    ];
+    fixture.inspect((messages) => {
+      wire.push(JSON.stringify(messages));
+      if (wire.length === 1)
+        fixture.end({
+          toolCall: "desktop_type_text",
+          toolArguments: JSON.stringify({ observation: "private-token", text: "private-input" }),
+        });
+      else fixture.end({});
+      fixture.answer(() => (wire.length === 1 ? "" : "The title now reads Done."));
+    });
+    const events = await run();
+    expect(events.at(-1)?.kind).toBe("completed");
+    expect(rejections).toEqual([]);
+    expect(calls).toMatchObject([
+      { name: "desktop_list_windows", args: {} },
+      { name: "desktop_observe", args: { app: "private-window" } },
+      { name: "desktop_type_text" },
+    ]);
+
+    // Two requests for three steps. The first already carries the list and the picture.
+    expect(wire).toHaveLength(2);
+    expect(usage).toHaveLength(2);
+    expect(wire[0]).toContain("private-label");
+    expect(wire[0]).toContain(sample);
+    const [first, second] = wire.map((body) => JSON.parse(body));
+    expect(first.filter((m: { role: string }) => m.role === "tool")).toHaveLength(2);
+    expect(second.filter((m: { role: string }) => m.role === "tool")).toHaveLength(1);
+    expect(wire[1]).toContain(encoded);
+    expect(wire[1]).not.toContain(sample);
+    expect(wire[1]).not.toContain("private-label");
+
+    expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+      /iVBOR|private-(?:window|label|token|input)/u,
+    );
+  });
+
+  test("desktop opens with nothing once the grant is gone, and never with an input", async () => {
+    const opening = { name: "desktop_list_windows", arguments: {} };
+    const denied = await desktopSetup();
+    denied.desktop.openWith = () => [opening];
+    denied.desktop.beforeSend = async () => false;
+    const input = await desktopSetup();
+    input.desktop.openWith = () => [
+      opening,
+      { name: "desktop_type_text", arguments: { observation: "private-token", text: "x" } },
+    ];
+    for (const { run, calls, wire } of [denied, input]) {
+      expect((await run()).at(-1)?.kind).toBe("failed");
+      expect(calls).toHaveLength(0);
+      expect(wire).toHaveLength(0);
+    }
+  });
+
+  test.each(["revoked", "spoken over"])(
+    "desktop never sends opening reads that were %s before the first request",
+    async (how) => {
+      const { desktop, run, state, wire, first, transcripts } = await desktopSetup();
+      desktop.openWith = () => [
+        { name: "desktop_list_windows", arguments: {} },
+        { name: "desktop_observe", arguments: { app: "private-window" } },
+      ];
+      let checks = 0;
+      desktop.beforeSend = async () => {
+        if (++checks === 1) return true;
+        if (how === "revoked") state.current = false;
+        return how === "revoked";
+      };
+      const events = await run();
+      expect(events.at(-1)?.kind).toBe("failed");
+      expect(wire).toHaveLength(0);
+      expect(first.some(Boolean)).toBe(false);
+      expect(JSON.stringify([events, transcripts.commits])).not.toMatch(
+        /iVBOR|private-(?:window|label|token)/u,
+      );
+    },
+  );
+
   test("desktop denies the initial inference before offering any tools", async () => {
     const { desktop, run, calls, wire } = await desktopSetup();
     desktop.beforeSend = async () => false;
@@ -7297,6 +7381,27 @@ describe("Fireworks foreground Brain", () => {
     const note = JSON.stringify(JSON.parse(h.wire[2]!).at(-1));
     expect(note.includes("prerequisites are checked")).toBe(ready);
   });
+
+  test.each([
+    ["seen", { kind: "observation", ...observedView("Editor") }],
+    ["refused", denial],
+  ])(
+    "desktop draws no conclusion from the host's own first look when it is %s",
+    async (_, look) => {
+      const h = await jointEvidence([], [rootListing, look]);
+      h.tools.desktop!.openWith = () => [
+        { name: fileList[1], arguments: {} },
+        { name: preview[1], arguments: JSON.parse(preview[2]) },
+      ];
+      const events = await subscribe(h.operator);
+      await h.operator.dispatch({ ...prompt, text: "Draw a map in Output." }, { tools: h.tools });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+      expect(h.calls).toHaveLength(2);
+      const note = JSON.stringify(JSON.parse(h.wire[0]!).at(-1));
+      expect(note).not.toContain("prerequisites are checked");
+      expect(note).not.toContain("If blocked, answer now");
+    },
+  );
 
   type Case = [
     label: string,

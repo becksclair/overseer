@@ -243,6 +243,8 @@ const DEFAULT_TIMING = {
   userTurnGapMs: 1_600,
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
+  /** Quiet after a handoff that followed the microphone closing, on top of `delegatedTurnGapMs`. */
+  handoffSettleMs: 250,
   assistantTurnGapMs: 1_500,
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
@@ -272,6 +274,8 @@ export type LiveGatewayOptions = {
   /** Only the foreground Brain on a local Mac call can opt in. */
   desktopMode?: (voiceSessionId: string, providerSessionId: string) => DesktopMode | undefined;
   onDesktopSpeech?: (event: SessionIds & { phase: DesktopPhase; turnId?: string }) => void;
+  /** A finished turn with Computer Use on is about to be judged, and no Mac request is open. */
+  onDesktopJudging?: (event: SessionIds & { turnId: string }) => void;
   /** Private diagnostic classification only. No session identifiers or content. */
   onDesktopRoute?: (reason: DesktopRouteReason) => void;
   onDesktopRequest?: (request: VisualQuestion) => void | Promise<void>;
@@ -368,6 +372,12 @@ type DesktopSpeech = {
   provider?: boolean;
   /** Native handoffs received after onset but before the first transcribed word. */
   early?: string[];
+  /** When the last open microphone edge closed. Unset while she is speaking. */
+  endedAt?: number;
+  /** She spoke again after a pause, so a late handoff may belong to the words before it. */
+  resumed?: boolean;
+  /** The voice model handed off these words and no speech has started since. */
+  handedOff?: boolean;
   finished?: boolean;
   /** A second onset cannot release effects before the first interruption is understood. */
   judgment?: DesktopJudgment;
@@ -435,6 +445,10 @@ type OpenTurn = {
   startMs: number;
   endMs: number;
   timer?: Timer;
+  /** When the last transcribed words arrived. */
+  heardAt?: number;
+  /** When `timer` ends the turn. */
+  endsAt?: number;
   delegationId?: string;
   /** Further delegations raised for the same words; they are closed with its work. */
   folded?: string[];
@@ -1684,6 +1698,12 @@ export class OpenAiLiveGateway {
     call.expiredNotice = undefined;
     call.awaitDesktopOnset = undefined;
     speech[source] = start;
+    // A handoff made before she spoke again says nothing about where these words end.
+    if (start) {
+      speech.resumed ||= speech.endedAt !== undefined;
+      speech.handedOff = false;
+    }
+    speech.endedAt = speech.local || speech.provider ? undefined : Date.now();
     if (speech.local || speech.provider) {
       clearTimeout(call.open.user?.timer);
     } else if (call.open.user?.text.trim()) {
@@ -1860,6 +1880,7 @@ export class OpenAiLiveGateway {
       call.androidScreenOffer = undefined;
     }
     turn.text += event.delta;
+    turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
     if (role === "user" && call.orphan) {
       clearTimeout(call.orphan.timer);
@@ -1875,14 +1896,23 @@ export class OpenAiLiveGateway {
   private armTurn(call: ActiveCall, role: "user" | "assistant", turn: OpenTurn): void {
     clearTimeout(turn.timer);
     if (role === "user" && (call.desktopSpeech?.local || call.desktopSpeech?.provider)) return;
-    turn.timer = setTimeout(
-      () => this.finishTurn(call, role),
-      role === "assistant"
-        ? this.timing.assistantTurnGapMs
-        : turn.delegationId && turn.desktopSpeech?.mode !== "on"
-          ? this.timing.delegatedTurnGapMs
-          : this.timing.userTurnGapMs,
-    );
+    const quietMs = role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(turn);
+    turn.endsAt = Date.now() + quietMs;
+    turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
+  }
+
+  /**
+   * A handoff after the microphone closed means the voice model also heard the end of the request.
+   * A pause can still look like an end and words can still be arriving, so the quiet since the last
+   * edge and the last words counts too.
+   */
+  private userQuietMs({ desktopSpeech: speech, delegationId, heardAt = 0 }: OpenTurn): number {
+    const { userTurnGapMs, delegatedTurnGapMs, handoffSettleMs } = this.timing;
+    if (speech?.handedOff && speech.endedAt !== undefined) {
+      const left = Math.max(speech.endedAt, heardAt) + delegatedTurnGapMs - Date.now();
+      return Math.min(userTurnGapMs, Math.max(handoffSettleMs, left));
+    }
+    return delegationId && speech?.mode !== "on" ? delegatedTurnGapMs : userTurnGapMs;
   }
 
   private finishTurn(call: ActiveCall, role: "user" | "assistant", route = true): void {
@@ -2049,14 +2079,19 @@ export class OpenAiLiveGateway {
     if (call.standby) this.setStandby(call, false, eventId);
     call.ackDueUntil = Date.now() + this.timing.ackWindowMs;
     const speaking = call.open.user;
+    const speech = call.desktopSpeech;
+    if (speech && !speech.finished && (!speech.resumed || speech.endedAt !== undefined))
+      speech.handedOff = true;
     if (speaking) {
       if (speaking.delegationId) (speaking.folded ??= []).push(delegationId);
       else speaking.delegationId = delegationId;
-      // An ID supplies no words and cannot move the end of an enabled desktop turn.
-      if (speaking.desktopSpeech?.mode !== "on") this.armTurn(call, "user", speaking);
+      // An ID supplies no words. It can only bring the end of an enabled desktop turn closer,
+      // and only once the microphone has closed.
+      const sooner = Date.now() + this.userQuietMs(speaking);
+      if (speaking.desktopSpeech?.mode !== "on" || sooner < (speaking.endsAt ?? 0))
+        this.armTurn(call, "user", speaking);
       return;
     }
-    const speech = call.desktopSpeech;
     if (speech && !speech.finished) {
       (speech.early ??= []).push(delegationId);
       return;
@@ -2174,6 +2209,7 @@ export class OpenAiLiveGateway {
       return { intent: await this.classify(input), delegationId };
     const ids: string[] = [];
     speech.handoff = ids;
+    this.noteJudging(call, speech);
     try {
       const intent = await this.classify(input);
       speech.judgment?.verdict.resolve(intent);
@@ -2182,6 +2218,24 @@ export class OpenAiLiveGateway {
       return { intent, delegationId };
     } finally {
       speech.handoff = undefined;
+    }
+  }
+
+  private noteJudging(call: ActiveCall, speech: DesktopSpeech) {
+    if (
+      speech.mode !== "on" ||
+      speech !== call.desktopSpeech ||
+      call.standby ||
+      call.desktopWork ||
+      !this.currentDesktopOwner(call, speech)
+    )
+      return;
+    const { voiceSessionId, providerSessionId } = call;
+    try {
+      this.opts.onDesktopJudging?.({ voiceSessionId, providerSessionId, turnId: speech.turnId });
+    } catch (error) {
+      // Preparing can't hold up the verdict.
+      this.opts.onError?.(error);
     }
   }
 

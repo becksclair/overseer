@@ -216,6 +216,9 @@ export type OperatorToolBinding = {
   desktop?: {
     isCurrent: () => boolean;
     beforeSend: () => Promise<boolean>;
+    /** Reads to run before the first inference, so it starts from the current screen. They run
+     * as this dispatch's first proposal and pass every check a proposal from the model would. */
+    openWith?: () => readonly { name: string; arguments: object }[];
     /** Earlier owner requests on this grant. Context for a correction, never authority to act. */
     references?: readonly string[];
     /** A view can describe the current state without proving an input changed it. */

@@ -7,6 +7,7 @@ import {
   type DesktopFiles,
   type DesktopFilesResult,
 } from "./desktop-files.ts";
+import { openingReads } from "./desktop-ahead.ts";
 import type { Live, SkyCause } from "./sky-desktop-native.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { parseSkyDesktopCall } from "./sky-desktop-tools.ts";
@@ -707,6 +708,8 @@ export function bindDesktop(
     admitted: Promise<boolean>;
     current: () => boolean;
     references?: readonly string[];
+    /** Read the screen and folder before the first inference, so it doesn't start blind. */
+    lookFirst?: boolean;
     /** Silent updates change status only. False leaves an announcement eligible on fresh proof. */
     progress: (text: string, silent?: boolean) => boolean | void;
     reportScope?: (scope: "observed" | "verified" | "partial") => void;
@@ -737,6 +740,9 @@ export function bindDesktop(
   const reported = new Set<string>();
   let observed = false;
   let proposal: Proposal | undefined;
+  /** The host chose the current reads itself. A refusal says nothing about the request, so the
+   * Brain sees it without it counting against the answer. */
+  let opening: "next" | "now" | undefined;
   let count = 0;
   let retry: string | undefined;
   let status: string | undefined;
@@ -865,8 +871,8 @@ export function bindDesktop(
     } else if (result.kind === "refused") {
       const notice = fileNotice[result.code];
       if (source) refusedChanges.set(source, notice);
-      else refusedRead = { notice, group };
-      if (group) {
+      else if (!opening) refusedRead = { notice, group };
+      if (group && !opening) {
         group.blocked = true;
         group.refusal ??= notice;
       }
@@ -952,18 +958,21 @@ export function bindDesktop(
       if (!current() || result.kind === "cancelled")
         throw new Error("Desktop work is no longer current");
       if (!reading && view?.window?.app) options.workingIn?.({ app: view.window.app });
+      const guess = !!opening && result.kind === "refused";
       // A refused step can itself carry a fresh image. A list made alongside
       // an action is independent of its proof, and cannot prove the action by itself.
       if (
         group &&
+        !guess &&
         ((result.kind === "refused" &&
           !(reading && operation === "inspect_elements" && result.code === "UnknownCursor")) ||
           (result.kind === "action" &&
             (!result.completed || result.effect === "unknown" || !!result.plan?.stopped)))
       )
         group.blocked = true;
-      if (group && result.kind === "refused") group.refusal ??= refusalNotice(result.code);
-      const effective = evidence.record(`desktop_${operation}`, args, result);
+      if (group && !guess && result.kind === "refused")
+        group.refusal ??= refusalNotice(result.code);
+      const effective = !guess && evidence.record(`desktop_${operation}`, args, result);
       if (effective) options.blockedInput?.();
       else if (
         result.kind === "refused" &&
@@ -1088,6 +1097,7 @@ export function bindDesktop(
     ),
     desktop: {
       ...(!reading && options.references?.length && { references: options.references }),
+      ...(options.lookFirst && { openWith }),
       isCurrent: current,
       observationOnly: () =>
         !reading &&
@@ -1167,6 +1177,7 @@ export function bindDesktop(
     },
     async invoke(name, args, call) {
       const step = call.desktopBatch;
+      if (!step?.index) opening = opening === "next" ? "now" : undefined;
       if (!step || step.size === 1) {
         proposal = undefined;
         return perform(name, args, call);
@@ -1177,6 +1188,15 @@ export function bindDesktop(
       return group.start(step, isRead(name), () => perform(name, args, call, group));
     },
   };
+
+  /** What nearly every request looks up first. */
+  function openWith() {
+    // A question gets a single look at one window, so nothing else is read for it. A correction
+    // has only file tools and its own check of the original folder.
+    if (reading || correcting) return [];
+    opening = "next";
+    return openingReads(run.preview(), !!files);
+  }
 
   function stoppedRepeating(stepId?: string) {
     progress = undefined;

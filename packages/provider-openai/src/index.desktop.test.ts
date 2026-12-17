@@ -26,6 +26,7 @@ async function fixture(
   missedDelegationMs = 12,
   desktopClarificationMs = 120_000,
   userTurnGapMs = 12,
+  delegatedTurnGapMs = 10,
 ) {
   const sent: { type: string; event_id: string; delegation_id: string | null; content: string }[] =
     [];
@@ -57,6 +58,7 @@ async function fixture(
   const settled: OrdinaryDialogue[] = [];
   const routes: DesktopRouteReason[] = [];
   const phases: Parameters<NonNullable<LiveGatewayOptions["onDesktopSpeech"]>>[0][] = [];
+  const judging: string[] = [];
   const reads: VisualQuestion[] = [];
   const actions: VisualQuestion[] = [];
   const work: FunctionCall[] = [];
@@ -71,7 +73,8 @@ async function fixture(
     },
     timing: {
       userTurnGapMs,
-      delegatedTurnGapMs: 10,
+      delegatedTurnGapMs,
+      handoffSettleMs: 10,
       assistantTurnGapMs: 10,
       missedDelegationMs,
       desktopClarificationMs,
@@ -96,6 +99,9 @@ async function fixture(
     },
     onDesktopSpeech(event) {
       phases.push(event);
+    },
+    onDesktopJudging({ turnId }) {
+      judging.push(turnId);
     },
     onVisualQuestion(question) {
       reads.push(question);
@@ -139,6 +145,7 @@ async function fixture(
     sent,
     turns,
     phases,
+    judging,
     reads,
     actions,
     work,
@@ -1498,6 +1505,134 @@ test("late words after a local edge keep the hold and their early delegation", a
   expect(f.actions[1]?.delegationId).toBe("new");
   expect(f.judged.at(-1)?.dialogue[0]?.text).toBe(finderMove);
   expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "replace"]);
+});
+
+/** Long enough that a turn which ended within `SOON` can only have used the handoff. */
+const SLOW = 400;
+const SOON = 120;
+const unhurried = () => fixture("on", "desktop", 15, 12, 120_000, SLOW);
+
+test("a handoff after the microphone closes ends the turn without the full pause", async () => {
+  for (const handoff of ["before", "after"] as const) {
+    const f = await unhurried();
+    f.state.intent = "desktop";
+    f.gateway.desktopSpeechStarted(session);
+    f.speak("Open the export dialog");
+    if (handoff === "before") f.delegate("open");
+    f.gateway.desktopSpeechEnded(session);
+    if (handoff === "after") f.delegate("open");
+    await Bun.sleep(SOON);
+    expect(f.actions.map(({ question, delegationId }) => [question, delegationId])).toEqual([
+      ["Open the export dialog", "open"],
+    ]);
+  }
+});
+
+test("a handoff never ends a turn while the microphone is open or after speech resumes", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move the report");
+  f.delegate("early");
+  await Bun.sleep(SOON);
+  expect(f.judged).toHaveLength(0);
+
+  f.gateway.desktopSpeechEnded(session);
+  f.gateway.desktopSpeechStarted(session);
+  f.speak(" into Archive");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(SOON);
+  // The handoff came before these words, so they get the full pause.
+  expect(f.judged).toHaveLength(0);
+
+  f.delegate("again");
+  await Bun.sleep(SOON);
+  expect(f.actions.map(({ question, delegationId }) => [question, delegationId])).toEqual([
+    ["Move the report into Archive", "early"],
+  ]);
+});
+
+test("without a handoff or a microphone edge, a desktop turn keeps the full pause", async () => {
+  const silent = await unhurried();
+  silent.gateway.desktopSpeechStarted(session);
+  silent.speak("Open the export dialog");
+  silent.gateway.desktopSpeechEnded(session);
+  const edgeless = await unhurried();
+  edgeless.speak("Open the export dialog", "open");
+  await Bun.sleep(SOON);
+  expect(silent.judged).toHaveLength(0);
+  expect(edgeless.judged).toHaveLength(0);
+});
+
+test("words that arrive after the handoff are still part of the same request", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Export it");
+  f.gateway.desktopSpeechEnded(session);
+  f.delegate("export");
+  f.speak(" as a PNG");
+  await Bun.sleep(SOON);
+  expect(f.actions.map(({ question }) => question)).toEqual(["Export it as a PNG"]);
+});
+
+test("each late chunk of words gets time for the next one after a handoff", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, SLOW, 150);
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(100);
+  f.delegate("move");
+  f.speak(" the report");
+  // A repeated handoff can't take that time away.
+  f.delegate("again");
+  await Bun.sleep(100);
+  expect(f.judged).toHaveLength(0);
+  f.speak(" into Archive");
+  await Bun.sleep(200);
+  expect(f.actions.map(({ question }) => question)).toEqual(["Move the report into Archive"]);
+});
+
+test("a finished turn is announced as it is judged, under the id its request will carry", async () => {
+  const f = await fixture("on", "desktop");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open the export dialog", "open");
+  await Bun.sleep(20);
+  expect(f.judging).toEqual([]);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(60);
+  expect(f.judging).toHaveLength(1);
+  verdict.resolve("desktop");
+  await Bun.sleep(60);
+  expect(f.actions[0]!.turnId).toBe(f.judging[0]!);
+
+  // A correction belongs to the request that is already open.
+  f.state.intent = "desktop_followup";
+  f.speak("No, the other one");
+  await Bun.sleep(60);
+  expect(f.judging).toHaveLength(1);
+
+  const read = await fixture("read", "desktop");
+  read.speak("What does this say?", "look");
+  await Bun.sleep(60);
+  expect(read.judging).toEqual([]);
+});
+
+test("a late handoff for the words before a pause doesn't shorten the next pause", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move the report");
+  f.gateway.desktopSpeechEnded(session);
+  f.gateway.desktopSpeechStarted(session);
+  f.delegate("late");
+  f.speak(" into Archive");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(SOON);
+  expect(f.judged).toHaveLength(0);
 });
 
 test("a wordless edge times out closed and cannot donate a handoff to later speech", async () => {

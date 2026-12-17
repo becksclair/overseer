@@ -5,12 +5,19 @@ import {
   OPENAI_LIVE_DESKTOP_RULES,
   SPOKEN_FAREWELL_RULE,
 } from "@overseer/personas";
-import { DesktopAccess, type DesktopOwner, type DesktopRun } from "./desktop-access.ts";
+import {
+  DesktopAccess,
+  type DesktopAhead,
+  type DesktopOwner,
+  type DesktopRun,
+} from "./desktop-access.ts";
+import { openingReads, readAhead } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
+import type { FinderScope } from "./finder-files.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
 import type {
   AndroidScreenOffer,
@@ -327,7 +334,9 @@ export type OperatorRuntimeOptions = Omit<
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
-    files?: (run: DesktopRun) => Promise<DesktopFiles | undefined>;
+    files?: (
+      run: Pick<DesktopRun, "mode" | "signal" | "dispatchable" | "ready" | "fileScope">,
+    ) => Promise<DesktopFiles | undefined>;
     preview: DesktopAccess["options"]["preview"];
   };
   ledger?: Ledger;
@@ -3000,6 +3009,15 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   };
   let spokenDesktop: SpokenDesktop | undefined;
   let waitForDesktopStop: Promise<void> | undefined;
+  /** What was read while the latest turn was judged, for that turn's request alone. */
+  let preparedDesktop:
+    | {
+        turnId: string;
+        ahead: DesktopAhead;
+        native: SkyDesktop;
+        folder?: Promise<FinderScope["reopen"]>;
+      }
+    | undefined;
   const phrases = createDesktopPhrases();
   /** A withdrawn phrase ends its task at once, while its last input can still be returning. */
   let phraseSettled: Promise<unknown> | undefined;
@@ -3091,6 +3109,55 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (e.phase === "replace" && spokenDesktop)
       desktopTelemetry({ kind: "correction", id: spokenDesktop.run.id, status: "start" });
     desktopAccess.speech(owner, e.phase, e.turnId);
+  }
+
+  /**
+   * Look at the Mac while a finished turn is judged, so a request starts from the current screen
+   * without waiting for it. Anything else she said erases the look unread.
+   */
+  function desktopJudging(turn: {
+    voiceSessionId: string;
+    providerSessionId: string;
+    turnId: string;
+  }) {
+    const owner = desktopOwner(turn.voiceSessionId, turn.providerSessionId);
+    const desktop = options.desktop;
+    if (!owner || !desktop || !slot.free || spokenDesktop || waitForDesktopStop) return;
+    const ahead = desktopAccess?.ahead(owner, turn.turnId);
+    if (!ahead) return;
+    const opened = desktop.open();
+    if (!opened) return ahead.stop();
+    const { signal, current: isCurrent, speechEpoch } = ahead;
+    const ready = async () => isCurrent();
+    desktopTelemetry({ kind: "ahead", status: "start" });
+    signal.addEventListener(
+      "abort",
+      () => {
+        desktopTelemetry({ kind: "ahead", status: "cancelled" });
+        if (preparedDesktop?.ahead === ahead) preparedDesktop = undefined;
+      },
+      { once: true },
+    );
+    // Only what the request would look up first. Its folder listing needs the request's own grant.
+    const reads = openingReads(ahead.preview(), true).filter(
+      ({ name }) => name !== "desktop_list_folder",
+    );
+    const native = readAhead(opened, reads, {
+      signal,
+      isCurrent,
+      input: { ready, dispatchable: () => false, speechEpoch },
+    });
+    const scope: FinderScope = {};
+    const folder = desktop
+      .files?.({ mode: "on", signal, dispatchable: isCurrent, ready, fileScope: scope })
+      .then(
+        (files) => {
+          files?.dispose();
+          return scope.reopen ?? undefined;
+        },
+        () => undefined,
+      );
+    preparedDesktop = { turnId: turn.turnId, ahead, native, folder };
   }
 
   function allowDesktopPhrase(request: {
@@ -3215,6 +3282,17 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return;
     }
     desktopTelemetry({ kind: "request", id, status: "start" });
+    let prepared = preparedDesktop?.turnId === turnId ? preparedDesktop : undefined;
+    preparedDesktop = undefined;
+    if (readOnly || !prepared?.ahead.claim()) {
+      prepared?.ahead.stop();
+      prepared = undefined;
+    }
+    if (prepared) {
+      const { native } = prepared;
+      run.signal.addEventListener("abort", () => native.dispose(), { once: true });
+      desktopTelemetry({ kind: "ahead", id, status: "ok" });
+    }
     const { phrase } = q;
     if (!phrase) phrases.forget();
     const callCurrent = () => run.current() && desktopOwner(sessionId, providerSessionId) === owner;
@@ -3237,6 +3315,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Resolve the folder before the first tool call. Neither a voice read nor
       // navigation by the model can acquire additional file authority.
       const openFiles = async () => options.desktop?.files?.(run);
+      // The folder that was in front when she finished speaking. Only a new goal may take it, and
+      // if none was found the request looks for itself.
+      if (run.fileScope && run.fileScope.reopen === undefined) {
+        const folder = await prepared?.folder;
+        if (folder && (await run.ready())) run.fileScope.reopen = folder;
+      }
       // A phrase needs no files, so they are opened only if the Brain takes it over.
       let files = !readOnly && !phrase && slot.free ? await openFiles() : undefined;
       if (!callCurrent() || !(await run.ready())) {
@@ -3287,12 +3371,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           lookup: {
             kind: "desktop",
             bind: (admitted, current) => {
-              const native = options.desktop?.open();
+              const native = prepared?.native ?? options.desktop?.open();
+              prepared = undefined;
               if (!native) return;
               return bindDesktop(native, run, {
                 readOnly,
                 references: q.desktopReferences,
                 files,
+                lookFirst: true,
                 admitted,
                 current,
                 progress: (text, silent) => answer(text, true, silent),
@@ -5714,6 +5800,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return ledger.pendingTaskRequest(sessionId, task.taskId)?.kind;
     },
     desktopSpeech,
+    desktopJudging,
     allowDesktopPhrase,
     handleDesktopRequest: (question: VisualQuestion) => spokenDesktopRequest(question, false),
     /** A local Mac request stays with the foreground operator. Phone snapshots stay phone-scoped. */

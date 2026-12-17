@@ -13,6 +13,8 @@ import {
 } from "@overseer/operator-contract";
 import { DesktopAccess } from "./desktop-access.ts";
 import { bindDesktop } from "./desktop-binding.ts";
+import { desktopFileTools } from "./desktop-files-tools.ts";
+import type { DesktopFilesResult } from "./desktop-files.ts";
 import { parseSkyDesktopCall, skyDesktopTools } from "./sky-desktop-tools.ts";
 import type { SkyCause } from "./sky-desktop-native.ts";
 import type {
@@ -342,6 +344,179 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false) {
   }
   return { binding, batch, access, state, run };
 }
+
+test.each<
+  [string, { mode?: "read"; front?: string; files?: boolean; correcting?: boolean }, string[]]
+>([
+  ["nothing known in front", {}, ["desktop_list_windows"]],
+  ["an app in front", { front: "com.example.Notes" }, ["desktop_list_windows", "desktop_observe"]],
+  [
+    "an app in front and a folder open",
+    { front: "com.example.Notes", files: true },
+    ["desktop_list_windows", "desktop_observe", "desktop_list_folder"],
+  ],
+  [
+    "Finder in front of its open folder",
+    { front: "com.apple.finder", files: true },
+    ["desktop_list_windows", "desktop_list_folder"],
+  ],
+  [
+    "Finder without an open folder",
+    { front: "com.apple.finder" },
+    ["desktop_list_windows", "desktop_observe"],
+  ],
+  ["its own window in front", { front: "com.heliasar.overseer" }, ["desktop_list_windows"]],
+  ["a password manager in front", { front: "com.1password.1password" }, ["desktop_list_windows"]],
+  ["a question", { mode: "read", front: "com.example.Notes" }, []],
+  ["a correction of a finished file change", { files: true, correcting: true }, []],
+])("the opening reads with %s", (_name, { mode, front, files, correcting }, expected) => {
+  const latest = () =>
+    front ? { pid: 1, windowId: 2, appId: front, observedAtMs: Date.now() } : undefined;
+  const { signal } = new AbortController();
+  const binding = bindDesktop(
+    {
+      tools: skyDesktopTools,
+      invoke: () => Promise.reject(new Error("Not a lookup")),
+      isLatest: () => false,
+      dispose() {},
+    },
+    {
+      id: "run",
+      mode: mode ?? "on",
+      signal,
+      ...(correcting && { fileScope: { correcting: [] } }),
+      current: () => true,
+      ready: async () => true,
+      dispatchable: () => true,
+      speechEpoch: () => 0,
+      preview: latest,
+      finish() {},
+      cancel() {},
+    },
+    {
+      readOnly: mode === "read",
+      ...(files && {
+        files: {
+          tools: desktopFileTools,
+          sourceKey: () => undefined,
+          invoke: () => Promise.reject(new Error("Not a lookup")),
+          dispose() {},
+        },
+      }),
+      lookFirst: true,
+      admitted: Promise.resolve(true),
+      current: () => true,
+      progress() {},
+    },
+  );
+  const opening = binding.desktop!.openWith!();
+  expect(opening.map(({ name }) => name)).toEqual(expected);
+  // Each one has to pass as an ordinary proposal.
+  for (const { name, arguments: args } of opening)
+    expect(
+      binding.tools.find((tool) => tool.name === name)!.inputSchema.safeParse(args).success,
+    ).toBe(true);
+});
+
+const launched: SkyDesktopResult = {
+  kind: "action",
+  action: "desktop_launch_app",
+  completed: true,
+  effect: "verified",
+  proof: { kind: "app_window", observed: "com.example.Notes" },
+};
+const movedFile: DesktopFilesResult = {
+  kind: "action",
+  action: "desktop_move_file",
+  completed: true,
+  effect: "verified",
+  proof: { kind: "file_moved", folder: "folder", name: "report.txt", sourceAbsent: true },
+};
+
+test.each([
+  ["look", "desktop_observe", "PermissionRequired"],
+  ["look", "desktop_observe", "DesktopBusy"],
+  ["listing", "desktop_list_folder", "StaleEntry"],
+] as const)(
+  "a refused opening %s (%s, %s) never holds back a verified change, and the Brain's own does",
+  async (_, refusedRead, code) => {
+    for (const [change, args] of [
+      ["desktop_launch_app", { bundle_id: "com.example.Notes" }],
+      ["desktop_move_file", { source: "source", folder: "folder" }],
+    ] as const)
+      for (const opening of [true, false]) {
+        const refusal = { kind: "refused", code, reason: "" } as const;
+        const answer = (name: string) => {
+          if (name === refusedRead) return refusal;
+          if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+          if (name === "desktop_observe") return refusal;
+          if (name === "desktop_launch_app") return launched;
+          if (name === "desktop_move_file") return movedFile;
+          const root = { handle: "root", name: "Root", type: "folder" };
+          return {
+            kind: "entries",
+            root,
+            folder: "root",
+            folderName: "Root",
+            entries: [],
+            truncated: false,
+            complete: true,
+          };
+        };
+        const { signal } = new AbortController();
+        const binding = bindDesktop(
+          {
+            tools: skyDesktopTools,
+            invoke: async (name) => answer(name) as SkyDesktopResult,
+            isLatest: () => true,
+            dispose() {},
+          },
+          {
+            id: "run",
+            mode: "on",
+            signal,
+            current: () => true,
+            ready: async () => true,
+            dispatchable: () => true,
+            speechEpoch: () => 0,
+            preview: () => ({ pid: 1, windowId: 2, appId: "com.example.Notes", observedAtMs: 0 }),
+            finish() {},
+            cancel() {},
+          },
+          {
+            readOnly: false,
+            files: {
+              tools: desktopFileTools,
+              sourceKey: () => "source",
+              invoke: async (name) => answer(name) as DesktopFilesResult,
+              dispose() {},
+            },
+            lookFirst: true,
+            admitted: Promise.resolve(true),
+            current: () => true,
+            progress() {},
+          },
+        );
+        const reads = binding.desktop!.openWith!();
+        // The same reads, as the host's guess or as a later proposal from the Brain.
+        if (!opening)
+          await binding.invoke("desktop_list_windows", {}, { signal, toolCallId: "first" });
+        await Promise.all(
+          reads.map(({ name, arguments: input }, index) =>
+            binding.invoke(name, input, {
+              signal,
+              toolCallId: "read-" + index,
+              desktopBatch: { index, size: reads.length },
+            }),
+          ),
+        );
+        await binding.invoke(change, args, { signal, toolCallId: "change" });
+        // A launch settles a refused look, and a move settles no refusal of the Brain's own.
+        const settled = change === "desktop_launch_app" && refusedRead === "desktop_observe";
+        expect(binding.desktop!.canReport!("effect")).toBe(opening || settled);
+      }
+  },
+);
 
 const inspectStep = async (token: unknown) =>
   consumeComputerObservation(

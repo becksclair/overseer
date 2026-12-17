@@ -5,6 +5,15 @@ import { promisify } from "node:util";
 import { z } from "zod";
 
 const run = promisify(execFile);
+/** This app's own window is never the one a request is about. */
+export const OVERSEER_APP = "com.heliasar.overseer";
+/** Password managers. Their windows are only ever read when the request calls for it. */
+export const SECRET_APPS: ReadonlySet<string> = new Set([
+  "com.1password.1password",
+  "com.apple.Passwords",
+  "com.apple.keychainaccess",
+  "com.bitwarden.desktop",
+]);
 const pollMs = 1000;
 const timeoutMs = 2000;
 
