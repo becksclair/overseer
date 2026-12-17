@@ -52,6 +52,20 @@ Later that day a second signed call completed the same scene in Brave on applica
 
 The call before it failed because the scene was set up in Safari. Sky CUA refuses to type into Safari's text boxes, so the drawing was never labelled or saved.
 
+On December 17, three signed calls tested a faster start to Mac requests. The gateway now ends a Computer Use request sooner once the caller has clearly finished. The host reads the screen and the open folder while the request is still being judged. The table compares medians from the end of a spoken request with the passing call above.
+
+| Median from the end of the request | Before (1 call) | Now (3 calls) | Passing call |
+| ---------------------------------- | --------------: | ------------: | -----------: |
+| Request accepted                   |           3.1 s |         2.7 s |        2.7 s |
+| Request sent to the Brain          |           3.4 s |         2.9 s |        2.9 s |
+| First Mac input                    |           6.3 s |         4.8 s |        4.0 s |
+| First verified effect              |           6.9 s |         5.3 s |        4.7 s |
+| Kate's first sound                 |           2.5 s |         2.5 s |        2.6 s |
+
+Each call has six requests. Three or four of them reach an input and two or three a verified effect, so the last steps rest on few samples. Her first sound did not get faster.
+
+The first two calls ran on `9a8e6391` and failed. The third passed on `92ca0d33`. In that call, the correction and the stop both took effect before any file change. In the first, the file reached the wrong folder 0.3 s into the caller's correction. Kate moved it to the right one and said so. In the second, the caller said Stop 0.8 s after the move had finished and Kate stayed silent. She now says that the Stop came too late and what changed. Unit tests cover that answer, but no signed call has exercised it since. The second call also ended on a misheard goodbye. All three videos missed the quality bar. The passing call's lost 22 of 12,669 frame slots, with a longest gap of 423 ms. Nobody has listened to the mixes.
+
 On December 15, ten matched synthetic challenges on the exact Fireworks High router used two rows of digits. Only the earlier conversation identified the row and answer prefix. Alternating the order across pairs, both versions answered all ten correctly. A separate preliminary 7.6.0 run did not include the requested number in its description. Each run checked the request shape, transcript and replay.
 
 | Per challenge unless marked total            |           7.6.0 | Foreground image |

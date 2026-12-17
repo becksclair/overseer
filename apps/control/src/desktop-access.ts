@@ -20,8 +20,23 @@ type Connection = {
   pendingScope?: FinderScope;
   checked?: FinderScope["correcting"];
   run?: DesktopRun;
+  /** Reads made ahead for this turn while it is judged. */
+  ahead?: { turnId: string; stop: () => void };
   replacement?: { turnId: string; scope?: FinderScope; checked?: FinderScope["correcting"] };
 };
+/** Permission to read ahead of a turn's verdict. Only that turn's own request can keep it. */
+export type DesktopAhead = {
+  signal: AbortSignal;
+  current: () => boolean;
+  speechEpoch: () => number;
+  preview: () => DesktopPreviewWindow | undefined;
+  /** Ties it to the turn's request instead. False when it already ended. */
+  claim: () => boolean;
+  stop: () => void;
+};
+/** The screen has moved on by then, whatever the verdict. */
+export const aheadMs = 3000;
+
 export type DesktopRun = {
   id: string;
   mode: DesktopMode;
@@ -89,6 +104,7 @@ export class DesktopAccess {
 
   #revoke(c: Connection) {
     c.enabled = false;
+    c.ahead?.stop();
     c.checked = undefined;
     c.replacement = undefined;
     c.pendingScope = undefined;
@@ -134,6 +150,8 @@ export class DesktopAccess {
   speech(owner: DesktopOwner, phase: "start" | "resume" | "cancel" | "replace", turnId?: string) {
     const c = this.#connection;
     if (!c || !matches(c.owner, owner)) return;
+    // The verdict on that turn is in, or she is speaking again. Only its own request may go on.
+    if (phase !== "replace" || turnId !== c.ahead?.turnId) c.ahead?.stop();
     c.replacement = undefined;
     if (phase === "start") {
       c.hold ??= Promise.withResolvers<void>();
@@ -156,6 +174,37 @@ export class DesktopAccess {
     const c = this.#connection;
     if (c && c.owner.sessionId === sessionId && c.owner.connectionEpoch === epoch)
       this.speech(c.owner, "cancel");
+  }
+
+  /** Read ahead for a finished turn that is still being judged. Its speech hold stays in place. */
+  ahead(owner: DesktopOwner, turnId: string): DesktopAhead | undefined {
+    const c = this.#connection;
+    if (!c || c.run || !c.hold || this.mode(owner) !== "on") return;
+    c.ahead?.stop();
+    const abort = new AbortController();
+    const timer = setTimeout(() => stop(), aheadMs);
+    const release = () => {
+      clearTimeout(timer);
+      if (c.ahead === held) c.ahead = undefined;
+    };
+    const stop = () => {
+      release();
+      abort.abort();
+    };
+    const held = (c.ahead = { turnId, stop });
+    const current = () => !abort.signal.aborted && this.mode(owner) === "on";
+    return {
+      signal: abort.signal,
+      current,
+      speechEpoch: () => c.speechEpoch,
+      preview: () => (current() ? this.options.preview.latest() : undefined),
+      claim() {
+        if (c.ahead !== held || !current()) return false;
+        release();
+        return true;
+      },
+      stop,
+    };
   }
 
   begin(

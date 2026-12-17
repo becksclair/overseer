@@ -2090,7 +2090,8 @@ class StepHistory {
     previousApp: boolean,
     lookups: LookupHistory | undefined,
     matched: "visible" | "listed" | undefined,
-    failure?: WindowFailure,
+    failure: WindowFailure | undefined,
+    opening: boolean,
   ) {
     const reads = new Set<ReturnType<typeof lookupKind>>();
     const performed = this.hasFileChange(frames);
@@ -2260,7 +2261,9 @@ class StepHistory {
             ? ", metadata checks or extra searches of a completely listed folder cannot open a file or add a missing entry."
             : " cannot open a file."),
       );
+    // The host's own listing is only a starting point. The request may name another folder.
     const foldersChecked =
+      !opening &&
       completeListings &&
       frames.every(({ data }) => (data as { kind?: string } | undefined)?.kind !== "refused");
     if (readOnlyView)
@@ -2706,6 +2709,8 @@ export class ObservationRun {
   readonly #invalid = new Set<string>();
   readonly #evidence = new Set<string>();
   #wireStep = 0;
+  /** The host's own reads came first, so the first request already carries their results. */
+  #opened = false;
   readonly #task = {};
   #closed = false;
   #prefix?: Prefix;
@@ -3014,10 +3019,22 @@ export class ObservationRun {
         return slot.frame;
       });
       const images = frames.filter((frame) => frame.image);
-      if (!signal || signal.aborted || !this.current() || !!this.#prefix !== !!frames.length)
+      const opening = this.#opened && !this.#prefix;
+      if (
+        !signal ||
+        signal.aborted ||
+        !this.current() ||
+        (!!this.#prefix || opening) !== !!frames.length
+      )
         throw unavailable();
       if (desktop && (await abortable(() => desktop.beforeSend(), signal)) !== true)
         throw unavailable();
+      const reads = frames.length ? undefined : desktop?.openWith?.();
+      if (reads?.length) {
+        this.#opened = true;
+        this.#startLookups(ctx);
+        return this.#proposeReads(reads);
+      }
       this.#stage = "transport";
       if (signal.aborted || !this.current() || completionsAmbientSettings().length)
         throw unavailable();
@@ -3075,7 +3092,8 @@ export class ObservationRun {
       // call. It contributes no new evidence to the other tools' guidance.
       const evidence = frames.filter((frame) => !priorListing(frame));
       const matched = this.#lookups?.matchingListing(evidence, this.#ids, this.#edits);
-      const failure = windowFailure(evidence, this.#windowFailure);
+      // The Brain never asked for the host's own look, so its refusal is no reason to stop.
+      const failure = opening ? undefined : windowFailure(evidence, this.#windowFailure);
       let sent = false;
       let begun = false;
       let prefix: Prefix | undefined;
@@ -3106,7 +3124,13 @@ export class ObservationRun {
           };
         },
         validate: (body: Record<string, unknown>) => {
-          prefix = validateRequest(body, this.#names, this.#prefix, frames, !!this.#steps);
+          prefix = validateRequest(
+            body,
+            this.#names,
+            opening ? "opening" : this.#prefix,
+            frames,
+            !!this.#steps,
+          );
           if (desktop) {
             if (reportOnly) {
               // This is a text-only request, not another opportunity to propose
@@ -3155,6 +3179,7 @@ export class ObservationRun {
                       ? "listed"
                       : undefined,
                   failure,
+                  opening,
                 );
                 if (typeof check === "string") {
                   if (check && fits(history + check)) {
@@ -3348,15 +3373,7 @@ export class ObservationRun {
       if (desktop && first) {
         this.#windowFailure = failure;
         this.#creditProgress(frames);
-        if (
-          !frames.length &&
-          desktop.finishOnRepeat &&
-          this.#names.includes("desktop_list_folder") &&
-          !requestedPolling(ctx)
-        ) {
-          this.#lookups = new LookupHistory();
-          this.#allowPriorListing = !freshLookup.test(request ?? "");
-        }
+        if (!frames.length) this.#startLookups(ctx);
       }
       if (
         correction === "complete" &&
@@ -3470,6 +3487,51 @@ export class ObservationRun {
       this.reportRejection(rejection);
       throw unavailable();
     }
+  }
+
+  #startLookups(ctx: TranscriptContext) {
+    if (
+      !this.#desktop?.finishOnRepeat ||
+      !this.#names.includes("desktop_list_folder") ||
+      requestedPolling(ctx)
+    )
+      return;
+    this.#lookups = new LookupHistory();
+    this.#allowPriorListing = !freshLookup.test(currentRequest(ctx) ?? "");
+  }
+
+  /** The host's reads as this run's first proposal. No request is sent for it. */
+  #proposeReads(reads: readonly { name: string; arguments: object }[]) {
+    const { api, provider, id: model } = this.route.model;
+    const calls: ToolCall[] = reads.map(({ name, arguments: args }) => {
+      const tool = this.binding.tools.find((entry) => entry.name === name);
+      if (!desktopRead(name) || !tool?.inputSchema.safeParse(args).success)
+        throw this.#failure("invalid_tool");
+      const id = `call_${crypto.randomUUID().replaceAll("-", "")}`;
+      return { type: "toolCall", id, name, arguments: args as ToolCall["arguments"] };
+    });
+    const answer: AssistantMessage = {
+      role: "assistant",
+      api,
+      provider,
+      model,
+      timestamp: Date.now(),
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse",
+      content: calls,
+    };
+    const content = this.#content(answer, calls, [], false);
+    if (content === "report") throw unavailable();
+    const stream = createAssistantMessageEventStream();
+    stream.end({ ...answer, content });
+    return stream;
   }
 
   #withoutCursor(call: ToolCall) {
@@ -3732,7 +3794,7 @@ function continuation(ctx: TranscriptContext, frames: Frame[]): TranscriptContex
 function validateRequest(
   body: Record<string, unknown>,
   names: string[],
-  prefix: Prefix | undefined,
+  prefix: Prefix | "opening" | undefined,
   frames: Frame[],
   compact: boolean,
 ) {
@@ -3755,6 +3817,9 @@ function validateRequest(
   const images = frames.filter((frame) => frame.image);
   const end = messages.length - frames.length - 1 - (images.length ? 1 : 0);
   const history = messages.slice(0, end);
+  // No earlier request pinned the conversation before the host's own reads, so this one does.
+  if (prefix === "opening")
+    prefix = end > 0 ? { digest: digest([history, tools]), length: end } : undefined;
   if (!prefix || digest([history, tools]) !== prefix.digest) throw unavailable();
   const call = messages[end];
   if (

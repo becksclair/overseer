@@ -1,14 +1,13 @@
 import { consumeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopPhrase } from "@overseer/provider-openai";
 import type { DesktopOwner } from "./desktop-access.ts";
-import type { DesktopPreviewWindow } from "./desktop-preview.ts";
+import { OVERSEER_APP, type DesktopPreviewWindow } from "./desktop-preview.ts";
 import type { SkyDesktopObservation, SkyDesktopResult } from "./sky-desktop.ts";
 
 type Scroll = Extract<DesktopPhrase, { kind: "scroll" }>;
 type Command = Extract<DesktopPhrase, { kind: "key" }>["command"];
 type View = Omit<SkyDesktopObservation, "png">;
 
-const OVERSEER = "com.heliasar.overseer";
 /** Apps where every key below does what it says. Any other app is left to the Brain. */
 const browsers = new Set(
   `com.apple.safari com.apple.safaritechnologypreview
@@ -38,7 +37,7 @@ const notches = { step: 3, half: 4, page: 7 } satisfies Record<Scroll["amount"],
 
 function knows(appId: string, phrase: DesktopPhrase) {
   const app = appId.toLowerCase();
-  if (app === OVERSEER) return false;
+  if (app === OVERSEER_APP) return false;
   if (phrase.kind !== "key") return true;
   return (phrase.command.endsWith("_tab") ? tabbed : browsers).has(app);
 }

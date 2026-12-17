@@ -12,6 +12,7 @@ import { FIREWORKS_BRAIN_MODEL, OperatorUnavailableError } from "@overseer/opera
 import { OpenAiLiveGateway, type TurnIntent } from "@overseer/provider-openai";
 import type { DesktopPreviewWindow } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
+import type { FinderScope } from "./finder-files.ts";
 import { Ledger } from "./ledger.ts";
 import { BRAIN_PROJECT_ID, DEFAULT_BRAIN_MODEL, OperatorDrivers } from "./operator-drivers.ts";
 import { createOperatorRuntime, type OperatorRuntimeOptions } from "./runtime.ts";
@@ -72,6 +73,8 @@ function fakeMac() {
     position: 0,
     inputs: [] as MacOperation[],
     captures: 0,
+    /** Every picture handed out, to check that it was erased. */
+    pictures: [] as Uint8Array[],
     /** Runs as an input arrives. Its outcome replaces a confirmed one that moved the page. */
     onInput: undefined as ((count: number) => SkyOutcome | void | Promise<void>) | undefined,
     onCapture: undefined as (() => void | Promise<void>) | undefined,
@@ -89,8 +92,10 @@ function fakeMac() {
     async capture() {
       mac.captures++;
       await mac.onCapture?.();
+      const picture = new Uint8Array(png);
+      mac.pictures.push(picture);
       return {
-        png: new Uint8Array(png),
+        png: picture,
         digest: String(mac.position),
         width: 800,
         height: 600,
@@ -176,7 +181,7 @@ async function call({ on = true } = {}) {
 
   let runtime: Awaited<ReturnType<typeof createOperatorRuntime>>;
   let push: ((event: object) => void) | undefined;
-  const state = { intent: "desktop" as TurnIntent };
+  const state = { intent: "desktop" as TurnIntent | Promise<TurnIntent> };
   const judged: string[] = [];
   const sent: { type: string; content?: string }[] = [];
   const gateway = new OpenAiLiveGateway({
@@ -203,6 +208,7 @@ async function call({ on = true } = {}) {
     desktopMode: (id, live) => runtime.desktopMode(id, live),
     waitingTask: (id) => runtime.waitingTask(id),
     onDesktopSpeech: (edge) => runtime.desktopSpeech(edge),
+    onDesktopJudging: (turn) => runtime.desktopJudging(turn),
     onDesktopRoute: (operation) => desktopTelemetry({ kind: "route", operation }),
     onDesktopRequest: (request) => runtime.handleDesktopRequest(request),
     desktopWaiting: (id) => runtime.desktopWaiting(id),
@@ -212,7 +218,14 @@ async function call({ on = true } = {}) {
   });
 
   const { mac, native } = fakeMac();
-  const files = { opened: 0 };
+  const files = {
+    opened: 0,
+    /** The folder in front, pinned by the first lookup that finds it. */
+    folder: undefined as FinderScope["reopen"],
+    lookups: 0,
+    /** Holds every lookup back until it settles. */
+    ready: undefined as Promise<void> | undefined,
+  };
   let watching = false;
   runtime = await createOperatorRuntime({
     ledger,
@@ -224,9 +237,14 @@ async function call({ on = true } = {}) {
     desktop: {
       installed: () => true,
       open: () => skyDesktop(native),
-      files: async () => {
+      files: async ({ fileScope }) => {
         files.opened++;
-        return undefined;
+        await files.ready;
+        if (files.folder && fileScope && fileScope.reopen === undefined) {
+          files.lookups++;
+          fileScope.reopen = files.folder;
+        }
+        return fileScope?.reopen?.(fileScope);
       },
       preview: {
         start: () => void (watching = true),
@@ -720,4 +738,217 @@ test("reaching the end of a page is reported, not claimed as a scroll", async ()
   // Nothing moved, so there is nothing to repeat.
   await c.ask("Again.");
   expect(c.judged).toEqual(["Again."]);
+});
+
+/** The Brain replies to its first request, so every picture it got was the host's. */
+function answerAtOnce({ brain, prompts }: Call) {
+  brain.inspect((messages) => {
+    prompts.push(JSON.stringify(messages));
+    brain.end({});
+    brain.answer(() => "[observed] The Brain answered.");
+  });
+}
+const erased = (c: Call) => c.mac.pictures.every((picture) => picture.every((byte) => byte === 0));
+const ahead = (c: Call) =>
+  c
+    .rows()
+    .filter(({ kind }) => kind === "ahead")
+    .map(({ status }) => status);
+
+test("the Mac is read while a request is judged, and the Brain starts from that one look", async () => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  answerAtOnce(c);
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  await Bun.sleep(20);
+  // Nobody has decided what she wants yet, so nothing has been asked, saved or logged.
+  expect(c.prompts).toEqual([]);
+  expect(c.events().filter(({ taskId }) => taskId)).toEqual([]);
+
+  verdict.resolve("desktop");
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.prompts).toHaveLength(1);
+  expect(c.prompts[0]).toContain("private-window");
+  expect(c.mac.captures).toBe(1);
+  expect(ahead(c)).toEqual(["start", "ok"]);
+  expect(erased(c)).toBe(true);
+  expect(c.trace()).not.toMatch(/private-/u);
+});
+
+test.each<[string, (c: Call, decide: (intent: TurnIntent) => void) => void | Promise<void>]>([
+  ["it was only talk", (_, decide) => decide("none")],
+  ["it was ordinary work", (_, decide) => decide("delegate")],
+  ["the judge is unsure", (_, decide) => decide("unsure")],
+  ["she said to stop", (_, decide) => decide("cancel")],
+  ["she speaks again", (c) => void c.speech("start")],
+  ["Computer Use is turned off", (c) => c.computerUse(false)],
+])("a look made while judging is erased unread when %s", async (_, end) => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  c.hear("What a private day this was.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  await Bun.sleep(5);
+  await end(c, verdict.resolve);
+  await until(() => ahead(c).length === 2, "the look to end");
+  await until(() => erased(c), "the picture to be erased");
+  expect(ahead(c)).toEqual(["start", "cancelled"]);
+  expect(c.prompts).toEqual([]);
+  expect(c.mac.inputs).toEqual([]);
+  expect(JSON.stringify([c.events(), c.sent])).not.toMatch(/private-(?:app|title|window)/u);
+  expect(c.trace()).not.toMatch(/private-/u);
+  verdict.resolve("none");
+});
+
+test("a look still being taken when the verdict rules it out is erased as it arrives", async () => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  const shutter = Promise.withResolvers<void>();
+  c.mac.onCapture = () => shutter.promise;
+  c.hear("What a private day this was.");
+  await until(() => c.mac.captures === 1, "the early look");
+  verdict.resolve("none");
+  await until(() => ahead(c).length === 2, "the look to end");
+  shutter.resolve();
+  await until(() => c.mac.pictures.length === 1, "the late picture");
+  await until(() => erased(c), "the picture to be erased");
+  expect(c.prompts).toEqual([]);
+});
+
+test("a request never starts from an early look at a window that is no longer in front", async () => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  answerAtOnce(c);
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  c.mac.window = { ...c.mac.window, windowId: 21, title: "private-second" };
+  verdict.resolve("desktop");
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.mac.captures).toBe(2);
+  expect(c.prompts[0]).toContain("private-second");
+  expect(c.prompts[0]).not.toContain("private-title");
+  expect(erased(c)).toBe(true);
+});
+
+test("a request held by new speech starts from the screen as it is afterwards", async () => {
+  const c = await call();
+  const lookup = Promise.withResolvers<void>();
+  c.files.ready = lookup.promise;
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  answerAtOnce(c);
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  verdict.resolve("desktop");
+  await until(() => ahead(c).includes("ok"), "the request to take the early look");
+
+  // She talks before the request has used it, and it turns out to be nothing to do with it.
+  c.state.intent = "none";
+  c.speech("start");
+  c.hear("What a private day this was.");
+  c.speech("end");
+  lookup.resolve();
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.mac.captures).toBe(2);
+  expect(erased(c)).toBe(true);
+});
+
+test("a look the opening skipped is never served to the Brain later", async () => {
+  const c = await call();
+  const verdict = Promise.withResolvers<TurnIntent>();
+  c.state.intent = verdict.promise;
+  const { window } = c.mac;
+  const { pid, windowId: window_id } = window;
+  c.brain.inspect((messages) => {
+    c.prompts.push(JSON.stringify(messages));
+    const first = c.prompts.length === 1;
+    c.mac.window = window;
+    const toolArguments = JSON.stringify({ pid, window_id });
+    c.brain.end(first ? { toolCall: "desktop_observe", toolArguments } : {});
+    c.brain.answer(() => (first ? "" : "[observed] The Brain answered."));
+  });
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.mac.pictures.length === 1, "the early look");
+  c.mac.window = { ...window, appId: "com.heliasar.overseer" };
+  verdict.resolve("desktop");
+  await until(() => c.outcomes().length > 0, "the answer");
+  expect(c.prompts).toHaveLength(2);
+  expect(c.mac.captures).toBe(2);
+});
+
+test("stopping a request leaves the next one free to read ahead", async () => {
+  const c = await call();
+  c.brain.inspect((messages) => {
+    c.prompts.push(JSON.stringify(messages));
+    // Still thinking when she stops it.
+    return new Response(new ReadableStream(), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  c.hear("Tidy up the private drawing.");
+  await until(() => c.prompts.length === 1, "the first Brain request");
+  c.state.intent = "cancel";
+  c.speech("start");
+  c.hear("Stop.");
+  c.speech("end");
+  await until(() => c.outcomes().length === 1, "the request to stop");
+
+  const before = ahead(c).length;
+  c.state.intent = "desktop";
+  answerAtOnce(c);
+  await c.ask("Tidy up the private drawing again.");
+  expect(ahead(c).slice(before)).toEqual(["start", "ok"]);
+});
+
+test("the folder found while judging is the request's folder, and is looked up once", async () => {
+  const c = await call();
+  const scopes: unknown[] = [];
+  let disposed = 0;
+  c.files.folder = (scope) => {
+    scopes.push(scope);
+    return {
+      tools: [],
+      sourceKey: () => undefined,
+      invoke: () => Promise.reject(new Error("Unexpected file work")),
+      dispose: () => void disposed++,
+    };
+  };
+  c.state.intent = "none";
+  c.hear("What a private day this was.");
+  await until(() => ahead(c).length === 2, "the first verdict");
+  expect(c.files.lookups).toBe(1);
+
+  c.state.intent = "desktop";
+  await c.ask("Tidy up the private drawing.");
+  // Once for the small talk, once for the request. Neither shares the other's grant.
+  expect(c.files.lookups).toBe(2);
+  expect(scopes).toHaveLength(3);
+  expect(new Set(scopes).size).toBe(3);
+  await until(() => disposed >= 3, "every folder to be closed");
+});
+
+test.each(["com.heliasar.overseer", "com.1password.1password"])(
+  "no picture is taken early with %s in front",
+  async (appId) => {
+    const c = await call();
+    c.mac.window = { ...c.mac.window, appId };
+    c.state.intent = "none";
+    c.hear("What a private day this was.");
+    await until(() => ahead(c).length === 2, "the verdict");
+    expect(c.mac.captures).toBe(0);
+  },
+);
+
+test("nothing is read early with Computer Use off", async () => {
+  const c = await call({ on: false });
+  c.state.intent = "none";
+  c.hear("What a private day this was.");
+  await until(() => c.judged.length > 0, "the verdict");
+  await Bun.sleep(20);
+  expect(ahead(c)).toEqual([]);
+  expect(c.mac.captures).toBe(0);
 });

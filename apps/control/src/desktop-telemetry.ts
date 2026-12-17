@@ -19,6 +19,8 @@ const kinds = [
   "hold",
   "edge",
   "input_check",
+  /** Reads made ahead of a verdict: started, used by that request, or erased. */
+  "ahead",
   "request",
   "decision",
   "capture",

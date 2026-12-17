@@ -1,6 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import {
   createDecisionsClassifier,
+  DEFAULT_TIMING,
   type DesktopHostLabel,
   OpenAiLiveGateway,
   type DesktopRouteReason,
@@ -26,6 +27,7 @@ async function fixture(
   missedDelegationMs = 12,
   desktopClarificationMs = 120_000,
   userTurnGapMs = 12,
+  pauses: LiveGatewayOptions["timing"] = {},
 ) {
   const sent: { type: string; event_id: string; delegation_id: string | null; content: string }[] =
     [];
@@ -57,6 +59,7 @@ async function fixture(
   const settled: OrdinaryDialogue[] = [];
   const routes: DesktopRouteReason[] = [];
   const phases: Parameters<NonNullable<LiveGatewayOptions["onDesktopSpeech"]>>[0][] = [];
+  const judging: string[] = [];
   const reads: VisualQuestion[] = [];
   const actions: VisualQuestion[] = [];
   const work: FunctionCall[] = [];
@@ -72,10 +75,13 @@ async function fixture(
     timing: {
       userTurnGapMs,
       delegatedTurnGapMs: 10,
+      handoffWordsMs: 10,
+      handoffSettleMs: 10,
       assistantTurnGapMs: 10,
       missedDelegationMs,
       desktopClarificationMs,
       orphanDelegationMs,
+      ...pauses,
     },
     onTurn(turn) {
       turns.push(turn);
@@ -96,6 +102,9 @@ async function fixture(
     },
     onDesktopSpeech(event) {
       phases.push(event);
+    },
+    onDesktopJudging({ turnId }) {
+      judging.push(turnId);
     },
     onVisualQuestion(question) {
       reads.push(question);
@@ -139,6 +148,7 @@ async function fixture(
     sent,
     turns,
     phases,
+    judging,
     reads,
     actions,
     work,
@@ -181,6 +191,19 @@ const moved = (length: number) => {
 const contextAt = (f: Awaited<ReturnType<typeof fixture>>, usage_ratio: number) =>
   f.emit({ type: "session.usage.updated", context_window: { usage_ratio } });
 
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** A Mac request that is over, with a Stop as the next thing she says. */
+async function finishedBefore(report: string, label?: DesktopHostLabel, lateStopMs = 5_000) {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 12, { lateStopMs });
+  f.state.intent = "desktop";
+  f.speak("File my documents", "file");
+  await Bun.sleep(35);
+  expect(f.result(f.actions[0]!, report, false, label)).toBe(true);
+  f.state.intent = "cancel";
+  return f;
+}
+
 async function finished(report: string, hostLabel?: DesktopHostLabel, ratio?: number) {
   const f = await fixture();
   if (ratio !== undefined) contextAt(f, ratio);
@@ -194,6 +217,66 @@ async function finished(report: string, hostLabel?: DesktopHostLabel, ratio?: nu
   await Bun.sleep(35);
   return { f, delivery, status: lastReport(f.sent) };
 }
+
+const oneMove = { scope: "verified", moves: 1, renames: 0 } as const;
+
+test("a Stop said just after the Mac finished hears that it was too late, and what changed", async () => {
+  for (const handoff of [undefined, "late"]) {
+    const f = await finishedBefore("Moved it to Archive.", oneMove);
+    const before = f.sent.length;
+    f.speak("Stop, Kate, leave it where it is.", handoff);
+    await Bun.sleep(35);
+    const { spoken, data } = lastReport(f.sent.slice(before));
+    expect(spoken).toStartWith("She said Stop just after this Mac request had finished");
+    expect(spoken).toContain("1 file move");
+    expect(data).toBe("Moved it to Archive.");
+    const closed = f.sent.slice(before).filter((message) => message.delegation_id === "late");
+    expect(closed).toHaveLength(handoff ? 1 : 0);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(f.work).toEqual([]);
+
+    // It is said once. Another Stop has nothing left to be late for.
+    const after = f.sent.length;
+    f.speak("Stop.");
+    await Bun.sleep(35);
+    expect(f.sent.slice(after).filter(({ content }) => content?.includes("Archive"))).toEqual([]);
+  }
+});
+
+test.each<[string, TurnIntent, boolean]>([
+  ["a Stop said in two parts still hears that it was too late", "cancel", true],
+  ["words replaced before they were known to be a Stop bring nothing back", "none", false],
+])("%s", async (_, first, told) => {
+  const f = await finishedBefore("Moved it to Archive.", oneMove);
+  const before = f.sent.length;
+  const verdict = Promise.withResolvers<TurnIntent>();
+  let judged = 0;
+  f.state.classify = async () => (judged++ ? "cancel" : verdict.promise);
+  f.speak("Stop, Kate.");
+  await Bun.sleep(35);
+  f.speak("Leave it where it is.");
+  verdict.resolve(first);
+  await Bun.sleep(60);
+  expect(judged).toBe(2);
+  const reports = f.sent.slice(before).filter(({ content }) => content?.includes("Archive"));
+  expect(reports.length > 0).toBe(told);
+  expect(f.work).toEqual([]);
+});
+
+test.each<[string, DesktopHostLabel | undefined, number, (f: Fixture) => void]>([
+  ["she has had time to hear the result", oneMove, 30, () => {}],
+  ["the request only looked", "observed", 5_000, () => {}],
+  ["Computer Use was turned off", oneMove, 5_000, (f) => (f.state.mode = undefined)],
+  ["the call moved to another connection", oneMove, 5_000, (f) => void f.state.epoch++],
+])("a late Stop repeats no report when %s", async (_, label, lateStopMs, change) => {
+  const f = await finishedBefore("Moved it to Archive.", label, lateStopMs);
+  change(f);
+  await Bun.sleep(40);
+  const before = f.sent.length;
+  f.speak("Stop, Kate.");
+  await Bun.sleep(35);
+  expect(f.sent.slice(before).filter(({ content }) => content?.includes("Archive"))).toEqual([]);
+});
 
 test.each([1280, 1281, 1346, 1600, 5000])(
   "a Mac report of %d characters keeps its closing exception on delivery and status",
@@ -1498,6 +1581,234 @@ test("late words after a local edge keep the hold and their early delegation", a
   expect(f.actions[1]?.delegationId).toBe("new");
   expect(f.judged.at(-1)?.dialogue[0]?.text).toBe(finderMove);
   expect(f.phases.map((e) => e.phase)).toEqual(["start", "replace", "start", "replace"]);
+});
+
+/** Long enough that a turn which ended within `SOON` can only have used the handoff. */
+const SLOW = 400;
+const SOON = 120;
+const unhurried = () => fixture("on", "desktop", 15, 12, 120_000, SLOW);
+
+test("a handoff after the microphone closes ends the turn without the full pause", async () => {
+  for (const handoff of ["before", "after"] as const) {
+    const f = await unhurried();
+    f.state.intent = "desktop";
+    f.gateway.desktopSpeechStarted(session);
+    f.speak("Open the export dialog");
+    if (handoff === "before") f.delegate("open");
+    f.gateway.desktopSpeechEnded(session);
+    if (handoff === "after") f.delegate("open");
+    await Bun.sleep(SOON);
+    expect(f.actions.map(({ question, delegationId }) => [question, delegationId])).toEqual([
+      ["Open the export dialog", "open"],
+    ]);
+  }
+});
+
+test("a handoff never ends a turn while the microphone is open or after speech resumes", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move the report");
+  f.delegate("early");
+  await Bun.sleep(SOON);
+  expect(f.judged).toHaveLength(0);
+
+  f.gateway.desktopSpeechEnded(session);
+  f.gateway.desktopSpeechStarted(session);
+  f.speak(" into Archive");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(SOON);
+  // The handoff came before these words, so they get the full pause.
+  expect(f.judged).toHaveLength(0);
+
+  f.delegate("again");
+  await Bun.sleep(SOON);
+  expect(f.actions.map(({ question, delegationId }) => [question, delegationId])).toEqual([
+    ["Move the report into Archive", "early"],
+  ]);
+});
+
+test("without a handoff or a microphone edge, a desktop turn keeps the full pause", async () => {
+  const silent = await unhurried();
+  silent.gateway.desktopSpeechStarted(session);
+  silent.speak("Open the export dialog");
+  silent.gateway.desktopSpeechEnded(session);
+  const edgeless = await unhurried();
+  edgeless.speak("Open the export dialog", "open");
+  await Bun.sleep(SOON);
+  expect(silent.judged).toHaveLength(0);
+  expect(edgeless.judged).toHaveLength(0);
+});
+
+test("words that arrive after the handoff are still part of the same request", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Export it");
+  f.gateway.desktopSpeechEnded(session);
+  f.delegate("export");
+  f.speak(" as a PNG");
+  await Bun.sleep(SOON);
+  expect(f.actions.map(({ question }) => question)).toEqual(["Export it as a PNG"]);
+});
+
+test("each late chunk of words gets time for the next one after a handoff", async () => {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, SLOW, { handoffWordsMs: 150 });
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(100);
+  f.delegate("move");
+  f.speak(" the report");
+  // A repeated handoff can't take that time away.
+  f.delegate("again");
+  await Bun.sleep(100);
+  expect(f.judged).toHaveLength(0);
+  f.speak(" into Archive");
+  await Bun.sleep(200);
+  expect(f.actions.map(({ question }) => question)).toEqual(["Move the report into Archive"]);
+});
+
+type Moment = [at: number, what: "close" | "reopen" | "handoff" | { words: string }];
+
+/** Plays a request at the pauses a real call uses and returns when each turn was judged. */
+async function atRealPace(mode: "read" | "on", moments: Moment[]) {
+  const f = await fixture(mode, "desktop", 15, 12, 120_000, 12, DEFAULT_TIMING);
+  const judged: [at: number, text: string][] = [];
+  let now = 0;
+  f.state.classify = async ({ dialogue }) => {
+    judged.push([now, dialogue.at(-1)!.text]);
+    return "desktop";
+  };
+  jest.useFakeTimers();
+  try {
+    f.gateway.desktopSpeechStarted(session);
+    for (; now < 6_000; now += 10) {
+      for (const [at, what] of moments) {
+        if (at !== now) continue;
+        if (what === "close") f.gateway.desktopSpeechEnded(session);
+        else if (what === "reopen") f.gateway.desktopSpeechStarted(session);
+        else if (what === "handoff") f.delegate("handoff-" + at);
+        else f.speak(what.words);
+      }
+      jest.advanceTimersByTime(10);
+      await Promise.resolve();
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+  return judged;
+}
+
+test.each<[string, string, Moment[]]>([
+  [
+    "words a second behind the last ones",
+    "Delete the draft copy only",
+    [
+      [10, "close"],
+      [20, { words: "Delete the draft" }],
+      [620, "handoff"],
+      [1_000, { words: " copy only" }],
+    ],
+  ],
+  [
+    "an immediate handoff",
+    "Move the report into Archive",
+    [
+      [50, "close"],
+      [60, "handoff"],
+      [200, { words: "Move the report" }],
+      [1_150, { words: " into Archive" }],
+    ],
+  ],
+  [
+    "a pause that was handed off",
+    "Move the report into Archive",
+    [
+      [50, { words: "Move the report" }],
+      [100, "close"],
+      [300, "handoff"],
+      [1_100, "reopen"],
+      [1_500, { words: " into Archive" }],
+      [1_600, "close"],
+    ],
+  ],
+  [
+    "a late handoff for the words before a pause",
+    "Move the report into Archive",
+    [
+      [50, { words: "Move the report" }],
+      [100, "close"],
+      [600, "reopen"],
+      [1_200, "close"],
+      [1_250, "handoff"],
+      [2_180, { words: " into Archive" }],
+    ],
+  ],
+])("at real pace, %s keeps one request whole", async (_, whole, moments) => {
+  expect((await atRealPace("on", moments)).map(([, text]) => text)).toEqual([whole]);
+});
+
+test("at real pace, a handoff saves most of the pause, and only with Computer Use on", async () => {
+  const moments: Moment[] = [
+    [10, { words: "Open the export dialog" }],
+    [100, "close"],
+    [400, "handoff"],
+  ];
+  const [[on]] = (await atRealPace("on", moments)) as [[number, string]];
+  expect(on).toBeWithin(1_090, 1_131);
+
+  // What an ordinary call did before: the pause after a handoff starts again with new words.
+  const [[off, text]] = (await atRealPace("read", [
+    [10, "close"],
+    [20, { words: "Delete the draft" }],
+    [620, "handoff"],
+    [1_000, { words: " copy only" }],
+  ])) as [[number, string]];
+  expect(text).toBe("Delete the draft copy only");
+  expect(off).toBeWithin(1_880, 1_921);
+});
+
+test("a finished turn is announced as it is judged, under the id its request will carry", async () => {
+  const f = await fixture("on", "desktop");
+  const verdict = Promise.withResolvers<TurnIntent>();
+  f.state.intent = verdict.promise;
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Open the export dialog", "open");
+  await Bun.sleep(20);
+  expect(f.judging).toEqual([]);
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(60);
+  expect(f.judging).toHaveLength(1);
+  verdict.resolve("desktop");
+  await Bun.sleep(60);
+  expect(f.actions[0]!.turnId).toBe(f.judging[0]!);
+
+  // A correction belongs to the request that is already open.
+  f.state.intent = "desktop_followup";
+  f.speak("No, the other one");
+  await Bun.sleep(60);
+  expect(f.judging).toHaveLength(1);
+
+  const read = await fixture("read", "desktop");
+  read.speak("What does this say?", "look");
+  await Bun.sleep(60);
+  expect(read.judging).toEqual([]);
+});
+
+test("a late handoff for the words before a pause doesn't shorten the next pause", async () => {
+  const f = await unhurried();
+  f.state.intent = "desktop";
+  f.gateway.desktopSpeechStarted(session);
+  f.speak("Move the report");
+  f.gateway.desktopSpeechEnded(session);
+  f.gateway.desktopSpeechStarted(session);
+  f.delegate("late");
+  f.speak(" into Archive");
+  f.gateway.desktopSpeechEnded(session);
+  await Bun.sleep(SOON);
+  expect(f.judged).toHaveLength(0);
 });
 
 test("a wordless edge times out closed and cannot donate a handoff to later speech", async () => {

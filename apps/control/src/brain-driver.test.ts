@@ -2513,6 +2513,7 @@ describe("brain driver", () => {
         onFunctionCall: (call) => runtime.handleOpenAiFunctionCall(call),
         desktopMode: (session, call) => runtime.desktopMode(session, call),
         onDesktopSpeech: (e) => runtime.desktopSpeech(e),
+        onDesktopJudging: (e) => runtime.desktopJudging(e),
         onDesktopRequest: (q) => runtime.handleDesktopRequest(q),
         onVisualQuestion: (q) => runtime.handleVisualQuestion(q),
       });
@@ -2533,6 +2534,8 @@ describe("brain driver", () => {
       let active = false,
         disposed = false;
       const calls: string[] = [];
+      // The host's own reads, made before the first inference.
+      const opening: string[] = [];
       const png = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         "base64",
@@ -2633,6 +2636,8 @@ describe("brain driver", () => {
           desktop: {
             installed: () => true,
             files: async (run) => {
+              // Made ahead of the verdict. The request looks for its own folder after a miss.
+              if (!("id" in run)) return undefined;
               fileScopes.push(run.fileScope);
               if (heldFinal && fileScopes[0] !== run.fileScope) return undefined;
               if (withFile)
@@ -2640,6 +2645,23 @@ describe("brain driver", () => {
                   tools: desktopFileTools,
                   sourceKey: (value) => value,
                   async invoke(name, input) {
+                    if (name === "desktop_list_folder") {
+                      opening.push(name);
+                      const root = {
+                        handle: "private-root-handle",
+                        name: "Synthetic",
+                        type: "folder" as const,
+                      };
+                      return {
+                        kind: "entries",
+                        root,
+                        folder: root.handle,
+                        folderName: root.name,
+                        entries: [],
+                        truncated: false,
+                        complete: true,
+                      };
+                    }
                     calls.push(name);
                     if (pendingWarning) {
                       run.fileScope!.unconfirmed = true;
@@ -2691,9 +2713,17 @@ describe("brain driver", () => {
               tools: skyDesktopTools,
               isLatest: (id) => id === "fixture-417",
               dispose() {
-                disposed = true;
+                // Reads erased after another verdict never reach the Brain.
+                if (wire.length) disposed = true;
               },
               async invoke(name) {
+                if (
+                  name === "desktop_list_windows" &&
+                  !(scenario === "blocked-drag" && wire.length)
+                ) {
+                  opening.push(name);
+                  return { kind: "windows", windows: [], omitted: 0 };
+                }
                 calls.push(name);
                 if (name === "desktop_inspect_elements")
                   return {
@@ -3073,6 +3103,24 @@ describe("brain driver", () => {
           expect(disposed).toBe(true);
           expect(fixture.requests[0]?.tools).toBe(scenario === "read" ? 3 : skyDesktopTools.length);
         }
+        const lookups = ["desktop_list_windows", ...(withFile ? ["desktop_list_folder"] : [])];
+        // A correction of a finished move has file tools only and makes its own checks.
+        const requests =
+          scenario === "read"
+            ? 0
+            : ["replace", "independent", "move-held-final"].includes(scenario)
+              ? 2
+              : 1;
+        // Read while the turn was judged, then erased: small talk, a question about the screen and
+        // that correction, which has no use for the window list.
+        const unread = ["desktop_list_windows"];
+        expect(opening).toEqual([
+          ...(capture && scenario !== "read" ? unread : []),
+          ...(scenario === "no-window"
+            ? unread
+            : Array.from({ length: requests }, () => lookups).flat()),
+          ...(delivered ? unread : []),
+        ]);
         expect(calls).toEqual(
           scenario === "read"
             ? ["desktop_observe", "desktop_inspect_elements"]
