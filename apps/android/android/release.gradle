@@ -23,7 +23,7 @@ ext.releaseIdentity = releaseIdentityOutput.map { output ->
 // scripts/release-config.ts is the only parser and validator of ~/.overseer/release.env.
 def releaseOriginLookup = providers.exec {
     workingDir repositoryRoot
-    commandLine('bun', 'run', 'scripts/release-config.ts', 'OVERSEER_UPDATES_ORIGIN')
+    commandLine('bun', '--no-env-file', 'run', 'scripts/release-config.ts', 'OVERSEER_UPDATES_ORIGIN')
     ignoreExitValue = true
 }
 ext.releaseUpdatesOrigin = releaseOriginLookup.result.map { result ->
@@ -33,7 +33,7 @@ ext.releaseUpdatesOrigin = releaseOriginLookup.result.map { result ->
 }
 def arcoreKeyLookup = providers.exec {
     workingDir repositoryRoot
-    commandLine('bun', 'run', 'scripts/release-config.ts', '--optional', 'OVERSEER_ARCORE_API_KEY')
+    commandLine('bun', '--no-env-file', 'run', 'scripts/release-config.ts', '--optional', 'OVERSEER_ARCORE_API_KEY')
     ignoreExitValue = true
 }
 ext.arcoreApiKey = arcoreKeyLookup.result.map { result ->

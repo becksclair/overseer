@@ -25,9 +25,6 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
-        def arcoreKey = arcoreApiKey.get()
-        manifestPlaceholders = [arcoreApiKey: arcoreKey]
-        buildConfigField "boolean", "OVERSEER_ARCORE_CONFIGURED", arcoreKey.isEmpty() ? "false" : "true"
         buildConfigField "String", "OVERSEER_RELEASE_TAG", '"development"'
         buildConfigField "String", "OVERSEER_RELEASE_SOURCE_COMMIT", '""'
         buildConfigField "String", "OVERSEER_UPDATES_ORIGIN", '""'
@@ -63,6 +60,19 @@ android {
 }
 
 androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.manifestPlaceholders.put("arcoreApiKey", arcoreApiKey)
+        variant.buildConfigFields.put(
+            "OVERSEER_ARCORE_CONFIGURED",
+            arcoreApiKey.map { key ->
+                new BuildConfigField(
+                    "boolean",
+                    key.isEmpty() ? "false" : "true",
+                    "Whether an ARCore Geospatial API key is configured"
+                )
+            }
+        )
+    }
     onVariants(selector().withBuildType("release")) { variant ->
         variant.buildConfigFields.put(
             "OVERSEER_RELEASE_TAG",

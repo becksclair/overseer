@@ -74,7 +74,7 @@ if (import.meta.main) {
   const optional = process.argv[2] === "--optional";
   const key = optional ? process.argv[3] : process.argv[2];
   if (optional) {
-    if (!key || !Object.hasOwn(OPTIONAL_RULES, key)) {
+    if (process.argv.length !== 4 || !key || !Object.hasOwn(OPTIONAL_RULES, key)) {
       console.error(
         `usage: bun scripts/release-config.ts --optional <${Object.keys(OPTIONAL_RULES).join("|")}>`,
       );
@@ -88,7 +88,7 @@ if (import.meta.main) {
       process.exit(1);
     }
   } else {
-    if (!key || !Object.hasOwn(RULES, key)) {
+    if (process.argv.length !== 3 || !key || !Object.hasOwn(RULES, key)) {
       console.error(`usage: bun scripts/release-config.ts <${Object.keys(RULES).join("|")}>`);
       process.exit(2);
     }

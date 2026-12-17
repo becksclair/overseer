@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 async function writeReleaseEnv(text: string) {
-  await mkdir(join(home, ".overseer"));
+  await mkdir(join(home, ".overseer"), { recursive: true });
   await writeFile(join(home, ".overseer", "release.env"), text);
 }
 
@@ -117,20 +117,41 @@ test("readOptionalReleaseConfig omits unset ARCore key, reads release.env, and v
     config: { OVERSEER_ARCORE_API_KEY: "AIzaSyTestKey_1234567890abcd" },
   });
 
-  expect(
-    readOptional(["OVERSEER_ARCORE_API_KEY"], {
-      OVERSEER_ARCORE_API_KEY: "bad key with spaces",
-    }).error,
-  ).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+  await writeReleaseEnv('OVERSEER_ARCORE_API_KEY="   "\n');
+  expect(readOptional(["OVERSEER_ARCORE_API_KEY"])).toEqual({ config: {} });
+
+  const invalidEnvValue = "bad key with spaces";
+  const invalidEnvError = readOptional(["OVERSEER_ARCORE_API_KEY"], {
+    OVERSEER_ARCORE_API_KEY: invalidEnvValue,
+  }).error;
+  expect(invalidEnvError).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+  expect(invalidEnvError).not.toContain(invalidEnvValue);
+
+  const tooShort = "a".repeat(15);
+  const tooLong = "a".repeat(129);
+  for (const badFileValue of [tooShort, tooLong, "secret_with_bad$char"]) {
+    await writeReleaseEnv(`OVERSEER_ARCORE_API_KEY="${badFileValue}"\n`);
+    const fileError = readOptional(["OVERSEER_ARCORE_API_KEY"]).error;
+    expect(fileError).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+    expect(fileError).not.toContain(badFileValue);
+  }
+});
+
+test("readOptionalReleaseConfig surfaces non-ENOENT read errors instead of treating them as unset", async () => {
+  await mkdir(join(home, ".overseer", "release.env"), { recursive: true });
+  const result = readOptional(["OVERSEER_ARCORE_API_KEY"]);
+  expect(result.error).toBeDefined();
+  const cli = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"]);
+  expect(cli.exitCode).toBe(1);
 });
 
 function runCli(args: string[], env: Record<string, string> = {}) {
-  return Bun.spawnSync([process.execPath, "run", module, ...args], {
+  return Bun.spawnSync([process.execPath, "--no-env-file", "run", module, ...args], {
     env: { PATH: process.env.PATH ?? "", HOME: home, ...env },
   });
 }
 
-test("CLI --optional exits 0 with empty stdout when unset and prints valid values", async () => {
+test("CLI --optional exits 0 with empty stdout when unset, prints valid values, and rejects misuse", async () => {
   const empty = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"]);
   expect(empty.exitCode).toBe(0);
   expect(empty.stdout.toString().trim()).toBe("");
@@ -140,9 +161,21 @@ test("CLI --optional exits 0 with empty stdout when unset and prints valid value
   expect(present.exitCode).toBe(0);
   expect(present.stdout.toString().trim()).toBe("AIzaSyCliKey_1234567890abcd");
 
+  const invalidSecret = "not_valid_secret!";
   const invalid = runCli(["--optional", "OVERSEER_ARCORE_API_KEY"], {
-    OVERSEER_ARCORE_API_KEY: "not valid!",
+    OVERSEER_ARCORE_API_KEY: invalidSecret,
   });
   expect(invalid.exitCode).toBe(1);
   expect(invalid.stderr.toString().trim()).toStartWith("OVERSEER_ARCORE_API_KEY in ");
+  expect(invalid.stderr.toString()).not.toContain(invalidSecret);
+
+  for (const badArgs of [
+    ["--optional"],
+    ["--optional", "OVERSEER_UPDATES_ORIGIN"],
+    ["--optional", "OVERSEER_ARCORE_API_KEY", "extra"],
+    ["OVERSEER_ARCORE_API_KEY"],
+    ["OVERSEER_UPDATES_ORIGIN", "extra"],
+  ]) {
+    expect(runCli(badArgs).exitCode).toBe(2);
+  }
 });
