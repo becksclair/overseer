@@ -1050,10 +1050,10 @@ describe("VoiceOrb", () => {
     expect(highColorCall).toBeDefined();
     const mainColor = mainColorCall!.values.slice(1) as number[];
     const highColor = highColorCall!.values.slice(1) as number[];
-    // Dulled diagnostic green: green channel clearly leads red and blue.
+    // Dulled diagnostic slate-cyan matching --t3-audio-accent: blue/green channels clearly lead red.
+    expect(mainColor[2]!).toBeGreaterThan(mainColor[0]!);
     expect(mainColor[1]!).toBeGreaterThan(mainColor[0]!);
-    expect(mainColor[1]!).toBeGreaterThan(mainColor[2]!);
-    expect(highColor[1]!).toBeGreaterThan(highColor[0]!);
+    expect(highColor[2]!).toBeGreaterThan(highColor[0]!);
 
     // Exiting analysis mode restores the corona passes and clears the attribute.
     orb.setState({ phase: "active", activity: "speaking", analysisMode: false });

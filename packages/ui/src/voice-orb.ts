@@ -680,20 +680,20 @@ export class VoiceOrb {
     const coronaMidG = lerp(0.52, 0.54, thinkMid);
     const coronaMidB = lerp(0.79, 0.95, thinkMid);
 
-    // Analysis Mode: dulled, clinical Westworld diagnostic green matching `--t3-analysis-accent`.
+    // Analysis Mode: dulled, matte shade matching the `--t3-audio-accent` badge (no exterior flare).
     const micCalm = this.mic * 0.25;
-    const mainR = analysisMode ? lerp(0.46, 0.5, micCalm) : 1.0;
-    const mainG = analysisMode ? lerp(0.66, 0.7, micCalm) : lerp(0.945, 0.975, this.mic);
-    const mainB = analysisMode ? lerp(0.58, 0.62, micCalm) : lerp(0.98, 0.992, this.mic);
-    const lowR = analysisMode ? 0.1 : lerp(0.76, 0.56, thinkDeep);
-    const lowG = analysisMode ? 0.29 : lerp(0.14, 0.19, thinkDeep);
-    const lowB = analysisMode ? 0.22 : lerp(0.48, 0.66, thinkDeep);
-    const midR = analysisMode ? lerp(0.18, 0.22, micCalm) : lerp(0.97, 1.0, this.mic);
-    const midG = analysisMode ? lerp(0.48, 0.53, micCalm) : lerp(0.54, 0.84, this.mic);
-    const midB = analysisMode ? lerp(0.37, 0.42, micCalm) : lerp(0.78, 0.94, this.mic);
-    const highR = analysisMode ? 0.56 : 1.0;
-    const highG = analysisMode ? 0.73 : 0.975;
-    const highB = analysisMode ? 0.66 : 0.992;
+    const mainR = analysisMode ? lerp(0.54, 0.59, micCalm) : 1.0;
+    const mainG = analysisMode ? lerp(0.75, 0.79, micCalm) : lerp(0.945, 0.975, this.mic);
+    const mainB = analysisMode ? lerp(0.86, 0.9, micCalm) : lerp(0.98, 0.992, this.mic);
+    const lowR = analysisMode ? 0.12 : lerp(0.76, 0.56, thinkDeep);
+    const lowG = analysisMode ? 0.32 : lerp(0.14, 0.19, thinkDeep);
+    const lowB = analysisMode ? 0.44 : lerp(0.48, 0.66, thinkDeep);
+    const midR = analysisMode ? lerp(0.22, 0.27, micCalm) : lerp(0.97, 1.0, this.mic);
+    const midG = analysisMode ? lerp(0.5, 0.55, micCalm) : lerp(0.54, 0.84, this.mic);
+    const midB = analysisMode ? lerp(0.66, 0.71, micCalm) : lerp(0.78, 0.94, this.mic);
+    const highR = analysisMode ? 0.72 : 1.0;
+    const highG = analysisMode ? 0.86 : 0.975;
+    const highB = analysisMode ? 0.93 : 0.992;
 
     const invTwoRadius = 0.5 / Math.max(radiusNorm, 0.0001);
 
@@ -1050,9 +1050,9 @@ export class VoiceOrb {
       y + radius,
     );
     if (this.state.analysisMode) {
-      gradient.addColorStop(0, "rgba(26, 74, 56, 0.92)");
-      gradient.addColorStop(0.52, "rgba(52, 126, 98, 0.9)");
-      gradient.addColorStop(1, "rgba(138, 182, 164, 0.88)");
+      gradient.addColorStop(0, "rgba(31, 82, 112, 0.92)");
+      gradient.addColorStop(0.52, "rgba(56, 128, 168, 0.9)");
+      gradient.addColorStop(1, "rgba(184, 219, 237, 0.9)");
     } else {
       gradient.addColorStop(0, "rgba(155, 29, 114, 1)");
       gradient.addColorStop(0.48, "rgba(244, 114, 182, 0.98)");

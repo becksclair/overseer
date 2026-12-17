@@ -460,7 +460,7 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     expect(css).toContain(':root[data-analysis-mode="true"]');
     expect(css).toContain(".analysis-mode-pill__action--forget");
     expect(css).toContain("text-transform: uppercase");
-    expect(css).toContain("var(--t3-analysis-accent)");
+    expect(css).toContain("var(--t3-audio-accent)");
     expect(css).toContain("var(--t3-foreground)");
     expect(css).toContain("var(--t3-focus)");
     expect(css).not.toContain("var(--t3-live)");
@@ -469,7 +469,7 @@ describe("analysis-mode-ui.css theme and accessibility checks", () => {
     // Light and dark rules both reference theme tokens.
     expect(css).toMatch(/:root\s*\{[^}]*var\(--t3-/s);
     expect(css).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{[^}]*var\(--t3-/s);
-    expect(theme.match(/--t3-analysis-accent:/g)).toHaveLength(2);
+    expect(theme.match(/--t3-audio-accent:/g)).toHaveLength(2);
 
     // Every theme variable used exists in packages/ui/src/theme.css.
     const themeTokens = new Set(theme.match(/--t3-[a-z0-9-]+/g) ?? []);

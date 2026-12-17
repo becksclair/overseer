@@ -18,18 +18,20 @@
           <strong>Overseer</strong>
           <span class="status" id="connection-status">Offline</span>
         </div>
-        <button
-          id="analysis-mode-toggle"
-          class="analysis-mode-toggle"
-          type="button"
-          aria-pressed="false"
-          title="Enter Analysis Mode (Cmd+Shift+A)"
-          hidden
-        >
-          <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
-          <span class="analysis-mode-toggle__label">Analysis</span>
-        </button>
-        <div id="app-chrome-root"></div>
+        <div class="topbar__actions">
+          <button
+            id="analysis-mode-toggle"
+            class="analysis-mode-toggle"
+            type="button"
+            aria-pressed="false"
+            title="Enter Analysis Mode (Cmd+Shift+A)"
+            hidden
+          >
+            <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
+            <span class="analysis-mode-toggle__label">Analysis</span>
+          </button>
+          <div id="app-chrome-root"></div>
+        </div>
         <button id="interrupt-speech" type="button" hidden aria-hidden="true" disabled></button>
       </header>
 
@@ -91,6 +93,17 @@
       </aside>
 
       <section class="voice-stage" aria-label="Voice session">
+        <span
+          id="analysis-mode-live"
+          class="computer-use-sr-only"
+          role="status"
+          aria-live="polite"
+        ></span>
+        <div class="reminder-stack">
+          <div id="reminders-root"></div>
+          <div id="paused-reminders-root" hidden></div>
+        </div>
+        <div id="orb-host"></div>
         <div
           id="analysis-mode-banner"
           class="analysis-mode-pill"
@@ -106,24 +119,13 @@
             </button>
             <button
               id="analysis-mode-forget"
-              class="analysis-mode-pill__action analysis-mode-pill__action--danger"
+              class="analysis-mode-pill__action analysis-mode-pill__action--forget"
               type="button"
             >
               Exit &amp; forget
             </button>
           </div>
         </div>
-        <span
-          id="analysis-mode-live"
-          class="computer-use-sr-only"
-          role="status"
-          aria-live="polite"
-        ></span>
-        <div class="reminder-stack">
-          <div id="reminders-root"></div>
-          <div id="paused-reminders-root" hidden></div>
-        </div>
-        <div id="orb-host"></div>
         <div class="activity-label" id="activity-label" hidden>Ready</div>
         <p class="work-status" id="work-status" aria-live="polite" hidden></p>
         <button

@@ -74,12 +74,24 @@ export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }
   assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
   assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
 
-  // Capture unmistakable badge and dulled diagnostic green orb in both light and dark themes.
+  // Capture unmistakable badge and dulled orb in both light and dark themes,
+  // and verify the topbar stays on a single row with the banner cleanly below the orb.
   for (const theme of ["light", "dark"]) {
     await useTheme(page, theme);
     await delay(220);
     const box = await page.locator("#analysis-mode-banner").boundingBox();
+    const orbBox = await page.locator("#orb-host").boundingBox();
+    const toggleBox = await page.locator("#analysis-mode-toggle").boundingBox();
+    const chromeBox = await page.locator("#app-chrome-root").boundingBox();
     assert(box && box.width > 120 && box.height >= 28, `Badge layout broken in ${theme}`);
+    assert(
+      orbBox && box.y >= orbBox.y + orbBox.height - 8,
+      `Banner should sit below orb in ${theme}`,
+    );
+    assert(
+      toggleBox && chromeBox && Math.abs(toggleBox.y - chromeBox.y) < 12,
+      `Topbar toggle and settings chrome wrapped onto separate rows in ${theme}`,
+    );
     await page.screenshot({ path: `test-results/analysis-mode-${theme}.png` });
   }
 

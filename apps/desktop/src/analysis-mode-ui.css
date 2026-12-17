@@ -2,20 +2,20 @@
    Theme-aware through packages/ui/src/theme.css tokens in light and dark modes. */
 
 :root {
-  --analysis-mode-accent: var(--t3-analysis-accent);
+  --analysis-mode-accent: var(--t3-audio-accent);
   --analysis-mode-accent-foreground: #ffffff;
-  --analysis-mode-surface: color-mix(in srgb, var(--t3-analysis-accent) 12%, var(--t3-card-alt));
-  --analysis-mode-border: color-mix(in srgb, var(--t3-analysis-accent) 56%, var(--t3-border));
-  --analysis-mode-glow: color-mix(in srgb, var(--t3-analysis-accent) 26%, transparent);
+  --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 10%, var(--t3-card-alt));
+  --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 54%, var(--t3-border));
+  --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 26%, transparent);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --analysis-mode-accent: var(--t3-analysis-accent);
-    --analysis-mode-accent-foreground: #10201a;
-    --analysis-mode-surface: color-mix(in srgb, var(--t3-analysis-accent) 18%, var(--t3-card-alt));
-    --analysis-mode-border: color-mix(in srgb, var(--t3-analysis-accent) 64%, var(--t3-border));
-    --analysis-mode-glow: color-mix(in srgb, var(--t3-analysis-accent) 32%, transparent);
+    --analysis-mode-accent: var(--t3-audio-accent);
+    --analysis-mode-accent-foreground: #171018;
+    --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 18%, var(--t3-card-alt));
+    --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 64%, var(--t3-border));
+    --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 34%, transparent);
   }
 }
 
@@ -29,8 +29,8 @@
   background: linear-gradient(
     90deg,
     transparent,
-    var(--t3-analysis-accent) 18%,
-    var(--t3-analysis-accent) 82%,
+    var(--t3-audio-accent) 18%,
+    var(--t3-audio-accent) 82%,
     transparent
   );
   pointer-events: none;
@@ -67,8 +67,8 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: var(--t3-analysis-accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--t3-analysis-accent) 30%, transparent);
+  background: var(--t3-audio-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--t3-audio-accent) 30%, transparent);
   animation: analysis-mode-pulse 1.5s ease-in-out infinite;
 }
 
@@ -167,10 +167,10 @@
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  min-height: 28px;
+  min-height: 32px;
   border: 1px solid var(--t3-border);
   border-radius: 999px;
-  padding: 0 10px;
+  padding: 0 11px;
   color: var(--t3-foreground-secondary);
   background: var(--t3-card);
   cursor: pointer;
