@@ -1,0 +1,260 @@
+import {
+  codeModeSearchCatalog,
+  type CodeModeDiscoveryCatalog,
+  type CodeModeDiscoveryNamespace,
+  type CodeModeDiscoveryTool,
+} from "@overseer/brain-operator/codemode";
+import type { OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
+
+export const TOOL_SEARCH_TOOL_NAME = "tool_search";
+
+/** Everyday and subagent tools stay always-on so normal turns need zero extra search calls. */
+export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
+  "memory_recall",
+  "list_plugins",
+  "spawn_agent",
+  "send_input",
+  "wait_agent",
+  "list_agents",
+  "read_agent",
+  "close_agent",
+  "js",
+]);
+
+const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [
+  {
+    name: "reminders",
+    description:
+      "Reminders and scheduled routines: create, pause, move, or list reminders and routines.",
+  },
+  {
+    name: "watch_rules",
+    description:
+      "Watch rules: list, add, or remove triggers that watch topics and notify when conditions match.",
+  },
+  {
+    name: "email_calendar",
+    description:
+      "Email and calendar: draft messages, Fastmail search, Gmail labels, Google Calendar events, contacts, and Drive files.",
+  },
+  {
+    name: "notes",
+    description:
+      "Notes, memory, and procedures: Obsidian find and read notes, memory retain and forget, procedure lookup and reading.",
+  },
+  {
+    name: "coding",
+    description:
+      "Coding workers and T3 coding threads: start jobs, inspect status, send follow-ups, and cancel work.",
+  },
+  {
+    name: "daemon",
+    description:
+      "Daemon health, status, voice session, current model, plugin introspection, and diagnostics.",
+  },
+  { name: "weather", description: "Weather forecast and current conditions for a location." },
+  {
+    name: "node_repl",
+    description:
+      "Node REPL local JavaScript compute helpers: reset kernel state and add local node module directories.",
+  },
+  { name: "general", description: "Additional Overseer tools and utilities." },
+];
+
+const toolSearchArgsSchema = z.strictObject({
+  query: z.string().trim().min(1).max(200),
+  limit: z.number().int().min(1).max(10).optional(),
+});
+
+const toolSearchTool = {
+  name: TOOL_SEARCH_TOOL_NAME,
+  description:
+    "Find and load deferred Overseer tools by capability. Categories: reminders and routines, " +
+    "watch rules, email and calendar (drafts, Fastmail, Gmail, Google Calendar), notes and memory " +
+    "(Obsidian, procedures), coding workers and T3 threads, daemon health/voice/model status, " +
+    "weather, and node REPL helpers. Returns matching tools with parameter schemas; loaded tools " +
+    "can be called directly.",
+  inputSchema: toolSearchArgsSchema,
+  validateRawArguments: true as const,
+};
+
+type ToolDefinition = OperatorToolBinding["tools"][number];
+type WrapOptions = {
+  sessionId: string;
+  threadGeneration: number;
+  coreTools?: ReadonlySet<string>;
+  onToolsLoaded?: (toolNames: string[]) => void;
+};
+
+function categoryForTool(name: string): string {
+  const n = name.toLowerCase();
+  if (n.includes("weather")) return "weather";
+  if (n.includes("watch")) return "watch_rules";
+  if (
+    n === "js_reset" ||
+    n.includes("node_module") ||
+    n.startsWith("node_repl") ||
+    n.includes("node_repl")
+  )
+    return "node_repl";
+  if (n.includes("reminder") || n.includes("routine")) return "reminders";
+  if (
+    n.includes("draft") ||
+    n.includes("mail") ||
+    n.includes("gmail") ||
+    n.includes("calendar") ||
+    n.includes("contact") ||
+    n.includes("drive") ||
+    n.includes("email") ||
+    n.includes("message")
+  )
+    return "email_calendar";
+  if (
+    n.includes("obsidian") ||
+    n.includes("note") ||
+    n.includes("memory") ||
+    n.includes("procedure") ||
+    n.includes("retain") ||
+    n.includes("recall")
+  )
+    return "notes";
+  if (
+    n.includes("coding") ||
+    n.includes("worker") ||
+    n.includes("t3") ||
+    n.includes("thread") ||
+    n.includes("job")
+  )
+    return "coding";
+  if (
+    n.includes("health") ||
+    n.includes("status") ||
+    n.includes("daemon") ||
+    n.includes("voice") ||
+    n.includes("model") ||
+    n.includes("plugin") ||
+    n.includes("session") ||
+    n.includes("analysis") ||
+    n.includes("diagnostic")
+  )
+    return "daemon";
+  return "general";
+}
+
+function schemaOf(definition: ToolDefinition): Record<string, unknown> {
+  const raw = definition.inputSchema.toJSONSchema({ io: "input" }) as Record<string, unknown>;
+  const schema: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key !== "$schema") schema[key] = value;
+  }
+  return schema;
+}
+
+export class DeferredToolRegistry {
+  readonly loadedByGeneration = new Map<string, Set<string>>();
+  private keyOf(sessionId: string, threadGeneration: number): string {
+    return `${sessionId}/${threadGeneration}`;
+  }
+
+  loadedTools(sessionId: string, threadGeneration: number): string[] {
+    return [...(this.loadedByGeneration.get(this.keyOf(sessionId, threadGeneration)) ?? [])];
+  }
+
+  clearGeneration(sessionId: string, threadGeneration: number): void {
+    this.loadedByGeneration.delete(this.keyOf(sessionId, threadGeneration));
+  }
+
+  clearSession(sessionId: string): void {
+    const prefix = `${sessionId}/`;
+    for (const key of this.loadedByGeneration.keys()) {
+      if (key.startsWith(prefix)) this.loadedByGeneration.delete(key);
+    }
+  }
+
+  wrap(binding: OperatorToolBinding, options: WrapOptions): OperatorToolBinding {
+    // Desktop and window grants carry their own tool policy; never alter their tool list.
+    if (binding.desktop || binding.verifyObservation) return binding;
+
+    const coreTools = options.coreTools ?? DEFAULT_CORE_BRAIN_TOOLS;
+    const alwaysOn: ToolDefinition[] = [];
+    const deferred: ToolDefinition[] = [];
+    for (const tool of binding.tools) {
+      if (coreTools.has(tool.name)) alwaysOn.push(tool);
+      else deferred.push(tool);
+    }
+    if (deferred.length === 0) return binding;
+
+    const schemas = new Map<string, Record<string, unknown>>();
+    const deferredByName = new Map<string, ToolDefinition>();
+    const discoveryTools: CodeModeDiscoveryTool[] = deferred.map((tool) => {
+      const parameters = schemaOf(tool);
+      schemas.set(tool.name, parameters);
+      deferredByName.set(tool.name, tool);
+      return {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: parameters,
+        namespace: categoryForTool(tool.name),
+      };
+    });
+    const usedCategories = new Set(discoveryTools.map((tool) => tool.namespace));
+    const catalog: CodeModeDiscoveryCatalog = {
+      tools: discoveryTools,
+      namespaces: CATEGORY_NAMESPACES.filter((namespace) => usedCategories.has(namespace.name)),
+    };
+
+    const key = this.keyOf(options.sessionId, options.threadGeneration);
+    let loadedSet = this.loadedByGeneration.get(key);
+    if (!loadedSet) {
+      loadedSet = new Set<string>();
+      this.loadedByGeneration.set(key, loadedSet);
+    }
+    const loaded = loadedSet;
+    const alreadyLoaded = deferred.filter((tool) => loaded.has(tool.name));
+    const activeTools: ToolDefinition[] = [...alwaysOn, ...alreadyLoaded, toolSearchTool];
+
+    return {
+      tools: activeTools,
+      async invoke(name, args, call) {
+        if (name === TOOL_SEARCH_TOOL_NAME) {
+          const parsed = toolSearchArgsSchema.safeParse(args);
+          if (!parsed.success) return { kind: "denied", reason: "Invalid tool_search arguments." };
+          const matched = codeModeSearchCatalog(catalog, parsed.data.query, parsed.data.limit ?? 5);
+          const newlyLoaded: ToolDefinition[] = [];
+          for (const match of matched) {
+            if (loaded.has(match.name)) continue;
+            loaded.add(match.name);
+            const definition = deferredByName.get(match.name);
+            if (definition) newlyLoaded.push(definition);
+          }
+          if (newlyLoaded.length > 0) {
+            const index = activeTools.indexOf(toolSearchTool);
+            if (index >= 0) activeTools.splice(index, 0, ...newlyLoaded);
+            else activeTools.push(...newlyLoaded);
+            options.onToolsLoaded?.(newlyLoaded.map((tool) => tool.name));
+          }
+          return {
+            kind: "result",
+            loaded: matched.map((match) => ({
+              name: match.name,
+              description: match.description,
+              parameters: schemas.get(match.name) ?? {},
+            })),
+            totalDeferredRemaining: deferred.filter((tool) => !loaded.has(tool.name)).length,
+          };
+        }
+        if (coreTools.has(name) || (loaded.has(name) && deferredByName.has(name))) {
+          return binding.invoke(name, args, call);
+        }
+        if (deferredByName.has(name)) {
+          return {
+            kind: "denied",
+            reason: `Tool "${name}" is deferred; call tool_search first to load it.`,
+          };
+        }
+        return binding.invoke(name, args, call);
+      },
+    };
+  }
+}

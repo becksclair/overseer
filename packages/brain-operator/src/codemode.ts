@@ -29,6 +29,7 @@ import {
   codemodeSection,
   discover,
   namedNamespaces,
+  searchCatalog,
   type DiscoveryCatalog,
   type DiscoveryGlobal,
   type DiscoveryNamespace,
@@ -159,6 +160,15 @@ export function codeModeNamedNamespaces(
   args: readonly unknown[],
 ): CodeModeDiscoveryNamespace[] {
   return namedNamespaces(catalog, global, args);
+}
+
+export function codeModeSearchCatalog(
+  catalog: CodeModeDiscoveryCatalog,
+  query: string,
+  limit: number,
+  within?: readonly CodeModeDiscoveryNamespace[],
+): CodeModeDiscoveryTool[] {
+  return searchCatalog(catalog, query, limit, within);
 }
 
 export function parseCodeModeSource(source: string) {
