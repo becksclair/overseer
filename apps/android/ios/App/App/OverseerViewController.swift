@@ -10,6 +10,9 @@ final class OverseerViewController: CAPBridgeViewController {
   override func capacitorDidLoad() {
     // Capacitor installs its handler on all frames. Chat artifacts run in child frames.
     if let webView {
+      if #available(iOS 26.0, *) {
+        webView.scrollView.topEdgeEffect.isHidden = true
+      }
       let controller = webView.configuration.userContentController
       controller.removeScriptMessageHandler(forName: "bridge")
       if let handler = webView.navigationDelegate as? WKScriptMessageHandler,
