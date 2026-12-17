@@ -109,7 +109,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   let nextDescribeAtMs = 0;
   let described = 0;
   let background: VisionUsage = NO_USAGE;
-  let lastStablePose: FramePose | undefined;
+  let headingAnchorPose: FramePose | undefined;
   let pendingTurnNote: string | undefined;
 
   async function describe(): Promise<void> {
@@ -343,22 +343,35 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
         return;
       }
       if (candidate.frame.pose) {
-        const turnDescription = describeTurnBetween(
-          lastStablePose,
-          candidate.frame.pose,
-          turnThresholdDeg,
-        );
-        if (turnDescription && lastStablePose) {
-          pendingTurnNote = turnDescription;
-          options.onTurn?.({
-            description: turnDescription,
-            previousPose: lastStablePose,
-            currentPose: candidate.frame.pose,
-            atMs: candidate.frame.atMs,
-          });
-        }
-        if (candidate.frame.pose.headingDeg !== undefined) {
-          lastStablePose = candidate.frame.pose;
+        const nextPose = candidate.frame.pose;
+        if (
+          headingAnchorPose &&
+          nextPose.facing !== undefined &&
+          headingAnchorPose.facing !== undefined &&
+          nextPose.facing !== headingAnchorPose.facing
+        ) {
+          // Reset heading anchor on front/rear flip so a lens switch never emits a false turn.
+          headingAnchorPose = nextPose.headingDeg !== undefined ? nextPose : undefined;
+        } else if (nextPose.headingDeg !== undefined) {
+          if (!headingAnchorPose) {
+            headingAnchorPose = nextPose;
+          } else {
+            const turnDescription = describeTurnBetween(
+              headingAnchorPose,
+              nextPose,
+              turnThresholdDeg,
+            );
+            if (turnDescription) {
+              pendingTurnNote = turnDescription;
+              options.onTurn?.({
+                description: turnDescription,
+                previousPose: headingAnchorPose,
+                currentPose: nextPose,
+                atMs: candidate.frame.atMs,
+              });
+              headingAnchorPose = nextPose;
+            }
+          }
         }
       }
       if (approach === "latest-frame") {
@@ -448,7 +461,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     close() {
       stop.abort();
       waiting = [];
-      lastStablePose = undefined;
+      headingAnchorPose = undefined;
       pendingTurnNote = undefined;
       filter.reset();
       buffer.clear();

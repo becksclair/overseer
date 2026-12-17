@@ -278,7 +278,9 @@ export class CameraAffectSessions {
           ? activeSnapshot
           : { ...activeSnapshot, recentDialogue: dialogue };
 
-      const frames = this.#options.recentFrames(sessionId);
+      const frames = this.#options
+        .recentFrames(sessionId)
+        .filter((frame) => frame.pose?.facing !== "environment");
       const standby = this.#options.isStandby?.(sessionId) ?? false;
 
       const result = await entry.policy.evaluate({

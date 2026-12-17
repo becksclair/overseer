@@ -214,6 +214,40 @@ test("resolve deduplicates concurrent in-flight lookups per session", async () =
   expect(searches).toBe(1);
 });
 
+test("aborting one caller (speculative glance) does not kill the shared lookup or throttle ask", async () => {
+  let searches = 0;
+  let release: ((places: NearbyPlace[]) => void) | undefined;
+  let searchSignalAborted = false;
+  const search: PlaceSearch = (_query, _center, _tag, signal) => {
+    searches += 1;
+    signal?.addEventListener("abort", () => {
+      searchSignalAborted = true;
+    });
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  const resolver = new LookRayPlacesResolver({ search, minQueryIntervalMs: 10_000 });
+
+  const glanceAbort = new AbortController();
+  const glance = resolver.resolve("s1", poseAt(origin, 0), glanceAbort.signal);
+  await Promise.resolve();
+  expect(searches).toBe(1);
+
+  // Speculative glance is aborted; shared lookup keeps running and ask() immediately joins it.
+  glanceAbort.abort();
+  const glanceResult = await glance;
+  expect(glanceResult.result.candidates).toEqual([]);
+  expect(searchSignalAborted).toBe(false);
+
+  const ask = resolver.resolve("s1", poseAt(origin, 0));
+  expect(searches).toBe(1);
+  release?.(defaultPlaces);
+  const askResult = await ask;
+  expect(askResult.fromCache).toBe(false);
+  expect(askResult.result.candidates.map((c) => c.name)).toEqual(["North Cafe"]);
+});
+
 test("resolve reports coordinate-free errors and falls back to fresh-ish cache", async () => {
   const clock = createClock();
   const errors: string[] = [];

@@ -437,4 +437,34 @@ describe("spatial pose integration", () => {
     expect(examiner.requests[1]!.context).not.toContain("North Cafe");
     watcher.close();
   });
+
+  test("detects smooth multi-frame walking turns from heading anchor and resets across lens flips", async () => {
+    let now = 0;
+    const turns: string[] = [];
+    const describer = createFakeVision(() => "Sidewalk.", { latencyMs: 100 });
+    const watcher = createSceneWatcher({
+      approach: "reexamine",
+      clock: { now: () => now },
+      describer,
+      examiner: describer,
+      onTurn: (turn) => turns.push(turn.description),
+    });
+
+    // Smooth 4 fps walking turn: 10° per 250ms step (40 deg/s <= 45 deg/s blur gate).
+    for (const [step, headingDeg] of [0, 10, 20, 30, 40].entries()) {
+      now = step * 250;
+      const c = candidate(now, step + 1);
+      c.frame.pose = { facing: "environment", headingDeg, angularVelDegPerSec: 40 };
+      await watcher.offer(c);
+    }
+    expect(turns).toEqual(["turned right ~40° (N -> NE)"]);
+
+    // Flipping from rear to front camera with opposite heading resets anchor without a fake turn.
+    now = 1_500;
+    const flipped = candidate(now, 10);
+    flipped.frame.pose = { facing: "user", headingDeg: 220, angularVelDegPerSec: 5 };
+    await watcher.offer(flipped);
+    expect(turns).toEqual(["turned right ~40° (N -> NE)"]);
+    watcher.close();
+  });
 });

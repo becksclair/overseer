@@ -329,4 +329,72 @@ describe("CameraAffectSessions", () => {
       undefined,
     ]);
   });
+
+  test("defensively filters rear-camera frames before passing them to Layer 4 judge", async () => {
+    let seenFrameIds: string[] = [];
+    const sessions = new CameraAffectSessions({
+      createJudge: () => ({
+        mode: "decisions-image",
+        async judge(input) {
+          seenFrameIds = (input.frames ?? []).map((f) => f.id);
+          return {
+            ok: true,
+            decision: {
+              atMs: input.snapshot.atMs,
+              mode: "decisions-image",
+              perceivedState: "focused",
+              stateConfidence: 0.9,
+              stateProbabilities: {
+                focused: 0.9,
+                relaxed: 0.1,
+                amused: 0,
+                tired: 0,
+                frustrated: 0,
+                sad: 0,
+                distressed: 0,
+                unclear: 0,
+              },
+              socialAction: "remain_silent",
+              actionConfidence: 0.9,
+              actionProbabilities: {
+                remain_silent: 0.9,
+                attune: 0.1,
+                soft_inquire: 0,
+                direct_inquire: 0,
+              },
+              directInquireVerified: false,
+              effectiveAction: "remain_silent",
+              latencyMs: 1,
+              usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0 },
+            },
+          };
+        },
+      }),
+      recentFrames: () => [
+        {
+          id: "f-rear",
+          atMs: 500,
+          mime: "image/jpeg",
+          bytes: new Uint8Array([0xff, 0xd8]),
+          width: 640,
+          height: 360,
+          pose: { facing: "environment" },
+        },
+        {
+          id: "f-front",
+          atMs: 2_500,
+          mime: "image/jpeg",
+          bytes: new Uint8Array([0xff, 0xd8]),
+          width: 640,
+          height: 360,
+          pose: { facing: "user" },
+        },
+      ],
+      latestPose: () => ({ facing: "user", angularVelDegPerSec: 4 }),
+      noteAffect: () => true,
+    });
+
+    await sessions.handleTrigger("s-flip", "cam-1", sampleSnapshot({ atMs: 2_500 }));
+    expect(seenFrameIds).toEqual(["f-front"]);
+  });
 });

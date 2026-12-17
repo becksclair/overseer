@@ -302,14 +302,17 @@ export class CameraSessions {
   }
 
   /**
-   * Returns up to `maxFrames` (1-2) recent in-memory 640 px frames for this session,
-   * spaced by at least `spacingMs` when two are available. Never touches disk or logs.
+   * Returns up to `maxFrames` (1-2) recent in-memory 640 px non-rear frames for this session,
+   * spaced by at least `spacingMs` when two are available. Excludes `facing === "environment"`
+   * frames so a rear-to-front switch can never leak street/passerby images to affect inference.
    */
   recentFrames(sessionId: string, maxFrames = 2, spacingMs = 1_500): readonly CameraFrame[] {
     const camera = this.#cameras.get(sessionId);
     if (!camera) return [];
     const now = camera.clock.now();
-    const recent = camera.watcher.buffer.between(Math.max(0, now - 6_000), now);
+    const recent = camera.watcher.buffer
+      .between(Math.max(0, now - 6_000), now)
+      .filter((frame) => frame.pose?.facing !== "environment");
     if (recent.length === 0) return [];
     const newest = recent[recent.length - 1]!;
     if (maxFrames <= 1) return [newest];
@@ -446,6 +449,9 @@ export class CameraSessions {
                 pose,
                 signal,
               );
+              if (signal.aborted || this.#cameras.get(upload.sessionId) !== camera) {
+                return undefined;
+              }
               const poseSummary = summarizeFramePose(pose, isMotionStable(pose));
               this.#options.spatialTrace?.record(upload.sessionId, {
                 kind: "look_ray",

@@ -368,6 +368,100 @@ describe("live camera sessions", () => {
     expect(spatialTrace.size("walk-1")).toBe(0);
     expect(lookRayPlaces.peekCached("walk-1", cameras.latestPose("walk-1"))).toBeUndefined();
   });
+
+  test("excludes rear-camera frames from recentFrames and never repopulates cleared trace after stop", async () => {
+    let time = 50_000;
+    const spatialTrace = new SpatialTraceRing({ now: () => time });
+    let releasePlaces:
+      | ((
+          places: Array<{ name: string; address: string; latitude: number; longitude: number }>,
+        ) => void)
+      | undefined;
+    const lookRayPlaces = new LookRayPlacesResolver({
+      now: () => time,
+      search: () =>
+        new Promise((resolve) => {
+          releasePlaces = resolve;
+        }),
+    });
+    const eyes = createFakeVision(() => "SEEN f-000001\nStreet view.", { latencyMs: 10 });
+    const cameras = new CameraSessions({
+      now: () => time,
+      note: () => true,
+      spatialTrace,
+      lookRayPlaces,
+      createWatcher: (clock, onError, hooks) =>
+        createSceneWatcher({
+          approach: "reexamine",
+          clock,
+          describer: eyes,
+          examiner: eyes,
+          confirmSightings: false,
+          onError,
+          ...hooks,
+        }),
+    });
+
+    // Rear camera frame at t=0, followed by front camera flip at t=2000 (within 6s window).
+    cameras.frame({
+      sessionId: "flip-1",
+      connectionEpoch: 1,
+      cameraId: "cam-flip",
+      atMs: 0,
+      width: 640,
+      height: 360,
+      jpeg: new Uint8Array([0xff, 0xd8, 1]),
+      luma: { ...LUMA, data: picture(0) },
+      pose: {
+        facing: "environment",
+        headingDeg: 10,
+        location: { latitude: 37.7749, longitude: -122.4194, source: "gps" },
+      },
+    });
+    time = 52_000;
+    cameras.frame({
+      sessionId: "flip-1",
+      connectionEpoch: 1,
+      cameraId: "cam-flip",
+      atMs: 2_000,
+      width: 640,
+      height: 360,
+      jpeg: new Uint8Array([0xff, 0xd8, 2]),
+      luma: { ...LUMA, data: picture(2_000) },
+      pose: { facing: "user", headingDeg: 190 },
+    });
+
+    // Only the front-camera frame may ever be returned for affect inference.
+    const recent = cameras.recentFrames("flip-1", 2);
+    expect(recent).toHaveLength(1);
+    expect(recent[0]!.pose?.facing).toBe("user");
+
+    // Start an ask while a rear-camera look-ray search is pending, then stop the camera before it resolves.
+    time = 53_000;
+    cameras.frame({
+      sessionId: "stop-race",
+      connectionEpoch: 1,
+      cameraId: "cam-race",
+      atMs: 0,
+      width: 640,
+      height: 360,
+      jpeg: new Uint8Array([0xff, 0xd8, 3]),
+      luma: { ...LUMA, data: picture(0) },
+      pose: {
+        facing: "environment",
+        headingDeg: 10,
+        location: { latitude: 37.7749, longitude: -122.4194, source: "gps" },
+      },
+    });
+    const pendingAsk = cameras.ask("stop-race", "What shop is ahead?");
+    await Bun.sleep(10);
+    cameras.stop("stop-race", "cam-race");
+    releasePlaces?.([
+      { name: "Late Cafe", address: "1 St", latitude: 37.775, longitude: -122.4194 },
+    ]);
+    await pendingAsk;
+    expect(spatialTrace.size("stop-race")).toBe(0);
+  });
 });
 
 describe("a second look", () => {

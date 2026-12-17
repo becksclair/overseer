@@ -258,7 +258,7 @@ test("interpolatePoseAt interpolates relative position and keeps the more conser
   });
 });
 
-test("attachPoseTrackToCandidates attaches poses without mutating inputs", () => {
+test("attachPoseTrackToCandidates attaches poses onto candidate.frame.pose without mutating inputs", () => {
   const candidates = [
     candidate("f-000000", 0),
     candidate("f-000500", 500),
@@ -270,13 +270,13 @@ test("attachPoseTrackToCandidates attaches poses without mutating inputs", () =>
   ]);
 
   const attached = attachPoseTrackToCandidates(candidates, t);
-  expect(attached[0]?.pose).toEqual({ headingDeg: 0 });
-  expect(attached[1]?.pose).toEqual({ headingDeg: 45 });
-  expect(attached[2]?.pose).toBeUndefined();
-  expect("pose" in attached[2]!).toBe(false);
-  expect("pose" in candidates[0]!).toBe(false);
+  expect(attached[0]?.frame.pose).toEqual({ headingDeg: 0 });
+  expect(attached[1]?.frame.pose).toEqual({ headingDeg: 45 });
+  expect(attached[2]?.frame.pose).toBeUndefined();
+  expect("pose" in attached[2]!.frame).toBe(false);
+  expect("pose" in candidates[0]!.frame).toBe(false);
   expect(attached[0]).not.toBe(candidates[0]);
-  expect(attached[0]?.frame).toBe(candidates[0]!.frame);
+  expect(attached[0]?.frame).not.toBe(candidates[0]!.frame);
 });
 
 test("summarizePoseTrack counts stability, sides, sources and cumulative heading turn", () => {

@@ -28,8 +28,6 @@ export interface PoseTrack {
   sourcePath?: string;
 }
 
-export type PoseAttachedCandidate = FrameCandidate & { pose?: FramePose };
-
 export interface PoseTrackSummary {
   sampleCount: number;
   durationMs: number;
@@ -271,15 +269,18 @@ export function interpolatePoseAt(
   return pose;
 }
 
-/** Returns copies of the candidates with the track pose attached at each frame's scene time. */
+/** Returns copies of the candidates with the track pose attached to `candidate.frame.pose`. */
 export function attachPoseTrackToCandidates(
   candidates: readonly FrameCandidate[],
   track: PoseTrack,
   options: { maxGapMs?: number } = {},
-): PoseAttachedCandidate[] {
+): FrameCandidate[] {
   return candidates.map((candidate) => {
     const pose = interpolatePoseAt(track, candidate.frame.atMs, options);
-    return pose === undefined ? { ...candidate } : { ...candidate, pose };
+    return {
+      ...candidate,
+      frame: pose === undefined ? { ...candidate.frame } : { ...candidate.frame, pose },
+    };
   });
 }
 

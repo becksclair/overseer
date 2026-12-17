@@ -136,9 +136,12 @@ export class LookRayPlacesResolver {
       return this.fallbackResult(sessionId, pose);
     }
 
-    const lookup = existing ?? this.startLookup(sessionId, center, signal);
+    if (signal?.aborted) {
+      return this.fallbackResult(sessionId, pose);
+    }
 
-    const places = await lookup.promise;
+    const lookup = existing ?? this.startLookup(sessionId, center);
+    const places = await awaitWithSignal(lookup.promise, signal);
     if (places !== undefined) {
       return this.buildResult(pose, places, false);
     }
@@ -190,11 +193,7 @@ export class LookRayPlacesResolver {
     return this.buildResult(pose, places, true);
   }
 
-  private startLookup(
-    sessionId: string,
-    center: Coordinates,
-    callerSignal: AbortSignal | undefined,
-  ): InFlightLookup {
+  private startLookup(sessionId: string, center: Coordinates): InFlightLookup {
     this.lastAttemptAt.set(sessionId, this.now());
     const controller = new AbortController();
     const entry: InFlightLookup = {
@@ -206,13 +205,6 @@ export class LookRayPlacesResolver {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let timedOut = false;
       try {
-        const signals: AbortSignal[] = [
-          controller.signal,
-          AbortSignal.timeout(this.searchTimeoutMs),
-        ];
-        if (callerSignal) signals.push(callerSignal);
-        const combinedSignal = AbortSignal.any(signals);
-
         const timeoutPromise = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -222,7 +214,7 @@ export class LookRayPlacesResolver {
         });
 
         const places = await Promise.race([
-          this.search(this.query, center, undefined, combinedSignal),
+          this.search(this.query, center, undefined, controller.signal),
           timeoutPromise,
         ]);
 
@@ -236,9 +228,6 @@ export class LookRayPlacesResolver {
         return places;
       } catch (error) {
         if (this.inFlight.get(sessionId) === entry) {
-          if (!timedOut && callerSignal?.aborted) {
-            return undefined;
-          }
           const message = timedOut
             ? TIMEOUT_MESSAGE
             : `Look-ray places search failed: ${sanitizeErrorMessage(error)}`;
@@ -257,4 +246,20 @@ export class LookRayPlacesResolver {
     this.inFlight.set(sessionId, entry);
     return entry;
   }
+}
+
+function awaitWithSignal<T>(
+  promise: Promise<T | undefined>,
+  signal: AbortSignal | undefined,
+): Promise<T | undefined> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.then((value) => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    });
+  });
 }

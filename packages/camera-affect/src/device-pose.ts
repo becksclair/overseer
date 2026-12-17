@@ -75,8 +75,12 @@ function hasDeviceTilt(devicePose: FramePose | undefined): devicePose is FramePo
 /**
  * Compensates a camera-relative head pose for device pitch and roll.
  *
- * `R_face_to_cam = Rz(roll) * Ry(-yaw) * Rx(pitch)` and
- * `R_face_to_world = Rz(-deviceRoll) * Rx(-devicePitch) * R_face_to_cam`.
+ * MediaPipe's camera looks along `-Z_cam`, with `+Z_face` pointing from the face toward the lens:
+ * `R_face_to_cam = Rz(roll) * Ry(-yaw) * Rx(pitch)`.
+ * For a front camera tilted by `FramePose.pitchDeg` (positive = optical axis aimed upward toward
+ * the sky) and rolled by `FramePose.rollDeg` (positive = image top tilted clockwise relative to
+ * gravity), `R_cam_to_world = Rx(devicePitch) * Rz(-deviceRoll)` keeps optical-axis elevation free
+ * of spurious yaw when rolled, and `R_face_to_world = R_cam_to_world * R_face_to_cam`.
  */
 export function compensateHeadPoseForDevice(
   headPose: HeadPose,
@@ -98,7 +102,7 @@ export function compensateHeadPoseForDevice(
     multiply(rotZ(sanitized.rollDeg), rotY(-sanitized.yawDeg)),
     rotX(sanitized.pitchDeg),
   );
-  const camToWorld = multiply(rotZ(-deviceRoll), rotX(-devicePitch));
+  const camToWorld = multiply(rotX(devicePitch), rotZ(-deviceRoll));
   const faceToWorld = multiply(camToWorld, faceToCam);
 
   const yaw = Math.asin(clamp(faceToWorld[6]!, -1, 1)) * RAD_TO_DEG;

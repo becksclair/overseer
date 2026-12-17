@@ -14,20 +14,20 @@ function closePose(actual: HeadPose, expected: HeadPose): void {
   expect(actual.rollDeg).toBeCloseTo(expected.rollDeg, 5);
 }
 
-/** Decomposes `Rx(pitch) * Rz(roll)` into the HeadPose convention for the combined test. */
-function decomposeRxRz(pitchDeg: number, rollDeg: number): HeadPose {
-  const p = (pitchDeg * Math.PI) / 180;
-  const r = (rollDeg * Math.PI) / 180;
+/** Decomposes `Rz(roll) * Rx(-pitch)` — the camera-frame pose of a gravity-level face when `camToWorld = Rx(pitch) * Rz(-roll)`. */
+function decomposeUprightFaceInCamera(devicePitchDeg: number, deviceRollDeg: number): HeadPose {
+  const p = (-devicePitchDeg * Math.PI) / 180;
+  const r = (deviceRollDeg * Math.PI) / 180;
   const sp = Math.sin(p);
   const cp = Math.cos(p);
   const sr = Math.sin(r);
   const cr = Math.cos(r);
-  // M = Rx(p) * Rz(r)
-  const m20 = sp * sr;
-  const m21 = sp * cr;
-  const m22 = cp;
-  const m10 = cp * sr;
+  // M = Rz(r) * Rx(p)
   const m00 = cr;
+  const m10 = sr;
+  const m20 = 0;
+  const m21 = sp;
+  const m22 = cp;
   return {
     pitchDeg: (Math.atan2(m21, m22) * 180) / Math.PI,
     yawDeg: (Math.asin(m20) * 180) / Math.PI,
@@ -111,8 +111,17 @@ describe("compensateHeadPoseForDevice", () => {
     expect(compensateHeadPoseForDevice(head, pose)).toEqual(head);
   });
 
-  test("compensates device pitch alone", () => {
+  test("compensates upward desk-stand pitch for an upright face (camera sees chin-up -25°)", () => {
     const pose: FramePose = { facing: "user", pitchDeg: 25 };
+    closePose(compensateHeadPoseForDevice({ pitchDeg: -25, yawDeg: 0, rollDeg: 0 }, pose), {
+      pitchDeg: 0,
+      yawDeg: 0,
+      rollDeg: 0,
+    });
+  });
+
+  test("compensates high downward-angled phone so upright face does not trigger false droop", () => {
+    const pose: FramePose = { facing: "user", pitchDeg: -25 };
     closePose(compensateHeadPoseForDevice({ pitchDeg: 25, yawDeg: 0, rollDeg: 0 }, pose), {
       pitchDeg: 0,
       yawDeg: 0,
@@ -129,16 +138,25 @@ describe("compensateHeadPoseForDevice", () => {
     });
   });
 
-  test("compensates combined pitch and roll for Rx(25) * Rz(15)", () => {
+  test("compensates combined pitch and roll for Rz(+roll) * Rx(-pitch) without yaw bleed", () => {
     const pose: FramePose = { facing: "user", pitchDeg: 25, rollDeg: 15 };
-    const head = decomposeRxRz(25, 15);
+    const head = decomposeUprightFaceInCamera(25, 15);
     closePose(compensateHeadPoseForDevice(head, pose), { pitchDeg: 0, yawDeg: 0, rollDeg: 0 });
+
+    // Even at 90-degree landscape roll on a tilted stand, pitch does not leak into yaw.
+    const landscapeStand: FramePose = { facing: "user", pitchDeg: 25, rollDeg: 90 };
+    const landscapeHead = decomposeUprightFaceInCamera(25, 90);
+    closePose(compensateHeadPoseForDevice(landscapeHead, landscapeStand), {
+      pitchDeg: 0,
+      yawDeg: 0,
+      rollDeg: 0,
+    });
   });
 
-  test("preserves real user droop on a tilted desk stand", () => {
+  test("recovers real downward head tilt when user looks straight into a +25° desk stand", () => {
     const pose: FramePose = { facing: "user", pitchDeg: 25 };
-    closePose(compensateHeadPoseForDevice({ pitchDeg: 40, yawDeg: 0, rollDeg: 0 }, pose), {
-      pitchDeg: 15,
+    closePose(compensateHeadPoseForDevice({ pitchDeg: 0, yawDeg: 0, rollDeg: 0 }, pose), {
+      pitchDeg: 25,
       yawDeg: 0,
       rollDeg: 0,
     });
@@ -225,7 +243,7 @@ describe("applyDevicePoseToVisualSample", () => {
   });
 
   test("compensates head pose for front camera", () => {
-    const input = visualSample({ headPose: { pitchDeg: 35, yawDeg: 0, rollDeg: 0 } });
+    const input = visualSample({ headPose: { pitchDeg: -15, yawDeg: 0, rollDeg: 0 } });
     const { sample, gate } = applyDevicePoseToVisualSample(input, {
       facing: "user",
       pitchDeg: 25,
@@ -233,7 +251,7 @@ describe("applyDevicePoseToVisualSample", () => {
     expect(gate.allowInference).toBe(true);
     expect(sample.facePresent).toBe(true);
     closePose(sample.headPose!, { pitchDeg: 10, yawDeg: 0, rollDeg: 0 });
-    expect(input.headPose?.pitchDeg).toBe(35);
+    expect(input.headPose?.pitchDeg).toBe(-15);
   });
 
   test("preserves sample when no head pose is present", () => {
