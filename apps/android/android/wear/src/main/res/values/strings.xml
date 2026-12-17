@@ -14,6 +14,7 @@
     <string name="end_call">End call</string>
     <string name="connecting">Connecting…</string>
     <string name="listening">Listening</string>
+    <string name="analysis_mode">Analysis mode</string>
     <string name="muted">Microphone muted</string>
     <string name="audio_paused">Audio paused</string>
     <string name="mute">Mute</string>

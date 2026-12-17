@@ -359,6 +359,18 @@ public final class WearPhoneService extends WearableListenerService {
         }
     }
 
+    private static void notifyAnalysisMode(Context c, String node, String session, String call, boolean active) {
+        try {
+            JSONObject body = new JSONObject()
+                .put("sessionId", session)
+                .put("callId", call)
+                .put("active", active);
+            Wearable.getMessageClient(c).sendMessage(node, WearProtocol.ANALYSIS_MODE, bytes(body));
+        } catch (JSONException invalid) {
+            Log.w("OverseerWear", "Could not encode watch analysis mode");
+        }
+    }
+
     private static byte[] bytes(JSONObject json) {
         return json.toString().getBytes(StandardCharsets.UTF_8);
     }
@@ -375,6 +387,7 @@ public final class WearPhoneService extends WearableListenerService {
     private static final class Bootstrap extends WebSocketListener {
         private final Context context;
         private final SecureCredentialPlugin.DeviceConfig device;
+        private final String node;
         private final String session;
         private final String call;
         private final String watchName;
@@ -387,6 +400,7 @@ public final class WearPhoneService extends WearableListenerService {
         Bootstrap(Context c, SecureCredentialPlugin.DeviceConfig d, WearCallBinding fence, int cursor, String watchName) {
             context = c;
             device = d;
+            node = fence.node();
             session = fence.session();
             call = fence.call();
             this.cursor = cursor;
@@ -414,7 +428,27 @@ public final class WearPhoneService extends WearableListenerService {
         }
 
         @Override public void onMessage(WebSocket ws, String text) {
-            if (ready) return;
+            if (ready) {
+                try {
+                    JSONObject frame = new JSONObject(text);
+                    if ("event".equals(frame.optString("type")) && !frame.optBoolean("replay")) {
+                        JSONObject event = frame.optJSONObject("event");
+                        if (event != null
+                            && session.equals(event.optString("sessionId"))
+                            && epoch == event.optInt("connectionEpoch")
+                            && "VoiceAnalysisModeChanged".equals(event.optString("type"))) {
+                            JSONObject payload = event.optJSONObject("payload");
+                            Object active = payload != null ? payload.opt("active") : null;
+                            if (active instanceof Boolean) {
+                                notifyAnalysisMode(context, node, session, call, (Boolean) active);
+                            }
+                        }
+                    }
+                } catch (JSONException ignored) {
+                    // Ignore malformed event frames on an already-established watch call.
+                }
+                return;
+            }
             try {
                 JSONObject frame = new JSONObject(text);
                 if ("session".equals(frame.optString("type"))) {

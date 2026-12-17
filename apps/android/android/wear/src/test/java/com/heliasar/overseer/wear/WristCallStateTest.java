@@ -28,4 +28,16 @@ public class WristCallStateTest {
         assertEquals("thread", active.sessionId);
         assertEquals("call", active.callId);
     }
+
+    @Test public void analysisModePreservesAcrossAudioUpdatesAndClearsWhenIdle() {
+        WearCallService.State active = connecting.update(WearCallService.Phase.ACTIVE, false, false);
+        assertFalse(active.analysisMode);
+
+        WearCallService.State analyzing = active.withAnalysisMode(true);
+        assertTrue(analyzing.analysisMode);
+        assertTrue(analyzing.update(WearCallService.Phase.ACTIVE, true, false).analysisMode);
+        assertFalse(analyzing.withAnalysisMode(false).analysisMode);
+        assertFalse(analyzing.update(WearCallService.Phase.IDLE, false, false).analysisMode);
+        assertFalse(WearCallService.State.idle("").withAnalysisMode(true).analysisMode);
+    }
 }

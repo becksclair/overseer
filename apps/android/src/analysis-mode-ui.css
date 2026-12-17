@@ -1,0 +1,282 @@
+/* ANALYSIS MODE indicator pill, header toggle, and top window hairline for Android & iPadOS.
+   Theme-aware through packages/ui/src/theme.css tokens in light and dark modes. */
+
+:root {
+  --analysis-mode-accent: var(--t3-audio-accent);
+  --analysis-mode-accent-foreground: #ffffff;
+  --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 10%, var(--t3-card-alt));
+  --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 54%, var(--t3-border));
+  --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 26%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --analysis-mode-accent: var(--t3-audio-accent);
+    --analysis-mode-accent-foreground: #171018;
+    --analysis-mode-surface: color-mix(in srgb, var(--t3-audio-accent) 18%, var(--t3-card-alt));
+    --analysis-mode-border: color-mix(in srgb, var(--t3-audio-accent) 64%, var(--t3-border));
+    --analysis-mode-glow: color-mix(in srgb, var(--t3-audio-accent) 34%, transparent);
+  }
+}
+
+/* Subtle top hairline while Analysis Mode is active, matching Desktop. */
+:root[data-analysis-mode="true"] #app::after {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  height: 2px;
+  z-index: 60;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--t3-audio-accent) 18%,
+    var(--t3-audio-accent) 82%,
+    transparent
+  );
+  pointer-events: none;
+}
+
+.analysis-mode-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Header toggle: compact single-row pill aligned with .app-chrome in .page-header__actions. */
+.page-header__actions .analysis-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 32px;
+  height: 32px;
+  border: 1px solid var(--t3-border);
+  border-radius: 999px;
+  padding: 0 11px;
+  color: var(--t3-foreground-secondary);
+  background: var(--t3-card-translucent);
+  backdrop-filter: blur(14px) saturate(135%);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  text-transform: uppercase;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.analysis-mode-toggle[hidden] {
+  display: none;
+}
+
+.analysis-mode-toggle__dot,
+.analysis-mode-pill__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--t3-audio-accent);
+}
+
+.analysis-mode-toggle .analysis-mode-toggle__dot {
+  width: 7px;
+  height: 7px;
+  opacity: 0.58;
+}
+
+.page-header__actions .analysis-mode-toggle:hover:not(:disabled) {
+  border-color: var(--analysis-mode-border);
+  color: var(--t3-foreground);
+  background: var(--t3-card-alt);
+}
+
+.page-header__actions .analysis-mode-toggle:focus-visible,
+.analysis-mode-pill__action:focus-visible {
+  outline: 3px solid var(--t3-focus);
+  outline-offset: 2px;
+}
+
+.page-header__actions .analysis-mode-toggle:disabled,
+.analysis-mode-pill__action:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.page-header__actions .analysis-mode-toggle[aria-pressed="true"] {
+  border-color: transparent;
+  color: var(--analysis-mode-accent-foreground);
+  background: var(--analysis-mode-accent);
+  box-shadow: 0 0 0 3px var(--analysis-mode-glow);
+}
+
+.page-header__actions .analysis-mode-toggle[aria-pressed="true"] .analysis-mode-toggle__dot {
+  opacity: 1;
+  background: currentColor;
+}
+
+/* Below-orb active pill inside .voice-stage. */
+#analysis-mode-banner.analysis-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  max-width: min(100%, 24rem);
+  min-height: 2.35rem;
+  margin-top: 0.2rem;
+  border: 1px solid var(--analysis-mode-border);
+  border-radius: 999px;
+  padding: 0.25rem 0.35rem 0.25rem 0.7rem;
+  color: var(--t3-foreground);
+  background: var(--analysis-mode-surface);
+  box-shadow:
+    0 2px 10px var(--t3-drawer-shadow),
+    0 0 0 1px var(--analysis-mode-glow);
+  backdrop-filter: blur(16px);
+}
+
+#analysis-mode-banner[hidden],
+.analysis-mode-pill[hidden] {
+  display: none;
+}
+
+.analysis-mode-pill__dot {
+  width: 9px;
+  height: 9px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--t3-audio-accent) 30%, transparent);
+  animation: android-analysis-mode-pulse 1.5s ease-in-out infinite;
+}
+
+.analysis-mode-pill__label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--t3-foreground);
+  font-family: var(--t3-font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  line-height: 1;
+  text-transform: uppercase;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analysis-mode-pill__actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.voice-stage .analysis-mode-pill__action {
+  flex: none;
+  min-width: 2.75rem;
+  min-height: 1.9rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 999px;
+  padding: 0.2rem 0.65rem;
+  color: var(--t3-foreground);
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.1;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.voice-stage .analysis-mode-pill__action:hover:not(:disabled),
+.voice-stage .analysis-mode-pill__action:focus-visible {
+  border-color: var(--analysis-mode-border);
+  background: var(--t3-row-hover);
+}
+
+.voice-stage .analysis-mode-pill__action--forget {
+  border-color: var(--t3-danger-border);
+  color: var(--t3-danger-foreground);
+  background: var(--t3-danger);
+}
+
+@media (max-width: 24rem) {
+  .page-header__actions .analysis-mode-toggle {
+    padding: 0 8px;
+    font-size: 10px;
+    letter-spacing: 0.05em;
+  }
+
+  #analysis-mode-banner.analysis-mode-pill {
+    flex-wrap: wrap;
+    border-radius: 1rem;
+    padding: 0.4rem 0.6rem;
+  }
+}
+
+@media (min-width: 32rem) and (max-height: 30rem) {
+  .voice-stage #analysis-mode-banner.analysis-mode-pill {
+    flex-basis: auto;
+  }
+}
+
+@keyframes android-analysis-mode-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.84);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .analysis-mode-pill__dot {
+    animation: none;
+  }
+  .page-header__actions .analysis-mode-toggle,
+  .voice-stage .analysis-mode-pill__action {
+    transition: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  #analysis-mode-banner.analysis-mode-pill,
+  .page-header__actions .analysis-mode-toggle,
+  .voice-stage .analysis-mode-pill__action {
+    border-width: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  :root[data-analysis-mode="true"] #app::after {
+    background: Highlight;
+  }
+  #analysis-mode-banner.analysis-mode-pill,
+  .page-header__actions .analysis-mode-toggle,
+  .voice-stage .analysis-mode-pill__action {
+    border-color: ButtonText;
+    color: ButtonText;
+    background: Canvas;
+    box-shadow: none;
+    forced-color-adjust: auto;
+  }
+  .page-header__actions .analysis-mode-toggle[aria-pressed="true"] {
+    border-color: Highlight;
+    color: HighlightText;
+    background: Highlight;
+  }
+  .analysis-mode-pill__dot,
+  .analysis-mode-toggle__dot {
+    background: Highlight;
+    box-shadow: none;
+  }
+}

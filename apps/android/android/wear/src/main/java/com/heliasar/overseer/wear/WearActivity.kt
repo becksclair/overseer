@@ -63,7 +63,7 @@ class WearActivity : ComponentActivity() {
             val active = state != null && state.phase != WearCallService.Phase.IDLE
             val thread = selected
             BackHandler(enabled = !active && choosing && thread != null) { choosing = false }
-            WatchSurface {
+            WatchSurface(analysisMode = state != null && active && state.analysisMode) {
                 when {
                     state != null && active -> CallScreen(
                         state,

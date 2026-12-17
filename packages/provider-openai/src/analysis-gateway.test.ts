@@ -33,6 +33,7 @@ async function setupAnalysisCall(
     assistantName?: string;
     affectStanding?: string;
     onAnalysisQuestion?: (q: LiveAnalysisQuestion) => Promise<string | undefined>;
+    timing?: Partial<NonNullable<ConstructorParameters<typeof OpenAiLiveGateway>[0]["timing"]>>;
   } = {},
 ) {
   const sockets: FakeSocket[] = [];
@@ -56,6 +57,7 @@ async function setupAnalysisCall(
       idleNudgeQuietMs: 15,
       reconnectMinMs: 10,
       reconnectMaxMs: 20,
+      ...options.timing,
     },
     onDiagnostic: (event) => {
       diagnostics.push(event as unknown as Record<string, unknown>);
@@ -162,6 +164,29 @@ async function setupAnalysisCall(
         delta: text,
         start_ms: start,
         end_ms: clockMs,
+      });
+    },
+    emitUserDelta(text: string) {
+      const start = clockMs;
+      clockMs += 200;
+      sockets.at(-1)!.emit({
+        type: "session.input_transcript.delta",
+        event_id: `ev-${++eventSeq}`,
+        delta: text,
+        start_ms: start,
+        end_ms: clockMs,
+      });
+    },
+    emitSpeechStarted() {
+      sockets.at(-1)!.emit({
+        type: "session.input_audio.speech_started",
+        event_id: `ev-${++eventSeq}`,
+      });
+    },
+    emitSpeechStopped() {
+      sockets.at(-1)!.emit({
+        type: "session.input_audio.speech_stopped",
+        event_id: `ev-${++eventSeq}`,
       });
     },
   };
@@ -477,5 +502,93 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       ),
     ).toBe(true);
     ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("tightens enter-phrase trigger on speech_stopped and flushes immediately on assistant onset without false positives", async () => {
+    // Use realistic slow userTurnGapMs (1600ms) so fast trigger behavior is clearly proven.
+    const ctx = await setupAnalysisCall({
+      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 120, assistantTurnGapMs: 40 },
+    });
+
+    // 1. Continuation after enter phrase (" later") cancels the fast timer and never falsely enters.
+    ctx.emitUserDelta("Kate, enter analysis mode");
+    await Bun.sleep(40);
+    ctx.emitUserDelta(" later.");
+    await Bun.sleep(160);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+
+    // Flush the non-matching turn via exit-wait or clear by closing and starting fresh call.
+    ctx.gateway.closeCall("sess-analysis");
+
+    // 2. Exact enter phrase + speech_stopped enters well before userTurnGapMs (<= 150ms vs 1600ms).
+    const ctx2 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 250, assistantTurnGapMs: 40 },
+    });
+    ctx2.emitUserDelta("Kate, enter analysis mode");
+    ctx2.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+
+    // 3. Plain "Kate, exit analysis mode" does NOT cut off a pause before "and forget this".
+    ctx2.emitUserDelta("Kate, exit analysis mode");
+    await Bun.sleep(300);
+    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx2.emitUserDelta(" and forget this");
+    ctx2.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx2.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx2.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
+    ctx2.gateway.closeCall("sess-analysis");
+
+    // 4. Assistant onset while open user turn already matches enter phrase flushes synchronously.
+    const ctx3 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 1_600, analysisPhraseGapMs: 400, assistantTurnGapMs: 30 },
+    });
+    ctx3.emitUserDelta("Kate, freeze all motor functions");
+    ctx3.emitAssistantDelta("Mm-hmm.");
+    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    await Bun.sleep(60);
+    const assistantTurn = ctx3.turns.find((t) => t.role === "assistant" && t.text === "Mm-hmm.");
+    expect(assistantTurn?.analysis).toBe(true);
+
+    // 5. Assistant onset during a pause after plain "Kate, exit analysis mode" does NOT flush
+    // prematurely with forget: false before "and forget this" arrives.
+    ctx3.emitUserDelta("Kate, exit analysis mode");
+    ctx3.emitAssistantDelta("Sure.");
+    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx3.emitUserDelta(" and forget this");
+    ctx3.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx3.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
+    ctx3.gateway.closeCall("sess-analysis");
+
+    // 6. speech_started mid-sentence cancels the fast 100ms timer so lagged continuation words do not falsely enter.
+    const ctx4 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 600, analysisPhraseGapMs: 120, assistantTurnGapMs: 30 },
+    });
+    ctx4.emitUserDelta("Kate, enter analysis mode");
+    ctx4.emitSpeechStopped();
+    await Bun.sleep(40);
+    ctx4.emitSpeechStarted();
+    await Bun.sleep(140);
+    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    ctx4.emitUserDelta(" tomorrow.");
+    await Bun.sleep(650);
+    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+
+    // 7. speech_stopped on a normal turn does NOT extend its already-running userTurnGapMs deadline.
+    const ctx5 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 180, analysisPhraseGapMs: 80, assistantTurnGapMs: 30 },
+    });
+    ctx5.emitUserDelta("Just checking the weather.");
+    await Bun.sleep(100);
+    ctx5.emitSpeechStopped();
+    await Bun.sleep(110);
+    expect(
+      ctx5.turns.some((t) => t.role === "user" && t.text === "Just checking the weather."),
+    ).toBe(true);
+    ctx4.gateway.closeCall("sess-analysis");
+    ctx5.gateway.closeCall("sess-analysis");
   });
 });

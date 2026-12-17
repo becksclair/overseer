@@ -3196,6 +3196,75 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (
             typeof value === "object" &&
             value !== null &&
+            (value as { type?: unknown }).type === "analysis-mode.set"
+          ) {
+            const payload = value as {
+              requestId?: unknown;
+              active?: unknown;
+              forget?: unknown;
+            };
+            const requestId =
+              typeof payload.requestId === "string" &&
+              payload.requestId.length > 0 &&
+              payload.requestId.length <= 128
+                ? payload.requestId
+                : undefined;
+            const reply = (body: Record<string, unknown>) => {
+              if (closed || !clients.has(socket)) return;
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: "analysis-mode.result",
+                    ...(requestId !== undefined ? { requestId } : {}),
+                    ...body,
+                  }),
+                );
+              } catch {
+                // Socket closed between check and send.
+              }
+            };
+            if (!requestId) {
+              reply({ ok: false, reason: "Invalid analysis mode request" });
+              return;
+            }
+            if (
+              typeof payload.active !== "boolean" ||
+              (payload.forget !== undefined && typeof payload.forget !== "boolean")
+            ) {
+              reply({ ok: false, reason: "Invalid analysis mode request" });
+              return;
+            }
+            if (!data.sessionId || !data.epoch) {
+              reply({ ok: false, reason: "Control session is incomplete" });
+              return;
+            }
+            if (!options.setAnalysisMode) {
+              reply({ ok: false, reason: "Analysis mode is not available on this daemon" });
+              return;
+            }
+            try {
+              if (data.principal.kind === "device") {
+                ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+              }
+              ledger.assertCurrentConnection(data.sessionId, "openai", data.epoch);
+              const result = await options.setAnalysisMode({
+                sessionId: data.sessionId,
+                connectionEpoch: data.epoch,
+                active: payload.active,
+                ...(payload.forget !== undefined ? { forget: payload.forget } : {}),
+              });
+              reply({ ok: true, active: result.active });
+            } catch (error) {
+              reply({
+                ok: false,
+                reason: error instanceof Error ? error.message : "Analysis mode request failed",
+              });
+            }
+            return;
+          }
+          if (
+            typeof value === "object" &&
+            value !== null &&
             ((value as { type?: unknown }).type === "client.delivery.read" ||
               (value as { type?: unknown }).type === "client.delivery.ack" ||
               (value as { type?: unknown }).type === "client.late_outcome.retrieve")

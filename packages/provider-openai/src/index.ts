@@ -286,6 +286,8 @@ export const DEFAULT_TIMING = {
    * chunks up to a second or so apart, and people pause mid-sentence, so this is generous.
    */
   userTurnGapMs: 1_600,
+  /** Fast settle window for complete, non-prefix Analysis Mode triggers (enter / freeze / exit+forget). */
+  analysisPhraseGapMs: 250,
   /** The same, once the voice model has already raised a delegation for the turn. */
   delegatedTurnGapMs: 900,
   /**
@@ -567,6 +569,8 @@ type OpenTurn = {
   answering?: OpenTurn;
   glanceTimer?: Timer;
   glance?: Glance;
+  /** True when the provider VAD reported speech_stopped for this open user turn. */
+  speechStopped?: true;
   /** True when any part of this open turn occurred during Analysis Mode. */
   analysis?: true;
   /** True when Analysis Mode exited with `forget: true` while this turn was still open. */
@@ -608,6 +612,8 @@ type ActiveCall = {
   preAnalysisAsked?: string;
   preAnalysisResults?: string[];
   analysisQuerySeq?: number;
+  /** Tracks whether provider VAD most recently reported user speech_stopped for the active utterance. */
+  userSpeechStopped?: boolean;
   pendingAnalysisInstructions?: Array<{
     content: string;
     scene?: boolean;
@@ -1658,11 +1664,41 @@ export class OpenAiLiveGateway {
       if (call.seen.size > 4_000) call.seen.delete(call.seen.values().next().value!);
     }
     call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
-    if (event.type === "session.input_audio.speech_started")
+    if (event.type === "session.input_audio.speech_started") {
+      call.userSpeechStopped = false;
+      if (call.open.user) {
+        call.open.user.speechStopped = undefined;
+        // If a fast analysis-phrase timer was armed while the user paused mid-sentence,
+        // push it back out to userTurnGapMs so continuing speech cannot falsely trigger.
+        const phrase = analysisModePhrase(call.open.user.text, call.assistantName);
+        if (
+          phrase &&
+          (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
+        ) {
+          const extendedAt = Date.now() + this.timing.userTurnGapMs;
+          if ((call.open.user.endsAt ?? 0) < extendedAt) {
+            clearTimeout(call.open.user.timer);
+            if (!(call.desktopSpeech?.local || call.desktopSpeech?.provider)) {
+              call.open.user.endsAt = extendedAt;
+              call.open.user.timer = setTimeout(
+                () => this.finishTurn(call, "user"),
+                this.timing.userTurnGapMs,
+              );
+            }
+          }
+        }
+      }
       this.desktopEdge(call, "provider", true);
-    else if (event.type === "session.input_audio.speech_stopped")
+    } else if (event.type === "session.input_audio.speech_stopped") {
+      call.userSpeechStopped = true;
+      if (call.open.user) call.open.user.speechStopped = true;
       this.desktopEdge(call, "provider", false);
-    else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
+      if (call.open.user) {
+        const sooner = Date.now() + this.userQuietMs(call, call.open.user);
+        if (sooner < (call.open.user.endsAt ?? Infinity))
+          this.armTurn(call, "user", call.open.user);
+      }
+    } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
     else if (event.type === "session.delegation.created")
       this.delegated(call, event.delegation?.id, event.event_id);
@@ -2054,6 +2090,18 @@ export class OpenAiLiveGateway {
     // She is speaking, so any acknowledgement owed has started.
     if (role === "assistant") call.ackDueUntil = undefined;
     if (call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+    // If the assistant starts replying while an open user turn already matches an Analysis Mode
+    // trigger phrase, flush the user turn immediately so call.analysis flips before she keeps riffing.
+    if (role === "assistant" && !call.open.assistant && call.open.user) {
+      const pendingPhrase = analysisModePhrase(call.open.user.text, call.assistantName);
+      if (
+        pendingPhrase &&
+        (pendingPhrase.kind === "enter" ||
+          (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))
+      ) {
+        this.finishTurn(call, "user");
+      }
+    }
     let turn = call.open[role];
     call.ordinary?.hear(
       role,
@@ -2113,6 +2161,7 @@ export class OpenAiLiveGateway {
     turn.text += event.delta;
     turn.heardAt = Date.now();
     turn.endMs = Number(event.end_ms) || turn.endMs;
+    if (role === "user" && call.userSpeechStopped) turn.speechStopped = true;
     if (role === "user" && call.orphan) {
       clearTimeout(call.orphan.timer);
       if (turn.desktopSpeech) this.tell(call, call.orphan.delegationId, DESKTOP_RETIRED);
@@ -2127,7 +2176,8 @@ export class OpenAiLiveGateway {
   private armTurn(call: ActiveCall, role: "user" | "assistant", turn: OpenTurn): void {
     clearTimeout(turn.timer);
     if (role === "user" && (call.desktopSpeech?.local || call.desktopSpeech?.provider)) return;
-    const quietMs = role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(turn);
+    const quietMs =
+      role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(call, turn);
     turn.endsAt = Date.now() + quietMs;
     turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
     if (role !== "user" || call.analysis || !this.cameraOn(call)) return;
@@ -2187,9 +2237,23 @@ export class OpenAiLiveGateway {
    * A pause can still look like an end and words can still be arriving, so both need their quiet.
    * When she spoke again and none of it has arrived, words are certainly missing.
    */
-  private userQuietMs(turn: OpenTurn): number {
+  private userQuietMs(call: ActiveCall, turn: OpenTurn): number {
     const { desktopSpeech: speech, delegationId, heardAt = 0, glance } = turn;
-    const { userTurnGapMs, delegatedTurnGapMs, handoffWordsMs, handoffSettleMs } = this.timing;
+    const {
+      userTurnGapMs,
+      analysisPhraseGapMs,
+      delegatedTurnGapMs,
+      handoffWordsMs,
+      handoffSettleMs,
+    } = this.timing;
+    const phrase = analysisModePhrase(turn.text, call.assistantName);
+    if (
+      phrase &&
+      (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
+    ) {
+      const fastMs = turn.speechStopped ? Math.min(analysisPhraseGapMs, 100) : analysisPhraseGapMs;
+      return Math.min(userTurnGapMs, fastMs);
+    }
     if (delegationId && glance?.ready && glance.text === turn.text.trim())
       return Math.max(0, heardAt + this.timing.cameraTurnGapMs - Date.now());
     if (speech?.mode !== "on") return delegationId ? delegatedTurnGapMs : userTurnGapMs;
@@ -2203,6 +2267,7 @@ export class OpenAiLiveGateway {
     const turn = call.open[role];
     if (!turn) return;
     call.open[role] = undefined;
+    if (role === "user") call.userSpeechStopped = undefined;
     clearTimeout(turn.timer);
     clearTimeout(turn.glanceTimer);
     const text = turn.text.trim();
@@ -2501,7 +2566,7 @@ export class OpenAiLiveGateway {
       else speaking.delegationId = delegationId;
       // An ID supplies no words. It can only bring the end of an enabled desktop turn closer,
       // and only once the microphone has closed.
-      const sooner = Date.now() + this.userQuietMs(speaking);
+      const sooner = Date.now() + this.userQuietMs(call, speaking);
       if (speaking.desktopSpeech?.mode !== "on" || sooner < (speaking.endsAt ?? 0))
         this.armTurn(call, "user", speaking);
       return;
