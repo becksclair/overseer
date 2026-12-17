@@ -438,8 +438,9 @@ public final class WearPhoneService extends WearableListenerService {
                             && epoch == event.optInt("connectionEpoch")
                             && "VoiceAnalysisModeChanged".equals(event.optString("type"))) {
                             JSONObject payload = event.optJSONObject("payload");
-                            if (payload != null && payload.has("active")) {
-                                notifyAnalysisMode(context, node, session, call, payload.getBoolean("active"));
+                            Object active = payload != null ? payload.opt("active") : null;
+                            if (active instanceof Boolean) {
+                                notifyAnalysisMode(context, node, session, call, (Boolean) active);
                             }
                         }
                     }

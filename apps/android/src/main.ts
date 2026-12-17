@@ -452,6 +452,7 @@ const commandReceipts = new AndroidCommandReceipts();
 const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
 let currentActivity: VoiceOrbActivity | "connecting" = "idle";
 let voiceCallMinEpoch: number | undefined;
+let voiceCallMinSequence = 0;
 const analysisModeControl = createAnalysisModeControl(async (message) => {
   const { sent } = await Native.sendControl({ message });
   if (!sent) throw new Error("Control connection is not ready");
@@ -483,6 +484,7 @@ const analysisMode = createAnalysisModeController(
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
+        mediaRecovery !== undefined ||
         !thread.ready ||
         !thread.identity
       ) {
@@ -498,6 +500,7 @@ const analysisMode = createAnalysisModeController(
           !voiceCall.isCurrent(generation) ||
           voiceCall.phase !== "active" ||
           activeProvider !== "openai" ||
+          mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
           throw new Error("Voice session changed.");
@@ -505,7 +508,8 @@ const analysisMode = createAnalysisModeController(
         if (!response.active) throw new Error("Analysis mode did not activate.");
         syncVoiceOrb(true);
       } catch (error) {
-        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active") showError(error);
+        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
+          showError(error);
         throw error;
       }
     },
@@ -513,6 +517,7 @@ const analysisMode = createAnalysisModeController(
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
+        mediaRecovery !== undefined ||
         !thread.ready ||
         !thread.identity
       ) {
@@ -528,6 +533,7 @@ const analysisMode = createAnalysisModeController(
           !voiceCall.isCurrent(generation) ||
           voiceCall.phase !== "active" ||
           activeProvider !== "openai" ||
+          mediaRecovery !== undefined ||
           thread.identity?.sessionId !== sessionId
         ) {
           throw new Error("Voice session changed.");
@@ -535,7 +541,8 @@ const analysisMode = createAnalysisModeController(
         if (response.active) throw new Error("Analysis mode did not exit.");
         syncVoiceOrb(false);
       } catch (error) {
-        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active") showError(error);
+        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active" && !mediaRecovery)
+          showError(error);
         throw error;
       }
     },
@@ -546,10 +553,11 @@ window.addEventListener("keydown", (event) => {
 });
 
 function onVoicePhaseChanged() {
-  const running = voiceCall.phase === "active" && activeProvider === "openai";
+  const running = voiceCall.phase === "active" && activeProvider === "openai" && !mediaRecovery;
   analysisMode.setCallRunning(running);
   if (!running) {
     voiceCallMinEpoch = undefined;
+    voiceCallMinSequence = 0;
     syncVoiceOrb(false);
   }
   renderCatalog();
@@ -1616,10 +1624,12 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
       if (
         voiceCall.phase !== "active" ||
         activeProvider !== "openai" ||
+        mediaRecovery !== undefined ||
         !thread.identity ||
         event.sessionId !== thread.identity.sessionId ||
         voiceCallMinEpoch === undefined ||
-        event.connectionEpoch < voiceCallMinEpoch
+        event.connectionEpoch < voiceCallMinEpoch ||
+        event.sequence <= voiceCallMinSequence
       )
         return;
       analysisMode.setActive(event.payload.active);
@@ -2015,6 +2025,9 @@ async function startOpenAiMedia(
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
           setSessionConnection("Reconnecting voice");
+          analysisModeControl.rejectPending("Voice call is reconnecting");
+          analysisMode.setCallRunning(false);
+          syncVoiceOrb(false);
           mediaRecovery ??= {
             sessionId: current.sessionId,
             generation,
@@ -2104,6 +2117,9 @@ async function recoverOpenAiMedia() {
     return;
   repair.busy = true;
   clearTimeout(repair.retry);
+  analysisModeControl.rejectPending("Voice call is reconnecting");
+  analysisMode.setCallRunning(false);
+  syncVoiceOrb(false);
   try {
     liveSpeaking?.close();
     clearInterval(openAiMeterTimer);
@@ -2117,13 +2133,15 @@ async function recoverOpenAiMedia() {
       reason: "media-recovery",
     });
     if (repair !== mediaRecovery || thread.identity !== session) return;
-    analysisMode.setActive(false);
-    syncVoiceOrb(false);
     voiceCallMinEpoch = session.connectionEpoch;
+    voiceCallMinSequence = thread.sequence;
     const replacement = await startOpenAiMedia(session, repair.generation, repair.callId, true);
     if (repair !== mediaRecovery) return;
     if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
     mediaRecovery = undefined;
+    if (voiceCall.phase === "active" && activeProvider === "openai") {
+      analysisMode.setCallRunning(true);
+    }
     void liveCamera.syncAvailability();
   } catch (error) {
     if (repair !== mediaRecovery || thread.identity !== session) return;
@@ -2583,6 +2601,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         if (current.provider === "openai") {
           if (thread.identity !== current) throw new Error("Voice control connection was replaced");
           voiceCallMinEpoch = current.connectionEpoch;
+          voiceCallMinSequence = thread.sequence;
           if (options?.captureId)
             screenShare.bind(options.captureId, {
               sessionId: current.sessionId,
@@ -2629,6 +2648,7 @@ async function releaseVoice(
   playAfterCall = false,
 ) {
   voiceCallMinEpoch = undefined;
+  voiceCallMinSequence = 0;
   analysisModeControl.rejectPending("Voice call ended");
   analysisMode.setCallRunning(false);
   syncVoiceOrb(false);

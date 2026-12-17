@@ -163,6 +163,7 @@ private fun AnalysisModeBadge() {
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.8.sp,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

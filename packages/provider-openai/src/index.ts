@@ -1666,13 +1666,38 @@ export class OpenAiLiveGateway {
     call.ordinary?.observe(event.error ? "error" : event.type, event.client_event_id);
     if (event.type === "session.input_audio.speech_started") {
       call.userSpeechStopped = false;
-      if (call.open.user) call.open.user.speechStopped = undefined;
+      if (call.open.user) {
+        call.open.user.speechStopped = undefined;
+        // If a fast analysis-phrase timer was armed while the user paused mid-sentence,
+        // push it back out to userTurnGapMs so continuing speech cannot falsely trigger.
+        const phrase = analysisModePhrase(call.open.user.text, call.assistantName);
+        if (
+          phrase &&
+          (phrase.kind === "enter" || (call.analysis && phrase.kind === "exit" && phrase.forget))
+        ) {
+          const extendedAt = Date.now() + this.timing.userTurnGapMs;
+          if ((call.open.user.endsAt ?? 0) < extendedAt) {
+            clearTimeout(call.open.user.timer);
+            if (!(call.desktopSpeech?.local || call.desktopSpeech?.provider)) {
+              call.open.user.endsAt = extendedAt;
+              call.open.user.timer = setTimeout(
+                () => this.finishTurn(call, "user"),
+                this.timing.userTurnGapMs,
+              );
+            }
+          }
+        }
+      }
       this.desktopEdge(call, "provider", true);
     } else if (event.type === "session.input_audio.speech_stopped") {
       call.userSpeechStopped = true;
       if (call.open.user) call.open.user.speechStopped = true;
       this.desktopEdge(call, "provider", false);
-      if (call.open.user) this.armTurn(call, "user", call.open.user);
+      if (call.open.user) {
+        const sooner = Date.now() + this.userQuietMs(call, call.open.user);
+        if (sooner < (call.open.user.endsAt ?? Infinity))
+          this.armTurn(call, "user", call.open.user);
+      }
     } else if (event.type === "session.input_transcript.delta") this.heard(call, "user", event);
     else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
     else if (event.type === "session.delegation.created")
@@ -2071,7 +2096,8 @@ export class OpenAiLiveGateway {
       const pendingPhrase = analysisModePhrase(call.open.user.text, call.assistantName);
       if (
         pendingPhrase &&
-        (pendingPhrase.kind === "enter" || (call.analysis && pendingPhrase.kind === "exit"))
+        (pendingPhrase.kind === "enter" ||
+          (call.analysis && pendingPhrase.kind === "exit" && pendingPhrase.forget))
       ) {
         this.finishTurn(call, "user");
       }

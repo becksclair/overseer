@@ -142,8 +142,9 @@ public final class WearCallService extends Service {
         if (current != null && state.matches(node, body)) current.finishCall("");
     }
     static void remoteAnalysisMode(String node, JSONObject body) {
-        if (current != null && state.matches(node, body) && body.has("active")) {
-            current.update(state.withAnalysisMode(body.optBoolean("active")));
+        Object active = body.opt("active");
+        if (current != null && state.matches(node, body) && active instanceof Boolean) {
+            current.update(state.withAnalysisMode((Boolean) active));
         }
     }
 

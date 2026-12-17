@@ -17,12 +17,22 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"client.late_outcome.retrieve"');
   expect(commandTypes).toContain('"DraftRespond"');
   expect(commandTypes).toContain('"DraftEdit"');
+  expect(commandTypes).toContain('"analysis-mode.set"');
+  expect(commandTypes).not.toContain('"analysis-mode.result"');
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
   expect(source).toContain("clearEnrollment(value, true)");
   expect(source).toContain(
     'if (revoke) execute(device, "/v1/android/devices/self", "DELETE", null)',
   );
+
+  const iosSource = await Bun.file(new URL("../ios/App/App/Control.swift", import.meta.url)).text();
+  const iosCommands = iosSource.match(
+    /private static let commands: Set<String> = \[([\s\S]*?)\]/,
+  )?.[1];
+  expect(iosCommands).toBeDefined();
+  expect(iosCommands).toContain('"analysis-mode.set"');
+  expect(iosCommands).not.toContain('"analysis-mode.result"');
 });
 
 test("Android speech acceptance fixture stays debug-only, fixed, and fileless", async () => {

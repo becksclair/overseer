@@ -177,6 +177,12 @@ async function setupAnalysisCall(
         end_ms: clockMs,
       });
     },
+    emitSpeechStarted() {
+      sockets.at(-1)!.emit({
+        type: "session.input_audio.speech_started",
+        event_id: `ev-${++eventSeq}`,
+      });
+    },
     emitSpeechStopped() {
       sockets.at(-1)!.emit({
         type: "session.input_audio.speech_stopped",
@@ -544,6 +550,45 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     await Bun.sleep(60);
     const assistantTurn = ctx3.turns.find((t) => t.role === "assistant" && t.text === "Mm-hmm.");
     expect(assistantTurn?.analysis).toBe(true);
+
+    // 5. Assistant onset during a pause after plain "Kate, exit analysis mode" does NOT flush
+    // prematurely with forget: false before "and forget this" arrives.
+    ctx3.emitUserDelta("Kate, exit analysis mode");
+    ctx3.emitAssistantDelta("Sure.");
+    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx3.emitUserDelta(" and forget this");
+    ctx3.emitSpeechStopped();
+    await Bun.sleep(150);
+    expect(ctx3.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    expect(ctx3.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
     ctx3.gateway.closeCall("sess-analysis");
+
+    // 6. speech_started mid-sentence cancels the fast 100ms timer so lagged continuation words do not falsely enter.
+    const ctx4 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 600, analysisPhraseGapMs: 120, assistantTurnGapMs: 30 },
+    });
+    ctx4.emitUserDelta("Kate, enter analysis mode");
+    ctx4.emitSpeechStopped();
+    await Bun.sleep(40);
+    ctx4.emitSpeechStarted();
+    await Bun.sleep(140);
+    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+    ctx4.emitUserDelta(" tomorrow.");
+    await Bun.sleep(650);
+    expect(ctx4.gateway.isAnalysisMode("sess-analysis")).toBe(false);
+
+    // 7. speech_stopped on a normal turn does NOT extend its already-running userTurnGapMs deadline.
+    const ctx5 = await setupAnalysisCall({
+      timing: { userTurnGapMs: 180, analysisPhraseGapMs: 80, assistantTurnGapMs: 30 },
+    });
+    ctx5.emitUserDelta("Just checking the weather.");
+    await Bun.sleep(100);
+    ctx5.emitSpeechStopped();
+    await Bun.sleep(110);
+    expect(
+      ctx5.turns.some((t) => t.role === "user" && t.text === "Just checking the weather."),
+    ).toBe(true);
+    ctx4.gateway.closeCall("sess-analysis");
+    ctx5.gateway.closeCall("sess-analysis");
   });
 });
