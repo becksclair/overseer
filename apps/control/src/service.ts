@@ -78,6 +78,7 @@ import { WatchRulesBroker } from "./watch-rules.ts";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
 import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { PluginManagerError, type PluginManager } from "./plugin-manager.ts";
 import { pluginApprovalPrefix, PluginApprovals } from "./plugin-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
@@ -143,8 +144,17 @@ import {
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
+  marketplaceIdSchema,
+  pluginEnableRequestSchema,
+  pluginInstallRequestSchema,
+  pluginMarketplaceUpsertRequestSchema,
+  pluginOAuthDisconnectRequestSchema,
+  pluginOAuthStartRequestSchema,
+  pluginPermissionRequestSchema,
+  pluginUninstallRequestSchema,
   type ActionApprovalControlMessage,
   type DraftCardControlMessage,
+  type PluginsChangedControlMessage,
   type ReminderPauseControlMessage,
   type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
@@ -284,6 +294,8 @@ export type ControlServiceOptions = {
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
   /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
   brainSubagents?: BrainSubagentCoordinator;
+  /** Daemon-owned plugin installation, enablement, permission tier, OAuth, and marketplace API. */
+  plugins?: PluginManager;
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -2623,6 +2635,113 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
         }
       }
+      if (url.pathname === "/v1/plugins" && request.method === "GET") {
+        if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
+        try {
+          return json(await options.plugins.snapshot());
+        } catch (error) {
+          if (error instanceof PluginManagerError)
+            return errorResponse(error.code, error.message, error.status);
+          return requestFailure(error, "unavailable", 503);
+        }
+      }
+      if (url.pathname.startsWith("/v1/plugins/")) {
+        if (!options.plugins) return errorResponse("unavailable", "Plugins are unavailable", 503);
+        const allowLocalPaths = authenticated.kind === "admin";
+        const pluginError = (error: unknown) => {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", error.message, 413);
+          if (error instanceof PluginManagerError)
+            return errorResponse(error.code, error.message, error.status);
+          if (busy(error)) return ledgerBusy();
+          return requestFailure(error, "invalid_request", 400);
+        };
+        const readPluginJson = async <T>(
+          schema: { safeParse(input: unknown): { success: true; data: T } | { success: false } },
+          label: string,
+        ): Promise<T | Response> => {
+          let raw: unknown;
+          try {
+            raw = JSON.parse(await readBoundedRequestBody(request, 16_384));
+          } catch (error) {
+            if (error instanceof RequestBodyTooLarge)
+              return errorResponse("invalid_request", error.message, 413);
+            return errorResponse("invalid_request", `Invalid ${label} request.`, 400);
+          }
+          const parsed = schema.safeParse(raw);
+          if (!parsed.success)
+            return errorResponse("invalid_request", `Invalid ${label} request.`, 400);
+          return parsed.data;
+        };
+
+        try {
+          if (url.pathname === "/v1/plugins/install" && request.method === "POST") {
+            bunServer.timeout(request, 0);
+            const body = await readPluginJson(pluginInstallRequestSchema, "plugin install");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.install(body, { allowLocalPaths }), 201);
+          }
+          if (url.pathname === "/v1/plugins/uninstall" && request.method === "POST") {
+            const body = await readPluginJson(pluginUninstallRequestSchema, "plugin uninstall");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.uninstall(body));
+          }
+          if (url.pathname === "/v1/plugins/enable" && request.method === "POST") {
+            const body = await readPluginJson(pluginEnableRequestSchema, "plugin enable");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.setEnabled(body));
+          }
+          if (url.pathname === "/v1/plugins/permission" && request.method === "POST") {
+            const body = await readPluginJson(pluginPermissionRequestSchema, "plugin permission");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.setPermissionTier(body));
+          }
+          if (url.pathname === "/v1/plugins/oauth/start" && request.method === "POST") {
+            bunServer.timeout(request, 0);
+            const body = await readPluginJson(pluginOAuthStartRequestSchema, "OAuth start");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.startOAuth(body));
+          }
+          if (url.pathname === "/v1/plugins/oauth/disconnect" && request.method === "POST") {
+            const body = await readPluginJson(
+              pluginOAuthDisconnectRequestSchema,
+              "OAuth disconnect",
+            );
+            if (body instanceof Response) return body;
+            return json(await options.plugins.disconnectOAuth(body));
+          }
+          if (url.pathname === "/v1/plugins/marketplaces" && request.method === "POST") {
+            bunServer.timeout(request, 0);
+            const body = await readPluginJson(pluginMarketplaceUpsertRequestSchema, "marketplace");
+            if (body instanceof Response) return body;
+            return json(await options.plugins.upsertMarketplace(body, { allowLocalPaths }), 201);
+          }
+          const marketplaceMatch = url.pathname.match(
+            /^\/v1\/plugins\/marketplaces\/([^/]+)(\/refresh)?$/,
+          );
+          if (marketplaceMatch) {
+            let marketplaceId: string;
+            try {
+              marketplaceId = decodeURIComponent(marketplaceMatch[1] ?? "");
+            } catch {
+              return errorResponse("invalid_request", "Invalid marketplace ID.", 400);
+            }
+            if (!marketplaceIdSchema.safeParse(marketplaceId).success) {
+              return errorResponse("invalid_request", "Invalid marketplace ID.", 400);
+            }
+            if (marketplaceMatch[2] === "/refresh" && request.method === "POST") {
+              bunServer.timeout(request, 0);
+              return json(await options.plugins.refreshMarketplace(marketplaceId));
+            }
+            if (!marketplaceMatch[2] && request.method === "DELETE") {
+              return json(await options.plugins.removeMarketplace(marketplaceId));
+            }
+            return errorResponse("method_not_allowed", "Unsupported marketplace request.", 405);
+          }
+        } catch (error) {
+          return pluginError(error);
+        }
+      }
       if (url.pathname === "/v1/problem-reports/default-model" && request.method === "GET") {
         if (!options.reportDefaultModel)
           return errorResponse("unavailable", "T3 reporting is unavailable", 503);
@@ -4188,6 +4307,15 @@ export function createControlService(options: ControlServiceOptions = {}) {
         return true;
       }
       return false;
+    },
+    broadcastPluginsChanged(fingerprint: string): void {
+      const encoded = JSON.stringify({
+        type: "PluginsChanged",
+        fingerprint,
+      } satisfies PluginsChangedControlMessage);
+      for (const socket of clients.keys()) {
+        if ((socket as any).readyState === 1) (socket as any).send(encoded);
+      }
     },
     sendVoiceNativeDraft(sessionId: string, connectionEpoch: number, draft: unknown): boolean {
       for (const [socket, data] of clients) {

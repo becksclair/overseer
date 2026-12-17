@@ -146,6 +146,29 @@ interface Window {
       list(): Promise<SettingsResponse>;
       revoke(deviceId: string): Promise<SettingsResponse>;
     };
+    plugins: {
+      list(): Promise<SettingsResponse>;
+      install(body: import("@overseer/protocol").PluginInstallRequest): Promise<SettingsResponse>;
+      uninstall(
+        body: import("@overseer/protocol").PluginUninstallRequest,
+      ): Promise<SettingsResponse>;
+      setEnabled(body: import("@overseer/protocol").PluginEnableRequest): Promise<SettingsResponse>;
+      setPermission(
+        body: import("@overseer/protocol").PluginPermissionRequest,
+      ): Promise<SettingsResponse>;
+      startOAuth(
+        body: import("@overseer/protocol").PluginOAuthStartRequest,
+      ): Promise<SettingsResponse>;
+      disconnectOAuth(
+        body: import("@overseer/protocol").PluginOAuthDisconnectRequest,
+      ): Promise<SettingsResponse>;
+      upsertMarketplace(
+        body: import("@overseer/protocol").PluginMarketplaceUpsertRequest,
+      ): Promise<SettingsResponse>;
+      removeMarketplace(id: string): Promise<SettingsResponse>;
+      refreshMarketplace(id: string): Promise<SettingsResponse>;
+      openAuthorizationUrl(url: string): Promise<void>;
+    };
     history: {
       page(options?: { limit?: number; cursor?: string }): Promise<SettingsResponse>;
       status(): Promise<SettingsResponse>;

@@ -734,8 +734,9 @@ select {
   pointer-events: auto;
   transition-delay: 0s;
 }
-:root[data-panel="devices"] .devices-panel:not(.connection-panel),
-:root[data-panel="connection"] .connection-panel {
+:root[data-panel="devices"] .devices-panel:not(.connection-panel):not(.plugins-panel),
+:root[data-panel="connection"] .connection-panel,
+:root[data-panel="plugins"] .plugins-panel {
   transform: translateX(0);
   visibility: visible;
   pointer-events: auto;

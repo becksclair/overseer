@@ -1,0 +1,703 @@
+import {
+  pluginsSnapshotSchema,
+  type InstalledPluginSummary,
+  type MarketplaceSummary,
+  type PluginEnableRequest,
+  type PluginInstallRequest,
+  type PluginMarketplaceUpsertRequest,
+  type PluginOAuthDisconnectRequest,
+  type PluginOAuthStartRequest,
+  type PluginOAuthStartResponse,
+  type PluginPermissionRequest,
+  type PluginPermissionTier,
+  type PluginsSnapshot,
+  type PluginUninstallRequest,
+} from "@overseer/protocol";
+import { ChevronLeft, Plug, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "./alert-dialog.tsx";
+import { Button } from "./button.tsx";
+
+export type PluginsPanelApi = {
+  list(): Promise<PluginsSnapshot>;
+  install(request: PluginInstallRequest): Promise<PluginsSnapshot>;
+  uninstall(request: PluginUninstallRequest): Promise<PluginsSnapshot>;
+  setEnabled(request: PluginEnableRequest): Promise<PluginsSnapshot>;
+  setPermission(request: PluginPermissionRequest): Promise<PluginsSnapshot>;
+  startOAuth(request: PluginOAuthStartRequest): Promise<PluginOAuthStartResponse>;
+  disconnectOAuth(request: PluginOAuthDisconnectRequest): Promise<PluginsSnapshot>;
+  upsertMarketplace(request: PluginMarketplaceUpsertRequest): Promise<PluginsSnapshot>;
+  removeMarketplace(id: string): Promise<PluginsSnapshot>;
+  refreshMarketplace(id: string): Promise<PluginsSnapshot>;
+  openAuthorizationUrl?: (url: string) => Promise<void>;
+  allowLocalPaths?: boolean;
+  subscribeChanged?: (listener: () => void) => () => void;
+};
+
+export type PluginsPanelProps = {
+  active: boolean;
+  onBack: () => void;
+  api: PluginsPanelApi;
+  className?: string;
+};
+
+const TIER_LABELS: Record<PluginPermissionTier, string> = {
+  ask: "Ask every time",
+  allow_low_risk: "Allow low-risk",
+  full_access: "Allow full access",
+};
+
+function formatRefreshed(value: string | null): string {
+  if (!value) return "Not refreshed yet";
+  try {
+    return `Updated ${new Intl.DateTimeFormat([], {
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(new Date(value))}`;
+  } catch {
+    return "Updated";
+  }
+}
+
+export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
+  const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
+  const [loading, setLoading] = useState(false);
+  const [busyKey, setBusyKey] = useState<string>();
+  const [error, setError] = useState<string>();
+  const [statusMessage, setStatusMessage] = useState<string>();
+  const [pendingUninstall, setPendingUninstall] = useState<InstalledPluginSummary>();
+  const [installSource, setInstallSource] = useState("");
+  const [showAddMarketplace, setShowAddMarketplace] = useState(false);
+  const [marketplaceName, setMarketplaceName] = useState("");
+  const [marketplaceUrl, setMarketplaceUrl] = useState("");
+  const [pendingAuthUrls, setPendingAuthUrls] = useState<Record<string, string>>({});
+  const loadSequence = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  const refreshList = useCallback(async () => {
+    const seq = ++loadSequence.current;
+    setLoading(true);
+    try {
+      const next = pluginsSnapshotSchema.parse(await api.list());
+      if (!activeRef.current || seq !== loadSequence.current) return;
+      setSnapshot(next);
+      setError(undefined);
+    } catch (cause) {
+      if (!activeRef.current || seq !== loadSequence.current) return;
+      setError(cause instanceof Error ? cause.message : "Could not load plugins.");
+    } finally {
+      if (activeRef.current && seq === loadSequence.current) setLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    if (!active) {
+      loadSequence.current += 1;
+      setLoading(false);
+      setError(undefined);
+      setStatusMessage(undefined);
+      setPendingUninstall(undefined);
+      return;
+    }
+    void refreshList();
+  }, [active, refreshList]);
+
+  useEffect(() => {
+    if (!active || !api.subscribeChanged) return;
+    return api.subscribeChanged(() => {
+      void refreshList();
+    });
+  }, [active, api, refreshList]);
+
+  const runMutation = async (
+    key: string,
+    action: () => Promise<PluginsSnapshot>,
+    successText?: string,
+  ) => {
+    setBusyKey(key);
+    setError(undefined);
+    setStatusMessage(undefined);
+    try {
+      const next = pluginsSnapshotSchema.parse(await action());
+      setSnapshot(next);
+      if (successText) setStatusMessage(successText);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Plugin update failed.");
+    } finally {
+      setBusyKey(undefined);
+    }
+  };
+
+  const handleToggleEnabled = (plugin: InstalledPluginSummary, enabled: boolean) => {
+    void runMutation(
+      `enable:${plugin.name}`,
+      () => api.setEnabled({ plugin: plugin.name, enabled }),
+      `${plugin.displayName} ${enabled ? "enabled" : "disabled"}.`,
+    );
+  };
+
+  const handlePermissionChange = (plugin: InstalledPluginSummary, tier: PluginPermissionTier) => {
+    void runMutation(
+      `tier:${plugin.name}`,
+      () => api.setPermission({ plugin: plugin.name, permissionTier: tier }),
+      `${plugin.displayName} set to ${TIER_LABELS[tier]}.`,
+    );
+  };
+
+  const handleConnect = async (
+    plugin: InstalledPluginSummary,
+    serverName: string,
+    force = false,
+  ) => {
+    const key = `oauth:${plugin.name}:${serverName}`;
+    setBusyKey(key);
+    setError(undefined);
+    setStatusMessage(undefined);
+    try {
+      const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
+      if (result.alreadyAuthorized) {
+        setStatusMessage(`${plugin.displayName} (${serverName}) is already connected.`);
+        await refreshList();
+        return;
+      }
+      if (result.authorizationUrl) {
+        const authUrl = result.authorizationUrl;
+        setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
+        if (api.openAuthorizationUrl) {
+          await api.openAuthorizationUrl(authUrl);
+          setStatusMessage(
+            `Opened sign-in for ${plugin.displayName} (${serverName}) in your browser.`,
+          );
+        } else {
+          setStatusMessage(
+            `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
+          );
+        }
+      }
+      await refreshList();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not start sign-in.");
+    } finally {
+      setBusyKey(undefined);
+    }
+  };
+
+  const handleDisconnect = (plugin: InstalledPluginSummary, serverName: string) => {
+    const key = `oauth:${plugin.name}:${serverName}`;
+    setPendingAuthUrls((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    void runMutation(
+      `disconnect:${plugin.name}:${serverName}`,
+      () => api.disconnectOAuth({ plugin: plugin.name, server: serverName }),
+      `Disconnected ${plugin.displayName} (${serverName}).`,
+    );
+  };
+
+  const handleDirectInstall = (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = installSource.trim();
+    if (!trimmed) return;
+    void runMutation(
+      "install:direct",
+      async () => {
+        const next = await api.install({ source: trimmed, replace: true });
+        setInstallSource("");
+        return next;
+      },
+      "Plugin installed.",
+    );
+  };
+
+  const handleAddMarketplace = (event: FormEvent) => {
+    event.preventDefault();
+    const name = marketplaceName.trim();
+    const url = marketplaceUrl.trim();
+    if (!name || !url) return;
+    void runMutation(
+      "marketplace:add",
+      async () => {
+        const next = await api.upsertMarketplace({ name, url });
+        setMarketplaceName("");
+        setMarketplaceUrl("");
+        setShowAddMarketplace(false);
+        return next;
+      },
+      `Added marketplace "${name}".`,
+    );
+  };
+
+  const handleConfirmUninstall = async (event: React.MouseEvent) => {
+    event.preventDefault();
+    if (!pendingUninstall) return;
+    const target = pendingUninstall;
+    await runMutation(
+      `uninstall:${target.name}`,
+      async () => {
+        const next = await api.uninstall({ plugin: target.name });
+        setPendingUninstall(undefined);
+        return next;
+      },
+      `Uninstalled ${target.displayName}.`,
+    );
+  };
+
+  const plugins = snapshot?.plugins ?? [];
+  const marketplaces: MarketplaceSummary[] = snapshot?.marketplaces ?? [];
+
+  return (
+    <aside
+      className={className ? `${className} plugins-panel` : "plugins-panel"}
+      aria-labelledby="plugins-panel-title"
+    >
+      <div className="plugins-panel__heading">
+        <Button variant="ghost" size="icon" aria-label="Back to settings" onClick={onBack}>
+          <ChevronLeft aria-hidden="true" />
+        </Button>
+        <div>
+          <span className="eyebrow">App settings</span>
+          <h2 id="plugins-panel-title">Plugins</h2>
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Refresh plugins"
+          disabled={loading || !!busyKey}
+          onClick={() => void refreshList()}
+        >
+          <RefreshCw aria-hidden="true" />
+        </Button>
+        <button className="panel-close" data-close-panel type="button" aria-label="Close">
+          ×
+        </button>
+      </div>
+
+      <div className="plugins-panel__body">
+        {error ? (
+          <p className="plugins-panel__error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        {statusMessage ? (
+          <p className="plugins-panel__status" role="status" aria-live="polite">
+            {statusMessage}
+          </p>
+        ) : null}
+
+        <section className="plugins-section" aria-labelledby="plugins-installed-heading">
+          <div className="plugins-section__header">
+            <div>
+              <h3 id="plugins-installed-heading">Installed plugins</h3>
+              <p className="plugins-section__sub">
+                {plugins.length === 1
+                  ? "1 plugin installed"
+                  : `${plugins.length} plugins installed`}
+              </p>
+            </div>
+          </div>
+
+          {plugins.length === 0 && !loading ? (
+            <p className="plugins-empty">
+              No plugins installed yet. Refresh a marketplace below or install from a GitHub URL.
+            </p>
+          ) : null}
+
+          {plugins.map((plugin) => (
+            <article className="plugin-card" key={plugin.name} data-plugin={plugin.name}>
+              <div className="plugin-card__top">
+                <span className="plugin-card__icon" aria-hidden="true">
+                  {plugin.iconDataUrl ? (
+                    <img src={plugin.iconDataUrl} alt="" />
+                  ) : (
+                    <Plug size={16} />
+                  )}
+                </span>
+                <div className="plugin-card__copy">
+                  <div className="plugin-card__title-row">
+                    <strong>{plugin.displayName}</strong>
+                    {plugin.version ? <span className="plugin-pill">v{plugin.version}</span> : null}
+                    {plugin.category ? (
+                      <span className="plugin-pill">{plugin.category}</span>
+                    ) : null}
+                  </div>
+                  {plugin.description ? (
+                    <p className="plugin-card__desc">{plugin.description}</p>
+                  ) : null}
+                </div>
+                <label className="plugin-card__switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label={`Enable ${plugin.displayName}`}
+                    checked={plugin.enabled}
+                    disabled={busyKey === `enable:${plugin.name}`}
+                    onChange={(event) => handleToggleEnabled(plugin, event.target.checked)}
+                  />
+                </label>
+              </div>
+
+              <div className="plugin-card__controls">
+                <label className="plugin-card__tier">
+                  <span>Permissions</span>
+                  <select
+                    aria-label={`Permission tier for ${plugin.displayName}`}
+                    value={plugin.permissionTier}
+                    disabled={busyKey === `tier:${plugin.name}`}
+                    onChange={(event) =>
+                      handlePermissionChange(plugin, event.target.value as PluginPermissionTier)
+                    }
+                  >
+                    <option value="allow_low_risk">Allow low-risk</option>
+                    <option value="full_access">Allow full access</option>
+                    <option value="ask">Ask every time</option>
+                  </select>
+                </label>
+
+                {plugin.managed ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`Uninstall ${plugin.displayName}`}
+                    disabled={!!busyKey}
+                    onClick={() => setPendingUninstall(plugin)}
+                  >
+                    <Trash2 aria-hidden="true" /> Uninstall
+                  </Button>
+                ) : (
+                  <span className="plugin-pill">External</span>
+                )}
+              </div>
+
+              {plugin.skills.length > 0 ? (
+                <div className="plugin-card__meta">
+                  Skills:{" "}
+                  {plugin.skills.length <= 4
+                    ? plugin.skills.join(", ")
+                    : `${plugin.skills.slice(0, 3).join(", ")} +${plugin.skills.length - 3} more`}
+                </div>
+              ) : null}
+
+              {plugin.mcpServers.length > 0 ? (
+                <div className="plugin-servers">
+                  {plugin.mcpServers.map((server) => {
+                    const authKey = `oauth:${plugin.name}:${server.name}`;
+                    const authUrl = pendingAuthUrls[authKey];
+                    const busy =
+                      busyKey === authKey || busyKey === `disconnect:${plugin.name}:${server.name}`;
+                    return (
+                      <div className="plugin-server-row" key={server.name}>
+                        <div className="plugin-server-row__info">
+                          <strong>{server.name}</strong>
+                          {server.oauthStatus === "connected" ? (
+                            <span className="plugin-pill plugin-pill--ok">Connected</span>
+                          ) : server.oauthStatus === "connecting" ? (
+                            <span className="plugin-pill">Waiting for sign-in…</span>
+                          ) : server.oauthStatus === "needs_auth" ? (
+                            <span className="plugin-pill plugin-pill--warn">Sign in required</span>
+                          ) : (
+                            <span className="plugin-pill">Ready</span>
+                          )}
+                          {server.cachedToolCount > 0 ? (
+                            <span className="plugin-card__meta">
+                              {server.cachedToolCount} tools
+                            </span>
+                          ) : null}
+                        </div>
+
+                        {server.type === "streamable-http" ? (
+                          <div className="plugin-server-row__actions">
+                            {server.oauthStatus === "connected" ? (
+                              <>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => void handleConnect(plugin, server.name, true)}
+                                >
+                                  Reconnect
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={busy}
+                                  onClick={() => handleDisconnect(plugin, server.name)}
+                                >
+                                  Disconnect
+                                </Button>
+                              </>
+                            ) : server.oauthStatus === "connecting" ? (
+                              authUrl && api.openAuthorizationUrl ? (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => void api.openAuthorizationUrl?.(authUrl)}
+                                >
+                                  Open sign-in
+                                </Button>
+                              ) : null
+                            ) : (
+                              <Button
+                                variant="default"
+                                size="sm"
+                                disabled={busy}
+                                onClick={() => void handleConnect(plugin, server.name, false)}
+                              >
+                                Connect
+                              </Button>
+                            )}
+                          </div>
+                        ) : null}
+
+                        {server.lastError ? (
+                          <p className="plugin-server-row__error" role="alert">
+                            {server.lastError}
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </article>
+          ))}
+        </section>
+
+        <section className="plugins-section" aria-labelledby="plugins-marketplaces-heading">
+          <div className="plugins-section__header">
+            <div>
+              <h3 id="plugins-marketplaces-heading">Marketplaces</h3>
+              <p className="plugins-section__sub">Browse and install connectors</p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setShowAddMarketplace((current) => !current)}
+            >
+              <Plus aria-hidden="true" /> Add
+            </Button>
+          </div>
+
+          {showAddMarketplace ? (
+            <form className="plugins-form" onSubmit={handleAddMarketplace}>
+              <label>
+                Marketplace name
+                <input
+                  type="text"
+                  required
+                  placeholder="My Marketplace"
+                  value={marketplaceName}
+                  onChange={(event) => setMarketplaceName(event.target.value)}
+                />
+              </label>
+              <label>
+                {api.allowLocalPaths ? "GitHub URL or local path" : "GitHub repository URL"}
+                <input
+                  type={api.allowLocalPaths ? "text" : "url"}
+                  required
+                  placeholder="https://github.com/owner/marketplace"
+                  value={marketplaceUrl}
+                  onChange={(event) => setMarketplaceUrl(event.target.value)}
+                />
+              </label>
+              <div className="plugins-form__row">
+                <Button type="submit" size="sm" disabled={busyKey === "marketplace:add"}>
+                  {busyKey === "marketplace:add" ? "Adding…" : "Save marketplace"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setShowAddMarketplace(false)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </form>
+          ) : null}
+
+          {marketplaces.map((mp) => (
+            <article className="marketplace-card" key={mp.id} data-marketplace={mp.id}>
+              <div className="marketplace-card__header">
+                <div className="marketplace-card__title">
+                  <strong>{mp.name}</strong>
+                  <span className="marketplace-card__url">{mp.url}</span>
+                  <span className="plugin-card__meta">{formatRefreshed(mp.refreshedAt)}</span>
+                </div>
+                <div className="marketplace-card__actions">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busyKey === `mp-refresh:${mp.id}`}
+                    onClick={() =>
+                      void runMutation(
+                        `mp-refresh:${mp.id}`,
+                        () => api.refreshMarketplace(mp.id),
+                        `Refreshed ${mp.name}.`,
+                      )
+                    }
+                  >
+                    <RefreshCw aria-hidden="true" />
+                    {busyKey === `mp-refresh:${mp.id}` ? "Refreshing…" : "Refresh"}
+                  </Button>
+                  {!mp.builtin ? (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`Remove ${mp.name} marketplace`}
+                      disabled={!!busyKey}
+                      onClick={() =>
+                        void runMutation(
+                          `mp-remove:${mp.id}`,
+                          () => api.removeMarketplace(mp.id),
+                          `Removed ${mp.name}.`,
+                        )
+                      }
+                    >
+                      <Trash2 aria-hidden="true" />
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+
+              {mp.plugins.length === 0 ? (
+                <p className="plugin-card__meta">
+                  {mp.refreshedAt
+                    ? "No plugins listed in this marketplace."
+                    : "Click Refresh to load available plugins."}
+                </p>
+              ) : (
+                <div className="marketplace-entries">
+                  {mp.plugins.map((entry) => {
+                    const installKey = `mp-install:${mp.id}:${entry.name}`;
+                    return (
+                      <div className="marketplace-entry" key={entry.name}>
+                        <div className="marketplace-entry__copy">
+                          <div className="plugin-card__title-row">
+                            <strong>{entry.name}</strong>
+                            {entry.category ? (
+                              <span className="plugin-pill">{entry.category}</span>
+                            ) : null}
+                            {entry.version ? (
+                              <span className="plugin-pill">v{entry.version}</span>
+                            ) : null}
+                          </div>
+                          {entry.description ? <p>{entry.description}</p> : null}
+                        </div>
+                        <Button
+                          variant={entry.installed ? "outline" : "default"}
+                          size="sm"
+                          disabled={busyKey === installKey}
+                          onClick={() =>
+                            void runMutation(
+                              installKey,
+                              () =>
+                                api.install({
+                                  marketplaceId: mp.id,
+                                  plugin: entry.name,
+                                  replace: entry.installed,
+                                }),
+                              entry.installed
+                                ? `Updated ${entry.name}.`
+                                : `Installed ${entry.name}.`,
+                            )
+                          }
+                        >
+                          {busyKey === installKey
+                            ? "Installing…"
+                            : entry.installed
+                              ? "Update"
+                              : "Install"}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </article>
+          ))}
+        </section>
+
+        <section className="plugins-section" aria-labelledby="plugins-direct-heading">
+          <div className="plugins-section__header">
+            <div>
+              <h3 id="plugins-direct-heading">Install directly</h3>
+              <p className="plugins-section__sub">
+                {api.allowLocalPaths
+                  ? "Install from a GitHub repo URL, .tar.gz archive URL, or local folder."
+                  : "Install from a GitHub repository URL or .tar.gz archive URL."}
+              </p>
+            </div>
+          </div>
+          <form className="plugins-form" onSubmit={handleDirectInstall}>
+            <div className="plugins-form__row">
+              <input
+                type={api.allowLocalPaths ? "text" : "url"}
+                aria-label="Plugin source URL or path"
+                placeholder={
+                  api.allowLocalPaths
+                    ? "https://github.com/owner/plugin or /path/to/plugin"
+                    : "https://github.com/owner/plugin"
+                }
+                value={installSource}
+                onChange={(event) => setInstallSource(event.target.value)}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!installSource.trim() || busyKey === "install:direct"}
+              >
+                {busyKey === "install:direct" ? "Installing…" : "Install"}
+              </Button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <AlertDialog
+        open={!!pendingUninstall}
+        onOpenChange={(open) => {
+          if (!open && !busyKey) setPendingUninstall(undefined);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Uninstall {pendingUninstall?.displayName}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes the plugin files, clears its saved sign-in tokens, and disables its tools
+              immediately.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel asChild>
+              <Button variant="outline" disabled={!!busyKey}>
+                Cancel
+              </Button>
+            </AlertDialogCancel>
+            <AlertDialogAction asChild>
+              <Button
+                variant="destructive"
+                disabled={!!busyKey}
+                onClick={(event) => void handleConfirmUninstall(event)}
+              >
+                {busyKey ? "Uninstalling…" : "Uninstall"}
+              </Button>
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </aside>
+  );
+}

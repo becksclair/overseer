@@ -4171,6 +4171,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     throw error;
   }
   t3Watcher?.start();
+  const unsubscribePlugins = options.plugins?.onChange((snapshot, brief) => {
+    service.broadcastPluginsChanged(snapshot.fingerprint);
+    for (const [voiceSessionId, connection] of openAiConnections) {
+      if (connection.state !== "ready") continue;
+      options.openAiRealtime?.noteWatch?.({
+        voiceSessionId,
+        providerSessionId: connection.providerSessionId,
+        key: "plugins",
+        brief,
+      });
+    }
+  });
 
   /** The operator question the task is still waiting on; it may have been answered on screen. */
   const openQuestion = (task: ActiveTask) =>
@@ -5445,6 +5457,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     options.openAiRealtime.addBackground({ ...call, brief });
   }
 
+  async function enrichEnabledPlugins(sessionId: string, connection: OpenAiConnection) {
+    if (!options.plugins || !options.openAiRealtime?.noteWatch) return;
+    const { hasEnabled, brief } = await options.plugins.enabledVoiceBrief();
+    if (!hasEnabled) return;
+    if (closing || openAiConnections.get(sessionId) !== connection || connection.state !== "ready")
+      return;
+    options.openAiRealtime.noteWatch({
+      voiceSessionId: sessionId,
+      providerSessionId: connection.providerSessionId,
+      key: "plugins",
+      brief,
+    });
+  }
+
   async function enrichCall(
     sessionId: string,
     connection: OpenAiConnection,
@@ -5456,6 +5482,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         (error: unknown) => options.onError?.(error),
       ),
       enrichWhatsAppUnread(sessionId, connection, surroundings).catch((error: unknown) =>
+        options.onError?.(error),
+      ),
+      enrichEnabledPlugins(sessionId, connection).catch((error: unknown) =>
         options.onError?.(error),
       ),
     ]);
@@ -6299,6 +6328,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     async close() {
       closing = true;
+      unsubscribePlugins?.();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
       options.analysisMode?.affectTrace?.clearAll();

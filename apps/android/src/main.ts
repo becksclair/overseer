@@ -9,6 +9,7 @@ import {
   deletionPreviewResponseSchema,
   owningClientSessionSchema,
   parseEventEnvelope,
+  pluginsChangedControlMessageSchema,
   sessionCatalogItemSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
@@ -1801,6 +1802,11 @@ async function onControlMessage(raw: string) {
   }
   if (message.type === "voice.draft") {
     receiveVoiceNativeDraft(message.draft);
+    return;
+  }
+  if (message.type === "PluginsChanged") {
+    const parsed = pluginsChangedControlMessageSchema.parse(message);
+    document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
     return;
   }
   if (message.type === "event") {

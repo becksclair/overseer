@@ -1025,6 +1025,48 @@ public class SecureCredentialPlugin extends Plugin {
         }
     }
 
+    private void runPluginPost(PluginCall call, String path) {
+        try {
+            runHttp(call, path, "POST", new JSONObject(call.getData().toString()));
+        } catch (Exception error) {
+            call.reject("Plugin request failed", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    private static String marketplacePath(String id, String suffix) {
+        if (id == null || !id.matches("^[a-z0-9]+(?:[._-][a-z0-9]+)*$")) return null;
+        return "/v1/plugins/marketplaces/" + encodePathComponent(id) + suffix;
+    }
+
+    @PluginMethod public void listPlugins(PluginCall call) { runHttp(call, "/v1/plugins", "GET", null); }
+    @PluginMethod public void installPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/install"); }
+    @PluginMethod public void uninstallPlugin(PluginCall call) { runPluginPost(call, "/v1/plugins/uninstall"); }
+    @PluginMethod public void setPluginEnabled(PluginCall call) { runPluginPost(call, "/v1/plugins/enable"); }
+    @PluginMethod public void setPluginPermission(PluginCall call) { runPluginPost(call, "/v1/plugins/permission"); }
+    @PluginMethod public void startPluginOAuth(PluginCall call) { runPluginPost(call, "/v1/plugins/oauth/start"); }
+    @PluginMethod public void disconnectPluginOAuth(PluginCall call) { runPluginPost(call, "/v1/plugins/oauth/disconnect"); }
+    @PluginMethod public void upsertPluginMarketplace(PluginCall call) { runPluginPost(call, "/v1/plugins/marketplaces"); }
+
+    @PluginMethod
+    public void removePluginMarketplace(PluginCall call) {
+        String path = marketplacePath(call.getString("id"), "");
+        if (path == null) {
+            call.reject("Invalid marketplace ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, path, "DELETE", null);
+    }
+
+    @PluginMethod
+    public void refreshPluginMarketplace(PluginCall call) {
+        String path = marketplacePath(call.getString("id"), "/refresh");
+        if (path == null) {
+            call.reject("Invalid marketplace ID", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, path, "POST", new JSONObject());
+    }
+
     @PluginMethod
     public void createOpenAiCall(PluginCall call) {
         String sessionId = call.getString("sessionId");
