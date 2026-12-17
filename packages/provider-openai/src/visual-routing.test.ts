@@ -32,6 +32,8 @@ async function setupCall(
     activeTask?: () => string | undefined;
     canInspectScreen?: LiveGatewayOptions["canInspectScreen"];
     cameraOn?: LiveGatewayOptions["cameraOn"];
+    onCameraGlance?: LiveGatewayOptions["onCameraGlance"];
+    timing?: LiveGatewayOptions["timing"];
     snapshotConnectionEpoch?: LiveGatewayOptions["snapshotConnectionEpoch"];
     onVisualQuestion?: LiveGatewayOptions["onVisualQuestion"];
     judgeBackground?: (
@@ -52,6 +54,7 @@ async function setupCall(
     activeTask: options.activeTask,
     canInspectScreen: options.canInspectScreen,
     cameraOn: options.cameraOn,
+    onCameraGlance: options.onCameraGlance,
     snapshotConnectionEpoch: options.snapshotConnectionEpoch,
     classify: options.classify ?? (async () => "delegate"),
     judgeRegister: options.judgeRegister,
@@ -91,6 +94,7 @@ async function setupCall(
       orphanDelegationMs: 25,
       reconnectMinMs: 20,
       reconnectMaxMs: 40,
+      ...options.timing,
     },
   });
 
@@ -1844,7 +1848,7 @@ describe("Android assist screen offer", () => {
 const askAloud = (socket: FakeSocket, delta: string) =>
   socket.emit({
     type: "session.input_transcript.delta",
-    event_id: "e1",
+    event_id: crypto.randomUUID(),
     delta,
     start_ms: 100,
     end_ms: 400,
@@ -1874,6 +1878,70 @@ describe("OpenAiLiveGateway with the camera on", () => {
       ["Where did I put the spoon?", "voice"],
     ]);
     expect(functionCalls).toHaveLength(0);
+    gateway.closeAll();
+  });
+
+  const unhurried = { userTurnGapMs: 400, cameraGlanceMs: 10, cameraTurnGapMs: 40 };
+
+  test("looks during the pause, and ends the turn once that is ready", async () => {
+    const glances: string[] = [];
+    let judged = 0;
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => (judged++, "visual"),
+      onCameraGlance: async ({ question }) => void glances.push(question),
+      timing: unhurried,
+    });
+    askAloud(socket, "Where did I put the spoon?");
+    await Bun.sleep(25);
+    expect(glances).toEqual(["Where did I put the spoon?"]);
+    expect(visualQuestions).toHaveLength(0);
+    await Bun.sleep(45);
+    expect(visualQuestions).toHaveLength(1);
+    expect(judged).toBe(1);
+    gateway.closeAll();
+  });
+
+  test("does not end a turn that went on after the early look", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "visual",
+      onCameraGlance: () => Bun.sleep(20),
+      timing: unhurried,
+    });
+    askAloud(socket, "Where did I put the spoon");
+    await Bun.sleep(20);
+    askAloud(socket, " I used for the oregano?");
+    await Bun.sleep(110);
+    expect(visualQuestions.map(({ question }) => question)).toEqual([
+      "Where did I put the spoon I used for the oregano?",
+    ]);
+    gateway.closeAll();
+  });
+
+  test("a handoff raised late joins the look, and never interrupts its answer", async () => {
+    const { gateway, socket, visualQuestions } = await setupCall({
+      cameraOn: () => true,
+      classify: async () => "visual",
+    });
+    const handOff = (id: string) =>
+      socket.emit({
+        type: "session.delegation.created",
+        event_id: id,
+        delegation: { id, type: "client" },
+      });
+    const spoken = () => socket.sent.filter(({ type }) => type === "session.commentary.append");
+    askAloud(socket, "Where did I put the spoon?");
+    await Bun.sleep(35);
+    handOff("del_during");
+    const { turnId } = visualQuestions[0]!;
+    const ids = { voiceSessionId: "sess-vis", providerSessionId: "live_vis_1" };
+    gateway.deliverVisualAnswer({ ...ids, turnId, summary: "By the sink." });
+    handOff("del_after");
+    await Bun.sleep(60);
+    expect(spoken().map(({ delegation_id, content }) => [delegation_id, content])).toEqual([
+      ["del_during", "By the sink."],
+    ]);
     gateway.closeAll();
   });
 

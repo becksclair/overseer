@@ -253,6 +253,10 @@ export const DEFAULT_TIMING = {
   /** A Stop begun this soon after a Mac request finished was said before she could hear the result. */
   lateStopMs: 5_000,
   assistantTurnGapMs: 1_500,
+  /** With the camera on, a pause this long starts judging and looking before the turn is over. */
+  cameraGlanceMs: 400,
+  /** Once that look is ready, this much quiet ends the turn. Transcription can pause for longer. */
+  cameraTurnGapMs: 1_000,
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
   /** How long a delegation waits for its words before the last user turn is used. */
@@ -299,6 +303,11 @@ export type LiveGatewayOptions = {
   canInspectScreen?: (voiceSessionId: string) => boolean;
   /** Whether the user's camera is on, so a visual question is about what it shows. */
   cameraOn?: (voiceSessionId: string) => boolean;
+  /**
+   * The caller paused after what sounds like a question for the camera, which `onVisualQuestion`
+   * will follow with if she is done. Starts the look early and settles when it is ready.
+   */
+  onCameraGlance?: (glance: { voiceSessionId: string; question: string }) => Promise<void>;
   snapshotConnectionEpoch?: (voiceSessionId: string) => number | undefined;
   /** Every finished turn of either speaker, for the session record. */
   onTurn?: (turn: LiveTurn) => void;
@@ -421,11 +430,13 @@ type DialogueTurn = {
   endMs?: number;
   screenConnectionEpoch?: number;
   androidScreen?: AndroidScreenOffer;
+  glance?: Glance;
 };
 type Dialogue = DialogueTurn[];
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 type VisualTurnState = {
   turnId: string;
+  answeredAt?: number;
   connectionEpoch?: number;
   desktopMode?: DesktopMode;
   desktopAction: boolean;
@@ -478,7 +489,11 @@ type OpenTurn = {
   /** Desktop answers stay out of both the transcript and operator context. */
   visualAnswer?: "visual" | "desktop";
   desktopSpeech?: DesktopSpeech;
+  glanceTimer?: Timer;
+  glance?: Glance;
 };
+/** What was judged of a turn's words before it ended. It counts only if no more were said. */
+type Glance = { text: string; intent: Promise<TurnIntent> };
 /** A finished user turn with the conversation that led up to it. */
 type Request = { turn: DialogueTurn; context: Dialogue };
 
@@ -1930,6 +1945,49 @@ export class OpenAiLiveGateway {
     const quietMs = role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(turn);
     turn.endsAt = Date.now() + quietMs;
     turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
+    if (role !== "user" || !this.cameraOn(call)) return;
+    clearTimeout(turn.glanceTimer);
+    turn.glanceTimer = setTimeout(
+      () => void this.glance(call, turn).catch((error: unknown) => this.opts.onError?.(error)),
+      this.timing.cameraGlanceMs,
+    );
+  }
+
+  /** Judge and look during the pause that would end the turn, so an answer need not wait for it. */
+  private async glance(call: ActiveCall, turn: OpenTurn): Promise<void> {
+    const text = turn.text.trim();
+    const current = () =>
+      !call.closed && call.open.user === turn && turn.text.trim() === text && this.cameraOn(call);
+    if (
+      !text ||
+      !current() ||
+      turn.glance?.text === text ||
+      turn.androidScreen ||
+      turn.armedCapture ||
+      turn.desktopSpeech ||
+      this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
+      this.waiting(call).waitingTask
+    )
+      return;
+    const dialogue = call.dialogue
+      .filter((entry) => !entry.visual)
+      .slice(-6)
+      .map(({ role, text: said }) => ({ role, text: said }));
+    const intent = this.classify({
+      dialogue: [...dialogue, { role: "user", text }],
+      allowVisual: true,
+      cameraOn: true,
+    });
+    turn.glance = { text, intent };
+    if ((await intent) !== "visual" || !current()) return;
+    await this.opts.onCameraGlance?.({ voiceSessionId: call.voiceSessionId, question: text });
+    if (!current()) return;
+    clearTimeout(turn.timer);
+    const quietMs = Date.now() - (turn.heardAt ?? 0);
+    turn.timer = setTimeout(
+      () => this.finishTurn(call, "user"),
+      Math.max(0, this.timing.cameraTurnGapMs - quietMs),
+    );
   }
 
   /**
@@ -1951,6 +2009,7 @@ export class OpenAiLiveGateway {
     if (!turn) return;
     call.open[role] = undefined;
     clearTimeout(turn.timer);
+    clearTimeout(turn.glanceTimer);
     const text = turn.text.trim();
     if (!text) return;
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
@@ -1986,6 +2045,7 @@ export class OpenAiLiveGateway {
       ...(desktopSpeech ? { desktopSpeech } : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
+      ...(turn.glance?.text === text ? { glance: turn.glance } : {}),
     };
     if (turn.visualAnswer !== "desktop") {
       call.dialogue.push(finished);
@@ -2143,6 +2203,13 @@ export class OpenAiLiveGateway {
     // cause an already judged request to run again.
     if (this.desktopMode(call) === "on" && this.opts.onDesktopRequest)
       return this.tell(call, delegationId, DESKTOP_RETIRED);
+    const look = this.cameraOn(call) && this.latestLook(call);
+    if (look) {
+      // She is already answering, and a spoken release would make her start over.
+      if (look.answered) this.append(call, "thinking", delegationId, VISUAL_ALREADY_ANSWERED);
+      else look.delegationIds.add(delegationId);
+      return;
+    }
     // Its words have not been transcribed yet, or were already used by an earlier delegation.
     if (call.orphan) {
       clearTimeout(call.orphan.timer);
@@ -2195,6 +2262,15 @@ export class OpenAiLiveGateway {
     call.orphan = orphan;
   }
 
+  /** The look a handoff with no words of its own belongs to: the last one, if it is that recent. */
+  private latestLook(call: ActiveCall): VisualTurnState | undefined {
+    const turn = call.dialogue.findLast(({ role }) => role === "user");
+    const look = turn && call.visualTurns.get(turn);
+    if (!look || look.cleared || look.failed) return undefined;
+    const answeredMsAgo = Date.now() - (look.answeredAt ?? Date.now());
+    return answeredMsAgo < this.timing.orphanDelegationMs ? look : undefined;
+  }
+
   private desktopReferences(call: ActiveCall) {
     const work = call.desktopWork;
     if (!call.desktopRequest) return;
@@ -2237,6 +2313,8 @@ export class OpenAiLiveGateway {
     folded: string[],
   ) {
     const speech = turn.desktopSpeech;
+    if (turn.glance && input.cameraOn && !input.activeTask && !input.waitingTask)
+      return { intent: await turn.glance.intent, delegationId };
     if (!speech || (call.desktopSpeech !== speech && !speech.judgment))
       return { intent: await this.classify(input), delegationId };
     const ids: string[] = [];
@@ -3029,6 +3107,12 @@ export class OpenAiLiveGateway {
     const delegationIds = new Set<string>();
     if (delegationId) delegationIds.add(delegationId);
     for (const id of folded ?? []) delegationIds.add(id);
+    // A handoff that came while these words were being judged is for them.
+    if (call.orphan && this.cameraOn(call)) {
+      clearTimeout(call.orphan.timer);
+      delegationIds.add(call.orphan.delegationId);
+      call.orphan = undefined;
+    }
     const state: VisualTurnState = {
       turnId,
       delegationIds,
@@ -3474,6 +3558,7 @@ export class OpenAiLiveGateway {
       return true;
     }
     state.answered = true;
+    state.answeredAt = Date.now();
     if (call.desktopWork === state) {
       if (call.desktopRequest) {
         call.desktopRequest.result = report;

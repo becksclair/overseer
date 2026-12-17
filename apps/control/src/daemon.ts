@@ -499,6 +499,8 @@ async function startDaemon(
     canInspectScreen: (voiceSessionId) =>
       voice?.hasDesktopSnapshotCapability(voiceSessionId) ?? false,
     cameraOn: (voiceSessionId) => camera?.isOn(voiceSessionId) ?? false,
+    onCameraGlance: async ({ voiceSessionId, question }) =>
+      camera?.glance(voiceSessionId, question),
     activeTask: (voiceSessionId) => voice?.activeTaskInstruction(voiceSessionId),
     waitingTask: (voiceSessionId) => voice?.waitingTask(voiceSessionId),
     offerPassed: (voiceSessionId, offerId) => voice?.offerPassed(voiceSessionId, offerId),

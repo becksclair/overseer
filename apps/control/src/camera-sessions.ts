@@ -6,12 +6,18 @@ import {
   type SceneClock,
   type SceneWatcher,
   type VisionClient,
+  type VisionReply,
+  type VisionRequest,
 } from "@overseer/camera-vision";
 
 const FIREWORKS_URL = "https://api.fireworks.ai/inference/v1";
 const CAMERA_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
 /** A slower look than this no longer fits a spoken conversation. */
 const LOOK_TIMEOUT_MS = 8_000;
+/** A description that takes this long is stale. Its frames join the next one. */
+const DESCRIBE_TIMEOUT_MS = 4_000;
+/** Nearly every look is done by now. Past it, a second request usually beats a stalled first. */
+const SECOND_LOOK_AFTER_MS = 1_800;
 
 /** Frames arrive about four times a second, so a gap this long means the picture has frozen. */
 const FROZEN_AFTER_MS = 3_000;
@@ -64,6 +70,8 @@ interface Camera {
   notedAt: number;
   notedId?: string;
   lost: Timer;
+  /** A look begun before the question was over, by the words heard so far. */
+  early?: { question: string; answer: Promise<string>; abort: AbortController };
 }
 
 /** Camera images go straight to the model's host, whatever proxy the process has set. */
@@ -89,15 +97,17 @@ export function createCameraWatcher(
           model: CAMERA_MODEL,
           latencyMs: 0,
         };
-      return createChatVision({
+      const describing = request.purpose === "describe";
+      const client = createChatVision({
         apiKey,
         model: CAMERA_MODEL,
         baseUrl: FIREWORKS_URL,
         reasoningEffort: "none",
         temperature: 0,
-        timeoutMs: LOOK_TIMEOUT_MS,
+        timeoutMs: describing ? DESCRIBE_TIMEOUT_MS : LOOK_TIMEOUT_MS,
         fetch: directFetch,
-      }).look(request);
+      });
+      return describing ? client.look(request) : lookTwice(client, request, SECOND_LOOK_AFTER_MS);
     },
   };
   return (clock, onError) =>
@@ -108,6 +118,44 @@ export function createCameraWatcher(
       examiner: eyes,
       onError,
     });
+}
+
+/**
+ * Asks again when the first request stalls or fails, and takes whichever answers first. Someone is
+ * waiting in silence. `latencyMs` covers the whole wait.
+ */
+export async function lookTwice(
+  client: VisionClient,
+  request: VisionRequest,
+  afterMs: number,
+): Promise<VisionReply> {
+  const startedAt = performance.now();
+  const done = new AbortController();
+  const signal = request.signal ? AbortSignal.any([request.signal, done.signal]) : done.signal;
+  const look = () => client.look({ ...request, signal });
+  let timer: Timer | undefined;
+  try {
+    const first = look();
+    const early = await Promise.race([
+      first,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), afterMs);
+      }),
+    ]);
+    if (early?.ok || signal.aborted) return early ?? (await first);
+    const replies = early ? [look()] : [first, look()];
+    const answered = await Promise.any(
+      replies.map(async (reply) => {
+        const settled = await reply;
+        if (!settled.ok) throw new Error(settled.reason);
+        return settled;
+      }),
+    ).catch(() => replies[0]!);
+    return { ...answered, latencyMs: performance.now() - startedAt };
+  } finally {
+    clearTimeout(timer);
+    done.abort();
+  }
 }
 
 /**
@@ -202,18 +250,41 @@ export class CameraSessions {
     if (this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS)
       return "The camera picture has frozen, so I can't tell what's there now.";
 
-    camera.questions += 1;
-    const startedAt = this.#now();
-    const answer = await camera.watcher.ask({
-      id: `q-${camera.questions}`,
-      text: question,
-      askedAtMs: camera.clock.now(),
-    });
-    this.#options.log?.(
-      `Camera question ${camera.questions}: ${answer.outcome} in ${Math.round(this.#now() - startedAt)} ms, ${answer.frameIds.length} frames cited, ${dollars(answer.usage.costUsd)}`,
-    );
+    const { early } = camera;
+    camera.early = undefined;
+    const reuse = early?.question === question;
+    if (!reuse) early?.abort.abort();
+    const text = await (reuse ? early.answer : this.#look(camera, question));
     if (this.#cameras.get(sessionId) !== camera)
       return "The camera went off before I could finish looking.";
+    return text;
+  }
+
+  /**
+   * Starts looking while the user may still be speaking. `ask` with the same words takes the
+   * answer. Other words, or a newer glance, drop it. Settles when the look is done.
+   */
+  async glance(sessionId: string, question: string): Promise<void> {
+    const camera = this.#cameras.get(sessionId);
+    if (!camera || this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS) return;
+    camera.early?.abort.abort();
+    const abort = new AbortController();
+    const answer = this.#look(camera, question, abort.signal);
+    camera.early = { question, answer, abort };
+    await answer;
+  }
+
+  async #look(camera: Camera, question: string, signal?: AbortSignal): Promise<string> {
+    const number = ++camera.questions;
+    const startedAt = this.#now();
+    const answer = await camera.watcher.ask(
+      { id: `q-${number}`, text: question, askedAtMs: camera.clock.now() },
+      signal,
+    );
+    const outcome = signal?.aborted ? "dropped" : answer.outcome;
+    this.#options.log?.(
+      `Camera look ${number}: ${outcome} in ${Math.round(this.#now() - startedAt)} ms, ${answer.frameIds.length} frames cited, ${dollars(answer.usage.costUsd)}`,
+    );
     return spoken(answer);
   }
 
@@ -275,7 +346,7 @@ export class CameraSessions {
     camera.watcher.close();
     this.#options.note(camera.sessionId, { kind: "off" });
     this.#options.log?.(
-      `Camera off: ${camera.frames} frames, ${camera.questions} questions, ${camera.failures} failures, ${dollars(costUsd)} for descriptions`,
+      `Camera off: ${camera.frames} frames, ${camera.questions} looks, ${camera.failures} failures, ${dollars(costUsd)} for descriptions`,
     );
   }
 

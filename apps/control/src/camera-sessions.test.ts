@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { createFakeVision, createSceneWatcher, type VisionRequest } from "@overseer/camera-vision";
-import { CameraSessions, type CameraNote, type CameraUpload } from "./camera-sessions.ts";
+import {
+  createFakeVision,
+  createSceneWatcher,
+  NO_USAGE,
+  type VisionReply,
+  type VisionRequest,
+} from "@overseer/camera-vision";
+import {
+  CameraSessions,
+  lookTwice,
+  type CameraNote,
+  type CameraUpload,
+} from "./camera-sessions.ts";
 
 const LUMA = { width: 20, height: 10 };
 
@@ -167,6 +178,29 @@ describe("live camera sessions", () => {
     expect(scenes.length).toBeLessThanOrEqual(3);
   });
 
+  test("takes the answer of a look begun before the question was over", async () => {
+    const { cameras, film, eyes } = setup();
+    await film(0, 1_000);
+    await cameras.glance("call-1", "Where is the mug?");
+    expect(await cameras.ask("call-1", "Where is the mug?")).toBe("On the table.");
+    const examined = () => eyes.requests.filter(({ purpose }) => purpose === "examine").length;
+    expect(examined()).toBe(1);
+
+    // Asked again, it looks again: the scene may have changed.
+    await cameras.ask("call-1", "Where is the mug?");
+    expect(examined()).toBe(2);
+    cameras.closeAll();
+  });
+
+  test("looks again when more words followed the early look", async () => {
+    const { cameras, film, eyes } = setup();
+    await film(0, 1_000);
+    await cameras.glance("call-1", "Where is the mug");
+    await cameras.ask("call-1", "Where is the mug I used for tea?");
+    expect(eyes.requests.at(-1)!.context).toContain("used for tea");
+    cameras.closeAll();
+  });
+
   test("gives the Brain a timed log in words, and nothing once the camera is off", async () => {
     const { cameras, film } = setup();
     await film(0, 5_000);
@@ -184,8 +218,50 @@ describe("live camera sessions", () => {
     cameras.closeAll();
 
     const all = logs.join("\n");
-    expect(all).toContain("Camera question 1: answered");
-    expect(all).toContain("13 frames, 1 questions");
+    expect(all).toContain("Camera look 1: answered");
+    expect(all).toContain("13 frames, 1 looks");
     expect(all).not.toMatch(/mug|table/u);
+  });
+});
+
+describe("a second look", () => {
+  const request: VisionRequest = {
+    purpose: "examine",
+    instructions: "",
+    context: "",
+    frames: [],
+    maxOutputTokens: 10,
+  };
+  const model = "fake";
+  const seen: VisionReply = { ok: true, text: "Seen", model, latencyMs: 1, usage: NO_USAGE };
+  const failed: VisionReply = { ok: false, reason: "http", message: "", model, latencyMs: 1 };
+  const client = (...replies: Array<Promise<VisionReply>>) => {
+    const signals: AbortSignal[] = [];
+    return {
+      model,
+      signals,
+      look: ({ signal }: VisionRequest) => replies[signals.push(signal!) - 1]!,
+    };
+  };
+  const never = new Promise<VisionReply>(() => {});
+
+  test("is not sent when the first answers in time", async () => {
+    const eyes = client(Promise.resolve(seen));
+    expect((await lookTwice(eyes, request, 20)).ok).toBe(true);
+    expect(eyes.signals).toHaveLength(1);
+  });
+
+  test("answers for a stalled first one, which is then cancelled", async () => {
+    const eyes = client(never, Promise.resolve(seen));
+    expect((await lookTwice(eyes, request, 5)).ok).toBe(true);
+    expect(eyes.signals.every(({ aborted }) => aborted)).toBe(true);
+  });
+
+  test("replaces a failed first one at once, and reports failure when both fail", async () => {
+    expect(
+      (await lookTwice(client(Promise.resolve(failed), Promise.resolve(seen)), request, 5_000)).ok,
+    ).toBe(true);
+    const both = client(Promise.resolve(failed), Promise.resolve(failed));
+    expect((await lookTwice(both, request, 5_000)).ok).toBe(false);
   });
 });
