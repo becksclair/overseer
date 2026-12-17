@@ -49,6 +49,8 @@ export type SkyDesktopScreen = {
   windows: (SkyDesktopWindow & {
     display?: number;
     box?: [number, number, number, number];
+    /** The `window_id` of each window in front that overlaps it. Empty when nothing does. */
+    covered_by?: number[];
   })[];
   /** Owned by the caller, who erases it after use. */
   png: Uint8Array;
@@ -479,11 +481,17 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           name: name ? clip(name) : undefined,
           primary,
         })),
-        windows: windows.slice(0, MAX_WINDOWS).map((window) =>
+        windows: windows.slice(0, MAX_WINDOWS).map((window, at) =>
           Object.assign(describe(window), {
             display: window.display,
-            box:
-              window.display === index && window.bounds ? boxIn(window.bounds, screen) : undefined,
+            ...(window.display === index &&
+              window.bounds && {
+                box: boxIn(window.bounds, screen),
+                covered_by: windows
+                  .slice(0, at)
+                  .filter((above) => !above.hidden && overlap(above.bounds, window.bounds))
+                  .map(({ windowId }) => windowId),
+              }),
           }),
         ),
         png,
@@ -2243,6 +2251,11 @@ const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");
 
 function clip(text: string) {
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS)}…` : text;
+}
+
+function overlap(a: SkyWindow["bounds"], b: SkyWindow["bounds"]) {
+  if (!a || !b) return false;
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 }
 
 /** Where a window is in the picture of its display, rounded to whole pixels. */

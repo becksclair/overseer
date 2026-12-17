@@ -36,6 +36,8 @@ const LIST = "desktop_list_windows";
 const LOOK = "desktop_look";
 const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
+/** Lookups after which a question is probably about something that is not there. */
+const MANY_LOOKS = 5;
 const DIALOG = "A dialog is open.";
 const isRead = (name: string) =>
   name === LIST || name === LOOK || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
@@ -1080,6 +1082,11 @@ export function bindDesktop(
         }),
         observation: view ? frame : undefined,
         screen: result.kind === "screen" ? screen : undefined,
+        // Advice only. A question may take long, but nothing it does can change what is there.
+        ...(reading &&
+          count > MANY_LOOKS && {
+            advice: `You have looked ${count} times, and looking changes nothing. If what they asked about is not there, say so now and name what is.`,
+          }),
         ...(result.kind === "windows" && { activeWindow: run.preview() }),
       };
       return desktopObservation({ png, data, isCurrent });
@@ -1513,7 +1520,7 @@ const readInstructions = [
 const questionInstructions = [
   desktopScope,
   "The owner asked a question and gave you the whole desktop to answer it. Look as often as you need. You cannot click or type.",
-  "Start from desktop_look. Find what they mean from the picture and the titles of all windows, on every display. They are speaking, so a name can be misheard, such as break for Brave. Match it to what is open. The Overseer window is this call. A window behind another one can still be observed. If a lookup finds nothing, look again another way before you answer.",
+  "Start from desktop_look. Find what they mean from the picture and the titles of all windows, on every display. They are speaking, so a name can be misheard, such as break for Brave. Match it to what is open. The Overseer window is this call. A window behind another one can still be observed. If a lookup finds nothing, look again another way before you answer. Once the picture and the list agree, answer. Another look at the same thing adds nothing.",
   "Observe the window for text you cannot read. If it really is not there, say so and name what is open instead.",
   desktopAnswer,
 ].join(" ");

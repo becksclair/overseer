@@ -5254,6 +5254,7 @@ describe("a look at the whole display", () => {
         { app: "Paint", title: "Canvas", display: 0 },
       ],
     });
+    expect(result.screen.windows[0]!.covered_by).toEqual([]);
     expect(result.screen.windows[1]!.box).toBeUndefined();
     expect((await new Bun.Image(result.screen.png).metadata()).format).toBe("png");
     expect(readdirSync(displays)).toEqual([]);
@@ -5266,6 +5267,24 @@ describe("a look at the whole display", () => {
       kind: "refused",
       code: "DisplayNotFound",
     });
+  });
+
+  test("says which windows are in front of another one", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 0, 0);
+    place(paint!, 0, 150);
+    service.windows.push(
+      place({ ...paint, window_id: "9" }, 0, 250),
+      place({ ...notes, window_id: "10", hidden: true }, 1, 400),
+    );
+    const result = await invoke("desktop_look", { display: 0 });
+    if (result.kind !== "screen") throw new Error(result.kind);
+    expect(result.screen.windows.map((window) => window.covered_by)).toEqual([
+      [],
+      [7],
+      [8],
+      undefined,
+    ]);
   });
 
   test("passes over this app's own window to choose the display", async () => {
