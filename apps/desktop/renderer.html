@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA='; connect-src 'self'; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' overseer-asset://mediapipe/; style-src 'self' 'sha256-WP7qEDPMIxTkvrE6rPwrTgl5mDVytHOdUGrtSUVS6iA='; connect-src 'self' overseer-asset://mediapipe/; media-src 'self' blob: https: overseer-asset:; img-src 'self' data: blob: https: overseer-asset:; frame-src overseer-asset:; object-src 'none'; base-uri 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overseer</title>

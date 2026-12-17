@@ -1,12 +1,17 @@
 import { protocol } from "electron";
+import { handleMediapipeAssetRequest } from "./mediapipe-assets.ts";
 
 export function registerChatAssets(
   controlBase: () => URL,
   token: () => string | undefined,
   hasSession: (sessionId: string) => boolean,
+  mediapipeWasmDirs: readonly string[] = [],
 ) {
   protocol.handle("overseer-asset", async (request) => {
     const url = new URL(request.url);
+    if (url.host === "mediapipe") {
+      return handleMediapipeAssetRequest(request, mediapipeWasmDirs);
+    }
     const parts = url.pathname.split("/");
     if (request.method !== "GET" || url.host !== "session" || parts.length !== 3)
       return new Response(null, { status: 404 });

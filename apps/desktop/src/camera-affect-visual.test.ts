@@ -461,4 +461,43 @@ describe("loadMediaPipeFaceLandmarker", () => {
   test("requires a model source", async () => {
     await expect(loadMediaPipeFaceLandmarker({})).rejects.toThrow("modelAssetPath");
   });
+
+  test("defaults wasmLoaderPath to local overseer-asset://mediapipe and falls back from GPU to CPU", async () => {
+    let wasmPath: string | undefined;
+    const delegates: string[] = [];
+    const bufferLengths: number[] = [];
+    const fakeModule = {
+      FilesetResolver: {
+        async forVisionTasks(path?: string) {
+          wasmPath = path;
+          return { fileset: true };
+        },
+      },
+      FaceLandmarker: {
+        async createFromOptions(_vision: unknown, options: Record<string, unknown>) {
+          const base = options.baseOptions as { delegate: string; modelAssetBuffer?: Uint8Array };
+          delegates.push(base.delegate);
+          bufferLengths.push(base.modelAssetBuffer?.byteLength ?? 0);
+          if (base.delegate === "GPU") {
+            throw new Error("WebGL unavailable");
+          }
+          return {
+            detectForVideo() {
+              return { faceLandmarks: [] };
+            },
+          };
+        },
+      },
+    };
+
+    const backend = await loadMediaPipeFaceLandmarker({
+      modelAssetBuffer: Uint8Array.of(1, 2, 3, 4),
+      moduleLoader: async () => fakeModule,
+    });
+
+    expect(wasmPath).toBe("overseer-asset://mediapipe");
+    expect(delegates).toEqual(["GPU", "CPU"]);
+    expect(bufferLengths).toEqual([4, 4]);
+    expect(backend.detectForVideo({}, 0).faceLandmarks).toEqual([]);
+  });
 });

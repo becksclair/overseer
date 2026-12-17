@@ -120,4 +120,14 @@ describe("camera packaging and page", () => {
     ).text();
     expect(theme.match(/--t3-live:/g)).toHaveLength(2);
   });
+
+  test("MediaPipe affect WASM runs strictly offline under a scoped CSP", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const visual = await read("camera-affect-visual.ts");
+    const csp = html.match(/content="(default-src[^"]*)"/)?.[1] ?? "";
+    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval' overseer-asset://mediapipe/;");
+    expect(csp).toContain("connect-src 'self' overseer-asset://mediapipe/;");
+    expect(visual).not.toContain("cdn.jsdelivr.net");
+    expect(visual).toContain('overseer-asset://mediapipe"');
+  });
 });

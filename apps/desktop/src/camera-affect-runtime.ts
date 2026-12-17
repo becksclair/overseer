@@ -82,7 +82,10 @@ async function defaultCreateBackend(
         : { modelAssetPath: models.landmarkerUrl }),
       numFaces: 3,
     });
-  } catch {
+  } catch (error) {
+    // Non-content failure code only; never log frame/face data.
+    const code = error instanceof Error ? error.name : "unknown";
+    console.warn(`[camera-affect] FaceLandmarker unavailable (${code})`);
     return null;
   }
 }

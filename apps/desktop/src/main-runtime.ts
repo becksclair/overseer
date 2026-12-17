@@ -184,7 +184,16 @@ const launchOpenAiKey = process.env.OPENAI_API_KEY;
 delete process.env.OPENAI_API_KEY;
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } },
+  {
+    scheme: "overseer-asset",
+    privileges: {
+      standard: true,
+      secure: true,
+      stream: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+    },
+  },
 ]);
 
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
@@ -2203,7 +2212,12 @@ if (!primaryInstance) {
         return;
       }
     }
-    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id);
+    const appPath = app.getAppPath();
+    const sourceRoot = path.basename(appPath) === "dist" ? path.dirname(appPath) : appPath;
+    registerChatAssets(controlHttpBaseUrl, controlToken, (id) => displayedSessionId === id, [
+      path.join(sourceRoot, "dist", "mediapipe-wasm"),
+      path.join(sourceRoot, "node_modules", "@mediapipe", "tasks-vision", "wasm"),
+    ]);
     createWindow();
   });
 }
