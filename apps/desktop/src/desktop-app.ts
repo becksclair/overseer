@@ -306,7 +306,7 @@ const analysisMode = createAnalysisModeController(
         identity.sessionId !== sessionId ||
         identity.connectionEpoch !== connectionEpoch
       )
-        return;
+        throw new Error("Voice session changed before Analysis Mode entered.");
       syncDesktopOrb(true);
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },

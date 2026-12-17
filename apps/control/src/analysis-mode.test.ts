@@ -218,6 +218,7 @@ describe("AnalysisModeCoordinator", () => {
       for (const listener of subscribers) listener(event);
     };
     let activePrompt: string | undefined;
+    const trace: string[] = [];
     let resolveQ1Started!: () => void;
     const q1Started = new Promise<void>((r) => {
       resolveQ1Started = r;
@@ -260,13 +261,15 @@ describe("AnalysisModeCoordinator", () => {
       async dispatch(action: { kind: string; text?: string; commandId: string }) {
         if (action.kind === "prompt") {
           activePrompt = action.text;
+          trace.push(`prompt:${action.text}`);
           if (action.text === "Q1") {
             resolveQ1Started();
           } else {
+            // Q2 resolves slower than Q1's async abort so Q2 would be aborted if drain were missing.
             setTimeout(() => {
               emit({ kind: "assistant-text", text: `Answer: ${action.text}` });
               emit({ kind: "completed" });
-            }, 5);
+            }, 25);
           }
           return { kind: "accepted" as const, commandId: action.commandId };
         }
@@ -274,7 +277,14 @@ describe("AnalysisModeCoordinator", () => {
           // Mimic BrainOperator: accept immediately, emit prior run's async `cancelled` on next tick.
           const wasRunning = activePrompt !== undefined;
           activePrompt = undefined;
-          setTimeout(() => emit({ kind: "cancelled" }), wasRunning ? 10 : 0);
+          trace.push("abort");
+          setTimeout(
+            () => {
+              trace.push("cancelled");
+              emit({ kind: "cancelled" });
+            },
+            wasRunning ? 5 : 0,
+          );
           return { kind: "accepted" as const, commandId: action.commandId };
         }
         return { kind: "rejected" as const, commandId: action.commandId, reason: "unsupported" };
@@ -313,5 +323,6 @@ describe("AnalysisModeCoordinator", () => {
     const [r1, r2] = await Promise.all([q1Promise, q2Promise]);
     expect(r1).toMatchObject({ ok: false, cancelled: true });
     expect(r2).toEqual({ ok: true, text: "Answer: Q2" });
+    expect(trace).toEqual(["prompt:Q1", "abort", "cancelled", "prompt:Q2"]);
   });
 });
