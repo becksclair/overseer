@@ -132,7 +132,9 @@ import {
 } from "./voice-desktop-harness-stop.ts";
 import {
   readStatusReplies,
+  requestAnswers,
   statusAnswers,
+  type RequestAnswer,
   type StatusAnswer,
 } from "./voice-desktop-harness-status.ts";
 import {
@@ -513,6 +515,7 @@ async function main() {
   const daemonClosedAt: number[] = [];
   let cuts: ReturnType<typeof interruptions> | undefined;
   let statuses: StatusAnswer[] | undefined;
+  let answers: RequestAnswer[] | undefined;
   let partnerJoinedAt: number | undefined;
   let decisions = 0;
   let failure: unknown;
@@ -577,12 +580,31 @@ async function main() {
       failure = new Error(
         `She said there was nothing to report during Mac work: ${nothingToSay.map(({ label }) => label).join(", ")}`,
       );
+    const unanswered = answers?.filter(({ missing, failed }) => missing || failed);
+    if (
+      finished &&
+      selected.live &&
+      failure === undefined &&
+      fixture.answers.length &&
+      (!unanswered || unanswered.length)
+    )
+      failure = new Error(
+        `Not answered: ${
+          unanswered
+            ?.map(
+              ({ label, missing, failed }) =>
+                `${label} (${failed ?? `never said ${missing!.join(" or ")}`})`,
+            )
+            .join(", ") ?? "not judged"
+        }`,
+      );
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
       partnerCues: caller,
       interruptions: cuts ?? null,
       statusAnswers: statuses ?? null,
+      requestAnswers: answers ?? null,
       interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
@@ -1113,6 +1135,17 @@ async function main() {
         voiceEvents: utterances(events),
       });
     });
+    if (fixture.answers.length)
+      await collect("request-answers", () => {
+        answers = requestAnswers({
+          trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
+          lines: partner.receipts().lines,
+          expected: fixture.answers,
+          joinedAtMs,
+          voiceStartMs: events[0]?.at ?? joinedAtMs,
+          voiceEvents: utterances(events),
+        });
+      });
   }
 
   if (sky) {

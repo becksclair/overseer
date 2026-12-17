@@ -51,16 +51,22 @@ test("a file she named after the title counts too", () => {
 });
 
 test("the scorer wants the picture, the sound and the whole length", () => {
-  const expected = newestVideo("abc\n74\nHow Brex works", folder);
-  expect(expected).toEqual({ folder, id: "abc", title: "How Brex works", seconds: 74 });
+  const expected = newestVideo("abc\n74\nOpenAI\nHow Brex works", folder);
+  expect(expected).toEqual({
+    folder,
+    id: "abc",
+    title: "How Brex works",
+    seconds: 74,
+    channel: "OpenAI",
+  });
   const streams = [{ codec_type: "video" }, { codec_type: "audio" }];
   expect(judgeVideo(expected, { streams, format: { duration: "73.6" } }).ok).toBe(true);
   expect(judgeVideo(expected, { streams, format: { duration: "31" } }).ok).toBe(false);
   expect(
     judgeVideo(expected, { streams: [streams[0]!], format: { duration: "74" } }),
   ).toMatchObject({ ok: false, sound: false });
-  expect(() => newestVideo("abc\nNA\nLive now", folder)).toThrow("newest");
-  expect(() => newestVideo("abc\n7200\nA long one", folder)).toThrow("--channel");
+  expect(() => newestVideo("abc\nNA\nOpenAI\nLive now", folder)).toThrow("newest");
+  expect(() => newestVideo("abc\n7200\nOpenAI\nA long one", folder)).toThrow("--channel");
 });
 
 test("the caller finds both windows before asking for the download", () => {

@@ -158,13 +158,19 @@ export type Fixture = {
     exactCase: boolean;
   }>;
   downloaded: Video[];
+  answers: ExpectedAnswer[];
 };
+
+/** A question the caller asks, by its line's label, and words that show Kate answered it. */
+export type ExpectedAnswer = { line: string; says: string[] };
 
 /** A video the caller asks to have downloaded, and the folder it belongs in. */
 export type Video = { folder: string; id: string; title: string };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isText = (field: unknown) => typeof field === "string" && field.trim() !== "";
 
 const absolute = (path: unknown): path is string => typeof path === "string" && isAbsolute(path);
 
@@ -176,19 +182,28 @@ export function parseFixture(text: string): Fixture {
     !Object.values(value.scene).every((words) => typeof words === "string" && words.trim())
   )
     throw new Error("The fixture needs `scene`: spoken text for each placeholder");
-  const { play = "desk", downloaded = [] } = value;
+  const { play = "desk", downloaded = [], answers = [] } = value;
   if (play !== "desk" && play !== "video")
     throw new Error("The fixture's `play` must be desk or video");
   if (
     !Array.isArray(downloaded) ||
     !downloaded.every(
-      (item) =>
-        isRecord(item) &&
-        absolute(item.folder) &&
-        [item.id, item.title].every((field) => typeof field === "string" && field.trim()),
+      (item) => isRecord(item) && absolute(item.folder) && [item.id, item.title].every(isText),
     )
   )
     throw new Error("The fixture needs `downloaded`: [{ folder, id, title }] with absolute paths");
+  if (
+    !Array.isArray(answers) ||
+    !answers.every(
+      (item) =>
+        isRecord(item) &&
+        isText(item.line) &&
+        Array.isArray(item.says) &&
+        item.says.length > 0 &&
+        item.says.every(isText),
+    )
+  )
+    throw new Error("The fixture needs `answers`: [{ line, says: [words] }]");
   if (
     !Array.isArray(value.moved) ||
     !value.moved.every((item) => isRecord(item) && absolute(item.from) && absolute(item.to))
@@ -226,6 +241,7 @@ export function parseFixture(text: string): Fixture {
       exactCase: exactCase ?? false,
     })),
     downloaded: downloaded.map(({ folder, id, title }: Video) => ({ folder, id, title })),
+    answers: answers.map(({ line, says }: ExpectedAnswer) => ({ line, says })),
   };
 }
 

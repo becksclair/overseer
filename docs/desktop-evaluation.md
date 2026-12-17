@@ -173,8 +173,12 @@ it. Those questions failed in version 9.2.1, which could look only once for each
 6. Run `desktop-video-fixture score --manifest <manifest>` in the guest. It opens
    the file and checks for the right video, a picture, sound and the whole length.
 
-Check the answers about the channel and the terminal against the recording. The
-score covers only the file. Stage a fresh manifest and an empty folder for every
+The harness also reads the manifest's `answers`. The run fails unless Kate named
+the channel and what is behind the terminal, and unless all the Mac work behind
+Joe's requests ended in an answer. `requestAnswers` in the report has each
+verdict. Version 9.2.1 saved the video and then lost its own answer about it,
+because the answer quoted a web address. Check what she said about the terminal
+and the finished download against the recording. Stage a fresh manifest and an empty folder for every
 take. The channel changes, so compare takes by their manifests.
 
 ## Check the work

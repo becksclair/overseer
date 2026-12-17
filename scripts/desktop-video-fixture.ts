@@ -20,7 +20,7 @@ const CHANNEL = "https://www.youtube.com/@OpenAI/videos";
 /** A longer one would spend the call on the download. */
 const MAX_SECONDS = 900;
 
-export type ExpectedVideo = Video & { seconds: number };
+export type ExpectedVideo = Video & { seconds: number; channel: string };
 
 function run(command: string[]): string {
   const { exitCode, stdout, stderr } = Bun.spawnSync(command);
@@ -29,15 +29,15 @@ function run(command: string[]): string {
   return stdout.toString().trim();
 }
 
-/** Reads yt-dlp's `id`, `duration` and `title`, one to a line. */
+/** Reads yt-dlp's `id`, `duration`, `channel` and `title`, one to a line. */
 export function newestVideo(output: string, folder: string): ExpectedVideo {
-  const [id, duration, ...title] = output.split("\n");
+  const [id, duration, channel, ...title] = output.split("\n");
   const seconds = Number(duration);
-  if (!id || !title.length || !Number.isFinite(seconds))
+  if (!id || !channel || !title.length || !Number.isFinite(seconds))
     throw new Error("yt-dlp did not say which video is newest");
   if (seconds > MAX_SECONDS)
     throw new Error(`The newest video runs ${seconds} s; choose another --channel`);
-  return { folder, id, title: title.join(" "), seconds };
+  return { folder, id, title: title.join(" "), seconds, channel };
 }
 
 function setup(manifest: string, folder: string, channel: string, terminal: string) {
@@ -48,7 +48,10 @@ function setup(manifest: string, folder: string, channel: string, terminal: stri
 
   const look = ["yt-dlp", "--simulate", "--playlist-items", "1", "--print"];
   // Without `--flat-playlist` this also proves that the video can be had from here.
-  const video = newestVideo(run([...look, "%(id)s\n%(duration)s\n%(title)s", channel]), folder);
+  const video = newestVideo(
+    run([...look, "%(id)s\n%(duration)s\n%(channel)s\n%(title)s", channel]),
+    folder,
+  );
   if (findVideo(video)) throw new Error("The video is already in the folder");
 
   const fixture = {
@@ -58,6 +61,10 @@ function setup(manifest: string, folder: string, channel: string, terminal: stri
     moved: [],
     created: [],
     downloaded: [video],
+    answers: [
+      { line: "find-page", says: [video.channel] },
+      { line: "find-behind", says: [video.channel, "YouTube"] },
+    ],
   };
   parseFixture(JSON.stringify(fixture));
   writeFileSync(manifest, `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600, flag: "wx" });

@@ -2,10 +2,13 @@
  * Judges, after the call, what Kate said when the caller asked how Mac work was going. Having
  * nothing verified is no reason to have nothing to say, so "no update" while that work is under way
  * fails the run. It also reads what the app gave her to answer from, which is kept only here.
+ *
+ * `requestAnswers` judges her answers to what she was asked to find or do. A file that arrived is
+ * not enough if she then said that she could not tell.
  */
 import { existsSync, readFileSync } from "node:fs";
 import type { PartnerLineReceipt } from "./desktop-partner-cues.ts";
-import type { UtteranceEvent } from "./voice-desktop-harness-evidence.ts";
+import type { ExpectedAnswer, UtteranceEvent } from "./voice-desktop-harness-evidence.ts";
 import type { TraceRow } from "./voice-desktop-harness-interruptions.ts";
 
 export type StatusAnswer = {
@@ -87,6 +90,74 @@ export function statusAnswers({
       { ...answer, active: true, answered: heard.length > 0, nothing: saysNothingToReport(text) },
     ];
   });
+}
+
+export type RequestAnswer = {
+  label: string;
+  /** None of the expected words were heard before the caller's next request. */
+  missing: string[] | null;
+  /** Why the Mac work behind it ended without an answer of its own. */
+  failed: string | null;
+};
+
+const spelled = (text: string) => text.toLowerCase().replaceAll(/[^\p{L}\p{N}]+/gu, "");
+
+/**
+ * One verdict for each request the caller made, whose answer runs until the next one. It needs a
+ * whole trace, because without one a failure would go unseen.
+ */
+export function requestAnswers({
+  trace,
+  lines,
+  expected,
+  joinedAtMs,
+  voiceStartMs,
+  voiceEvents,
+}: Parameters<typeof statusAnswers>[0] & { expected: readonly ExpectedAnswer[] }): RequestAnswer[] {
+  if (!trace) throw new Error("No desktop trace");
+  const asked = lines.filter(
+    ({ type, firstWordAtMs }) => type !== "status" && firstWordAtMs !== null,
+  );
+  const verdicts = asked.flatMap(({ type, label, firstWordAtMs }, index): RequestAnswer[] => {
+    if (type !== "request") return [];
+    const from = joinedAtMs + firstWordAtMs!;
+    const until = joinedAtMs + (asked[index + 1]?.firstWordAtMs ?? Infinity);
+    const started = new Set(
+      trace
+        .filter(
+          ({ kind, status, atMs }) =>
+            kind === "request" && status === "start" && atMs >= from && atMs < until,
+        )
+        .map(({ id }) => id),
+    );
+    const failure = trace.find(
+      ({ kind, status, id }) => kind === "failure" && status === "failed" && started.has(id),
+    );
+    const heard = spelled(
+      voiceEvents
+        .filter(
+          ({ type: kind, at, endAt }) =>
+            kind === "session.output_transcript.delta" &&
+            voiceStartMs + (endAt ?? at) >= from &&
+            voiceStartMs + at < until,
+        )
+        .map(({ transcript }) => transcript ?? "")
+        .join(" "),
+    );
+    const says = expected.find(({ line }) => line === label)?.says;
+    return [
+      {
+        label,
+        missing: says && !says.some((words) => heard.includes(spelled(words))) ? says : null,
+        failed: failure ? (failure.operation ?? "failed") : null,
+      },
+    ];
+  });
+  const unasked = expected.filter(({ line }) => !verdicts.some(({ label }) => label === line));
+  return [
+    ...verdicts,
+    ...unasked.map(({ line, says }) => ({ label: line, missing: says, failed: null })),
+  ];
 }
 
 /**
