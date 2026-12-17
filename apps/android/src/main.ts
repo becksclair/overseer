@@ -102,6 +102,7 @@ import { resumeThroughBridge } from "./reminder-resume.ts";
 import { watchServiceHealth } from "./service-health.ts";
 import { AndroidThreadConnection, type AndroidThread } from "./thread-connection.ts";
 import { createCallAudioControls } from "./call-audio.ts";
+import { createLiveCameraControls } from "./live-camera.ts";
 import { mountCallOutputPicker } from "./call-output-picker.tsx";
 import { AndroidGeminiHost } from "./gemini-host.ts";
 import {
@@ -500,6 +501,33 @@ const callAudio = createCallAudioControls({
   },
   ended: () => void stopVoice(false, true).catch(showError),
   error: showError,
+});
+const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
+const liveCameraBar = $("#live-camera-bar");
+cameraTraceEnabled.checked = false;
+const liveCamera = createLiveCameraControls({
+  toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
+  indicator: $("#live-camera-indicator"),
+  facingLabel: $("#live-camera-facing"),
+  flipButton: $<HTMLButtonElement>("#live-camera-flip"),
+  stopButton: $<HTMLButtonElement>("#live-camera-stop"),
+  defaultFacing: isIPad ? "user" : "environment",
+  recordTraceEnabled: () => cameraTraceEnabled.checked,
+  activeSession: () =>
+    thread.ready && thread.identity
+      ? { sessionId: thread.identity.sessionId, connectionEpoch: thread.identity.connectionEpoch }
+      : undefined,
+  canCapture: () =>
+    voiceCall.phase === "active" &&
+    !suspended &&
+    !mediaRecovery &&
+    liveSpeaking?.activity !== "standby" &&
+    thread.ready &&
+    thread.identity !== undefined,
+  onStateChange: (next) => {
+    liveCameraBar.hidden = !next.active;
+  },
+  onError: showError,
 });
 const renderedLateOutcomeDeliveries = new Set<string>();
 const spokenLateOutcomeDeliveries = new Set<string>();
@@ -1784,9 +1812,17 @@ async function startOpenAiMedia(
     voiceCall.isCurrent(generation) &&
     thread.target?.sessionId === current.sessionId &&
     thread.target.provider === "openai";
+  let wasStandby = false;
   const speaking = new LiveSpeakingState((next) => {
     if (!isCurrent() || liveSpeaking !== speaking) return;
     interruptButton.disabled = next === "standby";
+    if (next === "standby") {
+      wasStandby = true;
+      void liveCamera.onStandby();
+    } else if (wasStandby) {
+      wasStandby = false;
+      void liveCamera.syncAvailability();
+    }
     setActivity(next);
   });
   liveSpeaking = speaking;
@@ -1825,7 +1861,10 @@ async function startOpenAiMedia(
                 : "The voice call reported an error",
           });
         } else if (value.type === "session.closed") {
-          if (openAiMedia === media) screenShare.clear();
+          if (openAiMedia === media) {
+            screenShare.clear();
+            void liveCamera.onDisconnected();
+          }
           farewell.close();
         }
         if (media.sessionStarted) {
@@ -1839,7 +1878,10 @@ async function startOpenAiMedia(
         }
       },
       disconnected() {
-        if (openAiMedia === media) screenShare.clear();
+        if (openAiMedia === media) {
+          screenShare.clear();
+          void liveCamera.onDisconnected();
+        }
         farewell.close();
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
@@ -1950,6 +1992,7 @@ async function recoverOpenAiMedia() {
     if (repair !== mediaRecovery) return;
     if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
     mediaRecovery = undefined;
+    void liveCamera.syncAvailability();
   } catch (error) {
     if (repair !== mediaRecovery || thread.identity !== session) return;
     if (repair.attempts < 3) {
@@ -2421,6 +2464,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         }
         voiceCall.assertCurrent(generation);
         callAudio.showControls(options?.assistant === true);
+        void liveCamera.syncAvailability();
         interruptButton.disabled =
           current.provider === "openai" &&
           (!openAiMedia?.sessionStarted || liveSpeaking?.activity === "standby");
@@ -2455,6 +2499,7 @@ async function releaseVoice(
   spokenFarewell?.close();
   spokenFarewell = undefined;
   callAudio.hideControls();
+  void liveCamera.onCallEnded();
   pendingOutcomeSpeech.clear();
   const repair = mediaRecovery;
   clearTimeout(repair?.retry);
@@ -3416,6 +3461,7 @@ void Native.addListener("controlStatus", (event) => {
     actionApprovalCard.show(null);
     draftCard.show(null);
     screenShare.clear();
+    void liveCamera.onDisconnected();
     void thread
       .connect(
         {
@@ -3431,6 +3477,7 @@ void Native.addListener("controlStatus", (event) => {
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
+        if (voiceCall.phase === "active" && !mediaRecovery) void liveCamera.syncAvailability();
       })
       .catch(() => {
         /* Native owns the handshake timeout and next attempt. */
@@ -3447,6 +3494,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   screenShare.clear();
+  void liveCamera.onDisconnected();
   actionApprovalCard.show(null);
   draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
@@ -3478,6 +3526,7 @@ void Native.addListener("foregroundLost", () => {
   actionApprovalCard.show(null);
   draftCard.show(null);
   screenShare.clear();
+  void liveCamera.onForegroundLost();
   foregroundEpoch.abort();
   foregroundEpoch = new AbortController();
   suspended = true;
@@ -3515,7 +3564,10 @@ void Native.addListener("foregroundReady", (event) => {
     return;
   }
   // The active service owns this socket even across an Activity resume.
-  if (voiceCall.phase === "active" || event.resuming) return;
+  if (voiceCall.phase === "active" || event.resuming) {
+    if (voiceCall.phase === "active") void liveCamera.syncAvailability();
+    return;
+  }
   void (voiceCall.ending ?? Promise.resolve())
     .catch(showError)
     .then(reconnectThread)

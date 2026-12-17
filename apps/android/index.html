@@ -87,7 +87,35 @@
               <path class="mic-slash" d="M3 3l18 18" />
             </svg>
           </button>
+          <button
+            id="live-camera-toggle"
+            class="call-audio-button"
+            type="button"
+            aria-label="Toggle live camera"
+            aria-pressed="false"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M3 8a2 2 0 0 1 2-2h2.4l1.4-2h6.4l1.4 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+              />
+              <circle cx="12" cy="12.5" r="3.2" />
+            </svg>
+          </button>
           <div id="call-output-picker"></div>
+        </div>
+        <div id="live-camera-bar" class="live-camera-bar" hidden>
+          <span class="live-camera-bar__dot" aria-hidden="true"></span>
+          <span id="live-camera-indicator" role="status" hidden>Camera on</span>
+          <span id="live-camera-facing" class="live-camera-bar__facing">Rear</span>
+          <button id="live-camera-flip" type="button" class="live-camera-bar__action">Flip</button>
+          <button
+            id="live-camera-stop"
+            type="button"
+            class="live-camera-bar__action live-camera-bar__stop"
+          >
+            Off
+          </button>
         </div>
         <button id="resume-last-thread" class="resume-chip" type="button" hidden>
           <svg
@@ -298,6 +326,16 @@
             calls</label
           >
           <button type="button" id="location-permission">Android location permission</button>
+        </div>
+        <div class="call-location-setting" id="camera-trace-setting">
+          <label for="camera-trace-enabled"
+            ><input id="camera-trace-enabled" type="checkbox" /> Record local walk trace when camera
+            is on (dev)</label
+          >
+          <small
+            >Saves local frames and pose telemetry on this device for offline Mac replay tuning. Off
+            by default.</small
+          >
         </div>
         <div class="call-location-setting">
           <button type="button" id="music-playback-access" aria-describedby="music-playback-help">
