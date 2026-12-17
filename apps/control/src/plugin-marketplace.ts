@@ -123,9 +123,10 @@ function isSafeHttpsArchiveUrl(url: URL): boolean {
     if (
       stripped === "::1" ||
       stripped === "::" ||
+      stripped.startsWith("::ffff:") ||
       stripped.startsWith("fc") ||
       stripped.startsWith("fd") ||
-      stripped.startsWith("fe80")
+      /^fe[89ab]/.test(stripped)
     ) {
       return false;
     }
@@ -442,6 +443,7 @@ export async function installFullPluginPackage(
   const staging = await mkdtemp(join(realRoot, ".overseer-pkg-"));
 
   let destinationPlaced: string | undefined;
+  let backedUpDestination: string | undefined;
   let backupDir: string | undefined;
 
   try {
@@ -522,6 +524,7 @@ export async function installFullPluginPackage(
       if (exists) {
         backupDir = await mkdtemp(join(realRoot, ".overseer-backup-"));
         await rename(destination, join(backupDir, pluginName));
+        backedUpDestination = destination;
       }
       await rename(verifyTarget, destination);
       destinationPlaced = destination;
@@ -584,11 +587,11 @@ export async function installFullPluginPackage(
   } catch (error) {
     if (destinationPlaced) {
       await rm(destinationPlaced, { recursive: true, force: true }).catch(() => undefined);
-      if (backupDir) {
-        await rename(join(backupDir, basename(destinationPlaced)), destinationPlaced).catch(
-          () => undefined,
-        );
-      }
+    }
+    if (backedUpDestination && backupDir) {
+      await rename(join(backupDir, basename(backedUpDestination)), backedUpDestination).catch(
+        () => undefined,
+      );
     }
     if (backupDir) {
       await rm(backupDir, { recursive: true, force: true }).catch(() => undefined);

@@ -260,6 +260,7 @@ export class PortableMcpPool {
   readonly #fetchFn?: typeof fetch;
   readonly #connections = new Map<string, PooledConnection>();
   readonly #connecting = new Map<string, InFlightConnect>();
+  readonly #allConnecting = new Set<Promise<PooledConnection>>();
   readonly #evictEpoch = new Map<string, number>();
   readonly #pluginEvictEpoch = new Map<string, number>();
   #closed = false;
@@ -468,7 +469,7 @@ export class PortableMcpPool {
   /** Tear down every active MCP connection, await in-flight connects, and clear all idle timers. */
   async close(): Promise<void> {
     this.#closed = true;
-    const inflight = [...this.#connecting.values()].map((entry) => entry.promise);
+    const inflight = [...this.#allConnecting];
     this.#connecting.clear();
     const all = [...this.#connections.values()];
     this.#connections.clear();
@@ -523,9 +524,12 @@ export class PortableMcpPool {
         epoch,
         promise: undefined as unknown as Promise<PooledConnection>,
       };
-      entry.promise = this.#connect(id, grant, epoch).finally(() => {
+      const tracked = this.#connect(id, grant, epoch).finally(() => {
+        this.#allConnecting.delete(tracked);
         if (this.#connecting.get(key) === entry) this.#connecting.delete(key);
       });
+      entry.promise = tracked;
+      this.#allConnecting.add(tracked);
       this.#connecting.set(key, entry);
       inflight = entry;
     }
@@ -618,6 +622,11 @@ export class PortableMcpPool {
       });
 
       const rawList = await listAllTools(client);
+      if (this.#closed || this.#currentEpoch(id) !== connectEpoch) {
+        throw new PortableMcpError(
+          this.#closed ? "The MCP pool is closed." : "The MCP server connection was evicted.",
+        );
+      }
       const toolsRev = catalogRevision(rawList);
       const pinned = this.#grants.repin(id, initialGrant, toolsRev);
       if (!pinned || pinned.id !== initialGrant.id || pinned.invalidated) {

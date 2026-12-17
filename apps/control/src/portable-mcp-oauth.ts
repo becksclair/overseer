@@ -199,7 +199,7 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
       this.#options.interactive &&
       this.#options.redirectUrl &&
       this.#options.oauth?.client?.mode !== "cimd" &&
-      !stored?.tokens?.access_token
+      !stored?.tokens?.refresh_token
     ) {
       const uris = Array.isArray((info as { redirect_uris?: unknown }).redirect_uris)
         ? ((info as { redirect_uris: unknown[] }).redirect_uris as unknown[])

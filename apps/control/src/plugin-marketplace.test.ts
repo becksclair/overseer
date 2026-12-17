@@ -306,21 +306,26 @@ test("installs from mock GitHub marketplace with local subdir, github repo, and 
     }),
   ).rejects.toThrow('declared name "unrelated-plugin", expected "expected-plugin"');
 
-  // HTTP downgrade / loopback redirect during archive download must be rejected.
-  const redirectFetch = (async () =>
-    new Response(null, {
-      status: 302,
-      headers: { location: "http://127.0.0.1:8080/secret.tar.gz" },
-    })) as unknown as typeof fetch;
-  await expect(
-    installFullPluginPackage("https://files.example.test/redirect.tar.gz", {
-      pluginsRoot: env.pluginsRoot,
-      stateDirectory: env.stateDirectory,
-      stateStore: env.ledger.plugins,
-      grants: env.grants,
-      fetchFn: redirectFetch,
-    }),
-  ).rejects.toThrow("Refused unsafe archive download URL");
+  for (const unsafeTarget of [
+    "http://127.0.0.1:8080/secret.tar.gz",
+    "https://[::ffff:127.0.0.1]/secret.tar.gz",
+    "https://[fe90::1]/secret.tar.gz",
+  ]) {
+    const redirectFetch = (async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: unsafeTarget },
+      })) as unknown as typeof fetch;
+    await expect(
+      installFullPluginPackage("https://files.example.test/redirect.tar.gz", {
+        pluginsRoot: env.pluginsRoot,
+        stateDirectory: env.stateDirectory,
+        stateStore: env.ledger.plugins,
+        grants: env.grants,
+        fetchFn: redirectFetch,
+      }),
+    ).rejects.toThrow("Refused unsafe archive download URL");
+  }
 
   // Archive containing .claude-plugin/README.md + .claude-plugin/plugin.json keeps .claude-plugin prefix.
   const claudeArchive = await new Bun.Archive(
