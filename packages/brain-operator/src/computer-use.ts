@@ -150,6 +150,25 @@ function declined(answer: AssistantMessage) {
   return /\[unfinished\]/iu.test(text) || !text.replaceAll(/unfinished|[^\p{L}\p{N}]/giu, "");
 }
 
+/**
+ * An answer about a browser or a terminal often quotes an address. Keep the answer, with each
+ * address cut to the site's name: nothing in it can be followed, and a site is what she would say.
+ */
+function withoutLinks(text: string) {
+  return text
+    .replaceAll(/\[([^\]\n]*)\]\([^)\n]*\)/gu, "$1")
+    .replaceAll(
+      /\b(?:([a-z][a-z0-9+.-]*):\/\/|www\.)([^\s<>"'`)\]]*)/giu,
+      (_, scheme: string | undefined, rest: string) => {
+        const site = /^https?$/iu.test(scheme ?? "http")
+          ? /^(?:[^/?#@]*@)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)/iu.exec(rest)?.[1]
+          : undefined;
+        return (site ?? "a link") + (/[.,;:!?]+$/u.exec(rest)?.[0] ?? "");
+      },
+    )
+    .replaceAll(/\bmailto:/giu, "");
+}
+
 const CLAIM_REVEALED_FILE = "desktop_claim_revealed_file";
 const unavailable = () => new Error("Computer observation unavailable");
 
@@ -164,6 +183,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 function desktopRead(name: string) {
   return (
     name === "desktop_list_windows" ||
+    name === "desktop_look" ||
     name === "desktop_observe" ||
     name === "desktop_inspect_elements" ||
     name === "desktop_list_folder" ||
@@ -436,7 +456,7 @@ function readEvidence({ original, data }: Frame) {
     if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "elements") return;
     return digest({ ...data, observationId: undefined, next: undefined });
   }
-  if (original.name !== "desktop_list_windows" && original.name !== "desktop_observe") return;
+  if (!["desktop_list_windows", "desktop_look", "desktop_observe"].includes(original.name)) return;
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
   const shot = "observation" in data ? data.observation : undefined;
   const view = shot && typeof shot === "object" ? { ...shot, id: undefined } : undefined;
@@ -444,6 +464,8 @@ function readEvidence({ original, data }: Frame) {
   return digest({
     ...data,
     observation: view,
+    inFront: undefined,
+    behind: undefined,
     activeWindow:
       active && typeof active === "object" ? { ...active, observedAtMs: undefined } : undefined,
     repeatedRoute: undefined,
@@ -957,6 +979,7 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
         ...(plan?.notPressed !== undefined && { notPressed: presses(plan.notPressed) }),
       };
     }
+    case "look":
     case "observe":
     case "inspect_elements":
     case "list_windows":
@@ -1008,7 +1031,7 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
     Array.isArray(data.windows)
   )
     return "windows";
-  if (name === "desktop_observe" && image) return "view";
+  if ((name === "desktop_observe" || name === "desktop_look") && image) return "view";
   if (
     (name === "desktop_observe" ||
       name === "desktop_activate_window" ||
@@ -1024,7 +1047,8 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
 // Keep only the reason the host actually established. A skipped input
 // says nothing about the previous view. A new picture supersedes it.
 function windowFailure(frames: Frame[], previous?: WindowFailure): WindowFailure | undefined {
-  if (frames.some((frame) => frame.image)) return;
+  // A picture of the whole display says nothing about a window that could not be observed.
+  if (frames.some((frame) => frame.image && frame.original.name !== "desktop_look")) return;
   const attempts = frames.filter(
     ({ original, data }) =>
       (original.name === "desktop_observe" ||
@@ -2151,9 +2175,10 @@ class StepHistory {
         change +
         "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
       );
+    // Not for a whole display, which has no elements to act on.
     const readOnlyView =
       onlyReads &&
-      reads.has("view") &&
+      frames.some((frame) => frame.image && frame.original.name !== "desktop_look") &&
       ((reads.has("listing") && completeListings) ||
         this.#steps.some(
           (step) =>
@@ -2730,6 +2755,8 @@ export class ObservationRun {
   #unfinished = false;
   readonly #edits = new Set<string>();
   readonly #attempted = new Set<string>();
+  /** Host diagnostics only: the error behind a rejection, which nothing else reports. */
+  onError?: (stage: string, error: unknown) => void;
 
   constructor(
     readonly route: ReturnType<typeof fireworksRoute>,
@@ -2746,6 +2773,7 @@ export class ObservationRun {
       this.#names.some(
         (name) =>
           name !== "desktop_list_windows" &&
+          name !== "desktop_look" &&
           name !== "desktop_observe" &&
           name !== "desktop_inspect_elements",
       )
@@ -3481,8 +3509,9 @@ export class ObservationRun {
         content,
       });
       return clean;
-    } catch {
+    } catch (error) {
       const rejection = signal?.aborted || !this.current() ? "authority" : this.#stage;
+      this.onError?.(rejection, error);
       attemptRecord?.({ rejection });
       this.reportRejection(rejection);
       throw unavailable();
@@ -3647,17 +3676,19 @@ export class ObservationRun {
       // Remove the marker here, before either Live or history sees the reply.
       const observed = /^[*_]*\[observed\]/iu.test(text);
       const marked = text;
-      text = text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, "").trim();
+      text = withoutLinks(
+        text.replaceAll(/[*_]*\[(?:observed|unfinished)\][*_]*:?\s*/giu, ""),
+      ).trim();
       if (!text) {
         // A repeated decline carries no answer. Ask once for the blocker instead.
         if (mayClarify && /\[unfinished\]/iu.test(marked) && desktop.observationOnly?.())
           return "report";
         throw unavailable();
       }
-      // Only a spoken answer can survive. Suppress links, protocol dumps, opaque echoes and ids.
+      // Only a spoken answer can survive. Suppress protocol dumps, opaque echoes and ids.
       const compact = text.replaceAll(/\s/gu, "");
       if (
-        /[a-z][a-z0-9+.-]*:\/\/|www\.|mailto:|\]\s*\(|untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
+        /untrusted_data_|proposalCorrection|priorSteps|possibleFileNames|priorFileFacts|checkedFileName|requestedFolders|listedInputFilename|listedFiles|enteredSaveName|filePanelSubmitted|finish_with|notReady|finderRoot|directChildOf|lastCapturedApp|unsupportedHere|soleFileNameMatches(?:Visible|Listed)Title|firstWindowTitle|firstSelection|verifiedInputs|titleRevisits|attemptsByInput|priorActionAttempts|workingContext|recentViews|strategySignal|repeated_(?:transition|input)|returned_selection|(?:view|selection)#\d|[{[]\s*"|<\/?think\b/iu.test(
           text,
         ) ||
         hasOpaqueOrMalformedEcho(text)

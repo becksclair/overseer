@@ -1,6 +1,7 @@
 import { SPOKEN_FAREWELL_RULE } from "@overseer/personas";
 import { computerUseControlSchema, desktopSpeechSchema } from "@overseer/protocol";
 import type { DesktopAccess, DesktopOwner } from "./desktop-access.ts";
+import { note } from "./diagnostic-note.ts";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
@@ -1185,6 +1186,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
   };
 
   const publish = (event: EventEnvelope) => {
+    note("session.event", { session: event.sessionId, event });
     if (event.type === "SessionOwnerChanged")
       options.desktopAccess?.close(event.sessionId, event.connectionEpoch);
     for (const [socket, data] of clients) {

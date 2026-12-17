@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { PartnerLineReceipt } from "./desktop-partner-cues.ts";
 import {
   readStatusReplies,
+  requestAnswers,
   saysNothingToReport,
   statusAnswers,
 } from "./voice-desktop-harness-status.ts";
@@ -24,6 +25,64 @@ const said = (at: number, transcript: string, type = "session.output_transcript.
   type,
   transcript,
 });
+const request = (firstWordAtMs: number | null, label: string) =>
+  ({ ...asked(firstWordAtMs, label), type: "request" }) as PartnerLineReceipt;
+
+test("a request needs the expected words and Mac work that did not fail", () => {
+  const trace = [
+    row(11_000, "request", "start", "a"),
+    row(12_000, "delivery", "final", "a"),
+    row(51_000, "request", "start", "c"),
+    row(52_000, "cancellation", undefined, "c"),
+    row(31_000, "request", "start", "b"),
+    { ...row(40_000, "failure", "failed", "b"), operation: "invalid_output" },
+    row(40_001, "delivery", "final", "b"),
+  ];
+  const lines = [
+    request(10_000, "find-page"),
+    request(30_000, "download"),
+    asked(35_000),
+    request(50_000, "check"),
+    request(60_000, "thanks"),
+  ];
+  const judged = (words: string, says = ["OpenAI"], line = "find-page") =>
+    requestAnswers({
+      trace,
+      lines,
+      expected: [{ line, says }],
+      joinedAtMs: JOINED,
+      voiceStartMs: JOINED - 5_000,
+      voiceEvents: [
+        said(1_000, "OpenAI, I'd guess."),
+        said(13_000, words),
+        said(36_000, "I couldn't confirm the OpenAI result."),
+      ],
+    });
+
+  expect(judged("It's Open AI's channel.")).toEqual([
+    { label: "find-page", missing: null, failed: null },
+    { label: "download", missing: null, failed: "invalid_output" },
+    { label: "check", missing: null, failed: "never finished" },
+    { label: "thanks", missing: null, failed: "never started" },
+  ]);
+  expect(judged("I can't find that window.")[0]).toMatchObject({ missing: ["OpenAI"] });
+  expect(judged("Yes.", ["YouTube"], "find-behind")[4]).toEqual({
+    label: "find-behind",
+    missing: ["YouTube"],
+    failed: null,
+  });
+  expect(() =>
+    requestAnswers({
+      trace: undefined,
+      lines,
+      expected: [],
+      joinedAtMs: JOINED,
+      voiceStartMs: JOINED,
+      voiceEvents: [],
+    }),
+  ).toThrow("trace");
+});
+
 /** Voice times count from the first voice event, five seconds before the caller joined. */
 const judge = (
   voiceEvents: Parameters<typeof statusAnswers>[0]["voiceEvents"],

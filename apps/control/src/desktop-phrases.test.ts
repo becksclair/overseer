@@ -89,6 +89,7 @@ function fakeMac() {
     async listWindows() {
       return [{ ...mac.window }];
     },
+    screen: () => Promise.reject(new Error("A phrase never looks at the whole display")),
     async capture() {
       mac.captures++;
       await mac.onCapture?.();

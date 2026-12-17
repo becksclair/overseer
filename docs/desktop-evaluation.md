@@ -143,6 +143,44 @@ recording confirms nothing.
 Stop on a loop or timeout. Preserve the evidence from failed attempts. Never
 fill missing client audio from a provider recording to score playback.
 
+## Run the video scene
+
+This one covers finding windows that are behind Overseer and using two of them
+together. YouTube is open on the OpenAI channel in Brave and a terminal window is
+open in front of it. Joe turns Computer Use on, asks whose channel it is, asks
+for the terminal and for the window behind that one, then has Kate download the
+newest video with yt-dlp. He says "break" for Brave, as a real call once misheard
+it. Those questions failed in version 9.2.1, which could look only once for each.
+
+1. Install `yt-dlp` and `ffmpeg` in the guest first, for example with Homebrew,
+   which also brings the `deno` that yt-dlp needs for YouTube. A missing tool is
+   not Kate's failure.
+2. Run the [video fixture](../scripts/desktop-video-fixture.ts) in the guest:
+   `desktop-video-fixture setup --manifest <new file> --folder "$HOME/Movies"`.
+   It checks the tools, proves the video can be had from there and records which
+   one is newest. Keep to a folder that macOS does not guard. Downloads, Desktop
+   and Documents would raise a permission prompt for the terminal.
+3. Let Sky CUA Service see the whole display once, off camera. Besides the Screen
+   Recording permission, macOS asks about every month whether it may "bypass the
+   system private window picker". Only a whole-display look raises that prompt, so
+   a window capture cannot show that it was answered.
+4. Use signed Brave, signed out, with only that channel's Videos page open and
+   filling the screen. Reject optional cookies. Put one Terminal window with a
+   fresh prompt in front of it. Overseer opens in front of both.
+5. Run the harness as above with `desktop-joe.md` and this manifest as
+   `--fixture`. The manifest selects Joe's lines. There is no correction and no
+   Stop in this scene, so `interruptions` stays empty.
+6. Run `desktop-video-fixture score --manifest <manifest>` in the guest. It opens
+   the file and checks for the right video, a picture, sound and the whole length.
+
+The harness also reads the manifest's `answers`. The run fails unless Kate named
+the channel and what is behind the terminal, and unless all the Mac work behind
+Joe's requests ended in an answer. `requestAnswers` in the report has each
+verdict. Version 9.2.1 saved the video and then lost its own answer about it,
+because the answer quoted a web address. Check what she said about the terminal
+and the finished download against the recording. Stage a fresh manifest and an empty folder for every
+take. The channel changes, so compare takes by their manifests.
+
 ## Check the work
 
 - Check the off-state Finder answer, the explicit switch, the correction from
@@ -183,8 +221,10 @@ each claim to its request and readback. A reviewer cannot manufacture a missing
 native readback. Retain the original recording and the review separately.
 
 Keep recordings, trace data and fixture artifacts private and outside the
-repository. Production trace collection is off by default. The opt-in control
-trace contains timing, operation categories, hashed identifiers, usage and
+repository. The control trace described here is for synthetic runs only, and
+nothing collects it in production. It is separate from the released Mac app's
+[local diagnostics log](diagnostics-log.md), which is on by default, stays on
+that Mac and does hold call content. The opt-in control trace contains timing, operation categories, hashed identifiers, usage and
 verified outcomes. For blocked steps it can include a recognized refusal code.
 Treat a missing code as unknown. An input check alone cannot show whether
 the input arrived. The trace excludes raw prompts, tool arguments, service

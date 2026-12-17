@@ -351,6 +351,8 @@ Kate cannot type into web pages in Safari. Safari does not report whether a text
 
 With `OVERSEER_DESKTOP_PHRASES=1`, a few exact requests run without a model call while Computer Use is on: scroll up or down, optionally by a page or half a page, next tab, previous tab, back, forward, reload and again. Back, forward and reload need a known browser in front. Tabs also work in Finder and Terminal. Again repeats a scroll that came right before, in the same window. Only the case, outer punctuation, “please” and Kate's name are ignored. Kate handles any other wording, an open dialog or a request during other work as usual.
 
+The released Mac app keeps a private [local diagnostics log](docs/diagnostics-log.md) of its calls, with their transcripts and tool results, to explain failures. Nothing sends it anywhere. Set `OVERSEER_DIAGNOSTICS=0` to turn it off.
+
 **Move a file from Finder.** With Computer Use on, bring the folder that contains
 the work to the front before asking. For example, with Workshop open, say
 “Move the project brief from Inbox to Ready.” Kate can list folders, look up

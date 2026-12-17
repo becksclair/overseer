@@ -72,6 +72,7 @@ const verifiedReceipt = (revision: number) => ({
 
 let root: string;
 let copies: string;
+let displays: string;
 let service: Awaited<ReturnType<typeof startService>>;
 /** The one text field in the default window. */
 const editor = () => service.elements[1]!;
@@ -90,6 +91,8 @@ beforeEach(async () => {
   process.env.TMPDIR = root;
   copies = join(root, `sky-cua-uid-${process.geteuid?.()}`, "appshots");
   mkdirSync(copies, { recursive: true, mode: 0o700 });
+  displays = join(copies, "../captures");
+  mkdirSync(displays, { mode: 0o700 });
   service = await startService(join(root, "service.sock"));
   desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
 });
@@ -115,6 +118,8 @@ async function startService(socketPath: string) {
     ) as Json[],
     screen: screens[0] as Buffer,
     size: { width: 200, height: 100 },
+    /** The service shows its own pointer, so it answers with a second file that has it drawn on. */
+    pointer: false,
     bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
     complete: true,
     elements: [
@@ -135,6 +140,8 @@ async function startService(socketPath: string) {
     newest: "",
     capabilities: ["appshot_capture.v1"],
     capture: (_request: Json): Answer | Promise<Answer> => undefined,
+    /** Two displays side by side. Runs before the picture of one is published. */
+    beforeDisplay: undefined as (() => void | Promise<void>) | undefined,
     /** Applies an action. Returning an answer replaces the successful one. */
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
     /** The receipt of a checked press. */
@@ -167,6 +174,37 @@ async function startService(socketPath: string) {
         };
       case "list_windows":
         return { type: "list_windows", environment: {}, windows: fake.windows, diagnostics: [] };
+      case "screenshot": {
+        const index = request.display_target.display_index;
+        if (index > 1) return { type: "error", code: "InvalidRequest", message: "Private" };
+        await fake.beforeDisplay?.();
+        fake.newest = randomUUID();
+        const name = randomUUID();
+        const plain = join(displays, `${name}.webp`);
+        const path = fake.pointer ? join(displays, `${name}.agent-cursor.webp`) : plain;
+        for (const file of new Set([plain, path]))
+          writeFileSync(file, fake.screen, { mode: 0o644 });
+        return {
+          type: "screenshot",
+          snapshot: {
+            snapshot_id: fake.newest,
+            environment: {
+              displays: [
+                { index: 0, primary: true },
+                { index: 1, name: "Side", primary: false },
+              ],
+            },
+            capture: {
+              capture_scope: "display",
+              display: { index },
+              logical_rect: { x: index * 400, y: 0, width: 400, height: 200 },
+              pixel_size: fake.size,
+              inspection_image_path: path,
+              model_image_format: "webp",
+            },
+          },
+        };
+      }
       case "mac_appshot":
         return (await fake.capture(request)) ?? appshot(request);
       case "mac_action":
@@ -281,6 +319,12 @@ async function startService(socketPath: string) {
 
 const invoke = (name: string, args: object, signal?: AbortSignal, isCurrent = () => true) =>
   desktop.invoke(name, args, { ...(signal && { signal }), isCurrent });
+
+async function timed(work: () => Promise<SkyDesktopResult>) {
+  const from = performance.now();
+  const { kind } = await work();
+  return { kind, ms: performance.now() - from };
+}
 
 async function observe(args: object = {}) {
   const result = await invoke("desktop_observe", args);
@@ -5090,6 +5134,46 @@ describe("uncertain outcomes and cancellation", () => {
     expect((await observe()).id).toEndWith("-1");
   });
 
+  test("waits before it looks, and stops waiting once the owner speaks or calls it off", async () => {
+    const whole = await timed(() => invoke("desktop_observe", { wait_seconds: 1 }));
+    expect(whole.kind).toBe("observation");
+    expect(whole.ms).toBeGreaterThanOrEqual(990);
+
+    let epoch = 0;
+    const input = { ready: async () => true, dispatchable: () => true, speechEpoch: () => epoch };
+    const spoken = timed(() =>
+      desktop.invoke("desktop_observe", { wait_seconds: 30 }, { isCurrent: () => true, input }),
+    );
+    await Bun.sleep(300);
+    epoch = 1;
+    expect((await spoken).kind).toBe("observation");
+    expect((await spoken).ms).toBeGreaterThanOrEqual(290);
+    expect((await spoken).ms).toBeLessThan(2_000);
+
+    let dispatchable = true;
+    const started = timed(() =>
+      desktop.invoke(
+        "desktop_observe",
+        { wait_seconds: 30 },
+        { isCurrent: () => true, input: { ...input, dispatchable: () => dispatchable } },
+      ),
+    );
+    await Bun.sleep(20);
+    dispatchable = false;
+    expect((await started).kind).toBe("observation");
+    expect((await started).ms).toBeLessThan(2_000);
+
+    const stop = new AbortController();
+    const called = timed(() => invoke("desktop_observe", { wait_seconds: 30 }, stop.signal));
+    await Bun.sleep(20);
+    stop.abort();
+    expect((await called).kind).toBe("cancelled");
+    expect((await called).ms).toBeLessThan(2_000);
+    expect(await invoke("desktop_observe", { wait_seconds: 31 })).toMatchObject({
+      code: "InvalidArguments",
+    });
+  });
+
   test("a refused capture keeps the code and drops the message", async () => {
     service.capture = () => ({
       type: "error",
@@ -5191,5 +5275,158 @@ describe("installation", () => {
     expect(woken).toBe(1);
     expect(existsSync(socketPath)).toBe(true);
     idle.dispose();
+  });
+});
+
+const place = (window: Json, index: number, x: number) =>
+  Object.assign(window, {
+    bounds: { x, y: 20, width: 200, height: 100, space: "desktop_logical" },
+    display: { index },
+  });
+
+const neighbors = async (pid: unknown, window_id: number) => {
+  const result = await invoke("desktop_observe", { pid, window_id });
+  if (result.kind !== "observation") throw new Error(result.kind);
+  return [result.inFront, result.behind].map((part) => part?.map((window) => window.window_id));
+};
+
+describe("a look at the whole display", () => {
+  test("shows every window, front to back, and where it is in the picture", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 1, 500);
+    place(paint!, 0, 40);
+    const result = await invoke("desktop_look", {});
+    if (result.kind !== "screen") throw new Error(result.kind);
+    // Without a choice, it is the display that the front window is on.
+    expect(result.screen).toMatchObject({
+      display: 1,
+      width: 200,
+      height: 100,
+      displays: [
+        { index: 0, primary: true },
+        { index: 1, name: "Side", primary: false },
+      ],
+      windows: [
+        { app: "Notes", title: "Draft", display: 1, box: [50, 10, 100, 50] },
+        { app: "Paint", title: "Canvas", display: 0 },
+      ],
+    });
+    expect(result.screen.windows[0]!.covered_by).toEqual([]);
+    expect(result.screen.windows[1]!.box).toBeUndefined();
+    expect((await new Bun.Image(result.screen.png).metadata()).format).toBe("png");
+    expect(readdirSync(displays)).toEqual([]);
+
+    const other = await invoke("desktop_look", { display: 0 });
+    expect(other).toMatchObject({
+      screen: { display: 0, windows: [{ app: "Notes" }, { app: "Paint", box: [20, 10, 100, 50] }] },
+    });
+    expect(await invoke("desktop_look", { display: 4 })).toMatchObject({
+      kind: "refused",
+      code: "DisplayNotFound",
+    });
+  });
+
+  test("says which windows are in front of another one", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 0, 0);
+    place(paint!, 0, 150);
+    service.windows.push(
+      place({ ...paint, window_id: "9" }, 0, 250),
+      place({ ...notes, window_id: "10", hidden: true }, 1, 400),
+    );
+    const result = await invoke("desktop_look", { display: 0 });
+    if (result.kind !== "screen") throw new Error(result.kind);
+    expect(result.screen.windows.map((window) => window.covered_by)).toEqual([
+      [],
+      [7],
+      [8],
+      undefined,
+    ]);
+  });
+
+  test("tells what is in front of an observed window and behind it, nearest first", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 0, 0);
+    place(paint!, 0, 150);
+    service.windows.push(
+      place({ ...notes, window_id: "9" }, 0, 100),
+      place({ ...notes, window_id: "10", hidden: true }, 0, 100),
+      place({ ...notes, window_id: "11" }, 0, 900),
+      place({ ...notes, window_id: "12" }, 0, 160),
+    );
+    expect(await neighbors(notes!.pid, 9)).toEqual([[8, 7], [12]]);
+    expect(await neighbors(notes!.pid, 11)).toEqual([[], []]);
+  });
+
+  test("passes over this app's own window to choose the display", async () => {
+    const [own, paint] = service.windows;
+    place(own!, 0, 0).app_id = "com.heliasar.overseer";
+    place(paint!, 1, 500);
+    expect(await invoke("desktop_look", {})).toMatchObject({ screen: { display: 1 } });
+  });
+
+  test("retires the observation before it, and leaves the one after it usable", async () => {
+    const before = await observe();
+    await invoke("desktop_look", {});
+    expect(desktop.isLatest(before.id)).toBe(false);
+    expect(await click(before.id)).toMatchObject({ code: "StaleObservation" });
+    const [, after] = await Promise.all([invoke("desktop_look", {}), observe()]);
+    expect(desktop.isLatest(after.id)).toBe(true);
+    expect(await click(after.id)).toMatchObject({ kind: "action", completed: true });
+  });
+
+  test("takes the picture with the service's own pointer on it, and leaves no copy", async () => {
+    service.pointer = true;
+    expect(await invoke("desktop_look", {})).toMatchObject({ kind: "screen" });
+    expect(readdirSync(displays)).toEqual([]);
+  });
+
+  test("makes a picture smaller if it is too large to send, and the boxes with it", async () => {
+    const [width, height] = [2200, 1400];
+    const noise = Buffer.alloc(54 + width * height * 4);
+    noise.write("BM");
+    noise.writeUInt32LE(noise.length, 2);
+    noise.writeUInt32LE(54, 10);
+    noise.writeUInt32LE(40, 14);
+    noise.writeInt32LE(width, 18);
+    noise.writeInt32LE(height, 22);
+    noise.writeUInt16LE(1, 26);
+    noise.writeUInt16LE(32, 28);
+    for (let at = 54; at < noise.length; at += 65_536)
+      crypto.getRandomValues(noise.subarray(at, Math.min(at + 65_536, noise.length)));
+    service.screen = Buffer.from(await new Bun.Image(noise).webp({ quality: 90 }).bytes());
+    service.size = { width, height };
+    place(service.windows[0]!, 0, 0);
+
+    const result = await invoke("desktop_look", {});
+    if (result.kind !== "screen") throw new Error(JSON.stringify(result));
+    const { png, width: smaller, height: lower, windows } = result.screen;
+    expect(png.byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(smaller).toBeLessThan(width);
+    expect(await new Bun.Image(png).metadata()).toMatchObject({ width: smaller, height: lower });
+    // Half as wide as the display.
+    expect(Math.abs(windows[0]!.box![2] - smaller / 2)).toBeLessThanOrEqual(1);
+  });
+
+  test("removes a picture that arrives after the caller has gone", async () => {
+    const gate = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>();
+    service.beforeDisplay = () => {
+      asked.resolve();
+      return gate.promise;
+    };
+    const stop = new AbortController();
+    const result = invoke("desktop_look", {}, stop.signal);
+    await asked.promise;
+    stop.abort();
+    expect(await result).toEqual({ kind: "cancelled", dispatched: false });
+    gate.resolve();
+    await until(() => service.newest !== "" && readdirSync(displays).length === 0);
+  });
+
+  test("never reads a file outside the service's own folder", async () => {
+    displays = root;
+    expect(await invoke("desktop_look", {})).toMatchObject({ code: "ServiceUnavailable" });
+    expect(readdirSync(root).some((name) => name.endsWith(".webp"))).toBe(true);
   });
 });

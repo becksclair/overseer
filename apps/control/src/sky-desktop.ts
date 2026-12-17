@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
+import { OVERSEER_APP } from "./desktop-preview.ts";
 import {
   skyNative,
   SkyRefusal,
@@ -16,9 +17,11 @@ import {
   type SkyElement,
   type SkyNative,
   type SkyOutcome,
+  type SkyScreen,
   type SkyShot,
   type SkyWindow,
 } from "./sky-desktop-native.ts";
+import { note } from "./diagnostic-note.ts";
 import {
   elementOperations,
   parseSkyDesktopCall,
@@ -35,6 +38,24 @@ export type SkyDesktopWindow = {
   title: string;
   focused: boolean;
   hidden: boolean;
+  /** The index of the display it is on. */
+  display?: number;
+};
+/** One whole display and the windows on all of them, front to back. */
+export type SkyDesktopScreen = {
+  display: number;
+  /** Size of `png`, which is this display. */
+  width: number;
+  height: number;
+  displays: { index: number; name?: string; primary: boolean }[];
+  /** `box` is left, top, width and height in the picture of the window's own `display`. */
+  windows: (SkyDesktopWindow & {
+    box?: [number, number, number, number];
+    /** The `window_id` of each window in front that overlaps it. Empty when nothing does. */
+    covered_by?: number[];
+  })[];
+  /** Owned by the caller, who erases it after use. */
+  png: Uint8Array;
 };
 export type SkyDesktopElement = {
   id: number;
@@ -105,7 +126,14 @@ export type SkyDesktopResult =
       remaining: number;
       next?: string;
     }
-  | { kind: "observation"; observation: SkyDesktopObservation }
+  | {
+      kind: "observation";
+      observation: SkyDesktopObservation;
+      /** Shown windows that overlap the observed one, nearest first. */
+      inFront?: SkyDesktopWindow[];
+      behind?: SkyDesktopWindow[];
+    }
+  | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
       kind: "action";
       action: SkyDesktopCall["name"];
@@ -232,6 +260,8 @@ type Judged = Pick<
   | "note"
 >;
 
+/** How often a wait checks whether the owner spoke or the work was called off. */
+const WAIT_STEP_MS = 100;
 /** A window left alone this long is observed again before input. */
 const OBSERVATION_LIFETIME_MS = 120_000;
 /** A second look for apps that had not drawn yet. */
@@ -246,9 +276,11 @@ const MAX_SEQUENCE_ELEMENTS = 96;
 
 const reasons: Record<string, string> = {
   InvalidArguments: "These arguments do not fit the tool.",
-  StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
+  StaleObservation:
+    "Something was looked at or changed after this observation. Observe the window you want to act on again, by its pid and window_id, then act on it before you look anywhere else.",
   SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
   AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
+  DisplayNotFound: "There is no such display. Choose an index from displays, or omit it.",
   WindowNotFound:
     "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
@@ -415,13 +447,75 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
     previous: Promise<void>,
   ) {
+    if (args.wait_seconds) {
+      await previous;
+      await pause(args.wait_seconds * 1_000, live);
+      if (!isLive(live)) return cancelled(false);
+    }
     const windows = await list(live);
     await previous;
     if (!isLive(live)) return cancelled(false);
     const found = choose(windows, args, selected);
     if ("code" in found) return refused(found.code, attached(found.windows));
     const { observed, png } = await see(found.window, live);
-    return { kind: "observation" as const, observation: view(observed, png, args.find) };
+    return {
+      kind: "observation" as const,
+      observation: view(observed, png, args.find),
+      ...around(windows, found.window),
+    };
+  }
+
+  /** A picture of everything, which no input can be aimed at. */
+  async function look(
+    { display }: SkyDesktopArguments<"desktop_look">,
+    live: Live,
+    previous: Promise<void>,
+  ): Promise<SkyDesktopResult> {
+    const windows = await list(live);
+    await previous;
+    if (!isLive(live)) return cancelled(false);
+    const front = windows.find((window) => !window.hidden && window.appId !== OVERSEER_APP);
+    const index = display ?? front?.display ?? 0;
+    // The service keeps only its newest capture, so an earlier observation can take no more input.
+    keep(undefined);
+    const screen = await native.screen(index, live).catch((error: unknown) => {
+      if (error instanceof SkyRefusal && error.code === "InvalidRequest" && isLive(live))
+        return undefined;
+      throw error;
+    });
+    if (!screen) return refused("DisplayNotFound");
+    if (!isLive(live)) {
+      screen.png.fill(0);
+      return cancelled(false);
+    }
+    const { png, width, height, displays } = screen;
+    return {
+      kind: "screen",
+      omitted: Math.max(0, windows.length - MAX_WINDOWS),
+      screen: {
+        display: index,
+        width,
+        height,
+        displays: displays.map(({ index: at, name, primary }) => ({
+          index: at,
+          name: name ? clip(name) : undefined,
+          primary,
+        })),
+        windows: windows.slice(0, MAX_WINDOWS).map((window, at) =>
+          Object.assign(describe(window), {
+            ...(window.display === index &&
+              window.bounds && {
+                box: boxIn(window.bounds, screen),
+                covered_by: windows
+                  .slice(0, at)
+                  .filter((above) => !above.hidden && overlap(above.bounds, window.bounds))
+                  .map(({ windowId }) => windowId),
+              }),
+          }),
+        ),
+        png,
+      },
+    };
   }
 
   /** Reads on in the capture already held, so it asks nothing of the service and spends nothing. */
@@ -917,6 +1011,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         case "desktop_inspect_elements":
           await previous;
           return await inspect(call.args, live);
+        case "desktop_look":
+          return await look(call.args, live, previous);
         case "desktop_observe":
           return await observe(call.args, live, previous);
         case "desktop_activate_window":
@@ -930,6 +1026,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     } catch (error) {
       // Every request after input handles its own failure, so nothing was delivered here.
       if (!isLive(live)) return cancelled(false);
+      note("service.failed", { name: call.name, error });
       return refused(error instanceof SkyRefusal ? error.code : "ServiceUnavailable");
     }
   }
@@ -946,6 +1043,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       };
       const discovery =
         call.name === "desktop_list_windows" ||
+        call.name === "desktop_look" ||
         call.name === "desktop_observe" ||
         call.name === "desktop_inspect_elements";
       const previous = captured;
@@ -955,7 +1053,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       const done = result.then(() => {});
       if (discovery) {
         idle = Promise.all([idle, done]).then(() => {});
-        if (call.name === "desktop_observe" || call.name === "desktop_inspect_elements")
+        if (call.name !== "desktop_list_windows")
           captured = Promise.all([previous, done]).then(() => {});
       } else {
         written = captured = idle = done;
@@ -1033,6 +1131,20 @@ function matching(windows: SkyWindow[], app: string | undefined) {
   return windows.filter((window) =>
     `${window.app}\n${window.appId}`.toLowerCase().includes(wanted),
   );
+}
+
+/** Waits for something on the screen to go on, unless the owner speaks or the work is over. */
+async function pause(ms: number, live: Live) {
+  const speechEpoch = live.input?.speechEpoch();
+  const until = performance.now() + ms;
+  // Speech holds input from its first sound. The epoch moves only once it has been judged.
+  const heard = () =>
+    live.input && (!live.input.dispatchable() || live.input.speechEpoch() !== speechEpoch);
+  while (isLive(live) && !heard()) {
+    const left = until - performance.now();
+    if (left <= 0) return;
+    await Bun.sleep(Math.min(left, WAIT_STEP_MS));
+  }
 }
 
 function choose(
@@ -2175,7 +2287,24 @@ function clip(text: string) {
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS)}…` : text;
 }
 
-function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWindow) {
+function overlap(a: SkyWindow["bounds"], b: SkyWindow["bounds"]) {
+  if (!a || !b) return false;
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+/** Where a window is in the picture of its display, rounded to whole pixels. */
+function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen) {
+  const across = width / bounds.width;
+  const down = height / bounds.height;
+  return [
+    (window.x - bounds.x) * across,
+    (window.y - bounds.y) * down,
+    window.width * across,
+    window.height * down,
+  ].map(Math.round) as [number, number, number, number];
+}
+
+function describe({ pid, windowId, appId, app, title, focused, hidden, display }: SkyWindow) {
   return {
     pid,
     window_id: windowId,
@@ -2184,6 +2313,7 @@ function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWind
     title: clip(title),
     focused,
     hidden,
+    display,
   };
 }
 
@@ -2193,6 +2323,24 @@ function attached(windows: SkyWindow[]) {
   return {
     windows: windows.slice(0, MAX_WINDOWS).map(describe),
     ...(windowsOmitted && { windowsOmitted }),
+  };
+}
+
+/**
+ * What is in front of a window and behind it. The model keeps only its newest results, so a look
+ * at one window would otherwise cost it the order of all of them.
+ */
+function around(windows: SkyWindow[], target: SkyWindow) {
+  if (!target.bounds) return;
+  const at = windows.indexOf(target);
+  const touching = (part: SkyWindow[]) =>
+    part
+      .filter((window) => !window.hidden && overlap(window.bounds, target.bounds))
+      .slice(0, MAX_WINDOWS)
+      .map(describe);
+  return {
+    inFront: touching(windows.slice(0, at).toReversed()),
+    behind: touching(windows.slice(at + 1)),
   };
 }
 

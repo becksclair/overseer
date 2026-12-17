@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   captureSkyCuaCopy,
+  captureSkyCuaDisplay,
   checkSkyCuaService,
   exchange,
   removeSkyCuaServiceCopy,
 } from "./sky-cua-client.ts";
+import { note } from "./diagnostic-note.ts";
 
 /**
  * The sky-cua macOS service contract that desktop input needs, checked against 0.12.11 and 0.12.14:
@@ -44,6 +46,18 @@ export type SkyWindow = {
   title: string;
   focused: boolean;
   hidden: boolean;
+  /** Where it is across all displays, in points. Missing when the service does not say. */
+  bounds?: { x: number; y: number; width: number; height: number };
+  /** The display that shows most of it. */
+  display?: number;
+};
+/** One whole display. It is no target for input: only a window observation is. */
+export type SkyScreen = {
+  png: Uint8Array;
+  width: number;
+  height: number;
+  bounds: NonNullable<SkyWindow["bounds"]>;
+  displays: { index: number; name?: string | null; primary: boolean }[];
 };
 export type SkyElement = z.infer<typeof elementSchema>;
 export type SkyShot = {
@@ -242,6 +256,10 @@ const windowsSchema = z.object({
       title: z.string().nullish(),
       focused: z.boolean(),
       hidden: z.boolean(),
+      bounds: z
+        .object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() })
+        .nullish(),
+      display: z.object({ index: z.int().min(0) }).nullish(),
     }),
   ),
   diagnostics,
@@ -301,6 +319,7 @@ function shotSchema(requestId: string, sessionId: string, target: SkyWindow) {
 
 function refusal(response: unknown) {
   const code = errorSchema.safeParse(response).data?.code;
+  if (code !== undefined) note("service.refused", { code, reason: messageOf(response) });
   return code === undefined ? undefined : /^\w{1,64}$/.test(code) ? code : "Internal";
 }
 
@@ -380,8 +399,17 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         title: window.title ?? "",
         focused: window.focused,
         hidden: window.hidden,
+        bounds: window.bounds ?? undefined,
+        display: window.display?.index,
       };
     });
+  }
+
+  /** Becomes the service's newest snapshot, so it retires any window observation before it. */
+  async function screen(index: number, { signal, isCurrent }: Live): Promise<SkyScreen> {
+    const taken = await captureSkyCuaDisplay(socketPath, index, signal, isCurrent);
+    if (!("png" in taken)) throw new SkyRefusal(taken.refused);
+    return taken;
   }
 
   /** Becomes the service's newest snapshot. Pixels and labels come from one exact window. */
@@ -460,7 +488,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         stop,
         () => (sent = checkInput(stop, live)),
       );
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
     }
     const code = refusal(response);
@@ -540,7 +569,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
         undefined,
         withdraw.signal,
       );
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return { verified: 0, uncertain: sent ? all : [], code: "NoAnswer" };
     } finally {
       clearInterval(watch);
@@ -612,7 +642,8 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
     let response: unknown;
     try {
       response = await Promise.race([cleaned, stopped.promise]);
-    } catch {
+    } catch (error) {
+      note("service.failed", { sent, error });
       return sent ? { kind: "unknown", code: "NoAnswer" } : { kind: "not_sent" };
     } finally {
       stop.removeEventListener("abort", onStop);
@@ -639,6 +670,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 
   return {
     listWindows,
+    screen,
     capture,
     input,
     sequence,
@@ -674,6 +706,7 @@ export function skyNative(socketPath: string, wake: (signal: AbortSignal) => Pro
 function settled(outcome: z.infer<typeof outcomeSchema>): SkyOutcome {
   if (outcome.success)
     return { kind: "confirmed", codes: outcome.diagnostics.map(({ code }) => code) };
+  note("service.refused", { code: outcome.code, reason: outcome.message });
   return failed(outcome.code, false, outcome.message);
 }
 

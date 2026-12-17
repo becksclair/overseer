@@ -419,5 +419,6 @@ export const idleAbortEventId = (commandId: string) => `${commandId}:no-active-r
 export {
   computerObservation,
   consumeComputerObservation,
+  describeComputerObservation,
   desktopObservation,
 } from "./computer-observation.ts";

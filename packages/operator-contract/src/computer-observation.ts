@@ -48,6 +48,15 @@ function mint(input: Observation | DesktopObservation, lifetimeMs: number) {
   return token;
 }
 
+/**
+ * Host only, for the local diagnostics log. Reads the text of a result without its image and without
+ * claiming it, so the operator still receives it. Undefined for ordinary values.
+ */
+export function describeComputerObservation(value: unknown): { data?: unknown } | undefined {
+  const lease = value && typeof value === "object" ? observations.get(value) : undefined;
+  return lease && ("data" in lease ? { data: lease.data } : {});
+}
+
 /** Claim synchronously, once. Ordinary data never enters the callback. */
 export function consumeComputerObservation<T>(
   value: unknown,

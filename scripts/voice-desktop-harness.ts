@@ -53,7 +53,7 @@
  *     scripts/voice-desktop-harness.ts --outfile dist/voice-desktop-harness
  */
 import { FIREWORKS_BRAIN_MODEL } from "../packages/operator-contract/src/index.ts";
-import { copyFileSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -132,7 +132,9 @@ import {
 } from "./voice-desktop-harness-stop.ts";
 import {
   readStatusReplies,
+  requestAnswers,
   statusAnswers,
+  type RequestAnswer,
   type StatusAnswer,
 } from "./voice-desktop-harness-status.ts";
 import {
@@ -458,9 +460,10 @@ async function main() {
 
   const fixture = parseFixture(await readFile(selected.fixture, "utf8"));
   const brief = fillScene(await readFile(selected.scene, "utf8"), fixture.scene);
-  const partner = partnerCues(fixture.scene);
+  const partner = partnerCues(fixture.scene, fixture.play);
   const outcomes = outcomeChecks(fixture);
-  const stopFileUntouched = stopFileWatch(fixture);
+  /** The video scene has nothing to correct or stop. */
+  const stopFileUntouched = fixture.play === "desk" ? stopFileWatch(fixture) : undefined;
   const firstSeen = new Map<string, number>();
   const keys = await readKeys(selected.keys);
   // A new folder, so nothing from another run is mistaken for this one's evidence.
@@ -512,6 +515,7 @@ async function main() {
   const daemonClosedAt: number[] = [];
   let cuts: ReturnType<typeof interruptions> | undefined;
   let statuses: StatusAnswer[] | undefined;
+  let answers: RequestAnswer[] | undefined;
   let partnerJoinedAt: number | undefined;
   let decisions = 0;
   let failure: unknown;
@@ -531,6 +535,10 @@ async function main() {
     await app.exited;
   };
   const keepTrace = () => {
+    // The log the released app keeps, so a call here can be read the way one of the owner's is.
+    const diagnostics = join(daemonDirectory, "diagnostics");
+    if (existsSync(diagnostics))
+      cpSync(diagnostics, join(selected.evidence, "diagnostics"), { recursive: true });
     report.desktopTrace = trace !== undefined && existsSync(trace);
     if (report.desktopTrace) copyFileSync(trace!, join(selected.evidence, "desktop-trace.jsonl"));
     // What she was told about the work, beside the trace, which never holds any words.
@@ -558,7 +566,9 @@ async function main() {
     if (finished && selected.live && failure === undefined && missed.length)
       failure = new Error(`Not done on disk: ${missed.map(({ name }) => name).join(", ")}`);
     const caller = partner.receipts();
-    const missedCuts = (["correction", "stop"] as const).filter((name) => !cuts?.[name].passed);
+    const missedCuts = (["correction", "stop"] as const).filter(
+      (name) => stopFileUntouched && !cuts?.[name].passed,
+    );
     if (finished && selected.live && failure === undefined && missedCuts.length)
       failure = new Error(
         `Not shown to cut off pending Mac work: ${missedCuts
@@ -570,12 +580,31 @@ async function main() {
       failure = new Error(
         `She said there was nothing to report during Mac work: ${nothingToSay.map(({ label }) => label).join(", ")}`,
       );
+    const unanswered = answers?.filter(({ missing, failed }) => missing || failed);
+    if (
+      finished &&
+      selected.live &&
+      failure === undefined &&
+      fixture.answers.length &&
+      (!unanswered || unanswered.length)
+    )
+      failure = new Error(
+        `Not answered: ${
+          unanswered
+            ?.map(
+              ({ label, missing, failed }) =>
+                `${label} (${failed ?? `never said ${missing!.join(" or ")}`})`,
+            )
+            .join(", ") ?? "not judged"
+        }`,
+      );
     Object.assign(report, {
       markers,
       voiceStartMs: events[0]?.at ?? null,
       partnerCues: caller,
       interruptions: cuts ?? null,
       statusAnswers: statuses ?? null,
+      requestAnswers: answers ?? null,
       interruptedInputByTranscript: interruptedBoth(caller.lines),
       mediaTiming: mediaTiming(events),
       voiceEvents: utterances(events),
@@ -761,7 +790,7 @@ async function main() {
             cues.hear(event.transcript ?? "");
         }
         events.push(...now.events);
-        stopFileUntouched();
+        stopFileUntouched?.();
         for (const { name, check } of outcomes)
           if (!firstSeen.has(name) && check()) {
             firstSeen.set(name, Date.now());
@@ -825,7 +854,7 @@ async function main() {
               ),
               readPartnerWork(trace, startedAt),
             );
-            if (cues.said(cue)) return;
+            if (cues.said(cue, partner.given(cue))) return;
             if (events.some((event) => event.type === "overseer.farewell.ended"))
               throw new Error(`She ended the call before the partner said "${cue}"`);
             if (activity === "Ready") throw new Error("The call dropped");
@@ -1086,6 +1115,7 @@ async function main() {
   if (partnerJoinedAt !== undefined) {
     const joinedAtMs = partnerJoinedAt;
     await collect("interruptions", () => {
+      if (!stopFileUntouched) return;
       const { lines } = partner.receipts();
       cuts = interruptions({
         trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
@@ -1105,6 +1135,17 @@ async function main() {
         voiceEvents: utterances(events),
       });
     });
+    if (fixture.answers.length)
+      await collect("request-answers", () => {
+        answers = requestAnswers({
+          trace: readTrace(join(selected.evidence, "desktop-trace.jsonl")),
+          lines: partner.receipts().lines,
+          expected: fixture.answers,
+          joinedAtMs,
+          voiceStartMs: events[0]?.at ?? joinedAtMs,
+          voiceEvents: utterances(events),
+        });
+      });
   }
 
   if (sky) {

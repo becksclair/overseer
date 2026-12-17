@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import type { DesktopRouteReason } from "@overseer/provider-openai";
+import { note } from "./diagnostic-note.ts";
 import type { SkyCause } from "./sky-desktop-native.ts";
 
 const kinds = [
@@ -69,7 +70,7 @@ const routes = new Set<string>(
 const edges = new Set(["start", "end"]);
 const holds = new Set(["start", "resume", "replace", "cancel"]);
 const operations = new Set(
-  `observe inspect_elements capture screenshot list_windows focus_window read click double_click right_click drag
+  `observe look inspect_elements capture screenshot list_windows focus_window read click double_click right_click drag
    move scroll type key keypress wait verify stop retarget replan retry cancel report activate_window
    capture_desktop capture_screen desktop_action desktop_keyboard desktop_pointer desktop_scroll
    desktop_semantic desktop_set_value desktop_toggle pointer keyboard semantic set_value toggle
@@ -103,7 +104,7 @@ const rejections = new Set<string>(
 // Closed diagnostic vocabulary. The service reason, paths, target and any
 // additional detail must never enter a trace, including on offline replay.
 const refusals = new Set(
-  `InvalidArguments StaleObservation SnapshotStale AmbiguousApp WindowNotFound
+  `InvalidArguments StaleObservation SnapshotStale AmbiguousApp WindowNotFound DisplayNotFound
    UnknownCursor UnknownElement ElementNotVisible PointOutsideImage ActionRequiresPhysicalInput
    ButtonAlreadyPressed ButtonDeliveryUncertain
    ActionUnsupportedForEnvironment PermissionRequired MacosAppLaunchDisabled DesktopBusy
@@ -201,6 +202,10 @@ export function projectDesktopEvent(event: DesktopEvent, replay = false): Deskto
 
 /** Synthetic runs only. A missing, full or unusable trace must never affect the call. */
 export function desktopTelemetry(event: DesktopEvent): void {
+  const { kind, id: task, stepId: step, ...detail } = event;
+  // The gateway gives the local log its routes itself, with the turn they belong to.
+  if (kind !== "route")
+    note(`desktop.${kind}`, { ...(task && { task }), ...(step && { step }), ...detail });
   const safe = projectDesktopEvent(event);
   if (safe) appendEvidence(safe);
 }

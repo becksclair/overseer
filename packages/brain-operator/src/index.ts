@@ -50,6 +50,7 @@ import {
 } from "@overseer/operator-contract";
 import { abortable, ObservationRun, COMPUTER_SOURCE, OBSERVE } from "./computer-use.ts";
 import { FileCredentialStore } from "./credential-store.ts";
+import { BrainTap, type BrainDiagnostic } from "./diagnostics.ts";
 import { completionsAmbientSettings, PrivateApiKeyFile } from "./chat-completions.ts";
 import {
   FOREGROUND_MODEL,
@@ -66,6 +67,7 @@ export {
   isForegroundModel,
   isForegroundSelection,
 } from "./fireworks.ts";
+export type { BrainDiagnostic } from "./diagnostics.ts";
 export { FIREWORKS_BRAIN_MODEL } from "@overseer/operator-contract";
 import { requestedModel } from "./requested-model.ts";
 import { RoutineBudget } from "./routine-budget.ts";
@@ -144,6 +146,8 @@ export type BrainOperatorOptions = {
    * session's. Without it, routine runs cannot be created.
    */
   routineTranscripts?: BrainTranscripts;
+  /** Receives every step of every run for a private, local log. It must not throw or wait. */
+  onDiagnostic?: (event: BrainDiagnostic) => void;
 };
 
 /** A routine run's thread: no session thread has this shape, since those end in `/<generation>`. */
@@ -383,11 +387,14 @@ export class BrainOperatorManager implements OperatorManagerContract {
     }
     // A loopback override must not be redirected elsewhere with the prompt and token.
     const pinned = this.#options.baseUrl ? noRedirectFetch : undefined;
+    const { onDiagnostic } = this.#options;
+    const tap = onDiagnostic && new BrainTap(threadId, onDiagnostic);
+    const models = fireworks?.models ?? this.#models;
     // From here to the insert nothing awaits, so concurrent opens share one operator.
     const operator = new BrainOperator(
       { projectId: this.projectId, threadId, model },
       {
-        models: fireworks?.models ?? this.#models,
+        models: tap?.models(models) ?? models,
         model: piModel,
         thinkingLevel: thinkingLevel(model),
         systemPrompt,
@@ -399,9 +406,10 @@ export class BrainOperatorManager implements OperatorManagerContract {
         ...(fireworks && {
           streamOptions: fireworks.streamOptions,
           efforts: fireworks.efforts,
-          computerRoute: fireworks,
+          computerRoute: tap?.route(fireworks) ?? fireworks,
         }),
         transcripts,
+        ...(tap && { tap }),
         onClose: (closed) => {
           if (this.#operators.get(closed.target.threadId) === closed) {
             this.#operators.delete(closed.target.threadId);
@@ -809,6 +817,7 @@ type OperatorDeps = {
   /** Request options fixed by the route, applied over the agent's own. */
   streamOptions?: Record<string, unknown>;
   transcripts: BrainTranscripts | undefined;
+  tap?: BrainTap;
   onClose: (operator: BrainOperator) => void;
 };
 
@@ -971,6 +980,7 @@ class BrainOperator implements OperatorContract {
     }
     const cached = this.#results.get(action.commandId);
     if (cached) return cached;
+    this.#deps.tap?.action(action, context);
     let result: Promise<OperatorResult>;
     if (action.kind === "abort") {
       // Abort skips the line: a prompt waiting on its credential check must not delay it.
@@ -989,6 +999,7 @@ class BrainOperator implements OperatorContract {
       (r) => r.kind === "rejected" && r.unavailable && this.#results.delete(action.commandId),
       () => this.#results.delete(action.commandId),
     );
+    this.#deps.tap?.answered(action.commandId, result);
     return result;
   }
 
@@ -1270,9 +1281,19 @@ class BrainOperator implements OperatorContract {
     this.#hasReply = false;
     this.#steered = [];
     this.#terminal = undefined;
+    const { tap } = this.#deps;
+    const [commandId, ...joined] = this.#commandIds({ messages });
+    tap?.begin(commandId, {
+      joined,
+      tools: tools?.definitions.map(({ name }) => name) ?? [],
+      desktop: !!this.#observation?.binding.desktop,
+      effort: this.#agent.state.thinkingLevel,
+    });
+    if (this.#observation) tap?.observation(this.#observation);
     void this.#agent.prompt(messages).then(
       () => this.#finish(),
-      () => {
+      (error: unknown) => {
+        tap?.note("brain.run_error", { error });
         // Provider and transport errors can echo the request, so none of their text is reported.
         this.#terminal = { kind: "failed", ...this.#ids(), message: "The brain run failed" };
         return this.#finish();
@@ -1283,6 +1304,11 @@ class BrainOperator implements OperatorContract {
   /** Pi is idle: report the run, then start whatever arrived too late for it. */
   async #finish() {
     this.#piRun = false;
+    this.#deps.tap?.note("brain.run_end", {
+      outcome: this.#terminal?.kind,
+      ...(this.#terminal?.kind === "failed" && { message: this.#terminal.message }),
+      ...(this.#storageLost && { storageLost: true }),
+    });
     // A dispatch's tools and effort end with its run.
     this.#agent.state.tools = [];
     if (this.#desktopStart !== undefined && this.#terminal?.kind !== "completed")

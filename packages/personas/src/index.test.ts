@@ -169,6 +169,7 @@ describe("persona packages", () => {
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("only for the missing detail");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("verified progress");
     expect(OPENAI_LIVE_DESKTOP_RULES).toContain("one read");
+    expect(OPENAI_LIVE_DESKTOP_RULES).toContain("Never say you can't see her screen");
     expect(OPENAI_LIVE_CALL_RULES).not.toContain("Computer Use");
   });
 

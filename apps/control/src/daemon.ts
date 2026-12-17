@@ -16,6 +16,7 @@ import {
   createWatchTriage,
   OpenAiLiveGateway,
 } from "@overseer/provider-openai";
+import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
@@ -41,6 +42,9 @@ import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
 import { desktopStatusEvidence, desktopTelemetry } from "./desktop-telemetry.ts";
+import { note } from "./diagnostic-note.ts";
+import { noteBrain, notedJudgeFetch, noteLive } from "./diagnostic-sources.ts";
+import { openDiagnostics } from "./diagnostics.ts";
 import { macWindowObservation } from "./mac-window-observation.ts";
 import { sweepSkyCuaObservations } from "./sky-cua-client.ts";
 import { codingWorkerTarget, createCodingWorkerLane, releaseCodingWorkers } from "./worker-lane.ts";
@@ -332,6 +336,13 @@ async function startDaemon(
     );
   await mkdir(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   const ledger = new Ledger(ledgerPath);
+  const localDesktop = macAppOwned && desktopInstance && listener.hostname === "127.0.0.1";
+  const diagnostics = openDiagnostics({
+    ledgerPath,
+    environment: process.env,
+    macApp: !!localDesktop,
+    version: projectPackage.version,
+  });
   const hindsight = configureHindsight(
     ledger.database,
     memoryProfile === "production" ? installedMemory : process.env,
@@ -370,6 +381,7 @@ async function startDaemon(
     (sessionId) => ledger.personaSnapshot(sessionId),
     brainRule,
     daemonLearning.offersProcedures,
+    diagnostics && noteBrain,
   );
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
@@ -441,6 +453,7 @@ async function startDaemon(
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
   const decisions = {
     apiKey: openAiApiKey,
+    ...(diagnostics && { fetch: notedJudgeFetch() }),
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
   };
   const judgeToolIntent =
@@ -463,7 +476,7 @@ async function startDaemon(
             process.env.OVERSEER_BRAIN_CREDENTIALS ? [process.env.OVERSEER_BRAIN_CREDENTIALS] : [],
           ),
         ),
-        note: (sessionId, note) => openAiRealtime.noteCamera(sessionId, note),
+        note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
         log: (message) => console.log(message),
       })
     : undefined;
@@ -522,14 +535,18 @@ async function startDaemon(
       ? { workingNudges: process.env.OVERSEER_WORKING_NUDGES }
       : {}),
     onProviderClosed: () => console.log("Live session closed by provider"),
-    onUsage: ({ seconds, activeSeconds, pausedSeconds, contextRatio }) =>
+    onUsage({ voiceSessionId: session, seconds, activeSeconds, pausedSeconds, contextRatio }) {
+      note("call.usage", { session, seconds, activeSeconds, pausedSeconds, contextRatio });
       console.log(
         `Live usage: ${seconds ?? "?"} billable s (active ${activeSeconds ?? "?"}, standby ${pausedSeconds ?? "?"}), context ${contextRatio === undefined ? "unknown" : `${(contextRatio * 100).toFixed(1)}%`}`,
-      ),
-    onContextCompacted: ({ before, after }) =>
+      );
+    },
+    onContextCompacted({ voiceSessionId: session, before, after }) {
+      note("call.compacted", { session, before, after });
       console.log(
         `Live context compacted: ${(before * 100).toFixed(1)}% -> ${(after * 100).toFixed(1)}%; work and recent results restated`,
-      ),
+      );
+    },
     onStandby(change) {
       try {
         voice?.recordVoiceStandby(change);
@@ -555,7 +572,11 @@ async function startDaemon(
           console.error("Call recording could not be saved", errorMessage(error)),
         );
     },
-    onError: (error) => console.error("OpenAI Live call operation failed", errorMessage(error)),
+    onError(error) {
+      note("error", { source: "live", error });
+      console.error("OpenAI Live call operation failed", errorMessage(error));
+    },
+    ...(diagnostics && { onDiagnostic: noteLive }),
   });
   // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
   const gemini = geminiEnabled(process.env);
@@ -588,9 +609,11 @@ async function startDaemon(
   const visionLane = createVisionLane({
     apiKey: openAiApiKey,
     model: process.env.OVERSEER_VISION_MODEL,
-    onError: (error) => console.error("Vision lane request failed", errorMessage(error)),
+    onError(error) {
+      note("error", { source: "vision", error });
+      console.error("Vision lane request failed", errorMessage(error));
+    },
   });
-  const localDesktop = macAppOwned && desktopInstance && hostname === "127.0.0.1";
   if (localDesktop)
     void sweepSkyCuaObservations().catch(() => {
       console.error("Could not clean up expired window observations");
@@ -743,6 +766,7 @@ async function startDaemon(
           await closeQuietPrepRoutes();
         } finally {
           ledger.close();
+          await diagnostics?.close();
         }
       }
     }

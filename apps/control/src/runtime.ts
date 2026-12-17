@@ -17,6 +17,8 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
+import { note } from "./diagnostic-note.ts";
+import { withToolDiagnostics } from "./diagnostic-tools.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
 import { AcknowledgementFailed, isOfferBackchannel } from "@overseer/provider-openai";
@@ -685,6 +687,12 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+/** A few words, such as "Yes, do that", mean nothing without the question that they answer. */
+function spokenInstruction({ question, desktopOffer }: VisualQuestion) {
+  if (!desktopOffer || question.length > 60) return question;
+  return `${question}\n(You had just asked: ${JSON.stringify(desktopOffer)})`;
+}
+
 function isVisualTask(task: TaskDispatch) {
   return task.requiredLookup === "window" || task.requiredLookup === "desktop";
 }
@@ -2102,7 +2110,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         !claimed.cancelledBy &&
         service.ownsDesktopBrain(scope, true) &&
         (isCurrent?.() ?? true);
-      const binding = current() && desktop.bind(Promise.resolve(true), current);
+      const binding = withToolDiagnostics(
+        current() && desktop.bind(Promise.resolve(true), current),
+        claimed,
+      );
       if ((binding && (await local(claimed, binding))) || !isActive(claimed)) return;
     }
     if (!result) {
@@ -2201,12 +2212,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               result =
                 tools || effort
                   ? await operator.dispatch(action, {
-                      ...(tools ? { tools } : {}),
+                      ...(tools ? { tools: withToolDiagnostics(tools, claimed) } : {}),
                       ...(effort ? { effort } : {}),
                     })
                   : await operator.dispatch(action);
             }
-          } catch {
+          } catch (error) {
+            note("dispatch.failed", { task: claimed.commandId, error });
             result = {
               kind: "indeterminate",
               commandId: claimed.commandId,
@@ -3303,7 +3315,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     desktopTelemetry({ kind: "request", id, status: "start" });
     let prepared = preparedDesktop?.turnId === turnId ? preparedDesktop : undefined;
     preparedDesktop = undefined;
-    if (readOnly || !prepared?.ahead.claim()) {
+    if (!prepared?.ahead.claim()) {
       prepared?.ahead.stop();
       prepared = undefined;
     }
@@ -3340,7 +3352,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const openFiles = async () => options.desktop?.files?.(run);
       // The folder that was in front when she finished speaking. Only a new goal may take it, and
       // if none was found the request looks for itself.
-      if (run.fileScope && run.fileScope.reopen === undefined) {
+      if (!readOnly && run.fileScope && run.fileScope.reopen === undefined) {
         const folder = await prepared?.folder;
         if (folder && (await run.ready())) run.fileScope.reopen = folder;
       }
@@ -3375,7 +3387,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: "exclude",
         createdAt: new Date().toISOString(),
-        payload: { instruction: q.question, includeTranscriptTail: true },
+        payload: { instruction: spokenInstruction(q), includeTranscriptTail: true },
       };
       ledger.commitCommand(command, decide, service.publish, undefined, undefined, {
         desktop: true,

@@ -7,7 +7,8 @@ type Read = { name: string; arguments: Record<string, unknown> };
 /** What nearly every Mac request looks up first. The front window is named, never looked up again,
  * so the window that was checked here is the only one that can be seen. */
 export function openingReads(front: DesktopPreviewWindow | undefined, folder: boolean): Read[] {
-  const reads: Read[] = [{ name: "desktop_list_windows", arguments: {} }];
+  // The whole display comes first: the Mac accepts input only for what was captured last.
+  const reads: Read[] = [{ name: "desktop_look", arguments: {} }];
   const excluded =
     !front ||
     front.appId === OVERSEER_APP ||
@@ -27,6 +28,7 @@ const key = (name: string, args: unknown) => JSON.stringify([name, args]);
 
 function erase(result: SkyDesktopResult) {
   if ("observation" in result) result.observation?.png.fill(0);
+  if (result.kind === "screen") result.screen.png.fill(0);
 }
 
 /** Window reads made before the request that may want them. Only memory ever holds them. */

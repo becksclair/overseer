@@ -25,13 +25,27 @@ export const isOwn = ({ uid }: Owned) => uid === process.geteuid?.();
 export const isPrivate = (entry: Owned) => isOwn(entry) && (entry.mode & 0o077) === 0;
 export const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
-/** The service's private folder, refused when it is a link or anyone else can change it. */
-export async function copyFolder() {
+async function serviceFolder() {
   const root = join(tmpdir(), `sky-cua-uid-${process.geteuid?.()}`);
   const parent = await lstat(root);
   if (!parent.isDirectory() || !isOwn(parent) || (parent.mode & 0o022) !== 0)
     throw new Error("The window capture folder is not private.");
+  return { root, parent };
+}
 
+/** Where the service puts pictures of a whole display. Nobody else may reach into it. */
+export async function displayFolder() {
+  const { root, parent } = await serviceFolder();
+  const folder = join(root, "captures");
+  const entry = await lstat(folder);
+  if (!entry.isDirectory() || !isOwn(entry) || (!isPrivate(parent) && !isPrivate(entry)))
+    throw new Error("The display capture folder is not private.");
+  return folder;
+}
+
+/** The service's private folder, refused when it is a link or anyone else can change it. */
+export async function copyFolder() {
+  const { root } = await serviceFolder();
   const folder = join(root, "appshots");
   const entry = await lstat(folder);
   if (!entry.isDirectory() || !isPrivate(entry))
