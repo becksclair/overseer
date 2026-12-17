@@ -65,16 +65,18 @@ public final class CameraPoseMath {
         int rotation = normalizeDisplayRotation(displayRotationDeg);
 
         // Displayed screen UP and RIGHT axes in device coordinates.
+        // Android Surface.ROTATION_90 is a 90° CCW physical rotation (top of phone on the left,
+        // so physical +X_dev points to screen UP and physical -Y_dev points to screen RIGHT).
         double upX;
         double upY;
         double rightX;
         double rightY;
         switch (rotation) {
             case 90 -> {
-                upX = -1.0;
+                upX = 1.0;
                 upY = 0.0;
                 rightX = 0.0;
-                rightY = 1.0;
+                rightY = -1.0;
             }
             case 180 -> {
                 upX = 0.0;
@@ -83,10 +85,10 @@ public final class CameraPoseMath {
                 rightY = 0.0;
             }
             case 270 -> {
-                upX = 1.0;
+                upX = -1.0;
                 upY = 0.0;
                 rightX = 0.0;
-                rightY = -1.0;
+                rightY = 1.0;
             }
             default -> {
                 upX = 0.0;
@@ -124,8 +126,11 @@ public final class CameraPoseMath {
         double pitchDeg = Math.toDegrees(Math.asin(clamp(optUp, -1.0, 1.0)));
 
         // World Up in device coordinates is the third row of R.
-        // Image UP is u_img = (upX, upY, 0); screen RIGHT is r_scr = (rightX, rightY, 0).
-        double upDotRight = r20 * rightX + r21 * rightY;
+        // In MediaPipe's right-handed camera frame (-Z_cam = optical axis, +Y_cam = image up,
+        // +X_cam = +Y_cam x +Z_cam), +X_cam is +right for the rear camera (opt = -Z_dev) and
+        // -right for the unmirrored front camera (opt = +Z_dev), matching device-pose.ts's
+        // camToWorld = Rx(devicePitch) * Rz(-deviceRoll).
+        double upDotRight = (r20 * rightX + r21 * rightY) * (frontCamera ? -1.0 : 1.0);
         double upDotUp = r20 * upX + r21 * upY;
         double rollDeg = 0.0;
         if (Math.hypot(upDotRight, upDotUp) >= MIN_ROLL_PROJECTION) {
@@ -173,17 +178,17 @@ public final class CameraPoseMath {
 
         Double pitch = pose.pitchDeg();
         if (pitch != null && Double.isFinite(pitch)) {
-            put(json, "pitchDeg", round2(pitch));
+            put(json, "pitchDeg", round2(clamp(pitch, -90.0, 90.0)));
         }
 
         Double roll = pose.rollDeg();
         if (roll != null && Double.isFinite(roll)) {
-            put(json, "rollDeg", round2(roll));
+            put(json, "rollDeg", round2(clamp(roll, -180.0, 180.0)));
         }
 
         Double angularVel = pose.angularVelDegPerSec();
         if (angularVel != null && Double.isFinite(angularVel) && angularVel >= 0.0) {
-            put(json, "angularVelDegPerSec", round2(angularVel));
+            put(json, "angularVelDegPerSec", round2(clamp(angularVel, 0.0, 3_600.0)));
         }
 
         LocationFix location = pose.location();
@@ -205,25 +210,45 @@ public final class CameraPoseMath {
         return record.toString();
     }
 
+    private static final long MAX_LOCATION_AGE_MS = 86_400_000L;
+
     private static JSONObject locationToJson(LocationFix location) {
-        if (!Double.isFinite(location.latitude()) || !Double.isFinite(location.longitude())) {
+        if (!Double.isFinite(location.latitude())
+                || !Double.isFinite(location.longitude())
+                || location.latitude() < -90.0
+                || location.latitude() > 90.0
+                || location.longitude() < -180.0
+                || location.longitude() > 180.0) {
             return null;
         }
         String source = location.source();
         if (!"gps".equals(source) && !"vps".equals(source)) {
             return null;
         }
+        if (location.ageMs() != null
+                && (location.ageMs() < 0L || location.ageMs() > MAX_LOCATION_AGE_MS)) {
+            return null;
+        }
 
         JSONObject json = new JSONObject();
         put(json, "latitude", location.latitude());
         put(json, "longitude", location.longitude());
-        if (location.accuracyM() != null && Double.isFinite(location.accuracyM())) {
+        if (location.accuracyM() != null
+                && Double.isFinite(location.accuracyM())
+                && location.accuracyM() >= 0.0
+                && location.accuracyM() <= 100_000.0) {
             put(json, "accuracyM", location.accuracyM());
         }
-        if (location.altitudeM() != null && Double.isFinite(location.altitudeM())) {
+        if (location.altitudeM() != null
+                && Double.isFinite(location.altitudeM())
+                && location.altitudeM() >= -1_000.0
+                && location.altitudeM() <= 100_000.0) {
             put(json, "altitudeM", location.altitudeM());
         }
-        if (location.headingAccuracyDeg() != null && Double.isFinite(location.headingAccuracyDeg())) {
+        if (location.headingAccuracyDeg() != null
+                && Double.isFinite(location.headingAccuracyDeg())
+                && location.headingAccuracyDeg() >= 0.0
+                && location.headingAccuracyDeg() <= 180.0) {
             put(json, "headingAccuracyDeg", round2(location.headingAccuracyDeg()));
         }
         put(json, "source", source);

@@ -372,3 +372,63 @@ test("start errors reset the UI and dispose removes the native listener", async 
   await tick();
   expect(listenerRemoved()).toBe(true);
 });
+
+test("stop while starting cancels native startup and suppresses stale native active events", async () => {
+  let resolveStart!: (state: LiveCameraState) => void;
+  const { controls, toggleButton, indicator, stops, emitState } = setup({
+    start: () =>
+      new Promise((resolve) => {
+        resolveStart = resolve;
+      }),
+  });
+  await tick();
+  await controls.syncAvailability();
+
+  toggleButton.dispatchEvent(new Event("click"));
+  await controls.onForegroundLost();
+  expect(stops).toEqual(["backgrounded"]);
+  expect(indicator.hidden).toBe(true);
+
+  emitState({ active: true, facing: "environment" });
+  expect(indicator.hidden).toBe(true);
+
+  resolveStart({ active: true, facing: "environment" });
+  await tick();
+  expect(indicator.hidden).toBe(true);
+});
+
+test("native inactive state invalidates an in-flight flipFacing call", async () => {
+  let resolveFlip!: (state: LiveCameraState) => void;
+  const { controls, toggleButton, indicator, flipButton, emitState } = setup({
+    switchFacing: () =>
+      new Promise((resolve) => {
+        resolveFlip = resolve;
+      }),
+  });
+  await tick();
+  await controls.syncAvailability();
+  await click(toggleButton);
+  expect(indicator.hidden).toBe(false);
+
+  flipButton.dispatchEvent(new Event("click"));
+  emitState({ active: false, facing: "environment", reason: "notification" });
+  expect(indicator.hidden).toBe(true);
+
+  resolveFlip({ active: true, facing: "user" });
+  await tick();
+  expect(indicator.hidden).toBe(true);
+});
+
+test("treats UNIMPLEMENTED plugin errors silently as unavailable", async () => {
+  const unimplemented = Object.assign(new Error("LiveCamera is not implemented on ios"), {
+    code: "UNIMPLEMENTED",
+  });
+  const { controls, toggleButton, errors } = setup({
+    availability: async () => {
+      throw unimplemented;
+    },
+  });
+  await controls.syncAvailability();
+  expect(toggleButton.hidden).toBe(true);
+  expect(errors).toEqual([]);
+});

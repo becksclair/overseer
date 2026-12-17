@@ -504,14 +504,7 @@ const callAudio = createCallAudioControls({
 });
 const cameraTraceEnabled = $<HTMLInputElement>("#camera-trace-enabled");
 const liveCameraBar = $("#live-camera-bar");
-try {
-  cameraTraceEnabled.checked = localStorage.getItem("overseer:cameraTraceDev") === "1";
-} catch {}
-cameraTraceEnabled.addEventListener("change", () => {
-  try {
-    localStorage.setItem("overseer:cameraTraceDev", cameraTraceEnabled.checked ? "1" : "0");
-  } catch {}
-});
+cameraTraceEnabled.checked = false;
 const liveCamera = createLiveCameraControls({
   toggleButton: $<HTMLButtonElement>("#live-camera-toggle"),
   indicator: $("#live-camera-indicator"),
@@ -527,6 +520,7 @@ const liveCamera = createLiveCameraControls({
   canCapture: () =>
     voiceCall.phase === "active" &&
     !suspended &&
+    !mediaRecovery &&
     liveSpeaking?.activity !== "standby" &&
     thread.ready &&
     thread.identity !== undefined,
@@ -1818,11 +1812,17 @@ async function startOpenAiMedia(
     voiceCall.isCurrent(generation) &&
     thread.target?.sessionId === current.sessionId &&
     thread.target.provider === "openai";
+  let wasStandby = false;
   const speaking = new LiveSpeakingState((next) => {
     if (!isCurrent() || liveSpeaking !== speaking) return;
     interruptButton.disabled = next === "standby";
-    if (next === "standby") void liveCamera.onStandby();
-    else void liveCamera.syncAvailability();
+    if (next === "standby") {
+      wasStandby = true;
+      void liveCamera.onStandby();
+    } else if (wasStandby) {
+      wasStandby = false;
+      void liveCamera.syncAvailability();
+    }
     setActivity(next);
   });
   liveSpeaking = speaking;
@@ -1861,7 +1861,10 @@ async function startOpenAiMedia(
                 : "The voice call reported an error",
           });
         } else if (value.type === "session.closed") {
-          if (openAiMedia === media) screenShare.clear();
+          if (openAiMedia === media) {
+            screenShare.clear();
+            void liveCamera.onDisconnected();
+          }
           farewell.close();
         }
         if (media.sessionStarted) {
@@ -1875,7 +1878,10 @@ async function startOpenAiMedia(
         }
       },
       disconnected() {
-        if (openAiMedia === media) screenShare.clear();
+        if (openAiMedia === media) {
+          screenShare.clear();
+          void liveCamera.onDisconnected();
+        }
         farewell.close();
         interruptButton.disabled = true;
         if (media.negotiated && openAiMedia === media && voiceCall.phase === "active") {
@@ -1986,6 +1992,7 @@ async function recoverOpenAiMedia() {
     if (repair !== mediaRecovery) return;
     if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
     mediaRecovery = undefined;
+    void liveCamera.syncAvailability();
   } catch (error) {
     if (repair !== mediaRecovery || thread.identity !== session) return;
     if (repair.attempts < 3) {
@@ -2489,7 +2496,6 @@ async function releaseVoice(
   playAfterCall = false,
 ) {
   screenShare.clear();
-  void liveCamera.onForegroundLost();
   spokenFarewell?.close();
   spokenFarewell = undefined;
   callAudio.hideControls();
@@ -3455,7 +3461,7 @@ void Native.addListener("controlStatus", (event) => {
     actionApprovalCard.show(null);
     draftCard.show(null);
     screenShare.clear();
-    void liveCamera.onForegroundLost();
+    void liveCamera.onDisconnected();
     void thread
       .connect(
         {
@@ -3471,6 +3477,7 @@ void Native.addListener("controlStatus", (event) => {
         void reconcileCommandReceipts(session).catch(showError);
         void speakPendingOpenAiResults().catch(showError);
         void recoverOpenAiMedia().catch(showError);
+        if (voiceCall.phase === "active" && !mediaRecovery) void liveCamera.syncAvailability();
       })
       .catch(() => {
         /* Native owns the handshake timeout and next attempt. */
@@ -3487,7 +3494,7 @@ void Native.addListener("controlStatus", (event) => {
     return;
   }
   screenShare.clear();
-  void liveCamera.onForegroundLost();
+  void liveCamera.onDisconnected();
   actionApprovalCard.show(null);
   draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
@@ -3511,7 +3518,6 @@ void Native.addListener("controlStatus", (event) => {
     void stopVoice().then(reconnectThread).catch(showError);
   }
   updateComposer();
-  if (!openAiMedia?.sessionStarted) void liveCamera.onDisconnected();
   setSessionConnection(
     openAiMedia?.sessionStarted ? "Voice connected · Reconnecting control" : "Disconnected",
   );
@@ -3558,7 +3564,10 @@ void Native.addListener("foregroundReady", (event) => {
     return;
   }
   // The active service owns this socket even across an Activity resume.
-  if (voiceCall.phase === "active" || event.resuming) return;
+  if (voiceCall.phase === "active" || event.resuming) {
+    if (voiceCall.phase === "active") void liveCamera.syncAvailability();
+    return;
+  }
   void (voiceCall.ending ?? Promise.resolve())
     .catch(showError)
     .then(reconnectThread)

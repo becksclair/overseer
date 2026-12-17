@@ -80,9 +80,15 @@ public final class CallAudioPlugin extends Plugin {
 
     static void setCameraActive(boolean active) {
         CallAudioPlugin owner = current;
-        if (owner == null) return;
-        VoiceCallService svc = owner.service;
-        if (svc != null) svc.setCameraActive(active);
+        VoiceCallService svc = owner != null ? owner.service : null;
+        if (active) {
+            if (owner == null || svc == null || owner.callId == null) {
+                throw new IllegalStateException("Active voice call foreground service is required");
+            }
+            svc.setCameraActive(true);
+            return;
+        }
+        if (svc != null) svc.setCameraActive(false);
     }
 
     @PluginMethod public void start(PluginCall call) {

@@ -43,21 +43,32 @@ public final class VoiceCallService extends Service {
 
     void promote(String id) {
         activeCallId = id;
-        updateForeground();
+        cameraActive = false;
+        updateForeground(false);
     }
 
     void setCameraActive(boolean active) {
-        if (activeCallId == null) return;
-        cameraActive = active;
-        updateForeground();
+        if (activeCallId == null) {
+            if (active) throw new IllegalStateException("No active voice call foreground service");
+            return;
+        }
+        if (cameraActive == active) return;
+        if (active) {
+            updateForeground(true);
+            cameraActive = true;
+        } else {
+            cameraActive = false;
+            updateForeground(false);
+        }
     }
 
-    private void updateForeground() {
+    private void updateForeground(boolean withCamera) {
         String id = activeCallId;
         if (id == null) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager.class).createNotificationChannel(
+            manager.createNotificationChannel(
                 new NotificationChannel(CHANNEL, "Active voice calls", NotificationManager.IMPORTANCE_LOW)
             );
             builder = new Notification.Builder(this, CHANNEL);
@@ -71,9 +82,9 @@ public final class VoiceCallService extends Service {
             .setData(Uri.fromParts("overseer-call", id, null)).putExtra("callId", id);
         builder
             .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle(cameraActive ? "Overseer voice call · Camera on" : "Overseer voice call")
+            .setContentTitle(withCamera ? "Overseer voice call · Camera on" : "Overseer voice call")
             .setContentText(
-                cameraActive
+                withCamera
                     ? "Live camera is active. Tap to return or turn off camera."
                     : "Tap to return to your conversation"
             )
@@ -81,7 +92,7 @@ public final class VoiceCallService extends Service {
             .setCategory(Notification.CATEGORY_CALL)
             .setOnlyAlertOnce(true)
             .setOngoing(true);
-        if (cameraActive) {
+        if (withCamera) {
             Intent stopCamera = new Intent(this, VoiceCallService.class).setAction(STOP_CAMERA)
                 .setData(Uri.fromParts("overseer-camera", id, null)).putExtra("callId", id);
             builder.addAction(new Notification.Action.Builder(
@@ -96,12 +107,24 @@ public final class VoiceCallService extends Service {
             PendingIntent.getService(this, 0, end, immutable)
         ).build());
         Notification notification = builder.build();
-        if (Build.VERSION.SDK_INT >= 30) {
-            int serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-            if (cameraActive) serviceTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-            startForeground(NOTIFICATION, notification, serviceTypes);
-        } else {
-            startForeground(NOTIFICATION, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                int serviceTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                if (withCamera) serviceTypes |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                startForeground(NOTIFICATION, notification, serviceTypes);
+            } else {
+                startForeground(NOTIFICATION, notification);
+            }
+        } catch (RuntimeException error) {
+            if (withCamera) throw error;
+            // Demoting from camera+mic back to mic-only while backgrounded/locked on Android 14+
+            // can throw ForegroundServiceStartNotAllowedException/SecurityException; refresh the
+            // ongoing notification without breaking camera teardown.
+            if (manager != null) {
+                try {
+                    manager.notify(NOTIFICATION, notification);
+                } catch (SecurityException ignored) {}
+            }
         }
     }
 

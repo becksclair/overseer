@@ -59,7 +59,11 @@ public final class LiveCameraPlugin extends Plugin {
     static void stopFromSystem(String reason) {
         LiveCameraPlugin plugin = current;
         if (plugin == null) return;
-        plugin.main.post(() -> plugin.stopInternal(reason, true));
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            plugin.stopInternal(reason, true, null);
+        } else {
+            plugin.main.post(() -> plugin.stopInternal(reason, true, null));
+        }
     }
 
     @PluginMethod public void availability(PluginCall call) {
@@ -103,7 +107,7 @@ public final class LiveCameraPlugin extends Plugin {
                 call.reject("Open Overseer to start the camera", "NOT_FOREGROUND");
                 return;
             }
-            if (!CallAudioPlugin.callInProgress()) {
+            if (!CallAudioPlugin.protectsVoice()) {
                 call.reject("Start a voice call before turning on the camera", "NO_VOICE_CALL");
                 return;
             }
@@ -127,9 +131,9 @@ public final class LiveCameraPlugin extends Plugin {
 
     @PermissionCallback private void cameraPermissionResult(PluginCall call) {
         main.post(() -> {
-            PluginCall pending = pendingPermissionStart;
+            if (pendingPermissionStart == null || pendingPermissionStart != call) return;
+            PluginCall target = pendingPermissionStart;
             pendingPermissionStart = null;
-            PluginCall target = pending != null ? pending : call;
             if (getContext().checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 target.reject("Camera permission is required", "PERMISSION_DENIED");
                 return;
@@ -145,7 +149,7 @@ public final class LiveCameraPlugin extends Plugin {
     }
 
     private void startCapture(PluginCall call, String sessionId, int epoch) {
-        if (!isForegroundUnlocked() || !CallAudioPlugin.callInProgress()) {
+        if (!isForegroundUnlocked() || !CallAudioPlugin.protectsVoice()) {
             call.reject("Return to the active voice call to start the camera", "NOT_FOREGROUND");
             return;
         }
@@ -277,6 +281,13 @@ public final class LiveCameraPlugin extends Plugin {
     }
 
     private String stopInternal(String reason, boolean notifyServer, String errorMessage) {
+        if (!"restarting".equals(reason)) {
+            PluginCall pendingPerm = pendingPermissionStart;
+            pendingPermissionStart = null;
+            if (pendingPerm != null) {
+                pendingPerm.reject("Camera stopped before permission completed (" + reason + ")", "CANCELLED");
+            }
+        }
         PluginCall pending = pendingReadyStart;
         pendingReadyStart = null;
         if (pending != null) {
@@ -286,11 +297,21 @@ public final class LiveCameraPlugin extends Plugin {
         LiveCameraOverlay overlay = activeOverlay;
         activeSession = null;
         activeOverlay = null;
-        if (overlay != null) overlay.detach();
-        CallAudioPlugin.setCameraActive(false);
+        String traceDir = null;
+        String lastFacing = ending != null ? ending.facing() : "environment";
+        try {
+            if (ending != null) {
+                traceDir = ending.stop(notifyServer);
+            }
+        } finally {
+            if (overlay != null) overlay.detach();
+            if (ending != null) {
+                try {
+                    CallAudioPlugin.setCameraActive(false);
+                } catch (RuntimeException ignored) {}
+            }
+        }
         if (ending == null) return null;
-        String lastFacing = ending.facing();
-        String traceDir = ending.stop(notifyServer);
         if (!"restarting".equals(reason)) {
             JSObject event = new JSObject();
             event.put("active", false);

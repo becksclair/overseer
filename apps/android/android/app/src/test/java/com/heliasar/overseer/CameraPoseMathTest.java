@@ -93,7 +93,7 @@ public class CameraPoseMathTest {
     }
 
     @Test
-    public void clockwiseTiltGivesPositiveRollForBothLenses() {
+    public void clockwiseTiltGivesOppositeRollSignsForRearAndUnmirroredFrontCamera() {
         double tilt = Math.toRadians(20.0);
         // Upright portrait facing South (rear faces North). Top of phone tilts toward +X_dev (East).
         double[] xDev = {Math.cos(tilt), 0, -Math.sin(tilt)};
@@ -104,15 +104,38 @@ public class CameraPoseMathTest {
         CameraPoseMath.Orientation rear = CameraPoseMath.fromRotationMatrix(r, 0, "environment");
         assertEquals(20.0, rear.rollDeg(), EPS);
 
+        // In MediaPipe's unmirrored front-camera frame (+X_cam = -r_scr), the same physical tilt
+        // rotates the camera CCW (-20 deg) so camToWorld = Rx(pitch) * Rz(-roll) cancels it to 0.
         CameraPoseMath.Orientation front = CameraPoseMath.fromRotationMatrix(r, 0, "user");
-        assertEquals(20.0, front.rollDeg(), EPS);
+        assertEquals(-20.0, front.rollDeg(), EPS);
+    }
+
+    @Test
+    public void levelLandscapeRotations90And270ReportZeroRoll() {
+        // ROTATION_90: phone rotated 90 deg CCW -> +X_dev points Up, +Y_dev points West, +Z_dev South.
+        float[] rot90 = matrix(new double[] {0, 0, 1}, new double[] {-1, 0, 0}, new double[] {0, -1, 0});
+        CameraPoseMath.Orientation rear90 = CameraPoseMath.fromRotationMatrix(rot90, 90, "environment");
+        assertEquals(0.0, rear90.headingDeg(), EPS);
+        assertEquals(0.0, rear90.pitchDeg(), EPS);
+        assertEquals(0.0, rear90.rollDeg(), EPS);
+        CameraPoseMath.Orientation front90 = CameraPoseMath.fromRotationMatrix(rot90, 90, "user");
+        assertEquals(180.0, front90.headingDeg(), EPS);
+        assertEquals(0.0, front90.pitchDeg(), EPS);
+        assertEquals(0.0, front90.rollDeg(), EPS);
+
+        // ROTATION_270: phone rotated 90 deg CW -> -X_dev points Up, +Y_dev points East, +Z_dev South.
+        float[] rot270 = matrix(new double[] {0, 0, -1}, new double[] {1, 0, 0}, new double[] {0, -1, 0});
+        CameraPoseMath.Orientation rear270 = CameraPoseMath.fromRotationMatrix(rot270, 270, "environment");
+        assertEquals(0.0, rear270.headingDeg(), EPS);
+        assertEquals(0.0, rear270.pitchDeg(), EPS);
+        assertEquals(0.0, rear270.rollDeg(), EPS);
     }
 
     @Test
     public void displayRotationRotatesImageAxesRelativeToGravity() {
         float[] r = matrix(new double[] {1, 0, 0}, new double[] {0, 0, 1}, new double[] {0, -1, 0});
         int[] rotations = {0, 90, 180, 270};
-        double[] expectedRolls = {0.0, -90.0, -180.0, 90.0};
+        double[] expectedRolls = {0.0, 90.0, -180.0, -90.0};
         for (int i = 0; i < rotations.length; i++) {
             CameraPoseMath.Orientation rear =
                 CameraPoseMath.fromRotationMatrix(r, rotations[i], "environment");
@@ -129,9 +152,9 @@ public class CameraPoseMathTest {
         assertEquals(0.0, CameraPoseMath.fromRotationMatrix(r, 100, "environment").rollDeg(), EPS);
         assertEquals(0.0, CameraPoseMath.fromRotationMatrix(r, -45, "environment").rollDeg(), EPS);
         // Multiples of 90 wrap into the nearest valid quadrant: -270 -> 90, 540 -> 180, 630 -> 270.
-        assertEquals(-90.0, CameraPoseMath.fromRotationMatrix(r, -270, "environment").rollDeg(), EPS);
+        assertEquals(90.0, CameraPoseMath.fromRotationMatrix(r, -270, "environment").rollDeg(), EPS);
         assertEquals(-180.0, CameraPoseMath.fromRotationMatrix(r, 540, "environment").rollDeg(), EPS);
-        assertEquals(90.0, CameraPoseMath.fromRotationMatrix(r, 630, "environment").rollDeg(), EPS);
+        assertEquals(-90.0, CameraPoseMath.fromRotationMatrix(r, 630, "environment").rollDeg(), EPS);
     }
 
     @Test
@@ -233,6 +256,32 @@ public class CameraPoseMathTest {
         assertFalse(json.has("facing"));
         assertFalse(json.has("location"));
         assertEquals(0, CameraPoseMath.toPoseJson(null).length());
+    }
+
+    @Test
+    public void clampsAndDropsOutOfSchemaPoseAndLocationFields() throws Exception {
+        CameraPoseMath.FramePoseSnapshot stale = new CameraPoseMath.FramePoseSnapshot(
+            "environment", 10.0, 120.0, -250.0, 5_000.0,
+            new CameraPoseMath.LocationFix(41.0, -2.0, 10.0, 100.0, 5.0, "gps", 86_400_001L));
+        JSONObject staleJson = CameraPoseMath.toPoseJson(stale);
+        assertEquals(90.0, staleJson.getDouble("pitchDeg"), 0.0);
+        assertEquals(-180.0, staleJson.getDouble("rollDeg"), 0.0);
+        assertEquals(3_600.0, staleJson.getDouble("angularVelDegPerSec"), 0.0);
+        assertFalse(staleJson.has("location"));
+
+        CameraPoseMath.FramePoseSnapshot badCoords = new CameraPoseMath.FramePoseSnapshot(
+            "environment", null, null, null, null,
+            new CameraPoseMath.LocationFix(95.0, 0.0, 5.0, 10.0, 5.0, "gps", 500L));
+        assertFalse(CameraPoseMath.toPoseJson(badCoords).has("location"));
+
+        CameraPoseMath.FramePoseSnapshot badOptionals = new CameraPoseMath.FramePoseSnapshot(
+            "environment", null, null, null, null,
+            new CameraPoseMath.LocationFix(41.0, -2.0, 200_000.0, -2_000.0, 200.0, "gps", 500L));
+        JSONObject optLoc = CameraPoseMath.toPoseJson(badOptionals).getJSONObject("location");
+        assertFalse(optLoc.has("accuracyM"));
+        assertFalse(optLoc.has("altitudeM"));
+        assertFalse(optLoc.has("headingAccuracyDeg"));
+        assertEquals(500L, optLoc.getLong("ageMs"));
     }
 
     @Test

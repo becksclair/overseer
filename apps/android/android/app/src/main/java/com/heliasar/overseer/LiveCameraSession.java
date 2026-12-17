@@ -15,10 +15,12 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.display.DisplayManager;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Size;
@@ -44,6 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -64,6 +67,8 @@ final class LiveCameraSession {
     }
 
     private static final long MIN_FRAME_INTERVAL_MS = 230L; // ~4 fps target
+    private static final long KEEPALIVE_INTERVAL_MS = 2_000L; // Keep below server FROZEN_AFTER_MS (3s)
+    private static final long MAX_CACHED_LOCATION_AGE_MS = 15L * 60_000L;
     private static final int LUMA_TARGET_WIDTH = 160;
     private static final int JPEG_MAX_WIDTH = 640;
     private static final int JPEG_QUALITY = 78;
@@ -80,6 +85,14 @@ final class LiveCameraSession {
         int width,
         int height,
         int rotationDegrees,
+        CameraPoseMath.FramePoseSnapshot pose,
+        EncodedJpeg preEncoded
+    ) {}
+
+    private record PendingUpload(
+        long atMs,
+        YuvSnapshot snapshot,
+        CameraFrameFilter.LumaPlane luma,
         CameraPoseMath.FramePoseSnapshot pose
     ) {}
 
@@ -97,12 +110,31 @@ final class LiveCameraSession {
     private final ExecutorService uploadExecutor = Executors.newSingleThreadExecutor();
     private final CameraFrameFilter<YuvSnapshot> frameFilter = new CameraFrameFilter<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private final AtomicBoolean uploadInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean uploaderRunning = new AtomicBoolean(false);
+    private final AtomicReference<PendingUpload> pendingUpload = new AtomicReference<>();
 
     private volatile String facing;
+    private volatile long bindGeneration = 0L;
+    private volatile int displayRotation = Surface.ROTATION_0;
     private volatile long firstFrameElapsedMs = -1L;
     private volatile long lastSampleElapsedMs = 0L;
+    private volatile long lastUploadEnqueuedMs = -1L;
     private ProcessCameraProvider cameraProvider;
+    private ImageAnalysis activeImageAnalysis;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) {}
+        @Override public void onDisplayRemoved(int displayId) {}
+        @Override public void onDisplayChanged(int displayId) {
+            if (closed.get()) return;
+            int rot = readDisplaySurfaceRotation();
+            displayRotation = rot;
+            ImageAnalysis analysis = activeImageAnalysis;
+            if (analysis != null) {
+                analysis.setTargetRotation(rot);
+            }
+        }
+    };
 
     // IMU + foreground location state (written on sensor/main threads, read on analysis thread).
     private SensorManager sensorManager;
@@ -196,6 +228,7 @@ final class LiveCameraSession {
         String normalized = "user".equals(nextFacing) ? "user" : "environment";
         if (normalized.equals(facing)) return;
         facing = normalized;
+        pendingUpload.set(null);
         synchronized (frameFilter) {
             frameFilter.reset();
         }
@@ -210,7 +243,10 @@ final class LiveCameraSession {
 
     String stop(boolean notifyServer) {
         if (!closed.compareAndSet(false, true)) return null;
+        bindGeneration++;
+        pendingUpload.set(null);
         stopSensorsAndLocation();
+        activeImageAnalysis = null;
         if (cameraProvider != null) {
             try {
                 cameraProvider.unbindAll();
@@ -229,6 +265,7 @@ final class LiveCameraSession {
     private void bindUseCases() {
         ProcessCameraProvider provider = cameraProvider;
         if (provider == null || closed.get()) return;
+        long gen = ++bindGeneration;
         provider.unbindAll();
 
         CameraSelector selector = "user".equals(facing)
@@ -246,7 +283,12 @@ final class LiveCameraSession {
             selector = alternateSelector;
         }
 
-        Preview preview = new Preview.Builder().build();
+        int targetRotation = readDisplaySurfaceRotation();
+        displayRotation = targetRotation;
+
+        Preview preview = new Preview.Builder()
+            .setTargetRotation(targetRotation)
+            .build();
         preview.setSurfaceProvider(previewView.getSurfaceProvider());
 
         ResolutionSelector resolutionSelector = new ResolutionSelector.Builder()
@@ -256,10 +298,13 @@ final class LiveCameraSession {
             ))
             .build();
         ImageAnalysis analysis = new ImageAnalysis.Builder()
+            .setTargetRotation(targetRotation)
             .setResolutionSelector(resolutionSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .build();
-        analysis.setAnalyzer(analysisExecutor, this::analyzeImage);
+        final String boundFacing = facing;
+        analysis.setAnalyzer(analysisExecutor, image -> analyzeImage(image, boundFacing, gen));
+        activeImageAnalysis = analysis;
 
         provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis);
     }
@@ -273,6 +318,11 @@ final class LiveCameraSession {
     }
 
     private void startSensorsAndLocation() {
+        displayRotation = readDisplaySurfaceRotation();
+        displayManager = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+        }
         sensorManager = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             Sensor rot = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
@@ -307,12 +357,26 @@ final class LiveCameraSession {
         if (provider == null) return;
         try {
             Location cached = locationManager.getLastKnownLocation(provider);
-            if (cached != null) lastLocation = cached;
+            if (cached != null) {
+                long cachedAgeMs = Math.max(
+                    0L,
+                    TimeUnit.NANOSECONDS.toMillis(
+                        SystemClock.elapsedRealtimeNanos() - cached.getElapsedRealtimeNanos()
+                    )
+                );
+                if (cachedAgeMs <= MAX_CACHED_LOCATION_AGE_MS) {
+                    lastLocation = cached;
+                }
+            }
             locationManager.requestLocationUpdates(provider, 1_000L, 1.0f, locationListener, Looper.getMainLooper());
         } catch (SecurityException | IllegalArgumentException ignored) {}
     }
 
     private void stopSensorsAndLocation() {
+        if (displayManager != null) {
+            displayManager.unregisterDisplayListener(displayListener);
+            displayManager = null;
+        }
         if (sensorManager != null) {
             sensorManager.unregisterListener(sensorListener);
             sensorManager = null;
@@ -326,14 +390,26 @@ final class LiveCameraSession {
         lastLocation = null;
     }
 
-    private void analyzeImage(@NonNull ImageProxy image) {
+    private void analyzeImage(@NonNull ImageProxy image, String boundFacing, long generation) {
         try {
-            if (closed.get()) return;
+            if (closed.get() || generation != bindGeneration) return;
             long now = SystemClock.elapsedRealtime();
             if (lastSampleElapsedMs > 0 && now - lastSampleElapsedMs < MIN_FRAME_INTERVAL_MS) return;
             lastSampleElapsedMs = now;
             if (firstFrameElapsedMs < 0) firstFrameElapsedMs = now;
             long atMs = Math.max(0L, now - firstFrameElapsedMs);
+
+            CameraPoseMath.FramePoseSnapshot pose = capturePoseSnapshot(boundFacing);
+            boolean keepaliveDue = lastUploadEnqueuedMs >= 0
+                && (now - lastUploadEnqueuedMs) >= KEEPALIVE_INTERVAL_MS;
+            boolean motionStable = CameraFrameFilter.isMotionStable(
+                pose.angularVelDegPerSec(),
+                CameraFrameFilter.DEFAULT_MAX_ANGULAR_VEL_DEG_PER_SEC
+            );
+            // Skip YUV/NV21 conversion when a motion-blurred frame will be dropped anyway.
+            if (traceRecorder == null && !keepaliveDue && !motionStable) {
+                return;
+            }
 
             int rotation = image.getImageInfo().getRotationDegrees();
             int width = image.getWidth();
@@ -355,42 +431,38 @@ final class LiveCameraSession {
                 rotation
             );
 
-            CameraPoseMath.FramePoseSnapshot pose = capturePoseSnapshot();
-
-            // Record every sampled frame into opt-in dev trace (even frames dropped by change filter)
-            // so Mac offline replay sees the true 4 fps walk + IMU noise.
             byte[] nv21 = yuv420ToNv21(image, yBytes);
-            YuvSnapshot snapshot = new YuvSnapshot(nv21, width, height, rotation, pose);
-
+            EncodedJpeg preEncoded = null;
             if (traceRecorder != null) {
-                EncodedJpeg recorded = encodeJpeg(snapshot);
-                if (recorded != null) {
-                    traceRecorder.record(atMs, recorded.bytes, CameraPoseMath.toPoseTrackJsonLine(atMs, pose));
+                preEncoded = encodeJpeg(new YuvSnapshot(nv21, width, height, rotation, pose, null));
+                if (preEncoded != null) {
+                    traceRecorder.record(atMs, preEncoded.bytes, CameraPoseMath.toPoseTrackJsonLine(atMs, pose));
                 }
             }
+            YuvSnapshot snapshot = new YuvSnapshot(nv21, width, height, rotation, pose, preEncoded);
 
             CameraFrameFilter.Kept<YuvSnapshot> kept;
             synchronized (frameFilter) {
                 kept = frameFilter.offer(snapshot, luma, atMs, pose.angularVelDegPerSec());
             }
-            if (kept == null || closed.get()) return;
-            if (!uploadInFlight.compareAndSet(false, true)) return;
+            if (closed.get() || generation != bindGeneration) return;
 
-            CameraFrameFilter.Kept<YuvSnapshot> toUpload = kept;
-            try {
-                uploadExecutor.execute(() -> {
-                    try {
-                        if (closed.get()) return;
-                        EncodedJpeg encoded = encodeJpeg(toUpload.payload());
-                        if (encoded == null || closed.get()) return;
-                        uploadFrame(toUpload.atMs(), encoded, toUpload.luma(), toUpload.payload().pose());
-                    } finally {
-                        uploadInFlight.set(false);
-                    }
-                });
-            } catch (RejectedExecutionException ignored) {
-                uploadInFlight.set(false);
+            PendingUpload toUpload = null;
+            if (kept != null) {
+                toUpload = new PendingUpload(
+                    kept.atMs(),
+                    kept.payload(),
+                    kept.luma(),
+                    kept.payload().pose()
+                );
+            } else if (keepaliveDue) {
+                toUpload = new PendingUpload(atMs, snapshot, luma, pose);
             }
+            if (toUpload == null) return;
+
+            lastUploadEnqueuedMs = now;
+            pendingUpload.set(toUpload);
+            scheduleUploadDrain();
         } catch (RuntimeException ignored) {
             // Skip malformed camera buffer without killing the session.
         } finally {
@@ -398,7 +470,33 @@ final class LiveCameraSession {
         }
     }
 
-    private CameraPoseMath.FramePoseSnapshot capturePoseSnapshot() {
+    private void scheduleUploadDrain() {
+        if (closed.get() || !uploaderRunning.compareAndSet(false, true)) return;
+        try {
+            uploadExecutor.execute(() -> {
+                try {
+                    while (!closed.get()) {
+                        PendingUpload next = pendingUpload.getAndSet(null);
+                        if (next == null) break;
+                        EncodedJpeg encoded = next.snapshot.preEncoded() != null
+                            ? next.snapshot.preEncoded()
+                            : encodeJpeg(next.snapshot);
+                        if (encoded == null || closed.get()) continue;
+                        uploadFrame(next.atMs, encoded, next.luma, next.pose);
+                    }
+                } finally {
+                    uploaderRunning.set(false);
+                    if (!closed.get() && pendingUpload.get() != null) {
+                        scheduleUploadDrain();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            uploaderRunning.set(false);
+        }
+    }
+
+    private CameraPoseMath.FramePoseSnapshot capturePoseSnapshot(String activeFacing) {
         float[] mat = null;
         Double angularVel = null;
         synchronized (rotationMatrix) {
@@ -410,14 +508,13 @@ final class LiveCameraSession {
                 peakAngularVelDegPerSec = 0.0;
             }
         }
-        String activeFacing = facing;
         Double headingDeg = null;
         Double pitchDeg = null;
         Double rollDeg = null;
         if (mat != null) {
             CameraPoseMath.Orientation orient = CameraPoseMath.fromRotationMatrix(
                 mat,
-                displayRotationDegrees(),
+                surfaceRotationToDegrees(displayRotation),
                 activeFacing
             );
             headingDeg = orient.headingDeg();
@@ -453,12 +550,15 @@ final class LiveCameraSession {
         );
     }
 
-    private int displayRotationDegrees() {
+    private int readDisplaySurfaceRotation() {
         Display display = Build.VERSION.SDK_INT >= 30
             ? activity.getDisplay()
             : activity.getWindowManager().getDefaultDisplay();
-        if (display == null) return 0;
-        return switch (display.getRotation()) {
+        return display != null ? display.getRotation() : Surface.ROTATION_0;
+    }
+
+    private static int surfaceRotationToDegrees(int surfaceRotation) {
+        return switch (surfaceRotation) {
             case Surface.ROTATION_90 -> 90;
             case Surface.ROTATION_180 -> 180;
             case Surface.ROTATION_270 -> 270;

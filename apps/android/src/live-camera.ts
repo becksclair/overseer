@@ -1,4 +1,4 @@
-import { registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
@@ -32,6 +32,12 @@ export type NativeLiveCamera = {
 
 const bridge = registerPlugin<NativeLiveCamera>("LiveCamera");
 
+function isUnimplementedPluginError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  return code === "UNIMPLEMENTED";
+}
+
 export function createLiveCameraControls(
   options: {
     toggleButton: HTMLButtonElement;
@@ -48,6 +54,7 @@ export function createLiveCameraControls(
   },
   native: NativeLiveCamera = bridge,
 ) {
+  const pluginSupported = native !== bridge || Capacitor.isPluginAvailable("LiveCamera");
   const defaultFacing = options.defaultFacing ?? "environment";
   let state: LiveCameraState = { active: false, facing: defaultFacing };
   let active = false;
@@ -123,10 +130,12 @@ export function createLiveCameraControls(
         return;
       }
       if (token !== operationToken) {
-        try {
-          await native.stop({ reason: pendingStopReason ?? "cancelled" });
-        } catch (error) {
-          report(error);
+        if (!active && !starting) {
+          try {
+            await native.stop({ reason: pendingStopReason ?? "cancelled" });
+          } catch (error) {
+            if (!isUnimplementedPluginError(error)) report(error);
+          }
         }
         return;
       }
@@ -180,13 +189,12 @@ export function createLiveCameraControls(
     render();
     if (!wasActive && !wasStarting) return;
     options.onStateChange?.(state);
-    if (!wasActive) return;
     busy = true;
     busyToken = token;
     try {
       await native.stop(reason ? { reason } : undefined);
     } catch (error) {
-      report(error);
+      if (!isUnimplementedPluginError(error)) report(error);
     } finally {
       if (operationToken === token) {
         busy = false;
@@ -197,10 +205,24 @@ export function createLiveCameraControls(
 
   function handleNativeState(next: LiveCameraState) {
     if (disposed) return;
+    if (next.active === false) {
+      operationToken++;
+      starting = false;
+      busy = false;
+      busyToken = undefined;
+      applyState(next);
+      return;
+    }
+    if (suppressed || (!active && !starting && pendingStopReason !== undefined)) {
+      void native.stop({ reason: pendingStopReason ?? "cancelled" }).catch(() => {});
+      return;
+    }
+    starting = false;
     applyState(next);
   }
 
   async function subscribe() {
+    if (!pluginSupported) return;
     try {
       const handle = await native.addListener("state", handleNativeState);
       if (disposed) {
@@ -209,12 +231,18 @@ export function createLiveCameraControls(
       }
       listenerHandle = handle;
     } catch (error) {
-      report(error);
+      if (!isUnimplementedPluginError(error)) report(error);
     }
   }
 
   async function syncAvailability() {
     if (disposed) return;
+    if (!pluginSupported) {
+      available = false;
+      suppressed = false;
+      render();
+      return;
+    }
     const token = ++availabilityToken;
     try {
       const result = await native.availability();
@@ -229,7 +257,7 @@ export function createLiveCameraControls(
       suppressed = false;
       render();
       if (active || starting) await stop("unavailable");
-      report(error);
+      if (!isUnimplementedPluginError(error)) report(error);
     }
   }
 
