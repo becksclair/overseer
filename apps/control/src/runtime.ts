@@ -5945,7 +5945,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
           desktopAccess: {
             mode: mode ?? "off",
-            expired: mode === undefined && desktopAccess !== undefined,
+            expired: false,
             held:
               spokenDesktop !== undefined &&
               activeTask?.commandId === spokenDesktop.run.id &&

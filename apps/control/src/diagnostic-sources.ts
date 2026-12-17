@@ -14,14 +14,21 @@ export function noteLive({ type, voiceSessionId, ...detail }: LiveDiagnostic): v
  */
 export function noteBrain({ type, threadId, commandId, ...detail }: BrainDiagnostic): void {
   const session = /^(?!routine:|ephemeral:)(.+)\/\d+$/u.exec(threadId)?.[1];
-  const { toolCalls } = detail as {
+  const isAnalysisThread = threadId.startsWith("ephemeral:analysis-");
+  const { toolCalls, text, ...rest } = detail as {
     toolCalls?: { id: string; name: string; arguments: unknown }[];
+    text?: unknown;
+    [key: string]: unknown;
   };
   note(type, {
     session,
     task: commandId,
     ...(!session && { thread: threadId }),
-    ...detail,
+    ...(isAnalysisThread && { analysis: true }),
+    ...rest,
+    // Ephemeral Analysis Brain readouts may quote RAM-only affect telemetry; never write their prose to disk logs.
+    ...(text !== undefined &&
+      (isAnalysisThread ? { textLength: typeof text === "string" ? text.length : 0 } : { text })),
     ...(toolCalls && {
       toolCalls: toolCalls.map(({ id, name, arguments: args }) => ({
         id,

@@ -2574,9 +2574,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return errorResponse("invalid_request", "Invalid session ID");
         }
         if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
-        try {
-          if (authenticated.kind === "device")
+        if (authenticated.kind === "device")
+          try {
             ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        try {
           const body = JSON.parse(await readBoundedRequestBody(request, 8192)) as Record<
             string,
             unknown
@@ -3477,13 +3481,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
         );
       }
-      const binding = bindDaemonTools(
+      const rawBinding = bindDaemonTools(
         sessionId,
         dispatchId,
         trigger,
         expected,
         ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
       );
+      const binding = ephemeralReplay
+        ? {
+            tools: rawBinding.tools.filter(({ name }) => name !== "remove_watch_rule"),
+            invoke(name: string, args: unknown) {
+              if (name === "remove_watch_rule") {
+                return {
+                  kind: "denied" as const,
+                  reason: "Mutating or approval-gated tools cannot be replayed in Analysis Mode",
+                };
+              }
+              return rawBinding.invoke(name, args);
+            },
+          }
+        : rawBinding;
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       const memory = options.hindsight?.bind({
         scope: { sessionId, threadGeneration: expected.threadGeneration },
@@ -3495,7 +3513,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       const ownerShowsDrafts = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.draftCards === true;
       const draftTool =
-        trigger === "user" && drafts.available && ownerShowsDrafts()
+        !ephemeralReplay && trigger === "user" && drafts.available && ownerShowsDrafts()
           ? {
               name: draftMessageToolName,
               description:
@@ -3516,18 +3534,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
       // A pause must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderPauses = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderPauseCards === true;
-      const pauseTool = desktopBrain && ownerShowsReminderPauses() ? pauseReminderTool : undefined;
+      const pauseTool =
+        !ephemeralReplay && desktopBrain && ownerShowsReminderPauses()
+          ? pauseReminderTool
+          : undefined;
       // A reminder must be shown to be approved, so only an owner client that renders its card gets it.
       const ownerShowsReminderCreates = () =>
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderCreateCards ===
         true;
       const createTool =
-        desktopBrain && ownerShowsReminderCreates() ? createReminderTool : undefined;
+        !ephemeralReplay && desktopBrain && ownerShowsReminderCreates()
+          ? createReminderTool
+          : undefined;
       // A move is offered alongside creation, and only to an owner client that renders its card.
       const ownerShowsReminderMoves = () =>
         ownerShowsReminderCreates() &&
         targetFor(ledger.actionSession(sessionId), false)?.socket?.data.reminderMoveCards === true;
-      const moveTool = desktopBrain && ownerShowsReminderMoves() ? moveReminderTool : undefined;
+      const moveTool =
+        !ephemeralReplay && desktopBrain && ownerShowsReminderMoves()
+          ? moveReminderTool
+          : undefined;
       // Some bindings can act, including a full-access T3 coding job. Keep them behind
       // the typed owner gate and recheck admission before any invocation.
       const desktopBrainTools = desktopBrain
@@ -3545,19 +3571,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             options.gmailLabelRead?.bind(expected, desktopBrainCurrent),
             procedures?.bind(localBrainCurrent),
-            options.codingWorkers?.bind(
-              expected,
-              desktopBrainCurrent,
-              codingApprovals.bind(
-                expected,
-                desktopBrainCurrent,
-                () =>
-                  targetFor(ledger.actionSession(sessionId), false)?.socket?.data
-                    .codingApprovalCards === true &&
-                  daemonTools.currentCard(expected, expected)?.state !== "pending",
-                refreshCards,
-              ),
-            ),
+            ...(!ephemeralReplay
+              ? [
+                  options.codingWorkers?.bind(
+                    expected,
+                    desktopBrainCurrent,
+                    codingApprovals.bind(
+                      expected,
+                      desktopBrainCurrent,
+                      () =>
+                        targetFor(ledger.actionSession(sessionId), false)?.socket?.data
+                          .codingApprovalCards === true &&
+                        daemonTools.currentCard(expected, expected)?.state !== "pending",
+                      refreshCards,
+                    ),
+                  ),
+                ]
+              : []),
           ]
         : [];
       const offered = options.portableRead?.bind({ isCurrent });

@@ -196,6 +196,23 @@ describe("voice bubble host", () => {
       width: BUBBLE_WIDTH,
       height: BUBBLE_HEIGHT,
     });
+
+    // Analysis Mode adds a row in compact bounds, stacking cleanly with snapshot and camera rows.
+    const compactAnalysisOnly = resolveBubbleBounds(workArea, {
+      compact: true,
+      snapshotVisible: false,
+      analysisVisible: true,
+    });
+    expect(compactAnalysisOnly.height).toBe(COMPACT_BUBBLE_SNAPSHOT_HEIGHT);
+    const compactAllRows = resolveBubbleBounds(workArea, {
+      compact: true,
+      snapshotVisible: true,
+      cameraVisible: true,
+      analysisVisible: true,
+    });
+    expect(compactAllRows.height).toBe(
+      COMPACT_BUBBLE_HEIGHT + 3 * (COMPACT_BUBBLE_SNAPSHOT_HEIGHT - COMPACT_BUBBLE_HEIGHT),
+    );
   });
 
   test("makes room for the camera row under the compact bar, with or without a snapshot row", () => {

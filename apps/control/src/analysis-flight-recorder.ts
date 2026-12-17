@@ -121,6 +121,12 @@ export class SessionFlightRecorder {
   record(type: string, fields: DiagnosticFields = {}): void {
     if (this.#closed) return;
     const { session, task, step, ...rest } = fields;
+    // Skip Analysis Brain's own meta-diagnostics so querying telemetry doesn't feed back into the ring.
+    if (
+      rest.analysis === true ||
+      (typeof rest.thread === "string" && rest.thread.startsWith("ephemeral:analysis-"))
+    )
+      return;
     const known = task === undefined ? undefined : this.#tasks.get(task);
     if (task !== undefined && session !== undefined && known?.session !== session) {
       this.#tasks.set(task, { session });

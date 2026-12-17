@@ -43,6 +43,7 @@ async function setupAnalysisCall(
   const ordinary: OrdinaryDialogue[] = [];
   const modeChanges: LiveAnalysisModeChange[] = [];
   const questions: LiveAnalysisQuestion[] = [];
+  const diagnostics: Array<Record<string, unknown>> = [];
   let eventSeq = 0;
 
   const gateway = new OpenAiLiveGateway({
@@ -53,6 +54,11 @@ async function setupAnalysisCall(
       delegatedTurnGapMs: 10,
       missedDelegationMs: 25,
       idleNudgeQuietMs: 15,
+      reconnectMinMs: 10,
+      reconnectMaxMs: 20,
+    },
+    onDiagnostic: (event) => {
+      diagnostics.push(event as unknown as Record<string, unknown>);
     },
     onFunctionCall: (call) => {
       functionCalls.push(call);
@@ -136,6 +142,7 @@ async function setupAnalysisCall(
   return {
     gateway,
     socket,
+    sockets,
     functionCalls,
     classifyCalls,
     registerCalls,
@@ -143,8 +150,20 @@ async function setupAnalysisCall(
     ordinary,
     modeChanges,
     questions,
+    diagnostics,
     speakUser,
     speakAssistant,
+    emitAssistantDelta(text: string) {
+      const start = clockMs;
+      clockMs += 200;
+      sockets.at(-1)!.emit({
+        type: "session.output_transcript.delta",
+        event_id: `ev-${++eventSeq}`,
+        delta: text,
+        start_ms: start,
+        end_ms: clockMs,
+      });
+    },
   };
 }
 
@@ -393,5 +412,69 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     expect(formatted).toContain("... (truncated for voice).");
     expect(formatted).toContain("<<<analysis");
     expect(formatted).toContain("analysis>>>");
+  });
+
+  test("mid-utterance Exit & forget tags open turns and never leaks readout prose to dialogue, Hindsight, or disk diagnostics", async () => {
+    const ctx = await setupAnalysisCall({ affectStanding: "Affect standing: subtle." });
+    await ctx.speakUser("Normal pre-analysis line.");
+    await ctx.speakAssistant("Normal pre-analysis reply.");
+
+    // Enter Analysis Mode and start an assistant readout that is still mid-sentence when UI clicks Exit & forget.
+    expect(ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" })).toBe(true);
+    ctx.emitAssistantDelta("Affect trace shows sad 0.94 with cueText stay calm.");
+    // Exit with forget: true BEFORE the assistant turn settles!
+    expect(
+      ctx.gateway.setAnalysisMode("sess-analysis", false, { forget: true, source: "ui" }),
+    ).toBe(true);
+    await Bun.sleep(45);
+
+    // Mid-sentence readout must NOT enter recentDialogue, must be flagged analysis: true in onTurn,
+    // must NOT be captured in ordinary dialogue, and must NEVER expose raw text in onDiagnostic.
+    const recent = ctx.gateway.recentDialogue("sess-analysis", 12);
+    expect(recent.map((t) => t.text)).toEqual([
+      "Normal pre-analysis line.",
+      "Normal pre-analysis reply.",
+    ]);
+    const readoutTurn = ctx.turns.find((t) => t.text.includes("sad 0.94"));
+    expect(readoutTurn?.analysis).toBe(true);
+    expect(ctx.ordinary.some((pair) => JSON.stringify(pair).includes("sad 0.94"))).toBe(false);
+    expect(JSON.stringify(ctx.diagnostics)).not.toContain("sad 0.94");
+    ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("queues Analysis Mode exit instructions across transient sideband disconnect and flushes on reconnect", async () => {
+    const ctx = await setupAnalysisCall({ affectStanding: "Affect standing: subtle." });
+    expect(ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" })).toBe(true);
+
+    // Simulate transient sideband drop before exiting Analysis Mode.
+    ctx.sockets[0]!.onclose?.();
+    expect(ctx.gateway.setAnalysisMode("sess-analysis", false, { source: "ui" })).toBe(true);
+
+    // Wait for reconnect socket to open and flush queued exit + register + affect standing instructions.
+    await Bun.sleep(60);
+    expect(ctx.sockets.length).toBeGreaterThanOrEqual(2);
+    const flushed = ctx.sockets.at(-1)!.sent;
+    expect(
+      flushed.some(
+        (m) =>
+          m.type === "session.instructions.append" &&
+          String(m.content).includes("ANALYSIS MODE HAS EXITED."),
+      ),
+    ).toBe(true);
+    expect(
+      flushed.some(
+        (m) =>
+          m.type === "session.instructions.append" &&
+          String(m.content).includes("Tone guidance, replacing any earlier tone guidance:"),
+      ),
+    ).toBe(true);
+    expect(
+      flushed.some(
+        (m) =>
+          m.type === "session.instructions.append" &&
+          String(m.content).includes("Affect standing: subtle."),
+      ),
+    ).toBe(true);
+    ctx.gateway.closeCall("sess-analysis");
   });
 });

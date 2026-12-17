@@ -19,8 +19,8 @@
   }
 }
 
-/* Subtle top hairline while Analysis Mode is active; fixed so it never shifts layout. */
-:root[data-analysis-mode="true"] body::after {
+/* Subtle top hairline while Analysis Mode is active; scoped to main desktop shell (not bubble). */
+:root[data-analysis-mode="true"] .shell::after {
   content: "";
   position: fixed;
   inset: 0 0 auto;
@@ -161,6 +161,16 @@
   padding: 0 8px;
 }
 
+/* Stack below snapshot and camera rows without overlap in both default and compact bubble layouts. */
+#bubble-snapshot-pill:not([hidden]) ~ .analysis-pill,
+#bubble-camera-pill:not([hidden]) ~ .analysis-pill {
+  top: 262px;
+}
+
+#bubble-snapshot-pill:not([hidden]) ~ #bubble-camera-pill:not([hidden]) ~ .analysis-pill {
+  top: 304px;
+}
+
 /* Header toggle: quiet when inactive, accent-filled while active. */
 .analysis-mode-toggle {
   -webkit-app-region: no-drag;
@@ -243,6 +253,18 @@
   padding: 0 6px 0 12px;
   border: 1px solid var(--analysis-mode-border);
   border-radius: 999px;
+}
+
+:root[data-layout="compact"] #bubble-snapshot-pill:not([hidden]) ~ .analysis-pill,
+:root[data-layout="compact"] #bubble-camera-pill:not([hidden]) ~ .analysis-pill {
+  top: 84px;
+}
+
+:root[data-layout="compact"]
+  #bubble-snapshot-pill:not([hidden])
+  ~ #bubble-camera-pill:not([hidden])
+  ~ .analysis-pill {
+  top: 120px;
 }
 
 @keyframes analysis-mode-pulse {

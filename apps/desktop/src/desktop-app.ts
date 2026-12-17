@@ -289,7 +289,7 @@ const analysisMode = createAnalysisModeController(
   },
   {
     async onEnter() {
-      if (!identity) return;
+      if (!identity) throw new Error("No active voice session.");
       const result = await window.overseer.setAnalysisMode({
         sessionId: identity.sessionId,
         connectionEpoch: identity.connectionEpoch,
@@ -303,7 +303,7 @@ const analysisMode = createAnalysisModeController(
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },
     async onExit({ forget }) {
-      if (!identity) return;
+      if (!identity) throw new Error("No active voice session.");
       const result = await window.overseer.setAnalysisMode({
         sessionId: identity.sessionId,
         connectionEpoch: identity.connectionEpoch,
@@ -1786,12 +1786,14 @@ function handleControlEvent(event: EventEnvelope) {
   if (started) activeTaskId = started;
   switch (event.type) {
     case "VoiceAnalysisModeChanged":
+      if (!running || !identity || event.connectionEpoch !== identity.connectionEpoch) break;
       analysisMode.setActive(event.payload.active);
       syncDesktopOrb(event.payload.active);
       void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
       break;
     case "UserTurnFinal":
-      if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
+      if (event.source === "openai" && !analysisMode.getState().active)
+        handleVoiceNativeInput(event.payload.text);
       break;
     case "TaskAccepted":
       if (!event.payload.queued) activeTaskId = event.taskId;
@@ -1987,6 +1989,9 @@ window.overseer.control.onStatus(() => {
   controlLost = true;
   if (!running) {
     identity = undefined;
+    analysisMode.setCallRunning(false);
+    syncDesktopOrb(false);
+    void bubbleClient.setAnalysisMode(false).catch(() => {});
     updateComposerAvailability();
     return;
   }

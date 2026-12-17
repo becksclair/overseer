@@ -14,6 +14,7 @@ export type AnalysisModeUiState = {
 
 export type AnalysisModeShortcutEvent = {
   key: string;
+  code?: string;
   metaKey?: boolean;
   ctrlKey?: boolean;
   shiftKey?: boolean;
@@ -47,7 +48,9 @@ function isEditableTarget(target: EventTarget | null | undefined): boolean {
  */
 export function isAnalysisModeShortcut(event: AnalysisModeShortcutEvent): boolean {
   if (event.repeat || event.defaultPrevented) return false;
-  if (typeof event.key !== "string" || event.key.toLowerCase() !== "a") return false;
+  const isKeyA =
+    event.code === "KeyA" || (typeof event.key === "string" && event.key.toLowerCase() === "a");
+  if (!isKeyA) return false;
   if (!event.shiftKey) return false;
   if (!event.metaKey && !event.ctrlKey) return false;
   if (event.altKey) return true;
@@ -94,6 +97,13 @@ export function createAnalysisModeController(
     if (active) root.dataset.analysisMode = "true";
     else delete root.dataset.analysisMode;
 
+    const wasPillFocused =
+      !active &&
+      typeof document !== "undefined" &&
+      document.activeElement !== null &&
+      typeof pill.contains === "function" &&
+      pill.contains(document.activeElement);
+
     pill.hidden = !active;
 
     toggleButton.hidden = !callRunning;
@@ -108,6 +118,10 @@ export function createAnalysisModeController(
     const actionsEnabled = callRunning && !busy;
     if (exitButton) exitButton.disabled = !actionsEnabled;
     if (forgetButton) forgetButton.disabled = !actionsEnabled;
+
+    if (wasPillFocused && !toggleButton.hidden && !toggleButton.disabled) {
+      toggleButton.focus?.();
+    }
   };
 
   const setActive = (active: boolean) => {

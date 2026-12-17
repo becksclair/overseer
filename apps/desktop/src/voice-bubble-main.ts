@@ -244,7 +244,8 @@ export function installVoiceBubble(options: {
   ipcMain.handle("voice-bubble-exit", async (event) => {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
     snapshotState = { active: false };
-    host.setLayout({ snapshotVisible: false });
+    presentation = { ...presentation, analysisMode: false };
+    host.setLayout({ snapshotVisible: false, analysisVisible: false });
     options.onBubbleExit?.();
     const exited = await host.exit();
     sendPresentation();
@@ -272,7 +273,13 @@ export function installVoiceBubble(options: {
     if (!ownsDesktop(event)) return { available: false, reason: "desktop window is unavailable" };
     const parsed = parseVoiceBubblePresentation(input, presentationEpoch, host.active());
     if (!parsed) return { available: false, reason: "invalid bubble presentation" };
-    presentation = { activity: parsed.activity, text: parsed.text, audio: parsed.audio };
+    presentation = {
+      activity: parsed.activity,
+      text: parsed.text,
+      audio: parsed.audio,
+      analysisMode: Boolean(parsed.analysisMode),
+    };
+    host.setLayout({ analysisVisible: Boolean(parsed.analysisMode) }, currentWorkArea());
     if (bubbleWindow.isDestroyed() || bubbleWindow.webContents.isDestroyed())
       return { available: false, reason: "voice bubble renderer is unavailable" };
     sendPresentation();

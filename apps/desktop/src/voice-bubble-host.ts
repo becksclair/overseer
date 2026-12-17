@@ -16,6 +16,8 @@ export interface BubbleLayout {
   snapshotVisible: boolean;
   /** The "Camera on" row is showing. */
   cameraVisible?: boolean;
+  /** The "Analysis mode" row is showing. */
+  analysisVisible?: boolean;
 }
 
 export interface BubbleWindow {
@@ -67,7 +69,10 @@ export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout
     };
   }
   const width = Math.min(COMPACT_BUBBLE_WIDTH, Math.max(1, workArea.width));
-  const rows = Number(layout.snapshotVisible) + Number(Boolean(layout.cameraVisible));
+  const rows =
+    Number(layout.snapshotVisible) +
+    Number(Boolean(layout.cameraVisible)) +
+    Number(Boolean(layout.analysisVisible));
   const targetHeight = COMPACT_BUBBLE_HEIGHT + rows * COMPACT_BUBBLE_ROW_HEIGHT;
   const height = Math.min(targetHeight, Math.max(1, workArea.height));
   return {
@@ -106,6 +111,7 @@ export function createVoiceBubbleHost(
   let compact = false;
   let snapshotVisible = false;
   let cameraVisible = false;
+  let analysisVisible = false;
   let lastWorkArea: BubbleBounds | undefined;
   let appliedBounds: BubbleBounds | undefined;
   let regionOperation: Promise<void> = Promise.resolve();
@@ -125,7 +131,12 @@ export function createVoiceBubbleHost(
   }
 
   function applyBounds(workArea: BubbleBounds) {
-    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible, cameraVisible });
+    const nextBounds = resolveBubbleBounds(workArea, {
+      compact,
+      snapshotVisible,
+      cameraVisible,
+      analysisVisible,
+    });
     if (sameBounds(appliedBounds, nextBounds)) return;
     appliedBounds = nextBounds;
     window.setBounds(nextBounds);
@@ -208,6 +219,7 @@ export function createVoiceBubbleHost(
   function setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds) {
     if (next.compact !== undefined) compact = next.compact;
     if (next.snapshotVisible !== undefined) snapshotVisible = next.snapshotVisible;
+    if (next.analysisVisible !== undefined) analysisVisible = next.analysisVisible;
     if (next.cameraVisible !== undefined) {
       // A live camera always has an indicator, even if the bubble was hidden before it came on.
       const cameOn = next.cameraVisible && !cameraVisible;
@@ -267,7 +279,7 @@ export function createVoiceBubbleHost(
     dispose,
     active: () => bubbleActive,
     visible: () => bubbleVisible,
-    layout: () => ({ compact, snapshotVisible, cameraVisible }),
+    layout: () => ({ compact, snapshotVisible, cameraVisible, analysisVisible }),
     canShowCamera,
   };
 }

@@ -167,6 +167,17 @@ describe("isAnalysisModeShortcut", () => {
         shortcut({ altKey: true, target: { tagName: "DIV" } as unknown as EventTarget }),
       ),
     ).toBe(true);
+    // macOS Option+Shift+A yields key="Å" while code="KeyA".
+    expect(
+      isAnalysisModeShortcut({
+        key: "Å",
+        code: "KeyA",
+        shiftKey: true,
+        metaKey: true,
+        altKey: true,
+        target: { tagName: "INPUT" } as unknown as EventTarget,
+      }),
+    ).toBe(true);
   });
 });
 

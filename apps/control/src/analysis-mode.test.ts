@@ -5,7 +5,8 @@ import { z } from "zod";
 import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator } from "./analysis-mode.ts";
-import { note } from "./diagnostic-note.ts";
+import { addDiagnosticSink, note, type DiagnosticFields } from "./diagnostic-note.ts";
+import { noteBrain } from "./diagnostic-sources.ts";
 import { Ledger } from "./ledger.ts";
 
 const MODEL = { instanceId: BRAIN_PROVIDER, model: "gpt-6.1-terra", options: [] };
@@ -163,5 +164,51 @@ describe("AnalysisModeCoordinator", () => {
     const r3 = await coordinator.ask(sessionId, "fresh diagnostic question", deps);
     expect(r3.ok).toBe(true);
     expect(fixture.requests[reqCountBefore]!.userTexts).toEqual(["fresh diagnostic question"]);
+
+    // 5. Post-exit ask() returns cancelled without resurrecting the ephemeral session.
+    await coordinator.exit(sessionId);
+    expect(coordinator.isActive(sessionId)).toBe(false);
+    const late = await coordinator.ask(sessionId, "late question after exit", deps);
+    expect(late).toEqual({
+      ok: false,
+      reason: "Analysis mode is not active.",
+      cancelled: true,
+    });
+    expect(coordinator.isActive(sessionId)).toBe(false);
+  });
+
+  test("noteBrain strips ephemeral Analysis Brain readout prose and FlightRecorder ignores analysis-brain events", () => {
+    const recorded: Array<{ type: string; fields: DiagnosticFields }> = [];
+    const detach = addDiagnosticSink({
+      record(type, fields = {}) {
+        recorded.push({ type, fields });
+      },
+      protect() {},
+    });
+    const recorder = new SessionFlightRecorder({
+      resolveUnscopedSession: () => "sess-privacy",
+    });
+    cleanups.push(() => {
+      detach();
+      recorder.close();
+    });
+
+    noteBrain({
+      type: "model.end",
+      threadId: "ephemeral:analysis-sess-privacy-1",
+      commandId: "analysis-1-1",
+      text: "Sad 0.94 detected with cueText keep voice gentle.",
+    } as Parameters<typeof noteBrain>[0]);
+
+    // Disk sink receives length metadata only, never raw readout text.
+    const rawEvent = recorded.find((e) => e.type === "model.end");
+    expect(rawEvent).toBeDefined();
+    expect(rawEvent!.fields.analysis).toBe(true);
+    expect(rawEvent!.fields.text).toBeUndefined();
+    expect(rawEvent!.fields.textLength).toBe(49);
+    expect(JSON.stringify(rawEvent!.fields)).not.toContain("Sad 0.94");
+
+    // FlightRecorder skips ephemeral Analysis Brain events so queries don't loop back into telemetry.
+    expect(recorder.query("sess-privacy").events).toHaveLength(0);
   });
 });
