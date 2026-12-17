@@ -15,7 +15,13 @@ import {
 } from "./camera-control.ts";
 
 const IDENTITY = { sessionId: "session-1", connectionEpoch: 2 };
-const CALL: CameraCall = { running: true, provider: "openai", identity: IDENTITY, standby: false };
+const CALL: CameraCall = {
+  running: true,
+  provider: "openai",
+  identity: IDENTITY,
+  standby: false,
+  indicator: true,
+};
 
 function frame(atMs: number): CameraFrame {
   return {
@@ -180,6 +186,8 @@ describe("camera button", () => {
     controller.update({ ...CALL, identity: undefined });
     await settle();
     expect(view()).toMatchObject({ visible: true, enabled: false });
+    controller.update({ ...CALL, indicator: false });
+    expect(controller.view().enabled).toBe(false);
     controller.update({ ...CALL, standby: true });
     expect(view()).toMatchObject({ visible: true, enabled: false });
   });

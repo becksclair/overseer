@@ -443,6 +443,7 @@ function reportBubblePresentationError(error: unknown) {
 async function enterVoiceBubble(): Promise<void> {
   try {
     await bubbleClient.enter();
+    syncCamera();
   } catch (error) {
     try {
       await exitVoiceBubble();
@@ -456,6 +457,7 @@ async function enterVoiceBubble(): Promise<void> {
 
 async function exitVoiceBubble(): Promise<void> {
   await bubbleClient.exit();
+  syncCamera();
 }
 
 function clearWorkStatus() {
@@ -1001,6 +1003,7 @@ function syncCamera() {
       ? { sessionId: identity.sessionId, connectionEpoch: identity.connectionEpoch }
       : undefined,
     standby: activity === "standby",
+    indicator: bubbleClient.active(),
   });
 }
 

@@ -41,6 +41,8 @@ export interface CameraCall {
   /** Absent until the control connection has said which session this is. */
   identity: CameraIdentity | undefined;
   standby: boolean;
+  /** The voice bubble is there to show that the camera is on. */
+  indicator: boolean;
 }
 
 /** A frame was accepted, refused for good (4xx), not delivered, or its session is gone. */
@@ -126,6 +128,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
     provider: "openai",
     identity: undefined,
     standby: false,
+    indicator: false,
   };
   let availability: boolean | undefined;
   let checking = 0;
@@ -134,6 +137,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
   let notice: string | undefined;
   let announcement = "";
 
+  const ready = () => call.identity !== undefined && !call.standby && call.indicator;
   const eligible = () => call.running && call.provider === "openai";
 
   const view = (): CameraView => {
@@ -142,7 +146,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       phase === "on" ? "Camera: On" : phase === "starting" ? "Camera: Starting" : "Camera: Off";
     return {
       visible,
-      enabled: visible && (phase !== "off" || (call.identity !== undefined && !call.standby)),
+      enabled: visible && (phase !== "off" || ready()),
       state: phase,
       pressed: phase === "on",
       label,
@@ -201,7 +205,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
   async function start() {
     if (phase !== "off" || !eligible() || availability !== true) return;
     const identity = call.identity;
-    if (!identity || call.standby) return;
+    if (!identity || !ready()) return;
     const run: Run = { identity, stopped: false, sending: false };
     current = run;
     phase = "starting";
