@@ -1,0 +1,225 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createCameraHost,
+  type CameraConnection,
+  type CameraHostPorts,
+  type CameraHostStopReason,
+} from "./camera-host.ts";
+
+const ID = "6f1d3c2e-0f35-4a55-9a43-0f2f1f3b1a10";
+const OTHER_ID = "0b0a4a7a-62c6-4f8e-a3a1-0a4a8f8c2d11";
+const CONNECTION: CameraConnection = { sessionId: "s 1", connectionEpoch: 3, clientId: "client-1" };
+
+function frameFor(cameraId = ID, atMs = 250) {
+  return {
+    cameraId,
+    atMs,
+    width: 640,
+    height: 360,
+    lumaWidth: 2,
+    lumaHeight: 2,
+    luma: Uint8Array.of(1, 2, 3, 4),
+    jpeg: Uint8Array.of(0xff, 0xd8, 0xff, 0xe0),
+  };
+}
+
+function fixture() {
+  const log: string[] = [];
+  const posts: Array<{ endpoint: string; headers: Record<string, string>; body: Uint8Array }> = [];
+  const stopped: Array<[string, CameraHostStopReason]> = [];
+  const state = {
+    connection: { ...CONNECTION } as CameraConnection | undefined,
+    reply: { ok: true, status: 204 } as { ok: boolean; status?: number },
+    holdPosts: false,
+    release: [] as Array<() => void>,
+  };
+  const ports: CameraHostPorts = {
+    connection: () => state.connection,
+    post: (request) => {
+      posts.push({ endpoint: request.endpoint, headers: request.headers, body: request.body });
+      log.push("post");
+      if (!state.holdPosts) return Promise.resolve(state.reply);
+      return new Promise((resolve, reject) => {
+        state.release.push(() => resolve(state.reply));
+        request.signal.addEventListener("abort", () => {
+          log.push("post aborted");
+          reject(new Error("aborted"));
+        });
+      });
+    },
+    remove: async (request) => {
+      log.push(`delete ${request.endpoint} ${request.headers["X-Camera-Id"]}`);
+    },
+    onActive: (active) => log.push(`active ${active}`),
+    onStopped: (cameraId, reason) => {
+      stopped.push([cameraId, reason]);
+      log.push(`stopped ${reason}`);
+    },
+  };
+  const host = createCameraHost(ports);
+  return { host, log, posts, stopped, state };
+}
+
+describe("camera host", () => {
+  test("begins only for the connection that is open", () => {
+    const { host, state } = fixture();
+    expect(host.begin({ cameraId: ID, sessionId: "other", connectionEpoch: 3 }).ok).toBe(false);
+    expect(host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 4 }).ok).toBe(false);
+    expect(host.begin({ cameraId: "nope", sessionId: "s 1", connectionEpoch: 3 }).ok).toBe(false);
+    expect(host.begin(null).ok).toBe(false);
+    state.connection = undefined;
+    expect(host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 }).ok).toBe(false);
+    expect(host.active()).toBe(false);
+  });
+
+  test("posts a frame with the contract's headers and the luma then JPEG body", async () => {
+    const { host, posts, log } = fixture();
+    expect(host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 })).toEqual({
+      ok: true,
+    });
+    expect(await host.frame(frameFor())).toBe("accepted");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera");
+    expect(posts[0]!.headers).toEqual({
+      "X-Client-Id": "client-1",
+      "X-Connection-Epoch": "3",
+      "X-Camera-Id": ID,
+      "Content-Type": "application/octet-stream",
+      "X-Frame-At-Ms": "250",
+      "X-Frame-Size": "640x360",
+      "X-Luma-Size": "2x2",
+    });
+    expect([...posts[0]!.body]).toEqual([1, 2, 3, 4, 0xff, 0xd8, 0xff, 0xe0]);
+    expect(log).toEqual(["active true", "post"]);
+  });
+
+  test("a 4xx is refused, a 5xx or no answer is failed, and neither ends the session", async () => {
+    const { host, state } = fixture();
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    state.reply = { ok: false, status: 409 };
+    expect(await host.frame(frameFor())).toBe("refused");
+    state.reply = { ok: false, status: 503 };
+    expect(await host.frame(frameFor())).toBe("failed");
+    state.reply = { ok: false };
+    expect(await host.frame(frameFor())).toBe("failed");
+    expect(host.active()).toBe(true);
+  });
+
+  test("refuses a frame that is malformed, for another camera, or before begin", async () => {
+    const { host, posts } = fixture();
+    expect(await host.frame(frameFor())).toBe("ended");
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    expect(await host.frame(frameFor(OTHER_ID))).toBe("ended");
+    expect(await host.frame({ ...frameFor(), luma: new Uint8Array(3) })).toBe("ended");
+    expect(posts).toHaveLength(0);
+  });
+
+  test("sends exactly one DELETE however many times the session is ended", async () => {
+    const { host, log } = fixture();
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    await Promise.all([host.end(ID), host.end(ID), host.stop("system"), host.stop("user")]);
+    await host.end(ID);
+    expect(log.filter((line) => line.startsWith("delete"))).toEqual([
+      `delete /v1/sessions/s%201/camera ${ID}`,
+    ]);
+    expect(host.active()).toBe(false);
+  });
+
+  test("ending for another camera id changes nothing", async () => {
+    const { host, log } = fixture();
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    await host.end(OTHER_ID);
+    await host.end(undefined);
+    expect(host.active()).toBe(true);
+    expect(log.some((line) => line.startsWith("delete"))).toBe(false);
+  });
+
+  test("a frame still on its way is aborted and settles before the DELETE goes out", async () => {
+    const { host, log, state } = fixture();
+    state.holdPosts = true;
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    const pending = host.frame(frameFor());
+    await Promise.resolve();
+    await host.end(ID);
+    expect(await pending).toBe("ended");
+    expect(log.slice(-3)).toEqual([
+      "active false",
+      "post aborted",
+      `delete /v1/sessions/s%201/camera ${ID}`,
+    ]);
+  });
+
+  test("a frame sent while one is on its way is not posted", async () => {
+    const { host, posts, state } = fixture();
+    state.holdPosts = true;
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    const first = host.frame(frameFor());
+    expect(await host.frame(frameFor(ID, 500))).toBe("failed");
+    expect(posts).toHaveLength(1);
+    state.release[0]!();
+    expect(await first).toBe("accepted");
+  });
+
+  test("stop tells the page before the DELETE", async () => {
+    const { host, log, stopped } = fixture();
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    await host.stop("system");
+    expect(stopped).toEqual([[ID, "system"]]);
+    expect(log).toEqual([
+      "active true",
+      "stopped system",
+      "active false",
+      `delete /v1/sessions/s%201/camera ${ID}`,
+    ]);
+  });
+
+  test("a changed connection ends the session on the next frame and on reconcile", async () => {
+    const first = fixture();
+    first.host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    first.state.connection = { ...CONNECTION, connectionEpoch: 4 };
+    expect(await first.host.frame(frameFor())).toBe("ended");
+    expect(first.stopped).toEqual([[ID, "connection-changed"]]);
+    expect(first.posts).toHaveLength(0);
+
+    const second = fixture();
+    second.host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    await second.host.reconcile();
+    expect(second.host.active()).toBe(true);
+    second.state.connection = undefined;
+    await second.host.reconcile();
+    expect(second.host.active()).toBe(false);
+    expect(second.log.filter((line) => line.startsWith("delete"))).toHaveLength(1);
+  });
+
+  test("beginning again closes the earlier session first, with its own DELETE", async () => {
+    const { host, log } = fixture();
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    host.begin({ cameraId: OTHER_ID, sessionId: "s 1", connectionEpoch: 3 });
+    await host.end(OTHER_ID);
+    expect(log.filter((line) => line.startsWith("delete"))).toEqual([
+      `delete /v1/sessions/s%201/camera ${ID}`,
+      `delete /v1/sessions/s%201/camera ${OTHER_ID}`,
+    ]);
+    expect(log.filter((line) => line.startsWith("active"))).toEqual([
+      "active true",
+      "active false",
+    ]);
+  });
+
+  test("a DELETE that fails still ends the session", async () => {
+    const { host } = fixture();
+    const failing = createCameraHost({
+      connection: () => CONNECTION,
+      post: async () => ({ ok: true }),
+      remove: async () => {
+        throw new Error("offline");
+      },
+      onActive: () => {},
+      onStopped: () => {},
+    });
+    failing.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+    await failing.end(ID);
+    expect(failing.active()).toBe(false);
+    expect(host.active()).toBe(false);
+  });
+});
