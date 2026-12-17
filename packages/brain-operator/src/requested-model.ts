@@ -19,11 +19,24 @@ export function requestedModel(body: unknown, modelId: string) {
     return { model: modelId, effort: "high" } as const;
   }
   if (!("input" in body) || !Array.isArray(body.input)) return;
-  // Pi appends this turn's configuration after any historical ones. With that format the
-  // top-level effort is a constant for cache reuse. Older models use the top level directly.
   const last: unknown = body.input.at(-1);
   if (!last || typeof last !== "object") return;
-  const source = "type" in last && last.type === "configuration_update" ? last : body;
+  // Pi pins the initial effort at top-level `body.reasoning` and inserts `configuration_update`
+  // items into `body.input` whenever effort changes, omitting repeats on unchanged turns. The
+  // latest `configuration_update` (if any) governs this request; otherwise the top level does.
+  let source: object = body;
+  for (let i = body.input.length - 1; i >= 0; i -= 1) {
+    const item: unknown = body.input[i];
+    if (
+      item &&
+      typeof item === "object" &&
+      "type" in item &&
+      item.type === "configuration_update"
+    ) {
+      source = item;
+      break;
+    }
+  }
   let effort: unknown = "unspecified";
   if ("reasoning" in source) {
     const reasoning = source.reasoning;

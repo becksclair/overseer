@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./codemode": "./src/codemode.ts",
     "./testing": "./src/testing/codex-sse-fixture.ts",
     "./testing/completions": "./src/testing/completions-fixture.ts",
     "./testing/anthropic": "./src/testing/anthropic-fixture.ts",
@@ -14,8 +15,10 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "1.6.0",
-    "@earendil-works/pi-ai": "1.6.0",
-    "@overseer/operator-contract": "workspace:*"
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-codemode": "1.10.0",
+    "@overseer/operator-contract": "workspace:*",
+    "quickjs-wasi": "3.6.2"
   }
 }

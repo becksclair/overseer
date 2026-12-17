@@ -1,0 +1,12 @@
+[install]
+# Allow immediate updates to the pinned Pi harness packages despite a global
+# minimumReleaseAge policy (e.g. ~/.bunfig.toml's 7-day wait). Bun requires
+# explicit package names rather than scope wildcards.
+minimumReleaseAgeExcludes = [
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-codemode",
+  "@earendil-works/pi-schema",
+  "@earendil-works/pi-telemetry",
+  "quickjs-wasi",
+]
