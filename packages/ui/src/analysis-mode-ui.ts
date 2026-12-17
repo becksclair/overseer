@@ -1,0 +1,223 @@
+/**
+ * Shared UI state and keyboard shortcut handling for Analysis Mode across Desktop, Android, and iPadOS.
+ *
+ * The controller owns only presentation: it mirrors the active flag onto the root element and
+ * banner/pill, exposes an accessible toggle button, and routes user actions to the callbacks
+ * supplied by the host app. It never decides on its own whether a call is running.
+ */
+
+export type AnalysisModeUiState = {
+  active: boolean;
+  callRunning: boolean;
+  busy: boolean;
+};
+
+export type AnalysisModeShortcutEvent = {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+  target?: EventTarget | null;
+};
+
+function tagNameOf(target: EventTarget | null | undefined): string {
+  if (!target || typeof target !== "object") return "";
+  const element = target as { tagName?: unknown; nodeName?: unknown };
+  if (typeof element.tagName === "string") return element.tagName.toUpperCase();
+  if (typeof element.nodeName === "string") return element.nodeName.toUpperCase();
+  return "";
+}
+
+function isEditableTarget(target: EventTarget | null | undefined): boolean {
+  const tag = tagNameOf(target);
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target && typeof target === "object") {
+    const element = target as { isContentEditable?: unknown };
+    if (element.isContentEditable === true) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true for Cmd+Shift+A / Ctrl+Shift+A (outside text inputs) or
+ * Cmd+Alt+Shift+A / Ctrl+Alt+Shift+A (anywhere) to toggle Analysis Mode.
+ */
+export function isAnalysisModeShortcut(event: AnalysisModeShortcutEvent): boolean {
+  if (event.repeat || event.defaultPrevented) return false;
+  const isKeyA =
+    event.code === "KeyA" || (typeof event.key === "string" && event.key.toLowerCase() === "a");
+  if (!isKeyA) return false;
+  if (!event.shiftKey) return false;
+  if (!event.metaKey && !event.ctrlKey) return false;
+  if (event.altKey) return true;
+  return !isEditableTarget(event.target);
+}
+
+export interface AnalysisModeElements {
+  root: HTMLElement; // e.g. document.documentElement (sets data-analysis-mode)
+  pill: HTMLElement; // active ANALYSIS MODE status banner/pill
+  toggleButton: HTMLButtonElement; // toggle enter/exit button
+  exitButton?: HTMLButtonElement; // explicit Exit button inside pill
+  forgetButton?: HTMLButtonElement; // explicit Exit & forget button inside pill
+  liveRegion?: HTMLElement; // screen-reader role="status" aria-live="polite"
+}
+
+export interface AnalysisModeCallbacks {
+  onEnter: () => Promise<void> | void;
+  onExit: (options: { forget: boolean }) => Promise<void> | void;
+}
+
+export interface AnalysisModeController {
+  getState(): AnalysisModeUiState;
+  setActive(active: boolean): void;
+  setCallRunning(running: boolean): void;
+  toggle(): Promise<void>;
+  handleKeydown(event: AnalysisModeShortcutEvent & { preventDefault?: () => void }): boolean;
+  dispose(): void;
+}
+
+export function createAnalysisModeController(
+  elements: AnalysisModeElements,
+  callbacks: AnalysisModeCallbacks,
+): AnalysisModeController {
+  const { root, pill, toggleButton, exitButton, forgetButton, liveRegion } = elements;
+  const state: AnalysisModeUiState = { active: false, callRunning: false, busy: false };
+
+  const announce = (message: string) => {
+    if (liveRegion) liveRegion.textContent = message;
+  };
+
+  const render = () => {
+    const { active, callRunning, busy } = state;
+
+    if (active) root.dataset.analysisMode = "true";
+    else delete root.dataset.analysisMode;
+
+    const wasPillFocused =
+      !active &&
+      typeof document !== "undefined" &&
+      document.activeElement !== null &&
+      typeof pill.contains === "function" &&
+      pill.contains(document.activeElement);
+
+    pill.hidden = !active;
+
+    toggleButton.hidden = !callRunning;
+    toggleButton.disabled = !callRunning || busy;
+    toggleButton.setAttribute("aria-pressed", String(active));
+    toggleButton.setAttribute("aria-label", active ? "Exit analysis" : "Analysis");
+    toggleButton.title = active ? "Exit Analysis Mode" : "Enter Analysis Mode";
+    toggleButton.dataset.state = active ? "active" : "inactive";
+    if (busy) toggleButton.setAttribute("aria-busy", "true");
+    else toggleButton.removeAttribute("aria-busy");
+
+    const actionsEnabled = callRunning && !busy;
+    if (exitButton) exitButton.disabled = !actionsEnabled;
+    if (forgetButton) forgetButton.disabled = !actionsEnabled;
+
+    if (wasPillFocused && !toggleButton.hidden && !toggleButton.disabled) {
+      toggleButton.focus?.();
+    }
+  };
+
+  const setActive = (active: boolean) => {
+    if (state.active === active) {
+      render();
+      return;
+    }
+    state.active = active;
+    announce(active ? "Analysis mode active." : "Analysis mode exited.");
+    render();
+  };
+
+  const setCallRunning = (running: boolean) => {
+    state.callRunning = running;
+    if (!running && state.active) {
+      state.active = false;
+      announce("Analysis mode exited.");
+    }
+    render();
+  };
+
+  const toggle = async () => {
+    if (state.busy || !state.callRunning) return;
+    state.busy = true;
+    render();
+    try {
+      if (state.active) {
+        await callbacks.onExit({ forget: false });
+        setActive(false);
+      } else {
+        await callbacks.onEnter();
+        if (state.callRunning) setActive(true);
+      }
+    } finally {
+      state.busy = false;
+      render();
+    }
+  };
+
+  const exitWith = async (forget: boolean) => {
+    if (state.busy || !state.callRunning || !state.active) return;
+    const restoreFocus =
+      typeof document !== "undefined" &&
+      document.activeElement !== null &&
+      typeof pill.contains === "function" &&
+      pill.contains(document.activeElement);
+    state.busy = true;
+    render();
+    try {
+      await callbacks.onExit({ forget });
+      setActive(false);
+    } finally {
+      state.busy = false;
+      render();
+      if (restoreFocus && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
+        toggleButton.focus?.();
+      }
+    }
+  };
+
+  const handleKeydown = (
+    event: AnalysisModeShortcutEvent & { preventDefault?: () => void },
+  ): boolean => {
+    if (!state.callRunning || state.busy) return false;
+    if (!isAnalysisModeShortcut(event)) return false;
+    event.preventDefault?.();
+    void toggle().catch(() => undefined);
+    return true;
+  };
+
+  const handleToggleClick = () => {
+    void toggle().catch(() => undefined);
+  };
+  const handleExitClick = () => {
+    void exitWith(false).catch(() => undefined);
+  };
+  const handleForgetClick = () => {
+    void exitWith(true).catch(() => undefined);
+  };
+
+  toggleButton.addEventListener("click", handleToggleClick);
+  exitButton?.addEventListener("click", handleExitClick);
+  forgetButton?.addEventListener("click", handleForgetClick);
+
+  render();
+
+  return {
+    getState: () => ({ ...state }),
+    setActive,
+    setCallRunning,
+    toggle,
+    handleKeydown,
+    dispose() {
+      toggleButton.removeEventListener("click", handleToggleClick);
+      exitButton?.removeEventListener("click", handleExitClick);
+      forgetButton?.removeEventListener("click", handleForgetClick);
+    },
+  };
+}
