@@ -86,6 +86,7 @@ export function createAnalysisModeController(
 ): AnalysisModeController {
   const { root, pill, toggleButton, exitButton, forgetButton, liveRegion } = elements;
   const state: AnalysisModeUiState = { active: false, callRunning: false, busy: false };
+  let callEpoch = 0;
 
   const announce = (message: string) => {
     if (liveRegion) liveRegion.textContent = message;
@@ -135,6 +136,7 @@ export function createAnalysisModeController(
   };
 
   const setCallRunning = (running: boolean) => {
+    if (state.callRunning !== running) callEpoch += 1;
     state.callRunning = running;
     if (!running && state.active) {
       state.active = false;
@@ -145,15 +147,16 @@ export function createAnalysisModeController(
 
   const toggle = async () => {
     if (state.busy || !state.callRunning) return;
+    const startedEpoch = callEpoch;
     state.busy = true;
     render();
     try {
       if (state.active) {
         await callbacks.onExit({ forget: false });
-        setActive(false);
+        if (callEpoch === startedEpoch) setActive(false);
       } else {
         await callbacks.onEnter();
-        if (state.callRunning) setActive(true);
+        if (state.callRunning && callEpoch === startedEpoch) setActive(true);
       }
     } finally {
       state.busy = false;
@@ -163,6 +166,7 @@ export function createAnalysisModeController(
 
   const exitWith = async (forget: boolean) => {
     if (state.busy || !state.callRunning || !state.active) return;
+    const startedEpoch = callEpoch;
     const restoreFocus =
       typeof document !== "undefined" &&
       document.activeElement !== null &&
@@ -172,7 +176,7 @@ export function createAnalysisModeController(
     render();
     try {
       await callbacks.onExit({ forget });
-      setActive(false);
+      if (callEpoch === startedEpoch) setActive(false);
     } finally {
       state.busy = false;
       render();

@@ -83,6 +83,7 @@ import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events"
 import "@fontsource-variable/dm-sans";
 import "./style.css";
 import "./ambient-app.css";
+import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
 import {
   type ClientDelivery,
@@ -128,6 +129,8 @@ import {
   type VoiceOrbActivity,
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
+import { createAnalysisModeController } from "@overseer/ui/analysis-mode-ui";
+import { createAnalysisModeControl } from "./analysis-mode-control.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
 import "@overseer/ui/voice-orb.css";
 
@@ -284,6 +287,11 @@ const loadMoreSessionsButton = $("#load-more-sessions") as HTMLButtonElement;
 const revokeButton = $("#revoke") as HTMLButtonElement;
 const conversation = $("#conversation");
 const connection = $("#connection");
+const analysisModeBanner = $("#analysis-mode-banner");
+const analysisModeToggle = $("#analysis-mode-toggle") as HTMLButtonElement;
+const analysisModeExit = $("#analysis-mode-exit") as HTMLButtonElement;
+const analysisModeForget = $("#analysis-mode-forget") as HTMLButtonElement;
+const analysisModeLive = $("#analysis-mode-live");
 const activity = $("#activity");
 const workStatusLabel = $("#work-status");
 const voiceToggle = $("#voice-toggle") as HTMLButtonElement;
@@ -442,7 +450,112 @@ let voiceNativePlaybackTurn: string | undefined;
 let controlSerial: Promise<unknown> = Promise.resolve();
 const commandReceipts = new AndroidCommandReceipts();
 const awaitingReceipts = new Map<string, ReturnType<typeof createAndroidCommand>>();
-const voiceCall = new AndroidVoiceLifecycle(renderCatalog);
+let currentActivity: VoiceOrbActivity | "connecting" = "idle";
+let voiceCallMinEpoch: number | undefined;
+const analysisModeControl = createAnalysisModeControl(async (message) => {
+  const { sent } = await Native.sendControl({ message });
+  if (!sent) throw new Error("Control connection is not ready");
+});
+let voiceCall!: AndroidVoiceLifecycle;
+
+function syncVoiceOrb(analysisModeOverride?: boolean) {
+  const orbActivity: VoiceOrbActivity =
+    currentActivity === "connecting" ? "thinking" : currentActivity;
+  voiceOrb.setState({
+    phase:
+      voiceCall?.phase === "active" && currentActivity === "connecting" ? "starting" : "active",
+    activity: orbActivity,
+    analysisMode: analysisModeOverride ?? analysisMode.getState().active,
+  });
+}
+
+const analysisMode = createAnalysisModeController(
+  {
+    root: document.documentElement,
+    pill: analysisModeBanner,
+    toggleButton: analysisModeToggle,
+    exitButton: analysisModeExit,
+    forgetButton: analysisModeForget,
+    liveRegion: analysisModeLive,
+  },
+  {
+    async onEnter() {
+      if (
+        voiceCall.phase !== "active" ||
+        activeProvider !== "openai" ||
+        !thread.ready ||
+        !thread.identity
+      ) {
+        const error = new Error("No active OpenAI voice call.");
+        showError(error);
+        throw error;
+      }
+      const generation = voiceCall.generation;
+      const { sessionId } = thread.identity;
+      try {
+        const response = await analysisModeControl.set(true);
+        if (
+          !voiceCall.isCurrent(generation) ||
+          voiceCall.phase !== "active" ||
+          activeProvider !== "openai" ||
+          thread.identity?.sessionId !== sessionId
+        ) {
+          throw new Error("Voice session changed.");
+        }
+        if (!response.active) throw new Error("Analysis mode did not activate.");
+        syncVoiceOrb(true);
+      } catch (error) {
+        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active") showError(error);
+        throw error;
+      }
+    },
+    async onExit({ forget }) {
+      if (
+        voiceCall.phase !== "active" ||
+        activeProvider !== "openai" ||
+        !thread.ready ||
+        !thread.identity
+      ) {
+        const error = new Error("No active OpenAI voice call.");
+        showError(error);
+        throw error;
+      }
+      const generation = voiceCall.generation;
+      const { sessionId } = thread.identity;
+      try {
+        const response = await analysisModeControl.set(false, forget);
+        if (
+          !voiceCall.isCurrent(generation) ||
+          voiceCall.phase !== "active" ||
+          activeProvider !== "openai" ||
+          thread.identity?.sessionId !== sessionId
+        ) {
+          throw new Error("Voice session changed.");
+        }
+        if (response.active) throw new Error("Analysis mode did not exit.");
+        syncVoiceOrb(false);
+      } catch (error) {
+        if (voiceCall.isCurrent(generation) && voiceCall.phase === "active") showError(error);
+        throw error;
+      }
+    },
+  },
+);
+window.addEventListener("keydown", (event) => {
+  analysisMode.handleKeydown(event);
+});
+
+function onVoicePhaseChanged() {
+  const running = voiceCall.phase === "active" && activeProvider === "openai";
+  analysisMode.setCallRunning(running);
+  if (!running) {
+    voiceCallMinEpoch = undefined;
+    syncVoiceOrb(false);
+  }
+  renderCatalog();
+}
+
+voiceCall = new AndroidVoiceLifecycle(onVoicePhaseChanged);
 function currentScreenCall() {
   if (
     !thread.ready ||
@@ -901,6 +1014,7 @@ function stopTarget() {
   );
 }
 function setActivity(value: VoiceOrbActivity | "connecting") {
+  currentActivity = value;
   document.documentElement.dataset.activity = value;
   activity.hidden = value === "idle";
   activity.textContent = value === "idle" ? "Ready" : value[0]!.toUpperCase() + value.slice(1);
@@ -915,11 +1029,7 @@ function setActivity(value: VoiceOrbActivity | "connecting") {
     voiceCall.phase === "active" ? "End voice call" : "Start voice call",
   );
   threadVoiceToggle.setAttribute("aria-pressed", String(voiceCall.phase === "active"));
-  const orbActivity: VoiceOrbActivity = value === "connecting" ? "thinking" : value;
-  voiceOrb.setState({
-    phase: voiceCall.phase === "active" && value === "connecting" ? "starting" : "active",
-    activity: orbActivity,
-  });
+  syncVoiceOrb();
   const states = window.overseerAndroidAcceptance?.states;
   if (states && states.at(-1) !== value && states.length < 64) states.push(value);
 }
@@ -1502,8 +1612,26 @@ function handleEvent(event: EventEnvelope, replay: boolean) {
     updateComposer();
   }
   switch (event.type) {
+    case "VoiceAnalysisModeChanged":
+      if (
+        voiceCall.phase !== "active" ||
+        activeProvider !== "openai" ||
+        !thread.identity ||
+        event.sessionId !== thread.identity.sessionId ||
+        voiceCallMinEpoch === undefined ||
+        event.connectionEpoch < voiceCallMinEpoch
+      )
+        return;
+      analysisMode.setActive(event.payload.active);
+      syncVoiceOrb(event.payload.active);
+      return;
     case "UserTurnFinal":
-      if (!replay && voiceCall.phase === "active" && event.source === "openai")
+      if (
+        !replay &&
+        voiceCall.phase === "active" &&
+        event.source === "openai" &&
+        !analysisMode.getState().active
+      )
         handleVoiceNativeInput(event.payload.text);
       return;
     case "TaskAccepted":
@@ -1624,6 +1752,7 @@ async function onControlMessage(raw: string) {
     screenShare.receive(message);
     return;
   }
+  if (analysisModeControl.handleResult(message)) return;
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
     geminiHost?.acceptControl(message as unknown as GeminiControlServerMessage);
     return;
@@ -1988,6 +2117,9 @@ async function recoverOpenAiMedia() {
       reason: "media-recovery",
     });
     if (repair !== mediaRecovery || thread.identity !== session) return;
+    analysisMode.setActive(false);
+    syncVoiceOrb(false);
+    voiceCallMinEpoch = session.connectionEpoch;
     const replacement = await startOpenAiMedia(session, repair.generation, repair.callId, true);
     if (repair !== mediaRecovery) return;
     if (!replacement.sessionStarted) throw new Error("Replacement voice peer disconnected");
@@ -2450,6 +2582,7 @@ async function startVoice(options?: { assistant?: boolean; captureId?: string })
         voiceCall.assertCurrent(generation);
         if (current.provider === "openai") {
           if (thread.identity !== current) throw new Error("Voice control connection was replaced");
+          voiceCallMinEpoch = current.connectionEpoch;
           if (options?.captureId)
             screenShare.bind(options.captureId, {
               sessionId: current.sessionId,
@@ -2495,6 +2628,10 @@ async function releaseVoice(
   nativeBackgroundFence: boolean,
   playAfterCall = false,
 ) {
+  voiceCallMinEpoch = undefined;
+  analysisModeControl.rejectPending("Voice call ended");
+  analysisMode.setCallRunning(false);
+  syncVoiceOrb(false);
   screenShare.clear();
   spokenFarewell?.close();
   spokenFarewell = undefined;
@@ -3499,6 +3636,7 @@ void Native.addListener("controlStatus", (event) => {
   draftCard.show(null);
   const message = "Control disconnected before acknowledgement";
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
+  analysisModeControl.rejectPending("Control disconnected before analysis mode updated");
   thread.disconnect(message);
   if (event.terminal) {
     thread.forget();

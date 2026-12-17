@@ -350,6 +350,30 @@ describe("createAnalysisModeController", () => {
     expect(toggleButton.disabled).toBe(false);
   });
 
+  test("stale onEnter resolution after a call ends and a new call starts does not activate the new call", async () => {
+    let resolveEnter!: () => void;
+    const harness = createHarness({
+      onEnter: () =>
+        new Promise<void>((resolve) => {
+          harness.calls.push("enter");
+          resolveEnter = resolve;
+        }),
+    });
+
+    harness.controller.setCallRunning(true);
+    const pending = harness.controller.toggle();
+    harness.controller.setCallRunning(false);
+    harness.controller.setCallRunning(true);
+
+    resolveEnter();
+    await pending;
+    expect(harness.controller.getState()).toEqual({
+      active: false,
+      callRunning: true,
+      busy: false,
+    });
+  });
+
   test("handleKeydown ignores shortcuts when no call is running or busy", async () => {
     let prevented = 0;
     const idle = createHarness();

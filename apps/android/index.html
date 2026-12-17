@@ -24,6 +24,18 @@
         </div>
         <div class="page-header__actions">
           <span id="connection" class="status-pill" hidden></span>
+          <button
+            id="analysis-mode-toggle"
+            class="analysis-mode-toggle"
+            type="button"
+            aria-pressed="false"
+            aria-label="Analysis"
+            title="Enter Analysis Mode"
+            hidden
+          >
+            <span class="analysis-mode-toggle__dot" aria-hidden="true"></span>
+            <span class="analysis-mode-toggle__text">Analysis</span>
+          </button>
           <div id="app-chrome-root"></div>
         </div>
       </header>
@@ -49,6 +61,35 @@
         <div id="orb" class="orb" aria-hidden="true">
           <span id="android-orb-host"></span>
         </div>
+        <div
+          id="analysis-mode-banner"
+          class="analysis-mode-pill"
+          role="region"
+          aria-label="Analysis Mode"
+          hidden
+        >
+          <span class="analysis-mode-pill__dot" aria-hidden="true"></span>
+          <span class="analysis-mode-pill__label">ANALYSIS MODE</span>
+          <span class="analysis-mode-pill__actions">
+            <button id="analysis-mode-exit" class="analysis-mode-pill__action" type="button">
+              Exit
+            </button>
+            <button
+              id="analysis-mode-forget"
+              class="analysis-mode-pill__action analysis-mode-pill__action--forget"
+              type="button"
+            >
+              Exit &amp; forget
+            </button>
+          </span>
+        </div>
+        <span
+          id="analysis-mode-live"
+          class="analysis-mode-sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        ></span>
         <p id="activity" aria-live="polite" hidden>Ready</p>
         <p id="work-status" class="work-status" aria-live="polite" hidden></p>
         <button
