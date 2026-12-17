@@ -58,11 +58,11 @@ async function setupAnalysisCall(
     },
     classify: async (req) => {
       classifyCalls.push(req);
-      return { intent: "none", confidence: 0.99 };
+      return "none";
     },
     judgeRegister: async (dialogue) => {
       registerCalls.push(dialogue);
-      return { register: "playful", confidence: 0.95 };
+      return { register: "friendly", confidence: 0.95 };
     },
     onTurn: (turn) => turns.push(turn),
     onAnalysisModeChanged: (change) => {
