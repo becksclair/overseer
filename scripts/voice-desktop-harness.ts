@@ -854,7 +854,7 @@ async function main() {
               ),
               readPartnerWork(trace, startedAt),
             );
-            if (cues.said(cue)) return;
+            if (cues.said(cue, partner.given(cue))) return;
             if (events.some((event) => event.type === "overseer.farewell.ended"))
               throw new Error(`She ended the call before the partner said "${cue}"`);
             if (activity === "Ready") throw new Error("The call dropped");

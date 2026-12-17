@@ -276,12 +276,13 @@ export function cueListener() {
     hear(text: string) {
       heard += text;
     },
-    said(cue: string): boolean {
+    /** A cue said before its line was `given` is a slip. It is passed over, and has to come again. */
+    said(cue: string, given = true): boolean {
       // Padded so a cue matches whole words, and positions survive text appended later.
       const at = ` ${words(heard)} `.indexOf(` ${cue} `, from);
       if (at < 0) return false;
       from = at + cue.length + 1;
-      return true;
+      return given;
     },
   };
 }

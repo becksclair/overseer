@@ -592,6 +592,8 @@ export function partnerCues(scene: Fixture["scene"], play: Fixture["play"] = "de
     get awaitsWork() {
       return !speaking && steps[next]?.interrupts === true;
     },
+    /** Whether the line that holds this cue has had its turn. */
+    given: (cue: string) => lines.some(({ text }) => has(text, cue)),
     receipts(): PartnerReceipts {
       return structuredClone({
         conversation: "staged-partner",
