@@ -40,7 +40,10 @@ import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraAffectSessions, createOpenAiAffectJudgeFactory } from "./camera-affect-sessions.ts";
 import { CameraSessions, createCameraWatcher } from "./camera-sessions.ts";
+import { LookRayPlacesResolver } from "./look-ray-places.ts";
+import { googlePlaceSearch, photonPlaceSearch } from "./phone-places.ts";
 import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
@@ -353,6 +356,7 @@ async function startDaemon(
     resolveUnscopedSession: () => voice?.singleActiveOpenAiSessionId(),
   });
   const affectTrace = new AffectTraceRing();
+  const spatialTrace = new SpatialTraceRing();
   const hindsight = configureHindsight(
     ledger.database,
     memoryProfile === "production" ? installedMemory : process.env,
@@ -482,6 +486,14 @@ async function startDaemon(
   const cameraKeyFile =
     process.env.OVERSEER_CAMERA === "1" ? fireworksKeyFromEnvironment(process.env) : undefined;
   let cameraAffect: CameraAffectSessions | undefined;
+  const lookRayPlaces = cameraKeyFile
+    ? new LookRayPlacesResolver({
+        search: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+          ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+          : photonPlaceSearch(),
+        onError: (message) => console.log(message),
+      })
+    : undefined;
   const camera = cameraKeyFile
     ? new CameraSessions({
         createWatcher: createCameraWatcher(
@@ -492,6 +504,8 @@ async function startDaemon(
         ),
         note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
         onEnded: (sessionId) => cameraAffect?.closeSession(sessionId),
+        spatialTrace,
+        lookRayPlaces,
         log: (message) => console.log(message),
       })
     : undefined;
@@ -503,6 +517,8 @@ async function startDaemon(
       isStandby: (sessionId) => openAiRealtime.isCallInStandby(sessionId),
       isAnalysisMode: (sessionId) => openAiRealtime.isAnalysisMode(sessionId),
       affectTrace,
+      spatialTrace,
+      latestPose: (sessionId) => camera.latestPose(sessionId),
       noteAffect: (sessionId, affectNote) => openAiRealtime.noteCameraAffect(sessionId, affectNote),
       onDiagnostic: (sessionId, event) =>
         note("camera.affect", {
@@ -705,6 +721,7 @@ async function startDaemon(
         : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
       flightRecorder,
       affectTrace,
+      spatialTrace,
     },
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
@@ -836,6 +853,8 @@ async function startDaemon(
         } finally {
           flightRecorder.close();
           affectTrace.clearAll();
+          spatialTrace.clearAll();
+          lookRayPlaces?.clearAll();
           ledger.close();
           await diagnostics?.close();
         }

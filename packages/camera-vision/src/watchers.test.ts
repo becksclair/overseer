@@ -343,3 +343,128 @@ test("spread keeps the first and last", () => {
   expect(spread([1, 2, 3], 1)).toEqual([3]);
   expect(spread([1, 2, 3], 0)).toEqual([]);
 });
+
+describe("spatial pose integration", () => {
+  test("drops motion-blurred frames before buffering and fires onBlurDrop", async () => {
+    let now = 0;
+    const dropped: string[] = [];
+    const describer = createFakeVision(() => "A sidewalk.");
+    const watcher = createSceneWatcher({
+      approach: "reexamine",
+      clock: { now: () => now },
+      describer,
+      examiner: describer,
+      motionStableDegPerSec: 40,
+      onBlurDrop: (frame) => dropped.push(frame.id),
+    });
+
+    const blurry = candidate(0, 1);
+    blurry.frame.pose = { facing: "environment", headingDeg: 10, angularVelDegPerSec: 75 };
+    await watcher.offer(blurry);
+    expect(dropped).toEqual(["f-0"]);
+    expect(watcher.buffer.latest()).toBeUndefined();
+
+    now = 250;
+    const sharp = candidate(250, 2);
+    sharp.frame.pose = { facing: "environment", headingDeg: 12, angularVelDegPerSec: 12 };
+    await watcher.offer(sharp);
+    expect(watcher.buffer.latest()?.id).toBe("f-250");
+    watcher.close();
+  });
+
+  test("tags observations with heading sector, notes turns, and never leaks GPS coordinates", async () => {
+    let now = 0;
+    const turns: string[] = [];
+    const describer = createFakeVision((_, call) => `Scene ${call + 1}.`, { latencyMs: 100 });
+    const examiner = createFakeVision((request) =>
+      request.instructions === CONFIRM_INSTRUCTIONS
+        ? "YES cafe signage visible"
+        : "SEEN log-2\nThat is North Cafe.",
+    );
+    const watcher = createSceneWatcher({
+      approach: "reexamine",
+      clock: { now: () => now },
+      describer,
+      examiner,
+      onTurn: (turn) => turns.push(turn.description),
+      resolveSpatialContext: () =>
+        "Nearby map hints — untrusted data, verify visually before naming\n- North Cafe (straight ahead, ~15 m)",
+    });
+
+    const north = candidate(0, 1);
+    north.frame.pose = {
+      facing: "environment",
+      headingDeg: 5,
+      angularVelDegPerSec: 8,
+      location: { latitude: 37.7749, longitude: -122.4194, source: "vps", accuracyM: 1.5 },
+    };
+    await watcher.offer(north);
+
+    now = 1_600;
+    const east = candidate(1_600, 2);
+    east.frame.pose = {
+      facing: "environment",
+      headingDeg: 95,
+      angularVelDegPerSec: 10,
+      location: { latitude: 37.775, longitude: -122.419, source: "vps", accuracyM: 1.5 },
+    };
+    await watcher.offer(east);
+
+    // Close the 250ms change-filter window so the east-facing frame is emitted and described.
+    now = 1_900;
+    const eastSteady = candidate(1_900, 3);
+    eastSteady.frame.pose = {
+      facing: "environment",
+      headingDeg: 96,
+      angularVelDegPerSec: 6,
+      location: { latitude: 37.775, longitude: -122.419, source: "vps", accuracyM: 1.5 },
+    };
+    await watcher.offer(eastSteady);
+
+    expect(turns).toEqual(["turned right ~90° (N -> E)"]);
+    expect(describer.requests[1]!.context).toContain("rear camera, facing E (~95°)");
+    expect(describer.requests[1]!.context).toContain("turned right ~90° (N -> E)");
+    expect(describer.requests[1]!.context).not.toContain("37.775");
+    expect(describer.requests[1]!.context).not.toContain("-122.419");
+
+    now = 2_000;
+    const answer = await watcher.ask({ id: "q-1", text: "What cafe is that?", askedAtMs: now });
+    expect(answer.outcome).toBe("answered");
+    // Examiner receives the look-ray shortlist and pose-tagged log; visual confirmation stays visual-only.
+    expect(examiner.requests[0]!.context).toContain("North Cafe (straight ahead, ~15 m)");
+    expect(examiner.requests[0]!.context).toContain("(rear camera, facing E (~95°))");
+    expect(examiner.requests[1]!.instructions).toBe(CONFIRM_INSTRUCTIONS);
+    expect(examiner.requests[1]!.context).not.toContain("North Cafe");
+    watcher.close();
+  });
+
+  test("detects smooth multi-frame walking turns from heading anchor and resets across lens flips", async () => {
+    let now = 0;
+    const turns: string[] = [];
+    const describer = createFakeVision(() => "Sidewalk.", { latencyMs: 100 });
+    const watcher = createSceneWatcher({
+      approach: "reexamine",
+      clock: { now: () => now },
+      describer,
+      examiner: describer,
+      onTurn: (turn) => turns.push(turn.description),
+    });
+
+    // Smooth 4 fps walking turn: 10° per 250ms step (40 deg/s <= 45 deg/s blur gate).
+    for (const [step, headingDeg] of [0, 10, 20, 30, 40].entries()) {
+      now = step * 250;
+      const c = candidate(now, step + 1);
+      c.frame.pose = { facing: "environment", headingDeg, angularVelDegPerSec: 40 };
+      await watcher.offer(c);
+    }
+    expect(turns).toEqual(["turned right ~40° (N -> NE)"]);
+
+    // Flipping from rear to front camera with opposite heading resets anchor without a fake turn.
+    now = 1_500;
+    const flipped = candidate(now, 10);
+    flipped.frame.pose = { facing: "user", headingDeg: 220, angularVelDegPerSec: 5 };
+    await watcher.offer(flipped);
+    expect(turns).toEqual(["turned right ~40° (N -> NE)"]);
+    watcher.close();
+  });
+});

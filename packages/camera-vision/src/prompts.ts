@@ -81,9 +81,10 @@ export function sceneTime(ms: SceneMs): string {
 export function timeline(observations: readonly Observation[]): string {
   if (observations.length === 0) return "(no entries yet)";
   return observations
-    .map(
-      (entry) => `[${entry.id}] ${sceneTime(entry.fromMs)}-${sceneTime(entry.toMs)} ${entry.text}`,
-    )
+    .map((entry) => {
+      const tag = entry.poseTag ? ` (${entry.poseTag})` : "";
+      return `[${entry.id}] ${sceneTime(entry.fromMs)}-${sceneTime(entry.toMs)}${tag} ${entry.text}`;
+    })
     .join("\n");
 }
 
@@ -92,10 +93,12 @@ export function questionContext(
   askedAtMs: SceneMs,
   observations?: readonly Observation[],
   forgot = false,
+  spatialContext?: string,
 ): string {
   const heading = forgot ? "Visual log (anything earlier has been forgotten)" : "Visual log";
   const log = observations ? `${heading}:\n${timeline(observations)}\n\n` : "";
-  return `${log}Time now: ${sceneTime(askedAtMs)}\nQuestion: ${question}`;
+  const spatial = spatialContext?.trim() ? `${spatialContext.trim()}\n\n` : "";
+  return `${log}${spatial}Time now: ${sceneTime(askedAtMs)}\nQuestion: ${question}`;
 }
 
 export interface ParsedAnswer {

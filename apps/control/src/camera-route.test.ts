@@ -160,4 +160,111 @@ describe("camera route", () => {
     expect((await request("POST")).status).toBe(403);
     taken.socket.close();
   });
+
+  test("accepts enrolled mobile device camera uploads with validated x-camera-pose", async () => {
+    const { uploads, stopped } = await setup();
+    const service = createControlService({
+      port: 0,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer phone"
+          ? { kind: "device", deviceId: "s26-1" }
+          : false,
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+      camera: {
+        frame(upload: CameraUpload) {
+          uploads.push(upload);
+          return true;
+        },
+        isOn: () => uploads.length > 0,
+        stop: (_: string, cameraId: string) => void stopped.push(cameraId),
+        closeConnection() {},
+        closeAll() {},
+      },
+      canStartCamera: () => true,
+    });
+    closers.push(() => service.close());
+
+    const avail = await (
+      await fetch(`http://127.0.0.1:${service.port}/v1/camera`, {
+        headers: { Authorization: "Bearer phone" },
+      })
+    ).json();
+    expect(avail).toEqual({ available: true });
+
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { Authorization: "Bearer phone" },
+    } as never);
+    const ready = Promise.withResolvers<number>();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
+      if (message.type === "session") ready.resolve(message.connectionEpoch);
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    socket.send(
+      JSON.stringify({ type: "start", sessionId: "walk-1", provider: "openai", owner: "android" }),
+    );
+    const epoch = await ready.promise;
+
+    const frameBody = new Uint8Array([
+      ...new Uint8Array(LUMA.width * LUMA.height).fill(4),
+      ...JPEG,
+    ]);
+    const poseHeader = JSON.stringify({
+      facing: "environment",
+      headingDeg: -10,
+      pitchDeg: 5,
+      rollDeg: -2,
+      angularVelDegPerSec: 12,
+      location: { latitude: 37.7749, longitude: -122.4194, accuracyM: 1.5, source: "vps" },
+    });
+    const ok = await fetch(`http://127.0.0.1:${service.port}/v1/sessions/walk-1/camera`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer phone",
+        "x-connection-epoch": String(epoch),
+        "x-camera-id": "s26-cam-001",
+        "x-frame-at-ms": "250",
+        "x-frame-size": "640x360",
+        "x-luma-size": `${LUMA.width}x${LUMA.height}`,
+        "x-camera-pose": poseHeader,
+      },
+      body: frameBody,
+    });
+    expect(ok.status).toBe(204);
+    expect(uploads.at(-1)?.pose).toMatchObject({
+      facing: "environment",
+      headingDeg: 350,
+      pitchDeg: 5,
+      location: { source: "vps", accuracyM: 1.5 },
+    });
+
+    const badPose = await fetch(`http://127.0.0.1:${service.port}/v1/sessions/walk-1/camera`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer phone",
+        "x-connection-epoch": String(epoch),
+        "x-camera-id": "s26-cam-001",
+        "x-frame-at-ms": "500",
+        "x-frame-size": "640x360",
+        "x-luma-size": `${LUMA.width}x${LUMA.height}`,
+        "x-camera-pose": JSON.stringify({
+          location: { latitude: 999, longitude: 0, source: "gps" },
+        }),
+      },
+      body: frameBody,
+    });
+    expect(badPose.status).toBe(400);
+
+    const stopRes = await fetch(`http://127.0.0.1:${service.port}/v1/sessions/walk-1/camera`, {
+      method: "DELETE",
+      headers: {
+        Authorization: "Bearer phone",
+        "x-connection-epoch": String(epoch),
+        "x-camera-id": "s26-cam-001",
+      },
+    });
+    expect(stopRes.status).toBe(204);
+    expect(stopped).toContain("s26-cam-001");
+    socket.close();
+  });
 });

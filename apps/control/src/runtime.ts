@@ -18,6 +18,7 @@ import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
 import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
@@ -353,6 +354,7 @@ export type OperatorRuntimeOptions = Omit<
     model: OperatorModelSelection;
     flightRecorder?: SessionFlightRecorder;
     affectTrace?: AffectTraceRing;
+    spatialTrace?: SpatialTraceRing;
   };
   desktop?: {
     installed: () => boolean;
@@ -1934,6 +1936,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       options.camera?.closeSession(sessionId);
       options.cameraAffect?.closeSession(sessionId);
       options.analysisMode?.affectTrace?.clearSession(sessionId);
+      options.analysisMode?.spatialTrace?.clearSession(sessionId);
       options.analysisMode?.flightRecorder?.clearSession(sessionId);
       void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
     }
@@ -5955,6 +5958,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             active: options.camera?.isOn(sessionId) ?? false,
             affectEnabled: options.cameraAffect !== undefined,
             baselineReady: affectStatus?.baselineReady ?? false,
+            spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
           },
           tasks: {
             active: activeTask
@@ -5975,6 +5979,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         model: cfg.model,
         flightRecorder: cfg.flightRecorder,
         affectTrace: cfg.affectTrace,
+        spatialTrace: cfg.spatialTrace,
         getSessionState,
         getSessionToolBinding: buildSessionBinding,
       });
@@ -6246,6 +6251,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       closing = true;
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
       options.analysisMode?.affectTrace?.clearAll();
+      options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);

@@ -18,6 +18,7 @@ import {
   PERCEIVED_STATES,
   createAffectPolicyController,
   createDecisionsAffectJudge,
+  gateAffectTriggerForDevicePose,
   type AffectDiagnosticEvent,
   type AffectJudge,
   type AffectPolicyController,
@@ -25,9 +26,11 @@ import {
   type CameraFrame,
   type DialogueTurn,
 } from "@overseer/camera-affect";
+import type { FramePose } from "@overseer/camera-vision";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
 import { z } from "zod";
 import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { summarizeFramePose, type SpatialTraceRing } from "./analysis-spatial-trace.ts";
 
 const TriggerReasonSchema = z.enum([
   "sustained_delta",
@@ -141,6 +144,10 @@ export interface CameraAffectSessionsOptions {
   isAnalysisMode?: (sessionId: string) => boolean;
   /** Strictly RAM-only trace ring for Analysis Mode `inspect_affect_history`. Never persisted. */
   affectTrace?: Pick<AffectTraceRing, "record" | "clearSession" | "clearAll">;
+  /** Strictly RAM-only spatial trace ring for Analysis Mode `inspect_spatial_history`. */
+  spatialTrace?: Pick<SpatialTraceRing, "record">;
+  /** Reads the active camera session's latest mobile device pose for rear-camera/shake gating. */
+  latestPose?: (sessionId: string) => FramePose | undefined;
   /** Optional owner gate status label for live inspection. */
   ownerGateStatus?: (sessionId: string) => string | undefined;
   /** Delivers the chosen tier (`enabled`, `attune`, `soft_inquire`, `direct_inquire`) to the voice gateway. */
@@ -199,6 +206,61 @@ export class CameraAffectSessions {
     entry.baselineReady = snapshot.baselineReady;
     try {
       const analysisMode = this.#options.isAnalysisMode?.(sessionId) ?? false;
+      const devicePose = this.#options.latestPose?.(sessionId);
+      const gated = gateAffectTriggerForDevicePose(snapshot, devicePose);
+      if (devicePose) {
+        const poseSummary = summarizeFramePose(devicePose, !gated.gate.shakeHold);
+        this.#options.spatialTrace?.record(sessionId, {
+          kind: "affect_pose_gate",
+          ...(poseSummary ? { pose: poseSummary } : {}),
+          affectGate: {
+            allowInference: gated.gate.allowInference,
+            ...(gated.gate.pauseReason ? { pauseReason: gated.gate.pauseReason } : {}),
+            shakeHold: gated.gate.shakeHold,
+            deltaWeight: gated.gate.deltaWeight,
+            ...(gated.suppressedReason ? { suppressedReason: gated.suppressedReason } : {}),
+          },
+        });
+      }
+
+      if (!gated.allow) {
+        const ownerGateStatus =
+          gated.suppressedReason === "rear_camera"
+            ? "disabled"
+            : (this.#options.ownerGateStatus?.(sessionId) ?? "owner");
+        this.#options.affectTrace?.record(sessionId, {
+          triggerReason: snapshot.reason,
+          baselineReady: snapshot.baselineReady,
+          baselineSamples: snapshot.baselineSampleCount,
+          smoothedDeltas: { ...snapshot.deltas },
+          fatigue: {
+            perclos30s: snapshot.fatigue.perclos30s,
+            blinkCount: snapshot.fatigue.slowBlinkCount30s,
+            yawnCount: snapshot.fatigue.yawnCount60s,
+            meanBlinkDurationMs: snapshot.fatigue.meanBlinkDurationMs,
+            headDroopSustainedMs: snapshot.fatigue.headDroopSustainedMs,
+          },
+          contradictions: [...snapshot.contradictions],
+          effectiveAction: "remain_silent",
+          suppressedReason: gated.suppressedReason ?? null,
+          cueText: null,
+          ownerGateStatus,
+          analysisSuppressed: analysisMode,
+        });
+        this.#options.onDiagnostic?.(sessionId, {
+          kind: "affect.suppressed",
+          atMs: snapshot.atMs,
+          reason: snapshot.reason,
+          effectiveTier: "remain_silent",
+          ownerGateStatus: gated.suppressedReason === "rear_camera" ? "disabled" : undefined,
+        });
+        return {
+          accepted: true,
+          effectiveAction: "remain_silent",
+          ...(gated.suppressedReason ? { suppressedReason: gated.suppressedReason } : {}),
+        };
+      }
+
       if (!analysisMode) {
         this.#options.noteAffect(sessionId, {
           kind: "enabled",
@@ -206,14 +268,19 @@ export class CameraAffectSessions {
         });
       }
 
+      const activeSnapshot = gated.snapshot;
       const dialogue =
-        snapshot.recentDialogue.length > 0
-          ? snapshot.recentDialogue
+        activeSnapshot.recentDialogue.length > 0
+          ? activeSnapshot.recentDialogue
           : (this.#options.recentDialogue?.(sessionId) ?? []).slice(-6);
       const enriched: AffectTriggerSnapshot =
-        dialogue === snapshot.recentDialogue ? snapshot : { ...snapshot, recentDialogue: dialogue };
+        dialogue === activeSnapshot.recentDialogue
+          ? activeSnapshot
+          : { ...activeSnapshot, recentDialogue: dialogue };
 
-      const frames = this.#options.recentFrames(sessionId);
+      const frames = this.#options
+        .recentFrames(sessionId)
+        .filter((frame) => frame.pose?.facing !== "environment");
       const standby = this.#options.isStandby?.(sessionId) ?? false;
 
       const result = await entry.policy.evaluate({
