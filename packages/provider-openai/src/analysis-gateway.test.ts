@@ -646,14 +646,37 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       "What did the affect judge score just now?",
     ]);
 
-    // Plain "Kate, exit analysis mode" + speech_stopped STILL waits userTurnGapMs for "and forget this".
+    // Mid-question delegation followed by speech_started + streaming deltas does NOT snap back to 200ms while speaking.
+    const beforeDelegatedPause = ctx.questions.length;
+    ctx.emitUserDelta("Why did the");
+    ctx.socket.emit({
+      type: "session.delegation.created",
+      event_id: "ev-del-mid",
+      delegation: { id: "del-mid-1", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(40);
+    ctx.emitSpeechStarted();
+    await Bun.sleep(40);
+    ctx.emitUserDelta(" affect judge");
+    await Bun.sleep(240);
+    expect(ctx.questions.length).toBe(beforeDelegatedPause);
+    ctx.emitUserDelta(" suppress that cue?");
+    ctx.emitSpeechStopped();
+    await Bun.sleep(200);
+    expect(ctx.questions.slice(beforeDelegatedPause).map((q) => q.text)).toEqual([
+      "Why did the affect judge suppress that cue?",
+    ]);
+
+    // Chunked "Kate, exit analysis mode" + speech_stopped + " and" + delayed " forget this" stays on userTurnGapMs until complete.
     ctx.emitUserDelta("Kate, exit analysis mode");
     ctx.emitSpeechStopped();
-    await Bun.sleep(250);
+    await Bun.sleep(220);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
-    ctx.emitUserDelta(" and forget this");
-    ctx.emitSpeechStopped();
-    await Bun.sleep(150);
+    ctx.emitUserDelta(" and");
+    await Bun.sleep(260);
+    expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(true);
+    ctx.emitUserDelta(" forget this");
+    await Bun.sleep(160);
     expect(ctx.gateway.isAnalysisMode("sess-analysis")).toBe(false);
     expect(ctx.modeChanges.at(-1)).toMatchObject({ active: false, forget: true, source: "voice" });
     ctx.gateway.closeCall("sess-analysis");

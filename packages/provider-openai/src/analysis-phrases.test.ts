@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { analysisModePhrase, type AnalysisModePhrase } from "./analysis-phrases.ts";
+import {
+  analysisModePhrase,
+  isAnalysisExitPrefix,
+  type AnalysisModePhrase,
+} from "./analysis-phrases.ts";
 
 const enter: AnalysisModePhrase = { kind: "enter" };
 const exit: AnalysisModePhrase = { kind: "exit", forget: false };
@@ -203,6 +207,10 @@ const negatives: Negative[] = [
   { text: "Kate, three motor functions" },
   { text: "Kate, three classic motor functions" },
   { text: "Kate, three small motor functions" },
+  { text: "Kate, three old motor functions" },
+  { text: "Kate, three old mother functions" },
+  { text: "Kate, free all motor functions" },
+  { text: "Kate, please all motor functions" },
   { text: "Kate, please check motor functions" },
   { text: "Kate, please explain motor functions" },
   { text: "three solmotor functions" },
@@ -259,4 +267,17 @@ test("blank or punctuation-only assistant names fall back to Kate", () => {
   expect(analysisModePhrase("Kate, enter analysis mode", "   ")).toEqual(enter);
   expect(analysisModePhrase("Nova, enter analysis mode", "   ")).toBeUndefined();
   expect(analysisModePhrase("Kate, exit analysis mode", ",,,")).toEqual(exit);
+});
+
+test("isAnalysisExitPrefix identifies strict in-progress exit prefixes only", () => {
+  expect(isAnalysisExitPrefix("Kate, exit")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis mode")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis mode and")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis mode and forget")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis mode forget")).toBe(true);
+  expect(isAnalysisExitPrefix("Hey Kate, exit analysis mode and")).toBe(true);
+  expect(isAnalysisExitPrefix("Kate, exit analysis mode and forget this")).toBe(false);
+  expect(isAnalysisExitPrefix("Kate, why did that fail?")).toBe(false);
+  expect(isAnalysisExitPrefix("exit analysis mode and")).toBe(false);
 });

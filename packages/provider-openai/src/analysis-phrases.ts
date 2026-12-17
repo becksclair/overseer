@@ -35,9 +35,11 @@ const FREEZE_ALL_MOTOR_EXACT_STEMS = new Set([
 ]);
 
 const FREEZE_ALL_MOTOR_ASR_RE =
-  /^(?:fr(?:ee|ie|i|ea)z?e?s?|thr(?:ee|e)s?|tr(?:ee|e)s?|pl(?:ea|ee)s?e?|br(?:ee|i)z?e?)(?:(?:s|z)?(?:a|o|au|aw|ou)l+d?|(?:s|z)(?:aw|o))(?:ofyour|your)?m(?:o|a|u|or)(?:t+|d+|th)(?:e|o|a)r$/u;
+  /^(?:fr(?:ee|ie|i|ea)[zs]e?s?(?:a|o|au|aw|ou)l{1,2}d?|thr(?:ee|e)(?:[sz](?:a|o|au|aw|ou)l{0,2}|all)|(?:tr(?:ee|e)s|br(?:ee|i)[zs]e?)all)(?:ofyour|your)?m(?:o|a|u|or)(?:t{1,2}|d{1,2})(?:e|o|a)r$/u;
 
 const KATE_HOMOPHONES = new Set(["kate", "cate", "kait"]);
+
+const EXIT_TOKEN_LISTS = exits.map(([phrase]) => phrase.split(" "));
 
 const words = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 
@@ -47,6 +49,37 @@ function isFreezeAllMotorFunctionsTrigger(rest: readonly string[]): boolean {
   if (last !== "function" && last !== "functions") return false;
   const stem = rest.slice(0, -1).join("");
   return FREEZE_ALL_MOTOR_EXACT_STEMS.has(stem) || FREEZE_ALL_MOTOR_ASR_RE.test(stem);
+}
+
+/**
+ * True when the utterance is an in-progress exit phrase addressed to the assistant
+ * (e.g. "Kate, exit", "Kate, exit analysis", "Kate, exit analysis mode and",
+ * "Kate, exit analysis mode and forget"), so turn dispatch keeps the full pause window.
+ */
+export function isAnalysisExitPrefix(text: string, assistantName = "Kate"): boolean {
+  const cleaned = text.trim().replace(LEADING_AFFIRMATIVE_SENTENCE_RE, "");
+  const spoken = words(cleaned);
+  const configured = words(assistantName);
+  const name = configured.length ? configured : ["kate"];
+  const isDefaultKate = name.length === 1 && name[0] === "kate";
+
+  const starts = spoken[0] === "hey" ? [0, 1] : [0];
+  for (const start of starts) {
+    const firstWord = spoken[start];
+    if (!firstWord) continue;
+    const exactNameMatch = name.every((word, index) => spoken[start + index] === word);
+    const kateHomophoneMatch = isDefaultKate && KATE_HOMOPHONES.has(firstWord);
+    if (!exactNameMatch && !kateHomophoneMatch) continue;
+
+    const rest = spoken.slice(start + name.length);
+    if (rest.length === 0) continue;
+    for (const tokens of EXIT_TOKEN_LISTS) {
+      if (rest.length < tokens.length && rest.every((word, index) => tokens[index] === word)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Matches the whole utterance against the assistant's name and an exact trigger. */

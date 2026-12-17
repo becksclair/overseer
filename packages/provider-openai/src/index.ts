@@ -31,7 +31,7 @@ import {
   type WaitingTask,
 } from "./intent.ts";
 
-import { analysisModePhrase } from "./analysis-phrases.ts";
+import { analysisModePhrase, isAnalysisExitPrefix } from "./analysis-phrases.ts";
 import {
   ANALYSIS_MODE_ENTER_COMMENTARY,
   ANALYSIS_MODE_ENTER_INSTRUCTION,
@@ -2254,14 +2254,19 @@ export class OpenAiLiveGateway {
       const fastMs = turn.speechStopped ? Math.min(analysisPhraseGapMs, 100) : analysisPhraseGapMs;
       return Math.min(userTurnGapMs, fastMs);
     }
-    // Preserve full userTurnGapMs on plain "exit analysis mode" so "and forget this" is never cut off.
-    if (call.analysis && phrase?.kind === "exit" && !phrase.forget) {
+    // Preserve full userTurnGapMs on plain "exit analysis mode" and in-progress exit prefixes
+    // ("Kate, exit", "Kate, exit analysis mode and...") so chunked/paused exit+forget is never cut off.
+    if (
+      call.analysis &&
+      ((phrase?.kind === "exit" && !phrase.forget) ||
+        isAnalysisExitPrefix(turn.text, call.assistantName))
+    ) {
       return userTurnGapMs;
     }
-    // Dispatch Analysis Mode diagnostic questions quickly once VAD stops or Live delegates.
-    if (call.analysis && (delegationId !== undefined || turn.speechStopped === true)) {
-      const fastMs =
-        delegationId !== undefined ? Math.min(analysisQuestionGapMs, 200) : analysisQuestionGapMs;
+    // Dispatch Analysis Mode diagnostic questions quickly once VAD stops or Live delegates while speech is not active.
+    const delegatedReady = delegationId !== undefined && call.userSpeechStopped !== false;
+    if (call.analysis && (delegatedReady || turn.speechStopped === true)) {
+      const fastMs = delegatedReady ? Math.min(analysisQuestionGapMs, 200) : analysisQuestionGapMs;
       return Math.min(userTurnGapMs, fastMs);
     }
     if (delegationId && glance?.ready && glance.text === turn.text.trim())
