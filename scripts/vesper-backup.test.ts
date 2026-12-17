@@ -47,17 +47,22 @@ fi
 if [[ "\${1:-}" == "backup" ]]; then
   last=""
   for arg in "$@"; do last="$arg"; done
-  if [[ -n "\${STUB_CAPTURE_DIR:-}" && -d "$last" ]]; then
+  target="$last"
+  if [[ "$target" == "." ]]; then
+    target="$PWD"
+  fi
+  printf 'CWD:%s\\n' "$PWD" >> "$log"
+  if [[ -n "\${STUB_CAPTURE_DIR:-}" && -d "$target" ]]; then
     mkdir -p "$STUB_CAPTURE_DIR"
     mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
-    printf 'STAGE %s\\n' "$(mode_of "$last")" > "$STUB_CAPTURE_DIR/stage-meta.txt"
-    for file in "$last"/sqlite/* "$last"/hindsight-pg.sql; do
+    printf 'STAGE %s\\n' "$(mode_of "$target")" > "$STUB_CAPTURE_DIR/stage-meta.txt"
+    for file in "$target"/sqlite/* "$target"/hindsight-pg.sql; do
       if [[ -f "$file" ]]; then
         printf 'FILE %s %s\\n' "$(basename "$file")" "$(mode_of "$file")" >> "$STUB_CAPTURE_DIR/stage-meta.txt"
       fi
     done
     rm -rf "$STUB_CAPTURE_DIR/staged"
-    cp -R "$last" "$STUB_CAPTURE_DIR/staged"
+    cp -R "$target" "$STUB_CAPTURE_DIR/staged"
   fi
 fi
 exit 0
@@ -166,7 +171,7 @@ describe("Vesper backup tooling", () => {
       const calls = parseCalls(logPath);
       expect(calls).toHaveLength(1);
       const backupArgs = calls[0]!;
-      expect(backupArgs.slice(0, -1)).toEqual([
+      expect(backupArgs).toEqual([
         "backup",
         "--dry-run",
         "--host",
@@ -175,9 +180,12 @@ describe("Vesper backup tooling", () => {
         "overseer",
         "--tag",
         "vesper",
+        ".",
       ]);
-      const stageDir = backupArgs.at(-1)!;
-      expect(dirname(stageDir)).toBe(stagingParent);
+      const cwdLine = readFileSync(logPath, "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("CWD:"));
+      expect(dirname(cwdLine!.slice(4))).toBe(stagingParent);
 
       const meta = stagedMeta(captureDir);
       expect(meta.stageMode).toBe("700");
@@ -261,8 +269,7 @@ describe("Vesper backup tooling", () => {
       const calls = parseCalls(logPath);
       expect(calls).toHaveLength(2);
       const [backupArgs, forgetArgs] = calls as [string[], string[]];
-      const stageDir = backupArgs.at(-1)!;
-      expect(backupArgs.slice(0, -1)).toEqual([
+      expect(backupArgs).toEqual([
         "backup",
         "--host",
         "vesper-test",
@@ -270,11 +277,17 @@ describe("Vesper backup tooling", () => {
         "overseer",
         "--tag",
         "vesper",
+        ".",
       ]);
-      expect(dirname(stageDir)).toBe(stagingParent);
+      const cwdLine = readFileSync(logPath, "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("CWD:"));
+      expect(dirname(cwdLine!.slice(4))).toBe(stagingParent);
       expect(forgetArgs).toEqual([
         "forget",
         "--prune",
+        "--group-by",
+        "host,tags",
         "--keep-daily",
         "14",
         "--keep-weekly",
@@ -284,9 +297,7 @@ describe("Vesper backup tooling", () => {
         "--host",
         "vesper-test",
         "--tag",
-        "overseer",
-        "--tag",
-        "vesper",
+        "overseer,vesper",
       ]);
 
       const meta = stagedMeta(captureDir);

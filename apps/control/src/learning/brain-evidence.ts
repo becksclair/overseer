@@ -807,12 +807,18 @@ function episode(db: Database, task: Task): BrainEvidence | null {
 
 function withBrainContext(db: Database, task: Task, packet: BrainEvidence): BrainEvidence {
   const rows = db
-    .query<Task, [string, number, number, string]>(`
+    .query<Task, [string, number, number, number, string]>(`
     SELECT * FROM brainTasks
-    WHERE sessionId = ? AND threadGeneration = ? AND historyGeneration = ? AND ownerId = ?
+    WHERE sessionId = ? AND threadGeneration = ? AND contextEpoch = ? AND historyGeneration = ? AND ownerId = ?
     ORDER BY accepted ASC, sourceRef ASC
   `)
-    .all(task.sessionId, task.threadGeneration, task.historyGeneration, task.ownerId);
+    .all(
+      task.sessionId,
+      task.threadGeneration,
+      task.contextEpoch,
+      task.historyGeneration,
+      task.ownerId,
+    );
   const turns: ContextTurnInput[] = [];
   for (const row of rows) {
     if (row.sourceRef === packet.sourceRef) {

@@ -67,7 +67,7 @@ On a workstation you can check a local SQLite database without a repository:
 
 ```sh
 OVERSEER_SQLITE_DBS="$PWD/overseer.sqlite" \
-  OVERSEER_BACKUP_SQLITE_IMPL=python3 \
+  VESPER_BACKUP_SQLITE_IMPL=python3 \
   deploy/vesper/backup/vesper-backup.sh --dry-run
 ```
 
@@ -77,7 +77,7 @@ List snapshots scoped to this host and tags:
 
 ```sh
 RESTIC_PASSWORD_FILE=/srv/vesper/overseer-backup/restic-password \
-  restic snapshots --host vesper --tag overseer --tag vesper
+  restic snapshots --host vesper --tag overseer,vesper
 ```
 
 Restore a snapshot into a fresh directory:
@@ -85,7 +85,7 @@ Restore a snapshot into a fresh directory:
 ```sh
 sudo install -d -o bex -g bex -m 0700 /srv/vesper/restore-test
 sudo -u bex env RESTIC_PASSWORD_FILE=/srv/vesper/overseer-backup/restic-password \
-  restic restore latest --host vesper --tag overseer --tag vesper --target /srv/vesper/restore-test
+  restic restore latest --host vesper --tag overseer,vesper --target /srv/vesper/restore-test
 ```
 
 Verify restored SQLite databases before replacing live files:

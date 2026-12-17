@@ -79,6 +79,7 @@ validate_repository() {
 validate_password_file() {
 	local file="$1"
 	[[ -e "$file" ]] || die "RESTIC_PASSWORD_FILE does not exist: $file"
+	[[ ! -L "$file" ]] || die "RESTIC_PASSWORD_FILE must not be a symlink: $file"
 	[[ -f "$file" && -r "$file" ]] || die "RESTIC_PASSWORD_FILE must be a readable regular file: $file"
 	local mode
 	if mode="$(stat -c '%a' "$file" 2>/dev/null)"; then
@@ -86,8 +87,10 @@ validate_password_file() {
 	else
 		mode="$(stat -f '%Lp' "$file" 2>/dev/null)" || die "Could not read RESTIC_PASSWORD_FILE permissions"
 	fi
-	local last3="${mode: -3}"
-	[[ "$last3" =~ ^[0-7]{3}$ ]] || die "Could not parse RESTIC_PASSWORD_FILE permissions"
+	[[ "$mode" =~ ^[0-7]{1,4}$ ]] || die "Could not parse RESTIC_PASSWORD_FILE permissions"
+	local padded
+	printf -v padded '%04d' "$((10#$mode))"
+	local last3="${padded: -3}"
 	if [[ "${last3:1}" != "00" ]]; then
 		die "RESTIC_PASSWORD_FILE must not be group- or world-accessible (mode $last3; use chmod 600)"
 	fi
@@ -121,11 +124,10 @@ SQLITE_INPUTS=()
 add_sqlite_list() {
 	local raw="$1"
 	local normalized item trimmed existing seen
+	local items=()
 	normalized="$(printf '%s' "$raw" | tr '\n' ':')"
-	local old_ifs="$IFS"
-	IFS=':'
-	for item in $normalized; do
-		IFS="$old_ifs"
+	IFS=':' read -r -a items <<<"$normalized"
+	for item in "${items[@]}"; do
 		trimmed="$(printf '%s' "$item" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 		if [[ -n "$trimmed" ]]; then
 			seen=0
@@ -141,9 +143,7 @@ add_sqlite_list() {
 				SQLITE_INPUTS+=("$trimmed")
 			fi
 		fi
-		IFS=':'
 	done
-	IFS="$old_ifs"
 }
 
 add_sqlite_list "${OVERSEER_SQLITE_DBS-/srv/vesper/overseer/state/overseer.sqlite}"
@@ -313,6 +313,7 @@ stage_hindsight_postgres
 # ---------------------------------------------------------------------------
 
 RESTIC_TAG_ARGS=()
+RESTIC_FORGET_TAGS=()
 if [[ -n "${RESTIC_TAGS//[[:space:]]/}" ]]; then
 	normalized_tags="$(printf '%s' "$RESTIC_TAGS" | tr ',' '\n')"
 	while IFS= read -r tag_line || [[ -n "$tag_line" ]]; do
@@ -320,8 +321,17 @@ if [[ -n "${RESTIC_TAGS//[[:space:]]/}" ]]; then
 		if [[ -n "$tag_trimmed" ]]; then
 			[[ "$tag_trimmed" != -* ]] || die "Invalid RESTIC_TAGS entry: $tag_trimmed"
 			RESTIC_TAG_ARGS+=(--tag "$tag_trimmed")
+			RESTIC_FORGET_TAGS+=("$tag_trimmed")
 		fi
 	done <<<"$normalized_tags"
+fi
+
+RESTIC_FORGET_TAG_CSV=""
+if [[ ${#RESTIC_FORGET_TAGS[@]} -gt 0 ]]; then
+	local_ifs="$IFS"
+	IFS=','
+	RESTIC_FORGET_TAG_CSV="${RESTIC_FORGET_TAGS[*]}"
+	IFS="$local_ifs"
 fi
 
 log "Staging directory ready: $STAGE_DIR (mode 700)"
@@ -331,20 +341,21 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
 	if [[ ${#RESTIC_TAG_ARGS[@]} -gt 0 ]]; then
 		backup_cmd+=("${RESTIC_TAG_ARGS[@]}")
 	fi
-	backup_cmd+=("$STAGE_DIR")
-	log "Running: restic ${backup_cmd[*]}"
-	restic "${backup_cmd[@]}"
+	backup_cmd+=(.)
+	log "Running (in $STAGE_DIR): restic ${backup_cmd[*]}"
+	(cd "$STAGE_DIR" && restic "${backup_cmd[@]}")
 
 	forget_cmd=(
 		forget
 		--prune
+		--group-by host,tags
 		--keep-daily "$KEEP_DAILY"
 		--keep-weekly "$KEEP_WEEKLY"
 		--keep-monthly "$KEEP_MONTHLY"
 		--host "$RESTIC_HOST"
 	)
-	if [[ ${#RESTIC_TAG_ARGS[@]} -gt 0 ]]; then
-		forget_cmd+=("${RESTIC_TAG_ARGS[@]}")
+	if [[ -n "$RESTIC_FORGET_TAG_CSV" ]]; then
+		forget_cmd+=(--tag "$RESTIC_FORGET_TAG_CSV")
 	fi
 	log "Running: restic ${forget_cmd[*]}"
 	restic "${forget_cmd[@]}"
@@ -354,14 +365,14 @@ else
 	if [[ ${#RESTIC_TAG_ARGS[@]} -gt 0 ]]; then
 		dry_backup_cmd+=("${RESTIC_TAG_ARGS[@]}")
 	fi
-	dry_backup_cmd+=("$STAGE_DIR")
+	dry_backup_cmd+=(.)
 	if [[ -z "${RESTIC_REPOSITORY:-}" ]]; then
-		log "RESTIC_REPOSITORY is not configured; would run: restic ${dry_backup_cmd[*]}"
+		log "RESTIC_REPOSITORY is not configured; would run (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
 	elif command -v restic >/dev/null 2>&1; then
-		log "Running: restic ${dry_backup_cmd[*]}"
-		restic "${dry_backup_cmd[@]}"
+		log "Running (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
+		(cd "$STAGE_DIR" && restic "${dry_backup_cmd[@]}")
 	else
-		log "restic is not installed; would run: restic ${dry_backup_cmd[*]}"
+		log "restic is not installed; would run (in $STAGE_DIR): restic ${dry_backup_cmd[*]}"
 	fi
 	log "Dry run: skipping restic forget --prune"
 	log "Dry run complete"

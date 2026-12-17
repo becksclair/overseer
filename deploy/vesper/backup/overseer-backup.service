@@ -12,6 +12,7 @@ EnvironmentFile=/srv/vesper/overseer-backup/backup.env
 ExecStart=/srv/vesper/overseer-backup/vesper-backup.sh
 Environment=RESTIC_CACHE_DIR=/tmp/vesper-backup-restic-cache
 PrivateTmp=yes
+# Prefer HINDSIGHT_PG_URL or docker-group access with these hardening flags; if using sudo -n docker exec, disable NoNewPrivileges and RestrictSUIDSGID.
 NoNewPrivileges=yes
 ProtectHome=read-only
 ProtectSystem=full

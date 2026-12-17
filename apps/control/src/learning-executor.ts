@@ -14,6 +14,7 @@ import {
   type EvidenceTriage,
   openReviewHistory,
   reviewBrainTask,
+  TRIAGE_DEADLINE_MS,
   type NativeReviewPaths,
 } from "./learning/native-review.ts";
 import {
@@ -159,7 +160,15 @@ export function learningExecutor(options: LearningExecutorOptions): RoutineExecu
     if (!store || transcripts.records(runId).length)
       return { status: "indeterminate", reason: NO_RECEIPT };
 
-    const deadline = performance.now() + NATIVE_REVIEW_MS;
+    const triageBudgetMs =
+      options.triage === undefined
+        ? 0
+        : typeof options.triageDeadlineMs === "number" &&
+            Number.isFinite(options.triageDeadlineMs) &&
+            options.triageDeadlineMs > 0
+          ? options.triageDeadlineMs
+          : TRIAGE_DEADLINE_MS;
+    const deadline = performance.now() + NATIVE_REVIEW_MS + triageBudgetMs;
     const active = () => !options.signal?.aborted && owns();
     const current = () => active() && performance.now() < deadline;
     const requested = (claim.action as { limit?: unknown } | null)?.limit;
