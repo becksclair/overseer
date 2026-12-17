@@ -109,6 +109,12 @@ import { ReminderStore } from "./reminders.ts";
 import { migrateRoutineExecutions } from "./routine-runs.ts";
 import { migrateRoutineTranscripts, RoutineTranscriptStore } from "./routine-transcripts.ts";
 import {
+  type CameraSettingsRecord,
+  migrateCameraSettings,
+  readCameraSettings,
+  writeCameraSettings,
+} from "./camera-settings.ts";
+import {
   migrateOperatorDriverOverride,
   type OperatorDriverOverride,
   readOperatorDriverOverride,
@@ -1178,6 +1184,11 @@ export class Ledger {
       this.transaction(() => {
         migrateHindsightLive(this.database);
         this.database.exec("PRAGMA user_version = 56");
+      });
+    if (version < 57)
+      this.transaction(() => {
+        migrateCameraSettings(this.database);
+        this.database.exec("PRAGMA user_version = 57");
       });
   }
 
@@ -2459,6 +2470,21 @@ export class Ledger {
       revision: row.revision,
       settings: voiceSettingsSchema.parse(JSON.parse(row.settings_json)),
     };
+  }
+
+  /** Daemon-persisted live camera and camera affect toggles (both default to on). */
+  cameraSettings(): CameraSettingsRecord {
+    return readCameraSettings(this.database);
+  }
+
+  setCameraSettings(
+    expectedRevision: number,
+    next: { cameraEnabled: boolean; affectEnabled: boolean },
+  ): CameraSettingsRecord {
+    return this.transaction(() => {
+      this.assertNoGlobalDeletionFreezeInside();
+      return writeCameraSettings(this.database, expectedRevision, next);
+    });
   }
 
   /** The driver override for new generations; null while the environment selector applies. */

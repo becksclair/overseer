@@ -5,6 +5,7 @@ import { note } from "./diagnostic-note.ts";
 import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
+import type { CameraSettingsRecord } from "./camera-settings.ts";
 import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
@@ -28,6 +29,8 @@ import {
   type ObsidianReadBinding,
 } from "./obsidian-read.ts";
 import type {
+  CameraSettings,
+  CameraSettingsUpdate,
   CommandEnvelope,
   ClientDeliveryEnqueue,
   EventEnvelope,
@@ -133,6 +136,7 @@ import {
   SETTINGS_CAPABILITIES_BASE,
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
+  cameraSettingsUpdateSchema,
   operatorDriverUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -246,7 +250,7 @@ export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
-  /** Opt-in camera affect coordinator. Off by default unless OVERSEER_CAMERA_AFFECT=1. */
+  /** Camera affect coordinator, gated dynamically by `/v1/settings/camera`. */
   cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll">;
   /** Whether a voice call is up on this session for a camera to join. */
   canStartCamera?: (sessionId: string) => boolean;
@@ -1428,12 +1432,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
         );
       };
       if (url.pathname === "/v1/camera" && request.method === "GET") {
+        const saved = ledger.cameraSettings();
         const available =
           options.camera !== undefined &&
+          saved.cameraEnabled &&
           (authenticated.kind === "admin" || authenticated.kind === "device");
+        const affectAvailable =
+          available && options.cameraAffect !== undefined && saved.affectEnabled;
         return json({
           available,
-          ...(available && options.cameraAffect !== undefined ? { affectAvailable: true } : {}),
+          ...(affectAvailable ? { affectAvailable: true } : {}),
         });
       }
       const cameraAffectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
@@ -1441,7 +1449,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera, cameraAffect } = options;
-        if (!camera || !cameraAffect)
+        const saved = ledger.cameraSettings();
+        if (!camera || !cameraAffect || !saved.cameraEnabled || !saved.affectEnabled)
           return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
         let sessionId: string;
         try {
@@ -1480,6 +1489,14 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const checked = parseAffectTriggerSnapshot(payload);
         if (!checked.ok) return errorResponse("invalid_request", checked.reason, 400);
+        // Settings or the camera can turn off while the JSON body is arriving.
+        const currentSettings = ledger.cameraSettings();
+        if (!currentSettings.cameraEnabled || !currentSettings.affectEnabled)
+          return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
+        if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated))
+          return errorResponse("forbidden", "This is not an active camera connection", 403);
+        if (!camera.isOn(sessionId))
+          return errorResponse("conflict", "The camera is not active for this session", 409);
         const outcome = await cameraAffect.handleTrigger(sessionId, cameraId, checked.snapshot);
         return json(outcome, 200);
       }
@@ -1488,7 +1505,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (authenticated.kind !== "admin" && authenticated.kind !== "device")
           return errorResponse("forbidden", "Authorized camera connection required", 403);
         const { camera } = options;
-        if (!camera) return errorResponse("unavailable", "The camera is not available", 404);
+        if (!camera || (request.method === "POST" && !ledger.cameraSettings().cameraEnabled))
+          return errorResponse("unavailable", "The camera is not available", 404);
         let sessionId: string;
         try {
           sessionId = decodeURIComponent(cameraMatch[1]!);
@@ -1551,7 +1569,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const jpeg = bytes.subarray(lumaBytes);
         if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8)
           return errorResponse("invalid_request", "A JPEG frame is required", 400);
-        // The window can disconnect, or the call can end, while the frame is still arriving.
+        // The window can disconnect, settings can disable the camera, or the call can end while the frame is still arriving.
+        if (!ledger.cameraSettings().cameraEnabled)
+          return errorResponse("unavailable", "The camera is not available", 404);
         if (!isActiveCameraConnection(sessionId, clientId, epoch, authenticated)) return refused();
         if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId))
           return errorResponse("unavailable", "The camera needs a voice call", 503);
@@ -2542,6 +2562,53 @@ export function createControlService(options: ControlServiceOptions = {}) {
               safeMessage(error),
               code === "revision_conflict" ? 409 : 400,
               known ? setting(ledger.operatorDriverOverride()) : undefined,
+            );
+          }
+        }
+      }
+      if (url.pathname === "/v1/settings/camera") {
+        const setting = (record: CameraSettingsRecord): CameraSettings => ({
+          revision: record.revision,
+          camera_enabled: record.cameraEnabled,
+          affect_enabled: record.affectEnabled,
+          camera_capable: options.camera !== undefined,
+          affect_capable: options.camera !== undefined && options.cameraAffect !== undefined,
+        });
+        if (request.method === "GET")
+          try {
+            return json(setting(ledger.cameraSettings()));
+          } catch (error) {
+            return requestFailure(error, "unavailable", 503);
+          }
+        if (request.method === "PUT") {
+          let update: CameraSettingsUpdate;
+          try {
+            update = cameraSettingsUpdateSchema.parse(
+              JSON.parse(await readBoundedRequestBody(request, 1024)),
+            );
+          } catch {
+            return settingsErrorResponse("invalid_request", "Invalid camera setting", 400);
+          }
+          try {
+            const saved = ledger.setCameraSettings(update.expectedRevision, {
+              cameraEnabled: update.camera_enabled,
+              affectEnabled: update.affect_enabled,
+            });
+            if (!saved.cameraEnabled) {
+              options.camera?.closeAll();
+              options.cameraAffect?.closeAll();
+            } else if (!saved.affectEnabled) {
+              options.cameraAffect?.closeAll();
+            }
+            return json(setting(saved));
+          } catch (error) {
+            if (busy(error)) return ledgerBusy();
+            const code = errorCode(error);
+            return settingsErrorResponse(
+              code === "revision_conflict" ? code : "invalid_request",
+              safeMessage(error),
+              code === "revision_conflict" ? 409 : 400,
+              code === "revision_conflict" ? setting(ledger.cameraSettings()) : undefined,
             );
           }
         }

@@ -4379,6 +4379,30 @@ export class OpenAiLiveGateway {
     return this.append(call, "commentary", undefined, clipped, true);
   }
 
+  /**
+   * Clears any queued affect cues and standing-instruction state on one call (or all active calls
+   * when `voiceSessionId` is omitted), used when camera affect awareness is toggled off live.
+   */
+  clearCameraAffect(voiceSessionId?: string): void {
+    const targets =
+      voiceSessionId !== undefined ? [this.calls.get(voiceSessionId)] : this.calls.values();
+    for (const call of targets) {
+      if (!call) continue;
+      call.pendingAffectStanding = undefined;
+      call.pendingAffectAttune = undefined;
+      call.pendingAffectSoftInquire = undefined;
+      call.pendingAffectDirectInquire = undefined;
+      call.cameraAffectStandingSent = undefined;
+      if (call.pendingAnalysisInstructions?.length) {
+        call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
+          (entry) => !entry.markAffectStanding,
+        );
+        if (call.pendingAnalysisInstructions.length === 0)
+          call.pendingAnalysisInstructions = undefined;
+      }
+    }
+  }
+
   /** Bounded recent finished turns for opt-in affect contradiction checks. */
   recentDialogue(
     voiceSessionId: string,

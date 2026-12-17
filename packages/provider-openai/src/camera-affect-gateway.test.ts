@@ -190,4 +190,46 @@ describe("OpenAiLiveGateway.noteCameraAffect", () => {
 
     gateway.closeAll();
   });
+
+  test("clearCameraAffect cancels queued mid-turn affect cues so nothing flushes on endTurn", async () => {
+    const { gateway, socket } = await setupAffectCall({ assistantTurnGapMs: 25 });
+    expect(gateway.noteCamera("sess-affect", { kind: "on" })).toBe(true);
+
+    socket.emit({ type: "session.output_transcript.delta", delta: "Holding on." });
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "enabled",
+        instruction: "Standing affect rule.",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "attune",
+        text: "eyes look heavy",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "soft_inquire",
+        text: "<<<affect\nquiet slump\naffect>>>",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "direct_inquire",
+        text: "<<<affect\nvisibly crying\naffect>>>",
+      }),
+    ).toBe(true);
+
+    // Toggling affect off clears every queued cue before the assistant turn ends.
+    gateway.clearCameraAffect();
+    await Bun.sleep(60);
+
+    expect(socket.sent.some((m) => String(m.content).includes("Standing affect rule"))).toBe(false);
+    expect(socket.sent.some((m) => String(m.content).includes("eyes look heavy"))).toBe(false);
+    expect(socket.sent.some((m) => String(m.content).includes("quiet slump"))).toBe(false);
+    expect(socket.sent.some((m) => String(m.content).includes("visibly crying"))).toBe(false);
+
+    gateway.closeAll();
+  });
 });

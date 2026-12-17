@@ -5956,7 +5956,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           },
           camera: {
             active: options.camera?.isOn(sessionId) ?? false,
-            affectEnabled: options.cameraAffect !== undefined,
+            affectEnabled: (() => {
+              const saved = ledger.cameraSettings();
+              return (
+                options.cameraAffect !== undefined && saved.cameraEnabled && saved.affectEnabled
+              );
+            })(),
             baselineReady: affectStatus?.baselineReady ?? false,
             spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
           },

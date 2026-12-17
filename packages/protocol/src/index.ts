@@ -744,6 +744,27 @@ export const operatorDriverUpdateSchema = z
   })
   .strict();
 export type OperatorDriverUpdate = z.infer<typeof operatorDriverUpdateSchema>;
+/** Daemon-persisted live camera and camera affect-awareness toggles (both default to on). */
+export const cameraSettingsSchema = z
+  .object({
+    revision: z.number().int().positive(),
+    camera_enabled: z.boolean(),
+    affect_enabled: z.boolean(),
+    /** Whether the daemon has credentials and runtime wiring for live camera descriptions. */
+    camera_capable: z.boolean(),
+    /** Whether the daemon has credentials and runtime wiring for camera affect awareness. */
+    affect_capable: z.boolean(),
+  })
+  .strict();
+export type CameraSettings = z.infer<typeof cameraSettingsSchema>;
+export const cameraSettingsUpdateSchema = z
+  .object({
+    expectedRevision: z.number().int().positive(),
+    camera_enabled: z.boolean(),
+    affect_enabled: z.boolean(),
+  })
+  .strict();
+export type CameraSettingsUpdate = z.infer<typeof cameraSettingsUpdateSchema>;
 export const settingsApplyStateSchema = z.enum(["applied", "pending", "failed"]);
 export const sessionSettingsRecordSchema = z
   .object({
