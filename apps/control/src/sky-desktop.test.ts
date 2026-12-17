@@ -315,6 +315,12 @@ async function startService(socketPath: string) {
 const invoke = (name: string, args: object, signal?: AbortSignal, isCurrent = () => true) =>
   desktop.invoke(name, args, { ...(signal && { signal }), isCurrent });
 
+async function timed(work: () => Promise<SkyDesktopResult>) {
+  const from = performance.now();
+  const { kind } = await work();
+  return { kind, ms: performance.now() - from };
+}
+
 async function observe(args: object = {}) {
   const result = await invoke("desktop_observe", args);
   if (result.kind !== "observation") throw new Error(JSON.stringify(result));
@@ -5121,6 +5127,33 @@ describe("uncertain outcomes and cancellation", () => {
     await until(() => service.newest !== "" && readdirSync(copies).length === 0);
     service.capture = () => undefined;
     expect((await observe()).id).toEndWith("-1");
+  });
+
+  test("waits before it looks, and stops waiting once the owner speaks or calls it off", async () => {
+    const whole = await timed(() => invoke("desktop_observe", { wait_seconds: 1 }));
+    expect(whole.kind).toBe("observation");
+    expect(whole.ms).toBeGreaterThanOrEqual(990);
+
+    let epoch = 0;
+    const input = { ready: async () => true, dispatchable: () => true, speechEpoch: () => epoch };
+    const spoken = timed(() =>
+      desktop.invoke("desktop_observe", { wait_seconds: 30 }, { isCurrent: () => true, input }),
+    );
+    await Bun.sleep(300);
+    epoch = 1;
+    expect((await spoken).kind).toBe("observation");
+    expect((await spoken).ms).toBeGreaterThanOrEqual(290);
+    expect((await spoken).ms).toBeLessThan(2_000);
+
+    const stop = new AbortController();
+    const called = timed(() => invoke("desktop_observe", { wait_seconds: 30 }, stop.signal));
+    await Bun.sleep(20);
+    stop.abort();
+    expect((await called).kind).toBe("cancelled");
+    expect((await called).ms).toBeLessThan(2_000);
+    expect(await invoke("desktop_observe", { wait_seconds: 31 })).toMatchObject({
+      code: "InvalidArguments",
+    });
   });
 
   test("a refused capture keeps the code and drops the message", async () => {

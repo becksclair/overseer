@@ -253,6 +253,8 @@ type Judged = Pick<
   | "note"
 >;
 
+/** How often a wait checks whether the owner spoke or the work was called off. */
+const WAIT_STEP_MS = 100;
 /** A window left alone this long is observed again before input. */
 const OBSERVATION_LIFETIME_MS = 120_000;
 /** A second look for apps that had not drawn yet. */
@@ -438,6 +440,11 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     live: Live,
     previous: Promise<void>,
   ) {
+    if (args.wait_seconds) {
+      await previous;
+      await pause(args.wait_seconds * 1_000, live);
+      if (!isLive(live)) return cancelled(false);
+    }
     const windows = await list(live);
     await previous;
     if (!isLive(live)) return cancelled(false);
@@ -1114,6 +1121,17 @@ function matching(windows: SkyWindow[], app: string | undefined) {
   return windows.filter((window) =>
     `${window.app}\n${window.appId}`.toLowerCase().includes(wanted),
   );
+}
+
+/** Waits for something on the screen to go on, unless the owner speaks or the work is over. */
+async function pause(ms: number, live: Live) {
+  const speechEpoch = live.input?.speechEpoch();
+  const until = performance.now() + ms;
+  while (isLive(live) && live.input?.speechEpoch() === speechEpoch) {
+    const left = until - performance.now();
+    if (left <= 0) return;
+    await Bun.sleep(Math.min(left, WAIT_STEP_MS));
+  }
 }
 
 function choose(
