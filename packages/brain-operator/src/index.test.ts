@@ -12425,7 +12425,19 @@ describe("Fireworks foreground Brain", () => {
       "high",
     );
     await expect(manager.createRoutine("routine", selection)).rejects.toThrow("foreground");
-    await expect(manager.createEphemeral("child", selection, "test")).rejects.toThrow("foreground");
+    // Toolless ephemeral children (quietPrep) run on Fireworks with high effort and refuse tools.
+    const quietChild = await manager.createEphemeral("child", selection, "test");
+    await expect(
+      manager.createEphemeral("child-low", { ...selection, options: [] }, "test"),
+    ).rejects.toThrow("high");
+    expect(
+      (
+        await quietChild.dispatch(modelPrompt("override"), {
+          tools: modelTools(async () => "nope"),
+        })
+      ).kind,
+    ).toBe("rejected");
+    await manager.discard(quietChild);
     expect((await operator.dispatch(modelPrompt("override"), { effort: "low" })).kind).toBe(
       "rejected",
     );

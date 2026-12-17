@@ -158,6 +158,8 @@ type ActiveTask = TaskDispatch & {
   latestAcceptedFollowup?: string;
   /** The initial run ended or handed over to another turn of this task. */
   foregroundToolsClosed?: boolean;
+  /** Trust level of the initial foreground tool binding (`"user"` vs `"read-only"`). */
+  foregroundToolsTrigger?: DaemonToolTrigger;
   /** The operator's reply so far. */
   replyText?: string;
   /** Media already published for this task, including rows replayed after a restart. */
@@ -2232,12 +2234,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               ? { ...baseAction, text: `${baseAction.text}\n\n${pluginDeltaCue}` }
               : baseAction;
           try {
+            const effectiveTrigger: DaemonToolTrigger | undefined = foregroundTools
+              ? attachments!.length
+                ? "read-only"
+                : foregroundTools.trigger
+              : undefined;
+            if (effectiveTrigger) claimed.foregroundToolsTrigger = effectiveTrigger;
             const tools =
               admission &&
               foregroundTools &&
+              effectiveTrigger &&
               service.bindOperatorTools(
                 foregroundTools.scope,
-                attachments!.length ? "read-only" : foregroundTools.trigger,
+                effectiveTrigger,
                 admission.promise,
                 () =>
                   !closing &&
@@ -2612,7 +2621,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ): Promise<OperatorResult> => {
     ledger.recordFollowupSend(task.commandId, action.commandId);
     const answered = slot.beginSend(task);
-    task.foregroundToolsClosed = true;
+    // Keep same-trust read-only voice tools open across a mid-turn voice steer so in-flight
+    // subagent/tool results are not discarded; close tools on privileged tasks or queued turns.
+    if (action.delivery !== "steer" || task.foregroundToolsTrigger !== "read-only") {
+      task.foregroundToolsClosed = true;
+    }
     try {
       let result: OperatorResult;
       try {

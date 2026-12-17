@@ -6459,6 +6459,68 @@ describe("sending work back to the operator", () => {
     }
   });
 
+  test("voice steer keeps read-only voice foreground tools open until the turn finishes", async () => {
+    let initialBinding: OperatorToolBinding | undefined;
+    class CapturingOperator extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools && !initialBinding) initialBinding = context.tools;
+        return super.dispatch(action);
+      }
+    }
+    const operator = new CapturingOperator();
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    const { runtime, voiceCall, close } = await voiceTask(operator, { ledger });
+    try {
+      expect(initialBinding).toBeDefined();
+      const toolCall = { toolCallId: "voice-tool-call" };
+      expect(await initialBinding!.invoke("list_watch_rules", {}, toolCall)).toEqual({
+        kind: "result",
+        rules: [],
+      });
+
+      // Mid-turn voice steer on the same read-only voice task must not kill in-flight tools.
+      await runtime.handleOpenAiFunctionCall({
+        ...voiceCall,
+        providerCallId: "steer-mid-turn",
+        name: "steer_operator",
+        instruction: "Also check Tidal",
+      });
+      expect(operator.actions[1]).toMatchObject({ delivery: "steer" });
+      expect(await initialBinding!.invoke("list_watch_rules", {}, toolCall)).toEqual({
+        kind: "result",
+        rules: [],
+      });
+
+      // Once the turn finishes, foreground tools close immediately.
+      operator.emit({
+        kind: "assistant-text",
+        eventId: "voice-steer-reply",
+        threadId: operator.target.threadId,
+        messageID: "reply-1",
+        text: "All checked.",
+        finalized: true,
+      });
+      operator.emit({
+        kind: "completed",
+        eventId: "voice-steer-complete",
+        threadId: operator.target.threadId,
+      });
+      await until(
+        () =>
+          runtime.ledger.taskDispatchForCommand(operator.actions[0]!.commandId)?.state ===
+          "completed",
+      );
+      expect(await initialBinding!.invoke("list_watch_rules", {}, toolCall)).toMatchObject({
+        kind: "denied",
+      });
+    } finally {
+      await close();
+      ledger.close();
+    }
+  });
+
   test("retries a failed attempt once on the same thread, without repeating the request", async () => {
     const operator = new FakeOperator();
     const { openAiRealtime, types, close } = await voiceTask(operator);

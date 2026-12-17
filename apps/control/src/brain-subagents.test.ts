@@ -12,11 +12,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { createControlService } from "./service.ts";
 
 /** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
 function makeFakeBrainFactory(
@@ -497,6 +499,110 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     expect(approvals.currentCard(scope)).toBeUndefined();
   } finally {
     approvals.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ControlService binds plugin subagent tools on read-only voice turns while keeping Analysis Mode replay read-only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-service-subagents-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  ledger.operatorDriver = "brain";
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: join(dir, "plugin-state"),
+  });
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory(async () => "ok"),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: join(dir, "plugin-state"),
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  let activeScope: DaemonToolScope | undefined;
+  const service = createControlService({
+    ledger,
+    authenticate: () => ({ kind: "admin" }),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    activeToolDispatch: () => activeScope,
+    brainSubagents: coordinator,
+  });
+  const sessionId = "voice-plugin-session";
+  const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+    headers: { "x-client-id": "desktop-test" },
+  } as unknown as string[]);
+  const frames: Array<{ type: string; connectionEpoch?: number }> = [];
+  socket.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+      }),
+    ),
+  );
+
+  try {
+    const deadline = performance.now() + 2_000;
+    let epoch: number | undefined;
+    while (performance.now() < deadline && epoch === undefined) {
+      const found = frames.find((f) => f.type === "session");
+      if (found?.connectionEpoch !== undefined) epoch = found.connectionEpoch;
+      else await Bun.sleep(5);
+    }
+    expect(epoch).toBeDefined();
+    const generation = ledger.operatorGeneration(sessionId)!;
+    activeScope = {
+      sessionId,
+      connectionEpoch: epoch!,
+      ownerId: "desktop-test",
+      taskId: "task-voice-1",
+      dispatchId: "dispatch-voice-1",
+      threadGeneration: generation.threadGeneration,
+      contextEpoch: generation.contextEpoch,
+    };
+
+    // Voice delegation uses trigger="read-only": must expose list_plugins + spawn_agent.
+    const voiceTools = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+    );
+    expect(voiceTools).toBeDefined();
+    const voiceNames = voiceTools!.tools.map((t) => t.name);
+    expect(voiceNames).toContain("list_plugins");
+    expect(voiceNames).toContain("spawn_agent");
+    expect(voiceNames).toContain("send_input");
+
+    // Analysis Mode replay keeps strictly read-only inspection tools.
+    const replayTools = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+      undefined,
+      undefined,
+      true,
+    );
+    const replayNames = replayTools!.tools.map((t) => t.name);
+    expect(replayNames).toContain("list_plugins");
+    expect(replayNames).toContain("list_agents");
+    expect(replayNames).toContain("read_agent");
+    expect(replayNames).not.toContain("spawn_agent");
+    expect(replayNames).not.toContain("send_input");
+    expect(replayNames).not.toContain("close_agent");
+  } finally {
+    socket.close();
+    await service.close();
+    await coordinator.close();
+    await pool.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }

@@ -3951,7 +3951,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (socket) sendApprovalCards(socket);
       }
       const subagentBinding =
-        !lookup && options.brainSubagents && (trigger === "user" || ephemeralReplay)
+        !lookup && options.brainSubagents
           ? options.brainSubagents.bind({
               sessionId,
               threadGeneration: expected.threadGeneration,

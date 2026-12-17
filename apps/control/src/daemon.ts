@@ -850,20 +850,34 @@ async function startDaemon(
       pick: createTandemPicker(decisions, "foreground"),
     },
     // prepare_context quotes the conversation through a brain child instead of a T3 look-up.
-    ...(quietPrep && {
-      quietPrep: {
-        brain: primaryBrain ?? brain.manager,
-        model: quietPrep.model,
-        // Once per child, after its credential check; any unusable answer keeps the static tandem.
-        ...(quietPrep.adaptive && {
-          adaptive: {
-            selection: quietPrep.adaptive,
-            pick: createTandemPicker(decisions),
+    // Default to the active Fireworks foreground Brain model when no explicit quietPrep route is set.
+    ...(quietPrep
+      ? {
+          quietPrep: {
+            brain: primaryBrain ?? brain.manager,
+            model: quietPrep.model,
+            // Once per child, after its credential check; any unusable answer keeps the static tandem.
+            ...(quietPrep.adaptive && {
+              adaptive: {
+                selection: quietPrep.adaptive,
+                pick: createTandemPicker(decisions),
+              },
+            }),
+            ...(quietPrepFallback && { fallback: quietPrepFallback }),
           },
-        }),
-        ...(quietPrepFallback && { fallback: quietPrepFallback }),
-      },
-    }),
+        }
+      : brain.foreground
+        ? {
+            quietPrep: {
+              brain: brain.manager,
+              model: {
+                instanceId: brain.foreground.provider,
+                model: brain.foreground.model,
+                options: [{ id: "reasoningEffort", value: "high" }],
+              },
+            },
+          }
+        : {}),
     // The T3 instance background look-ups run on, set up to read only (codex:lookup-wrapper).
     ...(process.env.OVERSEER_BACKGROUND_INSTANCE
       ? { backgroundInstance: process.env.OVERSEER_BACKGROUND_INSTANCE }

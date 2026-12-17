@@ -42,7 +42,7 @@
  * The operator runs with full access: keep prompts read-only.
  */
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -97,6 +97,7 @@ function options(argv: string[]) {
           seconds: numeric("--partner-s", 180),
         }
       : undefined,
+    seedPluginsFrom: values.get("--seed-plugins-from"),
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
   };
@@ -497,6 +498,8 @@ export type PartnerScene = {
   page: Awaited<ReturnType<typeof attach>>;
   /** Saved as `report.json` when the run ends. */
   report: Record<string, unknown>;
+  controlPort: number;
+  controlToken: string;
 };
 
 /**
@@ -549,6 +552,13 @@ export async function placeCall(
       dirty: dirty.stdout.toString().trim().length > 0,
     };
 
+    if (selected.seedPluginsFrom) {
+      const oauthSource = join(selected.seedPluginsFrom, "oauth");
+      const oauthDest = join(scratch, "plugin-state", "oauth");
+      await mkdir(join(scratch, "plugin-state"), { recursive: true, mode: 0o700 });
+      await cp(oauthSource, oauthDest, { recursive: true }).catch(() => undefined);
+    }
+
     const [controlPort, debugPort] = [await freePort(), await freePort()];
     const token = crypto.randomUUID();
     const daemonPath = join(evidence, "daemon.log");
@@ -576,6 +586,37 @@ export async function placeCall(
         ? true
         : undefined;
     });
+
+    if (selected.seedPluginsFrom) {
+      const headers = {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      };
+      const listRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
+      if (!listRes.ok) throw new Error(`GET /v1/plugins failed: HTTP ${listRes.status}`);
+      const snap = (await listRes.json()) as {
+        plugins: Array<{ name: string; enabled: boolean }>;
+      };
+      for (const plugin of snap.plugins) {
+        const enableRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/enable`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ plugin: plugin.name, enabled: true }),
+        });
+        if (!enableRes.ok) {
+          throw new Error(
+            `Failed to enable seeded plugin "${plugin.name}": HTTP ${enableRes.status}`,
+          );
+        }
+        await fetch(`http://127.0.0.1:${controlPort}/v1/plugins/permission`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ plugin: plugin.name, permissionTier: "allow_low_risk" }),
+        });
+      }
+      const afterRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
+      if (afterRes.ok) report.seededPlugins = await afterRes.json();
+    }
 
     const electron = (
       (await import(resolve(projectRoot, "apps/desktop/node_modules/electron/index.js"))) as {
@@ -738,7 +779,7 @@ export async function placeCall(
     }
     if (selected.partner) {
       const deadline = Date.now() + selected.partner.seconds * 1_000;
-      if (direct) await direct({ page, report });
+      if (direct) await direct({ page, report, controlPort, controlToken: token });
       else while (Date.now() < deadline && !(await snapshot()).farewellEnded) await Bun.sleep(250);
       await page.evaluate("window.__partner?.close()");
       // Let her finish whatever she was saying before hanging up.
@@ -837,6 +878,62 @@ export async function placeCall(
       )
       .all()
       .map((row) => row.thread);
+    try {
+      report.subagents = ledger
+        .query<
+          {
+            agent_id: string;
+            agent_type: string;
+            task_name: string;
+            plugins_json: string;
+            status: string;
+            summary: string | null;
+            last_error: string | null;
+            loaded_skills_json: string;
+            created_at: string;
+            updated_at: string;
+          },
+          []
+        >(
+          "SELECT agent_id, agent_type, task_name, plugins_json, status, summary, last_error, loaded_skills_json, created_at, updated_at FROM brain_subagents ORDER BY created_at",
+        )
+        .all()
+        .map((row) => ({
+          agentId: row.agent_id,
+          agentType: row.agent_type,
+          taskName: row.task_name,
+          plugins: JSON.parse(row.plugins_json) as string[],
+          status: row.status,
+          summary: row.summary,
+          lastError: row.last_error,
+          loadedSkills: JSON.parse(row.loaded_skills_json) as string[],
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        }));
+      report.subagentEvents = ledger
+        .query<
+          {
+            seq: number;
+            agent_id: string;
+            event_type: string;
+            detail_json: string;
+            created_at: string;
+          },
+          []
+        >(
+          "SELECT seq, agent_id, event_type, detail_json, created_at FROM brain_subagent_events ORDER BY seq",
+        )
+        .all()
+        .map((row) => ({
+          seq: row.seq,
+          agentId: row.agent_id,
+          eventType: row.event_type,
+          detail: JSON.parse(row.detail_json) as Record<string, unknown>,
+          createdAt: row.created_at,
+        }));
+    } catch {
+      // Older ledgers without subagent tables omit subagent diagnostics.
+    }
     ledger.close();
   } catch (error) {
     // No ledger means the daemon never got as far as creating it.
