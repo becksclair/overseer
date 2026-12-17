@@ -332,6 +332,8 @@ if [[ ${#RESTIC_FORGET_TAGS[@]} -gt 0 ]]; then
 	IFS=','
 	RESTIC_FORGET_TAG_CSV="${RESTIC_FORGET_TAGS[*]}"
 	IFS="$local_ifs"
+elif [[ "$DRY_RUN" -eq 0 ]]; then
+	die "RESTIC_TAGS must contain at least one tag to scope restic forget --prune safely"
 fi
 
 log "Staging directory ready: $STAGE_DIR (mode 700)"

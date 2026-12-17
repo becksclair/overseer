@@ -344,6 +344,19 @@ describe("Vesper backup tooling", () => {
       expect(rejected.stderr).toContain("must not be group- or world-accessible");
       expect(parseCalls(logPath)).toEqual([]);
 
+      const emptyTags = await runBackup({
+        PATH: `${bin}:${process.env.PATH}`,
+        TMPDIR: stagingParent,
+        OVERSEER_SQLITE_DBS: dbPath,
+        RESTIC_REPOSITORY: "local:/tmp/unused-repo",
+        RESTIC_TAGS: "",
+        STUB_RESTIC_LOG: logPath,
+      });
+      expect(emptyTags.code).not.toBe(0);
+      expect(emptyTags.stderr).toContain("RESTIC_TAGS must contain at least one tag");
+      expect(parseCalls(logPath)).toEqual([]);
+      expect(readdirSync(stagingParent)).toEqual([]);
+
       const securePassword = join(root, "secure-password");
       writeFileSync(securePassword, "secret\n", { mode: 0o600 });
       chmodSync(securePassword, 0o600);

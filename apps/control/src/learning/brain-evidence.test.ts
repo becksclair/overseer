@@ -1,6 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { command as fixtureCommand } from "../brain-driver-fixture.ts";
 import {
+  attachEvidenceContext,
   estimateEvidenceTokens,
   MAX_EVIDENCE_PACKET_TOKENS,
   sampleEvidenceBatch,
@@ -465,4 +466,43 @@ test("brain correction packets carry six preceding, two following and the root t
     sampled: false,
     includedItems: 9,
   });
+});
+
+test("packet budget thins oversized action lists without truncating identity fields", () => {
+  const sourceRef = "t3:019a2b3c-4d5e-7f8a-9b0c-1d2e3f4a5b6c:completed:completed";
+  const threadId = "thread:019a2b3c-4d5e-7f8a-9b0c-1d2e3f4a5b6c";
+  const previousSourceRef = "t3:019a2b3c-4d5e-7f8a-9b0c-000000000001:failed:failed";
+  const manyActions = Array.from({ length: 2_500 }, (_, index) => ({
+    kind: "dynamic_tool",
+    status: index === 42 ? "failed" : "completed",
+    tool: `mcp_tool_call_${index}`,
+  }));
+  const base = {
+    sourceRef,
+    threadId,
+    completedAt: "2026-12-17T22:00:00.000Z",
+    status: "completed" as const,
+    request: "Run the long deployment workflow ".repeat(200),
+    outcome: "Completed deployment summary ".repeat(200),
+    actions: manyActions,
+    previous: {
+      sourceRef: previousSourceRef,
+      threadId,
+      completedAt: "2026-12-17T21:55:00.000Z",
+      status: "failed" as const,
+      request: "Initial failed attempt ".repeat(100),
+      outcome: "Failed before retry ".repeat(100),
+      actions: manyActions.slice(0, 600),
+    },
+  };
+  const packet = attachEvidenceContext(base, [], { sourceRef, sequence: 10 });
+  expect(packet.sourceRef).toBe(sourceRef);
+  expect(packet.threadId).toBe(threadId);
+  expect(packet.completedAt).toBe(base.completedAt);
+  expect(packet.status).toBe("completed");
+  expect(packet.previous.sourceRef).toBe(previousSourceRef);
+  expect(packet.actions.length).toBeLessThan(manyActions.length);
+  expect(packet.budget.truncated).toBe(true);
+  expect(packet.budget.estimatedTokens).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
+  expect(estimateEvidenceTokens(packet)).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
 });

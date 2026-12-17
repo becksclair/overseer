@@ -299,20 +299,26 @@ function cloneValue<T>(value: T): T {
   return value;
 }
 
-function longestString(
+const TRIM_TEXT_KEYS = new Set(["request", "outcome"]);
+
+function longestTrimmableText(
   value: unknown,
   path: string,
   best: { path: string; length: number } | null,
 ): { path: string; length: number } | null {
-  if (typeof value === "string") {
-    return !best || value.length > best.length ? { path, length: value.length } : best;
-  }
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index++)
-      best = longestString(value[index], `${path}[${index}]`, best);
+      best = longestTrimmableText(value[index], `${path}[${index}]`, best);
   } else if (value && typeof value === "object") {
-    for (const [key, item] of Object.entries(value))
-      best = longestString(item, path ? `${path}.${key}` : key, best);
+    for (const [key, item] of Object.entries(value)) {
+      const nextPath = path ? `${path}.${key}` : key;
+      if (typeof item === "string") {
+        if (TRIM_TEXT_KEYS.has(key) && (!best || item.length > best.length))
+          best = { path: nextPath, length: item.length };
+      } else {
+        best = longestTrimmableText(item, nextPath, best);
+      }
+    }
   }
   return best;
 }
@@ -332,26 +338,111 @@ function truncateAtPath(value: unknown, path: string, next: string): unknown {
   return clone;
 }
 
-function trimEvidenceToBudget<T>(
-  base: T,
+function thinActionList(
+  actions: unknown[],
+  maxTokens: number,
+): { actions: unknown[]; changed: boolean } {
+  const candidates = actions.map((item, index) => {
+    const status =
+      item && typeof item === "object" && "status" in item
+        ? (item as { status?: unknown }).status
+        : undefined;
+    return {
+      value: item,
+      highSignal:
+        index === 0 ||
+        index === actions.length - 1 ||
+        (typeof status === "string" && status !== "completed"),
+    };
+  });
+  const selection = selectEvidenceWithinBudget(candidates, {
+    maxTokens,
+    baseTokens: 0,
+    metadataReserve: 0,
+    // Account for array comma separation alongside the item's JSON size.
+    estimateItem: (item) => estimateEvidenceTokens(item) + 1,
+  });
+  return { actions: selection.selected, changed: selection.selected.length < actions.length };
+}
+
+function trimFreeText(
+  initial: unknown,
   targetTokens: number,
-): { value: T; truncatedFields: string[] } {
-  let value = cloneValue(base);
-  const truncatedFields: string[] = [];
+  minKeep: number,
+  truncatedFields: string[],
+): unknown {
+  let value = initial;
   let estimate = estimateEvidenceTokens(value);
   for (let attempt = 0; attempt < 64 && estimate > targetTokens; attempt++) {
-    const longest = longestString(value, "", null);
-    if (!longest || longest.length <= 1) break;
-    const keep = Math.max(1, Math.floor(longest.length / 2));
+    const longest = longestTrimmableText(value, "", null);
+    if (!longest || longest.length <= minKeep) break;
+    const keep = Math.max(minKeep, Math.floor(longest.length / 2));
     const segments = longest.path.replace(/\[(\d+)\]/g, ".$1").split(".");
     const current = segments.reduce<unknown>(
       (node, segment) => (node as Record<string, unknown>)[segment],
       value,
     ) as string;
     const next = current.slice(0, keep) + "…";
-    value = truncateAtPath(value, longest.path, next) as T;
+    value = truncateAtPath(value, longest.path, next);
     if (!truncatedFields.includes(longest.path)) truncatedFields.push(longest.path);
     estimate = estimateEvidenceTokens(value);
+  }
+  return value;
+}
+
+function trimEvidenceToBudget<T>(
+  base: T,
+  targetTokens: number,
+): { value: T; truncatedFields: string[] } {
+  let value = cloneValue(base);
+  const truncatedFields: string[] = [];
+  if (estimateEvidenceTokens(value) <= targetTokens) return { value, truncatedFields };
+
+  // First trim oversized free-text fields without touching identity fields.
+  value = trimFreeText(value, targetTokens, 32, truncatedFields) as T;
+  if (estimateEvidenceTokens(value) <= targetTokens) return { value, truncatedFields };
+
+  // Next thin oversized action arrays deterministically so identity fields stay intact.
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const previous =
+      record.previous && typeof record.previous === "object" && !Array.isArray(record.previous)
+        ? (record.previous as Record<string, unknown>)
+        : undefined;
+    const hasMainActions = Array.isArray(record.actions) && record.actions.length > 0;
+    const hasPrevActions = Array.isArray(previous?.actions) && previous.actions.length > 0;
+
+    if (hasPrevActions || hasMainActions) {
+      const skeleton: Record<string, unknown> = {
+        ...record,
+        ...(hasMainActions ? { actions: [] } : {}),
+        ...(hasPrevActions ? { previous: { ...previous, actions: [] } } : {}),
+      };
+      const remainingForActions = Math.max(0, targetTokens - estimateEvidenceTokens(skeleton));
+      if (hasPrevActions && previous) {
+        const prevBudget = hasMainActions
+          ? Math.floor(remainingForActions * 0.25)
+          : remainingForActions;
+        const thinned = thinActionList(previous.actions as unknown[], prevBudget);
+        if (thinned.changed) {
+          previous.actions = thinned.actions;
+          truncatedFields.push("previous.actions");
+        }
+      }
+      if (hasMainActions) {
+        const mainSkeleton: Record<string, unknown> = { ...record, actions: [] };
+        const mainBudget = Math.max(0, targetTokens - estimateEvidenceTokens(mainSkeleton));
+        const thinned = thinActionList(record.actions as unknown[], mainBudget);
+        if (thinned.changed) {
+          record.actions = thinned.actions;
+          truncatedFields.push("actions");
+        }
+      }
+    }
+  }
+
+  if (estimateEvidenceTokens(value) > targetTokens) {
+    value = trimFreeText(value, targetTokens, 1, truncatedFields) as T;
   }
   return { value, truncatedFields };
 }

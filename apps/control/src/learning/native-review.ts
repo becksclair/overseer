@@ -220,6 +220,12 @@ Use only the requested checks available in this conversation. If a check fails, 
 
 class Invalidated extends Error {}
 
+function coreProof(item: BrainEvidence | null) {
+  if (!item) return null;
+  const { context: _context, budget: _budget, ...core } = item;
+  return core;
+}
+
 export async function openReviewHistory({ workspace, ledgerPath, statePath }: NativeReviewPaths) {
   await mkdir(workspace, { recursive: true, mode: 0o700 });
   if (dirname(statePath) === join(workspace, ".overseer-learning"))
@@ -254,8 +260,12 @@ export async function reviewBrainTask(
       return { status: "no-eligible" };
     }
 
+    const expectedCore = coreProof(proof);
     const verify = () => {
-      if (isCurrent() !== true || !isDeepStrictEqual(proof, select(history, trigger)))
+      if (
+        isCurrent() !== true ||
+        !isDeepStrictEqual(expectedCore, coreProof(select(history, trigger)))
+      )
         throw new Invalidated();
     };
     if (trigger.kind === "scheduled" && options.triage) {

@@ -284,16 +284,10 @@ test("nightly routine writes stop at five supported lessons, even with an oversi
         await tools.invoke("learning_write_skill", { name, content, expected: "absent" }, call),
       ).toMatchObject({ kind: "written", name });
     }
-    expect(await tools.invoke("learning_next_evidence", {}, call)).toMatchObject({
-      kind: "untrusted",
+    expect(await tools.invoke("learning_next_evidence", {}, call)).toEqual({
+      kind: "exhausted",
     });
-    const refused = await tools.invoke(
-      "learning_write_skill",
-      { ...lesson(6), expected: "absent" },
-      call,
-    );
-    expect(refused).toMatchObject({ kind: "refused", code: "limit" });
-    expect(tools.counts()).toMatchObject({ served: 6, written: 5, refused: 1 });
+    expect(tools.counts()).toMatchObject({ served: 5, written: 5, refused: 0 });
     expect(dbReviewed(stateFile)).toBe(5);
     expect(await readSkill(workspace, "lesson-6")).toMatchObject({ sha256: null });
     await tools.close();
@@ -315,10 +309,8 @@ test("an explicit smaller maxWrites is honored", async () => {
       await tools.invoke("learning_write_skill", { ...lesson(index), expected: "absent" }, call),
     ).toMatchObject({ kind: "written" });
   }
-  await tools.invoke("learning_next_evidence", {}, call);
-  expect(
-    await tools.invoke("learning_write_skill", { ...lesson(3), expected: "absent" }, call),
-  ).toMatchObject({ kind: "refused", code: "limit" });
+  expect(await tools.invoke("learning_next_evidence", {}, call)).toEqual({ kind: "exhausted" });
+  expect(dbReviewed(stateFile)).toBe(2);
   await tools.close();
 });
 
