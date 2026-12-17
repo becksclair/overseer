@@ -3,7 +3,7 @@ import type { Observation } from "./contract.ts";
 export interface PickRequest {
   question: string;
   /** Oldest first, only what was known when the question was asked. */
-  observations: readonly Observation[];
+  observations: readonly Pick<Observation, "id" | "text">[];
   /** How many moments to choose. */
   count: number;
 }

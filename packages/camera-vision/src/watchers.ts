@@ -21,12 +21,15 @@ import {
   DESCRIBE_INSTRUCTIONS,
   EXAMINE_INSTRUCTIONS,
   LATEST_INSTRUCTIONS,
+  TABLE_EXAMINE_INSTRUCTIONS,
   TIMELINE_INSTRUCTIONS,
   deniesSighting,
   parseAnswer,
   questionContext,
   timeline,
 } from "./prompts.ts";
+import { TABLE_INSTRUCTIONS, parseMoves, sceneRows, tableText } from "./scene-table.ts";
+import type { SceneMove, SceneRow } from "./scene-table.ts";
 
 /** The prompts ask for a sentence or two. This leaves room for models that count thinking too. */
 const MAX_OUTPUT_TOKENS = 1_000;
@@ -34,11 +37,14 @@ const MAX_OUTPUT_TOKENS = 1_000;
 /** Most cited frames shown to the check. More frames made it overlook things that were there. */
 const CONFIRM_FRAMES = 6;
 
+/** Table rows whose frames are examined for one question. */
+const PICKED_ROWS = 3;
+
 /** Log entries to ask the picker for. Neighbours merge, so this is more than the frames shown. */
 const PICKED_MOMENTS = 16;
 
 export interface WatcherOptions {
-  approach: Exclude<Approach, "scene-table">;
+  approach: Approach;
   clock: SceneClock;
   describer: VisionClient;
   examiner: VisionClient;
@@ -50,6 +56,10 @@ export interface WatcherOptions {
   describeFrames?: number;
   /** Earlier log entries shown to the describer, for names and continuity. */
   describeHistory?: number;
+  /** Least time between the starts of two passes over the scene table. */
+  tableEveryMs?: number;
+  /** Most new frames shown in one pass over the scene table. */
+  tableFrames?: number;
   /** Most frames examined for one question. */
   examineFrames?: number;
   /** Check a claimed sighting against its frames, without the log, before answering. On by default. */
@@ -70,6 +80,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   const describeEveryMs = options.describeEveryMs ?? 1_500;
   const describeFrames = options.describeFrames ?? 6;
   const describeHistory = options.describeHistory ?? 4;
+  const tableEveryMs = options.tableEveryMs ?? 4_000;
+  const tableFrames = options.tableFrames ?? 8;
   const examineFrames = options.examineFrames ?? 8;
   const confirmSightings = options.confirmSightings ?? true;
 
@@ -79,6 +91,11 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
   let nextDescribeAtMs = 0;
   let described = 0;
   let background: VisionUsage = NO_USAGE;
+
+  let unread: CameraFrame[] = [];
+  let tabling = false;
+  let nextTableAtMs = 0;
+  let moves: SceneMove[] = [];
 
   async function describe(): Promise<void> {
     const requestedAtMs = clock.now();
@@ -127,9 +144,55 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     });
   }
 
+  /** What the table said at a moment. A move goes when the frame that shows it has gone. */
+  function tableAt(knownAtMs: number): SceneRow[] {
+    return sceneRows(
+      moves.filter((move) => move.availableAtMs <= knownAtMs && buffer.frame(move.frameId)),
+    );
+  }
+
+  async function updateTable(): Promise<void> {
+    const requestedAtMs = clock.now();
+    const batch = unread;
+    unread = [];
+    tabling = true;
+    nextTableAtMs = requestedAtMs + tableEveryMs;
+
+    const frames = spread(batch, tableFrames);
+    let reply: VisionReply;
+    try {
+      reply = await describer.look({
+        purpose: "describe",
+        instructions: TABLE_INSTRUCTIONS,
+        context: `Moves so far:\n${tableText(tableAt(requestedAtMs))}`,
+        frames,
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        signal: stop.signal,
+      });
+    } finally {
+      tabling = false;
+    }
+    if (stop.signal.aborted) return;
+
+    const availableAtMs = requestedAtMs + reply.latencyMs;
+    nextTableAtMs = Math.max(nextTableAtMs, availableAtMs);
+    if (reply.usage) background = addUsage(background, reply.usage);
+    if (!reply.ok) {
+      unread = [...batch, ...unread].filter((frame) => buffer.frame(frame.id));
+      options.onError?.(`Scene table failed: ${reply.reason}`);
+      return;
+    }
+    const times = new Map(frames.map((frame) => [frame.id, frame.atMs]));
+    const read = parseMoves(reply.text, times, availableAtMs);
+    if (read.rejected > 0)
+      options.onError?.(`Scene table: ${read.rejected} lines not in the agreed form`);
+    moves = [...moves.filter((move) => buffer.frame(move.frameId)), ...read.moves];
+  }
+
   function keep(kept: KeptFrame): void {
     buffer.keep(kept.candidate.frame.id);
     waiting.push(kept.candidate.frame);
+    if (approach === "scene-table") unread.push(kept.candidate.frame);
   }
 
   async function look(
@@ -137,15 +200,22 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     request: {
       instructions: string;
       observations?: readonly Observation[];
+      rows?: readonly SceneRow[];
       frames: readonly CameraFrame[];
     },
     signal: AbortSignal,
   ): Promise<Answer> {
-    const { observations, frames } = request;
+    const { observations, rows, frames } = request;
     const reply = await examiner.look({
       purpose: "examine",
       instructions: request.instructions,
-      context: questionContext(question.text, question.askedAtMs, observations, buffer.forgot),
+      context: questionContext(
+        question.text,
+        question.askedAtMs,
+        observations,
+        buffer.forgot,
+        rows && tableText(rows),
+      ),
       frames,
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       signal,
@@ -167,7 +237,11 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       ...base,
       outcome: parsed.outcome,
       text: parsed.text,
-      frameIds: citedFrames(parsed.cited, frames, observations ?? []),
+      frameIds: citedFrames(
+        parsed.cited,
+        new Set([...frames.map((frame) => frame.id), ...tableFrameIds(rows ?? [])]),
+        observations ?? [],
+      ),
     };
   }
 
@@ -182,6 +256,10 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       ]),
     );
 
+    const rows = approach === "scene-table" ? tableAt(askedAtMs) : undefined;
+    const rowFrames = tableFrameIds(rows ?? []).flatMap((id) => buffer.frame(id) ?? []);
+    const evidence = pickMoves(question.text, rows ?? []).map((move) => buffer.frame(move.frameId));
+
     const picked = pickByWords({ question: question.text, observations, count: PICKED_MOMENTS });
     const episodes = groupEpisodes(observations, picked);
     const lastMention = Math.max(0, ...episodes.map((episode) => episode.at(-1)!.toMs));
@@ -193,6 +271,7 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       if (frame && chosen.size < examineFrames) chosen.set(frame.id, frame);
     };
     add(everything.at(-1));
+    for (const frame of evidence) add(frame);
     // The end of an episode shows its outcome, such as where something was put down.
     for (const episode of episodes.slice(0, 3)) add(framesOf.get(episode.at(-1)!.id)?.at(-1));
     for (const frame of spread(since, 4)) add(frame);
@@ -203,13 +282,18 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     const frames = [...chosen.values()].toSorted((a, b) => a.atMs - b.atMs);
     const answer = await look(
       question,
-      { instructions: EXAMINE_INSTRUCTIONS, observations, frames },
+      {
+        instructions: rows ? TABLE_EXAMINE_INSTRUCTIONS : EXAMINE_INSTRUCTIONS,
+        observations,
+        rows,
+        frames,
+      },
       signal,
     );
     if (!confirmSightings || answer.outcome !== "answered") return answer;
 
     // From what was known when the question was asked, as the buffer may have moved on since.
-    const known = [...frames, ...[...framesOf.values()].flat()];
+    const known = [...frames, ...[...framesOf.values()].flat(), ...rowFrames];
     const cited = answer.frameIds
       .flatMap((id) => known.find((frame) => frame.id === id) ?? [])
       .toSorted((a, b) => a.atMs - b.atMs);
@@ -265,7 +349,12 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       if (kept && kept.candidate !== candidate) keep(kept);
       buffer.add(candidate.frame);
       if (kept?.candidate === candidate) keep(kept);
-      if (waiting.length > 0 && !describing && clock.now() >= nextDescribeAtMs) await describe();
+
+      const now = clock.now();
+      const work: Promise<void>[] = [];
+      if (waiting.length > 0 && !describing && now >= nextDescribeAtMs) work.push(describe());
+      if (unread.length > 0 && !tabling && now >= nextTableAtMs) work.push(updateTable());
+      await Promise.all(work);
     },
 
     async ask(question, signal) {
@@ -285,7 +374,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
       }
       if (approach === "latest-frame")
         return look(question, { instructions: LATEST_INSTRUCTIONS, frames: [latest] }, combined);
-      if (approach === "reexamine") return reexamine(question, combined);
+      if (approach === "reexamine" || approach === "scene-table")
+        return reexamine(question, combined);
 
       const observations = buffer.observations({ knownAtMs: question.askedAtMs });
       return look(
@@ -300,6 +390,8 @@ export function createSceneWatcher(options: WatcherOptions): SceneWatcher & {
     close() {
       stop.abort();
       waiting = [];
+      unread = [];
+      moves = [];
       filter.reset();
       buffer.clear();
     },
@@ -338,13 +430,30 @@ export function spread<T>(items: readonly T[], count: number): T[] {
   );
 }
 
+/** The latest moves of the things a question names, best match first. */
+function pickMoves(question: string, rows: readonly SceneRow[]): SceneMove[] {
+  const entries = rows.map(({ name, moves }) => ({
+    id: name,
+    text: [name, ...moves.flatMap((move) => [move.from ?? "", move.to])].join(" "),
+  }));
+  return pickByWords({ question, observations: entries, count: PICKED_ROWS }).flatMap((name) =>
+    rows
+      .find((row) => row.name === name)!
+      .moves.slice(-2)
+      .toReversed(),
+  );
+}
+
+function tableFrameIds(rows: readonly SceneRow[]): string[] {
+  return rows.flatMap((row) => row.moves.map((move) => move.frameId));
+}
+
 /** Keeps only evidence that exists. A log entry stands for the frames it was written from. */
 function citedFrames(
   cited: readonly string[],
-  frames: readonly CameraFrame[],
+  shown: ReadonlySet<string>,
   observations: readonly Observation[],
 ): string[] {
-  const shown = new Set(frames.map((frame) => frame.id));
   const entries = new Map(observations.map((entry) => [entry.id, entry.frameIds]));
   return [...new Set(cited.flatMap((id) => (shown.has(id) ? [id] : (entries.get(id) ?? []))))];
 }

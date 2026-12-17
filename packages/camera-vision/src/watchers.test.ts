@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import type { FrameCandidate, Observation, VisionClient } from "./contract.ts";
+import type { Approach, FrameCandidate, Observation, VisionClient } from "./contract.ts";
 import { createFakeVision } from "./fake-vision.ts";
 import { FrameBuffer } from "./frame-buffer.ts";
 import { pickByWords } from "./frame-picker.ts";
 import { CONFIRM_INSTRUCTIONS, parseAnswer } from "./prompts.ts";
+import { TABLE_INSTRUCTIONS } from "./scene-table.ts";
 import { createSceneWatcher, groupEpisodes, spread } from "./watchers.ts";
 
 /** Each value fills the plane with a different pattern, so every candidate counts as a change. */
@@ -26,11 +27,7 @@ function candidate(atMs: number, seed = atMs / 250): FrameCandidate {
   };
 }
 
-function setup(
-  approach: "latest-frame" | "descriptions" | "reexamine",
-  describer: VisionClient,
-  examiner: VisionClient,
-) {
+function setup(approach: Approach, describer: VisionClient, examiner: VisionClient) {
   let now = 0;
   const watcher = createSceneWatcher({ approach, clock: { now: () => now }, describer, examiner });
   return {
@@ -342,4 +339,103 @@ test("spread keeps the first and last", () => {
   expect(spread([1, 2], 3)).toEqual([1, 2]);
   expect(spread([1, 2, 3], 1)).toEqual([3]);
   expect(spread([1, 2, 3], 0)).toEqual([]);
+});
+
+const seen = () => createFakeVision(() => "SEEN f-000\nIn the drawer.");
+
+/** Answers the table passes in turn and describes everything else plainly. */
+function reader(passes: readonly string[], latencyMs = 500) {
+  let pass = 0;
+  return createFakeVision(
+    ({ instructions }) =>
+      instructions === TABLE_INSTRUCTIONS ? (passes[pass++] ?? "NONE") : "A kitchen.",
+    { latencyMs },
+  );
+}
+const passesOf = (vision: ReturnType<typeof reader>) =>
+  vision.requests.filter((request) => request.instructions === TABLE_INSTRUCTIONS);
+
+describe("scene table", () => {
+  test("a fact is unknown until its pass would have finished", async () => {
+    const describer = reader(["whisk | hand | counter | SURE | f-0"], 2_000);
+    const examiner = seen();
+    const run = setup("scene-table", describer, examiner);
+
+    await run.play(0, 1_750);
+    await run.ask("Where is the whisk?");
+    expect(examiner.requests[0]!.context).toContain("What hands moved:\n(nothing yet)");
+
+    await run.play(2_000, 2_000);
+    await run.ask("Where is the whisk?");
+    const asked = examiner.requests.filter(({ context }) => context.includes("What hands moved"));
+    expect(asked[1]!.context).toContain("whisk: 0:00 hand -> counter [f-0]");
+    run.watcher.close();
+  });
+
+  test("shows the frames of the thing asked about, before and after it moved", async () => {
+    const describer = reader([
+      "whisk | hand | counter | SURE | f-0",
+      "the Whisk | counter | drawer | SURE | f-2250",
+    ]);
+    const examiner = seen();
+    const run = setup("scene-table", describer, examiner);
+
+    await run.play(0, 30_000);
+    await run.ask("Where is the whisk?");
+    const { context, frames } = examiner.requests[0]!;
+    expect(context).toContain("whisk: 0:00 hand -> counter [f-0]; 0:02 counter -> drawer [f-2250]");
+    expect(frames.map((frame) => frame.id)).toEqual(expect.arrayContaining(["f-0", "f-2250"]));
+    run.watcher.close();
+  });
+
+  test("forgets a fact with the frame that showed it", async () => {
+    let now = 0;
+    const describer = reader(["whisk | hand | counter | SURE | f-0"]);
+    const examiner = seen();
+    const watcher = createSceneWatcher({
+      approach: "scene-table",
+      clock: { now: () => now },
+      describer,
+      examiner,
+      buffer: new FrameBuffer({ keyMs: 5_000, denseMs: 1_000 }),
+    });
+    for (now = 0; now <= 8_000; now += 250) await watcher.offer(candidate(now));
+    now = 8_000;
+    await watcher.ask({ id: "q", text: "Where is the whisk?", askedAtMs: now });
+
+    expect(examiner.requests[0]!.context).toContain("What hands moved:\n(nothing yet)");
+    watcher.close();
+  });
+
+  test("keeps no line without a shown frame, and tries a failed pass again", async () => {
+    const messages: string[] = [];
+    let now = 0;
+    let pass = 0;
+    const describer = createFakeVision(({ instructions }) => {
+      if (instructions !== TABLE_INSTRUCTIONS) return "A kitchen.";
+      pass += 1;
+      if (pass === 1)
+        return { ok: false, reason: "http", message: "HTTP 500", model: "m", latencyMs: 100 };
+      return "whisk | hand | counter | SURE | f-99999\nThe whisk moved.";
+    });
+    const examiner = seen();
+    const watcher = createSceneWatcher({
+      approach: "scene-table",
+      clock: { now: () => now },
+      describer,
+      examiner,
+      onError: (message) => messages.push(message),
+    });
+    for (now = 0; now <= 6_000; now += 250) await watcher.offer(candidate(now));
+
+    const [failed, retried] = passesOf(describer);
+    expect(retried!.frames.map((frame) => frame.id)).toContain(failed!.frames[0]!.id);
+    expect(messages).toEqual([
+      "Scene table failed: http",
+      "Scene table: 2 lines not in the agreed form",
+    ]);
+    await watcher.ask({ id: "q", text: "Where is the whisk?", askedAtMs: now });
+    expect(examiner.requests[0]!.context).toContain("What hands moved:\n(nothing yet)");
+    watcher.close();
+  });
 });

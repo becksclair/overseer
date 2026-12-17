@@ -8,6 +8,7 @@ export * from "./prompts.ts";
 export * from "./questions.ts";
 export * from "./responses-vision.ts";
 export * from "./results.ts";
+export * from "./scene-table.ts";
 export * from "./vision-prices.ts";
 export * from "./vision-stream.ts";
 export * from "./watchers.ts";
