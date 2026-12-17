@@ -191,6 +191,19 @@ const moved = (length: number) => {
 const contextAt = (f: Awaited<ReturnType<typeof fixture>>, usage_ratio: number) =>
   f.emit({ type: "session.usage.updated", context_window: { usage_ratio } });
 
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** A Mac request that is over, with a Stop as the next thing she says. */
+async function finishedBefore(report: string, label?: DesktopHostLabel, lateStopMs = 5_000) {
+  const f = await fixture("on", "desktop", 15, 12, 120_000, 12, { lateStopMs });
+  f.state.intent = "desktop";
+  f.speak("File my documents", "file");
+  await Bun.sleep(35);
+  expect(f.result(f.actions[0]!, report, false, label)).toBe(true);
+  f.state.intent = "cancel";
+  return f;
+}
+
 async function finished(report: string, hostLabel?: DesktopHostLabel, ratio?: number) {
   const f = await fixture();
   if (ratio !== undefined) contextAt(f, ratio);
@@ -204,6 +217,46 @@ async function finished(report: string, hostLabel?: DesktopHostLabel, ratio?: nu
   await Bun.sleep(35);
   return { f, delivery, status: lastReport(f.sent) };
 }
+
+const oneMove = { scope: "verified", moves: 1, renames: 0 } as const;
+
+test("a Stop said just after the Mac finished hears that it was too late, and what changed", async () => {
+  for (const handoff of [undefined, "late"]) {
+    const f = await finishedBefore("Moved it to Archive.", oneMove);
+    const before = f.sent.length;
+    f.speak("Stop, Kate, leave it where it is.", handoff);
+    await Bun.sleep(35);
+    const { spoken, data } = lastReport(f.sent.slice(before));
+    expect(spoken).toStartWith("She said Stop just after this Mac request had finished");
+    expect(spoken).toContain("1 file move");
+    expect(data).toBe("Moved it to Archive.");
+    const closed = f.sent.slice(before).filter((message) => message.delegation_id === "late");
+    expect(closed).toHaveLength(handoff ? 1 : 0);
+    expect(f.phases.at(-1)?.phase).toBe("cancel");
+    expect(f.work).toEqual([]);
+
+    // It is said once. Another Stop has nothing left to be late for.
+    const after = f.sent.length;
+    f.speak("Stop.");
+    await Bun.sleep(35);
+    expect(f.sent.slice(after).filter(({ content }) => content?.includes("Archive"))).toEqual([]);
+  }
+});
+
+test.each<[string, DesktopHostLabel | undefined, number, (f: Fixture) => void]>([
+  ["she has had time to hear the result", oneMove, 30, () => {}],
+  ["the request only looked", "observed", 5_000, () => {}],
+  ["Computer Use was turned off", oneMove, 5_000, (f) => (f.state.mode = undefined)],
+  ["the call moved to another connection", oneMove, 5_000, (f) => void f.state.epoch++],
+])("a late Stop repeats no report when %s", async (_, label, lateStopMs, change) => {
+  const f = await finishedBefore("Moved it to Archive.", label, lateStopMs);
+  change(f);
+  await Bun.sleep(40);
+  const before = f.sent.length;
+  f.speak("Stop, Kate.");
+  await Bun.sleep(35);
+  expect(f.sent.slice(before).filter(({ content }) => content?.includes("Archive"))).toEqual([]);
+});
 
 test.each([1280, 1281, 1346, 1600, 5000])(
   "a Mac report of %d characters keeps its closing exception on delivery and status",

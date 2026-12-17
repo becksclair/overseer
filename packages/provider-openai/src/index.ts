@@ -250,6 +250,8 @@ export const DEFAULT_TIMING = {
    */
   handoffWordsMs: 1_100,
   handoffSettleMs: 250,
+  /** A Stop begun this soon after a Mac request finished was said before she could hear the result. */
+  lateStopMs: 5_000,
   assistantTurnGapMs: 1_500,
   /** How long to wait for a delegation before judging a turn ourselves. */
   missedDelegationMs: 2_500,
@@ -373,6 +375,7 @@ type DesktopJudgment = {
 type DesktopSpeech = {
   turnId: string;
   mode: DesktopMode;
+  startedAt: number;
   local?: boolean;
   provider?: boolean;
   /** Native handoffs received after onset but before the first transcribed word. */
@@ -487,6 +490,7 @@ type ActiveCall = {
     connectionEpoch?: number;
     priorChange?: VisualQuestion["desktopPriorChange"];
     result?: DesktopReport;
+    finishedAt?: number;
   };
   socket?: Socket;
   connected: boolean;
@@ -588,6 +592,8 @@ const DESKTOP_PENDING =
 const DESKTOP_CONTEXT =
   "Silent host status, only for when she asks how the Mac task is going. Don't bring it up.";
 const DESKTOP_OVER = "That Mac task is over. Its earlier host status no longer applies.";
+const DESKTOP_TOO_LATE =
+  "She said Stop just after this Mac request had finished, so nothing was stopped or undone. Say that first, then what it changed, in one or two short sentences. Last report for this request only. No fresh check.";
 const DESKTOP_HELD = "The Mac task is paused. Ask for only the missing detail in the change.";
 const DESKTOP_CLARIFY =
   "No new Mac work started. If the caller was asking for work, ask for only the missing detail. Otherwise continue the conversation.";
@@ -1665,6 +1671,7 @@ export class OpenAiLiveGateway {
     const speech = {
       turnId: crypto.randomUUID(),
       mode,
+      startedAt: Date.now(),
       predecessor,
       connectionEpoch,
     };
@@ -1748,8 +1755,8 @@ export class OpenAiLiveGateway {
       this.desktopRoute("expired");
       if (!announce) return;
       if (speech?.local || speech?.provider) {
-        const { turnId, mode, local, provider, connectionEpoch } = speech;
-        call.expiredNotice = { turnId, mode, local, provider, connectionEpoch };
+        const { turnId, mode, startedAt, local, provider, connectionEpoch } = speech;
+        call.expiredNotice = { turnId, mode, startedAt, local, provider, connectionEpoch };
       } else this.desktopNotice(call, DESKTOP_EXPIRED);
     }, this.timing.desktopClarificationMs);
   }
@@ -2312,6 +2319,24 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /** Silence after a Stop that came too late would let her believe it had worked. */
+  private desktopTooLate(
+    call: ActiveCall,
+    speech: DesktopSpeech,
+    work?: VisualTurnState,
+  ): DesktopStatus | undefined {
+    const { result, finishedAt = 0, connectionEpoch } = call.desktopRequest ?? {};
+    if (
+      !work &&
+      speech.mode === "on" &&
+      result?.hostLabel &&
+      hostScope(result.hostLabel) !== "observed" &&
+      connectionEpoch === speech.connectionEpoch &&
+      speech.startedAt - finishedAt < this.timing.lateStopMs
+    )
+      return { label: DESKTOP_TOO_LATE, report: result };
+  }
+
   private desktopStatus(
     call: ActiveCall,
     speech: DesktopSpeech,
@@ -2798,7 +2823,7 @@ export class OpenAiLiveGateway {
       if (stop) {
         const note = work?.desktopAction
           ? desktopStop(work, this.currentDesktopOwner(call, work))
-          : undefined;
+          : this.desktopTooLate(call, speech, work);
         // Without a separate Stop handoff, let the acknowledgment itself
         // close the original ID instead of preceding it with a second sound.
         if (note && work && !delegationId) {
@@ -3421,7 +3446,10 @@ export class OpenAiLiveGateway {
     }
     state.answered = true;
     if (call.desktopWork === state) {
-      if (call.desktopRequest) call.desktopRequest.result = report;
+      if (call.desktopRequest) {
+        call.desktopRequest.result = report;
+        call.desktopRequest.finishedAt = Date.now();
+      }
       call.desktopWork = undefined;
       // The result itself replaces it. A second note could cut that result short.
       call.desktopNote = undefined;
