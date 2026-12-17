@@ -986,16 +986,19 @@ test("a yes carries the question it answers, and a follow-up the question it bel
   expect(f.result(f.reads[0]!, "I don't see it.")).toBe(true);
   f.emit({
     type: "session.output_transcript.delta",
-    delta: "Not there. Want me to look again? I can.",
+    delta: "Not there. Want me to look at youtube.com again? I can.",
   });
   await Bun.sleep(30);
   f.speak("Yes", "second");
   await Bun.sleep(30);
   expect(f.judged.at(-1)).toMatchObject({
     desktopAsked: ["Can you see the window on break?"],
-    assistantAsked: "Want me to look again?",
+    assistantAsked: "Want me to look at youtube.com again?",
   });
-  expect(f.reads[1]).toMatchObject({ question: "Yes", desktopOffer: "Want me to look again?" });
+  expect(f.reads[1]).toMatchObject({
+    question: "Yes",
+    desktopOffer: "Want me to look at youtube.com again?",
+  });
 
   // A later statement answers no question, and a finished action is no question about the screen.
   expect(f.result(f.reads[1]!, "There it is.")).toBe(true);

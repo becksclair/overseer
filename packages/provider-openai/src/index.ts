@@ -435,8 +435,8 @@ const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
 /** The last question in what she was just told, which a plain yes answers. */
 const lastQuestion = (text = "") =>
   text
-    .match(/[^.!?\uFF1F\n]+[?\uFF1F]/gu)
-    ?.at(-1)
+    .split(/(?<=[.!?])\s+|(?<=\uFF1F)|\n/u)
+    .findLast(asksSomething)
     ?.trim();
 type VisualTurnState = {
   turnId: string;
