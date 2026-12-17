@@ -2072,6 +2072,29 @@ ipcMain.handle("openai-end-call", (_event, identity) => {
   });
 });
 
+ipcMain.handle("openai-set-analysis-mode", (_event, request) => {
+  if (
+    !request ||
+    typeof request !== "object" ||
+    typeof request.sessionId !== "string" ||
+    !request.sessionId ||
+    !Number.isInteger(request.connectionEpoch) ||
+    request.connectionEpoch < 1 ||
+    typeof request.active !== "boolean" ||
+    (request.forget !== undefined && typeof request.forget !== "boolean")
+  )
+    return { available: false, reason: "invalid analysis mode request" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(request.sessionId)}/analysis-mode`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      connectionEpoch: request.connectionEpoch,
+      active: request.active,
+      ...(request.forget !== undefined ? { forget: request.forget } : {}),
+    }),
+  });
+});
+
 ipcMain.handle("openai-create-call", async (event, sdp, dcid) => {
   const token = controlToken();
   const record = controlSockets.get(event.sender.id);

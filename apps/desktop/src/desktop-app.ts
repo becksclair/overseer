@@ -5,6 +5,7 @@ import { createChatProjection, createHeldTasks } from "@overseer/ui/chat-events"
 import "@fontsource-variable/inter";
 import "./desktop-app.css";
 import "./ambient-app.css";
+import "./analysis-mode-ui.css";
 import "@overseer/ui/glass.css";
 import "@overseer/ui/voice-orb.css";
 import type {
@@ -118,6 +119,7 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
+import { createAnalysisModeController } from "./analysis-mode-ui.ts";
 import { bindCamera } from "./camera-ui.ts";
 import {
   bindComputerUseButton,
@@ -161,6 +163,11 @@ const orbHost = element<HTMLElement>("#orb-host");
 const interruptButton = element<HTMLButtonElement>("#interrupt-speech");
 const cancelButton = element<HTMLButtonElement>("#cancel-task");
 const statusLabel = element<HTMLElement>("#connection-status");
+const analysisModeBanner = element<HTMLElement>("#analysis-mode-banner");
+const analysisModeToggle = element<HTMLButtonElement>("#analysis-mode-toggle");
+const analysisModeExit = element<HTMLButtonElement>("#analysis-mode-exit");
+const analysisModeForget = element<HTMLButtonElement>("#analysis-mode-forget");
+const analysisModeLive = element<HTMLElement>("#analysis-mode-live");
 const activityLabel = element<HTMLElement>("#activity-label");
 const workStatusLabel = element<HTMLElement>("#work-status");
 const timeline = element<HTMLElement>("#timeline");
@@ -271,6 +278,48 @@ const draftCard = mountDraftCard(element("#draft-card-root"), {
   },
 });
 const orb = new VoiceOrb({ size: 248, label: "Overseer voice activity" }).mount(orbHost);
+const analysisMode = createAnalysisModeController(
+  {
+    root: document.documentElement,
+    pill: analysisModeBanner,
+    toggleButton: analysisModeToggle,
+    exitButton: analysisModeExit,
+    forgetButton: analysisModeForget,
+    liveRegion: analysisModeLive,
+  },
+  {
+    async onEnter() {
+      if (!identity) return;
+      const result = await window.overseer.setAnalysisMode({
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+        active: true,
+      });
+      if (!result.available) {
+        showError(new Error(result.reason));
+        throw new Error(result.reason);
+      }
+      void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
+    },
+    async onExit({ forget }) {
+      if (!identity) return;
+      const result = await window.overseer.setAnalysisMode({
+        sessionId: identity.sessionId,
+        connectionEpoch: identity.connectionEpoch,
+        active: false,
+        forget,
+      });
+      if (!result.available) {
+        showError(new Error(result.reason));
+        throw new Error(result.reason);
+      }
+      void bubbleClient.setAnalysisMode(false).catch(reportBubblePresentationError);
+    },
+  },
+);
+window.addEventListener("keydown", (event) => {
+  analysisMode.handleKeydown(event);
+});
 orbHost.addEventListener("pointermove", (event) => {
   orbHost.style.cursor = isPointInsideOrb(orbHost, event) ? "pointer" : "";
 });
@@ -1733,6 +1782,10 @@ function handleControlEvent(event: EventEnvelope) {
   const started = heldTasks.apply(event);
   if (started) activeTaskId = started;
   switch (event.type) {
+    case "VoiceAnalysisModeChanged":
+      analysisMode.setActive(event.payload.active);
+      void bubbleClient.setAnalysisMode(event.payload.active).catch(reportBubblePresentationError);
+      break;
     case "UserTurnFinal":
       if (event.source === "openai") handleVoiceNativeInput(event.payload.text);
       break;
@@ -2509,6 +2562,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  analysisMode.setCallRunning(false);
+  void bubbleClient.setAnalysisMode(false).catch(() => {});
   // First, so the camera is released and its session ended before anything else is torn down.
   syncCamera();
   desktopSpeech?.close();
@@ -2634,7 +2689,10 @@ async function startSession() {
     if (voiceProvider === "gemini") {
       interruptButton.disabled = false;
       await startGeminiMedia(currentIdentity);
-    } else await startMedia(currentIdentity.openaiDataChannelId);
+    } else {
+      await startMedia(currentIdentity.openaiDataChannelId);
+      analysisMode.setCallRunning(true);
+    }
     await refreshSessionCatalog();
     await enterVoiceBubble();
   } catch (error) {

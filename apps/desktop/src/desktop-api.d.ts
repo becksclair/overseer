@@ -52,6 +52,12 @@ interface Window {
       dcid?: import("@overseer/protocol").OwningClientSession["openaiDataChannelId"],
     ): Promise<{ available: true; answerSdp: string } | { available: false; reason: string }>;
     endCall(identity: { sessionId: string; connectionEpoch: number }): Promise<SettingsResponse>;
+    setAnalysisMode(request: {
+      sessionId: string;
+      connectionEpoch: number;
+      active: boolean;
+      forget?: boolean;
+    }): Promise<SettingsResponse>;
     voice: {
       provider(): Promise<VoiceProvider>;
       microphoneAccess(): Promise<
@@ -98,6 +104,7 @@ interface Window {
         activity: import("@overseer/ui").VoiceOrbActivity;
         text: string;
         audio: { low: number; mid: number; high: number; overall: number };
+        analysisMode?: boolean;
       }): Promise<Availability>;
       onEndRequest(listener: () => void): () => void;
     };

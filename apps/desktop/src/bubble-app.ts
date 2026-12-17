@@ -1,6 +1,7 @@
 import "@fontsource-variable/inter";
 import "@overseer/ui/theme.css";
 import "./bubble-app.css";
+import "./analysis-mode-ui.css";
 import "@overseer/ui/voice-orb.css";
 import { VoiceOrb } from "@overseer/ui";
 import { collectBubbleHitRegions } from "./voice-bubble-regions.ts";
@@ -14,6 +15,7 @@ const snapshotLabel = document.querySelector<HTMLElement>("#bubble-snapshot-labe
 const snapshotClearButton = document.querySelector<HTMLButtonElement>("#bubble-snapshot-clear");
 const cameraPill = document.querySelector<HTMLElement>("#bubble-camera-pill");
 const cameraStopButton = document.querySelector<HTMLButtonElement>("#bubble-camera-stop");
+const analysisPill = document.querySelector<HTMLElement>("#bubble-analysis-pill");
 const orbHost = document.querySelector<HTMLElement>("#orb-host");
 if (
   !text ||
@@ -25,6 +27,7 @@ if (
   !snapshotClearButton ||
   !cameraPill ||
   !cameraStopButton ||
+  !analysisPill ||
   !orbHost
 )
   throw new Error("Bubble DOM is incomplete");
@@ -73,7 +76,13 @@ window.overseerBubble.onPresentation((presentation) => {
   const showCamera = Boolean(presentation.camera?.active);
   const cameraChanged = cameraPill.hidden === showCamera;
   cameraPill.hidden = !showCamera;
-  if (needsRegions || visibilityChanged || cameraChanged || layoutChanged) scheduleRegions();
+  const showAnalysis = Boolean(presentation.analysisMode);
+  const analysisChanged = analysisPill.hidden === showAnalysis;
+  analysisPill.hidden = !showAnalysis;
+  if (showAnalysis) document.documentElement.dataset.analysisMode = "true";
+  else delete document.documentElement.dataset.analysisMode;
+  if (needsRegions || visibilityChanged || cameraChanged || analysisChanged || layoutChanged)
+    scheduleRegions();
 });
 
 snapButton.addEventListener("click", () => void window.overseerBubble.snap());

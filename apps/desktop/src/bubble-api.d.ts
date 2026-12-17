@@ -13,6 +13,7 @@ type BubblePresentation = {
   audio: { low: number; mid: number; high: number; overall: number };
   snapshot?: BubbleSnapshotState;
   camera?: { active: boolean };
+  analysisMode?: boolean;
 };
 
 interface Window {

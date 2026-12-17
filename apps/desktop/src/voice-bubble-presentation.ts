@@ -5,6 +5,7 @@ export interface VoiceBubblePresentation {
   activity: VoiceOrbActivity;
   text: string;
   audio: VoiceOrbAudioBands;
+  analysisMode?: boolean;
 }
 
 const activities = new Set<VoiceOrbActivity>([
@@ -29,6 +30,7 @@ export function parseVoiceBubblePresentation(
     !activities.has(presentation.activity) ||
     typeof presentation.text !== "string" ||
     presentation.text.length > 2048 ||
+    (presentation.analysisMode !== undefined && typeof presentation.analysisMode !== "boolean") ||
     !audio ||
     ![audio.low, audio.mid, audio.high, audio.overall].every(
       (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1,

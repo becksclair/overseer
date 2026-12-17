@@ -43,6 +43,12 @@ contextBridge.exposeInMainWorld("overseer", {
   createCall: (sdp: string, dcid?: OwningClientSession["openaiDataChannelId"]) =>
     ipcRenderer.invoke("openai-create-call", sdp, dcid),
   endCall: (identity: Identity) => ipcRenderer.invoke("openai-end-call", identity),
+  setAnalysisMode: (request: {
+    sessionId: string;
+    connectionEpoch: number;
+    active: boolean;
+    forget?: boolean;
+  }) => ipcRenderer.invoke("openai-set-analysis-mode", request),
   voice: {
     provider: () => ipcRenderer.invoke("voice-provider"),
     microphoneAccess: () => ipcRenderer.invoke("microphone-access"),
