@@ -236,6 +236,12 @@ test("installed scheduled reader reviews and checkpoints a completed task outsid
     request: "Check playback",
     outcome: "Playback verified",
     actions: [{ kind: "command_execution", status: "completed" }],
+    context: { preceding: [], following: [] },
+    budget: expect.objectContaining({
+      maxTokens: 24_000,
+      truncated: false,
+      sampled: false,
+    }),
   });
   await history("done", packet.sourceRef);
   expect(JSON.parse(await history("next"))).toBeNull();
