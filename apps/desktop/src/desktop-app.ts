@@ -129,6 +129,7 @@ import {
 import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { cameraSettingsForm } from "./camera-settings-form.ts";
+import { bindOwnerFaceEnrollment } from "./owner-enrollment.ts";
 import { operatorDriverForm } from "./operator-driver-form.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
 import {
@@ -1081,6 +1082,23 @@ const camera = bindCamera({
   notice: element<HTMLElement>("#camera-notice"),
   live: element<HTMLElement>("#camera-live"),
   getAudioStream: () => microphone,
+});
+
+const ownerFace = bindOwnerFaceEnrollment({
+  badge: element<HTMLElement>("#owner-face-badge"),
+  summary: element<HTMLElement>("#owner-face-summary"),
+  note: element<HTMLElement>("#owner-face-note"),
+  enrollButton: element<HTMLButtonElement>("#owner-face-enroll"),
+  removeButton: element<HTMLButtonElement>("#owner-face-remove"),
+  dialog: element<HTMLDialogElement>("#owner-face-dialog"),
+  video: element<HTMLVideoElement>("#owner-face-video"),
+  frameOverlay: element<HTMLElement>("#owner-face-frame-overlay"),
+  progressBar: element<HTMLElement>("#owner-face-progress"),
+  statusText: element<HTMLElement>("#owner-face-status-text"),
+  guidanceText: element<HTMLElement>("#owner-face-guidance"),
+  retryButton: element<HTMLButtonElement>("#owner-face-retry"),
+  cancelButton: element<HTMLButtonElement>("#owner-face-cancel"),
+  onProfileChanged: () => camera.refreshOwnerProfile(),
 });
 
 /** Tells the camera what the call is now, so it can turn itself off when the call no longer allows it. */
@@ -3278,6 +3296,7 @@ const refreshCameraSettings = () =>
   });
 void refreshOperatorDriver();
 void refreshCameraSettings();
+void ownerFace.load();
 const refreshLearningStatus = learningStatusRefresher({
   load: () => window.overseer.settings.learningStatus(),
   show: (lines) =>
@@ -3292,6 +3311,7 @@ document.addEventListener("overseer-panel-change", (event) => {
   if ((event as CustomEvent<string>).detail !== "settings") return;
   void refreshOperatorDriver();
   void refreshCameraSettings();
+  void ownerFace.load();
   void refreshLearningStatus();
 });
 void loadSettings().catch((error) => {
