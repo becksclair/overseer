@@ -51,14 +51,6 @@ export const TIMELINE_INSTRUCTIONS = [
   REPLY_FORMAT,
 ].join("\n");
 
-export const PICK_INSTRUCTIONS = [
-  "You choose which moments of a camera recording to look at again to answer a question. You see only a visual log written by a quick reader.",
-  "The log may call the thing by another name, describe it only by its look or leave it out. Include entries that could be about it under another name.",
-  "Choose the moments that settle the question: when the thing was last handled, put down or moved, and for questions about earlier, where it was before. If the log never mentions it, choose moments where it could have been handled unnoticed.",
-  "Reply with one line: up to 8 entry ids such as log-12, best first, separated by commas, and nothing else.",
-  UNTRUSTED,
-].join("\n");
-
 export const EXAMINE_INSTRUCTIONS = [
   "You are the eyes of a voice assistant. The images are moments from the user's camera in time order, chosen because they may answer the question. The last one is now.",
   "The visual log was written by a quick reader. Use it to understand what happened between images. Where an image and the log disagree, trust the image.",
@@ -99,8 +91,10 @@ export function questionContext(
   question: string,
   askedAtMs: SceneMs,
   observations?: readonly Observation[],
+  forgot = false,
 ): string {
-  const log = observations ? `Visual log:\n${timeline(observations)}\n\n` : "";
+  const heading = forgot ? "Visual log (anything earlier has been forgotten)" : "Visual log";
+  const log = observations ? `${heading}:\n${timeline(observations)}\n\n` : "";
   return `${log}Time now: ${sceneTime(askedAtMs)}\nQuestion: ${question}`;
 }
 

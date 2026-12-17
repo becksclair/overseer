@@ -12,6 +12,8 @@ const endButton = document.querySelector<HTMLButtonElement>("#bubble-end");
 const snapshotPill = document.querySelector<HTMLElement>("#bubble-snapshot-pill");
 const snapshotLabel = document.querySelector<HTMLElement>("#bubble-snapshot-label");
 const snapshotClearButton = document.querySelector<HTMLButtonElement>("#bubble-snapshot-clear");
+const cameraPill = document.querySelector<HTMLElement>("#bubble-camera-pill");
+const cameraStopButton = document.querySelector<HTMLButtonElement>("#bubble-camera-stop");
 const orbHost = document.querySelector<HTMLElement>("#orb-host");
 if (
   !text ||
@@ -21,6 +23,8 @@ if (
   !snapshotPill ||
   !snapshotLabel ||
   !snapshotClearButton ||
+  !cameraPill ||
+  !cameraStopButton ||
   !orbHost
 )
   throw new Error("Bubble DOM is incomplete");
@@ -66,11 +70,15 @@ window.overseerBubble.onPresentation((presentation) => {
       (snap.active ? `Looking at ${snap.appName || "window"}` : "Snapshot unavailable");
     snapshotClearButton.hidden = !snap.active;
   }
-  if (needsRegions || visibilityChanged || layoutChanged) scheduleRegions();
+  const showCamera = Boolean(presentation.camera?.active);
+  const cameraChanged = cameraPill.hidden === showCamera;
+  cameraPill.hidden = !showCamera;
+  if (needsRegions || visibilityChanged || cameraChanged || layoutChanged) scheduleRegions();
 });
 
 snapButton.addEventListener("click", () => void window.overseerBubble.snap());
 snapshotClearButton.addEventListener("click", () => void window.overseerBubble.clearSnapshot());
+cameraStopButton.addEventListener("click", () => void window.overseerBubble.stopCamera());
 hideButton.addEventListener("click", () => void window.overseerBubble.hide());
 endButton.addEventListener("click", () => void window.overseerBubble.end());
 document.addEventListener("keydown", (event) => {

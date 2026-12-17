@@ -2,7 +2,7 @@
  * Build and sign Overseer.app for macOS.
  *
  * Assembles the app from Electron's own macOS bundle plus the built desktop payload, sets its
- * identity (name, bundle id, version, icon, microphone usage text), and signs it. Signing uses
+ * identity (name, bundle id, version, icon, microphone and camera usage text), and signs it. Signing uses
  * OVERSEER_MAC_SIGNING_IDENTITY when set, else the keychain's first "Developer ID Application" or,
  * failing that, "Apple Development" (free account) identity, else an ad-hoc signature. A real
  * identity keeps macOS privacy grants such as microphone access across rebuilds; ad-hoc does not.
@@ -26,6 +26,7 @@ import { readReleaseConfig } from "./release-config.ts";
 const projectRoot = resolve(import.meta.dir, "..");
 const BUNDLE_ID = "com.heliasar.overseer";
 const MICROPHONE_USAGE = "Overseer listens to you while a voice session is running.";
+const CAMERA_USAGE = "Overseer shows Kate your camera while you have it turned on during a call.";
 
 function run(command: string[], options: { quiet?: boolean } = {}): string {
   const result = Bun.spawnSync(command, {
@@ -226,6 +227,7 @@ export async function buildMacApp(
     ["CFBundleVersion", version],
     ["CFBundleIconFile", "overseer.icns"],
     ["NSMicrophoneUsageDescription", MICROPHONE_USAGE],
+    ["NSCameraUsageDescription", CAMERA_USAGE],
     [
       "NSLocationUsageDescription",
       "Overseer uses your location when you ask for nearby places or directions.",

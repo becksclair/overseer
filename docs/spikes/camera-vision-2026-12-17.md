@@ -20,10 +20,21 @@
 
 † Scored before two corrections: frames then showed the scene up to 125 ms after their time, and the grader was stricter. Luna's run also used earlier settings, where DeepSeek scored 13 in one run. These rows are indicative only.
 
-- **Delays** come from a separate pass that asked the 16 questions once, one at a time with nothing else running. The scored runs go in parallel and are slower. Nothing can be spoken before the answer is complete, so time to first text is not reported here.
+A second clip, `p18-05-kitchen`, has 20 questions in a different kitchen. Two alternatives were then compared on both clips, five runs each. Mean correct answers:
+
+| DeepSeek describes and answers                       | First clip, of 16 | Second clip, of 20 | False sightings, 10 runs |
+| ---------------------------------------------------- | ----------------: | -----------------: | -----------------------: |
+| No check                                             |              11.8 |               13.8 |                        5 |
+| **Checked by the same model (chosen)**               |              12.2 |               13.8 |                        0 |
+| Checked by the Decisions API, "visible" below 0.1    |              11.8 |               13.6 |                        1 |
+| Checked by the same model, moments picked by a model |              11.8 |               14.4 |                        0 |
+
+- **Neither alternative earned its place**, so neither is in the code. The Decisions check is quicker but let one false sighting through. Picking moments with a model added about 0.3 s for no clear gain.
+- **What still goes wrong on the second clip:** things put away in a cupboard, fridge or bin within a second or two, and where something came from just before it was first noticed.
+- **Delays** in the first table come from a separate pass that asked the 16 questions once, one at a time with nothing else running. The scored runs go in parallel and are slower. Nothing can be spoken before the answer is complete, so time to first text is not reported here.
 - **Luna describes too vaguely for a log.**
 - **The check is a second look at the cited frames without the log.** The log can name something that was never there, and the answer then repeats it.
-- **These scores flatter the system.** The settings were tuned on this clip, and scores on a clip it was not tuned on were clearly lower. Only three of the 16 questions are about things that never appeared.
+- **These scores flatter the system.** The settings were tuned on the first clip, and scores on a clip it was not tuned on were clearly lower. Only three of the 16 questions are about things that never appeared.
 - A model grades the answers against a key that two other models wrote independently. An independent reading agreed with the grader on 86 of 96 answers.
 
 ## Single-frame probe

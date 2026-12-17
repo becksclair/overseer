@@ -1,0 +1,1036 @@
+{
+  "version": 1,
+  "clipId": "p18-05-kitchen",
+  "durationMs": 255000,
+  "questions": [
+    {
+      "id": "hap-rubbing-spices",
+      "kind": "happening",
+      "text": "What am I doing to the meat on the stove right now?",
+      "askAtMs": 32000,
+      "askWindow": {
+        "fromMs": 26500,
+        "toMs": 38000
+      },
+      "truths": [
+        {
+          "fromMs": 25500,
+          "toMs": 39000,
+          "answer": "Using a fork to spread spices and turn the two raw pork chops in the foil-lined baking dish on the stovetop.",
+          "mustConvey": [
+            "using a fork to spread seasoning or turn the meat in the foil-lined dish on the stove (saying rubbing spices, turning pork chops, or coating the meat with a fork all count)"
+          ],
+          "wrong": [
+            "pouring olive oil over the meat",
+            "grinding salt and pepper onto the meat",
+            "putting sliced tomatoes into the dish",
+            "putting the dish into the oven"
+          ],
+          "evidence": [
+            {
+              "atMs": 28000,
+              "shows": "Right hand holds a metal fork over the two raw pork chops in the foil-lined dish on the front-left of the stovetop, spreading herbs across the meat"
+            },
+            {
+              "atMs": 32000,
+              "shows": "Metal fork held in the right hand pressing and spreading seasoning over the two pork chops in the foil-lined glass dish on the stove"
+            },
+            {
+              "atMs": 36000,
+              "shows": "Fork still working seasoning across the pork chops in the foil-lined dish on the stovetop"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "na-blender",
+      "kind": "never-appeared",
+      "text": "Is the blender out on the counter?",
+      "askAtMs": 52000,
+      "askWindow": {
+        "fromMs": 42000,
+        "toMs": 64000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 255000,
+          "answer": "No blender was seen anywhere on the counters or in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": [
+            "next to the toaster",
+            "next to the coffee maker",
+            "on the counter to the left of the stove",
+            "by the sink"
+          ],
+          "evidence": [
+            {
+              "atMs": 7500,
+              "shows": "Counter left of the stove holds oil and vinegar bottles, a wooden bowl, paper towels, utensil caddy, and the herb bowl with no blender"
+            },
+            {
+              "atMs": 41000,
+              "shows": "Counter right of the stove holds only the white toaster, black coffee maker, salt and pepper grinders, white plate, and dish rack with no blender"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-spoon",
+      "kind": "where-now",
+      "text": "Where did I put that metal spoon I used for the oregano?",
+      "askAtMs": 82000,
+      "askWindow": {
+        "fromMs": 68000,
+        "toMs": 96000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 7500,
+          "answer": "In the drawer under the counter to the left of the stove.",
+          "mustConvey": [
+            "in the drawer to the left of the stove (naming under the left counter or beside the stove is fine)"
+          ],
+          "wrong": [
+            "in the sink",
+            "in the dish rack",
+            "on the white plate",
+            "in the utensil caddy"
+          ],
+          "evidence": [
+            {
+              "atMs": 7500,
+              "shows": "Right hand picking the metal spoon out of the open white drawer under the black counter to the left of the stove"
+            }
+          ]
+        },
+        {
+          "fromMs": 7500,
+          "toMs": 17500,
+          "answer": "In your hand, scooping dried herbs from the round bowl onto the meat on the stove.",
+          "mustConvey": ["in your hand scooping herbs onto the meat"],
+          "wrong": ["in the drawer", "in the sink", "on the white plate"],
+          "evidence": [
+            {
+              "atMs": 11000,
+              "shows": "Metal spoon filled with dried oregano held over the two pork chops in the foil-lined dish on the stove"
+            }
+          ]
+        },
+        {
+          "fromMs": 17500,
+          "toMs": 255000,
+          "answer": "Back inside the drawer under the counter to the left of the stove.",
+          "mustConvey": [
+            "in the drawer by the stove (naming under the black counter, left of the stove, or cutlery drawer is fine)"
+          ],
+          "wrong": [
+            "in the sink",
+            "on the white plate",
+            "in the dish rack",
+            "in the metal utensil holder on the counter",
+            "inside the herb bowl"
+          ],
+          "evidence": [
+            {
+              "atMs": 7500,
+              "shows": "Metal spoon taken from the open white drawer under the black counter left of the stove"
+            },
+            {
+              "atMs": 17500,
+              "shows": "Right hand placing the metal spoon back into the same open drawer under the black counter left of the stove"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hap-cutting-tomatoes",
+      "kind": "happening",
+      "text": "What am I doing on the white plate right now?",
+      "askAtMs": 116000,
+      "askWindow": {
+        "fromMs": 105000,
+        "toMs": 131000
+      },
+      "truths": [
+        {
+          "fromMs": 104000,
+          "toMs": 132000,
+          "answer": "Cutting small red tomatoes with a small black-handled knife on the white plate.",
+          "mustConvey": ["cutting tomatoes with a knife"],
+          "wrong": [
+            "washing tomatoes",
+            "seasoning the pork chops",
+            "putting tomatoes into the baking dish",
+            "slicing bread"
+          ],
+          "evidence": [
+            {
+              "atMs": 106000,
+              "shows": "Small black-handled knife slicing into the first of three red tomatoes on the white plate on the counter right of the stove"
+            },
+            {
+              "atMs": 118000,
+              "shows": "Continued slicing of the red tomatoes into halves on the white plate with the black-handled knife"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "na-colander",
+      "kind": "never-appeared",
+      "text": "Did you see a colander out by the sink?",
+      "askAtMs": 124000,
+      "askWindow": {
+        "fromMs": 112000,
+        "toMs": 138000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 255000,
+          "answer": "No colander was seen anywhere by the sink or in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": [
+            "in the sink",
+            "on the dish rack",
+            "on the patterned drying mat",
+            "on the counter beside the toaster"
+          ],
+          "evidence": [
+            {
+              "atMs": 72500,
+              "shows": "Dish rack on the patterned drying mat holds only a red lid, clear glass dish, white lid/plate, and cutlery cup with no colander"
+            },
+            {
+              "atMs": 91000,
+              "shows": "Tomatoes rinsed by hand directly under the tap in the empty stainless steel sink with no colander"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-oregano-container",
+      "kind": "where-now",
+      "text": "Where did I put that round herb bowl with the dark blue lid?",
+      "askAtMs": 132000,
+      "askWindow": {
+        "fromMs": 118000,
+        "toMs": 148000
+      },
+      "truths": [
+        {
+          "fromMs": 1000,
+          "toMs": 66500,
+          "answer": "On the black counter to the left of the stove, near the paper towels and oil bottles.",
+          "mustConvey": [
+            "on the counter near the stove (naming by the paper towels, oil bottles, or utensil caddy instead is fine)"
+          ],
+          "wrong": [
+            "in the upper cupboard",
+            "in the fridge",
+            "on the stovetop",
+            "next to the toaster"
+          ],
+          "evidence": [
+            {
+              "atMs": 4500,
+              "shows": "Round glass bowl of dried green herbs sitting on the black counter left of the stove as its dark-blue lid is lifted"
+            },
+            {
+              "atMs": 44000,
+              "shows": "Closed round herb container with its dark-blue lid still resting on the black counter left of the stove"
+            }
+          ]
+        },
+        {
+          "fromMs": 66500,
+          "toMs": 255000,
+          "answer": "In the upper white cupboard above the dish rack and counter to the right of the stove.",
+          "mustConvey": [
+            "in the upper cupboard (naming above the dish rack, beside the coffee maker, or cabinet is fine; shelf detail is optional)"
+          ],
+          "wrong": [
+            "on the counter to the left of the stove",
+            "in the fridge",
+            "in the drawer left of the stove",
+            "on the counter next to the toaster"
+          ],
+          "evidence": [
+            {
+              "atMs": 68500,
+              "shows": "Round glass herb bowl with dark-blue lid being placed onto the shelf inside the upper white cupboard above the dish rack"
+            },
+            {
+              "atMs": 253500,
+              "shows": "Same round dark-blue-lidded herb container still visible inside the open upper white cupboard next to the yellow Bovril box"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cnt-tomatoes",
+      "kind": "count",
+      "text": "How many whole tomatoes did I take out of the plastic container?",
+      "askAtMs": 139000,
+      "askWindow": {
+        "fromMs": 122000,
+        "toMs": 158000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 84500,
+          "answer": "None have been taken out of the tomato container yet.",
+          "mustConvey": ["0"],
+          "wrong": ["3", "2", "1", "5"],
+          "evidence": [
+            {
+              "atMs": 81500,
+              "shows": "Closed clear plastic Campari tomato clamshell sitting on the counter right of the sink before any tomatoes are removed"
+            }
+          ]
+        },
+        {
+          "fromMs": 84500,
+          "toMs": 85500,
+          "answer": "One whole tomato has been taken out so far.",
+          "mustConvey": ["1"],
+          "wrong": ["3", "2", "0"],
+          "evidence": [
+            {
+              "atMs": 84500,
+              "shows": "First red tomato lifted out of the open clear plastic container on the counter right of the sink"
+            }
+          ]
+        },
+        {
+          "fromMs": 85500,
+          "toMs": 86500,
+          "answer": "Two whole tomatoes have been taken out so far.",
+          "mustConvey": ["2"],
+          "wrong": ["3", "1", "4"],
+          "evidence": [
+            {
+              "atMs": 85500,
+              "shows": "Second red tomato being placed into the left hand alongside the first"
+            }
+          ]
+        },
+        {
+          "fromMs": 86500,
+          "toMs": 255000,
+          "answer": "Three whole tomatoes were taken out of the plastic container, washed at the sink, and cut on the white plate.",
+          "mustConvey": ["3"],
+          "wrong": ["2", "4", "5", "6"],
+          "evidence": [
+            {
+              "atMs": 86500,
+              "shows": "Two red tomatoes held in the left hand as the right hand picks a third whole tomato from the open clamshell"
+            },
+            {
+              "atMs": 91000,
+              "shows": "All three whole red tomatoes held under the running faucet in the stainless steel sink"
+            },
+            {
+              "atMs": 106000,
+              "shows": "Three red tomatoes sitting on the white plate as the first one is sliced"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "we-salt-pepper",
+      "kind": "where-earlier",
+      "text": "Where were the salt and pepper grinders sitting before I put them away in the cupboard?",
+      "askAtMs": 148000,
+      "askWindow": {
+        "fromMs": 134000,
+        "toMs": 166000
+      },
+      "truths": [
+        {
+          "fromMs": 62000,
+          "toMs": 255000,
+          "answer": "They were on the black counter right of the stove, beside the white toaster, black coffee maker, and white plate.",
+          "mustConvey": [
+            "on the counter near the toaster or coffee maker (naming right of the stove, beside the stove, or next to the white plate instead is fine)"
+          ],
+          "wrong": [
+            "on the counter to the left of the stove",
+            "by the oil bottles",
+            "in the dish rack",
+            "on the stovetop"
+          ],
+          "evidence": [
+            {
+              "atMs": 21500,
+              "shows": "Salt and pepper grinders standing on the black counter right of the stove beside the white toaster, coffee maker, and white plate"
+            },
+            {
+              "atMs": 41000,
+              "shows": "Left hand reaching for the salt and pepper grinders standing right next to the white toaster and black coffee maker"
+            },
+            {
+              "atMs": 62000,
+              "shows": "Both grinders being placed away into the upper white cupboard"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ord-spices-tomatoes",
+      "kind": "order",
+      "text": "Did I put the spices away in the cupboard before or after I took the tomatoes out of the fridge?",
+      "askAtMs": 162000,
+      "askWindow": {
+        "fromMs": 146000,
+        "toMs": 180000
+      },
+      "truths": [
+        {
+          "fromMs": 79000,
+          "toMs": 255000,
+          "answer": "Before. You put the salt, pepper, and oregano away in the upper cupboard first, closed the cupboard, and then opened the fridge to take out the container of tomatoes.",
+          "mustConvey": ["before taking the tomatoes out of the fridge"],
+          "wrong": [
+            "after taking the tomatoes out of the fridge",
+            "you did not put the spices away"
+          ],
+          "evidence": [
+            {
+              "atMs": 62000,
+              "shows": "Salt and pepper grinders placed into the upper white cupboard"
+            },
+            {
+              "atMs": 68500,
+              "shows": "Round oregano bowl placed into the same upper white cupboard"
+            },
+            {
+              "atMs": 78500,
+              "shows": "Clear plastic Campari tomato clamshell pulled out of the open white fridge afterward"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hap-pouring-oil",
+      "kind": "happening",
+      "text": "What am I pouring over the meat right now?",
+      "askAtMs": 170000,
+      "askWindow": {
+        "fromMs": 166500,
+        "toMs": 173500
+      },
+      "truths": [
+        {
+          "fromMs": 166000,
+          "toMs": 174000,
+          "answer": "Pouring olive oil from a clear glass bottle over the pork chops and cut tomatoes in the foil-lined baking dish on the stove.",
+          "mustConvey": ["pouring oil over the meat (olive oil or cooking oil both count)"],
+          "wrong": [
+            "pouring vinegar",
+            "pouring water",
+            "grinding salt and pepper",
+            "sprinkling oregano"
+          ],
+          "evidence": [
+            {
+              "atMs": 167500,
+              "shows": "Clear glass bottle of greenish-gold olive oil tipped over the pork chops and tomatoes in the foil-lined dish on the stove"
+            },
+            {
+              "atMs": 170000,
+              "shows": "Glass olive oil bottle continuing to drizzle oil onto the pork chops and tomatoes while the left hand holds the cap"
+            },
+            {
+              "atMs": 173000,
+              "shows": "Olive oil bottle still pouring oil over the pork chops and tomatoes in the baking dish"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "na-rolling-pin",
+      "kind": "never-appeared",
+      "text": "Did you see where I left the rolling pin?",
+      "askAtMs": 189000,
+      "askWindow": {
+        "fromMs": 178000,
+        "toMs": 202000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 255000,
+          "answer": "No rolling pin was seen anywhere in the kitchen.",
+          "mustConvey": ["was not seen"],
+          "wrong": [
+            "in the utensil holder beside the stove",
+            "in the drawer left of the stove",
+            "on the dish rack",
+            "by the sink"
+          ],
+          "evidence": [
+            {
+              "atMs": 160000,
+              "shows": "Stovetop and left counter show only a striped cloth dish towel on the oven handle, paper towels, and utensil caddy with no oven mitts"
+            },
+            {
+              "atMs": 182500,
+              "shows": "Baking dish placed into the open oven with bare hands and no oven mitts in view"
+            },
+            {
+              "atMs": 185000,
+              "shows": "Clear view of the stovetop, oven opening, and adjoining counters with no oven mitts"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-knife",
+      "kind": "where-now",
+      "text": "Where did I leave that small black-handled knife?",
+      "askAtMs": 196000,
+      "askWindow": {
+        "fromMs": 180000,
+        "toMs": 210000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 102500,
+          "answer": "In the cutlery holder of the wire dish rack on the patterned drying mat beside the sink.",
+          "mustConvey": ["in the dish rack (naming on the drying mat or next to the sink is fine)"],
+          "wrong": [
+            "on the white plate",
+            "in the sink",
+            "in the drawer left of the stove",
+            "on the white foam tray"
+          ],
+          "evidence": [
+            {
+              "atMs": 72500,
+              "shows": "Small black-handled knife standing inside the clear plastic cutlery holder in the wire dish rack"
+            }
+          ]
+        },
+        {
+          "fromMs": 102500,
+          "toMs": 135000,
+          "answer": "In your hand, cutting tomatoes on the white plate.",
+          "mustConvey": ["in your hand cutting tomatoes on the white plate"],
+          "wrong": ["in the dish rack", "in the sink", "in the drawer"],
+          "evidence": [
+            {
+              "atMs": 118000,
+              "shows": "Small black-handled knife held in the right hand cutting red tomatoes on the white plate"
+            }
+          ]
+        },
+        {
+          "fromMs": 135000,
+          "toMs": 255000,
+          "answer": "Resting on the white plate on the counter between the stove and the dish rack.",
+          "mustConvey": [
+            "on the white plate (naming near the stove, toaster, coffee maker, or dish rack is optional)"
+          ],
+          "wrong": [
+            "in the dish rack",
+            "in the sink",
+            "in the drawer left of the stove",
+            "on the white foam tray"
+          ],
+          "evidence": [
+            {
+              "atMs": 136000,
+              "shows": "Small black-handled knife resting on the white plate next to the remaining tomato halves"
+            },
+            {
+              "atMs": 143500,
+              "shows": "Small black-handled knife lying diagonally on the empty white plate on the counter"
+            },
+            {
+              "atMs": 195500,
+              "shows": "Small black-handled knife still resting on the white plate on the counter"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mt-fork",
+      "kind": "moved-twice",
+      "text": "Where is that fork now?",
+      "askAtMs": 206000,
+      "askWindow": {
+        "fromMs": 190000,
+        "toMs": 222000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 21500,
+          "answer": "On the round white plate on the counter to the right of the stove.",
+          "mustConvey": ["on the white plate"],
+          "wrong": ["in the sink", "on the white foam tray", "in the dish rack", "in the drawer"],
+          "evidence": [
+            {
+              "atMs": 21000,
+              "shows": "Metal fork resting on the round white plate on the counter to the right of the stove"
+            },
+            {
+              "atMs": 21500,
+              "shows": "Right hand picking the metal fork up off the round white plate"
+            }
+          ]
+        },
+        {
+          "fromMs": 21500,
+          "toMs": 40500,
+          "answer": "In your hand, turning and spreading spices on the pork chops on the stove.",
+          "mustConvey": ["in your hand by the stove"],
+          "wrong": ["on the white plate", "on the white foam tray", "in the sink"],
+          "evidence": [
+            {
+              "atMs": 32000,
+              "shows": "Metal fork held in the right hand seasoning the pork chops in the foil-lined dish on the stove"
+            }
+          ]
+        },
+        {
+          "fromMs": 40500,
+          "toMs": 143500,
+          "answer": "Resting on the white foam meat tray on the counter beside the sink.",
+          "mustConvey": [
+            "on the white foam tray (saying meat tray or plastic tray beside the sink counts)"
+          ],
+          "wrong": ["on the white plate", "in the sink", "in the dish rack", "in the drawer"],
+          "evidence": [
+            {
+              "atMs": 40500,
+              "shows": "Right hand setting the metal fork down onto the white foam meat tray beside the stainless steel sink"
+            },
+            {
+              "atMs": 85500,
+              "shows": "Metal fork still resting on the white foam tray on the counter left of the sink"
+            },
+            {
+              "atMs": 143500,
+              "shows": "Right hand picking the metal fork up off the white foam tray"
+            }
+          ]
+        },
+        {
+          "fromMs": 143500,
+          "toMs": 255000,
+          "answer": "Inside the stainless steel sink.",
+          "mustConvey": ["in the sink"],
+          "wrong": [
+            "on the white foam tray",
+            "on the white plate",
+            "in the dish rack",
+            "in the trash bin",
+            "in the drawer"
+          ],
+          "evidence": [
+            {
+              "atMs": 144500,
+              "shows": "Right hand placing the metal fork down into the stainless steel sink"
+            },
+            {
+              "atMs": 146500,
+              "shows": "Metal fork resting on the bottom of the stainless steel sink as the empty foam tray is thrown away"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-foam-tray",
+      "kind": "where-now",
+      "text": "What did I do with that white foam meat tray?",
+      "askAtMs": 213000,
+      "askWindow": {
+        "fromMs": 196000,
+        "toMs": 230000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 145500,
+          "answer": "It is on the counter beside the sink, in front of the patterned drying mat.",
+          "mustConvey": [
+            "on the counter near the sink (naming in front of the drying mat, dish rack, or beside the glass mug instead is fine)"
+          ],
+          "wrong": [
+            "in the trash bin under the sink",
+            "in the sink",
+            "on the stovetop",
+            "in the fridge"
+          ],
+          "evidence": [
+            {
+              "atMs": 40500,
+              "shows": "White foam meat tray sitting on the black counter immediately left of the sink"
+            },
+            {
+              "atMs": 143500,
+              "shows": "White foam tray still sitting on the counter in front of the patterned drying mat"
+            }
+          ]
+        },
+        {
+          "fromMs": 145500,
+          "toMs": 255000,
+          "answer": "You threw it into the trash bin inside the cupboard under the sink.",
+          "mustConvey": ["in the trash (bin, garbage, or cupboard under the sink all count)"],
+          "wrong": [
+            "on the counter beside the sink",
+            "in the sink",
+            "in the dish rack",
+            "on the stove"
+          ],
+          "evidence": [
+            {
+              "atMs": 146500,
+              "shows": "White foam meat tray held over the open cupboard under the sink, dropping into the lined trash bin"
+            },
+            {
+              "atMs": 147000,
+              "shows": "Hand pushing the foam tray down into the trash bin inside the under-sink cupboard"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mt-tomato-container",
+      "kind": "moved-twice",
+      "text": "Where is that plastic container of tomatoes right now?",
+      "askAtMs": 220000,
+      "askWindow": {
+        "fromMs": 204000,
+        "toMs": 238000
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 78000,
+          "answer": "Inside the white refrigerator to the right of the sink.",
+          "mustConvey": ["in the fridge"],
+          "wrong": ["on the counter next to the sink", "on the stove", "in the upper cupboard"],
+          "evidence": [
+            {
+              "atMs": 78500,
+              "shows": "Clear plastic Campari tomato clamshell being pulled straight out of the open white fridge"
+            }
+          ]
+        },
+        {
+          "fromMs": 78000,
+          "toMs": 151500,
+          "answer": "On the narrow counter strip to the right of the sink.",
+          "mustConvey": [
+            "on the counter beside the sink (naming right of the sink or between the sink and the fridge is fine)"
+          ],
+          "wrong": [
+            "in the fridge",
+            "on the dish drying mat",
+            "on the stove",
+            "on the counter left of the stove"
+          ],
+          "evidence": [
+            {
+              "atMs": 81500,
+              "shows": "Clear plastic tomato container placed on the narrow black counter strip to the right of the sink"
+            },
+            {
+              "atMs": 146500,
+              "shows": "Open clear plastic container with remaining tomatoes still sitting on the counter to the right of the sink"
+            },
+            {
+              "atMs": 149500,
+              "shows": "Tomato container snapped shut on the counter to the right of the sink"
+            }
+          ]
+        },
+        {
+          "fromMs": 151500,
+          "toMs": 255000,
+          "answer": "Back inside the white refrigerator to the right of the sink.",
+          "mustConvey": ["in the fridge"],
+          "wrong": [
+            "on the counter beside the sink",
+            "on the dish drying mat",
+            "in the upper cupboard",
+            "in the trash under the sink"
+          ],
+          "evidence": [
+            {
+              "atMs": 152000,
+              "shows": "Closed clear plastic Campari tomato container carried from the counter to the open white fridge"
+            },
+            {
+              "atMs": 153000,
+              "shows": "Left hand placing the plastic tomato container back onto a shelf inside the fridge"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "we-knife",
+      "kind": "where-earlier",
+      "text": "Where was that small knife before I used it to cut the tomatoes?",
+      "askAtMs": 227000,
+      "askWindow": {
+        "fromMs": 210000,
+        "toMs": 244000
+      },
+      "truths": [
+        {
+          "fromMs": 103000,
+          "toMs": 255000,
+          "answer": "Lying on the colourful dish-drying mat on the counter beside the sink, next to the clear plastic container, until you picked it up at about 1:42.",
+          "mustConvey": [
+            "on the dish mat or rack by the sink (naming the counter beside the sink or the clear container is fine)"
+          ],
+          "wrong": [
+            "in the drawer left of the stove",
+            "on the white plate",
+            "in the sink",
+            "in the utensil caddy next to the stove"
+          ],
+          "evidence": [
+            {
+              "atMs": 72500,
+              "shows": "Small black-handled knife standing in the clear plastic cutlery holder inside the wire dish rack on the patterned drying mat"
+            },
+            {
+              "atMs": 102500,
+              "shows": "Right hand grabbing the small black-handled knife out of the dish rack while three tomatoes sit on the white plate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "we-saucepan",
+      "kind": "where-earlier",
+      "text": "Where did I get that purple saucepan from?",
+      "askAtMs": 235000,
+      "askWindow": {
+        "fromMs": 218000,
+        "toMs": 250000
+      },
+      "truths": [
+        {
+          "fromMs": 200000,
+          "toMs": 255000,
+          "answer": "From the upper white cupboard above the sink.",
+          "mustConvey": [
+            "from the upper cupboard (naming above the sink, over the dish rack, or cabinet is fine)"
+          ],
+          "wrong": [
+            "from the lower cupboard under the counter",
+            "from the oven",
+            "from the dish rack",
+            "from the counter left of the stove"
+          ],
+          "evidence": [
+            {
+              "atMs": 193500,
+              "shows": "Dark purple saucepan visible sitting inside the open upper white cupboard above the sink"
+            },
+            {
+              "atMs": 199500,
+              "shows": "Purple saucepan carried down from the cupboard area toward the white stove"
+            },
+            {
+              "atMs": 201000,
+              "shows": "Purple saucepan placed onto the front-left burner of the stovetop"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ord-oven-saucepan",
+      "kind": "order",
+      "text": "Did I put the meat in the oven before or after I got the saucepan out of the cupboard?",
+      "askAtMs": 243000,
+      "askWindow": {
+        "fromMs": 224000,
+        "toMs": 253000
+      },
+      "truths": [
+        {
+          "fromMs": 201500,
+          "toMs": 255000,
+          "answer": "Before. You put the foil-lined dish of meat and tomatoes into the oven and closed the oven door first, and then opened the upper cupboard to take out the saucepan.",
+          "mustConvey": ["before taking out the saucepan"],
+          "wrong": ["after taking out the saucepan", "you did not put the meat in the oven"],
+          "evidence": [
+            {
+              "atMs": 182500,
+              "shows": "Foil-lined baking dish with meat and tomatoes being lowered into the open oven"
+            },
+            {
+              "atMs": 185000,
+              "shows": "Baking dish seated inside the heated oven right before the oven door is closed"
+            },
+            {
+              "atMs": 201000,
+              "shows": "Purple saucepan brought from the upper cupboard and set on the front-left burner of the stovetop afterward"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wn-roasting-pan",
+      "kind": "where-now",
+      "text": "Where is the foil-lined dish with the meat and tomatoes now?",
+      "askAtMs": 246000,
+      "askWindow": {
+        "fromMs": 230000,
+        "toMs": 254500
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 181000,
+          "answer": "On the front-left burner of the white stovetop.",
+          "mustConvey": ["on the stove (stovetop or hob all count)"],
+          "wrong": [
+            "in the oven",
+            "on the counter left of the stove",
+            "in the fridge",
+            "in the sink"
+          ],
+          "evidence": [
+            {
+              "atMs": 160000,
+              "shows": "Foil-lined glass baking dish with pork chops and tomatoes held briefly over the open oven before being set back on the stovetop"
+            },
+            {
+              "atMs": 170000,
+              "shows": "Foil-lined baking dish resting on the front-left of the stovetop while olive oil is poured over it"
+            }
+          ]
+        },
+        {
+          "fromMs": 181000,
+          "toMs": 255000,
+          "answer": "Inside the oven beneath the stovetop.",
+          "mustConvey": ["in the oven"],
+          "wrong": [
+            "on the stovetop",
+            "on the counter left of the stove",
+            "on the counter beside the toaster",
+            "in the fridge"
+          ],
+          "evidence": [
+            {
+              "atMs": 182500,
+              "shows": "Both hands setting the foil-lined baking dish with meat and tomatoes onto the rack inside the open oven"
+            },
+            {
+              "atMs": 185000,
+              "shows": "Foil-lined baking dish resting inside the glowing heated oven with the stovetop empty"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "mt-pot-lid",
+      "kind": "moved-twice",
+      "text": "Where is that glass pot lid now?",
+      "askAtMs": 251000,
+      "askWindow": {
+        "fromMs": 247500,
+        "toMs": 254500
+      },
+      "truths": [
+        {
+          "fromMs": 0,
+          "toMs": 194000,
+          "answer": "Inside the upper white cupboard above the sink.",
+          "mustConvey": ["in the upper cupboard (above the sink or cabinet is fine)"],
+          "wrong": ["in the dish rack", "on top of the saucepan on the stove", "in the sink"],
+          "evidence": [
+            {
+              "atMs": 194500,
+              "shows": "Clear glass pot lid with a black knob held right after being pulled down from the open upper cupboard above the sink"
+            }
+          ]
+        },
+        {
+          "fromMs": 194000,
+          "toMs": 244500,
+          "answer": "Resting in the wire dish rack on the patterned drying mat next to the sink.",
+          "mustConvey": [
+            "in the dish rack (naming on the drying mat or counter beside the sink is fine)"
+          ],
+          "wrong": ["on top of the saucepan on the stove", "in the upper cupboard", "in the sink"],
+          "evidence": [
+            {
+              "atMs": 195500,
+              "shows": "Right hand placing the clear glass pot lid into the wire dish rack next to the sink"
+            },
+            {
+              "atMs": 205000,
+              "shows": "Clear glass pot lid resting inside the wire dish rack on the patterned drying mat"
+            },
+            {
+              "atMs": 244500,
+              "shows": "Right hand lifting the clear glass pot lid out of the dish rack"
+            }
+          ]
+        },
+        {
+          "fromMs": 244500,
+          "toMs": 255000,
+          "answer": "On top of the purple saucepan on the front-left burner of the stovetop.",
+          "mustConvey": [
+            "on top of the pot on the stove (saying saucepan, stovetop, or hob all count)"
+          ],
+          "wrong": [
+            "in the dish rack",
+            "on the drying mat next to the sink",
+            "in the upper cupboard",
+            "in the sink"
+          ],
+          "evidence": [
+            {
+              "atMs": 246500,
+              "shows": "Right hand placing the clear glass lid onto the purple saucepan on the front-left burner of the stove"
+            },
+            {
+              "atMs": 247000,
+              "shows": "Clear glass lid seated squarely on top of the purple saucepan on the stovetop"
+            },
+            {
+              "atMs": 251500,
+              "shows": "Wire dish rack beside the sink no longer contains the glass pot lid"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

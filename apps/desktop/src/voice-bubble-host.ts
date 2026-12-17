@@ -14,6 +14,8 @@ export interface BubbleBounds {
 export interface BubbleLayout {
   compact: boolean;
   snapshotVisible: boolean;
+  /** The "Camera on" row is showing. */
+  cameraVisible?: boolean;
 }
 
 export interface BubbleWindow {
@@ -40,6 +42,8 @@ export interface VoiceBubbleHost {
   active(): boolean;
   visible(): boolean;
   layout(): BubbleLayout;
+  /** Whether the bubble can show "Camera on" as soon as the main window is out of the way. */
+  canShowCamera(): boolean;
 }
 
 export const BUBBLE_WIDTH = 451;
@@ -49,6 +53,8 @@ export const BUBBLE_MARGIN = 24;
 export const COMPACT_BUBBLE_WIDTH = 312;
 export const COMPACT_BUBBLE_HEIGHT = 48;
 export const COMPACT_BUBBLE_SNAPSHOT_HEIGHT = 84;
+/** Height of each extra row (snapshot or camera) under the compact bar. */
+export const COMPACT_BUBBLE_ROW_HEIGHT = COMPACT_BUBBLE_SNAPSHOT_HEIGHT - COMPACT_BUBBLE_HEIGHT;
 export const COMPACT_BUBBLE_MARGIN = 12;
 
 export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout): BubbleBounds {
@@ -61,9 +67,8 @@ export function resolveBubbleBounds(workArea: BubbleBounds, layout: BubbleLayout
     };
   }
   const width = Math.min(COMPACT_BUBBLE_WIDTH, Math.max(1, workArea.width));
-  const targetHeight = layout.snapshotVisible
-    ? COMPACT_BUBBLE_SNAPSHOT_HEIGHT
-    : COMPACT_BUBBLE_HEIGHT;
+  const rows = Number(layout.snapshotVisible) + Number(Boolean(layout.cameraVisible));
+  const targetHeight = COMPACT_BUBBLE_HEIGHT + rows * COMPACT_BUBBLE_ROW_HEIGHT;
   const height = Math.min(targetHeight, Math.max(1, workArea.height));
   return {
     x: Math.max(workArea.x, workArea.x + workArea.width - width - COMPACT_BUBBLE_MARGIN),
@@ -90,6 +95,8 @@ function unavailable(reason: string) {
 export function createVoiceBubbleHost(
   window: BubbleWindow,
   controller: InputRegionController,
+  /** The camera is on and nothing could show it any more, so it has to go off. */
+  onCameraUnseen: (reason: "user" | "indicator-lost") => void = () => {},
 ): VoiceBubbleHost {
   let bubbleActive = false;
   let explicitlyHidden = false;
@@ -98,9 +105,15 @@ export function createVoiceBubbleHost(
   let regionsReady = false;
   let compact = false;
   let snapshotVisible = false;
+  let cameraVisible = false;
   let lastWorkArea: BubbleBounds | undefined;
   let appliedBounds: BubbleBounds | undefined;
   let regionOperation: Promise<void> = Promise.resolve();
+
+  const canShowCamera = () => bubbleActive && regionsReady && !window.isDestroyed();
+  const checkCamera = () => {
+    if (cameraVisible && !canShowCamera()) onCameraUnseen("indicator-lost");
+  };
 
   function enqueueRegionOperation<T>(operation: () => Promise<T>): Promise<T> {
     const result = regionOperation.then(operation, operation);
@@ -112,7 +125,7 @@ export function createVoiceBubbleHost(
   }
 
   function applyBounds(workArea: BubbleBounds) {
-    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible });
+    const nextBounds = resolveBubbleBounds(workArea, { compact, snapshotVisible, cameraVisible });
     if (sameBounds(appliedBounds, nextBounds)) return;
     appliedBounds = nextBounds;
     window.setBounds(nextBounds);
@@ -155,9 +168,10 @@ export function createVoiceBubbleHost(
   }
 
   async function exit() {
-    if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     bubbleActive = false;
     regionsReady = false;
+    checkCamera();
+    if (window.isDestroyed()) return unavailable("voice bubble window is destroyed");
     explicitlyHidden = false;
     lastWorkArea = undefined;
     appliedBounds = undefined;
@@ -176,6 +190,7 @@ export function createVoiceBubbleHost(
     window.setFocusable(false);
     window.hide();
     bubbleVisible = false;
+    if (cameraVisible) onCameraUnseen("user");
     return { available: true };
   }
 
@@ -193,6 +208,15 @@ export function createVoiceBubbleHost(
   function setLayout(next: Partial<BubbleLayout>, workArea?: BubbleBounds) {
     if (next.compact !== undefined) compact = next.compact;
     if (next.snapshotVisible !== undefined) snapshotVisible = next.snapshotVisible;
+    if (next.cameraVisible !== undefined) {
+      // A live camera always has an indicator, even if the bubble was hidden before it came on.
+      const cameOn = next.cameraVisible && !cameraVisible;
+      cameraVisible = next.cameraVisible;
+      if (cameOn && explicitlyHidden) {
+        explicitlyHidden = false;
+        syncVisibility();
+      }
+    }
     if (workArea) lastWorkArea = { ...workArea };
     if (!bubbleActive || window.isDestroyed() || !lastWorkArea) return;
     applyBounds(lastWorkArea);
@@ -213,6 +237,7 @@ export function createVoiceBubbleHost(
       const result = await controller.set(rectangles);
       regionsReady = result.status === "submitted";
       syncVisibility();
+      checkCamera();
       return result;
     });
   }
@@ -220,6 +245,7 @@ export function createVoiceBubbleHost(
   function dispose() {
     bubbleActive = false;
     regionsReady = false;
+    checkCamera();
     lastWorkArea = undefined;
     appliedBounds = undefined;
     if (!window.isDestroyed()) {
@@ -241,6 +267,7 @@ export function createVoiceBubbleHost(
     dispose,
     active: () => bubbleActive,
     visible: () => bubbleVisible,
-    layout: () => ({ compact, snapshotVisible }),
+    layout: () => ({ compact, snapshotVisible, cameraVisible }),
+    canShowCamera,
   };
 }

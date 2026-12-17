@@ -15,6 +15,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import type { CameraSessions } from "./camera-sessions.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -330,7 +331,10 @@ export type OperatorRuntimeOptions = Omit<
   | "onSession"
   | "desktopAccess"
   | "onDesktopEdge"
+  | "camera"
+  | "canStartCamera"
 > & {
+  camera?: CameraSessions;
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
@@ -1208,10 +1212,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }) !== false
         ? voice.callDevice
         : undefined;
-    return localDeviceContext(
-      service.conversationDeviceContext(sessionId, driverOf(operator.target), device),
+    const driver = driverOf(operator.target);
+    const local = localDeviceContext(
+      service.conversationDeviceContext(sessionId, driver, device),
       voice?.surroundings,
     );
+    // Only the Brain. A coding thread has no use for what is in the room.
+    const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
+    return scene ? `${local}\n\n${scene}` : local;
   };
 
   const assertOpenAiCall = (call: FunctionCall) => {
@@ -1624,6 +1632,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.delete(sessionId);
+      options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
       snapshots.clear(sessionId);
@@ -1881,6 +1890,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
+    // A call that is only replacing its media keeps its camera.
+    if (!recovering) options.camera?.closeSession(sessionId);
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
@@ -3678,6 +3689,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onSnapshotCleared: clearVisualContext,
+      canStartCamera: (sessionId) => {
+        const voice = openAiConnections.get(sessionId);
+        return voice?.state === "ready" && voice.owner === "desktop";
+      },
       prepareSession,
       afterReset,
       executeDeletion,
@@ -5830,6 +5845,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       };
       try {
+        if (question.camera && options.camera) {
+          deliver(await options.camera.ask(question.voiceSessionId, question.question));
+          return;
+        }
         if (!options.visionLane) {
           deliver("Visual inspection is unavailable right now.");
           return;

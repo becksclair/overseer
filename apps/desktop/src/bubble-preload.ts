@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("overseerBubble", {
   end: () => ipcRenderer.invoke("voice-bubble-end"),
   snap: () => ipcRenderer.invoke("voice-bubble-snap"),
   clearSnapshot: () => ipcRenderer.invoke("voice-bubble-clear-snapshot"),
+  stopCamera: () => ipcRenderer.invoke("voice-bubble-camera-stop"),
   regions: (rectangles: unknown) => ipcRenderer.invoke("voice-bubble-regions", rectangles),
   onPresentation: (listener: (presentation: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, presentation: unknown) =>

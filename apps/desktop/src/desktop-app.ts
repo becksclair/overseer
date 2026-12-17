@@ -118,6 +118,7 @@ import {
   type SessionSelection,
 } from "./session-library.ts";
 import { commandChooser } from "./command-chooser.ts";
+import { bindCamera } from "./camera-ui.ts";
 import {
   bindComputerUseButton,
   createComputerUseController,
@@ -442,6 +443,7 @@ function reportBubblePresentationError(error: unknown) {
 async function enterVoiceBubble(): Promise<void> {
   try {
     await bubbleClient.enter();
+    syncCamera();
   } catch (error) {
     try {
       await exitVoiceBubble();
@@ -455,6 +457,7 @@ async function enterVoiceBubble(): Promise<void> {
 
 async function exitVoiceBubble(): Promise<void> {
   await bubbleClient.exit();
+  syncCamera();
 }
 
 function clearWorkStatus() {
@@ -748,6 +751,7 @@ function setActivity(next: VoiceOrbActivity) {
   activityLabel.textContent = running ? next : "Ready";
   syncDesktopOrb();
   void bubbleClient.setActivity(next).catch(reportBubblePresentationError);
+  syncCamera();
 }
 
 const chatProjection = createChatProjection();
@@ -979,6 +983,29 @@ const computerUse = createComputerUseController({
   onRender: (view) => computerUseButton.render(view),
   onError: (message) => entry("error", message),
 });
+
+const camera = bindCamera({
+  button: element<HTMLButtonElement>("#camera-toggle"),
+  panel: element<HTMLElement>("#camera-panel"),
+  preview: element<HTMLVideoElement>("#camera-preview"),
+  title: element<HTMLElement>("#camera-title"),
+  stop: element<HTMLButtonElement>("#camera-stop"),
+  notice: element<HTMLElement>("#camera-notice"),
+  live: element<HTMLElement>("#camera-live"),
+});
+
+/** Tells the camera what the call is now, so it can turn itself off when the call no longer allows it. */
+function syncCamera() {
+  camera.update({
+    running,
+    provider: voiceProvider,
+    identity: identity
+      ? { sessionId: identity.sessionId, connectionEpoch: identity.connectionEpoch }
+      : undefined,
+    standby: activity === "standby",
+    indicator: bubbleClient.active(),
+  });
+}
 
 function commandScope() {
   const selected = selectedCatalogItem();
@@ -1812,6 +1839,7 @@ window.overseer.control.onMessage((raw) => {
       identity = owningClientSessionSchema.parse(message);
       controlLost = false;
       computerUse.bindConnection(identity);
+      syncCamera();
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
@@ -1883,6 +1911,7 @@ window.overseer.control.onStatus(() => {
   if (commandDialog.open) chooser.cancel();
   if (lookDialog.open) lookPicker.cancel();
   computerUse.reset(true);
+  void camera.stop("connection-changed");
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
   stagedReminderPause = undefined;
@@ -2048,6 +2077,7 @@ async function waitForControl() {
 
 async function startControl(options: { reconnect?: boolean; replayAll?: boolean } = {}) {
   identity = undefined;
+  syncCamera();
   computerUse.prepareConnect();
   stagedActionApproval = undefined;
   stagedDraftCard = undefined;
@@ -2439,6 +2469,7 @@ async function startMedia(dcid: OwningClientSession["openaiDataChannelId"]) {
   });
   currentChannel.addEventListener("close", () => {
     if (running && eventChannel === currentEvents) {
+      void camera.stop("call-failed");
       closeFarewell();
       interruptButton.disabled = true;
       setActivity("idle");
@@ -2477,6 +2508,8 @@ async function stopSession() {
   let bubbleExitError = bubbleRestoreFailure;
   bubbleRestoreFailure = undefined;
   running = false;
+  // First, so the camera is released and its session ended before anything else is torn down.
+  syncCamera();
   desktopSpeech?.close();
   desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";
@@ -2519,6 +2552,7 @@ async function stopSession() {
   identity = undefined;
   computerUse.reset(true);
   voiceProvider = "openai";
+  syncCamera();
   updateComposerAvailability();
   interruptButton.disabled = true;
   setActivity("idle");
@@ -2592,6 +2626,7 @@ async function startSession() {
       if (!provider.available) throw new Error(provider.reason);
       voiceProvider = provider.provider;
     }
+    syncCamera();
     const connected = identity?.sessionId === sessionSelection.sessionId ? identity : undefined;
     if (resumeExisting && !connected) clearTimeline("Replaying session history…");
     const currentIdentity = connected ?? (await startControl({ replayAll: resumeExisting }));
@@ -2603,6 +2638,7 @@ async function startSession() {
     await enterVoiceBubble();
   } catch (error) {
     showError(error);
+    void camera.stop("call-failed");
     await stopSession();
   }
 }

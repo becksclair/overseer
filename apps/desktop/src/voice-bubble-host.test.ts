@@ -18,8 +18,10 @@ function intersects(a: BubbleBounds, b: BubbleBounds): boolean {
 function fixture(bootstrapStatus = "ready") {
   const calls: string[] = [];
   let bounds = { x: 0, y: 0, width: 451, height: 374 };
+  const unseen: string[] = [];
   const controller: InputRegionController = {
     async set(rectangles) {
+      if (rectangles.length === 0) return { status: "invalid", reason: "fixture" };
       return { status: "submitted", generation: 1, rectCount: rectangles.length };
     },
     async restore() {
@@ -57,7 +59,11 @@ function fixture(bootstrapStatus = "ready") {
     show: () => calls.push("show"),
     showInactive: () => calls.push("show-inactive"),
   };
-  return { host: createVoiceBubbleHost(window, controller), calls, getBounds: () => bounds };
+  const host = createVoiceBubbleHost(window, controller, (reason) => {
+    unseen.push(reason);
+    host.setLayout({ cameraVisible: false });
+  });
+  return { host, calls, unseen, getBounds: () => bounds };
 }
 
 describe("voice bubble host", () => {
@@ -190,6 +196,55 @@ describe("voice bubble host", () => {
       width: BUBBLE_WIDTH,
       height: BUBBLE_HEIGHT,
     });
+  });
+
+  test("makes room for the camera row under the compact bar, with or without a snapshot row", () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 800 };
+    const height = (layout: { snapshotVisible: boolean; cameraVisible?: boolean }) =>
+      resolveBubbleBounds(workArea, { compact: true, ...layout }).height;
+    expect(height({ snapshotVisible: false })).toBe(COMPACT_BUBBLE_HEIGHT);
+    expect(height({ snapshotVisible: false, cameraVisible: true })).toBe(
+      COMPACT_BUBBLE_SNAPSHOT_HEIGHT,
+    );
+    expect(height({ snapshotVisible: true, cameraVisible: true })).toBe(
+      COMPACT_BUBBLE_HEIGHT + 2 * (COMPACT_BUBBLE_SNAPSHOT_HEIGHT - COMPACT_BUBBLE_HEIGHT),
+    );
+    // The default bubble already has room for it.
+    expect(
+      resolveBubbleBounds(workArea, { compact: false, snapshotVisible: true, cameraVisible: true }),
+    ).toEqual({ x: 965, y: 427, width: BUBBLE_WIDTH, height: BUBBLE_HEIGHT });
+  });
+
+  test("a camera coming on brings back a bubble that was hidden", async () => {
+    const { host } = fixture();
+    await host.enter({ x: 0, y: 25, width: 1440, height: 800 }, false);
+    await host.setRegions([{ x: 0, y: 0, width: 10, height: 10 }]);
+    host.hide();
+    host.setLayout({ snapshotVisible: true });
+    expect(host.visible()).toBe(false);
+    host.setLayout({ cameraVisible: true });
+    expect(host.visible()).toBe(true);
+  });
+
+  test("turns the camera off whenever the bubble could no longer show it", async () => {
+    const region = [{ x: 0, y: 0, width: 10, height: 10 }];
+    const ways: Array<[string, (host: ReturnType<typeof fixture>["host"]) => unknown]> = [
+      ["user", (host) => host.hide()],
+      ["indicator-lost", (host) => host.exit()],
+      ["indicator-lost", (host) => host.dispose()],
+      ["indicator-lost", (host) => host.setRegions([])],
+    ];
+    for (const [reason, lose] of ways) {
+      const { host, unseen } = fixture();
+      expect(host.canShowCamera()).toBe(false);
+      await host.enter({ x: 0, y: 25, width: 1440, height: 800 }, false);
+      await host.setRegions(region);
+      expect(host.canShowCamera()).toBe(true);
+      host.setLayout({ cameraVisible: true });
+      expect(unseen).toEqual([]);
+      await lose(host);
+      expect(unseen).toEqual([reason]);
+    }
   });
 
   test("switches compact layout on and off mid-call without stealing focus or breaking hide/auto-hide", async () => {

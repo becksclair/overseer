@@ -1,0 +1,163 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { CameraUpload } from "./camera-sessions.ts";
+import { createControlService } from "./service.ts";
+
+const LUMA = { width: 16, height: 9 };
+const JPEG = new Uint8Array([0xff, 0xd8, 1, 2, 3]);
+const closers: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const close of closers.splice(0)) await close();
+});
+
+async function setup(options: { camera?: boolean; call?: boolean } = {}) {
+  const uploads: CameraUpload[] = [];
+  const stopped: string[] = [];
+  const disconnected: number[] = [];
+  let on = false;
+  const service = createControlService({
+    port: 0,
+    authenticate: (request) => {
+      const token = request.headers.get("authorization");
+      if (token === "Bearer admin") return { kind: "admin" };
+      return token === "Bearer phone" ? { kind: "device", deviceId: "phone-1" } : false;
+    },
+    ...(options.camera !== false && {
+      camera: {
+        frame(upload: CameraUpload) {
+          if (stopped.includes(upload.cameraId)) return false;
+          uploads.push(upload);
+          return (on = true);
+        },
+        isOn: () => on,
+        stop: (_: string, cameraId: string) => void stopped.push(cameraId),
+        closeConnection: (_: string, epoch: number) => void disconnected.push(epoch),
+        closeAll() {},
+      },
+      canStartCamera: () => options.call !== false,
+    }),
+  });
+  closers.push(() => service.close());
+
+  const connect = async (clientId: string, start: Record<string, unknown>) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+      headers: { Authorization: "Bearer admin", "x-client-id": clientId },
+    } as never);
+    const ready = Promise.withResolvers<number>();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(String(data)) as { type: string; connectionEpoch: number };
+      if (message.type === "session") ready.resolve(message.connectionEpoch);
+    });
+    await new Promise((resolve) => socket.addEventListener("open", resolve, { once: true }));
+    socket.send(
+      JSON.stringify({ ...start, sessionId: "call-1", provider: "openai", owner: "desktop" }),
+    );
+    return { socket, epoch: await ready.promise };
+  };
+  const { socket, epoch } = await connect("desktop-main", { type: "start" });
+
+  const request = (
+    method: "POST" | "DELETE",
+    headers: Record<string, string> = {},
+    body: Uint8Array = new Uint8Array([
+      ...new Uint8Array(LUMA.width * LUMA.height).fill(7),
+      ...JPEG,
+    ]),
+  ) =>
+    fetch(`http://127.0.0.1:${service.port}/v1/sessions/call-1/camera`, {
+      method,
+      headers: {
+        Authorization: "Bearer admin",
+        "x-client-id": "desktop-main",
+        "x-connection-epoch": String(epoch),
+        "x-camera-id": "0000-camera-a",
+        "x-frame-at-ms": "250",
+        "x-frame-size": "640x360",
+        "x-luma-size": `${LUMA.width}x${LUMA.height}`,
+        ...headers,
+      },
+      ...(method === "POST" && { body: new Uint8Array(body) }),
+    });
+  const available = async () =>
+    (
+      await fetch(`http://127.0.0.1:${service.port}/v1/camera`, {
+        headers: { Authorization: "Bearer admin" },
+      })
+    ).json();
+  return { uploads, stopped, disconnected, epoch, socket, connect, request, available };
+}
+
+describe("camera route", () => {
+  test("splits the grayscale copy from the JPEG and takes the frame", async () => {
+    const { request, uploads, epoch, available } = await setup();
+    expect(await available()).toEqual({ available: true });
+    expect((await request("POST")).status).toBe(204);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).toMatchObject({
+      sessionId: "call-1",
+      connectionEpoch: epoch,
+      cameraId: "0000-camera-a",
+      atMs: 250,
+      width: 640,
+      height: 360,
+    });
+    expect(uploads[0]!.luma.data).toEqual(new Uint8Array(LUMA.width * LUMA.height).fill(7));
+    expect(uploads[0]!.jpeg).toEqual(JPEG);
+  });
+
+  test("is off unless the daemon has a camera", async () => {
+    const { request, available } = await setup({ camera: false });
+    expect(await available()).toEqual({ available: false });
+    expect((await request("POST")).status).toBe(404);
+  });
+
+  test("takes frames only from this window's current connection", async () => {
+    const { request, uploads, epoch } = await setup();
+    expect((await request("POST", { "x-connection-epoch": String(epoch + 1) })).status).toBe(403);
+    expect((await request("POST", { "x-client-id": "someone-else" })).status).toBe(403);
+    expect((await request("POST", { Authorization: "Bearer phone" })).status).toBe(403);
+    expect((await request("POST", { Authorization: "Bearer wrong" })).status).toBe(401);
+    expect(uploads).toHaveLength(0);
+  });
+
+  test("waits for a voice call, without telling the window to give up", async () => {
+    const { request, uploads } = await setup({ call: false });
+    expect((await request("POST")).status).toBe(503);
+    expect(uploads).toHaveLength(0);
+  });
+
+  test("refuses a body that is not a frame", async () => {
+    const { request, uploads } = await setup();
+    expect((await request("POST", {}, new Uint8Array(20))).status).toBe(400);
+    expect((await request("POST", { "x-luma-size": "9999x9999" })).status).toBe(400);
+    expect((await request("POST", { "x-frame-at-ms": "soon" })).status).toBe(400);
+    expect((await request("POST", { "x-camera-id": "" })).status).toBe(400);
+    expect((await request("POST", {}, new Uint8Array(3 * 1024 * 1024))).status).toBe(413);
+    expect(uploads).toHaveLength(0);
+  });
+
+  test("a stopped camera refuses later frames", async () => {
+    const { request, stopped } = await setup();
+    await request("POST");
+    expect((await request("DELETE")).status).toBe(204);
+    expect(stopped).toEqual(["0000-camera-a"]);
+    expect((await request("POST")).status).toBe(409);
+  });
+
+  test("ends when the window disconnects", async () => {
+    const { request, disconnected, epoch, socket } = await setup();
+    await request("POST");
+    socket.close();
+    await Bun.sleep(50);
+    expect(disconnected).toContain(epoch);
+  });
+
+  test("ends when another window takes the session over", async () => {
+    const { request, disconnected, epoch, connect } = await setup();
+    await request("POST");
+    const taken = await connect("desktop-other", { type: "resume", afterSequence: 0 });
+    expect(taken.epoch).not.toBe(epoch);
+    expect(disconnected).toEqual([epoch]);
+    expect((await request("POST")).status).toBe(403);
+    taken.socket.close();
+  });
+});

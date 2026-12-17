@@ -141,7 +141,8 @@ body,
   display: none;
 }
 
-#bubble-snapshot-label {
+#bubble-snapshot-label,
+#bubble-camera-label {
   min-width: 0;
   flex: 1;
   overflow: hidden;
@@ -152,7 +153,8 @@ body,
   white-space: nowrap;
 }
 
-#bubble-snapshot-clear {
+#bubble-snapshot-clear,
+#bubble-camera-stop {
   min-width: 44px;
   height: 24px;
   border: 1px solid var(--t3-input-border);
@@ -167,13 +169,34 @@ body,
 }
 
 #bubble-snapshot-clear:hover,
-#bubble-snapshot-clear:focus-visible {
+#bubble-snapshot-clear:focus-visible,
+#bubble-camera-stop:hover,
+#bubble-camera-stop:focus-visible {
   background: var(--t3-row-hover);
 }
 
-#bubble-snapshot-clear:focus-visible {
+#bubble-snapshot-clear:focus-visible,
+#bubble-camera-stop:focus-visible {
   outline: 2px solid var(--t3-focus);
   outline-offset: 1px;
+}
+
+/* The camera row sits under the snapshot row, or under the presentation pill without one. */
+.camera-pill__dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--t3-live);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--t3-live) 28%, transparent);
+}
+
+#bubble-snapshot-pill:not([hidden]) ~ .camera-pill {
+  top: 262px;
+}
+
+#bubble-snapshot-pill[hidden] ~ .camera-pill {
+  top: 220px;
 }
 
 /* Compact corner bar while Mac Computer Use is confirmed on: keeps the window bounds clear of
@@ -255,13 +278,23 @@ body,
   border-radius: 999px;
 }
 
-:root[data-layout="compact"] #bubble-snapshot-label {
+:root[data-layout="compact"] #bubble-snapshot-label,
+:root[data-layout="compact"] #bubble-camera-label {
   font-size: 11px;
 }
 
-:root[data-layout="compact"] #bubble-snapshot-clear {
+:root[data-layout="compact"] #bubble-snapshot-clear,
+:root[data-layout="compact"] #bubble-camera-stop {
   height: 22px;
   padding: 0 9px;
+}
+
+:root[data-layout="compact"] #bubble-snapshot-pill:not([hidden]) ~ .camera-pill {
+  top: 84px;
+}
+
+:root[data-layout="compact"] #bubble-snapshot-pill[hidden] ~ .camera-pill {
+  top: 48px;
 }
 
 @media (forced-colors: active) {
@@ -271,7 +304,8 @@ body,
     background: Canvas;
   }
   :root[data-layout="compact"] .bubble-actions button,
-  :root[data-layout="compact"] #bubble-snapshot-clear {
+  :root[data-layout="compact"] #bubble-snapshot-clear,
+  :root[data-layout="compact"] #bubble-camera-stop {
     border-color: ButtonText;
     color: ButtonText;
   }

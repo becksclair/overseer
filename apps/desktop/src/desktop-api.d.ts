@@ -58,6 +58,22 @@ interface Window {
         { granted: true; synthetic?: boolean } | { granted: false; reason: string }
       >;
     };
+    camera: {
+      available(): Promise<boolean>;
+      access(): Promise<
+        { granted: true; synthetic?: boolean } | { granted: false; reason: string }
+      >;
+      begin(input: {
+        cameraId: string;
+        sessionId: string;
+        connectionEpoch: number;
+      }): Promise<{ ok: true } | { ok: false; reason: string }>;
+      frame(
+        frame: import("./camera-frame.ts").CameraFramePayload,
+      ): Promise<"accepted" | "refused" | "failed" | "ended">;
+      end(cameraId: string): Promise<void>;
+      onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
+    };
     service: { health(): Promise<{ online: boolean }> };
     bubble: {
       enter(epoch: number): Promise<Availability>;
