@@ -74,6 +74,8 @@ async function openStream(synthetic: boolean | undefined): Promise<MediaStream> 
 export interface BoundCameraController extends CameraController {
   /** Immediately stops or starts the live affect pipeline when toggled in settings. */
   syncAffect(enabled: boolean): void;
+  /** Reloads the local owner face profile into an active affect pipeline without ending the call. */
+  refreshOwnerProfile(): void;
 }
 
 export function bindCamera(elements: CameraElements): BoundCameraController {
@@ -81,6 +83,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   const affect = createBrowserCameraAffectRuntime();
   let stream: MediaStream | undefined;
   let activeRun: { cameraId: string; synthetic: boolean } | undefined;
+  let affectAllowed: boolean | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let shownNotice: string | undefined;
   let lastAnnouncement = "";
@@ -180,6 +183,7 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
   return {
     ...controller,
     syncAffect(enabled: boolean) {
+      affectAllowed = enabled;
       if (!enabled) {
         affect.stop();
         return;
@@ -192,6 +196,15 @@ export function bindCamera(elements: CameraElements): BoundCameraController {
           synthetic: activeRun.synthetic,
         });
       }
+    },
+    refreshOwnerProfile() {
+      if (!activeRun || affectAllowed === false) return;
+      affect.start({
+        cameraId: activeRun.cameraId,
+        video: preview,
+        audioStream: getAudioStream?.() ?? null,
+        synthetic: activeRun.synthetic,
+      });
     },
   };
 }

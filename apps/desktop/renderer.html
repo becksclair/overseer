@@ -259,6 +259,42 @@
                 Applies immediately to voice calls.
               </div>
             </fieldset>
+            <section
+              id="owner-face-section"
+              class="owner-face-section"
+              aria-labelledby="owner-face-title"
+            >
+              <div class="owner-face-section__header">
+                <h3 id="owner-face-title">Owner face filter</h3>
+                <span id="owner-face-badge" class="owner-face-badge" data-status="loading"
+                  >Checking…</span
+                >
+              </div>
+              <p id="owner-face-summary" class="settings-note">
+                Checking local owner face profile…
+              </p>
+              <p
+                id="owner-face-note"
+                class="settings-note owner-face-section__note"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></p>
+              <div class="owner-face-section__actions">
+                <button id="owner-face-enroll" class="button" type="button" disabled>
+                  Enroll my face
+                </button>
+                <button
+                  id="owner-face-remove"
+                  class="button button--danger"
+                  type="button"
+                  hidden
+                  disabled
+                >
+                  Remove face profile
+                </button>
+              </div>
+            </section>
             <div id="chat-preferences"></div>
             <button class="settings-link" data-open-devices type="button">
               <span>
@@ -535,6 +571,72 @@
               disabled
             >
               Insert
+            </button>
+          </div>
+        </div>
+      </dialog>
+      <dialog
+        class="lifecycle-dialog owner-face-dialog"
+        id="owner-face-dialog"
+        aria-labelledby="owner-face-dialog-title"
+        aria-describedby="owner-face-dialog-privacy"
+      >
+        <div class="lifecycle-dialog__content">
+          <div class="owner-face-dialog__header">
+            <span class="eyebrow">Local owner filter</span>
+            <h2 id="owner-face-dialog-title">Enroll your face</h2>
+          </div>
+          <p id="owner-face-dialog-privacy">
+            Captures 5 brief samples on this Mac to recognize only your face during camera affect
+            awareness. Photos are never saved or uploaded.
+          </p>
+          <div class="owner-face-dialog__stage">
+            <video
+              id="owner-face-video"
+              class="owner-face-dialog__video"
+              muted
+              playsinline
+              autoplay
+              aria-hidden="true"
+              tabindex="-1"
+            ></video>
+            <div
+              id="owner-face-frame-overlay"
+              class="owner-face-dialog__overlay"
+              data-face-state="none"
+              aria-hidden="true"
+            ></div>
+          </div>
+          <div
+            id="owner-face-progress"
+            class="owner-face-dialog__progress"
+            role="progressbar"
+            aria-label="Face enrollment progress"
+            aria-valuemin="0"
+            aria-valuemax="5"
+            aria-valuenow="0"
+            hidden
+          >
+            <span class="owner-face-dialog__step" data-filled="false" aria-hidden="true"></span>
+            <span class="owner-face-dialog__step" data-filled="false" aria-hidden="true"></span>
+            <span class="owner-face-dialog__step" data-filled="false" aria-hidden="true"></span>
+            <span class="owner-face-dialog__step" data-filled="false" aria-hidden="true"></span>
+            <span class="owner-face-dialog__step" data-filled="false" aria-hidden="true"></span>
+          </div>
+          <div class="owner-face-dialog__feedback" role="status" aria-live="polite">
+            <strong id="owner-face-status-text" class="owner-face-dialog__status"></strong>
+            <p id="owner-face-guidance" class="owner-face-dialog__guidance"></p>
+          </div>
+          <div class="approval-actions">
+            <button type="button" class="button" id="owner-face-cancel" autofocus>Cancel</button>
+            <button
+              type="button"
+              class="button button--primary"
+              id="owner-face-retry"
+              hidden
+              disabled
+            >
+              Try again
             </button>
           </div>
         </div>

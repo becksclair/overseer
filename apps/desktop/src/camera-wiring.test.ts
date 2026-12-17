@@ -7,6 +7,7 @@ const cameraFiles = [
   "camera-frame.ts",
   "camera-host.ts",
   "camera-ui.ts",
+  "owner-enrollment.ts",
 ];
 
 describe("camera privacy", () => {
@@ -139,6 +140,37 @@ describe("camera packaging and page", () => {
     // Keep chat asset scheme narrower (no CORS/FetchAPI widening).
     expect(main).toContain(
       '{ scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } }',
+    );
+  });
+
+  test("owner face enrollment sits below camera settings with accessible, theme-aware dialog markup and styles", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const css = await read("ambient-app.css");
+    const enrollment = await read("owner-enrollment.ts");
+
+    expect(html.indexOf('id="owner-face-section"')).toBeGreaterThan(
+      html.indexOf('id="camera-settings-form"'),
+    );
+    expect(html).toContain('id="owner-face-enroll"');
+    expect(html).toContain('id="owner-face-remove"');
+    expect(html).toContain('id="owner-face-dialog"');
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('id="owner-face-note"');
+    expect(html).toContain('aria-live="polite"');
+
+    // Synthetic camera injection stays gated behind main-process synthetic flag.
+    expect(enrollment).toContain("if (synthetic) {");
+    expect(enrollment).toContain("overseerSyntheticCamera");
+    expect(enrollment.indexOf("overseerSyntheticCamera")).toBeLessThan(
+      enrollment.indexOf("getUserMedia"),
+    );
+
+    // Theme tokens, focus ring, high-contrast/forced-colors, and reduced motion.
+    expect(css).toContain(".owner-face-section");
+    expect(css).toContain(".owner-face-section__actions .button:focus-visible");
+    expect(css).toMatch(/@media \(forced-colors: active\)[\s\S]*\.owner-face-dialog__step/);
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.owner-face-dialog__step/,
     );
   });
 });

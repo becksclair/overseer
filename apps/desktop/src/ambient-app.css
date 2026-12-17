@@ -1577,3 +1577,234 @@ select {
     animation: none;
   }
 }
+
+/* Owner face enrollment in Voice settings and modal capture dialog. */
+.owner-face-section {
+  display: grid;
+  gap: 0.45rem;
+  border: 1px solid var(--t3-border);
+  border-radius: var(--ui-radius);
+  padding: 0.75rem 0.85rem;
+  background: var(--t3-grouped-card);
+}
+
+.owner-face-section__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.owner-face-section__header h3 {
+  margin: 0;
+  color: var(--t3-foreground);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.owner-face-badge {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--t3-foreground) 16%, transparent);
+  border-radius: 999px;
+  padding: 0.14rem 0.55rem;
+  color: var(--t3-foreground-secondary);
+  background: var(--t3-card-alt);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.owner-face-badge[data-status="enrolled"] {
+  border-color: color-mix(in srgb, var(--t3-primary) 42%, transparent);
+  color: var(--t3-primary-text);
+  background: color-mix(in srgb, var(--t3-primary) 14%, var(--t3-card));
+}
+
+.owner-face-section p {
+  margin: 0;
+  line-height: 1.4;
+}
+
+.owner-face-section__note[hidden] {
+  display: none;
+}
+
+.owner-face-section__note[data-error="true"] {
+  color: var(--t3-danger-foreground);
+}
+
+.owner-face-section__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.2rem;
+}
+
+.owner-face-section__actions .button {
+  min-height: 2rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+}
+
+.owner-face-section__actions .button[hidden],
+.owner-face-dialog .button[hidden] {
+  display: none;
+}
+
+.owner-face-section__actions .button:focus-visible,
+.owner-face-dialog .button:focus-visible {
+  outline: 3px solid var(--t3-focus);
+  outline-offset: 2px;
+}
+
+.owner-face-dialog .lifecycle-dialog__content {
+  max-width: 26rem;
+}
+
+.owner-face-dialog__header {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.owner-face-dialog__stage {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 0.85rem;
+  background: var(--t3-card);
+  aspect-ratio: 4 / 3;
+}
+
+.owner-face-dialog[data-phase="error"] .owner-face-dialog__stage {
+  display: none;
+}
+
+.owner-face-dialog__video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+  background: var(--t3-card);
+}
+
+.owner-face-dialog__overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.owner-face-dialog__overlay::after {
+  content: "";
+  width: 46%;
+  height: 76%;
+  border: 2px dashed color-mix(in srgb, var(--t3-foreground) 45%, transparent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 999px color-mix(in srgb, var(--t3-screen) 22%, transparent);
+  transition:
+    border-color 160ms ease,
+    border-style 160ms ease;
+}
+
+.owner-face-dialog__overlay[data-face-state="single"]::after {
+  border-style: solid;
+  border-color: var(--t3-primary);
+}
+
+.owner-face-dialog__overlay[data-face-state="multiple"]::after {
+  border-style: solid;
+  border-color: var(--t3-live);
+}
+
+.owner-face-dialog__overlay[data-face-state="inconsistent"]::after {
+  border-style: dashed;
+  border-color: var(--t3-focus);
+}
+
+.owner-face-dialog__progress {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.35rem;
+}
+
+.owner-face-dialog__progress[hidden] {
+  display: none;
+}
+
+.owner-face-dialog__step {
+  height: 0.36rem;
+  border-radius: 999px;
+  background: var(--t3-border);
+  transition: background-color 180ms ease;
+}
+
+.owner-face-dialog__step[data-filled="true"] {
+  background: var(--t3-primary);
+}
+
+.owner-face-dialog__feedback {
+  display: grid;
+  gap: 0.2rem;
+  min-height: 2.6rem;
+}
+
+.owner-face-dialog__status {
+  color: var(--t3-foreground);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.owner-face-dialog__guidance {
+  margin: 0;
+  color: var(--t3-foreground-secondary);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.owner-face-dialog[data-phase="error"] .owner-face-dialog__guidance,
+.owner-face-dialog[data-face-state="multiple"] .owner-face-dialog__guidance {
+  color: var(--t3-danger-foreground);
+}
+
+@media (prefers-contrast: more) {
+  .owner-face-section,
+  .owner-face-dialog__stage {
+    border: 2px solid var(--t3-foreground);
+  }
+  .owner-face-badge {
+    border-color: var(--t3-foreground);
+  }
+}
+
+@media (forced-colors: active) {
+  .owner-face-section,
+  .owner-face-badge,
+  .owner-face-dialog__stage {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .owner-face-dialog__step {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+  .owner-face-dialog__step[data-filled="true"] {
+    forced-color-adjust: none;
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .owner-face-dialog__overlay::after {
+    border-color: CanvasText;
+    box-shadow: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .owner-face-dialog__overlay::after,
+  .owner-face-dialog__step {
+    transition: none;
+  }
+}
