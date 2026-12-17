@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -51,12 +52,16 @@ private val Muted = Color(0xFFDECAD7)
 private val Accent = Color(0xFFE79BC3)
 private val Surface = Color(0xFF251B27)
 private val Rose = Color(0xFF92215E)
+private val AnalysisAccent = Color(0xFF69B7E2)
+private val AnalysisSurface = Color(0xFF153142)
+private val AnalysisBackdrop = Color(0xFF102430)
 private val Pill = RoundedCornerShape(26.dp)
 
 @Composable
-internal fun WatchSurface(content: @Composable () -> Unit) {
+internal fun WatchSurface(analysisMode: Boolean = false, content: @Composable () -> Unit) {
+    val top = if (analysisMode) AnalysisBackdrop else Color(0xFF211321)
     MaterialTheme {
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF211321), Color.Black)))) {
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(top, Color.Black)))) {
             content()
         }
     }
@@ -140,10 +145,34 @@ internal fun ReadyScreen(
 }
 
 @Composable
+private fun AnalysisModeBadge() {
+    Row(
+        modifier = Modifier.clip(Pill)
+            .background(AnalysisSurface)
+            .border(1.dp, AnalysisAccent.copy(alpha = 0.65f), Pill)
+            .padding(horizontal = 9.dp, vertical = 3.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(AnalysisAccent))
+        Text(
+            stringResource(R.string.analysis_mode).uppercase(),
+            color = Ink,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 internal fun CallScreen(call: WearCallService.State, onMute: () -> Unit, onEnd: () -> Unit) {
     val connected = call.phase == WearCallService.Phase.ACTIVE
     RoundColumn {
         Orb()
+        if (call.analysisMode) AnalysisModeBadge()
         Title(call.title, maxLines = 2)
         Status(stringResource(when {
             !connected -> R.string.connecting

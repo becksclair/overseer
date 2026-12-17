@@ -36,11 +36,17 @@ public final class WearCallService extends Service {
         public final String error;
         public final boolean muted;
         public final boolean interrupted;
+        public final boolean analysisMode;
         final String nodeId;
         final String callId;
 
         State(Phase phase, String nodeId, String sessionId, String title, String callId,
               boolean muted, boolean interrupted, String error) {
+            this(phase, nodeId, sessionId, title, callId, muted, interrupted, false, error);
+        }
+
+        State(Phase phase, String nodeId, String sessionId, String title, String callId,
+              boolean muted, boolean interrupted, boolean analysisMode, String error) {
             this.phase = phase;
             this.nodeId = nodeId;
             this.sessionId = sessionId;
@@ -48,13 +54,20 @@ public final class WearCallService extends Service {
             this.callId = callId;
             this.muted = muted;
             this.interrupted = interrupted;
+            this.analysisMode = phase != Phase.IDLE && analysisMode;
             this.error = error;
         }
 
-        static State idle(String error) { return new State(Phase.IDLE, "", "", "", "", false, false, error); }
+        static State idle(String error) { return new State(Phase.IDLE, "", "", "", "", false, false, false, error); }
 
         State update(Phase phase, boolean muted, boolean interrupted) {
-            return new State(phase, nodeId, sessionId, title, callId, muted, interrupted, "");
+            return new State(phase, nodeId, sessionId, title, callId, muted, interrupted,
+                phase != Phase.IDLE && analysisMode, "");
+        }
+
+        State withAnalysisMode(boolean active) {
+            return new State(phase, nodeId, sessionId, title, callId, muted, interrupted,
+                phase != Phase.IDLE && active, error);
         }
 
         boolean matches(String node, JSONObject body) {
@@ -127,6 +140,11 @@ public final class WearCallService extends Service {
     static boolean matches(String node, JSONObject body) { return state.matches(node, body); }
     static void remoteEnded(String node, JSONObject body) {
         if (current != null && state.matches(node, body)) current.finishCall("");
+    }
+    static void remoteAnalysisMode(String node, JSONObject body) {
+        if (current != null && state.matches(node, body) && body.has("active")) {
+            current.update(state.withAnalysisMode(body.optBoolean("active")));
+        }
     }
 
     @Override public void onCreate() {
@@ -210,7 +228,8 @@ public final class WearCallService extends Service {
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setContentTitle(state.title.isEmpty() ? "Overseer" : state.title)
             .setContentText(state.phase == Phase.CONNECTING ? "Connecting…" : state.interrupted
-                ? "Audio paused" : state.muted ? "Microphone muted" : "Voice call")
+                ? "Audio paused" : state.muted ? "Microphone muted" : state.analysisMode
+                ? "Analysis mode" : "Voice call")
             .setCategory(Notification.CATEGORY_CALL).setOnlyAlertOnce(true).setOngoing(true)
             .addAction(new Notification.Action.Builder(null, "End call", action).build());
         Intent show = getPackageManager().getLaunchIntentForPackage(getPackageName());

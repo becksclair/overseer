@@ -9,6 +9,7 @@ public final class WearProtocol {
     public static final String END = BASE + "end";
     public static final String STATUS = BASE + "status";
     public static final String ENDED = BASE + "ended";
+    public static final String ANALYSIS_MODE = BASE + "analysis_mode";
 
     private WearProtocol() {}
 }

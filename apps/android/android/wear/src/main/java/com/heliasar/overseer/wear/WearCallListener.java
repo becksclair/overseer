@@ -21,11 +21,17 @@ public final class WearCallListener extends WearableListenerService {
     }
 
     @Override public void onMessageReceived(MessageEvent event) {
-        if (!WearProtocol.ENDED.equals(event.getPath())) return;
+        String path = event.getPath();
+        boolean isEnded = WearProtocol.ENDED.equals(path);
+        boolean isAnalysisMode = WearProtocol.ANALYSIS_MODE.equals(path);
+        if (!isEnded && !isAnalysisMode) return;
         JSONObject payload = parse(event.getData());
         if (payload == null) return;
         String node = event.getSourceNodeId();
-        new Handler(Looper.getMainLooper()).post(() -> WearCallService.remoteEnded(node, payload));
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (isEnded) WearCallService.remoteEnded(node, payload);
+            else WearCallService.remoteAnalysisMode(node, payload);
+        });
     }
 
     private static JSONObject parse(byte[] data) {
