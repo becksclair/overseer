@@ -77,6 +77,8 @@ import {
 import { WatchRulesBroker } from "./watch-rules.ts";
 import type { ToolIntentJudge } from "@overseer/provider-openai";
 import { CodingApprovals, codingApprovalPrefix } from "./coding-approvals.ts";
+import { brainSubagentToolNames, type BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { pluginApprovalPrefix, PluginApprovals } from "./plugin-approvals.ts";
 import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
@@ -279,6 +281,8 @@ export type ControlServiceOptions = {
   gmailLabelRead?: GmailLabelReadBinding;
   /** The owner-configured coding worker lane, offered only to the desktop owner's typed tasks. */
   codingWorkers?: Pick<ReturnType<typeof createCodingWorkerLane>, "bind" | "afterReset">;
+  /** General-purpose Brain subagents + live `list_plugins` connector runtime. */
+  brainSubagents?: BrainSubagentCoordinator;
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -775,6 +779,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     throw error;
   }
   const codingApprovals = new CodingApprovals(ledger, options.judgeToolIntent);
+  const pluginApprovals = new PluginApprovals(ledger);
   const drafts = new DaemonDrafts(ledger, options.draftTransport);
   const reminderPauses = new DaemonReminderPauses(ledger);
   const reminderCreates = new DaemonReminderCreates(ledger);
@@ -1007,7 +1012,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           approval:
             (socket.data.codingApprovalCards && scope
               ? codingApprovals.currentCard(scope)
-              : undefined) ?? (owner ? daemonTools.currentCard(owner, scope) : null),
+              : undefined) ??
+            (scope ? pluginApprovals.currentCard(scope) : undefined) ??
+            (owner ? daemonTools.currentCard(owner, scope) : null),
         };
         socket.send(JSON.stringify(message));
       }
@@ -3434,6 +3441,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
           }
           if (
             command.type === "ApprovalRespond" &&
+            command.payload.approvalId.startsWith(pluginApprovalPrefix)
+          ) {
+            if (!data.actionApprovalCards && !lookup)
+              throw new Error("No action card is available");
+            if (!data.epoch) throw new Error("Control session is incomplete");
+            ledger.assertCurrentConnection(command.sessionId, command.provider, data.epoch);
+            if (!daemonToolOwner(command.sessionId, socket))
+              throw new Error("Plugin approval is outside the current owner");
+            const result = pluginApprovals.respond(
+              command,
+              daemonToolScope(command.sessionId, socket),
+              lookup,
+            );
+            socket.send(JSON.stringify({ type: "command", commandId, ...result }));
+            return;
+          }
+          if (
+            command.type === "ApprovalRespond" &&
             isDaemonApprovalId(command.payload.approvalId)
           ) {
             if (!data.actionApprovalCards && !lookup)
@@ -3482,6 +3507,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (!result.duplicate) {
               try {
                 void options.codingWorkers?.afterReset(command.sessionId);
+                void options.brainSubagents?.closeForSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
                 attachDesktop(socket);
                 options.afterReset?.(command.sessionId);
@@ -3779,6 +3805,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           daemonPolicyToolNames.includes(name) ||
           hindsightToolNames.includes(name) ||
           workerLaneToolNames.includes(name) ||
+          (brainSubagentToolNames as readonly string[]).includes(name) ||
           name === draftMessageToolName ||
           name === pauseReminderTool.name ||
           name === createReminderTool.name ||
@@ -3800,6 +3827,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
         const socket = targetFor(ledger.actionSession(sessionId), false)?.socket;
         if (socket) sendApprovalCards(socket);
       }
+      const subagentBinding =
+        !lookup && options.brainSubagents && (trigger === "user" || ephemeralReplay)
+          ? options.brainSubagents.bind({
+              sessionId,
+              threadGeneration: expected.threadGeneration,
+              isCurrent,
+              ephemeralReplay,
+              authorizePluginCall: !ephemeralReplay
+                ? pluginApprovals.bind(
+                    expected,
+                    isCurrent,
+                    () =>
+                      targetFor(ledger.actionSession(sessionId), false)?.socket?.data
+                        .actionApprovalCards === true &&
+                      !codingApprovals.currentCard(expected) &&
+                      daemonTools.currentCard(expected, expected)?.state !== "pending",
+                    refreshCards,
+                  )
+                : undefined,
+            })
+          : undefined;
       const registry: OperatorToolBinding = {
         tools: [
           ...binding.tools,
@@ -3810,6 +3858,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(weather ? [getCallWeather] : []),
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
+          ...(subagentBinding?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -3951,6 +4000,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const result = await desktopTool.invoke(name, args, call);
             return call.signal?.aborted || !desktopBrainCurrent() ? denied : result;
           }
+          if (subagentBinding?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await subagentBinding.invoke(name, args, call);
+            return call.signal?.aborted || !isCurrent() ? denied : result;
+          }
           if (portable?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await portable.invoke(name, args, call);
@@ -3959,7 +4013,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ? { kind: "untrusted", source: "portable-mcp", data: result.value.data }
               : result;
           }
-          if (name === "remove_watch_rule" && codingApprovals.currentCard(expected)) return denied;
+          if (
+            name === "remove_watch_rule" &&
+            (codingApprovals.currentCard(expected) || pluginApprovals.currentCard(expected))
+          )
+            return denied;
           const result = binding.invoke(name, args);
           if (result.kind !== "approval-required") return result;
           // The call stays open until the owner decides, so the model reports the actual outcome.
@@ -4147,6 +4205,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.camera?.closeAll();
       options.cameraAffect?.closeAll();
       codingApprovals.close();
+      pluginApprovals.close();
       reminders.stop();
       await routines.stop();
       options.t3Watcher?.stop();

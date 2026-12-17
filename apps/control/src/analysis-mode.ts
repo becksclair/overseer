@@ -11,6 +11,7 @@ import {
   createAnalysisToolBinding,
   type AnalysisSessionStateSnapshot,
   type FlightRecorderReader,
+  type SubagentsInspector,
 } from "./analysis-tools.ts";
 
 export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
@@ -20,6 +21,7 @@ export type AnalysisModeTurnDeps = {
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
+  subagents?: SubagentsInspector;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   getSessionToolBinding?: () =>
     | OperatorToolBinding
@@ -193,6 +195,7 @@ export class AnalysisModeCoordinator {
           flightRecorder: deps.flightRecorder,
           affectTrace: deps.affectTrace,
           spatialTrace: deps.spatialTrace,
+          subagents: deps.subagents,
           getSessionState: deps.getSessionState,
           getSessionToolBinding: deps.getSessionToolBinding,
           getSecrets: deps.getSecrets,

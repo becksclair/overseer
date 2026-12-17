@@ -7,8 +7,10 @@
 import "./assets.d.ts";
 import {
   CodemodeSandbox,
+  findToolNamed,
   loadQuickJSWasm,
   parseCodemodeSource,
+  pendingNamespaceOf,
   type CodemodeCall,
   type CodemodeCallStatus,
   type CodemodeError,
@@ -161,4 +163,18 @@ export function codeModeNamedNamespaces(
 
 export function parseCodeModeSource(source: string) {
   return parseCodemodeSource(source);
+}
+
+export function codeModePendingNamespaceOf(
+  name: string,
+  namespaces: readonly string[],
+): string | undefined {
+  return pendingNamespaceOf(name, namespaces);
+}
+
+export function codeModeFindToolNamed<T extends { name: string }>(
+  tools: readonly T[],
+  name: string,
+): T | undefined {
+  return findToolNamed(tools, name);
 }

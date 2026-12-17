@@ -2209,13 +2209,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         else {
           // From here on a Cancel waits for T3's answer, then interrupts the thread.
           answered = slot.beginSend(claimed);
-          const action = promptAction(
+          const baseAction = promptAction(
             claimed,
             deviceContext(claimed.sessionId, operator),
             attachments!,
             background,
             driverOf(operator.target) === "brain",
           );
+          const pluginDeltaCue =
+            driverOf(operator.target) === "brain" && foregroundTools
+              ? options.brainSubagents?.consumePluginDeltaCue(
+                  `${claimed.sessionId}/${foregroundTools.scope.threadGeneration}`,
+                )
+              : undefined;
+          const action =
+            pluginDeltaCue && baseAction.kind === "prompt"
+              ? { ...baseAction, text: `${baseAction.text}\n\n${pluginDeltaCue}` }
+              : baseAction;
           try {
             const tools =
               admission &&
@@ -5922,7 +5932,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
       };
 
-      const getSessionState = (): AnalysisSessionStateSnapshot => {
+      const getSessionState = async (): Promise<AnalysisSessionStateSnapshot> => {
         const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
         const mode = connection.toolContext
           ? desktopAccess?.mode(connection.toolContext)
@@ -5940,6 +5950,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const availableReplayTools = (binding?.tools ?? [])
           .map((t) => t.name)
           .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
+        const pluginSnapshot = options.brainSubagents
+          ? {
+              enabled: (
+                await options.brainSubagents.listPlugins(sessionId, undefined, {
+                  includeDisabled: false,
+                })
+              ).map((p) => ({
+                name: p.name,
+                displayName: p.displayName,
+                permissionTier: p.permissionTier,
+                oauthStatus: p.oauthStatus,
+              })),
+              activeSubagents: options.brainSubagents
+                .listSubagents(sessionId, { includeClosed: false })
+                .map((a) => ({
+                  agentId: a.agentId,
+                  taskName: a.taskName,
+                  agentType: a.agentType,
+                  plugins: a.plugins,
+                  status: a.status,
+                })),
+            }
+          : undefined;
         return {
           sessionId,
           analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
@@ -5976,6 +6009,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               : null,
             waiting,
           },
+          ...(pluginSnapshot && { plugins: pluginSnapshot }),
           availableReplayTools,
         };
       };
@@ -5985,6 +6019,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         flightRecorder: cfg.flightRecorder,
         affectTrace: cfg.affectTrace,
         spatialTrace: cfg.spatialTrace,
+        subagents: options.brainSubagents
+          ? {
+              list: (sid, opts) => options.brainSubagents!.listSubagents(sid, opts),
+              inspect: (sid, aid, opts) => options.brainSubagents!.inspectSubagent(sid, aid, opts),
+            }
+          : undefined,
         getSessionState,
         getSessionToolBinding: buildSessionBinding,
       });
@@ -6255,6 +6295,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     async close() {
       closing = true;
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
+      await options.brainSubagents?.close().catch((error: unknown) => options.onError?.(error));
       options.analysisMode?.affectTrace?.clearAll();
       options.analysisMode?.spatialTrace?.clearAll();
       desktopAccess?.close();

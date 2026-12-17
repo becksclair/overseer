@@ -6,10 +6,11 @@ import type { SpatialPoseSummary, SpatialTraceRing } from "./analysis-spatial-tr
 import { protectText } from "./diagnostic-note.ts";
 import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
 import { withoutTypedText } from "./diagnostic-tools.ts";
+import { mutatingSubagentToolNames } from "./brain-subagents.ts";
 
 export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
   "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
-  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
+  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_spatial_history, inspect_subagents, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
   "If telemetry is absent or was cleared, say so plainly.",
   "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
   "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
@@ -39,12 +40,22 @@ export type AnalysisSessionStateSnapshot = {
     active?: { taskId?: string; commandId?: string; instruction?: string; state?: string } | null;
     waiting?: { state?: string; instruction?: string } | null;
   };
+  plugins?: {
+    enabled: { name: string; displayName: string; permissionTier: string; oauthStatus: string }[];
+    activeSubagents: {
+      agentId: string;
+      taskName: string;
+      agentType: string;
+      plugins: string[];
+      status: string;
+    }[];
+  };
   availableReplayTools: string[];
 };
 
 export type FlightRecorderQuery = {
   sinceSeconds?: number;
-  category?: "all" | "gateway" | "judge" | "brain" | "tool" | "desktop" | "other";
+  category?: "all" | "gateway" | "judge" | "brain" | "tool" | "desktop" | "plugin" | "other";
   limit?: number;
 };
 
@@ -52,11 +63,21 @@ export type FlightRecorderReader = {
   query(sessionId: string, filter?: FlightRecorderQuery): unknown | Promise<unknown>;
 };
 
+export type SubagentsInspector = {
+  list(sessionId: string, options?: { includeClosed?: boolean; limit?: number }): unknown;
+  inspect(
+    sessionId: string,
+    agentId: string,
+    options?: { includeTranscript?: boolean; includeEvents?: boolean; eventLimit?: number },
+  ): unknown;
+};
+
 export type AnalysisToolDeps = {
   sessionId: string;
   flightRecorder?: FlightRecorderReader;
   affectTrace?: Pick<AffectTraceRing, "query">;
   spatialTrace?: Pick<SpatialTraceRing, "query">;
+  subagents?: SubagentsInspector;
   getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
   /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
   getSessionToolBinding?: () =>
@@ -72,8 +93,17 @@ export type AnalysisToolDeps = {
 
 const flightRecorderArgs = z.strictObject({
   sinceSeconds: z.number().min(0).max(3600).optional(),
-  category: z.enum(["all", "gateway", "judge", "brain", "tool", "desktop", "other"]).optional(),
+  category: z
+    .enum(["all", "gateway", "judge", "brain", "tool", "desktop", "plugin", "other"])
+    .optional(),
   limit: z.number().int().min(1).max(300).optional(),
+});
+const inspectSubagentsArgs = z.strictObject({
+  agentId: z.string().min(1).max(128).optional(),
+  includeClosed: z.boolean().optional(),
+  includeTranscript: z.boolean().optional(),
+  includeEvents: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
 });
 const affectHistoryArgs = z.strictObject({
   sinceSeconds: z.number().min(0).max(3600).optional(),
@@ -114,6 +144,13 @@ const inspectSpatialHistoryTool = {
   inputSchema: spatialHistoryArgs,
   validateRawArguments: true as const,
 };
+const inspectSubagentsTool = {
+  name: "inspect_subagents",
+  description:
+    "Inspect Brain subagents (plugin workers and general delegates) for this session: list active/recent subagents or read one subagent's loaded skills, code-mode runs, MCP calls, approval decisions, errors, and sanitized transcript excerpt.",
+  inputSchema: inspectSubagentsArgs,
+  validateRawArguments: true as const,
+};
 const inspectSessionStateTool = {
   name: "inspect_session_state",
   description:
@@ -133,6 +170,7 @@ const analysisToolNames = new Set([
   inspectFlightRecorderTool.name,
   inspectAffectHistoryTool.name,
   inspectSpatialHistoryTool.name,
+  inspectSubagentsTool.name,
   inspectSessionStateTool.name,
   replayTool.name,
 ]);
@@ -154,6 +192,8 @@ function invalidArguments(name: string, error: z.ZodError): string {
 const blockedReplay = (name: string): string | undefined => {
   if (analysisToolNames.has(name.toLowerCase()))
     return `Analysis replay cannot invoke recursive analysis tool "${name}".`;
+  if (mutatingSubagentToolNames.has(name))
+    return `Analysis replay cannot invoke mutating subagent tool "${name}".`;
   if (/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name))
     return `Analysis replay cannot invoke memory write tool "${name}".`;
 };
@@ -329,6 +369,7 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
       inspectFlightRecorderTool,
       inspectAffectHistoryTool,
       inspectSpatialHistoryTool,
+      inspectSubagentsTool,
       inspectSessionStateTool,
       replayTool,
     ],
@@ -378,6 +419,50 @@ export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolB
             reason: "Spatial trace is not available for this session.",
           };
         return deps.spatialTrace.query(deps.sessionId, parsed.data);
+      }
+
+      if (name === inspectSubagentsTool.name) {
+        const parsed = inspectSubagentsArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.subagents) {
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            agents: [],
+            reason: "Subagent telemetry is not configured for this daemon.",
+          };
+        }
+        if (parsed.data.agentId) {
+          const detail = deps.subagents.inspect(deps.sessionId, parsed.data.agentId, {
+            includeTranscript: parsed.data.includeTranscript ?? true,
+            includeEvents: parsed.data.includeEvents ?? true,
+            eventLimit: parsed.data.limit ?? 40,
+          });
+          if (!detail) {
+            return {
+              sessionId: deps.sessionId,
+              found: false,
+              reason: `Subagent "${parsed.data.agentId}" was not found for this session.`,
+            };
+          }
+          return sanitize(
+            typeof detail === "object" && detail !== null
+              ? (detail as Record<string, unknown>)
+              : { detail },
+            secrets(),
+          );
+        }
+        return sanitize(
+          {
+            sessionId: deps.sessionId,
+            agents: deps.subagents.list(deps.sessionId, {
+              includeClosed: parsed.data.includeClosed ?? true,
+              limit: parsed.data.limit ?? 30,
+            }),
+          },
+          secrets(),
+        );
       }
 
       if (name === inspectSessionStateTool.name) {

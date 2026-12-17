@@ -1,0 +1,932 @@
+import type { BrainOperatorManager } from "@overseer/brain-operator";
+import type {
+  OperatorContract,
+  OperatorModelSelection,
+  OperatorToolBinding,
+} from "@overseer/operator-contract";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type {
+  BrainSubagentEventRecord,
+  BrainSubagentRecord,
+  BrainSubagentStore,
+  BrainSubagentTranscriptTurn,
+  BrainSubagentType,
+} from "./brain-subagent-store.ts";
+import { note } from "./diagnostic-note.ts";
+import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
+import {
+  createPluginSubagentRuntime,
+  type PluginSubagentRuntime,
+} from "./plugin-subagent-runtime.ts";
+import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
+import type { PortableMcpCallAuthorization, PortableMcpPool } from "./portable-mcp-pool.ts";
+import {
+  discoverPortablePluginPackages,
+  type DiscoveredPortablePluginPackage,
+} from "./portable-plugins.ts";
+
+export const LIST_PLUGINS_TOOL_NAME = "list_plugins";
+export const SPAWN_AGENT_TOOL_NAME = "spawn_agent";
+export const SEND_INPUT_TOOL_NAME = "send_input";
+export const WAIT_AGENT_TOOL_NAME = "wait_agent";
+export const LIST_AGENTS_TOOL_NAME = "list_agents";
+export const READ_AGENT_TOOL_NAME = "read_agent";
+export const CLOSE_AGENT_TOOL_NAME = "close_agent";
+
+export const brainSubagentToolNames = [
+  LIST_PLUGINS_TOOL_NAME,
+  SPAWN_AGENT_TOOL_NAME,
+  SEND_INPUT_TOOL_NAME,
+  WAIT_AGENT_TOOL_NAME,
+  LIST_AGENTS_TOOL_NAME,
+  READ_AGENT_TOOL_NAME,
+  CLOSE_AGENT_TOOL_NAME,
+] as const;
+
+export const mutatingSubagentToolNames = new Set<string>([
+  SPAWN_AGENT_TOOL_NAME,
+  SEND_INPUT_TOOL_NAME,
+  CLOSE_AGENT_TOOL_NAME,
+]);
+
+const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
+const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
+const MAX_WAIT_TIMEOUT_MS = 180_000;
+
+const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
+  "You are a focused Overseer subagent executing a bounded task on behalf of the main Brain.",
+  "Answer concisely, accurately, and factually so the main Brain can act on or relay your work. Never invent facts or claim actions you did not perform.",
+].join(" ");
+
+const listPluginsArgsSchema = z.strictObject({
+  include_disabled: z.boolean().optional(),
+});
+
+const spawnAgentArgsSchema = z.strictObject({
+  task_name: z.string().trim().min(1).max(120),
+  message: z.string().trim().min(1).max(16_000),
+  agent_type: z.enum(["plugin", "general"]).optional(),
+  plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
+  wait: z.boolean().optional(),
+  timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
+});
+
+const sendInputArgsSchema = z.strictObject({
+  target: z.string().trim().min(1).max(128),
+  message: z.string().trim().min(1).max(16_000),
+  interrupt: z.boolean().optional(),
+  wait: z.boolean().optional(),
+  timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
+});
+
+const waitAgentArgsSchema = z.strictObject({
+  targets: z.array(z.string().trim().min(1).max(128)).min(1).max(6),
+  timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
+});
+
+const listAgentsArgsSchema = z.strictObject({
+  include_closed: z.boolean().optional(),
+});
+
+const readAgentArgsSchema = z.strictObject({
+  target: z.string().trim().min(1).max(128),
+  include_transcript: z.boolean().optional(),
+  include_events: z.boolean().optional(),
+  event_limit: z.number().int().min(1).max(100).optional(),
+});
+
+const closeAgentArgsSchema = z.strictObject({
+  target: z.string().trim().min(1).max(128),
+});
+
+export type SubagentBrainFactory = Pick<BrainOperatorManager, "createSubagent" | "discard">;
+
+export type PluginCatalogSummary = {
+  name: string;
+  displayName: string;
+  description?: string;
+  category?: string;
+  enabled: boolean;
+  permissionTier: PluginPermissionTier;
+  oauthStatus: PortableMcpOAuthStatus;
+  skills: { name: string; description?: string }[];
+  mcpServers: { name: string; transport: string; oauthStatus: PortableMcpOAuthStatus }[];
+  activeAgents: { agentId: string; taskName: string; status: string }[];
+};
+
+export type SubagentIntrospectionResult = {
+  agent: BrainSubagentRecord;
+  events?: BrainSubagentEventRecord[];
+  transcript?: BrainSubagentTranscriptTurn[];
+};
+
+export type BrainSubagentCoordinatorOptions = {
+  brain: SubagentBrainFactory;
+  store: BrainSubagentStore;
+  stateStore: PluginStateStore;
+  pool: PortableMcpPool;
+  stateDirectory: string;
+  pluginsRoots?: readonly string[];
+  resolveModel: (agentType: BrainSubagentType) => OperatorModelSelection;
+  onPluginsStateChanged?: () => void;
+};
+
+type LiveSubagent = {
+  agentId: string;
+  voiceSessionId: string;
+  threadGeneration: number;
+  agentType: BrainSubagentType;
+  plugins: string[];
+  operator: OperatorContract;
+  pluginRuntime?: PluginSubagentRuntime;
+  currentAuthorize?: PortableMcpCallAuthorization;
+  activeRun?: Promise<void>;
+  activeAbort?: AbortController;
+  closing: boolean;
+  commandSeq: number;
+};
+
+function sanitizeRecord<T extends Record<string, unknown>>(value: T): T {
+  const secrets = new Set(environmentSecrets(process.env));
+  return sanitize(value, secrets) as T;
+}
+
+function summarizeOAuthStatus(statuses: readonly PortableMcpOAuthStatus[]): PortableMcpOAuthStatus {
+  if (statuses.includes("disconnected")) return "disconnected";
+  if (statuses.includes("expired")) return "expired";
+  if (statuses.includes("connected")) return "connected";
+  return "none";
+}
+
+function summarizeAgent(record: BrainSubagentRecord) {
+  return {
+    agentId: record.agentId,
+    taskName: record.taskName,
+    agentType: record.agentType,
+    plugins: record.plugins,
+    status: record.status,
+    loadedSkills: record.loadedSkills,
+    summary: record.summary,
+    ...(record.lastError && { error: record.lastError }),
+    updatedAt: record.updatedAt,
+  };
+}
+
+/**
+ * Coordinates general-purpose Brain subagents (Codex-style `spawn_agent`, `send_input`,
+ * `wait_agent`, `list_agents`, `read_agent`, `close_agent`) plus live `list_plugins` discovery
+ * and mid-session plugin change tracking.
+ */
+export class BrainSubagentCoordinator {
+  readonly #options: BrainSubagentCoordinatorOptions;
+  readonly #live = new Map<string, LiveSubagent>();
+  readonly #seenFingerprintBySession = new Map<string, string>();
+  #closed = false;
+
+  constructor(options: BrainSubagentCoordinatorOptions) {
+    this.#options = options;
+  }
+
+  /**
+   * Returns a 1-line Brain delta cue if the daemon's plugin catalog state changed since this
+   * session generation's previous turn; otherwise returns `undefined`.
+   */
+  consumePluginDeltaCue(sessionKey: string): string | undefined {
+    const current = this.#options.stateStore.stateFingerprint();
+    const previous = this.#seenFingerprintBySession.get(sessionKey);
+    this.#seenFingerprintBySession.set(sessionKey, current);
+    if (previous === undefined || previous === current) return undefined;
+    return "[System update: installed/enabled plugins or OAuth states changed since your last turn — call list_plugins before acting on external connectors.]";
+  }
+
+  /** Live catalog of discovered plugins merged with SQLite state, OAuth status, and active workers. */
+  async listPlugins(
+    voiceSessionId?: string,
+    threadGeneration?: number,
+    options: { includeDisabled?: boolean } = {},
+  ): Promise<PluginCatalogSummary[]> {
+    const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+    const activeAgents = voiceSessionId
+      ? this.#options.store.listForSession(voiceSessionId, {
+          threadGeneration,
+          includeClosed: false,
+        })
+      : [];
+
+    const results: PluginCatalogSummary[] = [];
+    for (const pkg of discovered.plugins) {
+      const install = this.#options.stateStore.getInstallation(pkg.name);
+      const enabled = install?.enabled === true;
+      if (options.includeDisabled === false && !enabled) continue;
+      const permissionTier = install?.permissionTier ?? "allow_low_risk";
+
+      const servers: { name: string; transport: string; oauthStatus: PortableMcpOAuthStatus }[] =
+        [];
+      for (const server of pkg.components.mcpServers) {
+        let oauthStatus: PortableMcpOAuthStatus = "none";
+        if (server.declaration.type === "streamable-http") {
+          oauthStatus = await getPortableMcpOAuthStatus(
+            this.#options.stateDirectory,
+            { plugin: pkg.name, server: server.name },
+            server.declaration.url,
+            Boolean(server.declaration.auth),
+          );
+        }
+        servers.push({
+          name: server.name,
+          transport: server.declaration.type,
+          oauthStatus,
+        });
+      }
+
+      const matchingAgents = activeAgents
+        .filter((agent) => agent.plugins.includes(pkg.name))
+        .map((agent) => ({
+          agentId: agent.agentId,
+          taskName: agent.taskName,
+          status: agent.status,
+        }));
+
+      results.push({
+        name: pkg.name,
+        displayName: pkg.interface?.displayName ?? pkg.name,
+        description: pkg.interface?.shortDescription ?? pkg.description,
+        ...(pkg.interface?.category && { category: pkg.interface.category }),
+        enabled,
+        permissionTier,
+        oauthStatus: summarizeOAuthStatus(servers.map((s) => s.oauthStatus)),
+        skills: pkg.components.skills.map((s) =>
+          s.description ? { name: s.name, description: s.description } : { name: s.name },
+        ),
+        mcpServers: servers,
+        activeAgents: matchingAgents,
+      });
+    }
+    return results;
+  }
+
+  /** Structured introspection shared by Main Brain (`read_agent`) and Analysis Mode (`inspect_subagents`). */
+  inspectSubagent(
+    voiceSessionId: string,
+    agentId: string,
+    options: { includeTranscript?: boolean; includeEvents?: boolean; eventLimit?: number } = {},
+  ): SubagentIntrospectionResult | undefined {
+    const record = this.#options.store.get(agentId);
+    if (!record || record.voiceSessionId !== voiceSessionId) return undefined;
+    const result: SubagentIntrospectionResult = { agent: record };
+    if (options.includeEvents !== false) {
+      result.events = this.#options.store.listEvents(agentId, options.eventLimit ?? 40);
+    }
+    if (options.includeTranscript !== false) {
+      result.transcript = this.#options.store.readTranscriptTurns(agentId, 20);
+    }
+    return sanitizeRecord(result);
+  }
+
+  /** Lists subagents for one voice session (shared with Analysis Mode `inspect_subagents`). */
+  listSubagents(
+    voiceSessionId: string,
+    options: { threadGeneration?: number; includeClosed?: boolean; limit?: number } = {},
+  ): BrainSubagentRecord[] {
+    return this.#options.store.listForSession(voiceSessionId, options);
+  }
+
+  /** Close any live subagents belonging to a session (e.g. session reset/delete) or one plugin (disable/uninstall). */
+  async closeForSession(voiceSessionId: string): Promise<void> {
+    const matching = [...this.#live.values()].filter(
+      (entry) => entry.voiceSessionId === voiceSessionId,
+    );
+    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+    for (const key of this.#seenFingerprintBySession.keys()) {
+      if (key === voiceSessionId || key.startsWith(`${voiceSessionId}/`)) {
+        this.#seenFingerprintBySession.delete(key);
+      }
+    }
+  }
+
+  async closeForPlugin(pluginName: string): Promise<void> {
+    const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
+    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    const all = [...this.#live.values()];
+    await Promise.all(all.map((entry) => this.#closeLive(entry)));
+  }
+
+  /** Bind the Codex-style subagent tools + `list_plugins` to one Brain dispatch turn. */
+  bind(params: {
+    sessionId: string;
+    threadGeneration: number;
+    isCurrent: () => boolean;
+    ephemeralReplay?: boolean;
+    authorizePluginCall?: PortableMcpCallAuthorization;
+  }): OperatorToolBinding {
+    const { sessionId, threadGeneration, isCurrent, ephemeralReplay } = params;
+    const allTools = [
+      {
+        name: LIST_PLUGINS_TOOL_NAME,
+        description:
+          "List installed plugins/connectors on this daemon with live enablement, OAuth status, permission tier, skills, MCP servers, and any warm active subagents for this session. Always check this before assuming an external capability is unavailable.",
+        inputSchema: listPluginsArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: SPAWN_AGENT_TOOL_NAME,
+        description:
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent.",
+        inputSchema: spawnAgentArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: SEND_INPUT_TOOL_NAME,
+        description:
+          "Send a follow-up instruction or steering message to an existing live subagent by agentId, preserving its loaded skills, discovered tool schemas, and prior context.",
+        inputSchema: sendInputArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: WAIT_AGENT_TOOL_NAME,
+        description:
+          "Wait for one or more running subagents (by agentId) to complete and return their summaries and statuses.",
+        inputSchema: waitAgentArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: LIST_AGENTS_TOOL_NAME,
+        description:
+          "List active and recent subagents for this session generation, including their agentIds, scoped plugins, loaded skills, and statuses.",
+        inputSchema: listAgentsArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: READ_AGENT_TOOL_NAME,
+        description:
+          "Inspect a subagent's live state, loaded skills, code-mode runs, MCP call log, errors, and transcript turns.",
+        inputSchema: readAgentArgsSchema,
+        validateRawArguments: true as const,
+      },
+      {
+        name: CLOSE_AGENT_TOOL_NAME,
+        description:
+          "Close a subagent when it is no longer needed, releasing its sandbox and session resources.",
+        inputSchema: closeAgentArgsSchema,
+        validateRawArguments: true as const,
+      },
+    ];
+
+    const tools = ephemeralReplay
+      ? allTools.filter((tool) => !mutatingSubagentToolNames.has(tool.name))
+      : allTools;
+
+    return {
+      tools,
+      invoke: async (name, rawArgs, call) => {
+        if (this.#closed || call.signal?.aborted || !isCurrent()) {
+          return { kind: "denied", reason: "Subagent tool binding is no longer active." };
+        }
+        if (ephemeralReplay && mutatingSubagentToolNames.has(name)) {
+          return {
+            kind: "denied",
+            reason: "Mutating subagent tools cannot be replayed in Analysis Mode.",
+          };
+        }
+
+        if (name === LIST_PLUGINS_TOOL_NAME) {
+          const parsed = listPluginsArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid list_plugins arguments." };
+          const plugins = await this.listPlugins(sessionId, threadGeneration, {
+            includeDisabled: parsed.data.include_disabled ?? true,
+          });
+          return {
+            kind: "untrusted",
+            source: "portable-mcp",
+            data: { plugins },
+          };
+        }
+
+        if (name === LIST_AGENTS_TOOL_NAME) {
+          const parsed = listAgentsArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid list_agents arguments." };
+          const records = this.#options.store.listForSession(sessionId, {
+            threadGeneration,
+            includeClosed: parsed.data.include_closed ?? false,
+          });
+          return {
+            kind: "untrusted",
+            source: "portable-mcp",
+            data: { agents: records.map(summarizeAgent) },
+          };
+        }
+
+        if (name === READ_AGENT_TOOL_NAME) {
+          const parsed = readAgentArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid read_agent arguments." };
+          const inspected = this.inspectSubagent(sessionId, parsed.data.target, {
+            includeTranscript: parsed.data.include_transcript ?? true,
+            includeEvents: parsed.data.include_events ?? true,
+            eventLimit: parsed.data.event_limit ?? 40,
+          });
+          if (!inspected) {
+            return {
+              kind: "denied",
+              reason: `Subagent "${parsed.data.target}" was not found in this session.`,
+            };
+          }
+          return {
+            kind: "untrusted",
+            source: "portable-mcp",
+            data: inspected,
+          };
+        }
+
+        if (name === CLOSE_AGENT_TOOL_NAME) {
+          const parsed = closeAgentArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid close_agent arguments." };
+          const record = this.#options.store.get(parsed.data.target);
+          if (!record || record.voiceSessionId !== sessionId) {
+            return {
+              kind: "denied",
+              reason: `Subagent "${parsed.data.target}" was not found in this session.`,
+            };
+          }
+          const live = this.#live.get(parsed.data.target);
+          if (live) {
+            await this.#closeLive(live);
+          } else if (record.status !== "closed") {
+            this.#options.store.updateStatus(record.agentId, "closed");
+            this.#options.store.appendEvent(record.agentId, sessionId, "closed", {});
+          }
+          return {
+            kind: "untrusted",
+            source: "portable-mcp",
+            data: { agentId: record.agentId, status: "closed" },
+          };
+        }
+
+        if (name === SPAWN_AGENT_TOOL_NAME) {
+          const parsed = spawnAgentArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid spawn_agent arguments." };
+          return this.#handleSpawn(
+            sessionId,
+            threadGeneration,
+            parsed.data,
+            params.authorizePluginCall,
+            call.signal,
+          );
+        }
+
+        if (name === SEND_INPUT_TOOL_NAME) {
+          const parsed = sendInputArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid send_input arguments." };
+          return this.#handleSendInput(
+            sessionId,
+            threadGeneration,
+            parsed.data,
+            params.authorizePluginCall,
+            call.signal,
+          );
+        }
+
+        if (name === WAIT_AGENT_TOOL_NAME) {
+          const parsed = waitAgentArgsSchema.safeParse(rawArgs ?? {});
+          if (!parsed.success) return { kind: "denied", reason: "Invalid wait_agent arguments." };
+          return this.#handleWait(sessionId, parsed.data, call.signal);
+        }
+
+        return { kind: "denied", reason: `Unknown subagent tool "${name}".` };
+      },
+    };
+  }
+
+  async #handleSpawn(
+    sessionId: string,
+    threadGeneration: number,
+    input: z.infer<typeof spawnAgentArgsSchema>,
+    authorizePluginCall: PortableMcpCallAuthorization | undefined,
+    parentSignal: AbortSignal | undefined,
+  ) {
+    const activeCount = [...this.#live.values()].filter(
+      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
+    ).length;
+    if (activeCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+      return {
+        kind: "denied" as const,
+        reason: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent or reuse one with send_input.`,
+      };
+    }
+
+    const requestedPlugins = [...new Set(input.plugins ?? [])];
+    const agentType: BrainSubagentType =
+      input.agent_type ?? (requestedPlugins.length > 0 ? "plugin" : "general");
+
+    let scopedPackages: DiscoveredPortablePluginPackage[] = [];
+    if (agentType === "plugin") {
+      if (requestedPlugins.length === 0) {
+        return {
+          kind: "denied" as const,
+          reason:
+            'Plugin subagents require at least one enabled plugin name in "plugins". Call list_plugins first.',
+        };
+      }
+      const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+      const byName = new Map(discovered.plugins.map((pkg) => [pkg.name, pkg]));
+      for (const name of requestedPlugins) {
+        const pkg = byName.get(name);
+        if (!pkg) {
+          return {
+            kind: "denied" as const,
+            reason: `Plugin "${name}" is not installed. Install it in Settings -> Plugins or call list_plugins.`,
+          };
+        }
+        const install = this.#options.stateStore.getInstallation(name);
+        if (!install?.enabled) {
+          return {
+            kind: "denied" as const,
+            reason: `Plugin "${name}" is installed but currently disabled. Enable it in Settings -> Plugins first.`,
+          };
+        }
+        scopedPackages.push(pkg);
+      }
+    }
+
+    const agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const model = this.#options.resolveModel(agentType);
+    this.#options.store.create({
+      agentId,
+      voiceSessionId: sessionId,
+      threadGeneration,
+      agentType,
+      taskName: input.task_name,
+      plugins: requestedPlugins,
+      model,
+    });
+
+    let pluginRuntime: PluginSubagentRuntime | undefined;
+    let operator: OperatorContract | undefined;
+    let liveRef: LiveSubagent | undefined;
+    try {
+      let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
+      if (agentType === "plugin") {
+        pluginRuntime = await createPluginSubagentRuntime({
+          agentId,
+          voiceSessionId: sessionId,
+          plugins: scopedPackages,
+          pool: this.#options.pool,
+          store: this.#options.store,
+          authorize: async (invocation) => {
+            const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;
+            if (delegate) return delegate(invocation);
+            return invocation.decision === "allow";
+          },
+        });
+        systemPrompt = pluginRuntime.systemPrompt;
+      }
+
+      operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
+        transcripts: this.#options.store.transcripts,
+        allowTools: true,
+        admit: () => !this.#closed && !(this.#live.get(agentId)?.closing ?? false),
+      });
+
+      const live: LiveSubagent = {
+        agentId,
+        voiceSessionId: sessionId,
+        threadGeneration,
+        agentType,
+        plugins: requestedPlugins,
+        operator,
+        pluginRuntime,
+        currentAuthorize: authorizePluginCall,
+        closing: false,
+        commandSeq: 0,
+      };
+      liveRef = live;
+      this.#live.set(agentId, live);
+
+      this.#options.store.appendEvent(agentId, sessionId, "spawn", {
+        taskName: input.task_name,
+        agentType,
+        plugins: requestedPlugins,
+        model: `${model.instanceId}/${model.model}`,
+      });
+      note("subagent.spawn", {
+        session: sessionId,
+        agentId,
+        taskName: input.task_name,
+        agentType,
+        plugins: requestedPlugins,
+        model: `${model.instanceId}/${model.model}`,
+      });
+
+      const runPromise = this.#startTurn(live, input.message, false);
+      if (input.wait === false) {
+        return {
+          kind: "untrusted" as const,
+          source: "portable-mcp",
+          data: summarizeAgent(this.#options.store.get(agentId)!),
+        };
+      }
+
+      const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
+      await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+      return {
+        kind: "untrusted" as const,
+        source: "portable-mcp",
+        data: summarizeAgent(this.#options.store.get(agentId)!),
+      };
+    } catch (error) {
+      await pluginRuntime?.close().catch(() => undefined);
+      if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
+      this.#live.delete(agentId);
+      const message = error instanceof Error ? error.message : String(error);
+      this.#options.store.updateStatus(agentId, "failed", { lastError: message });
+      this.#options.store.appendEvent(agentId, sessionId, "failed", { error: message });
+      return {
+        kind: "denied" as const,
+        reason: `Could not start subagent "${input.task_name}": ${message}`,
+      };
+    }
+  }
+
+  async #handleSendInput(
+    sessionId: string,
+    threadGeneration: number,
+    input: z.infer<typeof sendInputArgsSchema>,
+    authorizePluginCall: PortableMcpCallAuthorization | undefined,
+    parentSignal: AbortSignal | undefined,
+  ) {
+    const live = this.#live.get(input.target);
+    if (
+      !live ||
+      live.closing ||
+      live.voiceSessionId !== sessionId ||
+      live.threadGeneration !== threadGeneration
+    ) {
+      return {
+        kind: "denied" as const,
+        reason: `Subagent "${input.target}" is not active in this session. Spawn a new one with spawn_agent.`,
+      };
+    }
+    live.currentAuthorize = authorizePluginCall;
+
+    if (live.activeRun) {
+      if (!input.interrupt) {
+        return {
+          kind: "denied" as const,
+          reason: `Subagent "${input.target}" is currently running. Wait for it with wait_agent or pass interrupt: true.`,
+        };
+      }
+      live.activeAbort?.abort();
+      await live.operator
+        .dispatch({
+          kind: "abort",
+          commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+        })
+        .catch(() => undefined);
+      await live.activeRun.catch(() => undefined);
+    }
+
+    this.#options.store.appendEvent(live.agentId, sessionId, "input", {
+      interrupt: input.interrupt === true,
+      messagePreview: input.message.slice(0, 240),
+    });
+
+    const runPromise = this.#startTurn(live, input.message, false);
+    if (input.wait === false) {
+      return {
+        kind: "untrusted" as const,
+        source: "portable-mcp",
+        data: summarizeAgent(this.#options.store.get(live.agentId)!),
+      };
+    }
+
+    const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
+    await this.#awaitRunWithSignal(live, runPromise, timeoutMs, parentSignal);
+    return {
+      kind: "untrusted" as const,
+      source: "portable-mcp",
+      data: summarizeAgent(this.#options.store.get(live.agentId)!),
+    };
+  }
+
+  async #handleWait(
+    sessionId: string,
+    input: z.infer<typeof waitAgentArgsSchema>,
+    parentSignal: AbortSignal | undefined,
+  ) {
+    const targets = [...new Set(input.targets)];
+    const validIds: string[] = [];
+    for (const id of targets) {
+      const record = this.#options.store.get(id);
+      if (!record || record.voiceSessionId !== sessionId) {
+        return {
+          kind: "denied" as const,
+          reason: `Subagent "${id}" was not found in this session.`,
+        };
+      }
+      validIds.push(id);
+    }
+
+    const timeoutMs = input.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
+    const running = validIds
+      .map((id) => this.#live.get(id))
+      .filter((entry): entry is LiveSubagent => !!entry?.activeRun);
+
+    if (running.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      });
+      const aborted = new Promise<void>((resolve) => {
+        if (!parentSignal) return;
+        if (parentSignal.aborted) return resolve();
+        parentSignal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      try {
+        await Promise.race([
+          Promise.allSettled(running.map((entry) => entry.activeRun!)),
+          deadline,
+          aborted,
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (parentSignal?.aborted) {
+        for (const entry of running) {
+          entry.activeAbort?.abort();
+          void entry.operator
+            .dispatch({
+              kind: "abort",
+              commandId: `subagent-abort-${entry.agentId}-${++entry.commandSeq}`,
+            })
+            .catch(() => undefined);
+        }
+      }
+    }
+
+    return {
+      kind: "untrusted" as const,
+      source: "portable-mcp",
+      data: {
+        agents: validIds.map((id) => summarizeAgent(this.#options.store.get(id)!)),
+      },
+    };
+  }
+
+  #startTurn(live: LiveSubagent, message: string, _steer: boolean): Promise<void> {
+    const abort = new AbortController();
+    live.activeAbort = abort;
+    this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
+
+    const commandId = `subagent-${live.agentId}-${++live.commandSeq}`;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        const stream = await live.operator.events(abort.signal);
+        const dispatch = await live.operator.dispatch(
+          {
+            kind: "prompt",
+            text: message,
+            commandId,
+            ingestionPolicy: "exclude",
+          },
+          live.pluginRuntime ? { tools: live.pluginRuntime.binding } : undefined,
+        );
+        if (dispatch.kind !== "accepted") {
+          const reason = `Subagent dispatch rejected: ${dispatch.reason}`;
+          this.#options.store.updateStatus(live.agentId, "failed", { lastError: reason });
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
+            error: reason,
+          });
+          note("subagent.failed", {
+            session: live.voiceSessionId,
+            agentId: live.agentId,
+            error: reason,
+          });
+          return;
+        }
+
+        let answerText = "";
+        for await (const event of stream) {
+          if (abort.signal.aborted || live.closing || this.#closed) {
+            this.#options.store.updateStatus(live.agentId, "cancelled");
+            this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
+            note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
+            return;
+          }
+          if (event.kind === "assistant-text") {
+            answerText = event.text.trim();
+          } else if (event.kind === "completed") {
+            this.#options.store.updateStatus(live.agentId, "completed", {
+              summary: answerText || "(no text summary)",
+              lastError: null,
+            });
+            this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "completed", {
+              summaryLength: answerText.length,
+              loadedSkills: live.pluginRuntime?.loadedSkills() ?? [],
+            });
+            note("subagent.completed", {
+              session: live.voiceSessionId,
+              agentId: live.agentId,
+              plugins: live.plugins,
+              loadedSkills: live.pluginRuntime?.loadedSkills() ?? [],
+            });
+            return;
+          } else if (event.kind === "failed") {
+            const msg = event.message || "Subagent run failed.";
+            this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
+            this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
+              error: msg,
+            });
+            note("subagent.failed", {
+              session: live.voiceSessionId,
+              agentId: live.agentId,
+              error: msg,
+            });
+            return;
+          } else if (event.kind === "cancelled") {
+            this.#options.store.updateStatus(live.agentId, "cancelled");
+            this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "cancelled", {});
+            note("subagent.cancelled", { session: live.voiceSessionId, agentId: live.agentId });
+            return;
+          }
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!live.closing) {
+          this.#options.store.updateStatus(live.agentId, "failed", { lastError: msg });
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "failed", {
+            error: msg,
+          });
+          note("subagent.failed", {
+            session: live.voiceSessionId,
+            agentId: live.agentId,
+            error: msg,
+          });
+        }
+      } finally {
+        if (live.activeRun === run) live.activeRun = undefined;
+        if (live.activeAbort === abort) live.activeAbort = undefined;
+      }
+    })();
+
+    live.activeRun = run;
+    return run;
+  }
+
+  async #awaitRunWithSignal(
+    live: LiveSubagent,
+    runPromise: Promise<void>,
+    timeoutMs: number,
+    parentSignal: AbortSignal | undefined,
+  ): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      timer.unref?.();
+    });
+    const onParentAbort = () => {
+      live.activeAbort?.abort();
+      void live.operator
+        .dispatch({
+          kind: "abort",
+          commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+        })
+        .catch(() => undefined);
+    };
+    if (parentSignal) {
+      if (parentSignal.aborted) onParentAbort();
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    try {
+      await Promise.race([runPromise, deadline]);
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  async #closeLive(live: LiveSubagent): Promise<void> {
+    if (live.closing) return;
+    live.closing = true;
+    this.#live.delete(live.agentId);
+    live.activeAbort?.abort();
+    await live.operator
+      .dispatch({
+        kind: "abort",
+        commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+      })
+      .catch(() => undefined);
+    await live.activeRun?.catch(() => undefined);
+    await live.pluginRuntime?.close().catch(() => undefined);
+    await this.#options.brain.discard(live.operator).catch(() => undefined);
+    this.#options.store.updateStatus(live.agentId, "closed");
+    this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
+  }
+}

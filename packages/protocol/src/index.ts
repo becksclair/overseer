@@ -16,6 +16,7 @@ export type {
   ActionApproval,
   ActionApprovalControlMessage,
   CodingApproval,
+  PluginMcpApproval,
 } from "./action-approval.ts";
 export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";
 export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";

@@ -1,3 +1,4 @@
+import { isForegroundModel } from "@overseer/brain-operator";
 import type { OperatorCatalog, OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
 
@@ -5,7 +6,7 @@ import { z } from "zod";
 const tandemName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,47}$/u, "tandem names are a-z, 0-9, -");
 
 const tandemSchema = z.strictObject({
-  provider: z.enum(["openai-codex", "ollama-cloud", "anthropic"]),
+  provider: z.enum(["openai-codex", "ollama-cloud", "anthropic", "fireworks"]),
   model: z.string().min(1).max(128),
   effort: z.enum(["low", "medium", "high"]),
   description: z.string().min(1).max(500),
@@ -33,11 +34,21 @@ const quietPrepSchema = z
     "A fallback tandem is for a static route only",
   );
 
+const pluginRouteSchema = z.strictObject({
+  tandem: tandemName,
+});
+
 const subagentsConfigSchema = z
   .strictObject({
     version: z.literal(1),
     tandems: z.record(tandemName, tandemSchema),
-    subagents: z.strictObject({ quietPrep: quietPrepSchema }).optional(),
+    subagents: z
+      .strictObject({
+        quietPrep: quietPrepSchema.optional(),
+        plugin: pluginRouteSchema.optional(),
+      })
+      .refine((s) => !!s.quietPrep || !!s.plugin, "Configure at least one subagent route")
+      .optional(),
     foreground: z.strictObject({ tandem: tandemName, adaptive: adaptiveSchema }).optional(),
     routines: z.strictObject({ learning: z.strictObject({ tandem: tandemName }) }).optional(),
   })
@@ -49,6 +60,10 @@ const subagentsConfigSchema = z
 export type SubagentsConfig = {
   learning?: z.infer<typeof learningTandem>;
   foreground?: TandemSelection;
+  plugin?: {
+    tandem: string;
+    model: OperatorModelSelection;
+  };
   quietPrep?: {
     tandem: string;
     /** The static tandem's selection: the only one, or the adaptive picker's default. */
@@ -134,6 +149,31 @@ export function parseSubagentsConfig(text: string, catalog: OperatorCatalog): Su
     if (route.candidates.some((t) => t.model.model !== route.static.model.model))
       throw new Error(`${source}: foreground candidates must use the same model`);
     config.foreground = route;
+  }
+  if (subagents?.plugin) {
+    const { tandem } = subagents.plugin;
+    const entry = named(tandem, "plugin tandem");
+    if (entry.provider === "fireworks") {
+      if (!isForegroundModel(entry.model)) {
+        throw new Error(`${source}: unknown fireworks plugin model ${entry.model}`);
+      }
+      if (entry.effort !== "high") {
+        throw new Error(`${source}: fireworks plugin tandem requires effort high`);
+      }
+      config.plugin = {
+        tandem,
+        model: {
+          instanceId: "fireworks",
+          model: entry.model,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      };
+    } else {
+      config.plugin = {
+        tandem,
+        model: resolveTandem(source, tandem, entry, catalog).model,
+      };
+    }
   }
   if (quiet?.adaptive) {
     const adaptive = selection("quietPrep", quiet.tandem, quiet.adaptive.candidates);

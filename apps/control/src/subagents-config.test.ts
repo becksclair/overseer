@@ -620,4 +620,30 @@ candidates = ["fast", "deep"]
     };
     expect(() => parseSubagentsConfig(text, withRoutes)).toThrow(message);
   });
+
+  test("accepts subagents.plugin configured on the Fireworks foreground router with high effort", () => {
+    const parsed = parseSubagentsConfig(
+      `
+version = 1
+
+[tandems.plugin-fast]
+provider = "fireworks"
+model = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"
+effort = "high"
+description = "Fast connector worker"
+
+[subagents.plugin]
+tandem = "plugin-fast"
+`,
+      catalog,
+    );
+    expect(parsed.plugin).toEqual({
+      tandem: "plugin-fast",
+      model: {
+        instanceId: "fireworks",
+        model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    });
+  });
 });

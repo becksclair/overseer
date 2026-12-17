@@ -19,6 +19,9 @@ import {
 } from "@overseer/provider-openai";
 import projectPackage from "../../../package.json";
 import { Ledger } from "./ledger.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { LEARNING_EXECUTOR } from "./learning-executor.ts";
 import { configureDaemonLearning, daemonLearningExecutors } from "./learning/daemon.ts";
 import { currentOwner } from "./routine-transcripts.ts";
@@ -396,7 +399,39 @@ async function startDaemon(
     brainRule,
     daemonLearning.offersProcedures,
     noteBrain,
+    true,
   );
+  const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
+  const pluginMcpPool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: pluginStateDir,
+  });
+  const defaultPluginModel =
+    subagents?.plugin?.model ??
+    (brain.foreground
+      ? {
+          instanceId: brain.foreground.provider,
+          model: brain.foreground.model,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        }
+      : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] });
+  const defaultGeneralSubagentModel = brain.foreground
+    ? {
+        instanceId: brain.foreground.provider,
+        model: brain.foreground.model,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      }
+    : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] };
+  const brainSubagents = new BrainSubagentCoordinator({
+    brain: brain.manager,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool: pluginMcpPool,
+    stateDirectory: pluginStateDir,
+    resolveModel: (agentType) =>
+      agentType === "plugin" ? defaultPluginModel : defaultGeneralSubagentModel,
+  });
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
     const { model, fallback } = quietPrep;
@@ -747,6 +782,7 @@ async function startDaemon(
     googleDriveRead,
     gmailLabelRead,
     codingWorkers,
+    brainSubagents,
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
@@ -860,6 +896,7 @@ async function startDaemon(
         await runtime.close();
       } finally {
         try {
+          await pluginMcpPool.close();
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();
         } finally {
