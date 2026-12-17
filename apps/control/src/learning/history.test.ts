@@ -6,6 +6,7 @@ import * as os from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { T3McpError } from "@overseer/t3-operator";
+import { estimateEvidenceTokens, MAX_EVIDENCE_PACKET_TOKENS } from "./brain-evidence.ts";
 import {
   acknowledge,
   markReviewed,
@@ -80,7 +81,9 @@ test("attributes actions on either side of an operator send-back using only its 
   const ref = add(9);
   function progress(sequence: number, eventId: string, policy = "eligible", command = "command-9") {
     ledger
-      .query("INSERT INTO session_events VALUES (?, 'session', 'TaskProgress', ?, ?, ?, ?)")
+      .query(
+        "INSERT INTO session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json) VALUES (?, 'session', 'TaskProgress', ?, ?, ?, ?)",
+      )
       .run(
         eventId,
         new Date().toISOString(),
@@ -175,7 +178,7 @@ test("excludes superseded, pending-deletion, ineligible, old and reset history b
 test("both readers review only current T3 bindings, never a Brain generation's tasks", async () => {
   const { db, add, ledger } = fixture();
   ledger.exec(
-    "INSERT INTO operator_thread_bindings VALUES ('brain-session','brain-thread','brain',0,'active','brain')",
+    "INSERT INTO operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent) VALUES ('brain-session','brain-thread','brain',0,'active','brain')",
   );
   // The ledger records a Brain task as eligible, yet its own transcript alone marks personal reads.
   add(1, "brain-session");
@@ -261,7 +264,7 @@ for (const unavailable of ["archived", "missing", "subagent"]) {
     add(1);
     add(2);
     ledger.exec(
-      "INSERT INTO operator_thread_bindings VALUES ('next','other','project',0,'active','t3')",
+      "INSERT INTO operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent) VALUES ('next','other','project',0,'active','t3')",
     );
     const usable = add(3, "next");
     const calls: string[] = [];
@@ -376,24 +379,28 @@ function recordReply(
   } = {},
 ) {
   const command = options.command ?? "command-9";
-  ledger.query("INSERT INTO session_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-    eventId,
-    options.session ?? "session",
-    options.type ?? "AssistantTurnFinal",
-    new Date().toISOString(),
-    sequence,
-    command,
-    JSON.stringify({
-      taskId: options.taskId ?? command,
-      source: options.source ?? "operator",
-      ingestionPolicy: options.policy ?? "eligible",
-      payload: {
-        turnId: "reply",
-        text: "private reply",
-        displayed: options.displayed ?? true,
-      },
-    }),
-  );
+  ledger
+    .query(
+      "INSERT INTO session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      eventId,
+      options.session ?? "session",
+      options.type ?? "AssistantTurnFinal",
+      new Date().toISOString(),
+      sequence,
+      command,
+      JSON.stringify({
+        taskId: options.taskId ?? command,
+        source: options.source ?? "operator",
+        ingestionPolicy: options.policy ?? "eligible",
+        payload: {
+          turnId: "reply",
+          text: "private reply",
+          displayed: options.displayed ?? true,
+        },
+      }),
+    );
 }
 
 /** A tool step, then a rich final reply shown as a display (whose item ID contains colons). */
@@ -1367,3 +1374,145 @@ test.each([
     expect(receipts(db)).toEqual({ n: 0 });
   },
 );
+
+test("bounded context includes six preceding, two following and the separate root turn", async () => {
+  const { db, add } = fixture();
+  const refs = Array.from({ length: 12 }, (_, index) => add(index + 1));
+  const target = refs[9]!;
+  for (const ref of refs) if (ref !== target) db.query("INSERT INTO reviewed VALUES (?)").run(ref);
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(target);
+  expect(packet?.context?.root).toMatchObject({ sourceRef: refs[0], role: "root", sequence: 1 });
+  expect(packet?.context?.preceding.map((turn) => turn.sourceRef)).toEqual(refs.slice(3, 9));
+  expect(packet?.context?.preceding.every((turn) => turn.role === "preceding")).toBe(true);
+  expect(packet?.context?.following.map((turn) => turn.sourceRef)).toEqual(refs.slice(10, 12));
+  expect(packet?.context?.following.every((turn) => turn.role === "following")).toBe(true);
+  expect(JSON.stringify(packet?.context)).not.toContain(target);
+  expect(packet?.budget).toMatchObject({
+    maxTokens: 24_000,
+    candidateItems: 9,
+    includedItems: 9,
+    droppedItems: 0,
+    truncated: false,
+    sampled: false,
+  });
+});
+
+test("context window never crosses session, history generation or reset context boundaries", async () => {
+  const { db, add, ledger } = fixture();
+  ledger.exec(
+    "INSERT INTO operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent) VALUES ('other','other-thread','project',0,'active','t3')",
+  );
+  const refs = Array.from({ length: 12 }, (_, index) => add(index + 1));
+  const otherRefs = [add(101, "other"), add(102, "other")];
+  const generationRef = add(20);
+  ledger.exec(`
+    UPDATE command_receipts SET history_generation=2 WHERE command_id='command-20';
+    UPDATE session_events SET history_generation=2 WHERE command_id='command-20';
+  `);
+  const target = refs[9]!;
+  for (const ref of [...refs, ...otherRefs, generationRef])
+    if (ref !== target) db.query("INSERT INTO reviewed VALUES (?)").run(ref);
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(target);
+  const contextRefs = [
+    packet?.context?.root?.sourceRef,
+    ...(packet?.context?.preceding ?? []),
+    ...(packet?.context?.following ?? []),
+  ];
+  expect(packet?.context?.root?.sourceRef).toBe(refs[0]);
+  expect(packet?.context?.preceding.map((turn) => turn.sourceRef)).toEqual(refs.slice(3, 9));
+  expect(packet?.context?.following.map((turn) => turn.sourceRef)).toEqual(refs.slice(10, 12));
+  for (const foreign of [...otherRefs, generationRef]) {
+    expect(contextRefs).not.toContain(foreign);
+    expect(JSON.stringify(packet)).not.toContain(foreign);
+  }
+
+  // A reset's context_start_sequence hides turns before the boundary, including the old root.
+  const reset = fixture();
+  const resetRefs = Array.from({ length: 12 }, (_, index) => reset.add(index + 1));
+  reset.ledger.exec("UPDATE operator_thread_bindings SET context_start_sequence=1");
+  const resetTarget = resetRefs[9]!;
+  for (const ref of resetRefs)
+    if (ref !== resetTarget) reset.db.query("INSERT INTO reviewed VALUES (?)").run(ref);
+  const resetPacket = await nextEvidence(reset.db, "local");
+  expect(resetPacket?.sourceRef).toBe(resetTarget);
+  expect(resetPacket?.context?.root?.sourceRef).toBe(resetRefs[1]);
+  expect(JSON.stringify(resetPacket)).not.toContain(resetRefs[0]);
+});
+
+test("context window skips excluded and erased turns and never leaks deleted sessions", async () => {
+  const { db, add, ledger } = fixture();
+  const refs = Array.from({ length: 14 }, (_, index) => add(index + 1));
+  const target = refs[11]!;
+  for (const ref of refs) if (ref !== target) db.query("INSERT INTO reviewed VALUES (?)").run(ref);
+  ledger.exec(`
+    UPDATE session_events SET envelope_json=json_set(envelope_json,'$.ingestionPolicy','exclude') WHERE sequence=6;
+    UPDATE command_receipts SET envelope_json=json_set(envelope_json,'$.ingestionPolicy','exclude') WHERE command_id='command-7';
+    UPDATE command_receipts SET content_erased_at='2026-01-01T00:00:00.000Z', envelope_json=NULL WHERE command_id='command-8';
+  `);
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(target);
+  expect(packet?.context?.root?.sourceRef).toBe(refs[0]);
+  expect(packet?.context?.preceding.map((turn) => turn.sourceRef)).toEqual([
+    refs[2]!,
+    refs[3]!,
+    refs[4]!,
+    refs[8]!,
+    refs[9]!,
+    refs[10]!,
+  ]);
+  expect(packet?.context?.following.map((turn) => turn.sourceRef)).toEqual(refs.slice(12, 14));
+  for (const hidden of refs.slice(5, 8)) {
+    expect(JSON.stringify(packet?.context)).not.toContain(hidden);
+    expect(JSON.stringify(packet)).not.toContain(hidden);
+  }
+
+  const deleted = fixture();
+  deleted.add(1);
+  deleted.ledger.exec("INSERT INTO deletion_operation_sessions VALUES('session')");
+  expect(await nextEvidence(deleted.db, "local")).toBeNull();
+});
+
+test("overflow sampling is deterministic, preserves high-signal turns and stays under 24k tokens", async () => {
+  const { db, add, ledger } = fixture();
+  const refs = Array.from({ length: 12 }, (_, index) =>
+    add(index + 1, "session", index + 1 === 11 ? "failed" : "completed"),
+  );
+  const failed = refs[10]!;
+  const target = refs[11]!;
+  for (const ref of refs) if (ref !== target) db.query("INSERT INTO reviewed VALUES (?)").run(ref);
+  const huge = "x".repeat(24_000);
+  for (let sequence = 1; sequence <= 11; sequence++) {
+    if (sequence === 11) continue;
+    ledger
+      .query("UPDATE task_dispatches SET instruction=? WHERE command_id=?")
+      .run(huge, `command-${sequence}`);
+    ledger
+      .query(
+        "UPDATE session_events SET envelope_json=json_set(envelope_json,'$.payload.summary',?) WHERE sequence=?",
+      )
+      .run(huge, sequence);
+  }
+  ledger
+    .query("UPDATE task_dispatches SET instruction=? WHERE command_id='command-11'")
+    .run("No, I meant the current model");
+  const packet = await nextEvidence(db, "local");
+  expect(packet?.sourceRef).toBe(target);
+  expect(estimateEvidenceTokens(packet)).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
+  expect(packet?.budget).toMatchObject({
+    maxTokens: MAX_EVIDENCE_PACKET_TOKENS,
+    truncated: true,
+    sampled: true,
+  });
+  expect(packet?.budget?.droppedItems).toBeGreaterThan(0);
+  expect(
+    [
+      packet?.context?.root,
+      ...(packet?.context?.preceding ?? []),
+      ...(packet?.context?.following ?? []),
+    ].some((turn) => turn?.sourceRef === failed),
+  ).toBe(true);
+  const repeated = await nextEvidence(db, "local");
+  expect(JSON.stringify(repeated)).toBe(JSON.stringify(packet));
+});

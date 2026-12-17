@@ -34,6 +34,72 @@ export type BrainReviewResult = {
 
 export { isLearnThatRequest } from "./brain-evidence.ts";
 
+export const TRIAGE_DEADLINE_MS = 60_000;
+export type TriageVerdict = "review" | "routine" | "uncertain";
+export type EvidenceTriage = (
+  evidence: BrainEvidence,
+  context: { signal: AbortSignal },
+) => TriageVerdict | Promise<TriageVerdict>;
+
+/**
+ * Optional cheap triage for scheduled review. It is strictly one call with a hard deadline and no
+ * retries. Any failure, timeout, abort or unrecognized verdict fails open to normal review.
+ */
+export async function runTriage(
+  evidence: BrainEvidence,
+  triage: EvidenceTriage | undefined,
+  options: { deadlineMs?: number; signal?: AbortSignal } = {},
+): Promise<TriageVerdict> {
+  if (!triage || options.signal?.aborted) return "review";
+  const requested = options.deadlineMs;
+  const deadlineMs =
+    typeof requested === "number" && Number.isFinite(requested) && requested > 0
+      ? requested
+      : TRIAGE_DEADLINE_MS;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<TriageVerdict>((resolve) => {
+      let settled = false;
+      const finish = (verdict: TriageVerdict) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onExternalAbort);
+        resolve(verdict);
+      };
+      const onExternalAbort = () => {
+        controller.abort();
+        finish("review");
+      };
+      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      timer = setTimeout(() => {
+        controller.abort();
+        finish("review");
+      }, deadlineMs);
+      (async () => triage(evidence, { signal: controller.signal }))().then(
+        (verdict) =>
+          finish(
+            verdict === "routine" || verdict === "review" || verdict === "uncertain"
+              ? verdict
+              : "review",
+          ),
+        () => finish("review"),
+      );
+    });
+  } catch {
+    return "review";
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export type BrainReviewOptions = {
+  triage?: EvidenceTriage;
+  triageDeadlineMs?: number;
+  triageSignal?: AbortSignal;
+};
+
 function select(db: Database, trigger: BrainReviewTrigger) {
   switch (trigger.kind) {
     case "scheduled":
@@ -167,6 +233,7 @@ export async function reviewBrainTask(
   paths: NativeReviewPaths,
   input: BrainReviewTrigger,
   isCurrent: () => boolean,
+  options: BrainReviewOptions = {},
 ): Promise<BrainReviewResult> {
   try {
     const parsed = triggerSchema.safeParse(input);
@@ -191,6 +258,21 @@ export async function reviewBrainTask(
       if (isCurrent() !== true || !isDeepStrictEqual(proof, select(history, trigger)))
         throw new Invalidated();
     };
+    if (trigger.kind === "scheduled" && options.triage) {
+      const verdict = await runTriage(proof, options.triage, {
+        deadlineMs: options.triageDeadlineMs,
+        signal: options.triageSignal,
+      });
+      if (verdict === "routine") {
+        history.transaction(() => {
+          verify();
+          if (history.query("SELECT 1 FROM skill_writes WHERE source_ref = ?").get(proof.sourceRef))
+            throw new Invalidated();
+          markReviewed(history, proof.sourceRef);
+        })();
+        return { status: "unchanged" };
+      }
+    }
     const plan = await proposal(workspace, proof, trigger.kind === "explicit");
     if (!plan) {
       history.transaction(() => {

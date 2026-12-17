@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { T3McpError } from "@overseer/t3-operator";
 import {
+  attachEvidenceContext,
+  type ContextTurnInput,
+  type EvidenceBudgetMetadata,
+  type EvidenceContext,
   eligibleBrainSource,
   findBrainEvidence,
   installBrainHistory,
@@ -22,6 +26,9 @@ type Task = {
   completedAt: string;
   request: string;
   outcome: string;
+  sessionId: string;
+  threadGeneration: number;
+  historyGeneration: number;
 };
 
 // The ledger admits the original instruction separately from any transcript tail.
@@ -47,7 +54,9 @@ export function openHistory(ledgerPath: string, statePath: string) {
       CREATE TEMP VIEW eligibleEvents AS
       SELECT e.event_id AS sourceRef, b.opencode_session_id AS threadId, b.directory AS projectId,
         e.command_id AS commandId, e.sequence, e.event_type AS eventType, e.created_at AS completedAt, d.instruction AS request,
-        COALESCE(e.envelope_json ->> '$.payload.summary', e.envelope_json ->> '$.payload.message', '') AS outcome
+        COALESCE(e.envelope_json ->> '$.payload.summary', e.envelope_json ->> '$.payload.message', '') AS outcome,
+        e.session_id AS sessionId, b.thread_generation AS threadGeneration,
+        c.history_generation AS historyGeneration
       FROM ledger.operator_thread_bindings b
       JOIN ledger.session_events e ON e.session_id = b.voice_session_id
       JOIN ledger.task_dispatches d ON d.session_id = e.session_id AND d.command_id = e.command_id
@@ -58,6 +67,8 @@ export function openHistory(ledgerPath: string, statePath: string) {
         AND e.envelope_json ->> '$.source' = 'operator' AND e.envelope_json ->> '$.ingestionPolicy' = 'eligible'
         AND c.command_type = 'TaskSteer' AND c.envelope_json ->> '$.ingestionPolicy' = 'eligible'
         AND c.envelope_json ->> '$.source' IN ('desktop','android','openai','gemini')
+        AND c.history_generation = e.history_generation
+        AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
         -- A possibly delivered mid-task steer changes the request and carries no ingestion policy.
         AND NOT EXISTS (SELECT 1 FROM ledger.delegation_steers s
           WHERE s.session_id = d.session_id AND s.task_id = d.task_id
@@ -265,7 +276,46 @@ function evidence(task: Task, actions: Action[]) {
 type Evidence = ReturnType<typeof evidence> & {
   previous?: ReturnType<typeof evidence>;
   previousPending?: true;
+  context?: EvidenceContext;
+  budget?: EvidenceBudgetMetadata;
 };
+
+function contextTurns(db: Database, task: Task, previous?: Task | null): ContextTurnInput[] {
+  const rows = db
+    .query<Task, [string, string, number, number]>(`
+    SELECT * FROM tasks
+    WHERE sessionId = ? AND threadId = ? AND threadGeneration = ? AND historyGeneration = ?
+    ORDER BY sequence ASC, sourceRef ASC
+  `)
+    .all(task.sessionId, task.threadId, task.threadGeneration, task.historyGeneration);
+  return rows.map((row) => {
+    const status = row.eventType === "TaskFailed" ? "failed" : "completed";
+    return {
+      sourceRef: row.sourceRef,
+      sequence: row.sequence,
+      status,
+      completedAt: row.completedAt,
+      request: row.request,
+      outcome: row.outcome,
+      highSignal:
+        status === "failed" ||
+        row.sourceRef === previous?.sourceRef ||
+        /\b(?:no|correction|corrected|meant|retry|again)\b/i.test(row.request),
+    };
+  });
+}
+
+function withContext(
+  db: Database,
+  task: Task,
+  packet: Omit<Evidence, "context" | "budget">,
+  previous?: Task | null,
+) {
+  return attachEvidenceContext(packet, contextTurns(db, task, previous), {
+    sourceRef: task.sourceRef,
+    sequence: task.sequence,
+  });
+}
 
 /** Only the combined "local" queue includes Brain. Legacy model tools use "local-t3". */
 export async function nextEvidence(
@@ -323,7 +373,7 @@ export async function nextEvidence(
       if (earlier) packet.previous = evidence(previous, earlier);
       else packet.previousPending = true;
     }
-    return packet;
+    return withContext(db, task, packet, previous);
   }
   return brain;
 }

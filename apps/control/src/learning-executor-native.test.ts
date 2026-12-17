@@ -3,11 +3,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { brainRunReceipt } from "@overseer/brain-operator";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
-import { model, nextBrainEvidence, setup, voice } from "./learning/brain-test-fixture.ts";
+import { health, model, nextBrainEvidence, setup, voice } from "./learning/brain-test-fixture.ts";
 import { learningRoutineTools } from "./learning/routine-tools.ts";
 import { listSkills, withWriteLock } from "./learning/skill.ts";
 import { cleanup } from "./learning/test-fixture.ts";
-import { learningExecutor, type LearningExecutorOptions } from "./learning-executor.ts";
+import {
+  learningExecutor,
+  type LearningExecutorOptions,
+  MAX_NIGHTLY_LESSONS,
+} from "./learning-executor.ts";
 import { seedEvidence } from "./learning-executor-fixture.ts";
 import type { RoutineClaim } from "./routine-runs.ts";
 import { routineThreadId } from "./routine-transcripts.ts";
@@ -380,3 +384,41 @@ test.each(["cancel", "owner", "deadline", "changed source"])(
     }
   },
 );
+
+test("a nightly native run stops at five supported lessons with a clean lesson-cap finish", async () => {
+  expect(MAX_NIGHTLY_LESSONS).toBe(5);
+  const h = fixture();
+  await h.run("Check the session voice", [voice]);
+  await h.run("No, I meant the current model", [model]);
+  await h.run("Check the current model", [model]);
+  await h.run("No, I meant the session voice", [voice]);
+  await h.run("Check daemon health and operator availability.", [health, health], {
+    snapshots: [{ status: "connecting" }, { status: "available" }],
+  });
+  await h.run("Check current model and daemon health", [model, health]);
+  await h.run("Check session voice and daemon health", [voice, health]);
+  await h.run("Check current model, session voice and daemon health", [model, voice, health]);
+  const run = h.claim(12);
+  expect(await run.start()).toEqual({ status: "completed" });
+  expect(run.summary()).toMatchObject({ reason: "lesson-cap", saved: 5, updated: 0 });
+  expect(await listSkills(h.workspace)).toHaveLength(5);
+  expect(h.db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 5 });
+  expect(h.calls).toEqual(noModel);
+});
+
+test("scheduled native triage routing to routine skips review without a model write", async () => {
+  const h = fixture();
+  await h.run("Check current model and daemon health", [model, health]);
+  let triageCalls = 0;
+  h.options.triage = async (proof) => {
+    triageCalls++;
+    expect(proof.sourceRef).toBeString();
+    return "routine" as const;
+  };
+  const run = h.claim();
+  expect(await run.start()).toEqual({ status: "completed" });
+  expect(triageCalls).toBe(1);
+  expect(run.summary()).toMatchObject({ reason: "exhausted", unchanged: 1, saved: 0 });
+  expect(await listSkills(h.workspace)).toHaveLength(0);
+  expect(h.calls).toEqual(noModel);
+});

@@ -8,6 +8,8 @@ import { listSkills, readSkill, SkillWriteError } from "./skill.ts";
 
 /** No learning run reviews more records than this, whatever its action asks for. */
 export const LEARNING_RECORD_LIMIT = 12;
+/** At most this many supported lessons are saved or updated in one nightly run. */
+export const MAX_NIGHTLY_LESSONS = 5;
 
 const tools = [
   {
@@ -70,10 +72,12 @@ export function learningRoutineTools({
       runId,
       isCurrent,
       limit = LEARNING_RECORD_LIMIT,
+      maxWrites = MAX_NIGHTLY_LESSONS,
     }: {
       runId: string;
       isCurrent: () => boolean;
       limit?: number;
+      maxWrites?: number;
     }): OperatorToolBinding & {
       counts(): {
         runId: string;
@@ -90,6 +94,10 @@ export function learningRoutineTools({
       const allowance = Number.isFinite(limit)
         ? Math.min(limit, LEARNING_RECORD_LIMIT)
         : LEARNING_RECORD_LIMIT;
+      // A malformed or oversized write cap never lifts the hard nightly limit.
+      const writeAllowance = Number.isFinite(maxWrites)
+        ? Math.max(0, Math.min(Math.floor(maxWrites), MAX_NIGHTLY_LESSONS))
+        : MAX_NIGHTLY_LESSONS;
       const counts = { served: 0, written: 0, skipped: 0, refused: 0 };
       let unserved = false;
       let closed = false;
@@ -138,6 +146,14 @@ export function learningRoutineTools({
           }
           case "learning_write_skill": {
             if (!record || record !== current) return denied("That record is no longer current");
+            if (counts.written >= writeAllowance) {
+              counts.refused++;
+              return {
+                kind: "refused",
+                code: "limit",
+                reason: `The learning run has reached its limit of ${writeAllowance} saved lessons`,
+              };
+            }
             const {
               name: skill,
               content,

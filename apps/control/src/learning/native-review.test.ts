@@ -14,7 +14,14 @@ import {
 import { procedureDiscovery } from "./discovery.ts";
 import { acknowledge } from "./history.ts";
 import { archiveSkill, listSkillRevisions, rollbackSkill } from "./maintenance.ts";
-import { type BrainReviewTrigger, isLearnThatRequest, reviewBrainTask } from "./native-review.ts";
+import {
+  type BrainReviewTrigger,
+  type EvidenceTriage,
+  isLearnThatRequest,
+  reviewBrainTask,
+  runTriage,
+  TRIAGE_DEADLINE_MS,
+} from "./native-review.ts";
 import { listSkills, readSkill, withWriteLock, writeSkill } from "./skill.ts";
 import { cleanup } from "./test-fixture.ts";
 
@@ -370,4 +377,115 @@ test("a proven operator readiness recheck adds one conditional step without teac
   await retry();
   expect(await reviewBrainTask(paths, scheduled, current)).toEqual({ status: "unchanged" });
   expect((await listSkillRevisions(workspace, name)).length).toBe(2);
+});
+
+test("optional scheduled triage skips only explicit routine verdicts and is called once", async () => {
+  expect(TRIAGE_DEADLINE_MS).toBe(60_000);
+  for (const [verdict, status, skills] of [
+    ["routine", "unchanged", 0],
+    ["review", "saved", 1],
+    ["uncertain", "saved", 1],
+  ] as const) {
+    const { paths, workspace, run, db } = setup();
+    await run("Check model and then daemon health", [model, health]);
+    let calls = 0;
+    const triage: EvidenceTriage = async (proof) => {
+      calls++;
+      expect(proof.request).toBe("Check daemon health and requested model and effort");
+      return verdict;
+    };
+    expect(await reviewBrainTask(paths, scheduled, current, { triage })).toEqual({ status });
+    expect(calls).toBe(1);
+    expect(await listSkills(workspace)).toHaveLength(skills);
+    expect(db.query("SELECT COUNT(*) AS n FROM reviewed").get()).toEqual({ n: 1 });
+    if (verdict === "routine") {
+      expect(await reviewBrainTask(paths, scheduled, current, { triage })).toEqual({
+        status: "no-eligible",
+      });
+      expect(calls).toBe(1);
+    }
+  }
+});
+
+test("triage invalid output, errors, timeouts and aborts fail open to normal review with one call", async () => {
+  const cases: [string, (signal: AbortSignal) => unknown][] = [
+    ["invalid", () => "skip"],
+    [
+      "throws",
+      () => {
+        throw new Error("triage unavailable");
+      },
+    ],
+    [
+      "rejects",
+      async () => {
+        throw new Error("triage unavailable");
+      },
+    ],
+  ];
+  for (const [name, hook] of cases) {
+    const { paths, workspace, run } = setup();
+    await run("Check model and then daemon health", [model, health]);
+    let calls = 0;
+    const triage = (() => {
+      calls++;
+      return hook(new AbortController().signal);
+    }) as EvidenceTriage;
+    expect(await reviewBrainTask(paths, scheduled, current, { triage })).toEqual({
+      status: "saved",
+    });
+    expect(calls, name).toBe(1);
+    expect(await listSkills(workspace), name).toHaveLength(1);
+  }
+
+  const timeout = setup();
+  await timeout.run("Check model and then daemon health", [model, health]);
+  let timedOutCalls = 0;
+  let timedOutSignal: AbortSignal | undefined;
+  const result = await reviewBrainTask(timeout.paths, scheduled, current, {
+    triageDeadlineMs: 25,
+    triage: (proof, { signal }) => {
+      timedOutCalls++;
+      timedOutSignal = signal;
+      expect(proof.sourceRef).toBeString();
+      return new Promise(() => {});
+    },
+  });
+  expect(result).toEqual({ status: "saved" });
+  expect(timedOutCalls).toBe(1);
+  expect(timedOutSignal?.aborted).toBe(true);
+
+  const aborted = setup();
+  await aborted.run("Check model and then daemon health", [model, health]);
+  const controller = new AbortController();
+  let abortedCalls = 0;
+  const pending = reviewBrainTask(aborted.paths, scheduled, current, {
+    triageSignal: controller.signal,
+    triage: () => {
+      abortedCalls++;
+      return new Promise(() => {});
+    },
+  });
+  setTimeout(() => controller.abort(), 10);
+  expect(await pending).toEqual({ status: "saved" });
+  expect(abortedCalls).toBe(1);
+  expect(await listSkills(aborted.workspace)).toHaveLength(1);
+
+  const preAborted = setup();
+  await preAborted.run("Check model and then daemon health", [model, health]);
+  let preAbortedCalls = 0;
+  expect(
+    await reviewBrainTask(preAborted.paths, scheduled, current, {
+      triageSignal: AbortSignal.abort(),
+      triage: () => {
+        preAbortedCalls++;
+        return "routine";
+      },
+    }),
+  ).toEqual({ status: "saved" });
+  expect(preAbortedCalls).toBe(0);
+});
+
+test("runTriage without a hook falls back to review", async () => {
+  expect(await runTriage({} as never, undefined)).toBe("review");
 });

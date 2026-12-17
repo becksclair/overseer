@@ -44,6 +44,379 @@ const confirmedReads = {
 const emptySearch = z.strictObject({ kind: z.literal("unavailable"), reason: z.string() });
 const maxActions = 16;
 
+export const MAX_EVIDENCE_PACKET_TOKENS = 24_000;
+export const EVIDENCE_ITEM_OVERHEAD_TOKENS = 24;
+export const EVIDENCE_METADATA_RESERVE_TOKENS = 256;
+export const CONTEXT_PRECEDING_TURNS = 6;
+export const CONTEXT_FOLLOWING_TURNS = 2;
+
+export type EvidenceContextTurn = {
+  sourceRef: string;
+  sequence: number;
+  status: "completed" | "failed";
+  completedAt: string;
+  request: string;
+  outcome: string;
+  role: "root" | "preceding" | "following";
+};
+
+export type EvidenceContext = {
+  root?: EvidenceContextTurn;
+  preceding: EvidenceContextTurn[];
+  following: EvidenceContextTurn[];
+};
+
+export type EvidenceBudgetMetadata = {
+  maxTokens: number;
+  estimatedTokens: number;
+  baseTokens: number;
+  candidateItems: number;
+  includedItems: number;
+  droppedItems: number;
+  highSignalCandidates: number;
+  highSignalPreserved: number;
+  truncated: boolean;
+  sampled: boolean;
+  stride?: number;
+  truncatedFields?: string[];
+};
+
+export type BudgetedEvidenceItem<T> = {
+  value: T;
+  highSignal?: boolean;
+};
+
+export type ContextTurnInput = {
+  sourceRef: string;
+  sequence: number;
+  status: "completed" | "failed";
+  completedAt: string;
+  request: string;
+  outcome: string;
+  highSignal?: boolean;
+};
+
+/** Deterministic estimate: four characters per token, rounded up. */
+export function estimateEvidenceTokens(value: unknown): number {
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+  return Math.ceil(text.length / 4);
+}
+
+/** A bound item carries safe framing overhead beyond its serialized characters. */
+export function estimateEvidenceItemTokens(value: unknown): number {
+  return estimateEvidenceTokens(value) + EVIDENCE_ITEM_OVERHEAD_TOKENS;
+}
+
+/**
+ * Deterministically thin a batch of evidence to a hard token budget. High-signal items
+ * (corrections, retries) are kept first; the remaining items are chosen with a deterministic
+ * stride across their original order. The same input always returns the same packet.
+ */
+export function selectEvidenceWithinBudget<T>(
+  candidates: readonly BudgetedEvidenceItem<T>[],
+  options: {
+    maxTokens?: number;
+    baseTokens?: number;
+    metadataReserve?: number;
+    estimateItem?: (value: T) => number;
+  } = {},
+): { selected: T[]; metadata: EvidenceBudgetMetadata } {
+  const maxTokens = options.maxTokens ?? MAX_EVIDENCE_PACKET_TOKENS;
+  const baseTokens = Math.max(0, options.baseTokens ?? 0);
+  const metadataReserve = Math.max(0, options.metadataReserve ?? 0);
+  const estimateItem = options.estimateItem ?? ((value: T) => estimateEvidenceItemTokens(value));
+  const available = Math.max(0, maxTokens - baseTokens - metadataReserve);
+  const costs = candidates.map((candidate) => estimateItem(candidate.value));
+  const totalCost = costs.reduce((sum, cost) => sum + cost, 0);
+  const highSignalCandidates = candidates.filter(
+    (candidate) => candidate.highSignal === true,
+  ).length;
+
+  if (totalCost <= available) {
+    return {
+      selected: candidates.map((candidate) => candidate.value),
+      metadata: {
+        maxTokens,
+        estimatedTokens: baseTokens + totalCost,
+        baseTokens,
+        candidateItems: candidates.length,
+        includedItems: candidates.length,
+        droppedItems: 0,
+        highSignalCandidates,
+        highSignalPreserved: highSignalCandidates,
+        truncated: false,
+        sampled: false,
+      },
+    };
+  }
+
+  const included = new Set<number>();
+  let selectedCost = 0;
+  let highSignalPreserved = 0;
+  for (let index = 0; index < candidates.length; index++) {
+    if (!candidates[index]!.highSignal) continue;
+    const cost = costs[index]!;
+    if (selectedCost + cost > available) continue;
+    included.add(index);
+    selectedCost += cost;
+    highSignalPreserved++;
+  }
+
+  const remaining = candidates.map((_, index) => index).filter((index) => !included.has(index));
+  let stride: number | undefined;
+  if (remaining.length && selectedCost < available) {
+    const remainingBudget = available - selectedCost;
+    const remainingCosts = remaining.map((index) => costs[index]!);
+    const average =
+      remainingCosts.reduce((sum, cost) => sum + cost, 0) / Math.max(1, remaining.length);
+    const slots = Math.max(1, Math.floor(remainingBudget / Math.max(1, average)));
+    stride = Math.max(1, Math.ceil(remaining.length / slots));
+    for (let position = 0; position < remaining.length; position += stride) {
+      const index = remaining[position]!;
+      const cost = costs[index]!;
+      if (selectedCost + cost > available) continue;
+      included.add(index);
+      selectedCost += cost;
+    }
+  }
+
+  const selected = candidates
+    .map((candidate, index) => ({ candidate, index }))
+    .filter(({ index }) => included.has(index))
+    .map(({ candidate }) => candidate.value);
+  const truncated = selected.length < candidates.length;
+  return {
+    selected,
+    metadata: {
+      maxTokens,
+      estimatedTokens: baseTokens + selectedCost,
+      baseTokens,
+      candidateItems: candidates.length,
+      includedItems: selected.length,
+      droppedItems: candidates.length - selected.length,
+      highSignalCandidates,
+      highSignalPreserved,
+      truncated,
+      sampled: truncated && selected.length > 0,
+      ...(stride !== undefined ? { stride } : {}),
+    },
+  };
+}
+
+/** Alias for callers sampling a batch of eligible evidence packets or turns. */
+export const sampleEvidenceBatch = selectEvidenceWithinBudget;
+
+function contextTurn(
+  turn: ContextTurnInput,
+  role: EvidenceContextTurn["role"],
+): EvidenceContextTurn {
+  return {
+    sourceRef: turn.sourceRef,
+    sequence: turn.sequence,
+    status: turn.status,
+    completedAt: turn.completedAt,
+    request: turn.request,
+    outcome: turn.outcome,
+    role,
+  };
+}
+
+/**
+ * Build the bounded turn window around a target: up to six preceding and two following turns,
+ * plus the generation's root turn when it falls outside that lookback. The caller supplies only
+ * eligible turns from the same session/thread generation, ordered by sequence.
+ */
+export function buildEvidenceContext(
+  turns: readonly ContextTurnInput[],
+  target: { sourceRef: string; sequence?: number },
+  options: { maxTokens?: number; baseTokens?: number } = {},
+): { context: EvidenceContext; budget: EvidenceBudgetMetadata } {
+  let targetIndex = turns.findIndex((turn) => turn.sourceRef === target.sourceRef);
+  if (targetIndex < 0 && target.sequence !== undefined)
+    targetIndex = turns.findIndex((turn) => turn.sequence === target.sequence);
+  if (targetIndex < 0) {
+    const empty = selectEvidenceWithinBudget([], {
+      maxTokens: options.maxTokens,
+      baseTokens: options.baseTokens,
+    });
+    return { context: { preceding: [], following: [] }, budget: empty.metadata };
+  }
+  const items: { value: EvidenceContextTurn; highSignal: boolean }[] = [];
+  const rootOutside =
+    targetIndex > CONTEXT_PRECEDING_TURNS && turns[0] && turns[0].sourceRef !== target.sourceRef;
+  if (rootOutside) {
+    const root = turns[0]!;
+    items.push({
+      value: contextTurn(root, "root"),
+      highSignal: root.highSignal === true,
+    });
+  }
+  const start = Math.max(0, targetIndex - CONTEXT_PRECEDING_TURNS);
+  for (let index = start; index < targetIndex; index++) {
+    const turn = turns[index]!;
+    items.push({
+      value: contextTurn(turn, "preceding"),
+      highSignal: turn.highSignal === true,
+    });
+  }
+  for (
+    let index = targetIndex + 1;
+    index < Math.min(turns.length, targetIndex + 1 + CONTEXT_FOLLOWING_TURNS);
+    index++
+  ) {
+    const turn = turns[index]!;
+    items.push({
+      value: contextTurn(turn, "following"),
+      highSignal: turn.highSignal === true,
+    });
+  }
+  const selection = selectEvidenceWithinBudget(items, {
+    maxTokens: options.maxTokens,
+    baseTokens: options.baseTokens,
+    estimateItem: (value) => estimateEvidenceItemTokens(value),
+  });
+  const selected = selection.selected;
+  const root = selected.find((turn) => turn.role === "root");
+  const preceding = selected.filter((turn) => turn.role === "preceding");
+  const following = selected.filter((turn) => turn.role === "following");
+  return {
+    context: {
+      ...(root ? { root } : {}),
+      preceding,
+      following,
+    },
+    budget: selection.metadata,
+  };
+}
+
+function cloneValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as T;
+  if (value && typeof value === "object") {
+    const copy: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) copy[key] = cloneValue(item);
+    return copy as T;
+  }
+  return value;
+}
+
+function longestString(
+  value: unknown,
+  path: string,
+  best: { path: string; length: number } | null,
+): { path: string; length: number } | null {
+  if (typeof value === "string") {
+    return !best || value.length > best.length ? { path, length: value.length } : best;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++)
+      best = longestString(value[index], `${path}[${index}]`, best);
+  } else if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value))
+      best = longestString(item, path ? `${path}.${key}` : key, best);
+  }
+  return best;
+}
+
+function truncateAtPath(value: unknown, path: string, next: string): unknown {
+  const segments = path.replace(/\[(\d+)\]/g, ".$1").split(".");
+  const clone = cloneValue(value) as Record<string, unknown>;
+  let cursor: Record<string, unknown> | unknown[] = clone;
+  for (let index = 0; index < segments.length - 1; index++) {
+    cursor = (cursor as Record<string, unknown>)[segments[index]!] as
+      | Record<string, unknown>
+      | unknown[];
+  }
+  const key = segments.at(-1)!;
+  if (Array.isArray(cursor)) cursor[Number(key)] = next;
+  else cursor[key] = next;
+  return clone;
+}
+
+function trimEvidenceToBudget<T>(
+  base: T,
+  targetTokens: number,
+): { value: T; truncatedFields: string[] } {
+  let value = cloneValue(base);
+  const truncatedFields: string[] = [];
+  let estimate = estimateEvidenceTokens(value);
+  for (let attempt = 0; attempt < 64 && estimate > targetTokens; attempt++) {
+    const longest = longestString(value, "", null);
+    if (!longest || longest.length <= 1) break;
+    const keep = Math.max(1, Math.floor(longest.length / 2));
+    const segments = longest.path.replace(/\[(\d+)\]/g, ".$1").split(".");
+    const current = segments.reduce<unknown>(
+      (node, segment) => (node as Record<string, unknown>)[segment],
+      value,
+    ) as string;
+    const next = current.slice(0, keep) + "…";
+    value = truncateAtPath(value, longest.path, next) as T;
+    if (!truncatedFields.includes(longest.path)) truncatedFields.push(longest.path);
+    estimate = estimateEvidenceTokens(value);
+  }
+  return { value, truncatedFields };
+}
+
+/** Attach a bounded context window and enforce the hard packet budget on the final packet. */
+export function attachEvidenceContext<P extends object>(
+  base: P,
+  turns: readonly ContextTurnInput[],
+  target: { sourceRef: string; sequence?: number },
+  options: { maxTokens?: number } = {},
+): P & { context: EvidenceContext; budget: EvidenceBudgetMetadata } {
+  const maxTokens = options.maxTokens ?? MAX_EVIDENCE_PACKET_TOKENS;
+  const reserve = EVIDENCE_METADATA_RESERVE_TOKENS;
+  let truncationFields: string[] = [];
+  let trimmedBase = cloneValue(base);
+  if (estimateEvidenceTokens(trimmedBase) + reserve > maxTokens) {
+    const trimmed = trimEvidenceToBudget(trimmedBase, Math.max(0, maxTokens - reserve));
+    trimmedBase = trimmed.value;
+    truncationFields = trimmed.truncatedFields;
+  }
+  const baseTokens = estimateEvidenceTokens(trimmedBase) + reserve;
+  const built = buildEvidenceContext(turns, target, { maxTokens, baseTokens });
+  let packet = {
+    ...trimmedBase,
+    context: built.context,
+    budget: {
+      ...built.budget,
+      truncated: built.budget.truncated || truncationFields.length > 0,
+      ...(truncationFields.length ? { truncatedFields: truncationFields } : {}),
+    },
+  } as P & { context: EvidenceContext; budget: EvidenceBudgetMetadata };
+  let estimated = estimateEvidenceTokens(packet);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    packet.budget.estimatedTokens = estimated;
+    const next = estimateEvidenceTokens(packet);
+    if (next === estimated) break;
+    estimated = next;
+  }
+  if (estimated > maxTokens) {
+    const trimmed = trimEvidenceToBudget(trimmedBase, Math.max(0, maxTokens - reserve * 2));
+    const rebuilt = buildEvidenceContext(turns, target, {
+      maxTokens,
+      baseTokens: estimateEvidenceTokens(trimmed.value) + reserve * 2,
+    });
+    const fields = [...new Set([...truncationFields, ...trimmed.truncatedFields])];
+    packet = {
+      ...trimmed.value,
+      context: rebuilt.context,
+      budget: {
+        ...rebuilt.budget,
+        truncated: true,
+        ...(fields.length ? { truncatedFields: fields } : {}),
+      },
+    } as P & { context: EvidenceContext; budget: EvidenceBudgetMetadata };
+    estimated = estimateEvidenceTokens(packet);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      packet.budget.estimatedTokens = estimated;
+      const next = estimateEvidenceTokens(packet);
+      if (next === estimated) break;
+      estimated = next;
+    }
+  }
+  return packet;
+}
+
 // Schema 55 stores a closed set of stamps in the tool column. A successful health
 // read can still leave operator readiness pending. Never infer this from an error,
 // a missing snapshot or "unavailable" (which can mean missing credentials).
@@ -173,6 +546,8 @@ export type BrainEvidence = {
     earlier: Action;
     verified: Action;
   };
+  context?: EvidenceContext;
+  budget?: EvidenceBudgetMetadata;
 };
 
 type Task = DaemonToolScope & {
@@ -181,6 +556,7 @@ type Task = DaemonToolScope & {
   accepted: number;
   terminal: number;
   instruction: string;
+  historyGeneration: number;
 };
 
 const threadRef = (task: Task) => sha256(brainThreadId(task.sessionId, task.threadGeneration));
@@ -215,6 +591,7 @@ export function installBrainHistory(db: Database) {
       AND a.envelope_json ->> '$.ingestionPolicy' = 'eligible'
       AND d.transcript_tail_json IS NULL AND d.queued_at IS NULL
       AND c.command_type = 'TaskSteer' AND c.state = 'succeeded'
+      AND c.content_erased_at IS NULL AND c.envelope_json IS NOT NULL
       AND c.envelope_json ->> '$.commandId' = d.command_id
       AND c.envelope_json ->> '$.sessionId' = d.session_id
       AND c.envelope_json ->> '$.source' = 'desktop'
@@ -428,6 +805,46 @@ function episode(db: Database, task: Task): BrainEvidence | null {
   };
 }
 
+function withBrainContext(db: Database, task: Task, packet: BrainEvidence): BrainEvidence {
+  const rows = db
+    .query<Task, [string, number, number, string]>(`
+    SELECT * FROM brainTasks
+    WHERE sessionId = ? AND threadGeneration = ? AND historyGeneration = ? AND ownerId = ?
+    ORDER BY accepted ASC, sourceRef ASC
+  `)
+    .all(task.sessionId, task.threadGeneration, task.historyGeneration, task.ownerId);
+  const turns: ContextTurnInput[] = [];
+  for (const row of rows) {
+    if (row.sourceRef === packet.sourceRef) {
+      turns.push({
+        sourceRef: packet.sourceRef,
+        sequence: row.accepted,
+        status: "completed",
+        completedAt: row.completedAt,
+        request: packet.request,
+        outcome: packet.outcome,
+        highSignal: packet.recovered,
+      });
+      continue;
+    }
+    const context = episode(db, row);
+    if (!context) continue;
+    turns.push({
+      sourceRef: context.sourceRef,
+      sequence: row.accepted,
+      status: "completed",
+      completedAt: row.completedAt,
+      request: context.request,
+      outcome: context.outcome,
+      highSignal: context.recovered,
+    });
+  }
+  return attachEvidenceContext(packet, turns, {
+    sourceRef: packet.sourceRef,
+    sequence: task.accepted,
+  });
+}
+
 /** Re-evaluate the exact proof inside the publisher's ledger snapshot. */
 export function eligibleBrainSource(db: Database, ref: string) {
   if (!available(db)) return false;
@@ -505,7 +922,7 @@ export function findBrainEvidence(
       packet.recovered ||
       (!filter.recoveryOnly && !(filter.skipRoutineReads && packet.requestedTools.length === 1))
     )
-      return packet;
+      return withBrainContext(db, task, packet);
   }
   return null;
 }
