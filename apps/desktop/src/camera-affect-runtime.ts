@@ -91,7 +91,7 @@ async function defaultCreateBackend(
   }
 }
 
-function defaultCreateEmbedder(models: AffectModelAssets): OnnxFaceEmbedder | null {
+export function defaultCreateEmbedder(models: AffectModelAssets): OnnxFaceEmbedder | null {
   if (models.embedderBytes) {
     return loadOnnxFaceEmbedder({
       modelBytes: models.embedderBytes,
