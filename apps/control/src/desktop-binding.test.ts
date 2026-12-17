@@ -294,7 +294,12 @@ const draft = {
   hidden: false,
 };
 
-function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false, lookFirst = false) {
+function proposalFixture(
+  invoke: SkyDesktop["invoke"],
+  readOnly = false,
+  lookFirst = false,
+  readFiles?: () => DesktopFilesResult,
+) {
   const access = new DesktopAccess({
     preview: { start() {}, stop() {}, latest: () => undefined },
     available: () => true,
@@ -324,6 +329,12 @@ function proposalFixture(invoke: SkyDesktop["invoke"], readOnly = false, lookFir
       current: () => true,
       readOnly,
       lookFirst,
+      files: readFiles && {
+        tools: desktopFileTools,
+        sourceKey: () => undefined,
+        invoke: async () => readFiles(),
+        dispose() {},
+      },
       progress(text, silent) {
         if (state.deliver?.(text, silent) === false) return false;
         if (!silent) state.progress.push(text);
@@ -550,6 +561,34 @@ test.each<[string, boolean, string[]]>([
     expect(state.stopped).toEqual(said);
   },
 );
+
+test("a folder read later settles a refused opening look, and one made alongside it doesn't", async () => {
+  const root = { handle: "root", name: "Root", type: "folder" } as const;
+  for (const alongside of [true, false]) {
+    const { binding, batch, state } = proposalFixture(
+      async () => ({ kind: "refused", code: "ServiceUnavailable", reason: "" }),
+      false,
+      true,
+      () => ({
+        kind: "entries",
+        root,
+        folder: "root",
+        folderName: "Root",
+        entries: [],
+        truncated: false,
+        complete: true,
+      }),
+    );
+    const read: [string, object] = ["desktop_list_folder", { folder: "root" }];
+    binding.desktop!.openWith!();
+    await Promise.all(
+      batch(alongside ? [["desktop_list_windows", {}], read] : [["desktop_list_windows", {}]]),
+    );
+    if (!alongside) await Promise.all(batch([read]));
+    expect(binding.desktop!.canReport!("effect")).toBe(false);
+    expect(state.stopped).toEqual(alongside ? ["I couldn't reach the Mac desktop service."] : []);
+  }
+});
 
 const inspectStep = async (token: unknown) =>
   consumeComputerObservation(

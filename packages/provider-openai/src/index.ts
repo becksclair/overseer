@@ -372,6 +372,13 @@ type DesktopJudgment = {
   text: string;
   verdict: ReturnType<typeof Promise.withResolvers<TurnIntent>>;
 };
+type DesktopRequest = {
+  text: string;
+  connectionEpoch?: number;
+  priorChange?: VisualQuestion["desktopPriorChange"];
+  result?: DesktopReport;
+  finishedAt?: number;
+};
 type DesktopSpeech = {
   turnId: string;
   mode: DesktopMode;
@@ -390,6 +397,8 @@ type DesktopSpeech = {
   /** A second onset cannot release effects before the first interruption is understood. */
   judgment?: DesktopJudgment;
   predecessor?: DesktopJudgment;
+  /** The finished request she was answering when more words replaced this turn. */
+  answering?: DesktopRequest;
   /** Screen authority is retired. A cut-off turn requires positive ordinary intent. */
   ordinaryOnly?: "superseded" | "disconnected" | "cutOff";
   noTranscript?: Timer;
@@ -485,13 +494,7 @@ type ActiveCall = {
   /** The last silent activity note Live was given, until it is withdrawn. */
   desktopNote?: string;
   /** Only caller text and correction eligibility go to the judge, never report data. */
-  desktopRequest?: {
-    text: string;
-    connectionEpoch?: number;
-    priorChange?: VisualQuestion["desktopPriorChange"];
-    result?: DesktopReport;
-    finishedAt?: number;
-  };
+  desktopRequest?: DesktopRequest;
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -1666,6 +1669,7 @@ export class OpenAiLiveGateway {
       // earlier turn's screen access. Never resume past an unresolved intervention.
       if (mode === "read" && previous.mode === "read" && !call.desktopWork)
         previous.ordinaryOnly = "superseded";
+      if (!call.desktopWork) previous.answering = call.desktopRequest;
       this.endDesktopSpeech(call, previous.ordinaryOnly ? "resume" : "cancel");
     }
     const speech = {
@@ -2818,6 +2822,12 @@ export class OpenAiLiveGateway {
       }
       if (!current || changed) {
         if (current) this.endDesktopSpeech(call, "cancel");
+        // "Stop, Kate." and "Leave it where it is." are one Stop, whose rest is still to be
+        // judged. What it was about, and when she began it, belong to both halves.
+        else if (stop && !changed && !work && call.desktopSpeech && !call.desktopRequest) {
+          call.desktopRequest = speech.answering;
+          call.desktopSpeech.startedAt = speech.startedAt;
+        }
         return reply("stale");
       }
       if (stop) {

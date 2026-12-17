@@ -243,6 +243,26 @@ test("a Stop said just after the Mac finished hears that it was too late, and wh
   }
 });
 
+test.each<[string, TurnIntent, boolean]>([
+  ["a Stop said in two parts still hears that it was too late", "cancel", true],
+  ["words replaced before they were known to be a Stop bring nothing back", "none", false],
+])("%s", async (_, first, told) => {
+  const f = await finishedBefore("Moved it to Archive.", oneMove);
+  const before = f.sent.length;
+  const verdict = Promise.withResolvers<TurnIntent>();
+  let judged = 0;
+  f.state.classify = async () => (judged++ ? "cancel" : verdict.promise);
+  f.speak("Stop, Kate.");
+  await Bun.sleep(35);
+  f.speak("Leave it where it is.");
+  verdict.resolve(first);
+  await Bun.sleep(60);
+  expect(judged).toBe(2);
+  const reports = f.sent.slice(before).filter(({ content }) => content?.includes("Archive"));
+  expect(reports.length > 0).toBe(told);
+  expect(f.work).toEqual([]);
+});
+
 test.each<[string, DesktopHostLabel | undefined, number, (f: Fixture) => void]>([
   ["she has had time to hear the result", oneMove, 30, () => {}],
   ["the request only looked", "observed", 5_000, () => {}],

@@ -844,6 +844,8 @@ export function bindDesktop(
     }
 
     if (!reading) options.workingIn?.("files");
+    // An early folder read says nothing about why an early look was refused. Later work does.
+    if (!opening && result.kind !== "refused") openingRefusal = "";
     if (result.kind !== "refused" && (!group || refusedRead?.group !== group))
       refusedRead = undefined;
     if (result.kind === "action") {
