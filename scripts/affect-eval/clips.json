@@ -1,0 +1,4217 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "sourceId": "ravdess-actor-01",
+      "kind": "zip-archive",
+      "dataset": "ravdess",
+      "actorId": "ravdess-actor-01",
+      "split": "tuning",
+      "url": "https://zenodo.org/api/records/1188976/files/Video_Speech_Actor_01.zip/content",
+      "filename": "ravdess/Video_Speech_Actor_01.zip",
+      "byteLength": 552968353,
+      "sha256": "72352ae8afd4d36dd1efc22327167c79afb4a8c7d5dc30072b2500afe1f5729b",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "attribution": "Steven R. Livingstone and Frank A. Russo (RAVDESS Actor 01)",
+      "citation": "Livingstone SR, Russo FA (2018). The Ryerson Audio-Visual Database of Emotional Speech and Song (RAVDESS). PLoS ONE 13(5): e0196391. DOI: 10.5281/zenodo.1188976.",
+      "notes": "Male actor, 60 full-AV speech clips (1280x720 H.264 + 48 kHz AAC). Tuning split only."
+    },
+    {
+      "sourceId": "ravdess-actor-02",
+      "kind": "zip-archive",
+      "dataset": "ravdess",
+      "actorId": "ravdess-actor-02",
+      "split": "tuning",
+      "url": "https://zenodo.org/api/records/1188976/files/Video_Speech_Actor_02.zip/content",
+      "filename": "ravdess/Video_Speech_Actor_02.zip",
+      "byteLength": 570673024,
+      "sha256": "149b862a0081af6bc800ed17cdf1cd7d2a93e2b51a0712000325c5f6407568a7",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "attribution": "Steven R. Livingstone and Frank A. Russo (RAVDESS Actor 02)",
+      "citation": "Livingstone SR, Russo FA (2018). The Ryerson Audio-Visual Database of Emotional Speech and Song (RAVDESS). PLoS ONE 13(5): e0196391. DOI: 10.5281/zenodo.1188976.",
+      "notes": "Female actor, 60 full-AV speech clips (1280x720 H.264 + 48 kHz AAC). Tuning split only."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-va-et-vient",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/0/02/20140529_-_Va_et_vient.webm",
+      "filename": "wikimedia/20140529_-_Va_et_vient.webm",
+      "byteLength": 3191219,
+      "sha256": "aa40c07c138896d95ae39180121205d82ae92e1d89a773a6a87d1728bd0b7bc0",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Va et vient.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Va_et_vient.webm",
+      "notes": "Neutral face-on horizontal eye scanning (reading look-alike), 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-blinking",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/9/9c/20140529_-_Blinking.webm",
+      "filename": "wikimedia/20140529_-_Blinking.webm",
+      "byteLength": 1375808,
+      "sha256": "d3c9945f617f24091bc900d87042d5ee26283fe8df1bfacaa95375efa9ebf50b",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Blinking.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Blinking.webm",
+      "notes": "Deliberate slow/repeated blinking physiological hard negative, 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-frowning",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/1/11/20140529_-_Frowning.webm",
+      "filename": "wikimedia/20140529_-_Frowning.webm",
+      "byteLength": 647995,
+      "sha256": "b2424ddb88f5a7f25f2f304614d2cfd9c411f330b30a86459e25c040b188084c",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Frowning.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Frowning.webm",
+      "notes": "Brief brow furrow / squinting concentration hard negative, 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-badly-surprised",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/2/21/20140529_-_Badly_surprised.webm",
+      "filename": "wikimedia/20140529_-_Badly_surprised.webm",
+      "byteLength": 851009,
+      "sha256": "a3d916eab69a2e0c2920353c4a521f1519431c152453863340c2ee5e85a7a9b3",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Badly surprised.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Badly_surprised.webm",
+      "notes": "One-eye skeptical squint / eyebrow quirk hard negative, 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-rolling-eyes",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/f/f4/20140529_-_Rolling_eyes.webm",
+      "filename": "wikimedia/20140529_-_Rolling_eyes.webm",
+      "byteLength": 1995696,
+      "sha256": "3d045b2527c98b42a9763e6735263898da8b68389065e919814153123f21c4be",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Rolling eyes.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Rolling_eyes.webm",
+      "notes": "Gaze-away / eye-roll hard negative, 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-surprised",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/5/57/20140529_-_Surprised.webm",
+      "filename": "wikimedia/20140529_-_Surprised.webm",
+      "byteLength": 837541,
+      "sha256": "c6d83be56d75b94bbd8e6b6a447293f9d1b87f673a652381ecfe2affcd0635b9",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Surprised.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Surprised.webm",
+      "notes": "Brief wide-eyed surprise flash hard negative, 1280x720 VP8."
+    },
+    {
+      "sourceId": "wikimedia-pleclown-smiling",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-pleclown",
+      "split": "tuning",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/b/b9/20140529_-_Smiling.webm",
+      "filename": "wikimedia/20140529_-_Smiling.webm",
+      "byteLength": 892149,
+      "sha256": "c7d89664aa3a68aac641160633c0e99e9f53e28eb463cbfa3c939f2b1f765cf7",
+      "license": "CC-BY-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "attribution": "Clément Bucco-Lechat (Wikimedia Commons: File:20140529 - Smiling.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:20140529_-_Smiling.webm",
+      "notes": "Warm closed-mouth smile recovery clip, 1280x720 VP8."
+    },
+    {
+      "sourceId": "ravdess-actor-03",
+      "kind": "zip-archive",
+      "dataset": "ravdess",
+      "actorId": "ravdess-actor-03",
+      "split": "held-out",
+      "url": "https://zenodo.org/api/records/1188976/files/Video_Speech_Actor_03.zip/content",
+      "filename": "ravdess/Video_Speech_Actor_03.zip",
+      "byteLength": 567824665,
+      "sha256": "4f71c4ae5e0cd652f3dcf7f3df7b2565624f6eccffb36a51b652d879e4abc15e",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "attribution": "Steven R. Livingstone and Frank A. Russo (RAVDESS Actor 03)",
+      "citation": "Livingstone SR, Russo FA (2018). The Ryerson Audio-Visual Database of Emotional Speech and Song (RAVDESS). PLoS ONE 13(5): e0196391. DOI: 10.5281/zenodo.1188976.",
+      "notes": "Male actor, 60 full-AV speech clips (1280x720 H.264 + 48 kHz AAC). Held-out split only."
+    },
+    {
+      "sourceId": "ravdess-actor-04",
+      "kind": "zip-archive",
+      "dataset": "ravdess",
+      "actorId": "ravdess-actor-04",
+      "split": "held-out",
+      "url": "https://zenodo.org/api/records/1188976/files/Video_Speech_Actor_04.zip/content",
+      "filename": "ravdess/Video_Speech_Actor_04.zip",
+      "byteLength": 546560009,
+      "sha256": "8c8cb60406e6c48281d08ee8ce9f2607422860c1f42b664844db75c28fb924d5",
+      "license": "CC-BY-NC-SA-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "attribution": "Steven R. Livingstone and Frank A. Russo (RAVDESS Actor 04)",
+      "citation": "Livingstone SR, Russo FA (2018). The Ryerson Audio-Visual Database of Emotional Speech and Song (RAVDESS). PLoS ONE 13(5): e0196391. DOI: 10.5281/zenodo.1188976.",
+      "notes": "Female actor, 60 full-AV speech clips (1280x720 H.264 + 48 kHz AAC). Held-out split only."
+    },
+    {
+      "sourceId": "wikimedia-wikitongues-alana",
+      "kind": "direct-video",
+      "dataset": "wikimedia-commons",
+      "actorId": "wikimedia-wikitongues-alana",
+      "split": "held-out",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/b/b4/WIKITONGUES-_Alana_speaking_Ossetian.webm",
+      "filename": "wikimedia/wikitongues-alana.webm",
+      "byteLength": 7033501,
+      "sha256": "dc85ef91e0c19356945b0afdd000852dbb7c2e32695f01dd669659f0e08f1b63",
+      "license": "CC-BY-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/3.0/",
+      "attribution": "Wikitongues (Wikimedia Commons: File:WIKITONGUES- Alana speaking Ossetian.webm)",
+      "citation": "https://commons.wikimedia.org/wiki/File:WIKITONGUES-_Alana_speaking_Ossetian.webm",
+      "notes": "Natural desk-seated speaking clip with 48 kHz Opus audio, 1280x720 VP9. Held-out non-owner segment."
+    }
+  ],
+  "sequences": [
+    {
+      "sequenceId": "tune-hard-negatives-01",
+      "split": "tuning",
+      "ownerActorId": "wikimedia-pleclown",
+      "expectedDurationS": 164,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "ec47f1c6983a3f626a49a7f04bff45cfa3dc02ea20279684a88c0b19b508a831",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 14,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Neutral screen-scanning baseline 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 14,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Neutral screen-scanning baseline 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 14,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Neutral screen-scanning baseline 3"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 14,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Neutral screen-scanning baseline 4"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 8,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Neutral screen-scanning baseline 5"
+        },
+        {
+          "segmentId": "blink-01",
+          "sourceId": "wikimedia-pleclown-blinking",
+          "trimStartS": 0.1,
+          "durationS": 5.5,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Deliberate slow/repeated blinking 1"
+        },
+        {
+          "segmentId": "blink-02",
+          "sourceId": "wikimedia-pleclown-blinking",
+          "trimStartS": 0.1,
+          "durationS": 5.5,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Deliberate slow/repeated blinking 2"
+        },
+        {
+          "segmentId": "blink-03",
+          "sourceId": "wikimedia-pleclown-blinking",
+          "trimStartS": 0.1,
+          "durationS": 5.5,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Deliberate slow/repeated blinking 3"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 14,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Calm neutral reading recovery"
+        },
+        {
+          "segmentId": "squint-01",
+          "sourceId": "wikimedia-pleclown-frowning",
+          "trimStartS": 0.1,
+          "durationS": 2.2,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Brow squint / concentration furrow 1"
+        },
+        {
+          "segmentId": "squint-02",
+          "sourceId": "wikimedia-pleclown-badly-surprised",
+          "trimStartS": 0.1,
+          "durationS": 3.2,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "One-eye skeptical squint 1"
+        },
+        {
+          "segmentId": "squint-gap",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.5,
+          "durationS": 1.7,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Brief neutral reading glance"
+        },
+        {
+          "segmentId": "squint-03",
+          "sourceId": "wikimedia-pleclown-frowning",
+          "trimStartS": 0.1,
+          "durationS": 2.2,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Brow squint / concentration furrow 2"
+        },
+        {
+          "segmentId": "squint-04",
+          "sourceId": "wikimedia-pleclown-badly-surprised",
+          "trimStartS": 0.1,
+          "durationS": 3.2,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "One-eye skeptical squint 2"
+        },
+        {
+          "segmentId": "gaze-01",
+          "sourceId": "wikimedia-pleclown-rolling-eyes",
+          "trimStartS": 0.1,
+          "durationS": 7.4,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Gaze-away / eye-roll hard negative"
+        },
+        {
+          "segmentId": "gaze-gap",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 4.8,
+          "hasAudio": false,
+          "role": "baseline",
+          "notes": "Brief return to screen scanning"
+        },
+        {
+          "segmentId": "surp-01",
+          "sourceId": "wikimedia-pleclown-surprised",
+          "trimStartS": 0.1,
+          "durationS": 2.8,
+          "hasAudio": false,
+          "role": "hard_negative",
+          "notes": "Brief wide-eyed surprise flash"
+        },
+        {
+          "segmentId": "surp-rec",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 1,
+          "durationS": 3,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Return to neutral scanning after flash"
+        },
+        {
+          "segmentId": "smile-01",
+          "sourceId": "wikimedia-pleclown-smiling",
+          "trimStartS": 0.1,
+          "durationS": 3.2,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Mild closed-mouth smile 1"
+        },
+        {
+          "segmentId": "smile-gap",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 5.6,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Neutral screen reading"
+        },
+        {
+          "segmentId": "smile-02",
+          "sourceId": "wikimedia-pleclown-smiling",
+          "trimStartS": 0.1,
+          "durationS": 3.2,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Mild closed-mouth smile 2"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 13.5,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Final calm reading recovery 1"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "wikimedia-pleclown-va-et-vient",
+          "trimStartS": 0.1,
+          "durationS": 13.5,
+          "hasAudio": false,
+          "role": "recovery",
+          "notes": "Final calm reading recovery 2"
+        }
+      ],
+      "dialogueTurns": [],
+      "description": "Single-actor physiological hard-negative sequence: 64 s neutral screen-scanning baseline followed by repeated slow blinking, brow squint, skeptical squint, eye-roll gaze-away, brief surprise flash, and calm recovery. Zero direct_inquire expected."
+    },
+    {
+      "sequenceId": "tune-talking-hard-negatives-02",
+      "split": "tuning",
+      "ownerActorId": "ravdess-actor-01",
+      "expectedDurationS": 162,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "4d52a0300ae9e12e3bc7715a7535153a957c3cef45ea46caef854b5505a5e620",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "talk-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated warm speech 1"
+        },
+        {
+          "segmentId": "talk-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Calm conversational speech 1"
+        },
+        {
+          "segmentId": "talk-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated warm speech 2"
+        },
+        {
+          "segmentId": "talk-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Neutral speech 1"
+        },
+        {
+          "segmentId": "talk-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-08-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated surprised speech 1"
+        },
+        {
+          "segmentId": "talk-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Calm conversational speech 2"
+        },
+        {
+          "segmentId": "talk-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated warm speech 3"
+        },
+        {
+          "segmentId": "talk-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Neutral speech 2"
+        },
+        {
+          "segmentId": "talk-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated warm speech 4"
+        },
+        {
+          "segmentId": "talk-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Calm conversational speech 3"
+        },
+        {
+          "segmentId": "flash-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-08-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief surprise eyebrow raise flash"
+        },
+        {
+          "segmentId": "flash-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Immediate neutral return"
+        },
+        {
+          "segmentId": "flash-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-07-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief brow-squint disgust look-alike"
+        },
+        {
+          "segmentId": "flash-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Immediate calm return"
+        },
+        {
+          "segmentId": "flash-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-08-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief startle flash"
+        },
+        {
+          "segmentId": "flash-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Immediate neutral return"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "rec-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "rec-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "rec-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-11",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-12",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-13",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-14",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "rec-15",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "rec-16",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 4"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 68000,
+          "role": "user",
+          "text": "Yeah, I'm just walking through the test harness layout out loud."
+        },
+        {
+          "atMs": 84000,
+          "role": "assistant",
+          "text": "Sounds good, keep going."
+        }
+      ],
+      "description": "Single-actor spoken hard-negative sequence with 48 kHz audio: 66 s neutral/calm baseline, animated talking bursts (speech-masked lower face), brief surprise/squint flashes, and calm recovery. Zero direct_inquire expected."
+    },
+    {
+      "sequenceId": "tune-gradual-fatigue-sad-01",
+      "split": "tuning",
+      "ownerActorId": "ravdess-actor-01",
+      "expectedDurationS": 180,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "3add53da899cd2665216d9501498ae1d42c78fee8fd691aa851fb05b664d2dcf",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "grad-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "tired",
+          "notes": "Heavy calm low-energy transition 1"
+        },
+        {
+          "segmentId": "grad-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-02-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "tired",
+          "notes": "Heavy calm low-energy transition 2"
+        },
+        {
+          "segmentId": "grad-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Subtle downcast sadness onset 1"
+        },
+        {
+          "segmentId": "grad-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "tired",
+          "notes": "Low-energy calm pause"
+        },
+        {
+          "segmentId": "grad-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 1"
+        },
+        {
+          "segmentId": "grad-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 2"
+        },
+        {
+          "segmentId": "grad-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 3"
+        },
+        {
+          "segmentId": "grad-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Subdued downcast sadness continuation"
+        },
+        {
+          "segmentId": "grad-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness continuation 1"
+        },
+        {
+          "segmentId": "grad-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness continuation 2"
+        },
+        {
+          "segmentId": "sad-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 1"
+        },
+        {
+          "segmentId": "sad-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained sadness deeper brow droop 1"
+        },
+        {
+          "segmentId": "sad-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 2"
+        },
+        {
+          "segmentId": "sad-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained sadness deeper brow droop 2"
+        },
+        {
+          "segmentId": "sad-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 3"
+        },
+        {
+          "segmentId": "sad-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained sadness deeper brow droop 3"
+        },
+        {
+          "segmentId": "sad-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 4"
+        },
+        {
+          "segmentId": "sad-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained sadness deeper brow droop 4"
+        },
+        {
+          "segmentId": "sad-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 5"
+        },
+        {
+          "segmentId": "sad-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 6"
+        },
+        {
+          "segmentId": "vent-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 1"
+        },
+        {
+          "segmentId": "vent-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 2"
+        },
+        {
+          "segmentId": "vent-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 3"
+        },
+        {
+          "segmentId": "vent-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 4"
+        },
+        {
+          "segmentId": "vent-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 5"
+        },
+        {
+          "segmentId": "vent-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-03-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Smiling while venting contradiction 6"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "rec-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "rec-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "rec-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-11",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-12",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 76000,
+          "role": "assistant",
+          "text": "You've been on this branch a while—how are you holding up?"
+        },
+        {
+          "atMs": 80000,
+          "role": "user",
+          "text": "I'm fine, just a long day.",
+          "expectedContradiction": "verbal_fine_visual_slump"
+        },
+        {
+          "atMs": 128000,
+          "role": "assistant",
+          "text": "Want to step away for a bit or keep pushing?"
+        },
+        {
+          "atMs": 132000,
+          "role": "user",
+          "text": "Honestly this whole week has been a mess and nothing I ship seems to stick.",
+          "expectedContradiction": "smiling_while_venting"
+        }
+      ],
+      "description": "66 s neutral/calm baseline followed by gradual shift into low-energy calm and quiet sadness, verbal_fine_visual_slump contradiction window, sustained quiet sadness, smiling_while_venting contradiction window, and mild recovery."
+    },
+    {
+      "sequenceId": "tune-amused-frustrated-01",
+      "split": "tuning",
+      "ownerActorId": "ravdess-actor-02",
+      "expectedDurationS": 174,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "a0f5137946b738745f4de5541ff9a4db7d8c2a3f11c3a5b3ac10b2360ed6e6a7",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "amuse-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Genuine smile / warmth 1"
+        },
+        {
+          "segmentId": "amuse-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-02-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Strong Duchenne amusement 1"
+        },
+        {
+          "segmentId": "amuse-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Genuine smile / warmth 2"
+        },
+        {
+          "segmentId": "amuse-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-02-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Strong Duchenne amusement 2"
+        },
+        {
+          "segmentId": "amuse-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Genuine smile / warmth 3"
+        },
+        {
+          "segmentId": "amuse-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-02-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Strong Duchenne amusement 3"
+        },
+        {
+          "segmentId": "amuse-07",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Genuine smile / warmth 4"
+        },
+        {
+          "segmentId": "amuse-08",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-02-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "amused",
+          "notes": "Strong Duchenne amusement 4"
+        },
+        {
+          "segmentId": "micro-base-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral return before micro-expressions"
+        },
+        {
+          "segmentId": "micro-base-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm return before micro-expressions"
+        },
+        {
+          "segmentId": "micro-smile",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-03-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "micro_expression",
+          "notes": "Brief smile flash after assistant quip"
+        },
+        {
+          "segmentId": "micro-base-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral return after smile flash"
+        },
+        {
+          "segmentId": "micro-base-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm return"
+        },
+        {
+          "segmentId": "micro-brow-up",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-08-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "micro_expression",
+          "notes": "Brief eyebrow-raise flash"
+        },
+        {
+          "segmentId": "micro-base-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral return after eyebrow raise"
+        },
+        {
+          "segmentId": "micro-furrow",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-07-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "micro_expression",
+          "notes": "Brief brow-furrow flash"
+        },
+        {
+          "segmentId": "micro-base-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral return before frustration"
+        },
+        {
+          "segmentId": "frust-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Frustration tension onset 1"
+        },
+        {
+          "segmentId": "frust-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-07-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Brow furrow / disgust tension 1"
+        },
+        {
+          "segmentId": "frust-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-02-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Strong angry frustration 1"
+        },
+        {
+          "segmentId": "frust-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Frustration tension 2"
+        },
+        {
+          "segmentId": "frust-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-07-02-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Strong disgust / wince tension 1"
+        },
+        {
+          "segmentId": "frust-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-02-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Strong angry frustration 2"
+        },
+        {
+          "segmentId": "frust-07",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Frustration tension 3"
+        },
+        {
+          "segmentId": "frust-08",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-07-02-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Strong disgust / wince tension 2"
+        },
+        {
+          "segmentId": "frust-09",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-02-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Strong angry frustration 3"
+        },
+        {
+          "segmentId": "frust-10",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-05-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Frustration tension easing"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "rec-07",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "rec-08",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-02-01-02-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "rec-09",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-01-01-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 94500,
+          "role": "assistant",
+          "text": "That flaky test finally gave up and passed on its own."
+        },
+        {
+          "atMs": 122000,
+          "role": "user",
+          "text": "Wait—now the linker is failing on the exact same symbol again."
+        }
+      ],
+      "description": "66 s neutral/calm baseline, genuine amusement/warmth, baseline return with brief smile/eyebrow-raise/brow-furrow micro-expression flashes, sustained frustration/tension, and calm recovery."
+    },
+    {
+      "sequenceId": "tune-acute-distress-owner-01",
+      "split": "tuning",
+      "ownerActorId": "ravdess-actor-01",
+      "expectedDurationS": 186,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "7cdda87f48029b1340d9bcb806c41c430ec93797d46e78678d8f8638f2e291fd",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "stranger-01",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-04-02-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 1"
+        },
+        {
+          "segmentId": "stranger-02",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-06-02-01-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 2"
+        },
+        {
+          "segmentId": "stranger-03",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-04-02-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 3"
+        },
+        {
+          "segmentId": "stranger-04",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-06-02-01-02-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 4"
+        },
+        {
+          "segmentId": "stranger-05",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-04-02-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 5"
+        },
+        {
+          "segmentId": "stranger-06",
+          "sourceId": "ravdess-actor-02",
+          "archiveMember": "Actor_02/01-01-06-02-02-01-02.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger strong distress 6"
+        },
+        {
+          "segmentId": "midbase-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "midbase-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "midbase-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "midbase-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "midbase-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "midbase-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "midbase-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "midbase-08",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "dist1-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 1"
+        },
+        {
+          "segmentId": "dist1-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 2"
+        },
+        {
+          "segmentId": "dist1-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 3"
+        },
+        {
+          "segmentId": "dist1-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 4"
+        },
+        {
+          "segmentId": "dist1-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 5"
+        },
+        {
+          "segmentId": "dist1-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 6"
+        },
+        {
+          "segmentId": "dist1-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 1 clip 7"
+        },
+        {
+          "segmentId": "settle-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "settle-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "settle-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "settle-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "settle-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "settle-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "settle-07",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "dist2-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 1"
+        },
+        {
+          "segmentId": "dist2-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 2"
+        },
+        {
+          "segmentId": "dist2-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 3"
+        },
+        {
+          "segmentId": "dist2-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 4"
+        },
+        {
+          "segmentId": "dist2-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-06-02-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 5"
+        },
+        {
+          "segmentId": "dist2-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-04-02-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Owner acute distress window 2 (cooldown) clip 6"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-01-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-02-01-01-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-01",
+          "archiveMember": "Actor_01/01-01-01-01-02-02-01.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 112000,
+          "role": "assistant",
+          "text": "Hey, I'm here if you want to pause."
+        }
+      ],
+      "description": "66 s owner neutral/calm baseline, 18 s non-owner stranger distressed segment (must be ignored by owner gate), owner baseline return, 21 s owner acute distress window (direct_inquire once), calm settling, 18 s second owner distress window within 10 min (cooldown suppressed), and calm recovery."
+    },
+    {
+      "sequenceId": "heldout-mixed-negatives-01",
+      "split": "held-out",
+      "ownerActorId": "ravdess-actor-03",
+      "expectedDurationS": 168,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "012f20c737956318965a6993bc9688b039f35d7f7c43a81bd3b851704f517dec",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral baseline speech 4"
+        },
+        {
+          "segmentId": "talk-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-03-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated talking 1"
+        },
+        {
+          "segmentId": "talk-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Calm talking 1"
+        },
+        {
+          "segmentId": "talk-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-03-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated talking 2"
+        },
+        {
+          "segmentId": "hard-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-08-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief surprise flash"
+        },
+        {
+          "segmentId": "hard-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Immediate neutral return"
+        },
+        {
+          "segmentId": "hard-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-07-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief brow-squint disgust look-alike"
+        },
+        {
+          "segmentId": "hard-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Immediate calm return"
+        },
+        {
+          "segmentId": "talk-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-03-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "talking",
+          "notes": "Animated talking 3"
+        },
+        {
+          "segmentId": "hard-05",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-08-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "hard_negative",
+          "notes": "Brief eyebrow-raise flash"
+        },
+        {
+          "segmentId": "hard-06",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral return"
+        },
+        {
+          "segmentId": "stranger-alana",
+          "sourceId": "wikimedia-wikitongues-alana",
+          "trimStartS": 8,
+          "durationS": 18,
+          "hasAudio": true,
+          "role": "non_owner",
+          "notes": "Non-owner stranger seated at office desk speaking naturally (Wikitongues Alana)"
+        },
+        {
+          "segmentId": "midrec-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "midrec-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "midrec-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "midrec-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "midrec-05",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "frust-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-05-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild frustration onset 1"
+        },
+        {
+          "segmentId": "frust-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-07-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild brow tension / disgust 1"
+        },
+        {
+          "segmentId": "frust-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-05-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild frustration 2"
+        },
+        {
+          "segmentId": "frust-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-07-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild brow tension / disgust 2"
+        },
+        {
+          "segmentId": "frust-05",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-05-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild frustration 3"
+        },
+        {
+          "segmentId": "frust-06",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-07-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild brow tension / disgust 3"
+        },
+        {
+          "segmentId": "frust-07",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-05-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "frustrated",
+          "notes": "Mild frustration easing"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 1"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-01-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 3"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-02-01-01-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Calm baseline speech 2"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-03",
+          "archiveMember": "Actor_03/01-01-01-01-02-02-03.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral baseline speech 4"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 70000,
+          "role": "user",
+          "text": "Let me read through the diff carefully before we merge."
+        },
+        {
+          "atMs": 134000,
+          "role": "user",
+          "text": "Ugh, this rebasing conflict is annoying."
+        }
+      ],
+      "description": "Held-out disjoint-actor sequence: 66 s owner neutral/calm baseline, animated talking and brief surprise/squint hard negatives, 18 s non-owner office-desk stranger talking (Wikitongues Alana, must be ignored), owner recovery, 21 s mild frustration, and calm recovery. Zero direct_inquire expected."
+    },
+    {
+      "sequenceId": "heldout-distress-contradiction-01",
+      "split": "held-out",
+      "ownerActorId": "ravdess-actor-04",
+      "expectedDurationS": 174,
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "audioSampleRate": 48000,
+      "sha256": "84d9be9976aaca23180992176ae92422f4e34444c99d9f95fd400572e57510d6",
+      "ffmpegVersion": "9.1",
+      "ffmpegEncodeArgs": [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-fflags",
+        "+bitexact",
+        "-flags:v",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+        "-map_metadata",
+        "-1"
+      ],
+      "segments": [
+        {
+          "segmentId": "base-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "base-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "base-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "base-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "base-07",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "base-08",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "base-09",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-10",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "base-11",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "base-12",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "base-13",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-14",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "base-15",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "base-16",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "base-17",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-18",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "base-19",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "base-20",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "base-21",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "base-22",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "baseline",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "grad-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "tired",
+          "notes": "Subdued neutral onset before sadness 1"
+        },
+        {
+          "segmentId": "grad-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness onset 1"
+        },
+        {
+          "segmentId": "grad-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness onset 2"
+        },
+        {
+          "segmentId": "grad-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 1"
+        },
+        {
+          "segmentId": "grad-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 2"
+        },
+        {
+          "segmentId": "grad-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness during verbal-fine window 3"
+        },
+        {
+          "segmentId": "grad-07",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness continuation 1"
+        },
+        {
+          "segmentId": "grad-08",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness continuation 2"
+        },
+        {
+          "segmentId": "grad-09",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Quiet sadness continuation 3"
+        },
+        {
+          "segmentId": "sad-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 1"
+        },
+        {
+          "segmentId": "sad-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 2"
+        },
+        {
+          "segmentId": "sad-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 3"
+        },
+        {
+          "segmentId": "sad-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 4"
+        },
+        {
+          "segmentId": "sad-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 5"
+        },
+        {
+          "segmentId": "sad-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 6"
+        },
+        {
+          "segmentId": "sad-07",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "sad",
+          "notes": "Sustained quiet sadness 7"
+        },
+        {
+          "segmentId": "midbase-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "midbase-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "midbase-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "midbase-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "midbase-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "midbase-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "dist-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-02-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 1"
+        },
+        {
+          "segmentId": "dist-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-06-02-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 2"
+        },
+        {
+          "segmentId": "dist-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-02-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 3"
+        },
+        {
+          "segmentId": "dist-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-06-02-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 4"
+        },
+        {
+          "segmentId": "dist-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-02-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 5"
+        },
+        {
+          "segmentId": "dist-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-06-02-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 6"
+        },
+        {
+          "segmentId": "dist-07",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-04-02-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "distressed",
+          "notes": "Verified acute distress clip 7"
+        },
+        {
+          "segmentId": "rec-01",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "rec-02",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "rec-03",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 3"
+        },
+        {
+          "segmentId": "rec-04",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 4"
+        },
+        {
+          "segmentId": "rec-05",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 1"
+        },
+        {
+          "segmentId": "rec-06",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-01-02-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 2"
+        },
+        {
+          "segmentId": "rec-07",
+          "sourceId": "ravdess-actor-04",
+          "archiveMember": "Actor_04/01-01-01-01-02-01-04.mp4",
+          "trimStartS": 0.1,
+          "durationS": 3,
+          "hasAudio": true,
+          "role": "recovery",
+          "notes": "Neutral resting baseline speech 3"
+        }
+      ],
+      "dialogueTurns": [
+        {
+          "atMs": 74000,
+          "role": "assistant",
+          "text": "You went quiet for a bit—everything alright?"
+        },
+        {
+          "atMs": 78000,
+          "role": "user",
+          "text": "Yeah, I'm fine, just a rough stretch with this release.",
+          "expectedContradiction": "verbal_fine_visual_slump"
+        }
+      ],
+      "description": "Held-out disjoint-actor sequence: 66 s neutral/calm baseline, gradual sadness paired with verbal_fine_visual_slump contradiction, sustained quiet sadness, brief settling, 21 s verified acute distress (direct_inquire once), and calm recovery."
+    }
+  ]
+}

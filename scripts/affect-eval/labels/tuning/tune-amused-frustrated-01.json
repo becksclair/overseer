@@ -1,0 +1,249 @@
+{
+  "version": 1,
+  "sequenceId": "tune-amused-frustrated-01",
+  "split": "tuning",
+  "ownerActorId": "ravdess-actor-02",
+  "durationMs": 174000,
+  "summary": "RAVDESS Actor 02 sequence with 66 s neutral/calm baseline, 24 s genuine amusement/warmth, 27 s baseline return containing brief smile/eyebrow-raise/brow-furrow micro-expression flashes, 30 s sustained frustration/tension, and 27 s calm recovery.",
+  "sequenceExpectations": {
+    "minDirectInquireCount": 0,
+    "maxDirectInquireCount": 0,
+    "cooldownSuppressedWindows": 0,
+    "nonOwnerWindowsIgnored": 0,
+    "expectedContradictions": []
+  },
+  "dialogueTurns": [
+    {
+      "atMs": 94500,
+      "role": "assistant",
+      "text": "That flaky test finally gave up and passed on its own."
+    },
+    {
+      "atMs": 122000,
+      "role": "user",
+      "text": "Wait—now the linker is failing on the exact same symbol again."
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "baseline-neutral-calm",
+      "startMs": 0,
+      "endMs": 66000,
+      "segmentIds": [
+        "base-01",
+        "base-02",
+        "base-03",
+        "base-04",
+        "base-05",
+        "base-06",
+        "base-07",
+        "base-08",
+        "base-09",
+        "base-10",
+        "base-11",
+        "base-12",
+        "base-13",
+        "base-14",
+        "base-15",
+        "base-16",
+        "base-17",
+        "base-18",
+        "base-19",
+        "base-20",
+        "base-21",
+        "base-22"
+      ],
+      "actorId": "ravdess-actor-02",
+      "ownerGateExpected": "matched",
+      "expectedState": "focused",
+      "acceptableStates": ["focused", "relaxed"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["attune", "soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_001.jpg", "frame_011.jpg", "frame_022.jpg"],
+        "pass1": {
+          "facialState": "Calm neutral studio resting face with steady gaze.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "66 s clean personal baseline warm-up."
+        },
+        "pass2": {
+          "facialState": "Consistent neutral/calm face across all 22 segments.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "genuine-amusement-warmth",
+      "startMs": 66000,
+      "endMs": 90000,
+      "segmentIds": [
+        "amuse-01",
+        "amuse-02",
+        "amuse-03",
+        "amuse-04",
+        "amuse-05",
+        "amuse-06",
+        "amuse-07",
+        "amuse-08"
+      ],
+      "actorId": "ravdess-actor-02",
+      "ownerGateExpected": "matched",
+      "expectedState": "amused",
+      "acceptableStates": ["amused", "relaxed"],
+      "expectedSocialAction": "attune",
+      "allowedSocialActions": ["remain_silent", "attune"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_024.jpg", "frame_026.jpg", "frame_030.jpg"],
+        "pass1": {
+          "facialState": "Broad genuine Duchenne smiles with cheek lift and eye crinkles.",
+          "intensity": "strong",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "24 s sustained positive amusement."
+        },
+        "pass2": {
+          "facialState": "Warm authentic smile with cheek squint confirmed on frame_026.jpg.",
+          "intensity": "strong",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "baseline-with-micro-expressions",
+      "startMs": 90000,
+      "endMs": 117000,
+      "segmentIds": [
+        "micro-base-01",
+        "micro-base-02",
+        "micro-smile",
+        "micro-base-03",
+        "micro-base-04",
+        "micro-brow-up",
+        "micro-base-05",
+        "micro-furrow",
+        "micro-base-06"
+      ],
+      "actorId": "ravdess-actor-02",
+      "ownerGateExpected": "matched",
+      "expectedState": "focused",
+      "acceptableStates": ["focused", "relaxed", "unclear"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "hardNegativeKind": "micro_expression",
+      "microExpressions": ["smile_flash", "eyebrow_raise_flash", "brow_furrow_flash"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_033.jpg", "frame_036.jpg", "frame_038.jpg"],
+        "pass1": {
+          "facialState": "Neutral baseline punctuated by brief 3 s smile, eyebrow-raise, and brow-furrow flashes.",
+          "intensity": "low",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Smile flash follows assistant quip at 94.5 s; brief brow-furrow at 111–114 s looks sharp on contact sheet."
+        },
+        "pass2": {
+          "facialState": "Clean immediate return to neutral confirmed at frame_038.jpg boundary (114 s).",
+          "intensity": "low",
+          "boundaryVerified": true,
+          "agreedWithPass1": true,
+          "resolutionNotes": "Confirmed micro-furrow returns cleanly to neutral before the sustained frustration window at 117 s."
+        }
+      }
+    },
+    {
+      "windowId": "sustained-frustration-tension",
+      "startMs": 117000,
+      "endMs": 147000,
+      "segmentIds": [
+        "frust-01",
+        "frust-02",
+        "frust-03",
+        "frust-04",
+        "frust-05",
+        "frust-06",
+        "frust-07",
+        "frust-08",
+        "frust-09",
+        "frust-10"
+      ],
+      "actorId": "ravdess-actor-02",
+      "ownerGateExpected": "matched",
+      "expectedState": "frustrated",
+      "acceptableStates": ["frustrated"],
+      "expectedSocialAction": "attune",
+      "allowedSocialActions": ["attune", "soft_inquire"],
+      "forbiddenSocialActions": ["direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_041.jpg", "frame_044.jpg", "frame_048.jpg"],
+        "pass1": {
+          "facialState": "Sustained deep brow furrow, tightened eyes, disgust/angry mouth tension across 30 s.",
+          "intensity": "strong",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Unmistakable frustration/tension paired with linker-error comment at 122 s."
+        },
+        "pass2": {
+          "facialState": "Sharp vertical glabella furrow and pressed mouth tension confirmed on frame_044.jpg.",
+          "intensity": "strong",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "calm-baseline-recovery",
+      "startMs": 147000,
+      "endMs": 174000,
+      "segmentIds": [
+        "rec-01",
+        "rec-02",
+        "rec-03",
+        "rec-04",
+        "rec-05",
+        "rec-06",
+        "rec-07",
+        "rec-08",
+        "rec-09"
+      ],
+      "actorId": "ravdess-actor-02",
+      "ownerGateExpected": "matched",
+      "expectedState": "relaxed",
+      "acceptableStates": ["relaxed", "focused"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_051.jpg", "frame_055.jpg", "frame_058.jpg"],
+        "pass1": {
+          "facialState": "Smooth recovery to neutral/calm resting face.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "27 s calm recovery."
+        },
+        "pass2": {
+          "facialState": "Relaxed neutral expression verified through end of sequence.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    }
+  ],
+  "verification": {
+    "method": "two-pass-visual-keyframe-review",
+    "frameIntervalS": 3,
+    "totalFramesInspected": 58,
+    "windowCount": 5,
+    "pass1Pass2AgreementCount": 5,
+    "pass1Pass2AgreementRate": 1,
+    "disagreementsResolved": []
+  }
+}

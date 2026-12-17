@@ -1,0 +1,243 @@
+/**
+ * Renderer coordinator connecting the local 15 fps Layer 1+2 affect pipeline and Layer 3 temporal
+ * engine to the daemon's opt-in `/camera/affect` route.
+ *
+ * Strictly in-memory: never logs frames, blendshapes, embeddings, or affect cues.
+ * Off unless the daemon reports `affectAvailable === true` (`OVERSEER_CAMERA_AFFECT=1`).
+ */
+import {
+  createTemporalAffectEngine,
+  type AcousticSample,
+  type AffectTriggerSnapshot,
+  type OwnerEmbedding,
+  type VisualSample,
+} from "@overseer/camera-affect";
+import {
+  createOwnerFaceGate,
+  loadOnnxFaceEmbedder,
+  type FaceEmbedder,
+  type OnnxFaceEmbedder,
+} from "./camera-affect-owner-gate.ts";
+import { createLocalAffectPipeline, type LocalAffectPipeline } from "./camera-affect-pipeline.ts";
+import {
+  createVisualAffectExtractor,
+  loadMediaPipeFaceLandmarker,
+  type FaceLandmarkerBackend,
+  type VisualAffectExtractor,
+} from "./camera-affect-visual.ts";
+
+/**
+ * Scripted-run affect sample source (honored ONLY when `synthetic === true`, i.e., under
+ * `--synthetic-mic`, matching `window.overseerSyntheticCamera`).
+ */
+export interface SyntheticAffectSource {
+  start(handlers: {
+    onVisual: (sample: VisualSample) => void;
+    onAcoustic: (sample: AcousticSample) => void;
+  }): () => void;
+}
+
+type SyntheticAffectWindow = Window & {
+  overseerSyntheticAffect?: () => SyntheticAffectSource;
+};
+
+export interface AffectModelAssets {
+  landmarkerBytes?: Uint8Array;
+  landmarkerUrl?: string;
+  embedderBytes?: Uint8Array;
+  embedderUrl?: string;
+}
+
+export interface CameraAffectRuntimePorts {
+  checkAvailable(): Promise<boolean>;
+  loadOwnerProfile(): Promise<OwnerEmbedding | null>;
+  loadModels?(): Promise<AffectModelAssets>;
+  sendTrigger(cameraId: string, snapshot: AffectTriggerSnapshot): Promise<{ accepted: boolean }>;
+  createBackend?: (models: AffectModelAssets) => Promise<FaceLandmarkerBackend | null>;
+  createEmbedder?: (
+    models: AffectModelAssets,
+  ) => (FaceEmbedder & { close?(): Promise<void> | void }) | null;
+  syntheticSource?: () => SyntheticAffectSource | undefined;
+}
+
+export interface CameraAffectRuntime {
+  start(input: {
+    cameraId: string;
+    video: HTMLVideoElement;
+    audioStream?: MediaStream | null;
+    synthetic?: boolean;
+  }): void;
+  stop(): void;
+  active(): boolean;
+}
+
+async function defaultCreateBackend(
+  models: AffectModelAssets,
+): Promise<FaceLandmarkerBackend | null> {
+  if (!models.landmarkerBytes && !models.landmarkerUrl) return null;
+  try {
+    return await loadMediaPipeFaceLandmarker({
+      ...(models.landmarkerBytes
+        ? { modelAssetBuffer: models.landmarkerBytes }
+        : { modelAssetPath: models.landmarkerUrl }),
+      numFaces: 3,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function defaultCreateEmbedder(models: AffectModelAssets): OnnxFaceEmbedder | null {
+  if (models.embedderBytes) return loadOnnxFaceEmbedder({ modelBytes: models.embedderBytes });
+  if (models.embedderUrl) return loadOnnxFaceEmbedder({ modelUrl: models.embedderUrl });
+  return null;
+}
+
+export function createCameraAffectRuntime(ports: CameraAffectRuntimePorts): CameraAffectRuntime {
+  let runToken = 0;
+  let running = false;
+  let pipeline: LocalAffectPipeline | undefined;
+  let activeExtractor: VisualAffectExtractor | undefined;
+  let activeEmbedder: (FaceEmbedder & { close?(): Promise<void> | void }) | undefined;
+  let stopSynthetic: (() => void) | undefined;
+  let sending = false;
+
+  const stop = () => {
+    runToken += 1;
+    running = false;
+    sending = false;
+    stopSynthetic?.();
+    stopSynthetic = undefined;
+    pipeline?.stop();
+    pipeline = undefined;
+    activeExtractor?.close();
+    activeExtractor = undefined;
+    void Promise.resolve(activeEmbedder?.close?.()).catch(() => {});
+    activeEmbedder = undefined;
+  };
+
+  return {
+    start({ cameraId, video, audioStream, synthetic }) {
+      stop();
+      const token = ++runToken;
+      running = true;
+
+      void (async () => {
+        let available = false;
+        try {
+          available = await ports.checkAvailable();
+        } catch {
+          available = false;
+        }
+        if (!available || token !== runToken) {
+          if (token === runToken) running = false;
+          return;
+        }
+
+        const engine = createTemporalAffectEngine();
+        const forward = (snapshot: AffectTriggerSnapshot | undefined) => {
+          if (!snapshot || token !== runToken || sending) return;
+          sending = true;
+          void ports
+            .sendTrigger(cameraId, snapshot)
+            .catch(() => {})
+            .finally(() => {
+              if (token === runToken) sending = false;
+            });
+        };
+
+        if (synthetic) {
+          const source = ports.syntheticSource?.();
+          if (source) {
+            stopSynthetic = source.start({
+              onVisual: (sample) => forward(engine.pushVisual(sample)),
+              onAcoustic: (sample) => engine.pushAcoustic(sample),
+            });
+            return;
+          }
+        }
+
+        let models: AffectModelAssets = {};
+        try {
+          models = (await ports.loadModels?.()) ?? {};
+        } catch {
+          models = {};
+        }
+        if (token !== runToken) return;
+
+        const backend = await (ports.createBackend ?? defaultCreateBackend)(models);
+        if (!backend || token !== runToken) {
+          backend?.close?.();
+          if (token === runToken) running = false;
+          return;
+        }
+
+        let ownerEmbedding: OwnerEmbedding | null = null;
+        try {
+          ownerEmbedding = await ports.loadOwnerProfile();
+        } catch {
+          ownerEmbedding = null;
+        }
+        if (token !== runToken) {
+          backend.close?.();
+          return;
+        }
+
+        let embedder: (FaceEmbedder & { close?(): Promise<void> | void }) | null = null;
+        if (ownerEmbedding) {
+          embedder = (ports.createEmbedder ?? defaultCreateEmbedder)(models);
+          // Fail closed when an owner profile is enrolled but no local embedder model is available.
+          if (!embedder) {
+            backend.close?.();
+            if (token === runToken) running = false;
+            return;
+          }
+        }
+
+        const ownerGate =
+          ownerEmbedding && embedder
+            ? createOwnerFaceGate({
+                enabled: true,
+                embedding: ownerEmbedding,
+                embedder,
+              })
+            : createOwnerFaceGate({ enabled: false });
+
+        const extractor = createVisualAffectExtractor({ backend });
+        activeExtractor = extractor;
+        activeEmbedder = embedder ?? undefined;
+
+        const localPipeline = createLocalAffectPipeline({
+          extractor,
+          ownerGate,
+          video,
+          audioStream: audioStream ?? null,
+          onVisualSample: (sample) => forward(engine.pushVisual(sample)),
+          onAcousticSample: (sample) => engine.pushAcoustic(sample),
+        });
+        pipeline = localPipeline;
+        try {
+          localPipeline.start();
+        } catch {
+          stop();
+        }
+      })();
+    },
+
+    stop,
+    active: () => running,
+  };
+}
+
+export function createBrowserCameraAffectRuntime(): CameraAffectRuntime {
+  return createCameraAffectRuntime({
+    checkAvailable: () => window.overseer.camera.affectAvailable(),
+    loadOwnerProfile: () => window.overseer.camera.ownerProfile(),
+    loadModels: () => window.overseer.camera.affectModels(),
+    sendTrigger: (cameraId, snapshot) => window.overseer.camera.affect({ cameraId, snapshot }),
+    syntheticSource: () => {
+      const supply = (window as SyntheticAffectWindow).overseerSyntheticAffect;
+      return typeof supply === "function" ? supply() : undefined;
+    },
+  });
+}

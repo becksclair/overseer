@@ -32,7 +32,7 @@ import {
   readMacSelectedText,
 } from "./mac-snapshot.ts";
 import os from "node:os";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
@@ -62,6 +62,12 @@ import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./own
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { resolveCameraAccess } from "./camera-access.ts";
+import {
+  deleteOwnerEmbedding,
+  loadOwnerEmbedding,
+  saveOwnerEmbedding,
+  validateOwnerEmbedding,
+} from "./camera-affect-owner-gate.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import {
@@ -136,6 +142,21 @@ type ControlHttpInit = Omit<RequestInit, "body"> & {
 
 /** A camera request that has not been answered by now is a lost frame, well inside the 5 s limit. */
 const CAMERA_REQUEST_TIMEOUT_MS = 3_000;
+
+async function readFirstModelBytes(
+  candidates: ReadonlyArray<string | undefined>,
+): Promise<Uint8Array | undefined> {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const bytes = await readFile(candidate);
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } catch {
+      // Try next local model path.
+    }
+  }
+  return undefined;
+}
 
 const packagedMac = process.platform === "darwin" && app.isPackaged;
 const primaryInstance = !packagedMac || app.requestSingleInstanceLock();
@@ -915,12 +936,15 @@ function createWindow() {
           }
         : undefined;
     },
-    post: async ({ endpoint, headers, body, signal }) => {
+    post: async ({ endpoint, headers, body, signal, timeoutMs }) => {
       const sent = await controlHttpRequest(endpoint, {
         method: "POST",
         headers,
         body,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS)]),
+        signal: AbortSignal.any([
+          signal,
+          AbortSignal.timeout(timeoutMs ?? CAMERA_REQUEST_TIMEOUT_MS),
+        ]),
       });
       return sent.available ? { ok: true } : { ok: false, status: sent.status };
     },
@@ -940,6 +964,7 @@ function createWindow() {
   });
   cameraByWindow.set(ownerWebContentsId, cameraHost);
   const notFromDesktopCamera = "Camera requests must come from the desktop window";
+  const ownerEmbeddingPath = path.join(app.getPath("userData"), "camera-owner-embedding.json");
   window.webContents.ipc.handle("camera-available", async (event) => {
     if (!fromDesktopPage(event)) return false;
     const offered = await controlHttpRequest("/v1/camera", {
@@ -947,6 +972,16 @@ function createWindow() {
     });
     return (
       offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
+    );
+  });
+  window.webContents.ipc.handle("camera-affect-available", async (event) => {
+    if (!fromDesktopPage(event)) return false;
+    const offered = await controlHttpRequest("/v1/camera", {
+      signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
+    });
+    return (
+      offered.available &&
+      (offered.body as { affectAvailable?: unknown } | undefined)?.affectAvailable === true
     );
   });
   window.webContents.ipc.handle("camera-access", (event) =>
@@ -965,6 +1000,61 @@ function createWindow() {
   window.webContents.ipc.handle("camera-frame", (event, frame) =>
     fromDesktopPage(event) ? cameraHost.frame(frame) : "ended",
   );
+  window.webContents.ipc.handle("camera-affect", (event, input) =>
+    fromDesktopPage(event) ? cameraHost.affect(input) : { accepted: false },
+  );
+  window.webContents.ipc.handle("camera-affect-models", async (event) => {
+    if (!fromDesktopPage(event)) return {};
+    const userDataModels = path.join(app.getPath("userData"), "models");
+    const homeModels = path.join(os.homedir(), ".overseer", "models");
+    const evalModels = path.join(os.homedir(), ".local", "share", "overseer-affect-eval", "models");
+    const [landmarkerBytes, embedderBytes] = await Promise.all([
+      readFirstModelBytes([
+        process.env.OVERSEER_AFFECT_FACE_LANDMARKER_PATH,
+        path.join(userDataModels, "face_landmarker.task"),
+        path.join(homeModels, "face_landmarker.task"),
+        path.join(evalModels, "face_landmarker.task"),
+      ]),
+      readFirstModelBytes([
+        process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+        path.join(userDataModels, "face_recognition_sface_2021dec.onnx"),
+        path.join(homeModels, "face_recognition_sface_2021dec.onnx"),
+        path.join(evalModels, "face_recognition_sface_2021dec.onnx"),
+      ]),
+    ]);
+    return {
+      ...(landmarkerBytes ? { landmarkerBytes } : {}),
+      ...(embedderBytes ? { embedderBytes } : {}),
+    };
+  });
+  window.webContents.ipc.handle("camera-owner-profile-get", async (event) => {
+    if (!fromDesktopPage(event)) return null;
+    try {
+      return await loadOwnerEmbedding(ownerEmbeddingPath);
+    } catch {
+      return null;
+    }
+  });
+  window.webContents.ipc.handle("camera-owner-profile-save", async (event, input) => {
+    if (!fromDesktopPage(event)) return { ok: false };
+    const validated = validateOwnerEmbedding(input);
+    if (!validated) return { ok: false };
+    try {
+      await saveOwnerEmbedding(ownerEmbeddingPath, validated);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+  window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
+    if (!fromDesktopPage(event)) return { ok: false };
+    try {
+      await deleteOwnerEmbedding(ownerEmbeddingPath);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
   window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
     if (fromDesktopPage(event)) await cameraHost.end(cameraId);
   });

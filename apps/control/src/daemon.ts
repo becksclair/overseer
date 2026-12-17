@@ -37,6 +37,7 @@ import type { QuietPrepBrain, QuietPrepFallback } from "./quiet-prep.ts";
 import { QuietPrepFailovers } from "./quiet-prep-failover.ts";
 import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
+import { CameraAffectSessions, createOpenAiAffectJudgeFactory } from "./camera-affect-sessions.ts";
 import { CameraSessions, createCameraWatcher } from "./camera-sessions.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
@@ -468,6 +469,7 @@ async function startDaemon(
   // on the same key, and stay in memory here.
   const cameraKeyFile =
     process.env.OVERSEER_CAMERA === "1" ? fireworksKeyFromEnvironment(process.env) : undefined;
+  let cameraAffect: CameraAffectSessions | undefined;
   const camera = cameraKeyFile
     ? new CameraSessions({
         createWatcher: createCameraWatcher(
@@ -477,9 +479,35 @@ async function startDaemon(
           ),
         ),
         note: (sessionId, text) => openAiRealtime.noteCamera(sessionId, text),
+        onEnded: (sessionId) => cameraAffect?.closeSession(sessionId),
         log: (message) => console.log(message),
       })
     : undefined;
+  if (camera && process.env.OVERSEER_CAMERA_AFFECT === "1") {
+    cameraAffect = new CameraAffectSessions({
+      createJudge: createOpenAiAffectJudgeFactory(openAiApiKey),
+      recentFrames: (sessionId) => camera.recentFrames(sessionId, 2),
+      recentDialogue: (sessionId) => openAiRealtime.recentDialogue(sessionId, 6),
+      isStandby: (sessionId) => openAiRealtime.isCallInStandby(sessionId),
+      noteAffect: (sessionId, affectNote) => openAiRealtime.noteCameraAffect(sessionId, affectNote),
+      onDiagnostic: (sessionId, event) =>
+        note("camera.affect", {
+          session: sessionId,
+          kind: event.kind,
+          reason: event.reason,
+          mode: event.mode,
+          tier: event.tier,
+          effectiveTier: event.effectiveTier,
+          suppressedReason: event.suppressedReason,
+          ownerGateStatus: event.ownerGateStatus,
+          latencyMs: event.latencyMs,
+          costUsd: event.costUsd,
+        }),
+    });
+    console.log(
+      "Opt-in camera affect awareness is enabled (OVERSEER_CAMERA_AFFECT=1). Triggered snapshots use the metered OpenAI Decisions API",
+    );
+  }
   if (camera)
     console.log(
       "The desktop app can switch on a camera. While it is on, frames go to Fireworks to be described",
@@ -637,6 +665,7 @@ async function startDaemon(
     openAiRealtime,
     visionLane,
     camera,
+    cameraAffect,
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),

@@ -39,6 +39,7 @@
         "@cfworker/json-schema": "4.1.8",
         "@modelcontextprotocol/sdk": "1.32.2",
         "@overseer/brain-operator": "workspace:*",
+        "@overseer/camera-affect": "workspace:*",
         "@overseer/camera-vision": "workspace:*",
         "@overseer/operator-contract": "workspace:*",
         "@overseer/personas": "workspace:*",
@@ -59,6 +60,7 @@
       "name": "@overseer/desktop",
       "dependencies": {
         "@fontsource-variable/inter": "5.3.0",
+        "@overseer/camera-affect": "workspace:*",
         "@overseer/camera-vision": "workspace:*",
         "@overseer/protocol": "workspace:*",
         "@overseer/provider-gemini": "workspace:*",
@@ -82,6 +84,13 @@
         "@earendil-works/pi-agent-core": "1.6.0",
         "@earendil-works/pi-ai": "1.6.0",
         "@overseer/operator-contract": "workspace:*",
+      },
+    },
+    "packages/camera-affect": {
+      "name": "@overseer/camera-affect",
+      "dependencies": {
+        "@overseer/camera-vision": "workspace:*",
+        "zod": "4.6.7",
       },
     },
     "packages/camera-vision": {
@@ -286,6 +295,8 @@
     "@overseer/android": ["@overseer/android@workspace:apps/android"],
 
     "@overseer/brain-operator": ["@overseer/brain-operator@workspace:packages/brain-operator"],
+
+    "@overseer/camera-affect": ["@overseer/camera-affect@workspace:packages/camera-affect"],
 
     "@overseer/camera-vision": ["@overseer/camera-vision@workspace:packages/camera-vision"],
 

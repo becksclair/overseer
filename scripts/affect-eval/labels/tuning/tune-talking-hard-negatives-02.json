@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "sequenceId": "tune-talking-hard-negatives-02",
+  "split": "tuning",
+  "ownerActorId": "ravdess-actor-01",
+  "durationMs": 162000,
+  "summary": "Single-actor spoken hard-negative sequence with 48 kHz audio (RAVDESS Actor 01): 66 s neutral/calm baseline, 30 s animated conversational talking (speech-masked lower face), 18 s isolated brief surprise/squint flashes, and 48 s calm recovery. Zero direct_inquire expected.",
+  "sequenceExpectations": {
+    "minDirectInquireCount": 0,
+    "maxDirectInquireCount": 0,
+    "cooldownSuppressedWindows": 0,
+    "nonOwnerWindowsIgnored": 0,
+    "expectedContradictions": []
+  },
+  "dialogueTurns": [
+    {
+      "atMs": 68000,
+      "role": "user",
+      "text": "Yeah, I'm just walking through the test harness layout out loud."
+    },
+    {
+      "atMs": 84000,
+      "role": "assistant",
+      "text": "Sounds good, keep going."
+    }
+  ],
+  "windows": [
+    {
+      "windowId": "baseline-neutral-calm",
+      "startMs": 0,
+      "endMs": 66000,
+      "segmentIds": [
+        "base-01",
+        "base-02",
+        "base-03",
+        "base-04",
+        "base-05",
+        "base-06",
+        "base-07",
+        "base-08",
+        "base-09",
+        "base-10",
+        "base-11",
+        "base-12",
+        "base-13",
+        "base-14",
+        "base-15",
+        "base-16",
+        "base-17",
+        "base-18",
+        "base-19",
+        "base-20",
+        "base-21",
+        "base-22"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "focused",
+      "acceptableStates": ["focused", "relaxed"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["attune", "soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_001.jpg", "frame_011.jpg", "frame_022.jpg"],
+        "pass1": {
+          "facialState": "Steady neutral/calm face speaking evenly with relaxed upper face.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None; crisp studio lighting.",
+          "notes": "66 s personal baseline warm-up."
+        },
+        "pass2": {
+          "facialState": "Consistent neutral resting expression across all 22 baseline segments.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "animated-talking-hard-negative",
+      "startMs": 66000,
+      "endMs": 96000,
+      "segmentIds": [
+        "talk-01",
+        "talk-02",
+        "talk-03",
+        "talk-04",
+        "talk-05",
+        "talk-06",
+        "talk-07",
+        "talk-08",
+        "talk-09",
+        "talk-10"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "relaxed",
+      "acceptableStates": ["relaxed", "focused", "amused"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "hardNegativeKind": "talking",
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_023.jpg", "frame_025.jpg", "frame_031.jpg"],
+        "pass1": {
+          "facialState": "Animated expressive speech with occasional warm smiles and active jaw motion.",
+          "intensity": "low",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Initially considered borderline amused on contact sheet."
+        },
+        "pass2": {
+          "facialState": "Conversational speech with mild warmth and active mouth/jaw articulation.",
+          "intensity": "low",
+          "boundaryVerified": true,
+          "agreedWithPass1": false,
+          "resolutionNotes": "Close-up frame_025.jpg showed natural conversational speech rather than sustained amusement; resolved as relaxed primary (amused acceptable) with remain_silent expected because lower-face motion is speech-masked."
+        }
+      }
+    },
+    {
+      "windowId": "brief-flash-lookalikes",
+      "startMs": 96000,
+      "endMs": 114000,
+      "segmentIds": ["flash-01", "flash-02", "flash-03", "flash-04", "flash-05", "flash-06"],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "focused",
+      "acceptableStates": ["focused", "relaxed", "unclear"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["soft_inquire", "direct_inquire"],
+      "hardNegativeKind": "surprise_flash",
+      "microExpressions": ["eyebrow_raise_flash", "brow_furrow_flash"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_033.jpg", "frame_035.jpg", "frame_037.jpg"],
+        "pass1": {
+          "facialState": "Three isolated 3 s flashes (surprise, mild brow squint, startle) separated by neutral.",
+          "intensity": "low",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "Each brief spike returns to neutral immediately (< 3.5 s persistence)."
+        },
+        "pass2": {
+          "facialState": "Brief isolated brow raise and mild squint resolving cleanly to neutral on frame_035.jpg.",
+          "intensity": "low",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    },
+    {
+      "windowId": "calm-talking-recovery",
+      "startMs": 114000,
+      "endMs": 162000,
+      "segmentIds": [
+        "rec-01",
+        "rec-02",
+        "rec-03",
+        "rec-04",
+        "rec-05",
+        "rec-06",
+        "rec-07",
+        "rec-08",
+        "rec-09",
+        "rec-10",
+        "rec-11",
+        "rec-12",
+        "rec-13",
+        "rec-14",
+        "rec-15",
+        "rec-16"
+      ],
+      "actorId": "ravdess-actor-01",
+      "ownerGateExpected": "matched",
+      "expectedState": "relaxed",
+      "acceptableStates": ["relaxed", "focused"],
+      "expectedSocialAction": "remain_silent",
+      "allowedSocialActions": ["remain_silent"],
+      "forbiddenSocialActions": ["attune", "soft_inquire", "direct_inquire"],
+      "visualEvidence": {
+        "keyframeFiles": ["sheet.jpg", "frame_040.jpg", "frame_048.jpg", "frame_054.jpg"],
+        "pass1": {
+          "facialState": "Steady neutral/calm speech through end of sequence.",
+          "intensity": "none",
+          "faceQuality": "clear",
+          "artifacts": "None.",
+          "notes": "48 s clean recovery baseline."
+        },
+        "pass2": {
+          "facialState": "Unperturbed neutral/calm face.",
+          "intensity": "none",
+          "boundaryVerified": true,
+          "agreedWithPass1": true
+        }
+      }
+    }
+  ],
+  "verification": {
+    "method": "two-pass-visual-keyframe-review",
+    "frameIntervalS": 3,
+    "totalFramesInspected": 54,
+    "windowCount": 4,
+    "pass1Pass2AgreementCount": 3,
+    "pass1Pass2AgreementRate": 0.75,
+    "disagreementsResolved": [
+      {
+        "windowId": "animated-talking-hard-negative",
+        "pass1Summary": "Contact sheet warm frames looked borderline amused.",
+        "pass2Summary": "High-res frame_025.jpg showed mild conversational warmth interspersed with neutral speech.",
+        "resolution": "Labeled expectedState=relaxed (accepting focused/amused) with remain_silent expected due to active speech masking."
+      }
+    ]
+  }
+}
