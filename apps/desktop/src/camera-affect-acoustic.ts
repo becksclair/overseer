@@ -5,7 +5,7 @@
  * while the user is speaking). They are never narrated back to GPT-Live, which already hears the
  * raw audio natively. Everything stays in memory.
  */
-import type { AcousticSample, SceneMs } from "../../../packages/camera-affect/src/index.ts";
+import type { AcousticSample, SceneMs } from "@overseer/camera-affect";
 
 export interface AcousticDspOptions {
   sampleRate: number;

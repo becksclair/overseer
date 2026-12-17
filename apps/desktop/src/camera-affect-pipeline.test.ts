@@ -1,9 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type {
-  AcousticSample,
-  AffectDiagnosticEvent,
-  VisualSample,
-} from "../../../packages/camera-affect/src/index.ts";
+import type { AcousticSample, AffectDiagnosticEvent, VisualSample } from "@overseer/camera-affect";
 import { createOwnerFaceGate, type FaceEmbedder } from "./camera-affect-owner-gate.ts";
 import { createLocalAffectPipeline } from "./camera-affect-pipeline.ts";
 import {

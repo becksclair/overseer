@@ -1,8 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  BLENDSHAPE_NAMES,
-  type OwnerGateResult,
-} from "../../../packages/camera-affect/src/index.ts";
+import { BLENDSHAPE_NAMES, type OwnerGateResult } from "@overseer/camera-affect";
 import {
   createVisualAffectExtractor,
   extractBlendshapes,

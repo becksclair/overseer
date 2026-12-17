@@ -15,7 +15,7 @@ import {
   type OwnerGateResult,
   type SceneMs,
   type VisualSample,
-} from "../../../packages/camera-affect/src/index.ts";
+} from "@overseer/camera-affect";
 
 export interface FaceLandmark {
   x: number;

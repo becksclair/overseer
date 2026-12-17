@@ -12,7 +12,7 @@ import {
   type OwnerEmbedding,
   type OwnerGateResult,
   type SceneMs,
-} from "../../../packages/camera-affect/src/index.ts";
+} from "@overseer/camera-affect";
 import type { FaceBox, FaceLandmark } from "./camera-affect-visual.ts";
 
 export interface Point2 {

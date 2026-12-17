@@ -11,7 +11,7 @@ import type {
   OwnerGateResult,
   SceneMs,
   VisualSample,
-} from "../../../packages/camera-affect/src/index.ts";
+} from "@overseer/camera-affect";
 import {
   attachWebAudioAcousticDsp,
   type WebAudioAcousticHandle,
@@ -149,7 +149,13 @@ export function createLocalAffectPipeline(
       const allowed = gateResult.status === "matched" || gateResult.status === "disabled";
       const sample: VisualSample = allowed
         ? visualSampleForGate(analysis, gateResult)
-        : { atMs, ownerGate: gateResult, facePresent: false, confidence: 0 };
+        : {
+            atMs,
+            ownerGate: gateResult,
+            facePresent: false,
+            confidence: 0,
+            ...(gateResult.status === "occluded" ? { handFace: analysis.handFace } : {}),
+          };
 
       if (gateResult.status !== lastGateStatus) {
         lastGateStatus = gateResult.status;

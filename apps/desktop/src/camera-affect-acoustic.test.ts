@@ -4,7 +4,7 @@ import {
   createAcousticDsp,
   type WebAudioAcousticOptions,
 } from "./camera-affect-acoustic.ts";
-import type { AcousticSample } from "../../../packages/camera-affect/src/index.ts";
+import type { AcousticSample } from "@overseer/camera-affect";
 
 const SAMPLE_RATE = 16_000;
 const FRAME_MS = 1_000 / 15;
