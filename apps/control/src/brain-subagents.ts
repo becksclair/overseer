@@ -147,6 +147,7 @@ type LiveSubagent = {
   activeAbort?: AbortController;
   turnLock: Promise<void>;
   closing: boolean;
+  closingPromise?: Promise<void>;
   commandSeq: number;
 };
 
@@ -654,7 +655,10 @@ export class BrainSubagentCoordinator {
       operator = await this.#options.brain.createSubagent(agentId, model, systemPrompt, {
         transcripts: this.#options.store.transcripts,
         allowTools: true,
-        admit: () => !this.#closed && !(this.#live.get(agentId!)?.closing ?? false),
+        admit: () => {
+          const entry = this.#live.get(agentId!);
+          return !this.#closed && entry !== undefined && !entry.closing;
+        },
       });
       if (isSpawnInvalidated()) {
         await pluginRuntime?.close().catch(() => undefined);
@@ -1064,22 +1068,30 @@ export class BrainSubagentCoordinator {
   }
 
   async #closeLive(live: LiveSubagent): Promise<void> {
-    if (live.closing) return;
+    if (live.closingPromise) return live.closingPromise;
     live.closing = true;
-    this.#live.delete(live.agentId);
-    await live.operator
-      .dispatch({
-        kind: "abort",
-        commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
-      })
-      .catch(() => undefined);
-    live.activeAbort?.abort();
-    await live.activeRun?.catch(() => undefined);
-    await live.pluginRuntime?.close().catch(() => undefined);
-    await this.#options.brain.discard(live.operator).catch(() => undefined);
-    if (this.#options.store.get(live.agentId)) {
-      this.#options.store.updateStatus(live.agentId, "closed");
-      this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
-    }
+    live.closingPromise = (async () => {
+      try {
+        await live.operator
+          .dispatch({
+            kind: "abort",
+            commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+          })
+          .catch(() => undefined);
+        live.activeAbort?.abort();
+        await live.activeRun?.catch(() => undefined);
+        await live.pluginRuntime?.close().catch(() => undefined);
+        await this.#options.brain.discard(live.operator).catch(() => undefined);
+        if (this.#options.store.get(live.agentId)) {
+          this.#options.store.updateStatus(live.agentId, "closed");
+          this.#options.store.appendEvent(live.agentId, live.voiceSessionId, "closed", {});
+        }
+      } finally {
+        if (this.#live.get(live.agentId) === live) {
+          this.#live.delete(live.agentId);
+        }
+      }
+    })();
+    return live.closingPromise;
   }
 }

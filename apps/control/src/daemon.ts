@@ -260,7 +260,10 @@ async function startDaemon(
     throw new StartupError(errorMessage(error), { cause: error });
   });
   const allowFireworksPluginRoute = subagents?.plugin?.model.instanceId === "fireworks";
-  fireworksKeyFromEnvironment(process.env, allowFireworksPluginRoute);
+  const validatedFireworksKeyFile = fireworksKeyFromEnvironment(
+    process.env,
+    allowFireworksPluginRoute,
+  );
   const openAiApiKey = required("OPENAI_API_KEY");
   const brainBaseUrl = process.env.OVERSEER_BRAIN_BASE_URL;
   if (brainBaseUrl) {
@@ -522,8 +525,7 @@ async function startDaemon(
     );
   // Enabled by default whenever a Fireworks key is available unless OVERSEER_CAMERA=0 disables it;
   // live camera and affect awareness can also be toggled from app settings (/v1/settings/camera).
-  const cameraKeyFile =
-    process.env.OVERSEER_CAMERA === "0" ? undefined : fireworksKeyFromEnvironment(process.env);
+  const cameraKeyFile = process.env.OVERSEER_CAMERA === "0" ? undefined : validatedFireworksKeyFile;
   let cameraAffect: CameraAffectSessions | undefined;
   const lookRayPlaces = cameraKeyFile
     ? new LookRayPlacesResolver({
