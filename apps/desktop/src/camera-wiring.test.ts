@@ -120,4 +120,19 @@ describe("camera packaging and page", () => {
     ).text();
     expect(theme.match(/--t3-live:/g)).toHaveLength(2);
   });
+
+  test("MediaPipe affect WASM runs strictly offline on its own isolated scheme and CSP", async () => {
+    const html = await Bun.file(new URL("../renderer.html", import.meta.url)).text();
+    const visual = await read("camera-affect-visual.ts");
+    const main = await read("main-runtime.ts");
+    const csp = html.match(/content="(default-src[^"]*)"/)?.[1] ?? "";
+    expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval' overseer-mediapipe://wasm/;");
+    expect(csp).toContain("connect-src 'self' overseer-mediapipe://wasm/;");
+    expect(visual).not.toContain("cdn.jsdelivr.net");
+    expect(visual).toContain('overseer-mediapipe://wasm"');
+    // Keep chat asset scheme narrower (no CORS/FetchAPI widening).
+    expect(main).toContain(
+      '{ scheme: "overseer-asset", privileges: { standard: true, secure: true, stream: true } }',
+    );
+  });
 });

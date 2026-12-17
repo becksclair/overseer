@@ -108,6 +108,15 @@ export async function buildDesktopRendererArtifacts(
     Bun.resolveSync("@fontsource-variable/inter/LICENSE", resolve(projectRoot, "apps/desktop")),
     resolve(rendererOutputRoot, "Inter-OFL.txt"),
   );
+  const mediapipePkg = resolve(
+    Bun.resolveSync("@mediapipe/tasks-vision/package.json", resolve(projectRoot, "apps/desktop")),
+    "..",
+  );
+  const mediapipeOut = resolve(rendererOutputRoot, "mediapipe-wasm");
+  await mkdir(mediapipeOut, { recursive: true });
+  for (const filename of ["vision_wasm_internal.js", "vision_wasm_internal.wasm"]) {
+    await copyFile(resolve(mediapipePkg, "wasm", filename), resolve(mediapipeOut, filename));
+  }
   run([
     "bun",
     "build",

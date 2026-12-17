@@ -422,7 +422,8 @@ export function createVisualAffectExtractor(
 
   return {
     extract(input: VisualFrameInput): VisualFrameAnalysis {
-      const timestamp = input.atMs > lastTimestamp ? input.atMs : lastTimestamp + 1;
+      const candidate = Number.isFinite(input.atMs) && input.atMs >= 0 ? input.atMs : 0;
+      const timestamp = candidate > lastTimestamp ? candidate : lastTimestamp + 1;
       lastTimestamp = timestamp;
 
       const raw = backend.detectForVideo(input.source, timestamp);
@@ -556,10 +557,22 @@ export interface MediaPipeFaceLandmarkerOptions {
   moduleLoader?: () => Promise<unknown>;
 }
 
-const DEFAULT_MEDIAPIPE_WASM_PATH = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm";
+const DEFAULT_MEDIAPIPE_WASM_PATH = "overseer-mediapipe://wasm";
 
-function dynamicImport(specifier: string): Promise<unknown> {
-  return import(/* @vite-ignore */ specifier);
+/**
+ * Serializes `FaceLandmarker.createFromOptions` calls because `@mediapipe/tasks-vision`
+ * communicates through global `self.ModuleFactory` / `self.Module` during script load and clears
+ * them on completion; overlapping calls from rapid camera toggles would race and fail.
+ */
+let landmarkerInitQueue: Promise<void> = Promise.resolve();
+
+function serializeLandmarkerInit<T>(work: () => Promise<T>): Promise<T> {
+  const next = landmarkerInitQueue.then(work, work);
+  landmarkerInitQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
 function unwrapModule<T>(module: unknown): T {
@@ -571,8 +584,9 @@ function unwrapModule<T>(module: unknown): T {
 }
 
 /**
- * Runtime factory for MediaPipe Face Landmarker in VIDEO mode. Loads `@mediapipe/tasks-vision`
- * dynamically so the module typechecks without the package installed and works once it is added.
+ * Runtime factory for MediaPipe Face Landmarker in VIDEO mode. Uses bundled `@mediapipe/tasks-vision`
+ * and local `overseer-mediapipe://wasm` assets (zero remote CDN fetch), falling back from GPU
+ * to CPU delegate automatically when `delegate` is not explicitly pinned.
  */
 export async function loadMediaPipeFaceLandmarker(
   options: MediaPipeFaceLandmarkerOptions = {},
@@ -580,7 +594,7 @@ export async function loadMediaPipeFaceLandmarker(
   if (!options.modelAssetPath && !options.modelAssetBuffer) {
     throw new Error("loadMediaPipeFaceLandmarker requires modelAssetPath or modelAssetBuffer");
   }
-  const loader = options.moduleLoader ?? (() => dynamicImport("@mediapipe/tasks-vision"));
+  const loader = options.moduleLoader ?? (() => import("@mediapipe/tasks-vision"));
   const tasks = unwrapModule<MediaPipeTasksModule>(await loader());
   if (!tasks?.FilesetResolver?.forVisionTasks || !tasks?.FaceLandmarker?.createFromOptions) {
     throw new Error("@mediapipe/tasks-vision module is missing FaceLandmarker or FilesetResolver");
@@ -589,30 +603,43 @@ export async function loadMediaPipeFaceLandmarker(
   const vision = await tasks.FilesetResolver.forVisionTasks(
     options.wasmLoaderPath ?? DEFAULT_MEDIAPIPE_WASM_PATH,
   );
-  const baseOptions: Record<string, unknown> = {
-    delegate: options.delegate ?? "GPU",
-  };
-  if (options.modelAssetPath) baseOptions.modelAssetPath = options.modelAssetPath;
-  if (options.modelAssetBuffer) baseOptions.modelAssetBuffer = options.modelAssetBuffer;
 
-  const createOptions: Record<string, unknown> = {
-    baseOptions,
-    runningMode: "VIDEO",
-    numFaces: options.numFaces ?? 3,
-    outputFaceBlendshapes: true,
-    outputFacialTransformationMatrixes: true,
+  const buildCreateOptions = (delegate: "GPU" | "CPU"): Record<string, unknown> => {
+    const baseOptions: Record<string, unknown> = { delegate };
+    if (options.modelAssetPath) baseOptions.modelAssetPath = options.modelAssetPath;
+    if (options.modelAssetBuffer) {
+      // Copy buffer on each attempt because MediaPipe transfers/detaches the underlying ArrayBuffer.
+      baseOptions.modelAssetBuffer = new Uint8Array(options.modelAssetBuffer);
+    }
+    const createOptions: Record<string, unknown> = {
+      baseOptions,
+      runningMode: "VIDEO",
+      numFaces: options.numFaces ?? 3,
+      outputFaceBlendshapes: true,
+      outputFacialTransformationMatrixes: true,
+    };
+    if (options.minFaceDetectionConfidence !== undefined) {
+      createOptions.minFaceDetectionConfidence = options.minFaceDetectionConfidence;
+    }
+    if (options.minFacePresenceConfidence !== undefined) {
+      createOptions.minFacePresenceConfidence = options.minFacePresenceConfidence;
+    }
+    if (options.minTrackingConfidence !== undefined) {
+      createOptions.minTrackingConfidence = options.minTrackingConfidence;
+    }
+    return createOptions;
   };
-  if (options.minFaceDetectionConfidence !== undefined) {
-    createOptions.minFaceDetectionConfidence = options.minFaceDetectionConfidence;
-  }
-  if (options.minFacePresenceConfidence !== undefined) {
-    createOptions.minFacePresenceConfidence = options.minFacePresenceConfidence;
-  }
-  if (options.minTrackingConfidence !== undefined) {
-    createOptions.minTrackingConfidence = options.minTrackingConfidence;
-  }
 
-  const landmarker = await tasks.FaceLandmarker.createFromOptions(vision, createOptions);
+  const landmarker = await serializeLandmarkerInit(async () => {
+    if (options.delegate) {
+      return tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions(options.delegate));
+    }
+    try {
+      return await tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("GPU"));
+    } catch {
+      return tasks.FaceLandmarker.createFromOptions(vision, buildCreateOptions("CPU"));
+    }
+  });
   return {
     detectForVideo(source, timestampMs) {
       const result = landmarker.detectForVideo(source, timestampMs);
