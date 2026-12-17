@@ -5913,6 +5913,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           "user",
           Promise.resolve(true),
           () => !closing && analysisCoordinator.isActive(sessionId),
+          undefined,
+          undefined,
+          true,
         );
       };
 

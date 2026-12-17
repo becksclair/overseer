@@ -1054,15 +1054,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
     dispatchId: string,
     trigger: DaemonToolTrigger,
     expectedScope?: DaemonToolScope,
+    resolveCurrentScope?: () => DaemonToolScope | undefined,
   ) {
     const ownerShowsActions = () =>
       targetFor(ledger.actionSession(sessionId), false)?.socket?.data.actionApprovalCards === true;
     const binding = daemonTools.bind(
       trigger,
-      () => {
-        const scope = daemonToolScope(sessionId);
-        return scope?.dispatchId === dispatchId ? scope : undefined;
-      },
+      resolveCurrentScope ??
+        (() => {
+          const scope = daemonToolScope(sessionId);
+          return scope?.dispatchId === dispatchId ? scope : undefined;
+        }),
       expectedScope,
     );
     return {
@@ -3442,13 +3444,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
       isCurrentRun: () => boolean,
       callWeather?: { isCurrent(): boolean; read(): ReturnType<typeof callWeatherData> },
       lookup?: DesktopLookup,
+      ephemeralReplay = false,
     ): OperatorToolBinding | undefined {
       const { sessionId, dispatchId } = expected;
       const scopeKey = daemonToolScopeKey(expected);
       const sameOwner = () => sameDispatchOwner(expected);
       if (!isCurrentRun() || !sameOwner()) return;
       const isCurrent = () => {
-        const current = isCurrentRun() && daemonToolScope(sessionId);
+        if (!isCurrentRun()) return false;
+        if (ephemeralReplay) return sameOwner();
+        const current = daemonToolScope(sessionId);
         return !!current && daemonToolScopeKey(current) === scopeKey;
       };
       // Neither desktop lane has coding, memory or connector tools.
@@ -3472,7 +3477,13 @@ export function createControlService(options: ControlServiceOptions = {}) {
           () => isCurrent() && hasDesktopBrainOwner(sessionId, true),
         );
       }
-      const binding = bindDaemonTools(sessionId, dispatchId, trigger, expected);
+      const binding = bindDaemonTools(
+        sessionId,
+        dispatchId,
+        trigger,
+        expected,
+        ephemeralReplay ? () => (isCurrent() ? expected : undefined) : undefined,
+      );
       const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
       const memory = options.hindsight?.bind({
         scope: { sessionId, threadGeneration: expected.threadGeneration },

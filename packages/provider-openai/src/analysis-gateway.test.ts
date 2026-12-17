@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { formatAnalysisReadoutCommentary } from "./analysis-voice.ts";
 import {
   OpenAiLiveGateway,
   type LiveAnalysisModeChange,
@@ -377,5 +378,20 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
       { active: false, forget: true, source: "ui" },
     ]);
     ctx.gateway.closeCall("sess-analysis");
+  });
+
+  test("formatAnalysisReadoutCommentary keeps long readouts safely below the 500-token append ceiling", () => {
+    const hugeJson = JSON.stringify({
+      entries: Array.from({ length: 40 }, (_, i) => ({
+        index: i,
+        perceivedState: { tired: 0.72, calm: 0.14, stressed: 0.11, amused: 0.03 },
+        reason: "perclos_elevated_and_yawn_burst",
+      })),
+    });
+    const formatted = formatAnalysisReadoutCommentary(hugeJson);
+    expect(formatted.length).toBeLessThan(1_250);
+    expect(formatted).toContain("... (truncated for voice).");
+    expect(formatted).toContain("<<<analysis");
+    expect(formatted).toContain("analysis>>>");
   });
 });
