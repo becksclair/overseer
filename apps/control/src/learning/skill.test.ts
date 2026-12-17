@@ -18,6 +18,7 @@ import {
   checkSkillProtection,
   DISCOVERY_SKILL_MAX_BYTES,
   listSkills,
+  parseSkillFrontmatter,
   readSkill,
   writeSkill,
 } from "./skill.ts";
@@ -168,6 +169,42 @@ test("rejects symlinked SKILL.md, hardlinked SKILL.md, and case aliases", async 
   await expect(
     writeSkill(root, "case-skill", skill("case-skill", "Step 2"), "absent"),
   ).rejects.toMatchObject({ code: "protected" });
+});
+
+test("parses optional model and effort frontmatter without rejecting the skill", () => {
+  const parsed = parseSkillFrontmatter(
+    "---\nname: queue-music\ndescription: Queue music\nmodel: gpt-6.2-sol\neffort: max\n---\nBody\n",
+  );
+  expect(parsed).toMatchObject({
+    name: "queue-music",
+    description: "Queue music",
+    executionOverride: { model: "gpt-6.2-sol", effort: "xhigh" },
+  });
+
+  const warnings: string[] = [];
+  const conflicting = parseSkillFrontmatter(
+    "---\nname: queue-music\ndescription: Queue music\nmodel: gpt-6.2-sol\neffort: high\nthinking: true\n---\nBody\n",
+    (warning) => warnings.push(warning),
+  );
+  expect(conflicting?.executionOverride).toEqual({ model: "gpt-6.2-sol" });
+  expect(warnings).toEqual([
+    'Skill frontmatter sets both "effort" and "thinking"; ignored both overrides.',
+  ]);
+
+  const invalidWarnings: string[] = [];
+  const invalid = parseSkillFrontmatter(
+    "---\nname: queue-music\ndescription: Queue music\nmodel: 'bad model'\neffort: extreme\n---\nBody\n",
+    (warning) => invalidWarnings.push(warning),
+  );
+  expect(invalid?.executionOverride).toBeUndefined();
+  expect(invalidWarnings).toEqual([
+    'Ignored invalid "model" frontmatter override.',
+    'Ignored invalid "effort" frontmatter override.',
+  ]);
+
+  expect(
+    parseSkillFrontmatter("---\nname: inherit\ndescription: d\nmodel: inherit\n---\n"),
+  ).toBeDefined();
 });
 
 test("accepts only a confined name whose content declares valid learned skill metadata", async () => {

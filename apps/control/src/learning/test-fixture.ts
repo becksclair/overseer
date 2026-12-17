@@ -21,13 +21,13 @@ export function fixture() {
   const ledger = new Database(file, { create: true });
   databases.push(ledger);
   ledger.exec(`
-    CREATE TABLE operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent);
-    CREATE TABLE session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json);
+    CREATE TABLE operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent, thread_generation INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json, history_generation INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE task_dispatches(command_id, session_id, task_id, instruction, transcript_tail_json);
     CREATE TABLE delegation_steers(session_id, task_id, state, instruction);
-    CREATE TABLE command_receipts(command_id, command_type, envelope_json);
+    CREATE TABLE command_receipts(command_id, command_type, envelope_json, history_generation INTEGER NOT NULL DEFAULT 1, content_erased_at TEXT);
     CREATE TABLE deletion_operation_sessions(session_id);
-    INSERT INTO operator_thread_bindings VALUES ('session','thread','project',0,'active','t3');
+    INSERT INTO operator_thread_bindings(voice_session_id, opencode_session_id, directory, context_start_sequence, status, agent) VALUES ('session','thread','project',0,'active','t3');
   `);
   const stateFile = join(base, "reviewed.sqlite");
   const db = openHistory(file, stateFile);
@@ -43,22 +43,28 @@ export function fixture() {
       .query("INSERT INTO task_dispatches VALUES (?, ?, ?, ?, 'private voice transcript')")
       .run(command, session, command, `request ${sequence}`);
     ledger
-      .query("INSERT INTO command_receipts VALUES (?, 'TaskSteer', ?)")
+      .query(
+        "INSERT INTO command_receipts(command_id, command_type, envelope_json) VALUES (?, 'TaskSteer', ?)",
+      )
       .run(command, JSON.stringify({ source: "desktop", ingestionPolicy: "eligible" }));
-    ledger.query("INSERT INTO session_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(
-      ref,
-      session,
-      status === "completed" ? "TaskCompleted" : "TaskFailed",
-      new Date().toISOString(),
-      sequence,
-      command,
-      JSON.stringify({
-        source: "operator",
-        ingestionPolicy: "eligible",
-        taskId: command,
-        payload: { summary: `outcome ${sequence}` },
-      }),
-    );
+    ledger
+      .query(
+        "INSERT INTO session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        ref,
+        session,
+        status === "completed" ? "TaskCompleted" : "TaskFailed",
+        new Date().toISOString(),
+        sequence,
+        command,
+        JSON.stringify({
+          source: "operator",
+          ingestionPolicy: "eligible",
+          taskId: command,
+          payload: { summary: `outcome ${sequence}` },
+        }),
+      );
     return ref;
   }
   return { db, ledger, file, stateFile, add };
@@ -72,19 +78,23 @@ export function recordStep(
   options: { command?: string; type?: string; policy?: string } = {},
 ) {
   const command = options.command ?? "command-9";
-  ledger.query("INSERT INTO session_events VALUES (?, 'session', ?, ?, ?, ?, ?)").run(
-    eventId,
-    options.type ?? "TaskProgress",
-    new Date().toISOString(),
-    sequence,
-    command,
-    JSON.stringify({
-      source: "operator",
-      ingestionPolicy: options.policy ?? "eligible",
-      taskId: command,
-      payload: { message: "step", ...payload },
-    }),
-  );
+  ledger
+    .query(
+      "INSERT INTO session_events(event_id, session_id, event_type, created_at, sequence, command_id, envelope_json) VALUES (?, 'session', ?, ?, ?, ?, ?)",
+    )
+    .run(
+      eventId,
+      options.type ?? "TaskProgress",
+      new Date().toISOString(),
+      sequence,
+      command,
+      JSON.stringify({
+        source: "operator",
+        ingestionPolicy: options.policy ?? "eligible",
+        taskId: command,
+        payload: { message: "step", ...payload },
+      }),
+    );
 }
 
 export const learnedSkill = (step: string) =>

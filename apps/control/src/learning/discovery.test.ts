@@ -26,8 +26,8 @@ function save(workspace: string, name: string, content: string) {
   return join(directory, "SKILL.md");
 }
 
-function bound(workspace: string, isCurrent = () => true) {
-  const binding = procedureDiscovery(workspace).bind(isCurrent);
+function boundWith(discovery: ReturnType<typeof procedureDiscovery>, isCurrent = () => true) {
+  const binding = discovery.bind(isCurrent);
   const call = { toolCallId: "call" };
   return {
     find: (task = "retry playback", signal?: AbortSignal) =>
@@ -35,6 +35,10 @@ function bound(workspace: string, isCurrent = () => true) {
     read: (name: string) => binding.invoke(readProcedureToolName, { name }, call),
     invoke: (name: string, args: unknown) => binding.invoke(name, args, call),
   };
+}
+
+function bound(workspace: string, isCurrent = () => true) {
+  return boundWith(procedureDiscovery(workspace), isCurrent);
 }
 
 const listing = (...names: string[]) => ({
@@ -200,6 +204,51 @@ describe("reading a procedure", () => {
     );
     expect(await tools.read("retry-playback")).toMatchObject({ kind: "unavailable" });
     expect(await tools.read("dim-lights")).toMatchObject({ kind: "untrusted" });
+  });
+
+  test("parses skill overrides locally, warns without paths, and keeps wire payloads clean", async () => {
+    const workspace = project();
+    save(
+      workspace,
+      "fast-skill",
+      skill("fast-skill", "Use when speed matters.", "1. Go.", "model: gpt-6.2-sol\neffort: max\n"),
+    );
+    save(
+      workspace,
+      "conflict-skill",
+      skill(
+        "conflict-skill",
+        "Use when testing conflicts.",
+        "1. Check.",
+        "effort: high\nthinking: true\n",
+      ),
+    );
+    const warnings: string[] = [];
+    const discovery = procedureDiscovery(workspace, {
+      onWarning: (warning) => warnings.push(warning),
+    });
+    const tools = boundWith(discovery);
+    expect(await tools.find("speed")).toMatchObject({
+      kind: "untrusted",
+      data: {
+        procedures: [
+          expect.objectContaining({ name: "fast-skill" }),
+          expect.objectContaining({ name: "conflict-skill" }),
+        ],
+        incomplete: false,
+      },
+    });
+    expect(warnings).toEqual([
+      'Skill "conflict-skill": Skill frontmatter sets both "effort" and "thinking"; ignored both overrides.',
+    ]);
+    const read = await tools.read("fast-skill");
+    expect(read).toEqual({
+      kind: "untrusted",
+      source: "operator-skill",
+      data: { name: "fast-skill", procedure: "1. Go." },
+    });
+    expect(JSON.stringify(read)).not.toContain("gpt-6.2-sol");
+    for (const warning of warnings) expect(warning).not.toContain(workspace);
   });
 
   test("rejects paths, extra arguments and unknown tools", async () => {

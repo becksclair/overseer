@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { ContainedDirectory } from "../contained-directory.ts";
+import { parseSkillModelEffort, type SkillModelEffortOverride } from "../skill-model-effort.ts";
 
 export const findProceduresToolName = "find_procedures";
 export const readProcedureToolName = "read_procedure";
@@ -42,6 +43,9 @@ const metadata = z.object({
   name: z.string(),
   description: z.string().trim().min(1),
   "disable-model-invocation": z.unknown().optional(),
+  model: z.unknown().optional(),
+  effort: z.unknown().optional(),
+  thinking: z.unknown().optional(),
 });
 
 const tools: OperatorToolBinding["tools"] = [
@@ -69,7 +73,12 @@ const unavailable = (reason: string) => ({ kind: "unavailable", reason }) as con
 const untrusted = (data: unknown) =>
   ({ kind: "untrusted", source: "operator-skill", data }) as const;
 
-type Procedure = { name: string; description: string; body: string };
+type Procedure = {
+  name: string;
+  description: string;
+  body: string;
+  executionOverride?: SkillModelEffortOverride;
+};
 
 async function readBounded(file: FileHandle) {
   const before = await file.stat();
@@ -90,6 +99,7 @@ async function readBounded(file: FileHandle) {
 async function load(
   directory: ContainedDirectory,
   name: string,
+  onWarning?: (warning: string) => void,
 ): Promise<Procedure | "hidden" | undefined> {
   try {
     await using file = await directory.openFile(`${name}/SKILL.md`);
@@ -97,7 +107,10 @@ async function load(
     const match = content?.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
     if (!content || !match) return;
 
-    const fields = metadata.parse(Bun.YAML.parse(match[1]!));
+    const parsedFrontmatter = Bun.YAML.parse(match[1]!);
+    const fields = metadata.parse(parsedFrontmatter);
+    const parsedOverride = parseSkillModelEffort(parsedFrontmatter);
+    for (const warning of parsedOverride.warnings) onWarning?.(`Skill "${name}": ${warning}`);
     if (fields["disable-model-invocation"] === true) return "hidden";
     const description = fields.description.replace(/\s+/g, " ");
     // Frontmatter and comments are for whoever maintains the skill, not for the model.
@@ -106,7 +119,12 @@ async function load(
       .replace(/<!--[\s\S]*?-->/g, "")
       .trim();
     if (fields.name !== name || !body || INVISIBLE.test(description + body)) return;
-    return { name, description, body };
+    return {
+      name,
+      description,
+      body,
+      ...(parsedOverride.override && { executionOverride: parsedOverride.override }),
+    };
   } catch {
     // Missing, linked, unreadable or malformed. The path and error stay local.
   }
@@ -132,7 +150,10 @@ function shorten(text: string) {
  * started. Learned and hand-written skills are offered alike. Shared skills linked into the
  * project are not, since their files live outside it.
  */
-export function procedureDiscovery(workspace: string) {
+export function procedureDiscovery(
+  workspace: string,
+  options: { onWarning?: (warning: string) => void } = {},
+) {
   /** The project's skills directory, resolved without creating it as the skill writer does. */
   async function skillsDirectory() {
     const root = await realpath(workspace);
@@ -164,7 +185,7 @@ export function procedureDiscovery(workspace: string) {
     using directory = new ContainedDirectory(path);
     for (const name of names.slice(0, MAX_CANDIDATES)) {
       if (!current()) break;
-      const procedure = await load(directory, name);
+      const procedure = await load(directory, name, options.onWarning);
       if (procedure === undefined) incomplete = true;
       else if (procedure !== "hidden") found.push(procedure);
     }
@@ -215,7 +236,7 @@ export function procedureDiscovery(workspace: string) {
         let procedure: Awaited<ReturnType<typeof load>>;
         try {
           using directory = new ContainedDirectory(await skillsDirectory());
-          procedure = await load(directory, name);
+          procedure = await load(directory, name, options.onWarning);
         } finally {
           // A procedure that could not be read leaves room to choose another.
           reading = typeof procedure === "object";

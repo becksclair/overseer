@@ -1,0 +1,23 @@
+[Unit]
+Description=Back up Overseer and Hindsight data to Restic on Vesper
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=bex
+Group=bex
+UMask=0077
+EnvironmentFile=/srv/vesper/overseer-backup/backup.env
+ExecStart=/srv/vesper/overseer-backup/vesper-backup.sh
+CacheDirectory=overseer-backup
+Environment=RESTIC_CACHE_DIR=%C/overseer-backup
+PrivateTmp=yes
+# Prefer HINDSIGHT_PG_URL or docker-group access with these hardening flags; if using sudo -n docker exec, disable NoNewPrivileges and RestrictSUIDSGID.
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes

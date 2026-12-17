@@ -2,6 +2,7 @@ import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from 
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ContainedDirectory } from "./contained-directory.ts";
+import { parseSkillModelEffort } from "./skill-model-effort.ts";
 import {
   agentManifest,
   agentMcpConfig,
@@ -201,7 +202,7 @@ async function skills(
   for (const [path, file] of await portableSkillPaths(root, manifest, report, format)) {
     try {
       await using handle = await open(file);
-      entries.push(await readPortableSkill(handle, path));
+      entries.push(await readPortableSkill(handle, path, (message) => report(file, message)));
     } catch {
       report(file, "Invalid SKILL.md frontmatter or skill name.");
     }
@@ -209,11 +210,23 @@ async function skills(
   return entries;
 }
 
-export async function readPortableSkill(file: FileHandle, path: string) {
-  const data = skillMetadata.parse(await skillFrontmatter(file));
+export async function readPortableSkill(
+  file: FileHandle,
+  path: string,
+  onWarning?: (message: string) => void,
+) {
+  const frontmatter = await skillFrontmatter(file);
+  const data = skillMetadata.parse(frontmatter);
   if (data.name !== basename(dirname(path)))
     throw new Error("Skill name must match its directory.");
-  return { name: data.name, description: data.description, path };
+  const parsed = parseSkillModelEffort(frontmatter);
+  for (const warning of parsed.warnings) onWarning?.(warning);
+  return {
+    name: data.name,
+    description: data.description,
+    path,
+    ...(parsed.override && { executionOverride: parsed.override }),
+  };
 }
 
 async function skillFrontmatter(file: FileHandle) {
@@ -504,7 +517,11 @@ export async function discoverPortablePlugins(configuredRoots?: readonly string[
       Object.assign(plugin, {
         components: {
           ...components,
-          skills: components.skills.map(({ name, path }) => ({ name, path })),
+          skills: components.skills.map(({ name, path, executionOverride }) => ({
+            name,
+            path,
+            ...(executionOverride && { executionOverride }),
+          })),
           mcpServers: components.mcpServers.map(({ name, declaration }) => ({
             name,
             transport: declaration.type,
@@ -533,7 +550,11 @@ async function readBoundedUtf8(handle: FileHandle, maxBytes: number): Promise<st
 }
 
 /** Read a discovered plugin skill's markdown body and list any contained `references/` files. */
-export async function readPortablePluginSkillContent(pluginRoot: string, skillPath: string) {
+export async function readPortablePluginSkillContent(
+  pluginRoot: string,
+  skillPath: string,
+  onWarning?: (message: string) => void,
+) {
   if (!packageRelative(skillPath) || basename(skillPath) !== "SKILL.md")
     throw new Error("Invalid plugin skill path.");
   const root = await realpath(pluginRoot);
@@ -542,9 +563,12 @@ export async function readPortablePluginSkillContent(pluginRoot: string, skillPa
   const raw = await readBoundedUtf8(handle, MAX_PLUGIN_SKILL_BYTES);
   const match = raw.match(FRONTMATTER_BLOCK);
   if (!match) throw new Error("Skill is missing YAML frontmatter.");
-  const meta = skillMetadata.parse(Bun.YAML.parse(match[1]!));
+  const frontmatter = Bun.YAML.parse(match[1]!);
+  const meta = skillMetadata.parse(frontmatter);
   if (meta.name !== basename(dirname(skillPath)))
     throw new Error("Skill name does not match its directory.");
+  const parsedOverride = parseSkillModelEffort(frontmatter);
+  for (const warning of parsedOverride.warnings) onWarning?.(warning);
   const body = raw
     .slice(match[0].length)
     .replace(/<!--[\s\S]*?-->/g, "")
@@ -567,7 +591,13 @@ export async function readPortablePluginSkillContent(pluginRoot: string, skillPa
     // No references directory; fine.
   }
 
-  return { name: meta.name, description: meta.description, body, references };
+  return {
+    name: meta.name,
+    description: meta.description,
+    body,
+    references,
+    ...(parsedOverride.override && { executionOverride: parsedOverride.override }),
+  };
 }
 
 /** Read one contained file under a plugin skill's `references/` directory. */

@@ -1,5 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { command as fixtureCommand } from "../brain-driver-fixture.ts";
+import {
+  attachEvidenceContext,
+  estimateEvidenceTokens,
+  MAX_EVIDENCE_PACKET_TOKENS,
+  sampleEvidenceBatch,
+  selectEvidenceWithinBudget,
+} from "./brain-evidence.ts";
 import {
   setup,
   nextBrainEvidence,
@@ -378,4 +385,124 @@ test("a changed owner or unrecognized stamp on either call breaks the retry proo
       .run(dispatchId);
     expect(await nextBrainEvidence(db, latest)).toBeNull();
   }
+});
+
+test("deterministic overflow sampling keeps high-signal items, strides the rest and obeys 24k tokens", () => {
+  const random = spyOn(Math, "random");
+  try {
+    const regular = Array.from({ length: 40 }, (_, index) => ({
+      sourceRef: `regular-${index}`,
+      text: `turn ${index} ` + "x".repeat(3_600),
+    }));
+    const items = [
+      {
+        value: { sourceRef: "correction", text: "No, I meant the current model" },
+        highSignal: true,
+      },
+      ...regular.map((value, index) => ({ value, highSignal: index === 17 })),
+    ];
+    const first = selectEvidenceWithinBudget(items);
+    const second = sampleEvidenceBatch(items);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    expect(random).not.toHaveBeenCalled();
+    expect(first.metadata).toMatchObject({
+      maxTokens: MAX_EVIDENCE_PACKET_TOKENS,
+      truncated: true,
+      sampled: true,
+      highSignalCandidates: 2,
+      highSignalPreserved: 2,
+    });
+    expect(first.metadata.stride).toBeGreaterThan(1);
+    expect(first.metadata.droppedItems).toBeGreaterThan(0);
+    expect(first.selected).toContain(items[0]!.value);
+    expect(first.selected).toContain(items[18]!.value);
+    expect(first.selected.length).toBeLessThan(items.length);
+    expect(first.selected.length).toBeGreaterThan(2);
+    expect(first.metadata.estimatedTokens).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
+    expect(estimateEvidenceTokens(first.selected)).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
+
+    const tiny = selectEvidenceWithinBudget([{ value: "small" }, { value: "also small" }]);
+    expect(tiny.metadata).toMatchObject({
+      truncated: false,
+      sampled: false,
+      includedItems: 2,
+      droppedItems: 0,
+    });
+  } finally {
+    random.mockRestore();
+  }
+});
+
+test("brain correction packets carry six preceding, two following and the root turn in context", async () => {
+  const { db, run } = setup();
+  const turns: string[] = [];
+  for (let index = 0; index < 11; index++) {
+    if (index === 7) turns.push(await run("Check the session voice", [voice]));
+    else if (index === 8) turns.push(await run("No, I meant the current model", [model]));
+    else if (index % 2 === 0) turns.push(await run("Check the current model", [model]));
+    else turns.push(await run("Check the session voice", [voice]));
+  }
+  const target = await nextBrainEvidence(db, { dispatchId: turns[8]!, recoveryOnly: true });
+  expect(target?.recovered).toBe(true);
+  expect(target?.context?.root).toMatchObject({
+    role: "root",
+    request: "Check requested model and effort",
+  });
+  expect(target?.context?.preceding).toHaveLength(6);
+  expect(target?.context?.following).toHaveLength(2);
+  const rootSequence = target?.context?.root?.sequence;
+  const firstPrecedingSequence = target?.context?.preceding[0]?.sequence;
+  expect(typeof rootSequence).toBe("number");
+  expect(typeof firstPrecedingSequence).toBe("number");
+  expect(rootSequence!).toBeLessThan(firstPrecedingSequence!);
+  expect(target?.context?.preceding.map((turn) => turn.sequence)).toEqual(
+    [...(target?.context?.preceding ?? [])].map((turn) => turn.sequence).toSorted((a, b) => a - b),
+  );
+  expect(target?.context?.preceding[5]?.request).toBe("Check saved session voice");
+  expect(JSON.stringify(target?.context)).not.toContain("synthetic");
+  expect(target?.budget).toMatchObject({
+    maxTokens: 24_000,
+    truncated: false,
+    sampled: false,
+    includedItems: 9,
+  });
+});
+
+test("packet budget thins oversized action lists without truncating identity fields", () => {
+  const sourceRef = "t3:019a2b3c-4d5e-7f8a-9b0c-1d2e3f4a5b6c:completed:completed";
+  const threadId = "thread:019a2b3c-4d5e-7f8a-9b0c-1d2e3f4a5b6c";
+  const previousSourceRef = "t3:019a2b3c-4d5e-7f8a-9b0c-000000000001:failed:failed";
+  const manyActions = Array.from({ length: 2_500 }, (_, index) => ({
+    kind: "dynamic_tool",
+    status: index === 42 ? "failed" : "completed",
+    tool: `mcp_tool_call_${index}`,
+  }));
+  const base = {
+    sourceRef,
+    threadId,
+    completedAt: "2026-12-17T22:00:00.000Z",
+    status: "completed" as const,
+    request: "Run the long deployment workflow ".repeat(200),
+    outcome: "Completed deployment summary ".repeat(200),
+    actions: manyActions,
+    previous: {
+      sourceRef: previousSourceRef,
+      threadId,
+      completedAt: "2026-12-17T21:55:00.000Z",
+      status: "failed" as const,
+      request: "Initial failed attempt ".repeat(100),
+      outcome: "Failed before retry ".repeat(100),
+      actions: manyActions.slice(0, 600),
+    },
+  };
+  const packet = attachEvidenceContext(base, [], { sourceRef, sequence: 10 });
+  expect(packet.sourceRef).toBe(sourceRef);
+  expect(packet.threadId).toBe(threadId);
+  expect(packet.completedAt).toBe(base.completedAt);
+  expect(packet.status).toBe("completed");
+  expect(packet.previous.sourceRef).toBe(previousSourceRef);
+  expect(packet.actions.length).toBeLessThan(manyActions.length);
+  expect(packet.budget.truncated).toBe(true);
+  expect(packet.budget.estimatedTokens).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
+  expect(estimateEvidenceTokens(packet)).toBeLessThanOrEqual(MAX_EVIDENCE_PACKET_TOKENS);
 });

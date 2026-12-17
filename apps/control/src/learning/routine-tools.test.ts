@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { nextEvidence } from "./history.ts";
-import { learningRoutineTools } from "./routine-tools.ts";
+import { learningRoutineTools, MAX_NIGHTLY_LESSONS } from "./routine-tools.ts";
 import { readSkill, sha256, writeSkill } from "./skill.ts";
 import { cleanup, databases, fixture, learnedSkill, project } from "./test-fixture.ts";
 
@@ -255,3 +255,70 @@ test("only an evidence read delivered to the model clears an earlier failed one"
   expect(tools.unserved()).toBe(true);
   await tools.close();
 });
+
+const lesson = (index: number) => {
+  const name = `lesson-${index}`;
+  return {
+    name,
+    content: learnedSkill(`Step ${index}.`).replace("name: retry-playback", `name: ${name}`),
+  };
+};
+
+test("nightly routine writes stop at five supported lessons, even with an oversized cap", async () => {
+  expect(MAX_NIGHTLY_LESSONS).toBe(5);
+  for (const maxWrites of [undefined, 99, Number.NaN]) {
+    const { file, stateFile, add } = fixture();
+    const workspace = project();
+    for (let index = 1; index <= 7; index++) add(index);
+    const tools = learningRoutineTools({ ledgerPath: file, statePath: stateFile, workspace }).bind({
+      runId: `run-${String(maxWrites)}`,
+      isCurrent: () => true,
+      maxWrites,
+    });
+    for (let index = 1; index <= 5; index++) {
+      expect(await tools.invoke("learning_next_evidence", {}, call)).toMatchObject({
+        kind: "untrusted",
+      });
+      const { name, content } = lesson(index);
+      expect(
+        await tools.invoke("learning_write_skill", { name, content, expected: "absent" }, call),
+      ).toMatchObject({ kind: "written", name });
+    }
+    expect(await tools.invoke("learning_next_evidence", {}, call)).toEqual({
+      kind: "exhausted",
+    });
+    expect(tools.counts()).toMatchObject({ served: 5, written: 5, refused: 0 });
+    expect(dbReviewed(stateFile)).toBe(5);
+    expect(await readSkill(workspace, "lesson-6")).toMatchObject({ sha256: null });
+    await tools.close();
+  }
+});
+
+test("an explicit smaller maxWrites is honored", async () => {
+  const { file, stateFile, add } = fixture();
+  const workspace = project();
+  for (let index = 1; index <= 3; index++) add(index);
+  const tools = learningRoutineTools({ ledgerPath: file, statePath: stateFile, workspace }).bind({
+    runId: "run-small",
+    isCurrent: () => true,
+    maxWrites: 2,
+  });
+  for (let index = 1; index <= 2; index++) {
+    await tools.invoke("learning_next_evidence", {}, call);
+    expect(
+      await tools.invoke("learning_write_skill", { ...lesson(index), expected: "absent" }, call),
+    ).toMatchObject({ kind: "written" });
+  }
+  expect(await tools.invoke("learning_next_evidence", {}, call)).toEqual({ kind: "exhausted" });
+  expect(dbReviewed(stateFile)).toBe(2);
+  await tools.close();
+});
+
+function dbReviewed(stateFile: string) {
+  const db = new Database(stateFile, { readonly: true });
+  try {
+    return (db.query("SELECT COUNT(*) AS n FROM reviewed").get() as { n: number }).n;
+  } finally {
+    db.close();
+  }
+}
