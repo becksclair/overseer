@@ -18,8 +18,10 @@ import {
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
 import { pinnedCompletionsFetch, PrivateApiKeyFile, storedKeyOnly } from "./chat-completions.ts";
+import { isContextOverflowError } from "./compaction.ts";
 
 export const FIREWORKS_PROVIDER = "fireworks";
+export const FIREWORKS_CONTEXT_WINDOW = 1_048_576;
 const FIREWORKS_KEY = /^fw_[A-Za-z0-9._~+/-]+=*$/u;
 // The experiment and native tool capture code are excluded from release binaries.
 const evaluation: ReturnType<typeof guestExperiment> = feature("DESKTOP_COMPARISON")
@@ -146,7 +148,7 @@ export function fireworksRoute(
     reasoning: true,
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
+    contextWindow: terra ? 128000 : FIREWORKS_CONTEXT_WINDOW,
     maxTokens: MAX_OUTPUT,
     compat: {
       supportsStore: false,
@@ -187,52 +189,82 @@ export function fireworksRoute(
     admit: (resend: boolean) => boolean;
     /** Asked before an overloaded request is sent again. */
     ready?: () => Promise<boolean>;
-  }) =>
-    pinnedCompletionsFetch(
-      baseUrl,
-      async (signal) =>
-        (await models.getAuth(FOREGROUND_PROVIDER, signal && { signal }))?.auth.apiKey,
-      {
-        label,
-        fields: observation?.desktop ? desktopFields : fields,
-        responses: evaluation?.responses,
-        overload: terra ? undefined : { delaysMs: OVERLOAD_DELAYS_MS, ready: observation?.ready },
-        measure:
-          evaluation &&
-          observation?.desktop &&
-          observation.task &&
-          observation.wireStep &&
-          observation.onAttempt
-            ? evaluation.forStep(observation.task, observation.wireStep, observation.onAttempt)
-            : undefined,
-        validate(body) {
-          if (
-            body.model !== id ||
-            body.reasoning_effort !== "high" ||
-            body.stream !== true ||
-            !Array.isArray(body.messages) ||
-            !body.messages.length ||
-            body[tokenLimit] !== MAX_OUTPUT ||
-            // Only the verified final group of a live observation may contain an image.
-            body.messages.some(
-              (message, index, messages) =>
-                (!observation?.image || index !== messages.length - 1) &&
-                Array.isArray(message.content) &&
-                message.content.some((part: { type?: string }) => part.type === "image_url"),
+  }): typeof fetch => {
+    const evalMeasure =
+      evaluation &&
+      observation?.desktop &&
+      observation.task &&
+      observation.wireStep &&
+      observation.onAttempt
+        ? evaluation.forStep(observation.task, observation.wireStep, observation.onAttempt)
+        : undefined;
+    return (async (...args: Parameters<typeof fetch>) => {
+      let overflowDetected = false;
+      const pinned = pinnedCompletionsFetch(
+        baseUrl,
+        async (signal) =>
+          (await models.getAuth(FOREGROUND_PROVIDER, signal && { signal }))?.auth.apiKey,
+        {
+          label,
+          fields: observation?.desktop ? desktopFields : fields,
+          responses: evaluation?.responses,
+          overload: terra ? undefined : { delaysMs: OVERLOAD_DELAYS_MS, ready: observation?.ready },
+          measure: async (body, send, signal) => {
+            overflowDetected = false;
+            const response = await (evalMeasure ? evalMeasure(body, send, signal) : send());
+            if (
+              !response.ok &&
+              (response.status === 400 || response.status === 413 || response.status === 422)
+            ) {
+              try {
+                // Classify context overflow without exposing any provider error body bytes.
+                const snippet = (await response.clone().text()).slice(0, 4096);
+                if (isContextOverflowError(snippet)) overflowDetected = true;
+              } catch {
+                // Ignore body read failures; default status-only error response applies.
+              }
+            }
+            return response;
+          },
+          validate(body) {
+            if (
+              body.model !== id ||
+              body.reasoning_effort !== "high" ||
+              body.stream !== true ||
+              !Array.isArray(body.messages) ||
+              !body.messages.length ||
+              body[tokenLimit] !== MAX_OUTPUT ||
+              // Only the verified final group of a live observation may contain an image.
+              body.messages.some(
+                (message, index, messages) =>
+                  (!observation?.image || index !== messages.length - 1) &&
+                  Array.isArray(message.content) &&
+                  message.content.some((part: { type?: string }) => part.type === "image_url"),
+              )
             )
-          )
-            throw new Error("Unexpected Fireworks Brain request");
-          observation?.validate(body);
-          if (observation?.desktop) body.parallel_tool_calls = true;
-          if (evaluation) body.stream_options = { include_usage: true };
-          if (terra) {
-            body.service_tier = "priority";
-            body.store = false;
-          } else body.context_length_exceeded_behavior = "error";
+              throw new Error("Unexpected Fireworks Brain request");
+            observation?.validate(body);
+            if (observation?.desktop) body.parallel_tool_calls = true;
+            body.stream_options = { include_usage: true };
+            if (terra) {
+              body.service_tier = "priority";
+              body.store = false;
+            } else body.context_length_exceeded_behavior = "error";
+          },
         },
-      },
-      observation?.admit,
-    );
+        observation?.admit,
+      );
+      const response = await pinned(...args);
+      if (!response.ok && overflowDetected) {
+        await response.body?.cancel();
+        return Response.json(
+          { error: { message: `${label} context_length_exceeded` } },
+          { status: response.status },
+        );
+      }
+      return response;
+    }) as typeof fetch;
+  };
   return {
     models,
     model,

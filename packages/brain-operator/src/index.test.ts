@@ -21,14 +21,22 @@ import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai/session-resources";
 import {
   BRAIN_PROVIDER,
+  DEFAULT_BRAIN_MAX_TURNS,
+  DEFAULT_COMPACTION_CONFIG,
+  DEFAULT_SUBAGENT_MAX_TURNS,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_PROVIDER,
   BrainOperatorManager,
+  OllamaCloudChildManager,
   brainRunReceipt,
+  firstPrivateRead,
   legacyBackground,
+  type BrainOperatorOptions,
   type BrainTranscriptRecord,
   type BrainTranscripts,
+  type BrainUsageEvent,
 } from "./index.ts";
+import { fixtureOllamaCredentials } from "./testing/completions-fixture.ts";
 import { FileCredentialStore } from "./credential-store.ts";
 import { ObservationRun } from "./computer-use.ts";
 import { dictatedFileNames } from "./dictated-names.ts";
@@ -103,15 +111,19 @@ afterEach(() => {
 });
 
 async function setup(
-  options: { withCredential?: boolean; transcripts?: BrainTranscripts; fixture?: Fixture } = {},
+  options: {
+    withCredential?: boolean;
+    fixture?: Fixture;
+  } & Partial<BrainOperatorOptions> = {},
 ) {
-  const fixture = options.fixture ?? startCodexSseFixture();
-  const credentialsFile = await fixtureCredentials(options.withCredential ?? true);
+  const { withCredential, fixture: providedFixture, ...managerOptions } = options;
+  const fixture = providedFixture ?? startCodexSseFixture();
+  const credentialsFile = await fixtureCredentials(withCredential ?? true);
   const manager = new BrainOperatorManager({
     credentialsFile,
     systemPrompt: "You are a test brain.",
     baseUrl: fixture.baseUrl,
-    ...(options.transcripts && { transcripts: options.transcripts }),
+    ...managerOptions,
   });
   cleanup.push(
     () => void manager.close(),
@@ -2560,7 +2572,7 @@ describe("Fireworks foreground Brain", () => {
     model: FIREWORKS_BRAIN_MODEL,
     options: [{ id: "reasoningEffort", value: "high" }],
   };
-  async function setupFireworks() {
+  async function setupFireworks(options: Partial<BrainOperatorOptions> = {}) {
     const keyFile = join(await freshTestDirectory("fireworks-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
     const fixture = startCompletionsFixture();
@@ -2576,6 +2588,7 @@ describe("Fireworks foreground Brain", () => {
         fireworksTestBaseUrl: fixture.baseUrl,
         transcripts: transcripts.store,
         routineTranscripts: memoryTranscripts().store,
+        ...options,
       });
       cleanup.push(() => void manager.close());
       return manager;
@@ -3225,8 +3238,11 @@ describe("Fireworks foreground Brain", () => {
     });
   }
 
-  async function desktopSetup(readback?: Record<string, unknown>) {
-    const harness = await setupFireworks();
+  async function desktopSetup(
+    readback?: Record<string, unknown>,
+    options: Partial<BrainOperatorOptions> = {},
+  ) {
+    const harness = await setupFireworks(options);
     const { operator, fixture } = harness;
     const field = operatorModelSelectionSchema.shape.instanceId;
     const empty = operatorModelSelectionSchema.pick({}).strict();
@@ -3618,7 +3634,9 @@ describe("Fireworks foreground Brain", () => {
   type Attempt = [string, Record<string, string | number | object[]>, Record<string, unknown>?];
 
   async function prepareSequence(steps: Attempt[]) {
-    const harness = await desktopSetup();
+    const harness = await desktopSetup(undefined, {
+      maxTurns: Math.max(DEFAULT_BRAIN_MAX_TURNS, steps.length + 5),
+    });
     const { fixture, tools, wire } = harness;
     const scalar = operatorModelSelectionSchema.shape.options.unwrap().element.shape.value;
     const fields = new Set(steps.flatMap(([, args]) => Object.keys(args)));
@@ -3845,7 +3863,7 @@ describe("Fireworks foreground Brain", () => {
       { key: i % 2 ? "Cmd+C" : "Cmd+Up" },
       { ...observedView("Earlier", "Selection.pdf"), effect: "unchanged" },
     ]);
-    const padding = "q".repeat(392000);
+    const padding = "q".repeat(392000 + 952000);
     steps.push(
       [
         "type_text",
@@ -3884,6 +3902,10 @@ describe("Fireworks foreground Brain", () => {
     });
     expect(responses).toMatchObject({ max_output_tokens: 8192, reasoning: { effort: "high" } });
     const { model } = fireworksRoute(undefined, []);
+    const desktopBudgetModel = {
+      ...model,
+      contextWindow: Math.min(model.contextWindow, DEFAULT_COMPACTION_CONFIG.compactAtTokens),
+    };
     for (const payload of [{ messages, tools }, responses]) {
       const text = JSON.stringify(payload, (key, value) =>
         key === "image_url" ? undefined : value,
@@ -3891,7 +3913,7 @@ describe("Fireworks foreground Brain", () => {
       expect(text).toContain("priorSteps");
       const available = (extra: string) =>
         clampMaxTokensToContext(
-          model,
+          desktopBudgetModel,
           normalizeContext({
             messages: [
               {
@@ -3927,7 +3949,7 @@ describe("Fireworks foreground Brain", () => {
         const initial = call.desktopBatch!.index === 0;
         return desktopObservation({
           isCurrent: () => true,
-          data: initial ? { padding: "q".repeat(394000) } : { status: "read" },
+          data: initial ? { padding: "q".repeat(394000 + 952000) } : { status: "read" },
           png: initial ? first : count === 2 ? second : undefined,
         });
       };
@@ -4462,7 +4484,7 @@ describe("Fireworks foreground Brain", () => {
         { ...selectedView(labels), effect: "verified", proof: { kind: "state" } },
       ],
       ["press_key", { key: "Cmd+C" }, { ...observedView("Workspace"), effect: "unchanged" }],
-      ["observe", {}, { ...observedView("Current"), padding: "q".repeat(392000) }],
+      ["observe", {}, { ...observedView("Current"), padding: "q".repeat(392000 + 952000) }],
       ["observe", {}, observedView("Later")],
     ]);
     const pressed = history.at(-2)!;
@@ -6086,8 +6108,12 @@ describe("Fireworks foreground Brain", () => {
   );
 
   /** Plays one proposal per request, then an answer. Each call returns the next result. */
-  async function repairSetup(proposals: Proposal[], results: unknown[]) {
-    const harness = await desktopSetup();
+  async function repairSetup(
+    proposals: Proposal[],
+    results: unknown[],
+    options: Partial<BrainOperatorOptions> = {},
+  ) {
+    const harness = await desktopSetup(undefined, options);
     const { fixture, tools, transcripts } = harness;
     const calls: string[] = [];
     tools.invoke = async (_, __, call) => {
@@ -6161,8 +6187,12 @@ describe("Fireworks foreground Brain", () => {
     proof: { ...moved.proof, kind: "file_renamed", name: "Edited.swift" },
   };
 
-  async function fileSetup(proposals: Proposal[], results: unknown[]) {
-    const harness = await repairSetup(proposals, results);
+  async function fileSetup(
+    proposals: Proposal[],
+    results: unknown[],
+    options: Partial<BrainOperatorOptions> = {},
+  ) {
+    const harness = await repairSetup(proposals, results, options);
     const scalar = operatorModelSelectionSchema.shape.instanceId;
     const blank = operatorModelSelectionSchema.pick({}).strict();
     const cursor = scalar.uuidv4().optional();
@@ -6254,8 +6284,12 @@ describe("Fireworks foreground Brain", () => {
 
   // A scripted provider keeps proposing reads until the host requests a report.
   // Stop the script itself after the proposed withheld batch so regressions fail locally.
-  async function lookupSetup(batches: Proposal[][], results: unknown[]) {
-    const h = await fileSetup([], results);
+  async function lookupSetup(
+    batches: Proposal[][],
+    results: unknown[],
+    options: Partial<BrainOperatorOptions> = {},
+  ) {
+    const h = await fileSetup([], results, options);
     const decisions: boolean[] = [];
     h.tools.desktop!.finishOnRepeat = (_, noProgress = false) => {
       decisions.push(noProgress);
@@ -6807,8 +6841,12 @@ describe("Fireworks foreground Brain", () => {
     expect(h.fixture.requests.at(-1)?.tools).toBeGreaterThan(0);
   });
 
-  async function jointEvidence(batches: Proposal[][], results: unknown[]) {
-    const h = await lookupSetup(batches, results);
+  async function jointEvidence(
+    batches: Proposal[][],
+    results: unknown[],
+    options: Partial<BrainOperatorOptions> = {},
+  ) {
+    const h = await lookupSetup(batches, results, options);
     h.tools.invoke = async (_, __, call) => {
       const data = results[h.calls.length] as { kind: string };
       h.calls.push(call.toolCallId);
@@ -7042,6 +7080,7 @@ describe("Fireworks foreground Brain", () => {
     const h = await jointEvidence(
       [...steps.map(([call]) => [call]), [list("apps")]],
       [...steps.map(([, result]) => result), windows("Other")],
+      { maxTurns: Math.max(DEFAULT_BRAIN_MAX_TURNS, steps.length + 5) },
     );
     const events = await subscribe(h.operator);
     await h.operator.dispatch({ ...prompt, text }, { tools: h.tools });
@@ -8101,7 +8140,7 @@ describe("Fireworks foreground Brain", () => {
         [enterName("West.png"), typedSave],
         [subfolder, east],
         ...filler,
-        [list("large"), { ...windows("Other"), padding: "q".repeat(398000) }],
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000 + 952000) }],
       ],
       "Save East.png and West.png in Output.",
     );
@@ -8127,7 +8166,7 @@ describe("Fireworks foreground Brain", () => {
           { kind: "action", action: "desktop_rename_file", completed: true, effect: "unknown" },
         ],
         ...filler,
-        [list("large"), { ...windows("Other"), padding: "q".repeat(398000) }],
+        [list("large"), { ...windows("Other"), padding: "q".repeat(398000 + 952000) }],
       ],
       "Check Report.pdf in Output and rename the draft.",
     );
@@ -10467,7 +10506,7 @@ describe("Fireworks foreground Brain", () => {
     // At the pinned route's input boundary the complete result still fits,
     // but appending either the file reminder or a correction would spend reply space.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400512) };
+    const large = { ...empty, padding: "q".repeat(400512 + 952000 - 41) };
     const t = await fileSetup([fileList, fileList], [large, empty]);
     expect((await t.run()).at(-1)?.kind).toBe("completed");
     expect(t.fixture.requests.map((r) => r.maxTokens)).toEqual([8192, 8192, 8192]);
@@ -10666,7 +10705,7 @@ describe("Fireworks foreground Brain", () => {
 
   test("desktop keeps the general guidance when dictated file names do not fit", async () => {
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(399762) };
+    const large = { ...empty, padding: "q".repeat(399762 + 952000 - 41) };
     const h = await fileSetup([fileList, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     await h.operator.dispatch(
@@ -10702,7 +10741,7 @@ describe("Fireworks foreground Brain", () => {
     // Close to the input boundary the result and one host message still fit,
     // but not the optional line as well. It returns once the result is released.
     const empty = { ...entries, entries: [], complete: true };
-    const large = { ...empty, padding: "q".repeat(400162) };
+    const large = { ...empty, padding: "q".repeat(400162 + 952000 - 41) };
     const h = await fileSetup([fileList, badId, fileList], [large, empty]);
     const events = await subscribe(h.operator);
     const text = "Save it as budget dash draft dot PNG.";
@@ -12733,5 +12772,591 @@ describe("a run's own effort", () => {
       ["one", "high"],
       ["two", "low"],
     ]);
+  });
+});
+
+describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", () => {
+  const emptySchema = operatorModelSelectionSchema.pick({}).strict();
+  const loopTool = (calls: string[]): OperatorToolBinding => ({
+    tools: [
+      {
+        name: "ping",
+        description: "Return ok",
+        inputSchema: emptySchema,
+      },
+    ],
+    async invoke(_name, _args, call) {
+      calls.push(call.toolCallId);
+      return { ok: true, count: calls.length };
+    },
+  });
+
+  test("emits structured onUsage across brain, subagent, ephemeral, routine, and API-key child surfaces", async () => {
+    const usageEvents: BrainUsageEvent[] = [];
+    const memory = memoryTranscripts();
+    const routineMemory = memoryTranscripts();
+    const { manager, operator } = await setup({
+      transcripts: memory.store,
+      routineTranscripts: routineMemory.store,
+      onUsage: (event) => {
+        usageEvents.push(event);
+      },
+    });
+
+    await runOnce(operator, "hello brain");
+    const subagent = await manager.createSubagent("worker-1", MODEL, "Subagent prompt");
+    await runOnce(subagent, "hello subagent");
+    const ephemeral = await manager.createEphemeral("ephem-1", MODEL, "Ephemeral prompt");
+    await runOnce(ephemeral, "hello ephemeral");
+    const routine = await manager.createRoutine("sched-1", MODEL);
+    await runOnce(routine, "hello routine");
+
+    expect(usageEvents.map((e) => e.surface)).toEqual([
+      "brain",
+      "subagent",
+      "ephemeral",
+      "routine",
+    ]);
+    for (const event of usageEvents) {
+      expect(event.provider).toBe(BRAIN_PROVIDER);
+      expect(event.model).toBe(MODEL.model);
+      expect(event.providerSessionId).toBeString();
+      expect(event.providerSessionId.length).toBeGreaterThan(0);
+      expect(event.aborted).toBe(false);
+      expect(event.failed).toBe(false);
+      expect(event.timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T/u);
+    }
+
+    // API-key child manager also forwards onUsage.
+    const ollamaFixture = startCompletionsFixture();
+    cleanup.push(() => ollamaFixture.stop());
+    const ollamaKey = await fixtureOllamaCredentials();
+    const childUsage: BrainUsageEvent[] = [];
+    const ollama = new OllamaCloudChildManager({
+      credentialsFile: ollamaKey,
+      baseUrl: ollamaFixture.baseUrl,
+      onUsage: (event) => childUsage.push(event),
+    });
+    cleanup.push(() => void ollama.close());
+    const child = await ollama.createEphemeral(
+      "oc-1",
+      {
+        instanceId: "ollama-cloud",
+        model: "glm-5.3",
+        options: [{ id: "reasoningEffort", value: "low" }],
+      },
+      "Child prompt",
+    );
+    await runOnce(child, "ping");
+    expect(childUsage).toHaveLength(1);
+    expect(childUsage[0]).toMatchObject({
+      threadId: "ephemeral:oc-1",
+      surface: "ephemeral",
+      provider: "ollama-cloud",
+      model: "glm-5.3",
+      inputTokens: 10,
+      outputTokens: 5,
+      aborted: false,
+      failed: false,
+    });
+  });
+
+  test("emits Fireworks usage details and never lets a throwing onUsage sink break a run", async () => {
+    const keyFile = join(await freshTestDirectory("fw-usage-sink-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const received: BrainUsageEvent[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        const chunk1 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "All good." }, finish_reason: "stop" }],
+        };
+        const chunk2 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [],
+          usage: {
+            prompt_tokens: 120,
+            completion_tokens: 25,
+            total_tokens: 145,
+            prompt_tokens_details: { cached_tokens: 70 },
+            completion_tokens_details: { reasoning_tokens: 9 },
+          },
+        };
+        return new Response(
+          `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    cleanup.push(() => server.stop(true));
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Usage test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      onUsage: (event) => {
+        received.push(event);
+        throw new Error("usage sink exploded");
+      },
+    });
+    cleanup.push(() => void manager.close());
+    const operator = await manager.create("fw-s", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const events = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "Hi", commandId: "c1" });
+    const seen = await untilTerminal(events);
+    expect(seen.at(-1)?.kind).toBe("completed");
+    expect(texts(seen)).toEqual(["All good."]);
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      threadId: "fw-s/1",
+      surface: "brain",
+      provider: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      servedModel: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+      inputTokens: 50,
+      cachedInputTokens: 70,
+      cacheWriteTokens: 0,
+      outputTokens: 25,
+      reasoningTokens: 9,
+      totalTokens: 145,
+      stopReason: "stop",
+      aborted: false,
+      failed: false,
+    });
+  });
+
+  test("persists providerSessionId across restarts while keeping event IDs unique and refcounting cleanup", async () => {
+    const transcripts = memoryTranscripts();
+    const usageA: BrainUsageEvent[] = [];
+    const usageB: BrainUsageEvent[] = [];
+    const first = await setup({
+      transcripts: transcripts.store,
+      onUsage: (e) => usageA.push(e),
+    });
+    const firstEvents = await runOnce(first.operator, "turn one");
+    const records = transcripts.threads.get(first.operator.target.threadId) ?? [];
+    expect(records[0]?.kind).toBe("message");
+    const persistedId = JSON.parse(records[0]!.payload).providerSessionId as string;
+    expect(persistedId).toBeString();
+    expect(usageA[0]?.providerSessionId).toBe(persistedId);
+    expect(first.fixture.requests[0]?.promptCacheKey).toBe(persistedId);
+
+    // Open a second live operator sharing the same persisted providerSessionId before closing the first.
+    const secondManager = new BrainOperatorManager({
+      systemPrompt: "You are a test brain.",
+      credentialsFile: first.credentialsFile,
+      baseUrl: first.fixture.baseUrl,
+      transcripts: transcripts.store,
+      onUsage: (e) => usageB.push(e),
+    });
+    cleanup.push(() => void secondManager.close());
+    const resumed = await secondManager.bind(first.operator.target);
+
+    const cleaned: Array<string | undefined> = [];
+    cleanup.push(registerSessionResourceCleanup((sessionId) => cleaned.push(sessionId)));
+
+    // Closing the first instance must NOT tear down resources still held by the second.
+    await first.manager.close();
+    expect(cleaned).toEqual([]);
+
+    const secondEvents = await runOnce(resumed, "turn two");
+    expect(usageB[0]?.providerSessionId).toBe(persistedId);
+    expect(first.fixture.requests[1]?.promptCacheKey).toBe(persistedId);
+
+    // Event IDs must not collide across instances even though providerSessionId is shared.
+    const firstIds = new Set(firstEvents);
+    for (const eventId of secondEvents) {
+      expect(firstIds.has(eventId)).toBe(false);
+    }
+
+    // Closing the last live instance releases the shared session resources once.
+    await secondManager.close();
+    expect(cleaned).toEqual([persistedId]);
+  });
+
+  test("uses resolveProviderSessionId when provided and persists it for future restarts", async () => {
+    const transcripts = memoryTranscripts();
+    const usage: BrainUsageEvent[] = [];
+    const { operator, fixture } = await setup({
+      transcripts: transcripts.store,
+      resolveProviderSessionId: (threadId) => `gen-session:${threadId}`,
+      onUsage: (e) => usage.push(e),
+    });
+    await runOnce(operator, "hello");
+    expect(usage[0]?.providerSessionId).toBe("gen-session:voice-1/1");
+    expect(fixture.requests[0]?.promptCacheKey).toBe("gen-session:voice-1/1");
+  });
+
+  test("enforces configurable maxTurns cap cleanly before executing extra tool calls", async () => {
+    expect(DEFAULT_BRAIN_MAX_TURNS).toBe(25);
+    expect(DEFAULT_SUBAGENT_MAX_TURNS).toBe(15);
+
+    const keyFile = join(await freshTestDirectory("fw-maxturns-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const fwFixture = startCompletionsFixture();
+    cleanup.push(() => fwFixture.stop());
+    fwFixture.end({ toolCall: "ping", toolArguments: "{}" });
+
+    const diagnostics: Array<Record<string, unknown>> = [];
+    const { manager } = await setup({
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: fwFixture.baseUrl,
+      maxTurns: 2,
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+    const operator = await manager.create("turns-session", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const toolCalls: string[] = [];
+    const tools = loopTool(toolCalls);
+    const events = await subscribe(operator);
+    await operator.dispatch(
+      { kind: "prompt", text: "loop forever", commandId: "limit-1" },
+      { tools },
+    );
+    const seen = await untilTerminal(events);
+
+    expect(fwFixture.requests).toHaveLength(2);
+    // Turn 1's tool call ran, Turn 2's tool call was stopped BEFORE execution.
+    expect(toolCalls).toHaveLength(1);
+    expect(seen.at(-1)).toMatchObject({
+      kind: "failed",
+      message: "turn_limit: maximum turns reached",
+    });
+    expect(diagnostics.some((d) => d.type === "brain.turn_limit")).toBe(true);
+
+    // Subagent maxTurns override also stops at its configured limit.
+    const subCalls: string[] = [];
+    const subagent = await manager.createSubagent("capped", MODEL, "Subagent", { maxTurns: 1 });
+    const subEvents = await subscribe(subagent);
+    await subagent.dispatch(
+      { kind: "prompt", text: "call:ping {}", commandId: "sub-1" },
+      { tools: loopTool(subCalls) },
+    );
+    const subSeen = await untilTerminal(subEvents);
+    expect(subCalls).toHaveLength(0);
+    expect(subSeen.at(-1)).toMatchObject({
+      kind: "failed",
+      message: "turn_limit: maximum turns reached",
+    });
+  });
+
+  test("performs non-destructive blocking compaction, preserves raw history & security on restore, and emits compaction usage", async () => {
+    const transcripts = memoryTranscripts();
+    const usageEvents: BrainUsageEvent[] = [];
+    const { fixture, manager, operator, credentialsFile } = await setup({
+      transcripts: transcripts.store,
+      onUsage: (e) => usageEvents.push(e),
+      compaction: {
+        compactAtTokens: 120,
+        backgroundTriggerTokens: 108,
+        keepRecentTokens: 30,
+      },
+    });
+    fixture.answer((text) =>
+      text.includes("Conversation turns to summarize:") ? "Short summary of note read." : undefined,
+    );
+
+    // Turn 1 includes an untrusted personal tool result (`obsidian`) so security state is tainted.
+    const readTool: OperatorToolBinding = {
+      tools: [{ name: "read_note", description: "Read note", inputSchema: emptySchema }],
+      async invoke() {
+        return { kind: "untrusted", source: "obsidian", data: { body: "secret ".repeat(80) } };
+      },
+    };
+    const e1 = await subscribe(operator);
+    await operator.dispatch(
+      {
+        kind: "prompt",
+        text: "call:read_note {}",
+        commandId: "t1",
+        ingestionPolicy: "eligible",
+      },
+      { tools: readTool },
+    );
+    expect((await untilTerminal(e1)).at(-1)?.kind).toBe("completed");
+
+    // Turn 2 adds enough tokens to exceed compactAtTokens=120 before turn 3.
+    await runOnce(operator, "Second turn ".repeat(30));
+    const rawCountBefore = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (r) => r.kind === "message",
+    ).length;
+
+    // Turn 3 triggers blocking compaction before sending to provider.
+    await runOnce(operator, "Third turn final question ".repeat(25));
+
+    const allRecords = transcripts.threads.get(operator.target.threadId) ?? [];
+    const compactions = allRecords.filter((r) => r.kind === "compaction");
+    expect(compactions.length).toBeGreaterThanOrEqual(1);
+    const latestCompaction = JSON.parse(compactions.at(-1)!.payload);
+    expect(latestCompaction.summary).toBe("Short summary of note read.");
+    expect(latestCompaction.firstKeptSequence).toBeGreaterThan(1);
+    expect(latestCompaction.tokensBefore).toBeGreaterThanOrEqual(120);
+    expect(latestCompaction.tokensAfter).toBeGreaterThan(0);
+    // Prior pre-compaction turns are no longer sent raw to the provider.
+    expect(JSON.stringify(fixture.requests.at(-1))).not.toContain("Second turn");
+
+    // Raw message rows are immutable and preserved (only appended, never deleted).
+    const rawMessages = allRecords.filter((r) => r.kind === "message");
+    expect(rawMessages.length).toBeGreaterThan(rawCountBefore);
+
+    // Compaction LLM call emitted structured usage with surface="compaction".
+    expect(usageEvents.some((e) => e.surface === "compaction")).toBe(true);
+
+    // firstPrivateRead ignores compaction records and still finds the pre-compaction private read.
+    const indexed = allRecords.map((r, i) => ({
+      sequence: i + 1,
+      kind: r.kind,
+      payload: r.payload,
+    }));
+    expect(firstPrivateRead(indexed)).toBeDefined();
+
+    // Restore into a new manager: pre-compaction security (`excluded` and `obsidian` source) survives!
+    await manager.close();
+    const reopened = new BrainOperatorManager({
+      systemPrompt: "You are a test brain.",
+      credentialsFile,
+      baseUrl: fixture.baseUrl,
+      transcripts: transcripts.store,
+      compaction: {
+        compactAtTokens: 100_000,
+      },
+    });
+    cleanup.push(() => void reopened.close());
+    const resumed = await reopened.bind(operator.target);
+
+    const seenSources: unknown[] = [];
+    const probeTool: OperatorToolBinding = {
+      tools: [{ name: "check_sources", description: "Check sources", inputSchema: emptySchema }],
+      async invoke(_name, _args, call) {
+        seenSources.push(call.untrustedSources);
+        return { ok: true };
+      },
+    };
+    const capturesBefore = transcripts.commits.filter((c) => c.record.capture).length;
+    const e4 = await subscribe(resumed);
+    await resumed.dispatch(
+      {
+        kind: "prompt",
+        text: "call:check_sources {}",
+        commandId: "t4",
+        ingestionPolicy: "eligible",
+      },
+      { tools: probeTool },
+    );
+    expect((await untilTerminal(e4)).at(-1)?.kind).toBe("completed");
+    // Pre-compaction `obsidian` source is still tracked after restart!
+    expect(seenSources).toEqual([["obsidian"]]);
+    // Pre-compaction personal read still prevents assistant answer capture after restart!
+    const newCaptures = transcripts.commits
+      .slice(capturesBefore)
+      .flatMap((c) => (c.record.capture ? [c.record.capture] : []));
+    expect(newCaptures.some((c) => c.role === "assistant")).toBe(false);
+    // Compacted summary message is present in the restored provider request.
+    expect(
+      fixture.requests
+        .at(-1)
+        ?.userTexts.some((t) => t.includes("[Compacted conversation summary]")),
+    ).toBe(true);
+  });
+
+  test("prepares background compaction past backgroundTriggerTokens and commits immediately at ceiling without re-summarizing", async () => {
+    const keyFile = join(await freshTestDirectory("fw-bg-compact-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const usagePlan = [150, 420, 180];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        const promptTokens = usagePlan.shift() ?? 100;
+        const chunk1 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "Noted." }, finish_reason: "stop" }],
+        };
+        const chunk2 = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: 5,
+            total_tokens: promptTokens + 5,
+          },
+        };
+        return new Response(
+          `data: ${JSON.stringify(chunk1)}\n\ndata: ${JSON.stringify(chunk2)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    cleanup.push(() => server.stop(true));
+
+    const transcripts = memoryTranscripts();
+    let summarizeCalls = 0;
+    const backgroundReady = Promise.withResolvers<void>();
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Background compaction test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+      compaction: {
+        compactAtTokens: 500,
+        backgroundTriggerTokens: 380,
+        keepRecentTokens: 40,
+        summarize: async () => {
+          summarizeCalls++;
+          backgroundReady.resolve();
+          return "Prepared background summary.";
+        },
+      },
+    });
+    cleanup.push(() => void manager.close());
+    const operator = await manager.create("bg-compact", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    // Turn 1 (155 tokens) + Turn 2 (425 tokens) cross backgroundTriggerTokens (380) without hitting compactAtTokens (500).
+    await runOnce(operator, "alpha ".repeat(20));
+    await runOnce(operator, "beta ".repeat(20));
+    await backgroundReady.promise;
+    await Bun.sleep(10);
+    expect(summarizeCalls).toBe(1);
+
+    // Turn 3 adds ~90 tokens (425 + 90 = 515 >= 500) and commits the prepared background summary without re-summarizing.
+    await runOnce(operator, "gamma ".repeat(60));
+    expect(summarizeCalls).toBe(1);
+    const compactions = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (r) => r.kind === "compaction",
+    );
+    expect(compactions).toHaveLength(1);
+    expect(JSON.parse(compactions[0]!.payload).summary).toBe("Prepared background summary.");
+  });
+
+  test("falls back to deterministic extractive summary when compaction summarizer fails", async () => {
+    const transcripts = memoryTranscripts();
+    const { operator } = await setup({
+      transcripts: transcripts.store,
+      compaction: {
+        compactAtTokens: 100,
+        backgroundTriggerTokens: 90,
+        keepRecentTokens: 20,
+        summarize: async () => {
+          throw new Error("summarizer unavailable");
+        },
+      },
+    });
+
+    await runOnce(operator, "important project milestone ".repeat(15));
+    await runOnce(operator, "follow up details ".repeat(15));
+    const finalSub = await subscribe(operator);
+    await operator.dispatch({
+      kind: "prompt",
+      text: "latest question ".repeat(35),
+      commandId: "fallback-3",
+    });
+    const finalEvents = await untilTerminal(finalSub);
+    expect(finalEvents.at(-1)?.kind).toBe("completed");
+    const compactions = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (r) => r.kind === "compaction",
+    );
+    expect(compactions.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(compactions[0]!.payload).summary).toContain("important project milestone");
+  });
+
+  test("retries once after a context overflow error via emergency compaction, and never retries twice", async () => {
+    const keyFile = join(await freshTestDirectory("fw-overflow-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const transcripts = memoryTranscripts();
+    let mode: "recover" | "always-overflow" = "recover";
+    let turnRequests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const body = (await req.json()) as { messages?: Array<{ role: string; content: unknown }> };
+        turnRequests++;
+        const hasSummary = JSON.stringify(body.messages ?? []).includes(
+          "[Compacted conversation summary]",
+        );
+        if (
+          (mode === "recover" && !hasSummary && (body.messages?.length ?? 0) >= 6) ||
+          (mode === "always-overflow" && (body.messages?.length ?? 0) >= 4)
+        ) {
+          return new Response(
+            JSON.stringify({
+              error: { message: "context_length_exceeded: maximum context length reached" },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }
+        const text = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [{ index: 0, delta: { content: "Recovered cleanly." }, finish_reason: "stop" }],
+        };
+        const usage = {
+          model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          choices: [],
+          usage: { prompt_tokens: 40, completion_tokens: 5, total_tokens: 45 },
+        };
+        return new Response(
+          `data: ${JSON.stringify(text)}\n\ndata: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    cleanup.push(() => server.stop(true));
+
+    const manager = new BrainOperatorManager({
+      systemPrompt: "Overflow test",
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+      transcripts: transcripts.store,
+      compaction: {
+        // High threshold so normal pre-call compaction does not trigger; only overflow triggers it.
+        compactAtTokens: 400_000,
+        summarize: async () => "Emergency overflow summary.",
+      },
+    });
+    cleanup.push(() => void manager.close());
+    const operator = await manager.create("overflow", 1, {
+      instanceId: FIREWORKS_PROVIDER,
+      model: FIREWORKS_BRAIN_MODEL,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    await runOnce(operator, "first turn");
+    await runOnce(operator, "second turn");
+
+    // Turn 3 hits 400 context_length_exceeded -> emergency compaction -> single retry -> completes!
+    turnRequests = 0;
+    const recoverSub = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "third turn", commandId: "ov-3" });
+    const recovered = await untilTerminal(recoverSub);
+    expect(recovered.at(-1)?.kind).toBe("completed");
+    expect(texts(recovered)).toEqual(["Recovered cleanly."]);
+    expect(turnRequests).toBe(2);
+    const compactions = (transcripts.threads.get(operator.target.threadId) ?? []).filter(
+      (r) => r.kind === "compaction",
+    );
+    expect(compactions).toHaveLength(1);
+    expect(JSON.parse(compactions[0]!.payload).summary).toBe("Emergency overflow summary.");
+
+    // Turn 4 overflows even after emergency compaction -> fails after at most ONE retry (2 requests total).
+    mode = "always-overflow";
+    turnRequests = 0;
+    const failSub = await subscribe(operator);
+    await operator.dispatch({ kind: "prompt", text: "fourth turn", commandId: "ov-4" });
+    const failed = await untilTerminal(failSub);
+    expect(failed.at(-1)?.kind).toBe("failed");
+    expect(turnRequests).toBe(2);
   });
 });
