@@ -60,6 +60,7 @@ import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
+import type { CameraSessions } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
 import {
@@ -240,6 +241,10 @@ export type GoogleContactsReadBinding = {
 
 export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
+  /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
+  camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
+  /** Whether a voice call is up on this session for a camera to join. */
+  canStartCamera?: (sessionId: string) => boolean;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
   port?: number;
   hostname?: string;
@@ -397,16 +402,29 @@ const errorCode = (error: unknown) =>
     : "invalid_request";
 
 const OPENAI_CALL_BODY_MAX_BYTES = 1_100_000;
+/** A 640 by 360 JPEG is about 60 KB. The grayscale copy is a quarter of that size each way. */
+const MAX_CAMERA_FRAME_BYTES = 2 * 1024 * 1024;
+const MAX_LUMA_BYTES = 256 * 1024;
+
 class RequestBodyTooLarge extends Error {}
 
 async function readBoundedRequestBody(request: Request, maxBytes: number): Promise<string> {
+  return new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBoundedRequestBytes(request, maxBytes),
+  );
+}
+
+async function readBoundedRequestBytes(
+  request: Request,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null && Number(declaredLength) > maxBytes) {
     await request.body?.cancel().catch(() => {});
     throw new RequestBodyTooLarge("Request body is too large");
   }
   const reader = request.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -434,7 +452,14 @@ async function readBoundedRequestBody(request: Request, maxBytes: number): Promi
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return bytes;
+}
+
+/** Reads a `640x360` header. */
+function imageSize(value: string | null): { width: number; height: number } | undefined {
+  const match = /^(\d{1,4})x(\d{1,4})$/u.exec(value ?? "");
+  const size = { width: Number(match?.[1]), height: Number(match?.[2]) };
+  return size.width > 0 && size.height > 0 ? size : undefined;
 }
 
 function sessionCatalogLimit(url: URL): number {
@@ -755,6 +780,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
     string,
     { epoch: number; serverClearSeq: number; minClientGen: number; captureSequence: number }
   >();
+  /** Whether this window still owns the session's current connection. */
+  const isDesktopConnection = (sessionId: string, clientId: string, epoch: number) => {
+    const current = ledger.currentSessionConnection(sessionId);
+    if (current?.connectionEpoch !== epoch || current.owner !== "desktop") return false;
+    return [...clients.values()].some(
+      (data) =>
+        data.clientId === clientId &&
+        data.sessionId === sessionId &&
+        data.epoch === epoch &&
+        data.owner === "desktop" &&
+        data.principal.kind === "admin",
+    );
+  };
   const snapshotFenceFor = (sessionId: string, epoch: number) => {
     const existing = snapshotFence.get(sessionId);
     if (existing && existing.epoch === epoch) return existing;
@@ -1353,6 +1391,75 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request", 400);
         }
       }
+      if (url.pathname === "/v1/camera" && request.method === "GET")
+        return json({ available: options.camera !== undefined && authenticated.kind === "admin" });
+      const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
+      if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        const { camera } = options;
+        if (!camera) return errorResponse("unavailable", "The camera is not available", 404);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(cameraMatch[1]!);
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        const cameraId = request.headers.get("x-camera-id") ?? "";
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        if (!/^[A-Za-z0-9-]{8,64}$/u.test(cameraId))
+          return errorResponse("invalid_request", "x-camera-id is required", 400);
+        const refused = () =>
+          errorResponse("forbidden", "This is not an active desktop connection", 403);
+        if (!isDesktopConnection(sessionId, clientId, epoch)) return refused();
+        if (request.method === "DELETE") {
+          camera.stop(sessionId, cameraId);
+          return new Response(null, { status: 204 });
+        }
+
+        const atMs = Number(request.headers.get("x-frame-at-ms") ?? Number.NaN);
+        const size = imageSize(request.headers.get("x-frame-size"));
+        const lumaSize = imageSize(request.headers.get("x-luma-size"));
+        const lumaBytes = lumaSize ? lumaSize.width * lumaSize.height : 0;
+        if (!Number.isFinite(atMs) || atMs < 0 || !size || !lumaSize || lumaBytes > MAX_LUMA_BYTES)
+          return errorResponse("invalid_request", "Frame time and sizes are required", 400);
+        let bytes: Uint8Array;
+        try {
+          bytes = await readBoundedRequestBytes(request, MAX_CAMERA_FRAME_BYTES);
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid camera frame",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        const jpeg = bytes.subarray(lumaBytes);
+        if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8)
+          return errorResponse("invalid_request", "A JPEG frame is required", 400);
+        // The window can disconnect, or the call can end, while the frame is still arriving.
+        if (!isDesktopConnection(sessionId, clientId, epoch)) return refused();
+        if (!camera.isOn(sessionId) && !options.canStartCamera?.(sessionId))
+          return errorResponse("unavailable", "The camera needs a voice call", 503);
+        const taken = camera.frame({
+          sessionId,
+          connectionEpoch: epoch,
+          cameraId,
+          atMs,
+          ...size,
+          jpeg,
+          luma: { ...lumaSize, data: bytes.subarray(0, lumaBytes) },
+        });
+        return taken
+          ? new Response(null, { status: 204 })
+          : errorResponse("conflict", "This camera was switched off", 409);
+      }
       const snapshotMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/snapshots$/);
       if (snapshotMatch && (request.method === "POST" || request.method === "DELETE")) {
         if (authenticated.kind !== "admin")
@@ -1372,23 +1479,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
             "x-client-id and x-connection-epoch are required",
             401,
           );
-        const isLiveDesktop = () => {
-          const currentSession = ledger.currentSessionConnection(sessionId);
-          if (
-            !currentSession ||
-            currentSession.connectionEpoch !== epoch ||
-            currentSession.owner !== "desktop"
-          )
-            return false;
-          return [...clients.values()].some(
-            (data) =>
-              data.clientId === clientId &&
-              data.sessionId === sessionId &&
-              data.epoch === epoch &&
-              data.owner === "desktop" &&
-              data.principal.kind === "admin",
-          );
-        };
+        const isLiveDesktop = () => isDesktopConnection(sessionId, clientId, epoch);
         if (!isLiveDesktop())
           return errorResponse(
             "forbidden",
@@ -2571,8 +2662,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       close(socket) {
         const closedData = socket.data;
         clients.delete(socket);
-        if (closedData.sessionId && closedData.epoch)
+        if (closedData.sessionId && closedData.epoch) {
           options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
+          options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
+        }
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
         if (
@@ -3724,6 +3817,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       if (closed) return;
       closed = true;
       options.desktopAccess?.close();
+      options.camera?.closeAll();
       codingApprovals.close();
       reminders.stop();
       await routines.stop();

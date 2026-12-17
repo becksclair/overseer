@@ -1,0 +1,291 @@
+import {
+  createChatVision,
+  createSceneWatcher,
+  type Answer,
+  type FrameBuffer,
+  type SceneClock,
+  type SceneWatcher,
+  type VisionClient,
+} from "@overseer/camera-vision";
+
+const FIREWORKS_URL = "https://api.fireworks.ai/inference/v1";
+const CAMERA_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+/** A slower look than this no longer fits a spoken conversation. */
+const LOOK_TIMEOUT_MS = 8_000;
+
+/** Frames arrive about four times a second, so a gap this long means the picture has frozen. */
+const FROZEN_AFTER_MS = 3_000;
+/** A camera that went quiet without a stop, such as a crashed window, ends here. */
+const LOST_AFTER_MS = 10_000;
+/** Least time between two scene notes to the voice model. Each one uses its context. */
+const SCENE_NOTE_EVERY_MS = 10_000;
+
+/** One camera image with the small grayscale copy used to compare frames. Held in memory only. */
+export interface CameraUpload {
+  sessionId: string;
+  connectionEpoch: number;
+  /** New each time the user switches the camera on. */
+  cameraId: string;
+  /** Milliseconds since that camera's first frame. */
+  atMs: number;
+  width: number;
+  height: number;
+  jpeg: Uint8Array;
+  luma: { width: number; height: number; data: Uint8Array };
+}
+
+export type CameraNote = { kind: "on" } | { kind: "off" } | { kind: "scene"; text: string };
+
+type Watcher = SceneWatcher & { readonly buffer: FrameBuffer };
+
+export interface CameraSessionsOptions {
+  createWatcher: (clock: SceneClock, onError: (message: string) => void) => Watcher;
+  /** Silent context for the voice model. Returns false when it could not be taken. */
+  note: (sessionId: string, note: CameraNote) => boolean;
+  now?: () => number;
+  log?: (message: string) => void;
+}
+
+interface Camera {
+  sessionId: string;
+  connectionEpoch: number;
+  cameraId: string;
+  watcher: Watcher;
+  clock: SceneClock;
+  /** When this camera's first frame was taken, on this machine's clock. */
+  startedAt: number;
+  lastAtMs: number;
+  lastArrivedAt: number;
+  frames: number;
+  questions: number;
+  failures: number;
+  notedAt: number;
+  notedId?: string;
+  lost: Timer;
+}
+
+/** Camera images go straight to the model's host, whatever proxy the process has set. */
+const directFetch = ((url: string, init?: RequestInit) =>
+  fetch(url, { ...init, proxy: false } as unknown as RequestInit)) as typeof fetch;
+
+/**
+ * The scene watcher the live camera uses, chosen in docs/spikes/camera-vision-2026-12-17.md.
+ * `readKey` runs for every look, so removing the key file stops the camera's access at once.
+ */
+export function createCameraWatcher(
+  readKey: () => Promise<string | undefined>,
+): CameraSessionsOptions["createWatcher"] {
+  const eyes: VisionClient = {
+    model: CAMERA_MODEL,
+    async look(request) {
+      const apiKey = await readKey().catch(() => undefined);
+      if (!apiKey)
+        return {
+          ok: false,
+          reason: "refused",
+          message: "No usable Fireworks key",
+          model: CAMERA_MODEL,
+          latencyMs: 0,
+        };
+      return createChatVision({
+        apiKey,
+        model: CAMERA_MODEL,
+        baseUrl: FIREWORKS_URL,
+        reasoningEffort: "none",
+        temperature: 0,
+        timeoutMs: LOOK_TIMEOUT_MS,
+        fetch: directFetch,
+      }).look(request);
+    },
+  };
+  return (clock, onError) =>
+    createSceneWatcher({
+      approach: "reexamine",
+      clock,
+      describer: eyes,
+      examiner: eyes,
+      onError,
+    });
+}
+
+/**
+ * The cameras that are on, at most one per voice session.
+ *
+ * Frames and descriptions live in memory and go when the camera stops, the window disconnects, the
+ * call ends or the frames stop arriving. Logs carry counts, timings and cost, never what was seen.
+ */
+export class CameraSessions {
+  readonly #options: CameraSessionsOptions;
+  readonly #now: () => number;
+  readonly #cameras = new Map<string, Camera>();
+  /** Cameras that were stopped. A frame still on its way must not switch one back on. */
+  readonly #stopped = new Set<string>();
+
+  constructor(options: CameraSessionsOptions) {
+    this.#options = options;
+    this.#now = options.now ?? (() => performance.now());
+  }
+
+  /** Takes a frame. False means this camera was stopped, so the sender must stop too. */
+  frame(upload: CameraUpload): boolean {
+    if (this.#stopped.has(upload.cameraId)) return false;
+    let camera = this.#cameras.get(upload.sessionId);
+    if (
+      camera &&
+      (camera.cameraId !== upload.cameraId || camera.connectionEpoch !== upload.connectionEpoch)
+    ) {
+      this.#end(camera);
+      camera = undefined;
+    }
+    camera ??= this.#start(upload);
+
+    const arrivedAt = this.#now();
+    camera.lastArrivedAt = arrivedAt;
+    camera.lost.refresh();
+    // Uploads can overtake each other. The later picture is the one worth having.
+    if (upload.atMs <= camera.lastAtMs) return true;
+    camera.lastAtMs = upload.atMs;
+    // The quickest upload so far is the best estimate, and no frame is ever from the future.
+    camera.startedAt = Math.min(camera.startedAt, arrivedAt - upload.atMs);
+    camera.frames += 1;
+
+    const current = camera;
+    void current.watcher
+      .offer({
+        frame: {
+          id: `f-${String(current.frames).padStart(6, "0")}`,
+          atMs: upload.atMs,
+          mime: "image/jpeg",
+          bytes: upload.jpeg,
+          width: upload.width,
+          height: upload.height,
+        },
+        luma: upload.luma,
+      })
+      .catch((error: unknown) =>
+        this.#failed(current, error instanceof Error ? error.message : "a frame was refused"),
+      );
+    this.#note(current);
+    return true;
+  }
+
+  /** Whether the camera is on for this session, even if its picture has just frozen. */
+  isOn(sessionId: string): boolean {
+    return this.#cameras.has(sessionId);
+  }
+
+  /** Looks for the answer to a spoken question. Returns what to tell the user. */
+  async ask(sessionId: string, question: string): Promise<string> {
+    const camera = this.#cameras.get(sessionId);
+    if (!camera) return "The camera is off, so I can't see anything.";
+    if (this.#now() - camera.lastArrivedAt > FROZEN_AFTER_MS)
+      return "The camera picture has frozen, so I can't tell what's there now.";
+
+    camera.questions += 1;
+    const startedAt = this.#now();
+    const answer = await camera.watcher.ask({
+      id: `q-${camera.questions}`,
+      text: question,
+      askedAtMs: camera.clock.now(),
+    });
+    this.#options.log?.(
+      `Camera question ${camera.questions}: ${answer.outcome} in ${Math.round(this.#now() - startedAt)} ms, ${answer.frameIds.length} frames cited, ${dollars(answer.usage.costUsd)}`,
+    );
+    if (this.#cameras.get(sessionId) !== camera)
+      return "The camera went off before I could finish looking.";
+    return spoken(answer);
+  }
+
+  /** The user switched this camera off. Works before its first frame has arrived, too. */
+  stop(sessionId: string, cameraId: string): void {
+    this.#remember(cameraId);
+    const camera = this.#cameras.get(sessionId);
+    if (camera?.cameraId === cameraId) this.#end(camera);
+  }
+
+  /** The call ended, or the session was deleted. */
+  closeSession(sessionId: string): void {
+    const camera = this.#cameras.get(sessionId);
+    if (camera) this.#end(camera);
+  }
+
+  /** A window disconnected. A camera from a newer connection stays on. */
+  closeConnection(sessionId: string, connectionEpoch: number): void {
+    const camera = this.#cameras.get(sessionId);
+    if (camera?.connectionEpoch === connectionEpoch) this.#end(camera);
+  }
+
+  closeAll(): void {
+    for (const camera of this.#cameras.values()) this.#end(camera);
+  }
+
+  #start(upload: CameraUpload): Camera {
+    const now = this.#now();
+    const clock: SceneClock = { now: () => this.#now() - camera.startedAt };
+    const lost = setTimeout(() => {
+      if (this.#cameras.get(upload.sessionId) === camera) this.#end(camera);
+    }, LOST_AFTER_MS);
+    lost.unref?.();
+    const camera: Camera = {
+      sessionId: upload.sessionId,
+      connectionEpoch: upload.connectionEpoch,
+      cameraId: upload.cameraId,
+      watcher: this.#options.createWatcher(clock, (message) => this.#failed(camera, message)),
+      clock,
+      startedAt: now - upload.atMs,
+      lastAtMs: -1,
+      lastArrivedAt: now,
+      frames: 0,
+      questions: 0,
+      failures: 0,
+      notedAt: Number.NEGATIVE_INFINITY,
+      lost,
+    };
+    this.#cameras.set(upload.sessionId, camera);
+    this.#options.log?.("Camera on");
+    return camera;
+  }
+
+  #end(camera: Camera): void {
+    clearTimeout(camera.lost);
+    this.#remember(camera.cameraId);
+    this.#cameras.delete(camera.sessionId);
+    const { costUsd } = camera.watcher.usage();
+    camera.watcher.close();
+    this.#options.note(camera.sessionId, { kind: "off" });
+    this.#options.log?.(
+      `Camera off: ${camera.frames} frames, ${camera.questions} questions, ${camera.failures} failures, ${dollars(costUsd)} for descriptions`,
+    );
+  }
+
+  #remember(cameraId: string): void {
+    this.#stopped.add(cameraId);
+    // An id is only reused by frames already on their way, so old ones are safe to forget.
+    if (this.#stopped.size > 64) this.#stopped.delete(this.#stopped.values().next().value!);
+  }
+
+  #failed(camera: Camera, message: string): void {
+    camera.failures += 1;
+    if (camera.failures === 1) this.#options.log?.(`Camera: ${message}`);
+  }
+
+  #note(camera: Camera): void {
+    // Repeated with each frame, because a call that reconnects has not been told.
+    this.#options.note(camera.sessionId, { kind: "on" });
+    const now = this.#now();
+    if (now - camera.notedAt < SCENE_NOTE_EVERY_MS) return;
+    const latest = camera.watcher.buffer.observations({ knownAtMs: camera.clock.now() }).at(-1);
+    if (!latest || latest.id === camera.notedId) return;
+    if (!this.#options.note(camera.sessionId, { kind: "scene", text: latest.text })) return;
+    camera.notedAt = now;
+    camera.notedId = latest.id;
+  }
+}
+
+function spoken(answer: Answer): string {
+  return answer.outcome === "failed" ? "I couldn't get a proper look just then." : answer.text;
+}
+
+function dollars(costUsd: number | null): string {
+  return costUsd === null ? "cost unknown" : `$${costUsd.toFixed(5)}`;
+}

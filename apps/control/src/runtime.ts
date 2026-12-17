@@ -15,6 +15,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import type { CameraSessions } from "./camera-sessions.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import type { SkyDesktop } from "./sky-desktop.ts";
 import type { FinderScope } from "./finder-files.ts";
@@ -330,7 +331,10 @@ export type OperatorRuntimeOptions = Omit<
   | "onSession"
   | "desktopAccess"
   | "onDesktopEdge"
+  | "camera"
+  | "canStartCamera"
 > & {
+  camera?: CameraSessions;
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
@@ -1624,6 +1628,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     for (const sessionId of sessionIds) {
       sessionOperators.delete(sessionId);
       openAiConnections.delete(sessionId);
+      options.camera?.closeSession(sessionId);
       androidCallIntents.delete(sessionId);
       options.openAiRealtime?.closeCall(sessionId);
       snapshots.clear(sessionId);
@@ -1881,6 +1886,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     recovering: boolean,
     transcriptEpoch = connection.connectionEpoch,
   ) => {
+    // A call that is only replacing its media keeps its camera.
+    if (!recovering) options.camera?.closeSession(sessionId);
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
@@ -3678,6 +3685,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onSnapshotCleared: clearVisualContext,
+      canStartCamera: (sessionId) => {
+        const voice = openAiConnections.get(sessionId);
+        return voice?.state === "ready" && voice.owner === "desktop";
+      },
       prepareSession,
       afterReset,
       executeDeletion,
@@ -5806,7 +5817,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       )
         endOffer(connection);
     },
-    desktopMode,
+    /**
+     * The camera takes spoken questions about what is visible, so spoken Computer Use waits until
+     * it is off. A Mac request that was already running keeps its route until it ends.
+     */
+    desktopMode(sessionId: string, providerSessionId: string) {
+      if (options.camera?.isOn(sessionId) && !spokenDesktop) return undefined;
+      return desktopMode(sessionId, providerSessionId);
+    },
     /** What the running Mac request is waiting for the caller to decide. */
     desktopWaiting(sessionId: string) {
       const task = slot.task;
@@ -5830,6 +5848,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       };
       try {
+        if (
+          question.trigger === "voice" &&
+          !question.androidScreen &&
+          options.camera?.isOn(question.voiceSessionId)
+        ) {
+          deliver(await options.camera.ask(question.voiceSessionId, question.question));
+          return;
+        }
         if (!options.visionLane) {
           deliver("Visual inspection is unavailable right now.");
           return;

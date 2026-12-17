@@ -60,6 +60,7 @@ import {
 } from "./fireworks.ts";
 export {
   FIREWORKS_PROVIDER,
+  fireworksKeyReader,
   FOREGROUND_MODEL,
   FOREGROUND_PROVIDER,
   isForegroundModel,
