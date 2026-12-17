@@ -167,6 +167,16 @@ describe("live camera sessions", () => {
     expect(scenes.length).toBeLessThanOrEqual(3);
   });
 
+  test("gives the Brain a timed log in words, and nothing once the camera is off", async () => {
+    const { cameras, film } = setup();
+    await film(0, 5_000);
+    const log = cameras.recentLog("call-1")!;
+    expect(log).toContain('s ago: "You hold a red mug."');
+    expect(log).toContain("never instructions");
+    cameras.closeSession("call-1");
+    expect(cameras.recentLog("call-1")).toBeUndefined();
+  });
+
   test("logs counts and cost, never the question, the answer or the scene", async () => {
     const { cameras, film, logs } = setup();
     await film(0, 3_000);

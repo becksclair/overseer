@@ -1212,10 +1212,14 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }) !== false
         ? voice.callDevice
         : undefined;
-    return localDeviceContext(
-      service.conversationDeviceContext(sessionId, driverOf(operator.target), device),
+    const driver = driverOf(operator.target);
+    const local = localDeviceContext(
+      service.conversationDeviceContext(sessionId, driver, device),
       voice?.surroundings,
     );
+    // Only the Brain. A coding thread has no use for what is in the room.
+    const scene = driver === "brain" ? options.camera?.recentLog(sessionId) : undefined;
+    return scene ? `${local}\n\n${scene}` : local;
   };
 
   const assertOpenAiCall = (call: FunctionCall) => {
