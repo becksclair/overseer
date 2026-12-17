@@ -203,18 +203,23 @@ public final class CameraFrameFilter<Payload> {
     return min(1.0, worstBlock / 255.0)
   }
 
-  /// Returns true when this luma plane would pass the change threshold (or is the first frame),
-  /// letting callers skip expensive JPEG encoding for static frames that will never be emitted.
-  public func wouldAccept(_ luma: LumaPlane) -> Bool {
-    guard let last = lastKept else { return true }
-    return Self.changeBetween(luma, last.luma, maxShift: maxShift) >= threshold
-  }
-
   public func offer(
     payload: Payload,
     luma: LumaPlane,
     atMs: Int64,
     angularVelDegPerSec: Double?
+  ) -> Kept? {
+    offer(luma: luma, atMs: atMs, angularVelDegPerSec: angularVelDegPerSec) { payload }
+  }
+
+  /// Evaluates motion stability, closes any elapsed window first so `lastKept` is current, and
+  /// invokes `makePayload` lazily only when the incoming frame qualifies (first frame or
+  /// `change >= threshold`). Never appends empty/nil payloads into `pending` or `lastKept`.
+  public func offer(
+    luma: LumaPlane,
+    atMs: Int64,
+    angularVelDegPerSec: Double?,
+    makePayload: () -> Payload?
   ) -> Kept? {
     if !Self.isMotionStable(angularVelDegPerSec, maxAngularVelDegPerSec: maxAngularVelDegPerSec) {
       blurDropCount += 1
@@ -226,6 +231,7 @@ public final class CameraFrameFilter<Payload> {
     lastOfferedAtMs = atMs
 
     if lastKept == nil {
+      guard let payload = makePayload() else { return nil }
       let first = Kept(
         payload: payload,
         luma: luma,
@@ -246,15 +252,17 @@ public final class CameraFrameFilter<Payload> {
     if windowStartMs == nil { windowStartMs = atMs }
 
     let change = Self.changeBetween(luma, lastKept!.luma, maxShift: maxShift)
-    pending.append(
-      Kept(
-        payload: payload,
-        luma: luma,
-        atMs: atMs,
-        change: change,
-        sharpness: Self.sharpness(luma)
+    if change >= threshold, let payload = makePayload() {
+      pending.append(
+        Kept(
+          payload: payload,
+          luma: luma,
+          atMs: atMs,
+          change: change,
+          sharpness: Self.sharpness(luma)
+        )
       )
-    )
+    }
     return closed
   }
 

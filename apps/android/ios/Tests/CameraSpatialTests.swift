@@ -253,12 +253,32 @@ private func testFrameFilter() {
   let edgeChange = CameraFrameFilter<String>.changeBetween(edgeA, edgeB, maxShift: 0)
   check(edgeChange > 0.3, "partial edge block change detected (\(edgeChange))")
 
-  // 4. wouldAccept matches change threshold.
-  let filter2 = CameraFrameFilter<String>()
-  check(filter2.wouldAccept(p1), "wouldAccept true before first frame")
-  _ = filter2.offer(payload: "f0", luma: p1, atMs: 0, angularVelDegPerSec: 1.0)
-  check(!filter2.wouldAccept(p1Same), "wouldAccept false for static frame")
-  check(filter2.wouldAccept(p2Changed), "wouldAccept true for changed frame")
+  // 4. Lazy payload builder skips static frames and uses post-window-close lastKept on A -> B -> A.
+  let lazyFilter = CameraFrameFilter<String>()
+  var buildCount = 0
+  let f0 = lazyFilter.offer(luma: p1, atMs: 0, angularVelDegPerSec: 1.0) {
+    buildCount += 1
+    return "scene-A-0"
+  }
+  check(f0?.payload == "scene-A-0" && buildCount == 1, "first frame builds payload once")
+  let staticDrop = lazyFilter.offer(luma: p1Same, atMs: 100, angularVelDegPerSec: 1.0) {
+    buildCount += 1
+    return "static"
+  }
+  check(staticDrop == nil && buildCount == 1, "static frame skips lazy payload builder")
+  let f1Pending = lazyFilter.offer(luma: p2Changed, atMs: 250, angularVelDegPerSec: 1.0) {
+    buildCount += 1
+    return "scene-B"
+  }
+  check(f1Pending == nil && buildCount == 2, "changed frame B enters pending window")
+  let f1Emitted = lazyFilter.offer(luma: p1Same, atMs: 550, angularVelDegPerSec: 1.0) {
+    buildCount += 1
+    return "scene-A-return"
+  }
+  check(f1Emitted?.payload == "scene-B", "window closes and promotes scene-B to lastKept")
+  check(buildCount == 3, "returning to scene-A builds payload against updated lastKept (scene-B)")
+  let f2Emitted = lazyFilter.flush()
+  check(f2Emitted?.payload == "scene-A-return", "scene-A return emits cleanly with non-empty payload")
 }
 
 @main

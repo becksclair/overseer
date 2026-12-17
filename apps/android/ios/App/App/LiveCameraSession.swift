@@ -710,36 +710,51 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
     guard let luma = extractLuma(from: pixelBuffer) else { return }
 
-    // Gate JPEG encoding so static desk-stand frames don't run CIContext/Metal on every 4 fps tick.
-    let needsJpeg = traceRecorder != nil || keepaliveDue || frameFilter.wouldAccept(luma)
-    var encoded: EncodedFrame?
-    if needsJpeg {
-      encoded = encodeJpeg(from: pixelBuffer)
-      if let encoded, let traceRecorder {
-        traceRecorder.record(
-          atMs: atMs,
-          jpeg: encoded.jpeg,
-          poseTrackJsonLine: CameraPoseMath.toPoseTrackJsonLine(atMs: atMs, pose: pose)
-        )
+    // Lazily encode JPEG at most once per frame: only when tracing, keeping alive, or when the
+    // filter actually accepts the frame against the post-window-close `lastKept`.
+    var encodedCache: EncodedFrame?
+    var encodeAttempted = false
+    let ensureEncoded: () -> EncodedFrame? = {
+      if !encodeAttempted {
+        encodeAttempted = true
+        encodedCache = self.encodeJpeg(from: pixelBuffer)
       }
-      if encoded == nil && (keepaliveDue || frameFilter.wouldAccept(luma)) {
-        return
-      }
+      return encodedCache
     }
 
-    let payload = FramePayload(
-      jpeg: encoded?.jpeg ?? Data(),
-      width: encoded?.width ?? 0,
-      height: encoded?.height ?? 0,
-      pose: pose
-    )
+    if let traceRecorder, let encoded = ensureEncoded() {
+      traceRecorder.record(
+        atMs: atMs,
+        jpeg: encoded.jpeg,
+        poseTrackJsonLine: CameraPoseMath.toPoseTrackJsonLine(atMs: atMs, pose: pose)
+      )
+    }
 
     let kept = frameFilter.offer(
-      payload: payload,
       luma: luma,
       atMs: atMs,
       angularVelDegPerSec: pose.angularVelDegPerSec
-    )
+    ) {
+      guard let encoded = ensureEncoded() else { return nil }
+      return FramePayload(
+        jpeg: encoded.jpeg,
+        width: encoded.width,
+        height: encoded.height,
+        pose: pose
+      )
+    }
+
+    let keepalivePayload: FramePayload?
+    if kept == nil && keepaliveDue, let encoded = ensureEncoded() {
+      keepalivePayload = FramePayload(
+        jpeg: encoded.jpeg,
+        width: encoded.width,
+        height: encoded.height,
+        pose: pose
+      )
+    } else {
+      keepalivePayload = nil
+    }
 
     stateLock.lock()
     if closed || generation != bindGeneration {
@@ -747,10 +762,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       return
     }
     let upload: PendingUpload?
-    if let kept, !kept.payload.jpeg.isEmpty {
+    if let kept {
       upload = PendingUpload(atMs: kept.atMs, payload: kept.payload, luma: kept.luma)
-    } else if keepaliveDue, !payload.jpeg.isEmpty {
-      upload = PendingUpload(atMs: atMs, payload: payload, luma: luma)
+    } else if let keepalivePayload {
+      upload = PendingUpload(atMs: atMs, payload: keepalivePayload, luma: luma)
     } else {
       upload = nil
     }
