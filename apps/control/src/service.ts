@@ -314,6 +314,12 @@ export type ControlServiceOptions = {
   endOpenAiCall?: (
     request: OpenAiCallEndRequest,
   ) => { closed: boolean } | Promise<{ closed: boolean }>;
+  setAnalysisMode?: (request: {
+    sessionId: string;
+    connectionEpoch: number;
+    active: boolean;
+    forget?: boolean;
+  }) => { active: boolean } | Promise<{ active: boolean }>;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
@@ -2553,6 +2559,46 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return json(await options.threadModel(sessionId, choice));
         } catch (error) {
           return requestFailure(error, "model_selection_failed");
+        }
+      }
+      const analysisModeMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/analysis-mode$/);
+      if (analysisModeMatch && request.method === "POST") {
+        if (!options.setAnalysisMode)
+          return errorResponse("unavailable", "Analysis mode is unavailable", 503);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(analysisModeMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID");
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
+        try {
+          if (authenticated.kind === "device")
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          const body = JSON.parse(await readBoundedRequestBody(request, 8192)) as Record<
+            string,
+            unknown
+          >;
+          if (
+            typeof body.active !== "boolean" ||
+            (body.forget !== undefined && typeof body.forget !== "boolean") ||
+            typeof body.connectionEpoch !== "number" ||
+            !Number.isInteger(body.connectionEpoch) ||
+            body.connectionEpoch < 1
+          )
+            throw new Error("Invalid analysis mode request");
+          return json(
+            await options.setAnalysisMode({
+              sessionId,
+              connectionEpoch: body.connectionEpoch,
+              active: body.active,
+              ...(body.forget !== undefined ? { forget: body.forget } : {}),
+            }),
+          );
+        } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", "Analysis mode request is too large", 413);
+          return requestFailure(error, "invalid_request");
         }
       }
       const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);

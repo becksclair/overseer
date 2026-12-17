@@ -2231,10 +2231,7 @@ export class OpenAiLiveGateway {
       : undefined;
     const analysisPhrase =
       role === "user" && route ? analysisModePhrase(text, call.assistantName) : undefined;
-    const isAnalysisTurn =
-      call.analysis === true ||
-      analysisPhrase?.kind === "enter" ||
-      (analysisPhrase?.kind === "exit" && call.analysis === true);
+    const isAnalysisTurn = call.analysis === true || analysisPhrase?.kind === "enter";
     const finished: DialogueTurn = {
       role,
       text,

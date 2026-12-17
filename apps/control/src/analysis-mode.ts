@@ -194,7 +194,7 @@ export class AnalysisModeCoordinator {
           : { ok: false, reason: "Analysis stream ended before completion.", cancelled: true };
       } finally {
         if (current.activeAbort === abort) current.activeAbort = undefined;
-        await stream.return?.(undefined).catch(() => undefined);
+        abort.abort();
       }
     };
 

@@ -89,27 +89,34 @@ export class AffectTraceRing {
       typeof input.timestampMs === "number" && Number.isFinite(input.timestampMs)
         ? input.timestampMs
         : this.now();
-    const raw = Object.fromEntries(
-      Object.entries({
-        triggerReason: input.triggerReason,
-        baselineReady: input.baselineReady,
-        baselineSamples: input.baselineSamples,
-        smoothedDeltas: input.smoothedDeltas,
-        fatigue: input.fatigue,
-        contradictions: input.contradictions,
-        perceivedState: input.perceivedState,
-        topState: input.topState,
-        socialAction: input.socialAction,
-        effectiveAction: input.effectiveAction,
-        suppressedReason: input.suppressedReason,
-        cueText: input.cueText,
-        ownerGateStatus: input.ownerGateStatus,
-        cooldownRemainingMs: input.cooldownRemainingMs,
-        analysisSuppressed: input.analysisSuppressed,
-      }).filter(([, value]) => value !== undefined),
-    );
-    const safe = sanitize(raw, environmentSecrets(process.env));
-    delete safe.truncated;
+    const secrets = environmentSecrets(process.env);
+    // Sanitize each field value individually under a neutral key so disk-log key redaction
+    // (which scrubs `perceivedState` / `cueText` in persistent diagnostics) never blanks out
+    // the RAM-only affect trace, while credentials, data URIs, and encoded blobs stay scrubbed.
+    const cleanValue = <T>(value: T): T => {
+      const wrapped = sanitize({ value }, secrets);
+      return wrapped.value as T;
+    };
+    const safe: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries({
+      triggerReason: input.triggerReason,
+      baselineReady: input.baselineReady,
+      baselineSamples: input.baselineSamples,
+      smoothedDeltas: input.smoothedDeltas,
+      fatigue: input.fatigue,
+      contradictions: input.contradictions,
+      perceivedState: input.perceivedState,
+      topState: input.topState,
+      socialAction: input.socialAction,
+      effectiveAction: input.effectiveAction,
+      suppressedReason: input.suppressedReason,
+      cueText: input.cueText,
+      ownerGateStatus: input.ownerGateStatus,
+      cooldownRemainingMs: input.cooldownRemainingMs,
+      analysisSuppressed: input.analysisSuppressed,
+    })) {
+      if (value !== undefined) safe[key] = cleanValue(value);
+    }
 
     let trace = this.sessions.get(sessionId);
     if (!trace) {
