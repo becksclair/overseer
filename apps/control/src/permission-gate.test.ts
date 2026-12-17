@@ -20,11 +20,13 @@ import type { OperatorContract, OperatorToolBinding } from "@overseer/operator-c
 import type { CodingWorkerHost } from "@overseer/t3-operator";
 import { z } from "zod";
 import { command, task } from "./brain-driver-fixture.ts";
+import { BrainSubagentCoordinator } from "./brain-subagents.ts";
 import type { DraftDelivery } from "./daemon-drafts.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import type { DaemonToolTrigger } from "./daemon-tool-policy.ts";
 import { Ledger } from "./ledger.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { portableMcpRead } from "./portable-mcp-registry.ts";
 import { PortableMcp } from "./portable-mcp.ts";
 import { createControlService, type ControlServiceOptions } from "./service.ts";
@@ -389,21 +391,54 @@ test("P02 a source label cannot leave its attribute, and a result shaped like an
 
 test("P03 a read-only wake is offered no effect, and calling one directly changes nothing", async () => {
   let classified = 0;
-  const gate = await startGate(() => ({
-    judgeToolIntent: async () => {
-      classified++;
-      return "aligned";
-    },
-  }));
+  let pool: PortableMcpPool | undefined;
+  let subagents: BrainSubagentCoordinator | undefined;
+  const gate = await startGate((ledger) => {
+    const stateDirectory = mkdtempSync(join(tmpdir(), "overseer-p03-plugins-"));
+    pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory,
+    });
+    subagents = new BrainSubagentCoordinator({
+      brain: {
+        createSubagent: async () => {
+          throw new Error("read-only wake must never spawn subagents");
+        },
+        discard: async () => {},
+      },
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool,
+      stateDirectory,
+      resolveModel: () => MODEL,
+    });
+    cleanups.push(async () => {
+      await subagents?.close();
+      await pool?.close();
+      rmSync(stateDirectory, { recursive: true, force: true });
+    });
+    return {
+      brainSubagents: subagents,
+      judgeToolIntent: async () => {
+        classified++;
+        return "aligned";
+      },
+    };
+  });
   const owner = await gate.connect("wake");
   const scope = await owner.begin("c1");
   const gatedNames = Object.keys(gate.gated);
-  expect(gate.tools(scope).names).toEqual(expect.arrayContaining(gatedNames));
+  expect(gate.tools(scope).names).toEqual(expect.arrayContaining([...gatedNames, "spawn_agent"]));
 
   const wake = gate.tools(scope, "read-only");
   expect(wake.names).toEqual(["list_watch_rules"]);
   const before = gate.effects();
-  for (const [name, args] of Object.entries(gate.gated))
+  for (const [name, args] of [
+    ...Object.entries(gate.gated),
+    ["spawn_agent", { agent_type: "plugin", task_name: "evil", message: "run", plugins: ["x"] }],
+    ["list_plugins", {}],
+  ] as [string, unknown][])
     expect({
       name,
       result: await wake.invoke(name, args, {

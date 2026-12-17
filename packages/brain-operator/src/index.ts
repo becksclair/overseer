@@ -406,7 +406,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
   ): Promise<BrainOperator> {
     this.#assertOpen();
     const foreground = model.instanceId === FOREGROUND_PROVIDER;
-    if (foreground && (policy.budget || policy.toolless || !isForegroundSelection(model)))
+    if (foreground && (policy.budget || !isForegroundSelection(model)))
       throw new OperatorBackendError(
         "Fireworks requires the foreground Brain router with high effort",
       );

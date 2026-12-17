@@ -168,7 +168,10 @@ test("evaluatePluginToolPermission enforces ask, allow_low_risk, and full_access
 
   expect(evaluatePluginToolPermission("allow_low_risk", { readOnlyHint: true })).toBe("allow");
   expect(evaluatePluginToolPermission("allow_low_risk", { destructiveHint: false })).toBe("allow");
-  expect(evaluatePluginToolPermission("allow_low_risk", undefined)).toBe("allow");
+  expect(evaluatePluginToolPermission("allow_low_risk", undefined)).toBe("require_approval");
+  expect(evaluatePluginToolPermission("allow_low_risk", { readOnlyHint: false })).toBe(
+    "require_approval",
+  );
   expect(evaluatePluginToolPermission("allow_low_risk", { destructiveHint: true })).toBe(
     "require_approval",
   );

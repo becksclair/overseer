@@ -12,11 +12,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
+import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
+import { createControlService } from "./service.ts";
 
 /** Lightweight deterministic fake Brain operator for subagent coordinator tests. */
 function makeFakeBrainFactory(
@@ -476,6 +478,62 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     expect(await pendingDecision).toBe(true);
     expect(approvals.currentCard(scope)).toBeUndefined();
 
+    // Unannotated non-read-only tool is treated as destructive per MCP default semantics.
+    const unannotatedCall = authorize({
+      plugin: "media-mcp",
+      server: "media",
+      tool: {
+        name: "add_transfer",
+        inputSchema: { type: "object" },
+      },
+      arguments: { url: "magnet:?xt=urn:btih:123" },
+      permissionTier: "allow_low_risk",
+      decision: "require_approval",
+    });
+    expect(approvals.currentCard(scope)?.args.destructive).toBe(true);
+    approvals.respond(
+      {
+        protocolVersion: 1,
+        eventId: "ev-deny-unannotated",
+        commandId: "cmd-deny-unannotated",
+        type: "ApprovalRespond",
+        sessionId,
+        provider: "openai",
+        connectionEpoch: 1,
+        taskId: "task-1",
+        source: "desktop",
+        ingestionPolicy: "exclude",
+        createdAt: new Date().toISOString(),
+        payload: { approvalId: approvals.currentCard(scope)!.approvalId, decision: "deny" },
+      },
+      scope,
+      false,
+    );
+    expect(await unannotatedCall).toBe(false);
+
+    // Even decision="allow" must be denied once the parent dispatch is no longer current.
+    let active = false;
+    const staleAuthorize = approvals.bind(
+      scope,
+      () => active,
+      () => true,
+      () => {},
+    );
+    expect(
+      await staleAuthorize({
+        plugin: "sky-bifrost-mcp",
+        server: "sky-bifrost",
+        tool: {
+          name: "now_playing",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: true },
+        },
+        arguments: {},
+        permissionTier: "allow_low_risk",
+        decision: "allow",
+      }),
+    ).toBe(false);
+
     // Subagent AbortSignal clears the approval card immediately and strips hidden/control chars.
     const abortCtrl = new AbortController();
     const abortedCall = authorize({
@@ -497,6 +555,127 @@ test("PluginApprovals bubbles require_approval calls to native ActionApproval ca
     expect(approvals.currentCard(scope)).toBeUndefined();
   } finally {
     approvals.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ControlService binds plugin subagent tools on read-only voice turns while keeping Analysis Mode replay read-only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-service-subagents-"));
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  ledger.operatorDriver = "brain";
+  const pool = new PortableMcpPool({
+    grants: new PortableMcpGrants(ledger.database),
+    stateStore: ledger.plugins,
+    stateDirectory: join(dir, "plugin-state"),
+  });
+  const coordinator = new BrainSubagentCoordinator({
+    brain: makeFakeBrainFactory(async () => "ok"),
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: join(dir, "plugin-state"),
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+  let activeScope: DaemonToolScope | undefined;
+  const service = createControlService({
+    ledger,
+    authenticate: () => ({ kind: "admin" }),
+    prepareSession: async () => ({ commit() {}, rollback() {} }),
+    activeToolDispatch: () => activeScope,
+    brainSubagents: coordinator,
+  });
+  const sessionId = "voice-plugin-session";
+  const socket = new WebSocket(`ws://127.0.0.1:${service.port}/v1/control`, {
+    headers: { "x-client-id": "desktop-test" },
+  } as unknown as string[]);
+  const frames: Array<{ type: string; connectionEpoch?: number }> = [];
+  socket.addEventListener("message", ({ data }) => frames.push(JSON.parse(String(data))));
+  socket.addEventListener("open", () =>
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        sessionId,
+        provider: "openai",
+        owner: "desktop",
+        actionApprovalCards: 1,
+        pluginApprovalCards: 1,
+      }),
+    ),
+  );
+
+  try {
+    const deadline = performance.now() + 2_000;
+    let epoch: number | undefined;
+    while (performance.now() < deadline && epoch === undefined) {
+      const found = frames.find((f) => f.type === "session");
+      if (found?.connectionEpoch !== undefined) epoch = found.connectionEpoch;
+      else await Bun.sleep(5);
+    }
+    expect(epoch).toBeDefined();
+    const generation = ledger.operatorGeneration(sessionId)!;
+    activeScope = {
+      sessionId,
+      connectionEpoch: epoch!,
+      ownerId: "desktop-test",
+      taskId: "task-voice-1",
+      dispatchId: "dispatch-voice-1",
+      threadGeneration: generation.threadGeneration,
+      contextEpoch: generation.contextEpoch,
+    };
+
+    // Generic read-only turns (e.g., wakes or attachment-downgraded turns) do NOT get subagents.
+    const genericReadOnly = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+    );
+    expect(genericReadOnly).toBeDefined();
+    const genericNames = genericReadOnly!.tools.map((t) => t.name);
+    expect(genericNames).not.toContain("list_plugins");
+    expect(genericNames).not.toContain("spawn_agent");
+    expect(genericNames).not.toContain("send_input");
+
+    // Live voice delegations opt in via allowVoicePlugins=true and expose list_plugins + spawn_agent.
+    const voiceTools = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+      undefined,
+      undefined,
+      false,
+      true,
+    );
+    expect(voiceTools).toBeDefined();
+    const voiceNames = voiceTools!.tools.map((t) => t.name);
+    expect(voiceNames).toContain("list_plugins");
+    expect(voiceNames).toContain("spawn_agent");
+    expect(voiceNames).toContain("send_input");
+
+    // Analysis Mode replay keeps strictly read-only inspection tools.
+    const replayTools = service.bindOperatorTools(
+      activeScope,
+      "read-only",
+      Promise.resolve(true),
+      () => true,
+      undefined,
+      undefined,
+      true,
+    );
+    const replayNames = replayTools!.tools.map((t) => t.name);
+    expect(replayNames).toContain("list_plugins");
+    expect(replayNames).toContain("list_agents");
+    expect(replayNames).toContain("read_agent");
+    expect(replayNames).not.toContain("spawn_agent");
+    expect(replayNames).not.toContain("send_input");
+    expect(replayNames).not.toContain("close_agent");
+  } finally {
+    socket.close();
+    await service.close();
+    await coordinator.close();
+    await pool.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
   }

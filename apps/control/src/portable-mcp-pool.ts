@@ -43,7 +43,8 @@ export function evaluatePluginToolPermission(
   if (tier === "full_access") return "allow";
   if (annotations?.readOnlyHint === true) return "allow";
   if (tier === "allow_low_risk") {
-    return annotations?.destructiveHint === true ? "require_approval" : "allow";
+    // Per MCP ToolAnnotations semantics, destructiveHint defaults to true when omitted.
+    return annotations?.destructiveHint === false ? "allow" : "require_approval";
   }
   return "require_approval";
 }
