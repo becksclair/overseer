@@ -1,0 +1,259 @@
+import type { BrainOperatorManager } from "@overseer/brain-operator";
+import type {
+  OperatorContract,
+  OperatorModelSelection,
+  OperatorToolBinding,
+} from "@overseer/operator-contract";
+import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import {
+  ANALYSIS_BRAIN_SYSTEM_PROMPT,
+  createAnalysisToolBinding,
+  type AnalysisSessionStateSnapshot,
+  type FlightRecorderReader,
+} from "./analysis-tools.ts";
+
+export type AnalysisBrainFactory = Pick<BrainOperatorManager, "createEphemeral" | "discard">;
+
+export type AnalysisModeTurnDeps = {
+  model: OperatorModelSelection;
+  flightRecorder?: FlightRecorderReader;
+  affectTrace?: Pick<AffectTraceRing, "query">;
+  getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
+  getSessionToolBinding?: () =>
+    | OperatorToolBinding
+    | undefined
+    | Promise<OperatorToolBinding | undefined>;
+  getSecrets?: () => Iterable<string>;
+  onProtectText?: (text: string) => void;
+};
+
+export type AnalysisModeAnswer =
+  | { ok: true; text: string }
+  | { ok: false; reason: string; cancelled?: boolean };
+
+type ActiveAnalysisSession = {
+  epoch: number;
+  model: OperatorModelSelection;
+  operatorPromise: Promise<OperatorContract>;
+  activeAbort?: AbortController;
+  queue: Promise<void>;
+};
+
+const safeChildSegment = (sessionId: string) =>
+  sessionId.replace(/[^A-Za-z0-9._-]+/gu, "_") || "session";
+
+/**
+ * Owns the ephemeral Analysis Brain lifecycle per voice session.
+ *
+ * Each Analysis Mode entry spins up a fresh non-persisted Brain thread (`ephemeral:analysis-...`)
+ * with its own diagnostic prompt and inspector tools (`inspect_flight_recorder`,
+ * `inspect_affect_history`, `inspect_session_state`, `replay_tool`), leaving the session's main
+ * Brain thread, SQLite `brain_transcript_entries`, and Hindsight memory untouched.
+ */
+export class AnalysisModeCoordinator {
+  readonly #brain: AnalysisBrainFactory;
+  readonly #sessions = new Map<string, ActiveAnalysisSession>();
+  #nextEpoch = 0;
+  #commandSeq = 0;
+  #closed = false;
+
+  constructor(brain: AnalysisBrainFactory) {
+    this.#brain = brain;
+  }
+
+  isActive(sessionId: string): boolean {
+    return this.#sessions.has(sessionId);
+  }
+
+  enter(sessionId: string, model: OperatorModelSelection): number {
+    if (this.#closed) throw new Error("AnalysisModeCoordinator is closed");
+    const existing = this.#sessions.get(sessionId);
+    if (existing) return existing.epoch;
+
+    const epoch = ++this.#nextEpoch;
+    const childId = `analysis-${safeChildSegment(sessionId)}-${epoch}`;
+    const operatorPromise = this.#brain.createEphemeral(
+      childId,
+      model,
+      ANALYSIS_BRAIN_SYSTEM_PROMPT,
+      {
+        allowTools: true,
+        admit: () => !this.#closed && this.#sessions.get(sessionId)?.epoch === epoch,
+      },
+    );
+    // Avoid unhandled rejection if exit happens before ask awaits creation.
+    void operatorPromise.catch(() => undefined);
+
+    this.#sessions.set(sessionId, {
+      epoch,
+      model,
+      operatorPromise,
+      queue: Promise.resolve(),
+    });
+    return epoch;
+  }
+
+  async exit(sessionId: string): Promise<void> {
+    const active = this.#sessions.get(sessionId);
+    if (!active) return;
+    this.#sessions.delete(sessionId);
+    active.activeAbort?.abort();
+    const operator = await active.operatorPromise.catch(() => undefined);
+    if (operator) {
+      await this.#brain.discard(operator).catch(() => undefined);
+    }
+  }
+
+  async ask(
+    sessionId: string,
+    question: string,
+    deps: AnalysisModeTurnDeps,
+  ): Promise<AnalysisModeAnswer> {
+    if (this.#closed) return { ok: false, reason: "Analysis mode coordinator is closed." };
+    const active = this.#sessions.get(sessionId);
+    if (!active) {
+      return { ok: false, reason: "Analysis mode is not active.", cancelled: true };
+    }
+
+    const epoch = active.epoch;
+    const abort = new AbortController();
+    const hadPrior = active.activeAbort !== undefined;
+    active.activeAbort?.abort();
+    active.activeAbort = abort;
+
+    const run = async (): Promise<AnalysisModeAnswer> => {
+      try {
+        const current = this.#sessions.get(sessionId);
+        if (this.#closed || !current || current.epoch !== epoch || abort.signal.aborted) {
+          return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+        }
+
+        let operator: OperatorContract;
+        try {
+          operator = await current.operatorPromise;
+        } catch (error) {
+          return {
+            ok: false,
+            reason:
+              error instanceof Error
+                ? `Analysis brain unavailable: ${error.message}`
+                : "Analysis brain unavailable.",
+          };
+        }
+
+        if (
+          this.#closed ||
+          this.#sessions.get(sessionId)?.epoch !== epoch ||
+          abort.signal.aborted
+        ) {
+          return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+        }
+
+        if (hadPrior) {
+          const drainAbort = new AbortController();
+          const onParentAbort = () => drainAbort.abort();
+          abort.signal.addEventListener("abort", onParentAbort, { once: true });
+          try {
+            const abortStream = await operator.events(drainAbort.signal);
+            const abortDispatch = await operator
+              .dispatch({
+                kind: "abort",
+                commandId: `analysis-abort-${epoch}-${++this.#commandSeq}`,
+              })
+              .catch(() => undefined);
+            if (abortDispatch?.kind === "accepted") {
+              for await (const event of abortStream) {
+                if (
+                  event.kind === "completed" ||
+                  event.kind === "failed" ||
+                  event.kind === "cancelled"
+                ) {
+                  break;
+                }
+              }
+            }
+          } finally {
+            abort.signal.removeEventListener("abort", onParentAbort);
+            drainAbort.abort();
+          }
+          if (
+            this.#closed ||
+            this.#sessions.get(sessionId)?.epoch !== epoch ||
+            abort.signal.aborted
+          ) {
+            return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+          }
+        }
+
+        const commandId = `analysis-${epoch}-${++this.#commandSeq}`;
+        const tools = createAnalysisToolBinding({
+          sessionId,
+          flightRecorder: deps.flightRecorder,
+          affectTrace: deps.affectTrace,
+          getSessionState: deps.getSessionState,
+          getSessionToolBinding: deps.getSessionToolBinding,
+          getSecrets: deps.getSecrets,
+          onProtectText: deps.onProtectText,
+        });
+
+        const stream = await operator.events(abort.signal);
+        const dispatch = await operator.dispatch(
+          {
+            kind: "prompt",
+            text: question,
+            commandId,
+            ingestionPolicy: "exclude",
+          },
+          { tools },
+        );
+        if (dispatch.kind !== "accepted") {
+          return {
+            ok: false,
+            reason: `Analysis brain rejected the query: ${dispatch.reason}`,
+          };
+        }
+
+        let answerText = "";
+        for await (const event of stream) {
+          if (
+            this.#closed ||
+            this.#sessions.get(sessionId)?.epoch !== epoch ||
+            abort.signal.aborted
+          ) {
+            return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+          }
+          if (event.kind === "assistant-text") {
+            answerText = event.text.trim();
+          } else if (event.kind === "completed") {
+            return answerText
+              ? { ok: true, text: answerText }
+              : { ok: false, reason: "Analysis brain returned no diagnostic text." };
+          } else if (event.kind === "failed") {
+            return { ok: false, reason: event.message || "Analysis brain run failed." };
+          } else if (event.kind === "cancelled") {
+            return { ok: false, reason: "Analysis query was cancelled.", cancelled: true };
+          }
+        }
+        return answerText
+          ? { ok: true, text: answerText }
+          : { ok: false, reason: "Analysis stream ended before completion.", cancelled: true };
+      } finally {
+        if (active.activeAbort === abort) active.activeAbort = undefined;
+        abort.abort();
+      }
+    };
+
+    const resultPromise = active.queue.then(run, run);
+    active.queue = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return resultPromise;
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    const ids = [...this.#sessions.keys()];
+    await Promise.all(ids.map((sessionId) => this.exit(sessionId)));
+  }
+}

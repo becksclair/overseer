@@ -1,0 +1,127 @@
+/**
+ * Desktop QA proof for Kate's Analysis Mode indicator badge/pill, header toggle,
+ * keyboard shortcut (Cmd+Shift+A), and Exit / Exit & forget actions in light and dark themes.
+ */
+import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+
+function installPageStandIns() {
+  class Channel extends EventTarget {
+    readyState = "open";
+    send() {}
+    close() {
+      this.readyState = "closed";
+    }
+  }
+  class Peer extends EventTarget {
+    localDescription = { type: "offer", sdp: "v=0\r\n" };
+    createDataChannel() {
+      return new Channel();
+    }
+    addTrack() {}
+    async createOffer() {
+      return { type: "offer", sdp: "v=0\r\n" };
+    }
+    async setLocalDescription() {}
+    async setRemoteDescription() {}
+    close() {}
+  }
+  window.RTCPeerConnection = Peer;
+}
+
+function installMainStandIns({ ipcMain }) {
+  const requests = (globalThis.analysisRequests = []);
+  ipcMain.removeHandler("openai-create-call");
+  ipcMain.handle("openai-create-call", () => ({ available: true, answerSdp: "v=0\r\n" }));
+  ipcMain.removeHandler("openai-end-call");
+  ipcMain.handle("openai-end-call", () => ({ available: true, body: { closed: true } }));
+  ipcMain.removeHandler("openai-set-analysis-mode");
+  ipcMain.handle("openai-set-analysis-mode", (_event, request) => {
+    requests.push(request);
+    return { available: true, body: { active: Boolean(request?.active) } };
+  });
+}
+
+export async function proveAnalysisMode({ app, page, selectQaSession, useTheme }) {
+  await mkdir("test-results", { recursive: true });
+  await app.evaluate(installMainStandIns);
+  await page.addInitScript(installPageStandIns);
+  await page.reload();
+  await page.waitForSelector("#start-session");
+
+  const browse = page.getByRole("button", { name: "Open session history" });
+  if (await browse.isVisible()) {
+    await browse.click();
+    await selectQaSession(page, true);
+  }
+
+  // Before call starts: toggle and banner are hidden.
+  assert.equal(await page.locator("#analysis-mode-toggle").isVisible(), false);
+  assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
+
+  // Start synthetic voice session.
+  await page.locator("#start-session").click();
+  await page.waitForFunction(() => !document.querySelector("#analysis-mode-toggle")?.hidden, null, {
+    timeout: 10_000,
+  });
+  assert.equal(await page.locator("#analysis-mode-banner").isVisible(), false);
+
+  // Enter Analysis Mode via keyboard shortcut (Cmd+Shift+A on macOS).
+  await page.keyboard.press("Meta+Shift+KeyA");
+  await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), "true");
+  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 1);
+  assert.match(await page.locator("#analysis-mode-banner").innerText(), /ANALYSIS MODE/);
+
+  // Allow the smooth orb color/scale/corona transition to settle before capturing screenshots.
+  await delay(950);
+  // Capture unmistakable badge and dulled compact orb in both light and dark themes,
+  // and verify the topbar stays on a single row with the banner cleanly below the orb.
+  for (const theme of ["light", "dark"]) {
+    await useTheme(page, theme);
+    await delay(220);
+    const box = await page.locator("#analysis-mode-banner").boundingBox();
+    const orbBox = await page.locator("#orb-host").boundingBox();
+    const toggleBox = await page.locator("#analysis-mode-toggle").boundingBox();
+    const chromeBox = await page.locator("#app-chrome-root").boundingBox();
+    assert(box && box.width > 120 && box.height >= 28, `Badge layout broken in ${theme}`);
+    assert(
+      orbBox && box.y >= orbBox.y + orbBox.height - 8,
+      `Banner should sit below orb in ${theme}`,
+    );
+    assert(
+      toggleBox && chromeBox && Math.abs(toggleBox.y - chromeBox.y) < 12,
+      `Topbar toggle and settings chrome wrapped onto separate rows in ${theme}`,
+    );
+    await page.screenshot({ path: `test-results/analysis-mode-${theme}.png` });
+  }
+
+  // Exit via inline Exit button -> clears badge, root attribute, and restores normal orb.
+  await page.locator("#analysis-mode-exit").click();
+  await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.analysisMode), undefined);
+  assert.equal(await page.locator('.voice-orb[data-analysis-mode="true"]').count(), 0);
+  await delay(950);
+  await page.screenshot({ path: "test-results/analysis-mode-exited.png" });
+
+  // Re-enter via header toggle and exit via Exit & forget.
+  await page.locator("#analysis-mode-toggle").click();
+  await page.locator("#analysis-mode-banner").waitFor({ state: "visible", timeout: 5_000 });
+  await page.locator("#analysis-mode-forget").click();
+  await page.locator("#analysis-mode-banner").waitFor({ state: "hidden", timeout: 5_000 });
+
+  const recorded = await app.evaluate(() => globalThis.analysisRequests.slice());
+  assert.equal(recorded.length, 4);
+  assert.equal(recorded[0].active, true);
+  assert.equal(recorded[1].active, false);
+  assert.equal(recorded[1].forget, false);
+  assert.equal(recorded[2].active, true);
+  assert.equal(recorded[3].active, false);
+  assert.equal(recorded[3].forget, true);
+
+  await writeFile(
+    "test-results/analysis-mode.json",
+    JSON.stringify({ ok: true, requests: recorded }, null, 2),
+  );
+}

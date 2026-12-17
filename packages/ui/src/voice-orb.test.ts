@@ -1018,4 +1018,135 @@ describe("VoiceOrb", () => {
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+float\s+u_time\b/);
     expect(ORB_CORE_FRAGMENT_SHADER).toMatch(/uniform\s+highp\s+vec4\s+u_cumulativeAudio\b/);
   });
+
+  test("analysisMode smoothly animates color, scale-down, and corona fade-out, and restores on exit", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    const root = orb.element as unknown as FakeElement;
+
+    // Settle normal live orb first.
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: false });
+    let now = harness.now;
+    for (let i = 0; i < 60; i++) {
+      now += 32;
+      harness.flush(now);
+    }
+    webgl.calls.length = 0;
+    now += 32;
+    harness.flush(now);
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+    expect(root.dataset.analysisMode).toBeUndefined();
+    const liveRadius = uniform4fValue(webgl, "u_orbGeom")[0]!;
+    const liveMain = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+      )!
+      .values.slice(1) as number[];
+
+    // Entering analysisMode starts a smooth mid-transition frame (smaller than live, color blending, fading corona).
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: true });
+    expect(root.dataset.analysisMode).toBe("true");
+    webgl.calls.length = 0;
+    now += 100;
+    harness.flush(now);
+    const midRadius = uniform4fValue(webgl, "u_orbGeom")[0]!;
+    const midCoronaOpacity = uniform1fValue(webgl, "u_coronaOpacity");
+    const midMain = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+      )!
+      .values.slice(1) as number[];
+    expect(midRadius).toBeLessThan(liveRadius);
+    expect(midCoronaOpacity).toBeGreaterThan(0);
+    expect(midCoronaOpacity).toBeLessThan(1);
+    expect(midMain[0]!).toBeLessThan(liveMain[0]!);
+    expect(midMain[0]!).toBeGreaterThan(0.6);
+
+    // Advance past transition settle -> corona passes skipped completely, orb settled smaller & slate-cyan.
+    for (let i = 0; i < 90; i++) {
+      now += 32;
+      harness.flush(now);
+    }
+    webgl.calls.length = 0;
+    now += 32;
+    harness.flush(now);
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(1);
+    const settledRadius = uniform4fValue(webgl, "u_orbGeom")[0]!;
+    expect(settledRadius / liveRadius).toBeGreaterThan(0.68);
+    expect(settledRadius / liveRadius).toBeLessThan(0.86);
+    const mainColor = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+      )!
+      .values.slice(1) as number[];
+    const highColor = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_highColor",
+      )!
+      .values.slice(1) as number[];
+    expect(mainColor[2]!).toBeGreaterThan(mainColor[0]!);
+    expect(mainColor[1]!).toBeGreaterThan(mainColor[0]!);
+    expect(highColor[2]!).toBeGreaterThan(highColor[0]!);
+
+    // Exiting analysis mode smoothly restores corona passes and full live scale.
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: false });
+    expect(root.dataset.analysisMode).toBeUndefined();
+    for (let i = 0; i < 90; i++) {
+      now += 32;
+      harness.flush(now);
+    }
+    webgl.calls.length = 0;
+    now += 32;
+    harness.flush(now);
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+    expect(uniform4fValue(webgl, "u_orbGeom")[0]!).toBeCloseTo(liveRadius, 2);
+  });
+
+  test("analysisMode suppresses exterior glow immediately under reduceMotion in 2D fallback mode", () => {
+    const harness = installDomHarness({ webgl: null, reduceMotion: true });
+    const orb = new VoiceOrb();
+    const effectCanvas = harness.createdCanvases.find((c) => c.className.includes("effect"));
+    const mainCanvas = harness.createdCanvases.find((c) => c.className.includes("canvas"));
+    expect(effectCanvas).toBeDefined();
+    expect(mainCanvas).toBeDefined();
+    effectCanvas!.context2d.calls.length = 0;
+    mainCanvas!.context2d.calls.length = 0;
+    orb.setState({ phase: "active", activity: "speaking", analysisMode: true, reduceMotion: true });
+
+    // Exterior effect canvas only clears and draws nothing when analysisMode is active.
+    expect(effectCanvas!.context2d.calls).toEqual(["clearRect"]);
+    // Core fallback still renders.
+    expect(mainCanvas!.context2d.calls).toContain("arc");
+    expect(mainCanvas!.context2d.calls).toContain("fill");
+  });
+
+  test("transitioning from active Analysis Mode to phase inactive snaps cleanly out of slate-cyan without freezing", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    orb.setState({ phase: "active", activity: "listening", analysisMode: true });
+    let now = harness.now;
+    for (let i = 0; i < 90; i++) {
+      now += 32;
+      harness.flush(now);
+    }
+
+    // Transition to inactive with analysisMode: false (e.g. call ended) -> snaps immediately to full live palette + corona.
+    webgl.calls.length = 0;
+    orb.setState({ phase: "inactive", activity: "idle", analysisMode: false });
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+    expect(uniform1fValue(webgl, "u_coronaOpacity")).toBeCloseTo(1, 3);
+    const mainColor = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+      )!
+      .values.slice(1) as number[];
+    expect(mainColor[0]!).toBeCloseTo(1, 2);
+  });
 });

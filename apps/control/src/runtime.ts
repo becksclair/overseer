@@ -17,6 +17,10 @@ import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
 import type { CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
+import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import type { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
+import { AnalysisModeCoordinator, type AnalysisBrainFactory } from "./analysis-mode.ts";
+import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -27,6 +31,9 @@ import type {
   AndroidScreenOffer,
   AnswerPicker,
   FunctionCall,
+  LiveAnalysisModeChange,
+  LiveAnalysisQuestion,
+  LiveCallStateSnapshot,
   LiveStandbyChange,
   NarrationJudge,
   OrdinaryDialogue,
@@ -337,9 +344,16 @@ export type OperatorRuntimeOptions = Omit<
   | "camera"
   | "cameraAffect"
   | "canStartCamera"
+  | "setAnalysisMode"
 > & {
   camera?: CameraSessions;
   cameraAffect?: CameraAffectSessions;
+  analysisMode?: {
+    brain: AnalysisBrainFactory;
+    model: OperatorModelSelection;
+    flightRecorder?: SessionFlightRecorder;
+    affectTrace?: AffectTraceRing;
+  };
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
@@ -437,6 +451,13 @@ export type OperatorRuntimeOptions = Omit<
       content: string;
       key?: string;
     }): boolean;
+    isAnalysisMode?(voiceSessionId: string): boolean;
+    setAnalysisMode?(
+      voiceSessionId: string,
+      active: boolean,
+      options?: { forget?: boolean; source?: "voice" | "ui"; eventId?: string },
+    ): boolean;
+    callStateSnapshot?(voiceSessionId: string): LiveCallStateSnapshot | undefined;
   };
   visionLane?: ReturnType<typeof createVisionLane>;
   snapshots?: SnapshotStore;
@@ -1146,6 +1167,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     retryHangup?: () => Promise<void>;
   };
   const creatingOpenAiCalls = new Map<string, OpenAiCreation>();
+  const analysisCoordinator = options.analysisMode
+    ? new AnalysisModeCoordinator(options.analysisMode.brain)
+    : undefined;
   type OpenAiConnection = {
     callDevice?: CallDevice;
     connectionEpoch: number;
@@ -1906,7 +1930,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     transcriptEpoch = connection.connectionEpoch,
   ) => {
     // A call that is only replacing its media keeps its camera.
-    if (!recovering) options.camera?.closeSession(sessionId);
+    if (!recovering) {
+      options.camera?.closeSession(sessionId);
+      options.cameraAffect?.closeSession(sessionId);
+      options.analysisMode?.affectTrace?.clearSession(sessionId);
+      options.analysisMode?.flightRecorder?.clearSession(sessionId);
+      void analysisCoordinator?.exit(sessionId).catch((error: unknown) => options.onError?.(error));
+    }
     if (connection.state === "closed") {
       if (connection.pendingMediaReplacement && !recovering) {
         connection.pendingMediaReplacement = false;
@@ -3993,6 +4023,21 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             };
           }
         : undefined,
+      setAnalysisMode: options.openAiRealtime?.setAnalysisMode
+        ? ({ sessionId, connectionEpoch, active, forget }) => {
+            ledger.assertCurrentConnection(sessionId, "openai", connectionEpoch);
+            const connection = openAiConnections.get(sessionId);
+            if (!connection || connection.state !== "ready")
+              throw new Error("No active OpenAI voice call for this session");
+            if (connection.connectionEpoch !== connectionEpoch)
+              throw new Error("OpenAI call does not match the current control connection");
+            options.openAiRealtime!.setAnalysisMode!(sessionId, active, {
+              forget,
+              source: "ui",
+            });
+            return { active: options.openAiRealtime!.isAnalysisMode?.(sessionId) ?? active };
+          }
+        : undefined,
       decide,
       onSession: (session) => {
         if (session.provider === "openai") {
@@ -5806,6 +5851,135 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         service.publish,
       );
     },
+    /** Single active OpenAI voice session ID, used as fallback scope for unscoped judge fetches. */
+    singleActiveOpenAiSessionId(): string | undefined {
+      let found: string | undefined;
+      for (const [sessionId, connection] of openAiConnections) {
+        if (connection.state !== "ready") continue;
+        if (found !== undefined) return undefined;
+        found = sessionId;
+      }
+      return found;
+    },
+    /** Lifecycle sync when Analysis Mode enters or exits via voice phrase or UI toggle. */
+    recordVoiceAnalysisMode(change: LiveAnalysisModeChange) {
+      const connection = openAiConnections.get(change.voiceSessionId);
+      if (!connection || connection.providerSessionId !== change.providerSessionId) return;
+      const eventId = `analysis:${change.providerSessionId}:${change.eventId}`;
+      if (ledger.hasEvent(eventId)) return;
+      if (change.active) {
+        if (options.analysisMode)
+          analysisCoordinator?.enter(change.voiceSessionId, options.analysisMode.model);
+      } else {
+        void analysisCoordinator
+          ?.exit(change.voiceSessionId)
+          .catch((error: unknown) => options.onError?.(error));
+      }
+      ledger.appendEvent(
+        change.voiceSessionId,
+        connection.connectionEpoch,
+        {
+          eventId,
+          source: "openai",
+          ingestionPolicy: "exclude",
+          type: "VoiceAnalysisModeChanged",
+          payload: {
+            active: change.active,
+            ...(change.forget ? { forget: true } : {}),
+          },
+        },
+        service.publish,
+      );
+    },
+    /** Route a spoken Analysis Mode question to the session's ephemeral Analysis Brain. */
+    async handleAnalysisQuestion(question: LiveAnalysisQuestion): Promise<string | undefined> {
+      const cfg = options.analysisMode;
+      if (!cfg || !analysisCoordinator) return "Analysis brain is not configured on this daemon.";
+      const sessionId = question.voiceSessionId;
+      const connection = openAiConnections.get(sessionId);
+      if (!connection || connection.providerSessionId !== question.providerSessionId)
+        return "No active call found for this session.";
+
+      const buildSessionBinding = () => {
+        const ctx = connection.toolContext;
+        if (!ctx) return undefined;
+        const scope = {
+          ...ctx,
+          taskId: `analysis-replay:${sessionId}`,
+          dispatchId: `analysis-replay:${sessionId}`,
+        };
+        return service.bindOperatorTools(
+          scope,
+          "user",
+          Promise.resolve(true),
+          () => !closing && analysisCoordinator.isActive(sessionId),
+          undefined,
+          undefined,
+          true,
+        );
+      };
+
+      const getSessionState = (): AnalysisSessionStateSnapshot => {
+        const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
+        const mode = connection.toolContext
+          ? desktopAccess?.mode(connection.toolContext)
+          : undefined;
+        const activeTask = slot.task?.sessionId === sessionId ? slot.task : undefined;
+        const waiting =
+          connection.state === "ready" && connection.offer
+            ? { state: "offered", instruction: connection.offer.instruction }
+            : (() => {
+                const held = queuedTask(sessionId);
+                return held ? { state: "queued", instruction: held.instruction } : null;
+              })();
+        const affectStatus = options.cameraAffect?.sessionStatus(sessionId);
+        const binding = buildSessionBinding();
+        const availableReplayTools = (binding?.tools ?? [])
+          .map((t) => t.name)
+          .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
+        return {
+          sessionId,
+          analysisMode: live?.analysisMode ?? analysisCoordinator.isActive(sessionId),
+          standby: live?.standby ?? connection.standby === true,
+          register: live?.register ?? null,
+          liveContextUsageRatio: live?.liveContextUsageRatio ?? null,
+          desktopAccess: {
+            mode: mode ?? "off",
+            expired: false,
+            held:
+              spokenDesktop !== undefined &&
+              activeTask?.commandId === spokenDesktop.run.id &&
+              !spokenDesktop.run.dispatchable(),
+          },
+          camera: {
+            active: options.camera?.isOn(sessionId) ?? false,
+            affectEnabled: options.cameraAffect !== undefined,
+            baselineReady: affectStatus?.baselineReady ?? false,
+          },
+          tasks: {
+            active: activeTask
+              ? {
+                  taskId: activeTask.taskId,
+                  commandId: activeTask.commandId,
+                  instruction: activeTask.instruction,
+                  state: activeTask.state,
+                }
+              : null,
+            waiting,
+          },
+          availableReplayTools,
+        };
+      };
+
+      const answer = await analysisCoordinator.ask(sessionId, question.text, {
+        model: cfg.model,
+        flightRecorder: cfg.flightRecorder,
+        affectTrace: cfg.affectTrace,
+        getSessionState,
+        getSessionToolBinding: buildSessionBinding,
+      });
+      return answer.ok ? answer.text : answer.reason;
+    },
     /** Record a finished spoken turn of an OpenAI call; this is the session's transcript. */
     recordVoiceTurn(turn: {
       voiceSessionId: string;
@@ -5814,10 +5988,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       text: string;
       startMs: number;
       visual?: boolean;
+      analysis?: boolean;
     }) {
       const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
       if (ledger.hasEvent(turnId)) {
-        if (typeof turn.visual === "boolean") {
+        if (turn.analysis) {
+          ledger.setEventIngestionPolicy(turnId, "exclude");
+        } else if (typeof turn.visual === "boolean") {
           ledger.setEventIngestionPolicy(turnId, turn.visual ? "exclude" : "eligible");
         }
         return;
@@ -5830,7 +6007,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         {
           eventId: turnId,
           source: "openai",
-          ingestionPolicy: turn.visual ? "exclude" : "eligible",
+          ingestionPolicy: turn.visual || turn.analysis ? "exclude" : "eligible",
           type: turn.role === "user" ? "UserTurnFinal" : "AssistantTurnFinal",
           payload: { turnId, text: turn.text },
         },
@@ -6067,6 +6244,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     handleOpenAiSidebandReconnected,
     async close() {
       closing = true;
+      await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));
+      options.analysisMode?.affectTrace?.clearAll();
       desktopAccess?.close();
       for (const choice of effortChoicesInFlight.values()) choice.abort();
       clearTimeout(recovery?.retry);

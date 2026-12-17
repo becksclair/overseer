@@ -100,7 +100,8 @@ export function reduceSession(state: SessionState, event: EventEnvelope): Sessio
       next.owner = event.payload.owner;
       return next;
     case "VoiceStandbyChanged":
-      // Advance the replay cursor, but only the current media channel drives the orb.
+    case "VoiceAnalysisModeChanged":
+      // Advance the replay cursor, but live runtime state drives the UI indicator.
       return next;
     case "UserTurnFinal":
     case "AssistantTurnFinal":

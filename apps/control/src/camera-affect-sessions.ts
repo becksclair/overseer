@@ -27,6 +27,7 @@ import {
 } from "@overseer/camera-affect";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
 import { z } from "zod";
+import type { AffectTraceRing } from "./analysis-affect-trace.ts";
 
 const TriggerReasonSchema = z.enum([
   "sustained_delta",
@@ -136,6 +137,12 @@ export interface CameraAffectSessionsOptions {
   recentDialogue?: (sessionId: string) => readonly DialogueTurn[];
   /** Returns true when the voice session is in standby (suppresses proactive cues). */
   isStandby?: (sessionId: string) => boolean;
+  /** Returns true when Analysis Mode is active (keeps evaluating into RAM trace, suppresses Live cues). */
+  isAnalysisMode?: (sessionId: string) => boolean;
+  /** Strictly RAM-only trace ring for Analysis Mode `inspect_affect_history`. Never persisted. */
+  affectTrace?: Pick<AffectTraceRing, "record" | "clearSession" | "clearAll">;
+  /** Optional owner gate status label for live inspection. */
+  ownerGateStatus?: (sessionId: string) => string | undefined;
   /** Delivers the chosen tier (`enabled`, `attune`, `soft_inquire`, `direct_inquire`) to the voice gateway. */
   noteAffect: (sessionId: string, note: CameraAffectVoiceNote) => boolean;
   /** Strictly non-content diagnostic sink (tier, suppressedReason, latencyMs, costUsd only). */
@@ -146,6 +153,7 @@ interface SessionPolicy {
   cameraId: string;
   policy: AffectPolicyController;
   inFlight: boolean;
+  baselineReady: boolean;
 }
 
 export interface CameraAffectHandleOutcome {
@@ -182,17 +190,21 @@ export class CameraAffectSessions {
         judge,
         onDiagnostic: (event) => this.#options.onDiagnostic?.(sessionId, event),
       });
-      entry = { cameraId, policy, inFlight: false };
+      entry = { cameraId, policy, inFlight: false, baselineReady: false };
       this.#sessions.set(sessionId, entry);
     }
 
     if (entry.inFlight) return { accepted: false };
     entry.inFlight = true;
+    entry.baselineReady = snapshot.baselineReady;
     try {
-      this.#options.noteAffect(sessionId, {
-        kind: "enabled",
-        instruction: AFFECT_STANDING_INSTRUCTION,
-      });
+      const analysisMode = this.#options.isAnalysisMode?.(sessionId) ?? false;
+      if (!analysisMode) {
+        this.#options.noteAffect(sessionId, {
+          kind: "enabled",
+          instruction: AFFECT_STANDING_INSTRUCTION,
+        });
+      }
 
       const dialogue =
         snapshot.recentDialogue.length > 0
@@ -212,10 +224,52 @@ export class CameraAffectSessions {
 
       // Camera or session may have closed while the Decisions API request was in flight.
       if (this.#sessions.get(sessionId) !== entry) return { accepted: false };
-      if (!result.ok) return { accepted: true };
+      const analysisNow = analysisMode || (this.#options.isAnalysisMode?.(sessionId) ?? false);
+      const ownerGateStatus = this.#options.ownerGateStatus?.(sessionId) ?? "owner";
+      const baseTrace = {
+        triggerReason: enriched.reason,
+        baselineReady: enriched.baselineReady,
+        baselineSamples: enriched.baselineSampleCount,
+        smoothedDeltas: { ...enriched.deltas },
+        fatigue: {
+          perclos30s: enriched.fatigue.perclos30s,
+          blinkCount: enriched.fatigue.slowBlinkCount30s,
+          yawnCount: enriched.fatigue.yawnCount60s,
+          meanBlinkDurationMs: enriched.fatigue.meanBlinkDurationMs,
+          headDroopSustainedMs: enriched.fatigue.headDroopSustainedMs,
+        },
+        contradictions: [...enriched.contradictions],
+        ownerGateStatus,
+      };
+      if (!result.ok) {
+        this.#options.affectTrace?.record(sessionId, {
+          ...baseTrace,
+          effectiveAction: "remain_silent",
+          suppressedReason: result.reason,
+          cueText: null,
+          analysisSuppressed: analysisNow,
+        });
+        return { accepted: true };
+      }
 
       const { decision } = result;
-      if (decision.effectiveAction !== "remain_silent" && decision.cueText) {
+      const effectiveAction = analysisNow ? "remain_silent" : decision.effectiveAction;
+      const suppressedReason =
+        analysisNow && decision.effectiveAction !== "remain_silent"
+          ? "analysis_mode"
+          : (decision.suppressedReason ?? null);
+      this.#options.affectTrace?.record(sessionId, {
+        ...baseTrace,
+        perceivedState: { ...decision.stateProbabilities },
+        topState: decision.perceivedState,
+        socialAction: decision.socialAction,
+        effectiveAction,
+        suppressedReason,
+        cueText: decision.cueText ?? null,
+        analysisSuppressed: analysisNow,
+      });
+
+      if (!analysisNow && decision.effectiveAction !== "remain_silent" && decision.cueText) {
         if (decision.effectiveAction === "attune") {
           this.#options.noteAffect(sessionId, { kind: "attune", text: decision.cueText });
         } else if (decision.effectiveAction === "soft_inquire") {
@@ -230,15 +284,21 @@ export class CameraAffectSessions {
 
       return {
         accepted: true,
-        effectiveAction: decision.effectiveAction,
-        ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
+        effectiveAction,
+        ...(suppressedReason ? { suppressedReason } : {}),
       };
     } finally {
       entry.inFlight = false;
     }
   }
 
+  sessionStatus(sessionId: string): { active: boolean; baselineReady: boolean } {
+    const entry = this.#sessions.get(sessionId);
+    return { active: entry !== undefined, baselineReady: entry?.baselineReady ?? false };
+  }
+
   closeSession(sessionId: string): void {
+    this.#options.affectTrace?.clearSession(sessionId);
     const entry = this.#sessions.get(sessionId);
     if (!entry) return;
     entry.policy.reset();
@@ -246,6 +306,7 @@ export class CameraAffectSessions {
   }
 
   closeAll(): void {
+    this.#options.affectTrace?.clearAll();
     for (const entry of this.#sessions.values()) entry.policy.reset();
     this.#sessions.clear();
   }

@@ -31,7 +31,19 @@ import {
   type WaitingTask,
 } from "./intent.ts";
 
+import { analysisModePhrase } from "./analysis-phrases.ts";
+import {
+  ANALYSIS_MODE_ENTER_COMMENTARY,
+  ANALYSIS_MODE_ENTER_INSTRUCTION,
+  ANALYSIS_MODE_EXIT_COMMENTARY,
+  ANALYSIS_MODE_EXIT_INSTRUCTION,
+  ANALYSIS_MODE_FORGET_EXIT_COMMENTARY,
+  ANALYSIS_MODE_FORGET_EXIT_INSTRUCTION,
+  ANALYSIS_MODE_PENDING_THINKING,
+  formatAnalysisReadoutCommentary,
+} from "./analysis-voice.ts";
 import { desktopPhrase, type DesktopPhrase } from "./desktop-phrases.ts";
+export { analysisModePhrase, type AnalysisModePhrase } from "./analysis-phrases.ts";
 export type { DesktopPhrase } from "./desktop-phrases.ts";
 export { createOpenAiEventChannel } from "./openai-event-channel.ts";
 export {
@@ -166,6 +178,8 @@ export type LiveTurn = {
   endMs: number;
   /** True for visual Q&A turns that must stay excluded from operator dialogue tails and lookups. */
   visual?: boolean;
+  /** True for Analysis Mode turns, which stay excluded from Hindsight capture and context snapshots. */
+  analysis?: boolean;
 };
 
 export type LiveStandbyChange = {
@@ -173,6 +187,28 @@ export type LiveStandbyChange = {
   providerSessionId: string;
   eventId: string;
   standby: boolean;
+};
+
+export type LiveAnalysisModeChange = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  eventId: string;
+  active: boolean;
+  forget: boolean;
+  source: "voice" | "ui";
+};
+
+export type LiveAnalysisQuestion = {
+  voiceSessionId: string;
+  providerSessionId: string;
+  text: string;
+};
+
+export type LiveCallStateSnapshot = {
+  standby: boolean;
+  analysisMode: boolean;
+  register: Register;
+  liveContextUsageRatio: number | null;
 };
 
 export type AndroidScreenOffer = {
@@ -328,6 +364,12 @@ export type LiveGatewayOptions = {
   onTurn?: (turn: LiveTurn) => void;
   /** Standby changes inference only. The WebRTC call and its sideband stay attached. */
   onStandby?: (change: LiveStandbyChange) => void;
+  /** Fires whenever Analysis Mode enters or exits via voice phrase or UI toggle. */
+  onAnalysisModeChanged?: (change: LiveAnalysisModeChange) => void | Promise<void>;
+  /** Routes every user turn while Analysis Mode is active to the ephemeral Analysis Brain. */
+  onAnalysisQuestion?: (question: LiveAnalysisQuestion) => Promise<string | undefined>;
+  /** Returns the camera-affect standing instruction to re-apply on Analysis Mode exit, when enabled. */
+  cameraAffectStandingInstruction?: (voiceSessionId: string) => string | undefined;
   /**
    * How the voice model hears that work is still running: spoken-update `commentary` (the
    * default, which tends to draw a busy sound or a filler line), silent `thinking`, or `off`.
@@ -453,6 +495,8 @@ type DialogueTurn = {
   camera?: true;
   /** Already looked into for something worth knowing. */
   backgroundChecked?: true;
+  /** Recorded during Analysis Mode (stripped on "forget this" exit and excluded from Hindsight). */
+  analysis?: true;
   glance?: Glance;
 };
 type Dialogue = DialogueTurn[];
@@ -523,6 +567,10 @@ type OpenTurn = {
   answering?: OpenTurn;
   glanceTimer?: Timer;
   glance?: Glance;
+  /** True when any part of this open turn occurred during Analysis Mode. */
+  analysis?: true;
+  /** True when Analysis Mode exited with `forget: true` while this turn was still open. */
+  analysisForgotten?: true;
 };
 /** What was judged of a turn before it ended. It counts only if nothing was said since. */
 type Glance = {
@@ -555,6 +603,16 @@ type ActiveCall = {
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
+  analysis?: boolean;
+  preAnalysisRegister?: Register;
+  preAnalysisAsked?: string;
+  preAnalysisResults?: string[];
+  analysisQuerySeq?: number;
+  pendingAnalysisInstructions?: Array<{
+    content: string;
+    scene?: boolean;
+    markAffectStanding?: boolean;
+  }>;
   closed: boolean;
   providerEnded?: boolean;
   farewell?: SpokenFarewell;
@@ -1408,6 +1466,7 @@ export class OpenAiLiveGateway {
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           if (call.camera === "ending") this.endCamera(call);
           this.flushCapabilities(call);
+          this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
           for (const { delegationId, note, kind } of call.untold.splice(0))
             this.tell(call, delegationId, note, kind);
@@ -1794,6 +1853,7 @@ export class OpenAiLiveGateway {
   }
 
   private beginDesktopSpeech(call: ActiveCall): DesktopSpeech | undefined {
+    if (call.analysis) return;
     const mode = this.desktopMode(call);
     if (!mode) {
       call.desktopRequest = undefined;
@@ -1856,6 +1916,7 @@ export class OpenAiLiveGateway {
       return false;
     }
     if (call.awaitDesktopOnset && (!start || source !== call.awaitDesktopOnset)) return false;
+    if (call.analysis && !call.desktopSpeech) return false;
     // Ignore un-transcribed VAD edges during standby (e.g. background media). Real speech wakes
     // Live and takes the hold in `heard()` before any pending result can flush.
     if (call.standby && !call.desktopSpeech) return false;
@@ -1937,7 +1998,8 @@ export class OpenAiLiveGateway {
   }
 
   private captureBlocked(call: ActiveCall) {
-    if (!call.connected || call.work || call.orphan || call.desktopWork) return true;
+    if (!call.connected || call.analysis || call.work || call.orphan || call.desktopWork)
+      return true;
     try {
       return (
         this.opts.activeTask?.(call.voiceSessionId) !== undefined ||
@@ -2014,14 +2076,17 @@ export class OpenAiLiveGateway {
         call.expectVisualAssistantTurn = undefined;
       }
       if (role === "user") turn.answering = call.open.assistant;
+      if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
       this.diagnose(call, "turn.start", {
         role,
         startMs: turn.startMs,
-        ...(other && { interrupts: other.text }),
+        ...(call.analysis && { analysis: true }),
+        ...(other && !other.analysis && !call.analysis && { interrupts: other.text }),
       });
     }
+    if (call.analysis) turn.analysis = true;
     if (speech) {
       turn.desktopSpeech = speech;
       if (speech.early) {
@@ -2065,7 +2130,7 @@ export class OpenAiLiveGateway {
     const quietMs = role === "assistant" ? this.timing.assistantTurnGapMs : this.userQuietMs(turn);
     turn.endsAt = Date.now() + quietMs;
     turn.timer = setTimeout(() => this.finishTurn(call, role), quietMs);
-    if (role !== "user" || !this.cameraOn(call)) return;
+    if (role !== "user" || call.analysis || !this.cameraOn(call)) return;
     clearTimeout(turn.glanceTimer);
     turn.glanceTimer = setTimeout(
       () => void this.glance(call, turn).catch((error: unknown) => this.opts.onError?.(error)),
@@ -2087,7 +2152,11 @@ export class OpenAiLiveGateway {
   private async glance(call: ActiveCall, turn: OpenTurn): Promise<void> {
     const text = turn.text.trim();
     const current = () =>
-      !call.closed && call.open.user === turn && turn.text.trim() === text && this.cameraOn(call);
+      !call.closed &&
+      !call.analysis &&
+      call.open.user === turn &&
+      turn.text.trim() === text &&
+      this.cameraOn(call);
     if (
       !text ||
       !current() ||
@@ -2140,7 +2209,8 @@ export class OpenAiLiveGateway {
     if (!text) return;
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
-    if (role === "assistant") call.asked = lastQuestion(text);
+    if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
+      call.asked = lastQuestion(text);
     const armedCapture =
       role === "user"
         ? (turn.armedCapture ??
@@ -2157,9 +2227,14 @@ export class OpenAiLiveGateway {
       this.giveToCamera(call, turn);
     }
     const desktopSpeech = !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
+    const analysisPhrase =
+      role === "user" && route ? analysisModePhrase(text, call.assistantName) : undefined;
+    const isAnalysisTurn = Boolean(
+      turn.analysis || call.analysis || analysisPhrase?.kind === "enter",
+    );
     this.diagnose(call, "turn", {
       role,
-      text,
+      ...(isAnalysisTurn ? { analysis: true, length: text.length } : { text }),
       startMs: turn.startMs,
       endMs: turn.endMs,
       handedOff: turn.delegationId !== undefined,
@@ -2186,6 +2261,7 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs,
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
       ...(provisionalVisual ? { provisionalVisual: true } : {}),
+      ...(isAnalysisTurn ? { analysis: true } : {}),
       ...(desktopSpeech
         ? {
             desktopSpeech,
@@ -2199,7 +2275,7 @@ export class OpenAiLiveGateway {
         ? { glance: turn.glance }
         : {}),
     };
-    if (turn.visualAnswer !== "desktop") {
+    if (turn.visualAnswer !== "desktop" && !turn.analysisForgotten) {
       call.dialogue.push(finished);
       if (call.dialogue.length > MAX_DIALOGUE_TURNS) call.dialogue.shift();
     }
@@ -2214,11 +2290,75 @@ export class OpenAiLiveGateway {
         startMs: turn.startMs,
         endMs: turn.endMs,
         ...(finished.visual ? { visual: true } : {}),
+        ...(isAnalysisTurn ? { analysis: true } : {}),
       });
     if (call.ordinary && route) {
-      if (armedCapture || isVisualAssistant || turn.androidScreen || this.captureBlocked(call)) {
+      if (
+        isAnalysisTurn ||
+        armedCapture ||
+        isVisualAssistant ||
+        turn.androidScreen ||
+        this.captureBlocked(call)
+      ) {
+        if (isAnalysisTurn) call.ordinary.privateContext();
         call.ordinary.discard();
       } else if (role === "assistant") call.ordinary.answered(turn.startMs);
+    }
+    if (role === "user" && route && analysisPhrase) {
+      if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      call.claimed.add(finished);
+      call.ordinary?.privateContext();
+      call.ordinary?.discard();
+      if (analysisPhrase.kind === "enter") {
+        this.applyAnalysisMode(call, true, {
+          forget: false,
+          source: "voice",
+          delegationId: turn.delegationId,
+          folded: turn.folded,
+        });
+      } else if (call.analysis) {
+        this.applyAnalysisMode(call, false, {
+          forget: analysisPhrase.forget,
+          source: "voice",
+          delegationId: turn.delegationId,
+          folded: turn.folded,
+        });
+      } else {
+        for (const id of [turn.delegationId, ...(turn.folded ?? [])])
+          if (id) this.tell(call, id, NOT_WORK);
+      }
+      return;
+    }
+    // An open turn that started during Analysis Mode and finished after exit must never route as normal work.
+    if (role === "user" && route && !call.analysis && isAnalysisTurn) {
+      if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      call.claimed.add(finished);
+      for (const id of [turn.delegationId, ...(turn.folded ?? [])])
+        if (id) this.tell(call, id, FOLDED);
+      return;
+    }
+    if (role === "user" && route && call.analysis) {
+      if (isSpokenHangupRequest(text)) {
+        if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
+        call.ordinary?.discard();
+        const note = "The caller is ending this call. Say a short goodbye if you haven't already.";
+        call.heldBack.set(finished, note);
+        for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
+          if (id) this.append(call, "thinking", id, note);
+        }
+        return;
+      }
+      if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      call.claimed.add(finished);
+      call.ordinary?.privateContext();
+      call.ordinary?.discard();
+      for (const id of turn.folded ?? []) this.tell(call, id, FOLDED);
+      if (!turn.delegationId) {
+        this.append(call, "thinking", undefined, ANALYSIS_MODE_PENDING_THINKING);
+      }
+      const querySeq = (call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1);
+      void this.routeAnalysisQuestion(call, text, querySeq, turn.delegationId);
+      return;
     }
     if (armedCapture) {
       if (!turn.visualCleared) call.visualArm = undefined;
@@ -2261,11 +2401,11 @@ export class OpenAiLiveGateway {
         void this.checkBackground(call, [...context, finished], { turn: finished, routed });
     }
     // A register line held back while she was speaking goes in once she has finished.
-    if (role === "assistant" && route && call.register.pending) {
+    if (role === "assistant" && route && !call.analysis && call.register.pending) {
       if (this.append(call, "instructions", undefined, call.register.pending))
         call.register.pending = undefined;
     }
-    if (role === "assistant" && route && call.camera === "on" && !call.standby) {
+    if (role === "assistant" && route && !call.analysis && call.camera === "on" && !call.standby) {
       if (call.pendingAffectStanding && !call.cameraAffectStandingSent) {
         if (this.append(call, "instructions", undefined, call.pendingAffectStanding)) {
           call.cameraAffectStandingSent = true;
@@ -2286,11 +2426,11 @@ export class OpenAiLiveGateway {
       }
     }
     // So is background found while she was speaking.
-    if (role === "assistant" && route) {
+    if (role === "assistant" && route && !call.analysis) {
       this.flushBackground(call);
       this.flushCapabilities(call);
     }
-    if (route && call.idleNudges.length > 0) this.scheduleIdleNudge(call);
+    if (route && !call.analysis && call.idleNudges.length > 0) this.scheduleIdleNudge(call);
   }
 
   /** Judge the register after a user turn, and give the voice model a line when it changes. */
@@ -2300,25 +2440,33 @@ export class OpenAiLiveGateway {
     dialogue: Dialogue,
   ): Promise<void> {
     const judge = this.opts.judgeRegister;
-    if (!judge) return;
+    if (!judge || call.analysis) return;
     const state = call.register;
     const started = Date.now();
     try {
       const verdict = await judge(dialogue);
       // A later turn's verdict already applied wins over this one.
-      if (!verdict || call.closed || userTurn < state.applied) return;
+      if (!verdict || call.closed || call.analysis || userTurn < state.applied) return;
       state.applied = userTurn;
       const sure = verdict.confidence >= REGISTER_AGREE_CONFIDENCE;
       const agrees = sure && verdict.register === state.last;
       state.last = sure ? verdict.register : undefined;
       const switched =
         verdict.register !== state.current && (verdict.confidence >= REGISTER_CONFIDENCE || agrees);
+      const latencyMs = Date.now() - started;
+      this.diagnose(call, "register", {
+        userTurn,
+        register: verdict.register,
+        confidence: verdict.confidence,
+        latencyMs,
+        switched,
+      });
       this.opts.onRegister?.({
         voiceSessionId: call.voiceSessionId,
         userTurn,
         register: verdict.register,
         confidence: verdict.confidence,
-        latencyMs: Date.now() - started,
+        latencyMs,
         switched,
       });
       if (!switched) return;
@@ -2398,6 +2546,7 @@ export class OpenAiLiveGateway {
       timer: setTimeout(() => {
         if (call.orphan !== orphan) return;
         call.orphan = undefined;
+        if (call.analysis) return this.tell(call, delegationId, FOLDED);
         const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
         const turn = call.dialogue[index];
         if (!turn)
@@ -3962,7 +4111,7 @@ export class OpenAiLiveGateway {
    * it waits while she is speaking; what the sideband cannot take waits for the next chance.
    */
   private flushBackground(call: ActiveCall): void {
-    if (call.open.assistant) return;
+    if (call.open.assistant || call.analysis) return;
     while (call.background.length > 0) {
       const next = call.background[0]!;
       if (!this.append(call, "instructions", undefined, typeof next === "function" ? next() : next))
@@ -4103,7 +4252,8 @@ export class OpenAiLiveGateway {
     }
     const text = trimmed(note.text);
     // A scene note is only worth having while it is fresh, so a missed one is not kept.
-    if (!text || call.camera !== "on" || call.standby || call.open.assistant) return false;
+    if (!text || call.camera !== "on" || call.standby || call.analysis || call.open.assistant)
+      return false;
     return this.append(
       call,
       "thinking",
@@ -4181,7 +4331,7 @@ export class OpenAiLiveGateway {
       if (call.cameraAffectStandingSent) return true;
       const instruction = trimmed(note.instruction);
       if (!instruction) return false;
-      if (call.open.assistant) {
+      if (call.analysis || call.open.assistant) {
         call.pendingAffectStanding = instruction;
         return true;
       }
@@ -4192,7 +4342,7 @@ export class OpenAiLiveGateway {
       }
       return sent;
     }
-    if (call.camera !== "on" || call.standby) return false;
+    if (call.camera !== "on" || call.standby || call.analysis) return false;
     const text = trimmed(note.text);
     if (!text) return false;
     if (note.kind === "attune") {
@@ -4237,11 +4387,14 @@ export class OpenAiLiveGateway {
     const call = this.calls.get(voiceSessionId);
     if (!call || call.closed) return [];
     const safeLimit = Math.max(1, Math.min(12, limit));
-    return call.dialogue.slice(-safeLimit).map((turn) => ({
-      role: turn.role,
-      text: turn.text,
-      atMs: turn.endMs ?? turn.startMs ?? 0,
-    }));
+    return call.dialogue
+      .filter((turn) => !turn.analysis)
+      .slice(-safeLimit)
+      .map((turn) => ({
+        role: turn.role,
+        text: turn.text,
+        atMs: turn.endMs ?? turn.startMs ?? 0,
+      }));
   }
 
   /** Whether the active call is currently in standby (suppresses proactive camera affect cues). */
@@ -4249,11 +4402,268 @@ export class OpenAiLiveGateway {
     return this.calls.get(voiceSessionId)?.standby === true;
   }
 
+  /** Whether the active call is currently in Analysis Mode. */
+  isAnalysisMode(voiceSessionId: string): boolean {
+    return this.calls.get(voiceSessionId)?.analysis === true;
+  }
+
+  /** Snapshot of live gateway state for Analysis Mode's `inspect_session_state`. */
+  callStateSnapshot(voiceSessionId: string): LiveCallStateSnapshot | undefined {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return undefined;
+    return {
+      standby: call.standby === true,
+      analysisMode: call.analysis === true,
+      register: call.register.current,
+      liveContextUsageRatio: call.lastContextRatio ?? null,
+    };
+  }
+
+  /** Toggle Analysis Mode programmatically (e.g. from the desktop UI button or keyboard shortcut). */
+  setAnalysisMode(
+    voiceSessionId: string,
+    active: boolean,
+    options: { forget?: boolean; source?: "voice" | "ui"; eventId?: string } = {},
+  ): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return false;
+    return this.applyAnalysisMode(call, active, {
+      forget: options.forget === true,
+      source: options.source ?? "ui",
+      eventId: options.eventId,
+    });
+  }
+
+  private sendOrQueueAnalysisInstruction(
+    call: ActiveCall,
+    content: string,
+    opts: { scene?: boolean; markAffectStanding?: boolean } = {},
+  ): boolean {
+    if (
+      !call.pendingAnalysisInstructions?.length &&
+      this.append(call, "instructions", undefined, content, opts.scene ?? false)
+    ) {
+      if (opts.markAffectStanding) {
+        call.cameraAffectStandingSent = true;
+        call.pendingAffectStanding = undefined;
+      }
+      return true;
+    }
+    (call.pendingAnalysisInstructions ??= []).push({ content, ...opts });
+    return false;
+  }
+
+  private flushPendingAnalysisInstructions(call: ActiveCall): void {
+    const pending = call.pendingAnalysisInstructions;
+    if (!pending || pending.length === 0) return;
+    while (pending.length > 0) {
+      const next = pending[0]!;
+      if (next.markAffectStanding && call.camera !== "on") {
+        pending.shift();
+        continue;
+      }
+      if (!this.append(call, "instructions", undefined, next.content, next.scene ?? false)) break;
+      if (next.markAffectStanding) {
+        call.cameraAffectStandingSent = true;
+        call.pendingAffectStanding = undefined;
+      }
+      pending.shift();
+    }
+    if (pending.length === 0) call.pendingAnalysisInstructions = undefined;
+  }
+
+  private applyAnalysisMode(
+    call: ActiveCall,
+    active: boolean,
+    options: {
+      forget: boolean;
+      source: "voice" | "ui";
+      eventId?: string;
+      delegationId?: string;
+      folded?: string[];
+    },
+  ): boolean {
+    const eventId = options.eventId ?? crypto.randomUUID();
+    const closeExtra = () => {
+      for (const id of options.folded ?? []) this.tell(call, id, FOLDED);
+    };
+    if (active) {
+      const already = call.analysis === true;
+      call.analysis = true;
+      if (!already) {
+        call.preAnalysisRegister = call.register.current;
+        call.preAnalysisAsked = call.asked;
+        call.preAnalysisResults = [...call.results];
+      }
+      if (call.desktopSpeech) this.endDesktopSpeech(call, "cancel");
+      call.pendingAnalysisInstructions = undefined;
+      call.register.pending = undefined;
+      call.pendingAffectAttune = undefined;
+      call.pendingAffectSoftInquire = undefined;
+      call.pendingAffectDirectInquire = undefined;
+      if (call.idleNudgeTimer) {
+        clearTimeout(call.idleNudgeTimer);
+        call.idleNudgeTimer = undefined;
+      }
+      if (call.watchTimer) {
+        clearTimeout(call.watchTimer);
+        call.watchTimer = undefined;
+      }
+      call.ordinary?.privateContext();
+      call.ordinary?.discard();
+      for (const waiting of call.unclaimed?.splice(0) ?? []) {
+        clearTimeout(waiting.timer);
+        waiting.settle();
+      }
+      call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
+      this.diagnose(call, "call.analysis", { active: true, forget: false, source: options.source });
+      if (!already) {
+        void Promise.resolve(
+          this.opts.onAnalysisModeChanged?.({
+            voiceSessionId: call.voiceSessionId,
+            providerSessionId: call.providerSessionId,
+            eventId,
+            active: true,
+            forget: false,
+            source: options.source,
+          }),
+        ).catch((error: unknown) => this.opts.onError?.(error));
+      }
+      this.sendOrQueueAnalysisInstruction(call, ANALYSIS_MODE_ENTER_INSTRUCTION, { scene: true });
+      this.append(call, "commentary", options.delegationId, ANALYSIS_MODE_ENTER_COMMENTARY, true);
+      closeExtra();
+      return true;
+    }
+
+    if (!call.analysis) {
+      if (options.delegationId) this.tell(call, options.delegationId, FOLDED);
+      closeExtra();
+      return false;
+    }
+
+    // Tag any still-open turns so finishing after exit never leaks into dialogue, Hindsight, or normal routing.
+    for (const openTurn of [call.open.user, call.open.assistant]) {
+      if (!openTurn) continue;
+      openTurn.analysis = true;
+      if (options.forget) openTurn.analysisForgotten = true;
+    }
+    call.analysis = false;
+    call.analysisQuerySeq = (call.analysisQuerySeq ?? 0) + 1;
+    call.pendingAnalysisInstructions = undefined;
+    if (options.forget) {
+      call.dialogue = call.dialogue.filter((entry) => !entry.analysis);
+      call.asked = call.preAnalysisAsked;
+      if (call.preAnalysisResults) call.results = [...call.preAnalysisResults];
+    }
+    const register = call.preAnalysisRegister ?? call.register.current;
+    call.register.current = register;
+    call.register.pending = undefined;
+    call.preAnalysisRegister = undefined;
+    call.preAnalysisAsked = undefined;
+    call.preAnalysisResults = undefined;
+    call.pendingAffectAttune = undefined;
+    call.pendingAffectSoftInquire = undefined;
+    call.pendingAffectDirectInquire = undefined;
+    call.ordinary?.privateContext();
+    call.ordinary?.discard();
+    this.diagnose(call, "call.analysis", {
+      active: false,
+      forget: options.forget,
+      source: options.source,
+    });
+    void Promise.resolve(
+      this.opts.onAnalysisModeChanged?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        eventId,
+        active: false,
+        forget: options.forget,
+        source: options.source,
+      }),
+    ).catch((error: unknown) => this.opts.onError?.(error));
+
+    this.sendOrQueueAnalysisInstruction(
+      call,
+      options.forget ? ANALYSIS_MODE_FORGET_EXIT_INSTRUCTION : ANALYSIS_MODE_EXIT_INSTRUCTION,
+      { scene: true },
+    );
+    this.sendOrQueueAnalysisInstruction(call, `${REGISTER_PREFIX} ${REGISTER_LINES[register]}`);
+    const affectStanding =
+      trimmed(this.opts.cameraAffectStandingInstruction?.(call.voiceSessionId)) ??
+      call.pendingAffectStanding;
+    if (affectStanding) {
+      call.cameraAffectStandingSent = false;
+      this.sendOrQueueAnalysisInstruction(call, affectStanding, { markAffectStanding: true });
+    }
+    this.append(
+      call,
+      "commentary",
+      options.delegationId,
+      options.forget ? ANALYSIS_MODE_FORGET_EXIT_COMMENTARY : ANALYSIS_MODE_EXIT_COMMENTARY,
+      true,
+    );
+    closeExtra();
+    call.lastTranscriptAt = Date.now();
+    this.flushWatch(call);
+    this.flushBackground(call);
+    this.scheduleIdleNudge(call);
+    return true;
+  }
+
+  private async routeAnalysisQuestion(
+    call: ActiveCall,
+    text: string,
+    querySeq: number,
+    delegationId?: string,
+  ): Promise<void> {
+    try {
+      const readout = await this.opts.onAnalysisQuestion?.({
+        voiceSessionId: call.voiceSessionId,
+        providerSessionId: call.providerSessionId,
+        text,
+      });
+      if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
+        if (delegationId) this.tell(call, delegationId, FOLDED);
+        return;
+      }
+      const grounded =
+        trimmed(readout) || "No diagnostic readout was returned by the daemon inspector.";
+      this.append(
+        call,
+        "commentary",
+        delegationId,
+        formatAnalysisReadoutCommentary(grounded),
+        true,
+      );
+    } catch (error) {
+      this.opts.onError?.(error);
+      if (call.closed || !call.analysis || call.analysisQuerySeq !== querySeq) {
+        if (delegationId) this.tell(call, delegationId, FOLDED);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "unknown error";
+      this.append(
+        call,
+        "commentary",
+        delegationId,
+        formatAnalysisReadoutCommentary(`Daemon inspector error: ${message}`),
+        true,
+      );
+    }
+  }
+
   private endCamera(call: ActiveCall): boolean {
     call.pendingAffectStanding = undefined;
     call.pendingAffectAttune = undefined;
     call.pendingAffectSoftInquire = undefined;
     call.pendingAffectDirectInquire = undefined;
+    if (call.pendingAnalysisInstructions?.length) {
+      call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
+        (entry) => !entry.markAffectStanding,
+      );
+      if (call.pendingAnalysisInstructions.length === 0)
+        call.pendingAnalysisInstructions = undefined;
+    }
     if (!call.camera) return true;
     const told = this.append(call, "thinking", undefined, CAMERA_OFF_NOTE);
     call.camera = told ? undefined : "ending";
@@ -4269,7 +4679,7 @@ export class OpenAiLiveGateway {
   private flushWatch(call: ActiveCall): void {
     clearTimeout(call.watchTimer);
     call.watchTimer = undefined;
-    if (call.closed || call.watchPending.size === 0) return;
+    if (call.closed || call.analysis || call.watchPending.size === 0) return;
     const ackDue = call.ackDueUntil !== undefined && Date.now() < call.ackDueUntil;
     if (!ackDue) {
       for (const key of call.watchPending) {
@@ -4311,8 +4721,8 @@ export class OpenAiLiveGateway {
     if (!text) return false;
     const key = trimmed(input.key).slice(0, MAX_WATCH_KEY_CHARS) || undefined;
     if (key) this.supersedeWatch(call, key);
-    // Standby falls back to a badge, but it still supersedes any queued older update.
-    if (call.standby) return false;
+    // Standby and analysis mode suppress proactive nudges, while still superseding older updates.
+    if (call.standby || call.analysis) return false;
     while (call.idleNudges.length >= 8) call.idleNudges.shift();
     call.idleNudges.push({
       ...(key ? { key } : {}),
@@ -4345,7 +4755,7 @@ export class OpenAiLiveGateway {
   private scheduleIdleNudge(call: ActiveCall, minDelayMs = 0): void {
     if (call.idleNudgeTimer) clearTimeout(call.idleNudgeTimer);
     call.idleNudgeTimer = undefined;
-    if (call.closed || call.standby || call.idleNudges.length === 0) return;
+    if (call.closed || call.standby || call.analysis || call.idleNudges.length === 0) return;
     const quietRemaining = Math.max(
       0,
       this.timing.idleNudgeQuietMs - (Date.now() - call.lastTranscriptAt),
@@ -4362,7 +4772,7 @@ export class OpenAiLiveGateway {
   }
 
   private flushIdleNudge(call: ActiveCall): void {
-    if (call.closed || call.idleNudges.length === 0) return;
+    if (call.closed || call.analysis || call.idleNudges.length === 0) return;
     const quietEnough = Date.now() - call.lastTranscriptAt >= this.timing.idleNudgeQuietMs;
     if (this.isIdleNudgeBlocked(call) || !quietEnough) {
       this.scheduleIdleNudge(call);

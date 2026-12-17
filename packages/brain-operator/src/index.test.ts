@@ -2161,6 +2161,57 @@ describe("ephemeral children", () => {
     expect(fixture.requests[1]!.userTexts).toEqual(["second"]);
   });
 
+  test("an ephemeral child with allowTools runs bound tools with zero transcript persistence", async () => {
+    const memory = memoryTranscripts();
+    const { manager } = await setup({ transcripts: memory.store });
+    const session = await manager.create("session-main", 1, MODEL);
+    const mainEvents = await subscribe(session);
+    await session.dispatch({ kind: "prompt", text: "main-turn-1", commandId: "m1" });
+    expect(texts(await untilTerminal(mainEvents))).toEqual(["Echo: main-turn-1"]);
+    const committedBefore = memory.threads.get("session-main/1")?.length ?? 0;
+    expect(committedBefore).toBeGreaterThan(0);
+
+    const analysis = await manager.createEphemeral("analysis-session-main-1", MODEL, CHILD_PROMPT, {
+      allowTools: true,
+    });
+    expect(analysis.durableReceipts).toBe(false);
+    expect(manager.bind(analysis.target)).rejects.toThrow("not bindable");
+
+    const invoked: Array<{ name: string; args: unknown }> = [];
+    const analysisEvents = await subscribe(analysis);
+    const accepted = await analysis.dispatch(
+      { kind: "prompt", text: "call:inspect_state {}", commandId: "a1" },
+      {
+        tools: {
+          tools: [
+            {
+              name: "inspect_state",
+              description: "Inspect live state",
+              inputSchema: operatorModelSelectionSchema.pick({}).strict(),
+              validateRawArguments: true,
+            },
+          ],
+          async invoke(name, args) {
+            invoked.push({ name, args });
+            return { ok: true, mode: "analysis" };
+          },
+        },
+      },
+    );
+    expect(accepted).toEqual({ kind: "accepted", commandId: "a1" });
+    const seen = await untilTerminal(analysisEvents);
+    expect(seen.at(-1)?.kind).toBe("completed");
+    expect(invoked).toEqual([{ name: "inspect_state", args: {} }]);
+    expect([...memory.threads.keys()]).not.toContain(analysis.target.threadId);
+    expect([...memory.threads.keys()]).toEqual(["voice-1/1", "session-main/1"]);
+    expect(memory.threads.get("session-main/1")?.length).toBe(committedBefore);
+
+    await manager.discard(analysis);
+    const mainEvents2 = await subscribe(session);
+    await session.dispatch({ kind: "prompt", text: "main-turn-2", commandId: "m2" });
+    expect(texts(await untilTerminal(mainEvents2))).toEqual(["Echo: main-turn-2"]);
+  });
+
   test("a tool-only answer to a child fails without a follow-up request", async () => {
     const { fixture, manager } = await setup();
     const child = await manager.createEphemeral("child", MODEL, CHILD_PROMPT);

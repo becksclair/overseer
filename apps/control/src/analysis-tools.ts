@@ -1,0 +1,364 @@
+import { createHash } from "node:crypto";
+import { describeComputerObservation, type OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
+import type { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { protectText } from "./diagnostic-note.ts";
+import { environmentSecrets, errorDetail, sanitize } from "./diagnostic-sanitize.ts";
+import { withoutTypedText } from "./diagnostic-tools.ts";
+
+export const ANALYSIS_BRAIN_SYSTEM_PROMPT = [
+  "You are the Ephemeral Analysis Brain: a clinical, deadpan diagnostic readout in the style of a Westworld host diagnostic.",
+  "Ground every claim strictly in tool outputs from inspect_flight_recorder, inspect_affect_history, inspect_session_state, and replay_tool. Never guess, extrapolate, or invent tool names, probabilities, timestamps, or error codes.",
+  "If telemetry is absent or was cleared, say so plainly.",
+  "Format every answer for spoken deadpan voice delivery: short plain clinical sentences under 90 words, never raw JSON, curly braces, escaped quotes, or markdown tables. State exact tool names, error codes, timestamps or ages, probabilities, and suppression reasons directly in plain spoken English. No banter, no hedging, and no roleplay fluff.",
+  "Never claim a tool succeeded unless replay_tool returned an observed result. Never attempt memory or Hindsight writes.",
+].join("\n");
+
+export type AnalysisSessionStateSnapshot = {
+  sessionId: string;
+  analysisMode: boolean;
+  standby: boolean;
+  register?: string | null;
+  liveContextUsageRatio?: number | null;
+  desktopAccess: {
+    mode: string; // e.g. "off" | "read" | "on"
+    expired: boolean;
+    held: boolean;
+    appName?: string | null;
+    reason?: string | null;
+  };
+  camera: {
+    active: boolean;
+    affectEnabled: boolean;
+    ownerGateStatus?: string | null;
+    baselineReady?: boolean;
+  };
+  tasks: {
+    active?: { taskId?: string; commandId?: string; instruction?: string; state?: string } | null;
+    waiting?: { state?: string; instruction?: string } | null;
+  };
+  availableReplayTools: string[];
+};
+
+export type FlightRecorderQuery = {
+  sinceSeconds?: number;
+  category?: "all" | "gateway" | "judge" | "brain" | "tool" | "desktop" | "other";
+  limit?: number;
+};
+
+export type FlightRecorderReader = {
+  query(sessionId: string, filter?: FlightRecorderQuery): unknown | Promise<unknown>;
+};
+
+export type AnalysisToolDeps = {
+  sessionId: string;
+  flightRecorder?: FlightRecorderReader;
+  affectTrace?: Pick<AffectTraceRing, "query">;
+  getSessionState: () => AnalysisSessionStateSnapshot | Promise<AnalysisSessionStateSnapshot>;
+  /** Returns the active session's real bound toolset (which enforces desktop-access, daemon-tool-policy, approvals, ownership). */
+  getSessionToolBinding?: () =>
+    | OperatorToolBinding
+    | undefined
+    | Promise<OperatorToolBinding | undefined>;
+  /** Additional secrets to scrub from replay results (e.g. environmentSecrets(process.env) + protected texts). */
+  getSecrets?: () => Iterable<string>;
+  /** Optional callback invoked when replay detects a protected field so host sinks protect that text too. */
+  onProtectText?: (text: string) => void;
+  now?: () => number;
+};
+
+const flightRecorderArgs = z.strictObject({
+  sinceSeconds: z.number().min(0).max(3600).optional(),
+  category: z.enum(["all", "gateway", "judge", "brain", "tool", "desktop", "other"]).optional(),
+  limit: z.number().int().min(1).max(300).optional(),
+});
+const affectHistoryArgs = z.strictObject({
+  sinceSeconds: z.number().min(0).max(3600).optional(),
+  limit: z.number().int().min(1).max(40).optional(),
+});
+const sessionStateArgs = z.strictObject({});
+const replayArgs = z.strictObject({
+  toolName: z.string().min(1).max(128),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  reason: z.string().min(1).max(500),
+});
+
+const inspectFlightRecorderTool = {
+  name: "inspect_flight_recorder",
+  description:
+    "Read bounded recent flight recorder events for this session, optionally filtered by age and category.",
+  inputSchema: flightRecorderArgs,
+  validateRawArguments: true as const,
+};
+const inspectAffectHistoryTool = {
+  name: "inspect_affect_history",
+  description:
+    "Read bounded recent affect trace entries for this session. Returns newest entries in chronological order.",
+  inputSchema: affectHistoryArgs,
+  validateRawArguments: true as const,
+};
+const inspectSessionStateTool = {
+  name: "inspect_session_state",
+  description:
+    "Read the current session state snapshot: analysis mode, desktop access, camera status, tasks, and available replay tools.",
+  inputSchema: sessionStateArgs,
+  validateRawArguments: true as const,
+};
+const replayTool = {
+  name: "replay_tool",
+  description:
+    "Replay one tool bound to this session through its real policy and approval gates, returning a sanitized result.",
+  inputSchema: replayArgs,
+  validateRawArguments: true as const,
+};
+
+const analysisToolNames = new Set([
+  inspectFlightRecorderTool.name,
+  inspectAffectHistoryTool.name,
+  inspectSessionStateTool.name,
+  replayTool.name,
+]);
+
+const denied = (code: string, reason: string) => ({
+  ok: false as const,
+  outcome: "denied" as const,
+  code,
+  reason,
+});
+
+function invalidArguments(name: string, error: z.ZodError): string {
+  const issue = error.issues[0];
+  if (!issue) return `Invalid arguments for ${name}.`;
+  const path = issue.path.length ? issue.path.map(String).join(".") : "(root)";
+  return `Invalid arguments for ${name} at ${path}: ${issue.message}`;
+}
+
+const blockedReplay = (name: string): string | undefined => {
+  if (analysisToolNames.has(name.toLowerCase()))
+    return `Analysis replay cannot invoke recursive analysis tool "${name}".`;
+  if (/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name))
+    return `Analysis replay cannot invoke memory write tool "${name}".`;
+};
+
+const uuid = /\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/giu;
+const aliasHandle = (handle: string) =>
+  `handle:${createHash("sha256").update(handle.toLowerCase()).digest("hex").slice(0, 8)}`;
+
+type TextMapper = (value: string, key: string) => unknown;
+function mapText(value: unknown, text: TextMapper, key = ""): unknown {
+  if (typeof value === "string") return text(value, key);
+  if (Array.isArray(value)) return value.map((item) => mapText(item, text, key));
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([name, item]) => [name, mapText(item, text, name)]),
+  );
+}
+
+const withoutHandles = (name: string, value: unknown) =>
+  name.startsWith("desktop_")
+    ? mapText(value, (text) => text.replaceAll(uuid, aliasHandle))
+    : value;
+
+const typingTools = new Set(["desktop_type_text", "desktop_set_value"]);
+const typedKeys = new Set(["text", "value", "key"]);
+const isTyped = (name: string, key: string) =>
+  name.startsWith("desktop_") &&
+  (typedKeys.has(key) || (typingTools.has(name) && key !== "observation"));
+
+type Element = { id?: unknown; role?: unknown; states?: unknown };
+const protectedName = /password|secure|protected/iu;
+const describes = (element: Element, pattern: RegExp) =>
+  [element.role, ...(Array.isArray(element.states) ? element.states : [])].some(
+    (word) => typeof word === "string" && pattern.test(word),
+  );
+
+function elementsIn(value: unknown, depth = 0): Element[] {
+  if (!value || typeof value !== "object" || depth > 4) return [];
+  return Object.entries(value).flatMap(([key, item]) =>
+    key === "elements" && Array.isArray(item) ? (item as Element[]) : elementsIn(item, depth + 1),
+  );
+}
+
+function aimsAtProtected(args: unknown, elements: Element[]) {
+  const target = (args as { element?: unknown } | undefined)?.element;
+  return elements.some(
+    (element) =>
+      describes(element, protectedName) &&
+      (element.id === target || (target === undefined && describes(element, /^focused$/iu))),
+  );
+}
+
+type Outcome = { kind?: unknown; code?: unknown; reason?: unknown; cause?: unknown };
+const refusedAsProtected = (outcome: Outcome | undefined) =>
+  outcome?.cause === "protected" ||
+  (typeof outcome?.reason === "string" &&
+    /unprotected|became protected|secure (?:input|entry)/iu.test(outcome.reason));
+
+const collectTypedText = (name: string, args: unknown, protect: (text: string) => void) => {
+  const collected: string[] = [];
+  mapText(args, (text, key) => {
+    if (isTyped(name, key)) {
+      collected.push(text);
+      if (text) protect(text);
+    }
+    return text;
+  });
+  return collected;
+};
+
+export function createAnalysisToolBinding(deps: AnalysisToolDeps): OperatorToolBinding {
+  let replayCounter = 0;
+
+  const secrets = (...extra: string[]) => [
+    ...new Set(
+      [...(deps.getSecrets?.() ?? environmentSecrets(process.env)), ...extra].filter(
+        (value) => typeof value === "string" && value.length > 0,
+      ),
+    ),
+  ];
+
+  const replay = async (
+    input: z.infer<typeof replayArgs>,
+    call: Parameters<OperatorToolBinding["invoke"]>[2],
+  ) => {
+    const { toolName } = input;
+    const blocked = blockedReplay(toolName);
+    if (blocked) return denied("ANALYSIS_TOOL_BLOCKED", blocked);
+
+    const binding = await deps.getSessionToolBinding?.();
+    if (!binding)
+      return denied("TOOL_NOT_BOUND", "No active session tool binding is available for replay.");
+    const tool = binding.tools.find((candidate) => candidate.name === toolName);
+    if (!tool) return denied("TOOL_NOT_BOUND", `Tool "${toolName}" is not bound to this session.`);
+
+    const targetArgs = input.arguments ?? {};
+    const parsed = tool.inputSchema.safeParse(targetArgs);
+    if (!parsed.success)
+      return denied("INVALID_ARGUMENTS", invalidArguments(toolName, parsed.error));
+
+    const started = performance.now();
+    let endResult: unknown;
+    let endError: unknown;
+    let failed = false;
+    try {
+      endResult = await binding.invoke(toolName, parsed.data, {
+        toolCallId: `analysis-replay-${++replayCounter}`,
+        ...(call?.signal && { signal: call.signal }),
+      });
+    } catch (error) {
+      failed = true;
+      endError = error;
+    }
+    const durationMs = Math.round(performance.now() - started);
+
+    if (failed) {
+      const detail = withoutHandles(toolName, errorDetail(endError));
+      const failure = detail && typeof detail === "object" ? detail : undefined;
+      const hidden = refusedAsProtected(
+        failure && {
+          cause: (failure as Record<string, unknown>).cause,
+          reason: (failure as Record<string, unknown>).message,
+        },
+      );
+      const protect = deps.onProtectText ?? protectText;
+      const protectedTexts = hidden ? collectTypedText(toolName, targetArgs, protect) : [];
+      const payload = {
+        ok: false,
+        toolName,
+        outcome: "threw",
+        ...(hidden && { protectedField: true }),
+        durationMs,
+        arguments: withoutTypedText(toolName, targetArgs),
+        error: detail,
+      };
+      return sanitize(payload, secrets(...protectedTexts));
+    }
+
+    const observed = describeComputerObservation(endResult);
+    const value = observed ? (observed.data ?? "[image only]") : endResult;
+    const outcome = ((value as { data?: unknown } | undefined)?.data ?? value) as
+      | Outcome
+      | undefined;
+    const elements = elementsIn(value);
+    const hidden =
+      refusedAsProtected(outcome) ||
+      aimsAtProtected(parsed.data, elements) ||
+      elements.some((element) => describes(element, protectedName));
+    const protect = deps.onProtectText ?? protectText;
+    const protectedTexts = hidden ? collectTypedText(toolName, parsed.data, protect) : [];
+    const outcomeKind = typeof outcome?.kind === "string" ? outcome.kind : "returned";
+    const ok =
+      outcomeKind !== "denied" &&
+      outcomeKind !== "approval-required" &&
+      outcomeKind !== "refused" &&
+      outcomeKind !== "cancelled";
+    const payload = {
+      ok,
+      toolName,
+      outcome: outcomeKind,
+      ...(typeof outcome?.code === "string" && { code: outcome.code }),
+      ...(typeof outcome?.reason === "string" && { reason: outcome.reason }),
+      ...(hidden && { protectedField: true }),
+      durationMs,
+      arguments: withoutTypedText(toolName, parsed.data),
+      result: withoutHandles(toolName, value),
+    };
+    return sanitize(payload, secrets(...protectedTexts));
+  };
+
+  return {
+    tools: [
+      inspectFlightRecorderTool,
+      inspectAffectHistoryTool,
+      inspectSessionStateTool,
+      replayTool,
+    ],
+    async invoke(name, rawArgs, call) {
+      if (name === inspectFlightRecorderTool.name) {
+        const parsed = flightRecorderArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.flightRecorder)
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            reason: "Flight recorder is not available for this session.",
+          };
+        return deps.flightRecorder.query(deps.sessionId, parsed.data);
+      }
+
+      if (name === inspectAffectHistoryTool.name) {
+        const parsed = affectHistoryArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        if (!deps.affectTrace)
+          return {
+            sessionId: deps.sessionId,
+            available: false,
+            totalRecorded: 0,
+            retained: 0,
+            evicted: 0,
+            entries: [],
+            reason: "Affect trace is not available for this session.",
+          };
+        return deps.affectTrace.query(deps.sessionId, parsed.data);
+      }
+
+      if (name === inspectSessionStateTool.name) {
+        const parsed = sessionStateArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        return deps.getSessionState();
+      }
+
+      if (name === replayTool.name) {
+        const parsed = replayArgs.safeParse(rawArgs);
+        if (!parsed.success)
+          return denied("INVALID_ARGUMENTS", invalidArguments(name, parsed.error));
+        return replay(parsed.data, call);
+      }
+
+      return denied("TOOL_NOT_BOUND", `Tool "${name}" is not bound to this analysis session.`);
+    },
+  };
+}

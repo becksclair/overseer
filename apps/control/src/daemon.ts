@@ -4,6 +4,7 @@ import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { timingSafeEqual } from "node:crypto";
+import { AFFECT_STANDING_INSTRUCTION } from "@overseer/camera-affect";
 import { androidEnrollmentQrSchema, geminiEnabled } from "@overseer/protocol";
 import {
   createAnswerPicker,
@@ -39,6 +40,8 @@ import { subagentsConfigFromEnvironment } from "./subagents-config.ts";
 import { createVisionLane } from "./vision-lane.ts";
 import { CameraAffectSessions, createOpenAiAffectJudgeFactory } from "./camera-affect-sessions.ts";
 import { CameraSessions, createCameraWatcher } from "./camera-sessions.ts";
+import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import { SessionFlightRecorder } from "./analysis-flight-recorder.ts";
 import { createSkyDesktop } from "./sky-desktop.ts";
 import { openFinderFiles } from "./finder-files.ts";
 import { createDesktopPreview } from "./desktop-preview.ts";
@@ -344,6 +347,12 @@ async function startDaemon(
     macApp: !!localDesktop,
     version: projectPackage.version,
   });
+  // Strictly RAM-only per-session rings backing Kate's Analysis Mode inspector tools.
+  const flightRecorder = new SessionFlightRecorder({
+    environment: process.env,
+    resolveUnscopedSession: () => voice?.singleActiveOpenAiSessionId(),
+  });
+  const affectTrace = new AffectTraceRing();
   const hindsight = configureHindsight(
     ledger.database,
     memoryProfile === "production" ? installedMemory : process.env,
@@ -382,7 +391,7 @@ async function startDaemon(
     (sessionId) => ledger.personaSnapshot(sessionId),
     brainRule,
     daemonLearning.offersProcedures,
-    diagnostics && noteBrain,
+    noteBrain,
   );
   let quietPrepFallback: Omit<QuietPrepFallback, "invocation"> | undefined;
   if (quietPrep?.fallback) {
@@ -449,12 +458,15 @@ async function startDaemon(
         | "offerPassed"
         | "recordVoiceTurn"
         | "recordVoiceStandby"
+        | "recordVoiceAnalysisMode"
+        | "handleAnalysisQuestion"
+        | "singleActiveOpenAiSessionId"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
   const decisions = {
     apiKey: openAiApiKey,
-    ...(diagnostics && { fetch: notedJudgeFetch() }),
+    fetch: notedJudgeFetch(),
     onError: (error: unknown) => console.error("Decisions request failed", errorMessage(error)),
   };
   const judgeToolIntent =
@@ -489,6 +501,8 @@ async function startDaemon(
       recentFrames: (sessionId) => camera.recentFrames(sessionId, 2),
       recentDialogue: (sessionId) => openAiRealtime.recentDialogue(sessionId, 6),
       isStandby: (sessionId) => openAiRealtime.isCallInStandby(sessionId),
+      isAnalysisMode: (sessionId) => openAiRealtime.isAnalysisMode(sessionId),
+      affectTrace,
       noteAffect: (sessionId, affectNote) => openAiRealtime.noteCameraAffect(sessionId, affectNote),
       onDiagnostic: (sessionId, event) =>
         note("camera.affect", {
@@ -582,6 +596,20 @@ async function startDaemon(
         console.error("Voice standby could not be recorded", errorMessage(error));
       }
     },
+    onAnalysisModeChanged(change) {
+      try {
+        voice?.recordVoiceAnalysisMode(change);
+      } catch (error) {
+        console.error("Analysis mode state could not be recorded", errorMessage(error));
+      }
+    },
+    onAnalysisQuestion(question) {
+      if (!voice) return Promise.resolve("Operator runtime is not ready.");
+      return voice.handleAnalysisQuestion(question);
+    },
+    cameraAffectStandingInstruction(voiceSessionId) {
+      return cameraAffect && camera?.isOn(voiceSessionId) ? AFFECT_STANDING_INSTRUCTION : undefined;
+    },
     onTurn(turn) {
       try {
         voice?.recordVoiceTurn(turn);
@@ -604,7 +632,7 @@ async function startDaemon(
       note("error", { source: "live", error });
       console.error("OpenAI Live call operation failed", errorMessage(error));
     },
-    ...(diagnostics && { onDiagnostic: noteLive }),
+    onDiagnostic: noteLive,
   });
   // Gemini is switched off unless OVERSEER_ENABLE_GEMINI=1; off, no token issuer is created.
   const gemini = geminiEnabled(process.env);
@@ -666,6 +694,18 @@ async function startDaemon(
     visionLane,
     camera,
     cameraAffect,
+    analysisMode: {
+      brain: brain.manager,
+      model: brain.foreground
+        ? {
+            instanceId: brain.foreground.provider,
+            model: brain.foreground.model,
+            options: [{ id: "reasoningEffort", value: "high" }],
+          }
+        : { instanceId: BRAIN_PROVIDER, model: brain.model, options: [] },
+      flightRecorder,
+      affectTrace,
+    },
     judgeReply: createReplyJudge(decisions),
     judgeNarration: createNarrationJudge(decisions),
     pickAnswers: createAnswerPicker(decisions),
@@ -794,6 +834,8 @@ async function startDaemon(
           // The quiet lane only starts discarding its child; wait for it to settle.
           await closeQuietPrepRoutes();
         } finally {
+          flightRecorder.close();
+          affectTrace.clearAll();
           ledger.close();
           await diagnostics?.close();
         }

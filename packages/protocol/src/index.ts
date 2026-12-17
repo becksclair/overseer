@@ -1177,6 +1177,10 @@ const eventPayloadSchemas = {
   }),
   SessionOwnerChanged: z.object({ owner: sessionOwnerSchema }),
   VoiceStandbyChanged: z.strictObject({ standby: z.boolean() }),
+  VoiceAnalysisModeChanged: z.strictObject({
+    active: z.boolean(),
+    forget: z.boolean().optional(),
+  }),
   UserTurnFinal: z.object({ turnId: z.string().min(1), text: z.string() }),
   AssistantTurnFinal: z.object({
     turnId: z.string().min(1),
@@ -1299,6 +1303,10 @@ export const eventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("VoiceStandbyChanged"),
     payload: eventPayloadSchemas.VoiceStandbyChanged,
+  }),
+  z.object({
+    type: z.literal("VoiceAnalysisModeChanged"),
+    payload: eventPayloadSchemas.VoiceAnalysisModeChanged,
   }),
   z.object({ type: z.literal("UserTurnFinal"), payload: eventPayloadSchemas.UserTurnFinal }),
   z.object({

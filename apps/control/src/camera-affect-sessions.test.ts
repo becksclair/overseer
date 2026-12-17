@@ -9,6 +9,7 @@ import {
   type CameraFrame,
 } from "@overseer/camera-affect";
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
+import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { CameraAffectSessions, parseAffectTriggerSnapshot } from "./camera-affect-sessions.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
 
@@ -162,5 +163,72 @@ describe("CameraAffectSessions", () => {
     expect(cleaned.observableCues).toBe("[redacted]");
     expect(cleaned.tier).toBe("soft_inquire");
     expect(cleaned.latencyMs).toBe(185);
+  });
+
+  test("records evaluations into RAM-only AffectTraceRing while suppressing Live injection in Analysis Mode, and wipes on closeSession", async () => {
+    const notes: CameraAffectVoiceNote[] = [];
+    const affectTrace = new AffectTraceRing();
+    let inAnalysis = true;
+    const sessions = new CameraAffectSessions({
+      createJudge: () =>
+        createFakeAffectJudge({
+          decide: () => ({
+            perceivedState: "tired",
+            stateConfidence: 0.84,
+            socialAction: "soft_inquire",
+            effectiveAction: "soft_inquire",
+            actionConfidence: 0.81,
+            directInquireVerified: false,
+          }),
+        }),
+      recentFrames: () => [],
+      isAnalysisMode: () => inAnalysis,
+      affectTrace,
+      noteAffect: (_sessionId, note) => {
+        notes.push(note);
+        return true;
+      },
+    });
+
+    const outcome = await sessions.handleTrigger(
+      "s-analysis",
+      "cam-1",
+      sampleSnapshot({ atMs: 12_000, reason: "fatigue_sustained" }),
+    );
+    expect(outcome).toEqual({
+      accepted: true,
+      effectiveAction: "remain_silent",
+      suppressedReason: "analysis_mode",
+    });
+    expect(notes).toHaveLength(0);
+
+    const queried = affectTrace.query("s-analysis");
+    expect(queried.entries).toHaveLength(1);
+    expect(queried.entries[0]).toMatchObject({
+      triggerReason: "fatigue_sustained",
+      baselineReady: true,
+      topState: "tired",
+      socialAction: "soft_inquire",
+      effectiveAction: "remain_silent",
+      suppressedReason: "analysis_mode",
+      analysisSuppressed: true,
+    });
+    expect(queried.entries[0]!.perceivedState?.tired).toBeGreaterThan(0.7);
+
+    // Exiting analysis mode resumes Live injections.
+    inAnalysis = false;
+    const afterExit = await sessions.handleTrigger(
+      "s-analysis",
+      "cam-1",
+      sampleSnapshot({ atMs: 120_000, reason: "fatigue_sustained" }),
+    );
+    expect(afterExit).toEqual({ accepted: true, effectiveAction: "soft_inquire" });
+    expect(notes.some((n) => n.kind === "soft_inquire")).toBe(true);
+    expect(affectTrace.size("s-analysis")).toBe(2);
+
+    // Closing the camera session clears the RAM trace immediately.
+    sessions.closeSession("s-analysis");
+    expect(affectTrace.size("s-analysis")).toBe(0);
+    expect(affectTrace.query("s-analysis").entries).toEqual([]);
   });
 });

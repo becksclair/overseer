@@ -1,0 +1,620 @@
+import { createHash } from "node:crypto";
+import { expect, test } from "bun:test";
+import { desktopObservation, type OperatorToolBinding } from "@overseer/operator-contract";
+import { z } from "zod";
+import { AffectTraceRing } from "./analysis-affect-trace.ts";
+import {
+  ANALYSIS_BRAIN_SYSTEM_PROMPT,
+  type AnalysisSessionStateSnapshot,
+  type AnalysisToolDeps,
+  createAnalysisToolBinding,
+  type FlightRecorderReader,
+} from "./analysis-tools.ts";
+import { addDiagnosticSink } from "./diagnostic-note.ts";
+
+const call = { toolCallId: "analysis-call" };
+
+const snapshot: AnalysisSessionStateSnapshot = {
+  sessionId: "session-a",
+  analysisMode: true,
+  standby: false,
+  register: "host-diagnostic",
+  liveContextUsageRatio: 0.42,
+  desktopAccess: {
+    mode: "read",
+    expired: false,
+    held: false,
+    appName: "Finder",
+    reason: null,
+  },
+  camera: { active: true, affectEnabled: true, ownerGateStatus: "open", baselineReady: true },
+  tasks: {
+    active: { taskId: "task-1", commandId: "cmd-1", instruction: "Check state", state: "running" },
+    waiting: null,
+  },
+  availableReplayTools: ["desktop_look", "echo_tool"],
+};
+
+const depsWith = (overrides: Partial<AnalysisToolDeps> = {}): AnalysisToolDeps => ({
+  sessionId: "session-a",
+  getSessionState: () => snapshot,
+  ...overrides,
+});
+
+const simpleTool = (name: string, description = "Fixture tool") => ({
+  name,
+  description,
+  inputSchema: z.strictObject({}),
+  validateRawArguments: true as const,
+});
+
+test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic answers", () => {
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("clinical, deadpan diagnostic readout");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Westworld host diagnostic");
+  for (const tool of [
+    "inspect_flight_recorder",
+    "inspect_affect_history",
+    "inspect_session_state",
+    "replay_tool",
+  ])
+    expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain(tool);
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Never guess, extrapolate, or invent");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("absent or was cleared");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain(
+    "Never claim a tool succeeded unless replay_tool returned an observed result",
+  );
+});
+
+test("inspect tools return grounded JSON and reject extra or invalid arguments", async () => {
+  const recorderCalls: { sessionId: string; filter: unknown }[] = [];
+  const recorderResult = {
+    sessionId: "session-a",
+    entries: [{ seq: 1, category: "tool", name: "desktop_look" }],
+  };
+  const recorder: FlightRecorderReader = {
+    query: (sessionId, filter) => {
+      recorderCalls.push({ sessionId, filter });
+      return recorderResult;
+    },
+  };
+  const affectRing = new AffectTraceRing({ now: () => 50_000 });
+  affectRing.record("session-a", {
+    triggerReason: "frame_tick",
+    baselineReady: true,
+    topState: "focused",
+  });
+  const binding = createAnalysisToolBinding(
+    depsWith({ flightRecorder: recorder, affectTrace: affectRing }),
+  );
+
+  expect(binding.tools.map((tool) => tool.name)).toEqual([
+    "inspect_flight_recorder",
+    "inspect_affect_history",
+    "inspect_session_state",
+    "replay_tool",
+  ]);
+  for (const tool of binding.tools) expect(tool.validateRawArguments).toBe(true);
+
+  expect(
+    await binding.invoke(
+      "inspect_flight_recorder",
+      { sinceSeconds: 60, category: "tool", limit: 10 },
+      call,
+    ),
+  ).toEqual(recorderResult);
+  expect(recorderCalls).toEqual([
+    { sessionId: "session-a", filter: { sinceSeconds: 60, category: "tool", limit: 10 } },
+  ]);
+
+  for (const badArgs of [
+    { extra: true },
+    { sinceSeconds: -1 },
+    { sinceSeconds: 3601 },
+    { category: "unknown" },
+    { limit: 0 },
+    { limit: 301 },
+  ])
+    expect(await binding.invoke("inspect_flight_recorder", badArgs, call)).toMatchObject({
+      ok: false,
+      outcome: "denied",
+      code: "INVALID_ARGUMENTS",
+    });
+  expect(recorderCalls).toHaveLength(1);
+
+  const history = await binding.invoke(
+    "inspect_affect_history",
+    { sinceSeconds: 60, limit: 10 },
+    call,
+  );
+  expect(history).toMatchObject({
+    sessionId: "session-a",
+    totalRecorded: 1,
+    retained: 1,
+    evicted: 0,
+    entries: [{ seq: 1, triggerReason: "frame_tick", topState: "focused" }],
+  });
+
+  for (const badArgs of [{ extra: true }, { limit: 41 }, { sinceSeconds: 3601 }])
+    expect(await binding.invoke("inspect_affect_history", badArgs, call)).toMatchObject({
+      ok: false,
+      outcome: "denied",
+      code: "INVALID_ARGUMENTS",
+    });
+
+  expect(await binding.invoke("inspect_session_state", {}, call)).toEqual(snapshot);
+  expect(await binding.invoke("inspect_session_state", { extra: true }, call)).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "INVALID_ARGUMENTS",
+  });
+
+  const absent = createAnalysisToolBinding(depsWith());
+  expect(await absent.invoke("inspect_flight_recorder", {}, call)).toMatchObject({
+    sessionId: "session-a",
+    available: false,
+  });
+  expect(await absent.invoke("inspect_affect_history", {}, call)).toMatchObject({
+    sessionId: "session-a",
+    available: false,
+    entries: [],
+  });
+});
+
+test("replay_tool invokes an allowed bound tool and returns a sanitized outcome with durationMs", async () => {
+  const invocations: { name: string; args: unknown; call: unknown }[] = [];
+  const sessionBinding: OperatorToolBinding = {
+    tools: [
+      {
+        name: "echo_tool",
+        description: "Echo",
+        inputSchema: z.strictObject({ message: z.string(), count: z.number().optional() }),
+        validateRawArguments: true,
+      },
+    ],
+    invoke: async (name, args, targetCall) => {
+      invocations.push({ name, args, call: targetCall });
+      const input = args as { message: string; count?: number };
+      return { ok: true, echo: input.message, nested: { count: input.count ?? 0 } };
+    },
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({ getSessionToolBinding: () => sessionBinding }),
+  );
+  const result = await binding.invoke(
+    "replay_tool",
+    {
+      toolName: "echo_tool",
+      arguments: { message: "hello", count: 2 },
+      reason: "Verify the bound tool answers",
+    },
+    call,
+  );
+
+  expect(result).toEqual({
+    ok: true,
+    toolName: "echo_tool",
+    outcome: "returned",
+    durationMs: expect.any(Number),
+    arguments: { message: "hello", count: 2 },
+    result: { ok: true, echo: "hello", nested: { count: 2 } },
+  });
+  expect((result as { durationMs: number }).durationMs).toBeGreaterThanOrEqual(0);
+  expect(invocations).toHaveLength(1);
+  expect(invocations[0]).toMatchObject({
+    name: "echo_tool",
+    args: { message: "hello", count: 2 },
+    call: { toolCallId: expect.stringMatching(/^analysis-replay-/u) },
+  });
+});
+
+test("replay_tool blocks recursive analysis tools and Hindsight memory writes", async () => {
+  let invoked = 0;
+  const sessionBinding: OperatorToolBinding = {
+    tools: [
+      simpleTool("memory_retain"),
+      simpleTool("hindsight_retain"),
+      simpleTool("hindsight_memory_retain"),
+      simpleTool("inspect_session_state"),
+      simpleTool("replay_tool"),
+      simpleTool("inspect_flight_recorder"),
+    ],
+    invoke: async () => {
+      invoked++;
+      return { ok: true };
+    },
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({ getSessionToolBinding: () => sessionBinding }),
+  );
+  for (const toolName of [
+    "memory_retain",
+    "hindsight_retain",
+    "hindsight_memory_retain",
+    "inspect_flight_recorder",
+    "inspect_affect_history",
+    "inspect_session_state",
+    "replay_tool",
+  ]) {
+    expect(
+      await binding.invoke("replay_tool", { toolName, arguments: {}, reason: "check" }, call),
+    ).toEqual({
+      ok: false,
+      outcome: "denied",
+      code: "ANALYSIS_TOOL_BLOCKED",
+      reason: expect.any(String),
+    });
+  }
+  expect(invoked).toBe(0);
+});
+
+test("replay_tool requires a bound target and valid target arguments before invoking", async () => {
+  let invoked = 0;
+  const sessionBinding: OperatorToolBinding = {
+    tools: [
+      {
+        name: "count_tool",
+        description: "Count",
+        inputSchema: z.strictObject({ count: z.number().int(), label: z.string().optional() }),
+        validateRawArguments: true,
+      },
+    ],
+    invoke: async () => {
+      invoked++;
+      return { ok: true };
+    },
+  };
+  const withoutBinding = createAnalysisToolBinding(depsWith());
+  expect(
+    await withoutBinding.invoke("replay_tool", { toolName: "count_tool", reason: "why" }, call),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "TOOL_NOT_BOUND",
+    reason: expect.any(String),
+  });
+
+  const binding = createAnalysisToolBinding(
+    depsWith({ getSessionToolBinding: () => sessionBinding }),
+  );
+  expect(
+    await binding.invoke("replay_tool", { toolName: "missing_tool", reason: "why" }, call),
+  ).toMatchObject({
+    ok: false,
+    outcome: "denied",
+    code: "TOOL_NOT_BOUND",
+    reason: expect.any(String),
+  });
+
+  for (const targetArgs of [{ count: "two" }, { count: 1, extra: true }, { count: 1.5 }])
+    expect(
+      await binding.invoke(
+        "replay_tool",
+        { toolName: "count_tool", arguments: targetArgs, reason: "check" },
+        call,
+      ),
+    ).toMatchObject({
+      ok: false,
+      outcome: "denied",
+      code: "INVALID_ARGUMENTS",
+      reason: expect.stringContaining("count_tool"),
+    });
+  expect(invoked).toBe(0);
+
+  for (const badReplayArgs of [
+    { toolName: "count_tool" },
+    { toolName: "", reason: "why" },
+    { toolName: "count_tool", reason: "" },
+    { toolName: "count_tool", reason: "why", extra: true },
+    { toolName: "count_tool", reason: "why", arguments: [] },
+  ])
+    expect(await binding.invoke("replay_tool", badReplayArgs, call)).toMatchObject({
+      ok: false,
+      outcome: "denied",
+      code: "INVALID_ARGUMENTS",
+    });
+});
+
+test("replay_tool preserves denied and approval-required outcomes from the real tool policy", async () => {
+  const sessionBinding: OperatorToolBinding = {
+    tools: [simpleTool("daemon_deny"), simpleTool("daemon_approval")],
+    invoke: async (name) =>
+      name === "daemon_deny"
+        ? { kind: "denied", reason: "Tool binding is no longer active" }
+        : {
+            kind: "approval-required",
+            approval: { id: "approval-1", ruleId: "rule-1", kind: "watch-removal" },
+          },
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({ getSessionToolBinding: () => sessionBinding }),
+  );
+
+  expect(
+    await binding.invoke("replay_tool", { toolName: "daemon_deny", reason: "check" }, call),
+  ).toMatchObject({
+    ok: false,
+    toolName: "daemon_deny",
+    outcome: "denied",
+    reason: "Tool binding is no longer active",
+    durationMs: expect.any(Number),
+    result: { kind: "denied", reason: "Tool binding is no longer active" },
+  });
+
+  expect(
+    await binding.invoke("replay_tool", { toolName: "daemon_approval", reason: "check" }, call),
+  ).toMatchObject({
+    ok: false,
+    toolName: "daemon_approval",
+    outcome: "approval-required",
+    durationMs: expect.any(Number),
+    result: {
+      kind: "approval-required",
+      approval: { id: "approval-1", ruleId: "rule-1", kind: "watch-removal" },
+    },
+  });
+});
+
+test("replay_tool scrubs environment secrets, credential shapes, and data URIs from results", async () => {
+  const envToken = "envsecretvalue987654321";
+  const bearer = "Bearer abcdefghijklmnop123456";
+  const key = "sk-12345678901234567890";
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature";
+  const uri = `data:image/png;base64,${"C".repeat(4096)}`;
+  process.env.OVERSEER_ANALYSIS_TEST_TOKEN = envToken;
+  try {
+    const sessionBinding: OperatorToolBinding = {
+      tools: [simpleTool("secret_tool")],
+      invoke: async () => ({
+        message: `env=${envToken} auth=${bearer} key=${key} jwt=${jwt}`,
+        nested: { image: uri },
+        custom: "custom-secret-value-999",
+      }),
+    };
+    const binding = createAnalysisToolBinding(
+      depsWith({
+        getSessionToolBinding: () => sessionBinding,
+        getSecrets: () => ["custom-secret-value-999", envToken],
+      }),
+    );
+    const result = await binding.invoke(
+      "replay_tool",
+      { toolName: "secret_tool", reason: "inspect" },
+      call,
+    );
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(envToken);
+    expect(serialized).not.toContain("abcdefghijklmnop123456");
+    expect(serialized).not.toContain(key);
+    expect(serialized).not.toContain(jwt);
+    expect(serialized).not.toContain("C".repeat(2048));
+    expect(serialized).not.toContain("custom-secret-value-999");
+    expect(serialized).toContain("Bearer [redacted]");
+    expect(serialized).toContain("[redacted key]");
+    expect(serialized).toContain("[redacted token]");
+    expect(serialized).toContain("[omitted data");
+
+    const envOnlyBinding = createAnalysisToolBinding(
+      depsWith({
+        getSessionToolBinding: () => ({
+          tools: [simpleTool("env_tool")],
+          invoke: async () => ({ echoed: envToken }),
+        }),
+      }),
+    );
+    const envOnly = await envOnlyBinding.invoke(
+      "replay_tool",
+      { toolName: "env_tool", reason: "inspect" },
+      call,
+    );
+    expect(JSON.stringify(envOnly)).not.toContain(envToken);
+    expect(JSON.stringify(envOnly)).toContain("[redacted]");
+  } finally {
+    delete process.env.OVERSEER_ANALYSIS_TEST_TOKEN;
+  }
+});
+
+test("replay_tool aliases desktop file handles and strips computer observation images", async () => {
+  const handle = "123e4567-e89b-42d3-a456-426614174000";
+  const alias = `handle:${createHash("sha256").update(handle.toLowerCase()).digest("hex").slice(0, 8)}`;
+  const seenArgs: unknown[] = [];
+  const sessionBinding: OperatorToolBinding = {
+    tools: [
+      {
+        name: "desktop_entry_metadata",
+        description: "Metadata",
+        inputSchema: z.strictObject({ entry: z.uuid() }),
+        validateRawArguments: true,
+      },
+      {
+        name: "desktop_look",
+        description: "Look",
+        inputSchema: z.strictObject({}),
+        validateRawArguments: true,
+      },
+      {
+        name: "desktop_empty_look",
+        description: "Empty look",
+        inputSchema: z.strictObject({}),
+        validateRawArguments: true,
+      },
+      {
+        name: "desktop_boom",
+        description: "Boom",
+        inputSchema: z.strictObject({}),
+        validateRawArguments: true,
+      },
+    ],
+    invoke: async (name, args) => {
+      if (name === "desktop_entry_metadata") {
+        seenArgs.push(args);
+        return { handle, nested: [handle], note: "opaque" };
+      }
+      if (name === "desktop_look")
+        return desktopObservation({
+          png: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+          data: { kind: "observation", title: "safe" },
+          isCurrent: () => true,
+        });
+      if (name === "desktop_empty_look")
+        return desktopObservation({
+          png: new Uint8Array([1, 2, 3]),
+          data: undefined,
+          isCurrent: () => true,
+        });
+      throw new Error(`Cannot move ${handle} with ${"Bearer abcdefghijklmnop123456"}`);
+    },
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({ getSessionToolBinding: () => sessionBinding }),
+  );
+
+  const metadata = await binding.invoke(
+    "replay_tool",
+    { toolName: "desktop_entry_metadata", arguments: { entry: handle }, reason: "inspect" },
+    call,
+  );
+  const metadataJson = JSON.stringify(metadata);
+  expect(metadataJson).not.toContain(handle);
+  expect(seenArgs).toEqual([{ entry: handle }]);
+  expect(metadata).toMatchObject({
+    ok: true,
+    outcome: "returned",
+    arguments: { entry: alias },
+    result: { handle: alias, nested: [alias], note: "opaque" },
+  });
+
+  const look = await binding.invoke(
+    "replay_tool",
+    { toolName: "desktop_look", reason: "look" },
+    call,
+  );
+  expect(look).toMatchObject({
+    ok: true,
+    result: { kind: "observation", title: "safe" },
+  });
+  expect(JSON.stringify(look)).not.toContain("png");
+
+  const emptyLook = await binding.invoke(
+    "replay_tool",
+    { toolName: "desktop_empty_look", reason: "look" },
+    call,
+  );
+  expect(emptyLook).toMatchObject({ ok: true, result: "[image only]" });
+
+  const failed = await binding.invoke(
+    "replay_tool",
+    { toolName: "desktop_boom", reason: "check error path" },
+    call,
+  );
+  const failedJson = JSON.stringify(failed);
+  expect(failed).toMatchObject({
+    ok: false,
+    toolName: "desktop_boom",
+    outcome: "threw",
+    durationMs: expect.any(Number),
+    error: { name: "Error" },
+  });
+  expect(failedJson).not.toContain(handle);
+  expect(failedJson).not.toContain("abcdefghijklmnop123456");
+  expect(failedJson).toContain(alias);
+  expect(failedJson).toContain("Bearer [redacted]");
+});
+
+test("replay_tool detects protected fields, protects typed text, and omits it from arguments and results", async () => {
+  const protectedTexts: string[] = [];
+  const sessionBinding: OperatorToolBinding = {
+    tools: [
+      {
+        name: "desktop_type_text",
+        description: "Type",
+        inputSchema: z.strictObject({ element: z.string(), text: z.string() }),
+        validateRawArguments: true,
+      },
+      {
+        name: "desktop_inspect_elements",
+        description: "Inspect",
+        inputSchema: z.strictObject({}),
+        validateRawArguments: true,
+      },
+    ],
+    invoke: async (name, args) => {
+      if (name === "desktop_type_text")
+        return {
+          kind: "refused",
+          cause: "protected",
+          reason: "The field is protected",
+          echoed: (args as { text: string }).text,
+        };
+      return {
+        ok: true,
+        elements: [{ id: "field-1", role: "password", states: ["secure", "focused"] }],
+      };
+    },
+  };
+  const binding = createAnalysisToolBinding(
+    depsWith({
+      getSessionToolBinding: () => sessionBinding,
+      onProtectText: (text) => protectedTexts.push(text),
+    }),
+  );
+
+  const refused = await binding.invoke(
+    "replay_tool",
+    {
+      toolName: "desktop_type_text",
+      arguments: { element: "pw", text: "hunter2-protected" },
+      reason: "test protection",
+    },
+    call,
+  );
+  expect(protectedTexts).toContain("hunter2-protected");
+  expect(refused).toMatchObject({
+    ok: false,
+    toolName: "desktop_type_text",
+    outcome: "refused",
+    protectedField: true,
+    arguments: { element: { characters: 2 }, text: { characters: 17 } },
+    result: {
+      kind: "refused",
+      cause: "protected",
+      reason: "The field is protected",
+      echoed: "[redacted]",
+    },
+  });
+  expect(JSON.stringify(refused)).not.toContain("hunter2-protected");
+
+  const elementState = await binding.invoke(
+    "replay_tool",
+    {
+      toolName: "desktop_type_text",
+      arguments: { element: "field-1", text: "state-secret-42" },
+      reason: "test element state",
+    },
+    call,
+  );
+  expect(protectedTexts).toContain("state-secret-42");
+  expect(elementState).toMatchObject({ protectedField: true });
+
+  const sinkProtected: string[] = [];
+  const remove = addDiagnosticSink({
+    record: () => undefined,
+    protect: (text) => sinkProtected.push(text),
+  });
+  try {
+    const fallbackBinding = createAnalysisToolBinding(
+      depsWith({ getSessionToolBinding: () => sessionBinding }),
+    );
+    await fallbackBinding.invoke(
+      "replay_tool",
+      {
+        toolName: "desktop_type_text",
+        arguments: { element: "pw", text: "sink-protected-text" },
+        reason: "test fallback protection",
+      },
+      call,
+    );
+    expect(sinkProtected).toContain("sink-protected-text");
+  } finally {
+    remove();
+  }
+});
