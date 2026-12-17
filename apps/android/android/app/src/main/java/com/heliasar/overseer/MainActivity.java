@@ -255,19 +255,19 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null) bridge.getWebView().setBackgroundColor(canvas);
         Window window = getWindow();
         int splashBg = getColor(R.color.overseer_splash_bg);
-        int plum = getColor(R.color.overseer_header);
+        int header = getColor(R.color.overseer_header);
         window.getDecorView().setBackgroundColor(pageReady ? canvas : splashBg);
         // Android 15+ draws the WebView behind the transparent system bars.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             int appNavigation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? canvas : Color.BLACK;
-            window.setStatusBarColor(pageReady ? plum : splashBg);
+            window.setStatusBarColor(pageReady ? header : splashBg);
             window.setNavigationBarColor(pageReady ? appNavigation : splashBg);
         }
         // Capacitor retains the resolved icon style when the Activity handles uiMode in place.
         boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
             != Configuration.UI_MODE_NIGHT_YES;
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(window, window.getDecorView());
-        bars.setAppearanceLightStatusBars(false);
+        bars.setAppearanceLightStatusBars(pageReady && light);
         bars.setAppearanceLightNavigationBars(pageReady && light);
     }
 

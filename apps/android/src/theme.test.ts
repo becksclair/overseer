@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import glass from "../../../packages/ui/src/glass.css" with { type: "text" };
 import theme from "../../../packages/ui/src/theme.css" with { type: "text" };
 import config from "../capacitor.config.json";
 import css from "./style.css" with { type: "text" };
@@ -30,11 +31,35 @@ describe("Android T3 Chat theme", () => {
       expect(appearance === "dark" ? dark : light).toContain(`--t3-screen: ${canvas};`);
       const header = colors.match(/<color name="overseer_header">(#[a-f0-9]{6})<\/color>/)?.[1];
       expect(header).toBeDefined();
+      const glassTop = String(glass).match(
+        /linear-gradient\(light-dark\((#[a-f0-9]{6}),\s*(#[a-f0-9]{6})\)/,
+      );
+      expect(header).toBe(appearance === "dark" ? glassTop?.[2] : glassTop?.[1]);
       expect(html).toContain(`media="(prefers-color-scheme: ${appearance})" content="${header}"`);
       if (appearance === "light")
         expect(header).toBe(config.cordova.preferences.StatusBarBackgroundColor);
     },
   );
+
+  test("extends the main canvas into the status bar and avoids clipping the orb corona", async () => {
+    const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
+    const mainActivity = await Bun.file(
+      new URL(
+        "../android/app/src/main/java/com/heliasar/overseer/MainActivity.java",
+        import.meta.url,
+      ),
+    ).text();
+    const ipadController = await Bun.file(
+      new URL("../ios/App/App/OverseerViewController.swift", import.meta.url),
+    ).text();
+
+    expect(ambientCss).not.toContain("#291830");
+    expect(ambientCss).not.toContain("overseer-titlebar-sky");
+    expect(ambientCss).not.toMatch(/\.page-header\s*\{[^}]*background:/s);
+    expect(ambientCss).not.toMatch(/\.voice-stage\s*\{[^}]*overflow:\s*clip/s);
+    expect(mainActivity).toContain("bars.setAppearanceLightStatusBars(pageReady && light);");
+    expect(ipadController).not.toContain("preferredStatusBarStyle");
+  });
 
   test("keeps touch controls, composer peek drawer, and compact layout fallbacks", async () => {
     const ambientCss = await Bun.file(new URL("./ambient-app.css", import.meta.url)).text();
