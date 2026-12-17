@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -530,6 +530,12 @@ describe("a question with Computer Use on", () => {
     });
     expect(JSON.stringify(seen!.data)).not.toContain("png");
     expect(binding.desktop!.canReport!()).toBe(true);
+    // Writing a picture out as JSON would hold up the call's own sound for a second or more.
+    const written = spyOn(JSON, "stringify");
+    await step("desktop_look");
+    const pictures = written.mock.calls.filter(([value]) => value?.screen?.png);
+    written.mockRestore();
+    expect(pictures).toEqual([]);
     expect(binding.tools.map(({ name }) => name).toSorted()).toEqual([
       "desktop_inspect_elements",
       "desktop_list_windows",
@@ -762,6 +768,29 @@ test("unchanged lookup evidence can finish only with current reportable state", 
   expect(host.canReport!("observed")).toBe(true);
   expect(state.stopped).toHaveLength(1);
   await expect(Promise.all(batch([["desktop_list_windows", {}]]))).rejects.toThrow("live grant");
+});
+
+test.each([
+  [{}, true],
+  [{ wait_seconds: 30 }, false],
+])("a command that shows nothing new can be waited for: %j", async (args, repeats) => {
+  const { binding, batch, state } = proposalFixture(async () => ({
+    kind: "observation",
+    observation: {
+      id: (state.latest = crypto.randomUUID()),
+      window: draft,
+      width: 10,
+      height: 10,
+      elements: [],
+      omitted: 0,
+      accessibility: "complete",
+      png: new Uint8Array(pixels),
+    },
+  }));
+  for (let i = 0; i < 3; i++)
+    await Promise.all((await Promise.all(batch([["desktop_observe", args]]))).map(inspectStep));
+  const again = [{ name: "desktop_observe", arguments: args }];
+  expect(binding.desktop!.finishOnRepeat!(again)).toBe(repeats);
 });
 
 test("a repeat anywhere in concurrent discovery can report before any sibling starts", async () => {

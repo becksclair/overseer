@@ -6763,7 +6763,7 @@ describe("Fireworks foreground Brain", () => {
       h.calls.push(call.toolCallId);
       return desktopObservation({
         data,
-        ...(data?.kind === "observation" && { png: pngBytes() }),
+        ...(["observation", "screen"].includes(data?.kind) && { png: pngBytes() }),
         isCurrent: () => true,
       });
     };
@@ -7380,6 +7380,21 @@ describe("Fireworks foreground Brain", () => {
     expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
     const note = JSON.stringify(JSON.parse(h.wire[2]!).at(-1));
     expect(note.includes("prerequisites are checked")).toBe(ready);
+  });
+
+  test("desktop does not offer to work in a picture of the whole display", async () => {
+    const h = await jointEvidence(
+      [[fileList], [subfolder, ["private-look", "desktop_look", preview[2]]]],
+      [rootListing, singleChart, { kind: "screen", screen: { display: 0, windows: [] } }],
+    );
+    const tools = h.tools.tools as OperatorToolBinding["tools"][number][];
+    const observing = tools.find(({ name }) => name === "desktop_observe")!;
+    tools.push({ ...observing, name: "desktop_look" });
+    const events = await subscribe(h.operator);
+    await h.operator.dispatch({ ...prompt, text: "Draw a map in Output." }, { tools: h.tools });
+    expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    expect(h.calls).toHaveLength(3);
+    expect(h.wire[2]!).not.toContain("element IDs are usable");
   });
 
   test.each([

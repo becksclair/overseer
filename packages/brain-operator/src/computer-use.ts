@@ -977,6 +977,7 @@ function actionAttempt({ name, arguments: args }: ToolCall, data: unknown) {
         ...(plan?.notPressed !== undefined && { notPressed: presses(plan.notPressed) }),
       };
     }
+    case "look":
     case "observe":
     case "inspect_elements":
     case "list_windows":
@@ -1044,7 +1045,8 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
 // Keep only the reason the host actually established. A skipped input
 // says nothing about the previous view. A new picture supersedes it.
 function windowFailure(frames: Frame[], previous?: WindowFailure): WindowFailure | undefined {
-  if (frames.some((frame) => frame.image)) return;
+  // A picture of the whole display says nothing about a window that could not be observed.
+  if (frames.some((frame) => frame.image && frame.original.name !== "desktop_look")) return;
   const attempts = frames.filter(
     ({ original, data }) =>
       (original.name === "desktop_observe" ||
@@ -2171,9 +2173,10 @@ class StepHistory {
         change +
         "\nThe Mac refused another drag in this window. Before trying different coordinates, check for an obstruction, including a dialog in another window. If still blocked, report the refusal and only causes you can verify."
       );
+    // Not for a whole display, which has no elements to act on.
     const readOnlyView =
       onlyReads &&
-      reads.has("view") &&
+      frames.some((frame) => frame.image && frame.original.name !== "desktop_look") &&
       ((reads.has("listing") && completeListings) ||
         this.#steps.some(
           (step) =>

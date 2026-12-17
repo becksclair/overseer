@@ -118,6 +118,8 @@ async function startService(socketPath: string) {
     ) as Json[],
     screen: screens[0] as Buffer,
     size: { width: 200, height: 100 },
+    /** The service shows its own pointer, so it answers with a second file that has it drawn on. */
+    pointer: false,
     bounds: { x: 0, y: 0, width: 100, height: 50, space: "desktop_logical" },
     complete: true,
     elements: [
@@ -177,8 +179,11 @@ async function startService(socketPath: string) {
         if (index > 1) return { type: "error", code: "InvalidRequest", message: "Private" };
         await fake.beforeDisplay?.();
         fake.newest = randomUUID();
-        const path = join(displays, `${randomUUID()}.webp`);
-        writeFileSync(path, fake.screen, { mode: 0o644 });
+        const name = randomUUID();
+        const plain = join(displays, `${name}.webp`);
+        const path = fake.pointer ? join(displays, `${name}.agent-cursor.webp`) : plain;
+        for (const file of new Set([plain, path]))
+          writeFileSync(file, fake.screen, { mode: 0o644 });
         return {
           type: "screenshot",
           snapshot: {
@@ -5145,6 +5150,19 @@ describe("uncertain outcomes and cancellation", () => {
     expect((await spoken).ms).toBeGreaterThanOrEqual(290);
     expect((await spoken).ms).toBeLessThan(2_000);
 
+    let dispatchable = true;
+    const started = timed(() =>
+      desktop.invoke(
+        "desktop_observe",
+        { wait_seconds: 30 },
+        { isCurrent: () => true, input: { ...input, dispatchable: () => dispatchable } },
+      ),
+    );
+    await Bun.sleep(20);
+    dispatchable = false;
+    expect((await started).kind).toBe("observation");
+    expect((await started).ms).toBeLessThan(2_000);
+
     const stop = new AbortController();
     const called = timed(() => invoke("desktop_observe", { wait_seconds: 30 }, stop.signal));
     await Bun.sleep(20);
@@ -5335,6 +5353,39 @@ describe("a look at the whole display", () => {
     const [, after] = await Promise.all([invoke("desktop_look", {}), observe()]);
     expect(desktop.isLatest(after.id)).toBe(true);
     expect(await click(after.id)).toMatchObject({ kind: "action", completed: true });
+  });
+
+  test("takes the picture with the service's own pointer on it, and leaves no copy", async () => {
+    service.pointer = true;
+    expect(await invoke("desktop_look", {})).toMatchObject({ kind: "screen" });
+    expect(readdirSync(displays)).toEqual([]);
+  });
+
+  test("makes a picture smaller if it is too large to send, and the boxes with it", async () => {
+    const [width, height] = [2200, 1400];
+    const noise = Buffer.alloc(54 + width * height * 4);
+    noise.write("BM");
+    noise.writeUInt32LE(noise.length, 2);
+    noise.writeUInt32LE(54, 10);
+    noise.writeUInt32LE(40, 14);
+    noise.writeInt32LE(width, 18);
+    noise.writeInt32LE(height, 22);
+    noise.writeUInt16LE(1, 26);
+    noise.writeUInt16LE(32, 28);
+    for (let at = 54; at < noise.length; at += 65_536)
+      crypto.getRandomValues(noise.subarray(at, Math.min(at + 65_536, noise.length)));
+    service.screen = Buffer.from(await new Bun.Image(noise).webp({ quality: 90 }).bytes());
+    service.size = { width, height };
+    place(service.windows[0]!, 0, 0);
+
+    const result = await invoke("desktop_look", {});
+    if (result.kind !== "screen") throw new Error(JSON.stringify(result));
+    const { png, width: smaller, height: lower, windows } = result.screen;
+    expect(png.byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(smaller).toBeLessThan(width);
+    expect(await new Bun.Image(png).metadata()).toMatchObject({ width: smaller, height: lower });
+    // Half as wide as the display.
+    expect(Math.abs(windows[0]!.box![2] - smaller / 2)).toBeLessThanOrEqual(1);
   });
 
   test("removes a picture that arrives after the caller has gone", async () => {

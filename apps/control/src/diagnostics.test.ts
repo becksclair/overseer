@@ -208,6 +208,33 @@ test("credentials, images and sound never reach the file, and a cut value says s
   expect(safe.truncated).toEqual({ long: { length: long.length, kept: FIELD_CHARS } });
 });
 
+test.each([
+  ["open https://kate:hunter22@example.test/a?x=1", "open https://[redacted]@example.test/a?x=1"],
+  ["https://example.test/?a=1&access_token=hunter22&b=2", "&access_token=[redacted]&b=2"],
+  ["export DB_PASSWORD=hunter22 && run", "DB_PASSWORD=[redacted] && run"],
+  ["AWS_SECRET_ACCESS_KEY='hunter22 x'", "AWS_SECRET_ACCESS_KEY=[redacted]"],
+  ["Password: hunter22", "Password: [redacted]"],
+  ['{"api_key": "hunter22"}', '{"api_key": [redacted]}'],
+  ["Cookie: a=hunter22; b=hunter22\nHost: x", "Cookie: [redacted]\nHost: x"],
+  ["curl -H 'X-Api-Key: hunter22' x", "'X-Api-Key: [redacted]' x"],
+  [`hf_${"hunter22".repeat(3)}`, "[redacted key]"],
+  [`glpat-${"hunter22".repeat(3)}`, "[redacted key]"],
+])("a secret that a screen shows is left out: %s", (text, kept) => {
+  const safe = JSON.stringify(sanitize({ text, pushToken: "hunter22", pairingCode: "hunter22" }));
+  expect(safe).not.toContain("hunter22");
+  expect((JSON.parse(safe) as { text: string }).text).toContain(kept);
+});
+
+test("ordinary words, addresses and commands stay readable", () => {
+  const text =
+    'yt-dlp -I 1 "https://www.youtube.com/@OpenAI/videos?view=0" saved Title [QVjQIHkpx1I].webm, 12 tokens: 3 passwords?';
+  expect(sanitize({ text, inputTokens: "12", key: "Return" })).toEqual({
+    text,
+    inputTokens: "12",
+    key: "Return",
+  });
+});
+
 test("errors keep their name, code and causes, and odd values cannot break a record", async () => {
   const root = dataFolder();
   const log = openLog(root);
@@ -372,6 +399,23 @@ test("turned off, nothing is written and old files still expire", async () => {
   expect(withToolDiagnostics(tools, task)).toBe(tools);
   for (let wait = 0; existsSync(old) && wait < 100; wait++) await Bun.sleep(5);
   expect(readdirSync(folder)).toEqual([]);
+});
+
+test("what waited for a full disk is spread over files of the usual size", async () => {
+  const root = dataFolder();
+  let now = Date.now();
+  writeFileSync(join(root, "diagnostics"), "");
+  const printed = spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => printed.mockRestore());
+  const log = openLog(root, { now: () => now, limits: { retryMs: 1000, fileBytes: 2000 } });
+  for (let count = 0; count < 30; count++) note("waiting", { text: "é".repeat(200) });
+  await log.flushed();
+  rmSync(join(root, "diagnostics"));
+  now += 2000;
+  note("recovered");
+  expect(only(await written(root, log), "waiting")).toHaveLength(30);
+  for (const name of files(root))
+    expect(statSync(join(root, "diagnostics", name)).size).toBeLessThanOrEqual(2000);
 });
 
 test("a disk that fails is reported once, without content, and recovers", async () => {

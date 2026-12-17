@@ -167,7 +167,8 @@ export async function captureSkyCuaWindow(
   }
 }
 
-const displayCopy = new RegExp(`^${uuid}\\.(?:webp|jpg)$`);
+/** The service draws its own pointer, when it shows one, on a second file beside the picture. */
+const displayCopy = new RegExp(`^(${uuid})(?:\\.agent-cursor)?(\\.(?:webp|jpg))$`);
 const displaySchema = z.object({
   type: z.literal("screenshot"),
   snapshot: z.object({
@@ -222,13 +223,12 @@ export async function captureSkyCuaDisplay(
     try {
       const { environment, capture: taken } = displaySchema.parse(response).snapshot;
       if (stop.aborted || taken.display.index !== index) throw new SkyCuaCaptureError();
-      const png = await toPng(encoded, {
+      const declared = {
         mime_type: `image/${taken.model_image_format}`,
         dimensions: taken.pixel_size,
-      });
+      };
       return {
-        png,
-        ...taken.pixel_size,
+        ...(await toPng(encoded, declared, "shrink")),
         bounds: taken.logical_rect,
         displays: environment.displays,
       };
@@ -257,8 +257,11 @@ export async function captureSkyCuaDisplay(
 /** Reads a display picture from the service's own folder. It is gone from disk before that. */
 async function takeDisplayCopy(path: string) {
   const name = basename(path);
-  if (!displayCopy.test(name) || path !== join(await displayFolder(), name))
-    throw new SkyCuaCaptureError();
+  const folder = await displayFolder();
+  const [, id, extension] = displayCopy.exec(name) ?? [];
+  if (!id || path !== join(folder, name)) throw new SkyCuaCaptureError();
+  const plain = `${id}${extension}`;
+  if (plain !== name) await unlink(join(folder, plain)).catch(() => {});
   const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
   const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   try {
@@ -360,7 +363,7 @@ async function capture<T>(
 
     const encoded = await takeCopy(image.path, copy);
     try {
-      const png = await toPng(encoded, image);
+      const { png } = await toPng(encoded, image);
       if (!stop.aborted) return { png, answer, capabilities };
       png.fill(0);
       throw new SkyCuaCaptureError();
@@ -501,9 +504,14 @@ export async function removeSkyCuaServiceCopy(filename: string) {
   if (entry.isFile() && isOwn(entry)) await unlink(path);
 }
 
+/**
+ * An observation has to keep its size, because input is aimed in its pixels. Nothing is aimed at a
+ * picture of a whole display, so one that comes out too large is made smaller instead of lost.
+ */
 async function toPng(
   encoded: Uint8Array,
   expected: { mime_type: string; dimensions: { width: number; height: number } },
+  tooLarge: "refuse" | "shrink" = "refuse",
 ) {
   const image = new Bun.Image(encoded, { maxPixels: MAX_PIXELS });
   const { format, width, height } = await image.metadata();
@@ -512,8 +520,16 @@ async function toPng(
   if (width !== expected.dimensions.width || height !== expected.dimensions.height)
     throw new SkyCuaCaptureError();
 
-  const png = await image.png().bytes();
-  if (png.byteLength <= MAX_SNAPSHOT_BYTES) return png;
-  png.fill(0);
+  for (let scale = 1; scale > 0.1; scale *= 0.8) {
+    const size = { width: Math.round(width * scale), height: Math.round(height * scale) };
+    const fitted =
+      scale === 1
+        ? image
+        : new Bun.Image(encoded, { maxPixels: MAX_PIXELS }).resize(size.width, size.height);
+    const png = await fitted.png().bytes();
+    if (png.byteLength <= MAX_SNAPSHOT_BYTES) return { png, ...size };
+    png.fill(0);
+    if (tooLarge === "refuse") break;
+  }
   throw new SkyCuaCaptureError();
 }

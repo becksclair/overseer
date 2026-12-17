@@ -147,8 +147,7 @@ export class DiagnosticLog {
 
   async #drain() {
     while (this.#queue.length) {
-      const lines = this.#queue;
-      this.#queue = [];
+      const lines = this.#nextBatch();
       try {
         const missed = this.#dropped;
         const batch = Buffer.from(lines.join("") + (missed ? this.#missedLine(missed) : ""));
@@ -172,6 +171,18 @@ export class DiagnosticLog {
         return;
       }
     }
+  }
+
+  /** Takes what fits in one file, as much may be waiting once a full disk has room again. */
+  #nextBatch() {
+    let bytes = 0;
+    let count = 0;
+    for (const line of this.#queue) {
+      bytes += Buffer.byteLength(line);
+      if (count && bytes > this.#limits.fileBytes) break;
+      count++;
+    }
+    return this.#queue.splice(0, count);
   }
 
   #missedLine(count: number) {

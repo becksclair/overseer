@@ -345,11 +345,14 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
             view.elements,
           ]),
         );
+      } else if (result.kind === "screen") {
+        hash.update(JSON.stringify({ ...result.screen, png: undefined }));
       } else {
         hash.update(JSON.stringify(result));
       }
       const controls = hash.copy().digest("hex");
-      if (view) hash.update(view.png);
+      const png = view?.png ?? (result.kind === "screen" ? result.screen.png : undefined);
+      if (png) hash.update(png);
       const pixels = hash.digest("hex");
       const unchangedActivation =
         result.kind === "action" &&
@@ -418,8 +421,13 @@ function watchRepetition(isLatest: SkyDesktop["isLatest"]) {
       if (view) structuralTarget = nextStructure;
       else if (result.kind === "action") structuralTarget = undefined;
 
-      recent.push({ request, controls, result: pixels });
-      if (recent.length > maxPeriod * 3) recent.shift();
+      // Waiting for a command that says nothing is not going round in circles.
+      const waited =
+        name === OBSERVE && !!(args as { wait_seconds?: number | null } | null)?.wait_seconds;
+      if (!waited) {
+        recent.push({ request, controls, result: pixels });
+        if (recent.length > maxPeriod * 3) recent.shift();
+      }
       repeated = cycle(3);
       const actionWithView = result.kind === "action" && result.completed && !!view;
       const revisited = result.kind === "windows" ? false : returned(view);

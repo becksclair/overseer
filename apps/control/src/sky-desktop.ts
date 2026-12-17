@@ -1127,7 +1127,10 @@ function matching(windows: SkyWindow[], app: string | undefined) {
 async function pause(ms: number, live: Live) {
   const speechEpoch = live.input?.speechEpoch();
   const until = performance.now() + ms;
-  while (isLive(live) && live.input?.speechEpoch() === speechEpoch) {
+  // Speech holds input from its first sound. The epoch moves only once it has been judged.
+  const heard = () =>
+    live.input && (!live.input.dispatchable() || live.input.speechEpoch() !== speechEpoch);
+  while (isLive(live) && !heard()) {
     const left = until - performance.now();
     if (left <= 0) return;
     await Bun.sleep(Math.min(left, WAIT_STEP_MS));
