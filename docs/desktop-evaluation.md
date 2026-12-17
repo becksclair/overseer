@@ -148,7 +148,9 @@ fill missing client audio from a provider recording to score playback.
 This one covers finding windows that are behind Overseer and using two of them
 together. YouTube is open on the OpenAI channel in Brave and a terminal window is
 open in front of it. Joe turns Computer Use on, asks whose channel it is, asks
-for the terminal, then has Kate download the newest video with yt-dlp.
+for the terminal and for the window behind that one, then has Kate download the
+newest video with yt-dlp. He says "break" for Brave, as a real call once misheard
+it. Those questions failed in version 9.2.1, which could look only once for each.
 
 1. Install `yt-dlp` and `ffmpeg` in the guest first, for example with Homebrew,
    which also brings the `deno` that yt-dlp needs for YouTube. A missing tool is
@@ -158,13 +160,17 @@ for the terminal, then has Kate download the newest video with yt-dlp.
    It checks the tools, proves the video can be had from there and records which
    one is newest. Keep to a folder that macOS does not guard. Downloads, Desktop
    and Documents would raise a permission prompt for the terminal.
-3. Use signed Brave, signed out, with only that channel's Videos page open and
+3. Let Sky CUA Service see the whole display once, off camera. Besides the Screen
+   Recording permission, macOS asks about every month whether it may "bypass the
+   system private window picker". Only a whole-display look raises that prompt, so
+   a window capture cannot show that it was answered.
+4. Use signed Brave, signed out, with only that channel's Videos page open and
    filling the screen. Reject optional cookies. Put one Terminal window with a
    fresh prompt in front of it. Overseer opens in front of both.
-4. Run the harness as above with `desktop-joe.md` and this manifest as
+5. Run the harness as above with `desktop-joe.md` and this manifest as
    `--fixture`. The manifest selects Joe's lines. There is no correction and no
    Stop in this scene, so `interruptions` stays empty.
-5. Run `desktop-video-fixture score --manifest <manifest>` in the guest. It opens
+6. Run `desktop-video-fixture score --manifest <manifest>` in the guest. It opens
    the file and checks for the right video, a picture, sound and the whole length.
 
 Check the answers about the channel and the terminal against the recording. The

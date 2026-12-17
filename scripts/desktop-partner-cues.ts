@@ -149,10 +149,13 @@ const leaving: Step[] = [
 /**
  * Finding windows that are behind Kate's own, then using two of them together: what to download is
  * only on the page, and the way to download it is only in the terminal.
+ *
+ * The questions are the ones that once failed in a real call. The caller names the browser the way
+ * its name was misheard there, and asks for a window only by where it is, which takes a second look.
  */
 function videoScript(scene: Fixture["scene"]): Step[] {
   const name = named(scene);
-  const [browser, terminal, folder] = [name("browser"), name("terminal"), name("folder")];
+  const [browser, terminal, folder] = [name("browserAsHeard"), name("terminal"), name("folder")];
 
   return [
     {
@@ -165,15 +168,23 @@ function videoScript(scene: Fixture["scene"]): Step[] {
     {
       type: "request",
       label: "find-page",
-      text: `Can you see the YouTube page I have open in ${browser}, behind your window? Whose channel is it?`,
-      needs: ["youtube", browser],
+      text: `Can you see the YouTube window on ${browser}? Whose channel is it?`,
+      needs: ["youtube"],
       ...at(8_000),
     },
     {
       type: "request",
       label: "find-terminal",
-      text: `And can you find the ${terminal} window?`,
+      text: `And can you see the ${terminal} window?`,
       needs: [terminal],
+      minMs: 15_000,
+      maxMs: 25_000,
+    },
+    {
+      type: "request",
+      label: "find-behind",
+      text: "And can you see the window behind that one? What's open in it?",
+      needs: ["behind that one"],
       minMs: 15_000,
       maxMs: 25_000,
     },

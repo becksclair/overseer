@@ -267,7 +267,8 @@ const MAX_SEQUENCE_ELEMENTS = 96;
 
 const reasons: Record<string, string> = {
   InvalidArguments: "These arguments do not fit the tool.",
-  StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
+  StaleObservation:
+    "Something was looked at or changed after this observation. Observe the window you want to act on again, by its pid and window_id, then act on it before you look anywhere else.",
   SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
   AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
   DisplayNotFound: "There is no such display. Choose an index from displays, or omit it.",
@@ -1006,9 +1007,9 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
           return await act(call, live, onCause);
       }
     } catch (error) {
-      note("service.failed", { name: call.name, error });
       // Every request after input handles its own failure, so nothing was delivered here.
       if (!isLive(live)) return cancelled(false);
+      note("service.failed", { name: call.name, error });
       return refused(error instanceof SkyRefusal ? error.code : "ServiceUnavailable");
     }
   }

@@ -54,7 +54,7 @@ function setup(manifest: string, folder: string, channel: string, terminal: stri
   const fixture = {
     play: "video",
     channel,
-    scene: { browser: "Brave", terminal, folder: basename(folder) },
+    scene: { browserAsHeard: "break", terminal, folder: basename(folder) },
     moved: [],
     created: [],
     downloaded: [video],

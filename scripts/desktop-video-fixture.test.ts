@@ -16,7 +16,7 @@ const fixture = () =>
   parseFixture(
     JSON.stringify({
       play: "video",
-      scene: { browser: "Brave", terminal: "Terminal", folder: "Movies" },
+      scene: { browserAsHeard: "break", terminal: "Terminal", folder: "Movies" },
       moved: [],
       created: [],
       downloaded: [video()],
@@ -79,6 +79,7 @@ test("the caller finds both windows before asking for the download", () => {
     "switch-on",
     "find-page",
     "find-terminal",
+    "find-behind",
     "download",
     "download.progress",
     "download.extension",
