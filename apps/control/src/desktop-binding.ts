@@ -33,11 +33,12 @@ const fileNotice = {
 } satisfies Record<Extract<DesktopFilesResult, { kind: "refused" }>["code"], string>;
 
 const LIST = "desktop_list_windows";
+const LOOK = "desktop_look";
 const OBSERVE = "desktop_observe";
 const INSPECT = "desktop_inspect_elements";
 const DIALOG = "A dialog is open.";
 const isRead = (name: string) =>
-  name === LIST || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
+  name === LIST || name === LOOK || name === OBSERVE || name === INSPECT || isDesktopFileRead(name);
 
 /**
  * Worth saying unasked. Dialogs, fields and switches are how the work gets done, so those facts
@@ -570,6 +571,13 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
         listed = !acted;
         return false;
       }
+      if (result.kind === "screen") {
+        const { windows } = result.screen;
+        check({ windows, omitted: result.omitted }, ({ list }) => reading || list);
+        // Unlike a list, a picture taken after an input shows the state that the input left.
+        listed = true;
+        return false;
+      }
       if (result.kind === "observation") {
         look(result.observation);
         return false;
@@ -606,7 +614,9 @@ function desktopEvidence(reading: boolean, isLatest: SkyDesktop["isLatest"]) {
           return false;
         const denied = code === "PermissionRequired";
         const step: Unsettled = { notice: refusalNotice(code), fact: wanted };
-        if (name === LIST || name === OBSERVE) {
+        // The windows that come with a missed name are as good as a list of them.
+        if (reading && windows?.length) listed = true;
+        if (name === LIST || name === LOOK || name === OBSERVE) {
           step.view = "any";
           step.list = !denied;
         } else if (name !== "desktop_launch_app" && !denied) {
@@ -698,7 +708,8 @@ function desktopProposal(size: number) {
 }
 type Proposal = ReturnType<typeof desktopProposal>;
 
-/** Constrain the scope outside the model. A spoken question only gets one image, even while on. */
+/** Constrain the scope outside the model. A spoken question can look as often as it needs to while
+ * Computer Use is on, and gets one window while it is off. Neither can send input. */
 export function bindDesktop(
   native: SkyDesktop,
   run: DesktopRun,
@@ -726,11 +737,12 @@ export function bindDesktop(
     stopped?: (message: string) => void;
   },
 ): OperatorToolBinding {
-  const reading = options.readOnly || run.mode === "read";
+  const oneLook = run.mode === "read";
+  const reading = options.readOnly || oneLook;
   const files = reading ? undefined : options.files;
   const correcting = !!run.fileScope?.correcting;
   const tools = reading
-    ? native.tools.filter(({ name }) => name === LIST || name === OBSERVE || name === INSPECT)
+    ? native.tools.filter(({ name }) => isRead(name) && !(oneLook && name === LOOK))
     : correcting
       ? (files?.tools ?? []).filter(({ name }) => name !== "desktop_claim_revealed_file")
       : files
@@ -800,6 +812,8 @@ export function bindDesktop(
   // cannot settle an input sent to a window. An explicit refusal sent no
   // input and cannot erase proof of a different step in the same request.
   function reportScope(claim?: "observed" | "effect") {
+    // Nothing was sent for a question, so its answer can only describe what is there.
+    if (reading) claim = "observed";
     if (evidence.awaitingReadback()) return;
     if (reportingAfterRepeat && claim !== "observed") return;
     const partial =
@@ -807,12 +821,12 @@ export function bindDesktop(
       !!proposal?.blocked ||
       evidence.hasRefusal() ||
       (reportingAfterRepeat && verifiedFile);
-    if (partial && (reading || claim !== "observed")) return;
+    if (partial && claim !== "observed") return;
     // A report phrased as an observation can still describe a file change
     // we independently verified. An unresolved sibling always takes priority.
     if (!partial && fileReport === "effect") return "verified";
     if (claim === "observed" && (fileReport || verifiedFile || evidence.supports(claim)))
-      return partial ? "partial" : "observed";
+      return partial && !reading ? "partial" : "observed";
     if (fileReport === "observed") return claim === "effect" ? undefined : "observed";
     if (evidence.supports(claim)) return evidence.scope(claim);
   }
@@ -940,7 +954,9 @@ export function bindDesktop(
     cause?: SkyCause,
   ) {
     const view = "observation" in result ? result.observation : undefined;
-    const { png, ...frame } = view ?? {};
+    const { png: windowPng, ...frame } = view ?? {};
+    const { png: screenPng, ...screen } = result.kind === "screen" ? result.screen : {};
+    const png = windowPng ?? screenPng;
     // Older frames from this one response remain evidence, never authority for a new input.
     // The entire group expires when the host advances beyond its last actual snapshot.
     const snapshot = result.kind === "elements" ? result.observationId : view?.id;
@@ -1063,6 +1079,7 @@ export function bindDesktop(
               : "Recent steps or controls look familiar. Check what actually changed against the current goal. If a needed dialog is already open, use its controls instead of dismissing and reopening it; otherwise try a genuinely different step or explain the specific blocker.",
         }),
         observation: view ? frame : undefined,
+        screen: result.kind === "screen" ? screen : undefined,
         ...(result.kind === "windows" && { activeWindow: run.preview() }),
       };
       return desktopObservation({ png, data, isCurrent });
@@ -1089,7 +1106,7 @@ export function bindDesktop(
               ...tool,
               description: [
                 tool.description,
-                reading ? readInstructions : desktopInstructions,
+                oneLook ? readInstructions : reading ? questionInstructions : desktopInstructions,
                 files && fileInstructions,
                 files && !reading && exportInstructions,
                 files?.tools.some((entry) => entry.name === "desktop_claim_revealed_file") &&
@@ -1117,7 +1134,7 @@ export function bindDesktop(
         current() &&
         reportScope("observed") === "observed",
       finishOnRepeat(calls, noProgress) {
-        if (reading || reportingAfterRepeat || proposal?.remaining || !current() || !calls.length)
+        if (oneLook || reportingAfterRepeat || proposal?.remaining || !current() || !calls.length)
           return false;
         // All leading reads start together. A file lookup cannot change the
         // window history, so a first input after only file reads is decidable
@@ -1200,9 +1217,9 @@ export function bindDesktop(
 
   /** What nearly every request looks up first. */
   function openWith() {
-    // A question gets a single look at one window, so nothing else is read for it. A correction
-    // has only file tools and its own check of the original folder.
-    if (reading || correcting) return [];
+    // Without Computer Use there is a single look at one window, so nothing else is read. A
+    // correction has only file tools and its own check of the original folder.
+    if (oneLook || correcting) return [];
     opening = "next";
     return openingReads(run.preview(), !!files);
   }
@@ -1222,8 +1239,7 @@ export function bindDesktop(
       !tools.some((t) => t.name === name) ||
       !(await options.admitted) ||
       !(await ready()) ||
-      call.signal.aborted ||
-      (reading && observed && !group && name !== INSPECT)
+      call.signal.aborted
     )
       throw new Error("Desktop request is outside the live grant");
     const signal = AbortSignal.any([call.signal, run.signal]);
@@ -1240,7 +1256,8 @@ export function bindDesktop(
     // attempt to the Mac or overwriting the reason the sequence stopped.
     const handle = (args as { observation?: unknown } | null)?.observation;
     const skipped = (code: string, reason: string) => {
-      if (group) {
+      // The one look it did get still answers the question.
+      if (group && code !== "ReadLimit") {
         group.blocked = true;
         group.refusal ??= refusalNotice(code);
       }
@@ -1265,14 +1282,17 @@ export function bindDesktop(
           "PriorStepIncomplete",
           "A previous step was refused or its effect is uncertain. Check the current state before continuing.",
         );
-      if (reading && name === OBSERVE && observed)
-        return skipped("ReadLimit", "This request permits only one window observation.");
       if (kind === "action" && typeof handle === "string" && group.spent.has(handle))
         return skipped(
           "StaleObservation",
           "That observation was already used. Check the latest readback.",
         );
     }
+    if (oneLook && observed && name !== INSPECT)
+      return skipped(
+        "ReadLimit",
+        "With Computer Use off, a question gets one look at one window, and it was used. Answer now from that window. If it was the wrong one, say what you saw and that turning on Computer Use lets you see the whole desktop.",
+      );
     if (repetition.refusedAgain(name, args))
       return skipped(
         "PriorStepIncomplete",
@@ -1416,8 +1436,7 @@ export function bindDesktop(
     }
     // Reserve the read while the native capture is pending. A refusal with
     // no frame (e.g. ambiguous app) may be resolved using the returned IDs.
-    if (reading && name === OBSERVE && result.kind === "refused" && !result.observation)
-      observed = false;
+    if (name === OBSERVE && result.kind === "refused" && !result.observation) observed = false;
     const filtered = name === OBSERVE && !!(args as { find?: string } | null)?.find;
     return response(
       result,
@@ -1491,6 +1510,14 @@ const readInstructions = [
   desktopAnswer,
 ].join(" ");
 
+const questionInstructions = [
+  desktopScope,
+  "The owner asked a question and gave you the whole desktop to answer it. Look as often as you need. You cannot click or type.",
+  "Start from desktop_look. Find what they mean from the picture and the titles of all windows, on every display. They are speaking, so a name can be misheard, such as break for Brave. Match it to what is open. The Overseer window is this call. A window behind another one can still be observed. If a lookup finds nothing, look again another way before you answer.",
+  "Observe the window for text you cannot read. If it really is not there, say so and name what is open instead.",
+  desktopAnswer,
+].join(" ");
+
 const fileInstructions =
   "Use desktop_list_folder with child for a named subfolder. Check source and destination together. The root stays at the original Finder folder. Reuse checked facts while navigating. Match spoken spelling to listed files. Ask if ambiguous. Use desktop_move_file to keep the filename, desktop_rename_file only for an explicit name change. Do not click or copy first.";
 
@@ -1502,6 +1529,7 @@ const downloadInstructions =
 
 export const desktopInstructions = [
   desktopScope,
+  "You can see the whole desktop. desktop_look shows every window on a display, including what is behind the front one. The owner is speaking, so a name can be misheard. Match it to what is open. Observe a window before acting in it.",
   "Group independent tools together. Wait for fresh evidence when a step depends on another. An observation can guide one input, which returns a new view.",
   "Use each verified result directly. Continue only unfinished work. A sent input or screen change alone proves no outcome. A visible button does not mean an input failed. Never press it again just to verify delivery. If a menu fails, try the app's command palette.",
   "Prefix a description of current state, a blocker or partial progress with [observed]. Report only what is visible or verified, including any goal already met without input. A closed window does not show a save, and a copy does not show a move. Omit the prefix only for a change you made and verified.",

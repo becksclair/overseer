@@ -68,6 +68,10 @@ export type TurnIntentRequest = {
   /** Earlier scoped caller requests and corrections in this grant, for reference only. */
   desktopReference?: boolean;
   desktopFileVerified?: boolean;
+  /** Questions about the screen the caller asked shortly before. They are answered separately. */
+  desktopAsked?: readonly string[];
+  /** What the assistant asked right before this turn, which a plain yes accepts. */
+  assistantAsked?: string;
 };
 
 export type TurnClassifier = (request: TurnIntentRequest) => Promise<TurnIntent>;
@@ -247,6 +251,8 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     desktopHeld,
     desktopReference,
     desktopFileVerified,
+    desktopAsked,
+    assistantAsked,
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
@@ -293,7 +299,10 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "visual",
           description:
-            "Asks the assistant to read something to the caller, look, describe, count or compare what is visible on the computer without interacting. No need to specify a window. A caller describing what they are looking at is not asking for an inspection.",
+            "Asks the assistant to find an app or window, read something to the caller, look, describe, count or compare what is visible on the computer without interacting. No need to specify a window. " +
+            (desktopAsked?.length
+              ? "Includes telling the assistant where on the screen to look for what they asked about, what it is really called, or that it is now open or in front."
+              : "A caller describing what they are looking at is not asking for an inspection."),
         },
         {
           value: "desktop",
@@ -303,7 +312,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
               ? "An independent Mac operation with its own goal. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. No correction or dependence on the previous work."
               : desktopActive && desktopHeld
                 ? "A different Mac operation or a change to the goal, destination or target. Includes changing what to open or navigate to before inspection. Excludes continuing the original goal unchanged."
-                : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. If interaction is requested before inspection, the request as a whole is desktop.",
+                : "Direct request to control the Mac or change a detail of the current task. Includes local files and folders, opening apps or saved documents, navigating, drawing and editing, saving and exporting. Choosing a replacement target or a different destination, color or quantity is a correction. Typing or running a command in a terminal window counts, and so does downloading something that is open on the screen with any tool. If interaction is requested before inspection, the request as a whole is desktop.",
         },
         {
           value: "unsure",
@@ -316,7 +325,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
         {
           value: "other_work",
           description:
-            "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, local file management, drawing and screen inspection.",
+            "Requests other work such as mail (including moving messages), calendar, web research, news, weather, coding, repositories, builds or scripts in a project, answers a question about that work, accepts an offer to do it, or follows up on it. Excludes desktop actions, commands for a terminal window, local file management, drawing and screen inspection.",
         },
       );
       if (canFollowUp)
@@ -421,6 +430,18 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
                     canFollowUp || canCorrect
                       ? "Looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, requires a Mac operation. No need to name the app."
                       : "On this Mac, looking at an existing screen or Finder window is visual. Any requested interaction, even opening something to inspect it, is desktop. No need to name the app.",
+                    // An app can have a person's name.
+                    "A name that says which app, window or page to look for is not an addressee, even at the end of the sentence, as in: find the browser, Arc.",
+                    ...(desktopAsked?.length
+                      ? [
+                          `A moment ago the caller asked the assistant to look at the screen: ${JSON.stringify(desktopAsked)}. Until they change the subject, saying what it is called, where on the screen it is, or that they moved it continues that question, so choose visual. A thanks, a reaction or a new subject does not.`,
+                        ]
+                      : []),
+                    ...(assistantAsked
+                      ? [
+                          `Right before the final utterance the assistant asked: ${JSON.stringify(assistantAsked)}. If that offered to look at something on the screen, a plain yes is visual. If it offered to do something on the Mac, a plain yes is desktop. A yes to any other question keeps its ordinary meaning.`,
+                        ]
+                      : []),
                     "Use ambient for speech to someone else, dictation, reading text aloud, quoted instructions or media.",
                     ordinaryContext
                       ? "If the caller breaks off, use unsure for an unfinished reply about ordinary work. For a possible screen reference or unclear scope, use desktop_unclear even if they didn't finish the request."
@@ -453,7 +474,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           {
             name: "intent",
             instructions: desktopMode
-              ? "What does the caller directly ask this assistant to do in the final utterance, if anything?"
+              ? desktopAsked?.length && !assistantAsked
+                ? "What does the caller want this assistant to do after the final utterance, if anything? Telling it where to look or the right name means looking again. Agreeing, reacting or answering small talk asks for nothing."
+                : "What does the caller directly ask this assistant to do in the final utterance, if anything?"
               : activeTask
                 ? "What does the user's last turn ask for, relative to the work that is running?"
                 : "What does the user's last turn ask for?",

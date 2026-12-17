@@ -958,7 +958,7 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
   expect(await classify({ dialogue, allowVisual: true })).toBe("unsure");
   const choices = bodies.map((b) => b.questions[0]!.choices);
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
-    "Asks the assistant to read",
+    "read something to the caller",
   );
   expect(choices[0]!.find((c) => c.value === "visual")?.description).toContain(
     "without interacting",
@@ -976,6 +976,50 @@ test("the turn judge distinguishes UI interaction from inspection and rejects an
   expect(JSON.stringify(bodies[1])).toContain("separate goal independently");
   expect(choices[1]!.map((c) => c.value)).toContain("cancel");
   expect(choices[2]!.map((c) => c.value)).not.toContain("desktop");
+});
+
+test("a yes carries the question it answers, and a follow-up the question it belongs to", async () => {
+  const f = await fixture();
+  f.speak("Can you see the window on break?", "first");
+  await Bun.sleep(30);
+  expect(f.reads[0]?.desktopOffer).toBeUndefined();
+  expect(f.result(f.reads[0]!, "I don't see it.")).toBe(true);
+  f.emit({
+    type: "session.output_transcript.delta",
+    delta: "Not there. Want me to look again? I can.",
+  });
+  await Bun.sleep(30);
+  f.speak("Yes", "second");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)).toMatchObject({
+    desktopAsked: ["Can you see the window on break?"],
+    assistantAsked: "Want me to look again?",
+  });
+  expect(f.reads[1]).toMatchObject({ question: "Yes", desktopOffer: "Want me to look again?" });
+
+  // A later statement answers no question, and a finished action is no question about the screen.
+  expect(f.result(f.reads[1]!, "There it is.")).toBe(true);
+  f.emit({ type: "session.output_transcript.delta", delta: "There it is." });
+  await Bun.sleep(30);
+  f.state.intent = "desktop";
+  f.speak("Open it", "third");
+  await Bun.sleep(30);
+  expect(f.actions[0]?.desktopOffer).toBeUndefined();
+  expect(f.judged.at(-1)?.assistantAsked).toBeUndefined();
+});
+
+test("with Computer Use off, earlier questions and offers stay out of the judgment", async () => {
+  const f = await fixture("read");
+  f.speak("Can you see the window?", "first");
+  await Bun.sleep(30);
+  f.result(f.reads[0]!, "Yes.");
+  f.emit({ type: "session.output_transcript.delta", delta: "Want me to look again?" });
+  await Bun.sleep(30);
+  f.speak("Yes", "second");
+  await Bun.sleep(30);
+  expect(f.judged.at(-1)?.desktopAsked).toBeUndefined();
+  expect(f.judged.at(-1)?.assistantAsked).toBeUndefined();
+  expect(f.reads.at(-1)?.desktopOffer).toBeUndefined();
 });
 
 test("delegation alone, quoted output, ambiguity, read-only mode and guesses cannot drive the Mac", async () => {

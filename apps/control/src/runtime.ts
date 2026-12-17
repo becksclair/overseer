@@ -681,6 +681,12 @@ function operatorUnreachable(error: unknown): boolean {
 
 /** The result for a dispatch whose operator could not be resolved, so nothing was sent. */
 const NOT_SENT = { kind: "rejected", reason: "The operator could not be reached" } as const;
+/** A few words, such as "Yes, do that", mean nothing without the question that they answer. */
+function spokenInstruction({ question, desktopOffer }: VisualQuestion) {
+  if (!desktopOffer || question.length > 60) return question;
+  return `${question}\n(You had just asked: ${JSON.stringify(desktopOffer)})`;
+}
+
 function isVisualTask(task: TaskDispatch) {
   return task.requiredLookup === "window" || task.requiredLookup === "desktop";
 }
@@ -3292,7 +3298,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     desktopTelemetry({ kind: "request", id, status: "start" });
     let prepared = preparedDesktop?.turnId === turnId ? preparedDesktop : undefined;
     preparedDesktop = undefined;
-    if (readOnly || !prepared?.ahead.claim()) {
+    if (!prepared?.ahead.claim()) {
       prepared?.ahead.stop();
       prepared = undefined;
     }
@@ -3329,7 +3335,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const openFiles = async () => options.desktop?.files?.(run);
       // The folder that was in front when she finished speaking. Only a new goal may take it, and
       // if none was found the request looks for itself.
-      if (run.fileScope && run.fileScope.reopen === undefined) {
+      if (!readOnly && run.fileScope && run.fileScope.reopen === undefined) {
         const folder = await prepared?.folder;
         if (folder && (await run.ready())) run.fileScope.reopen = folder;
       }
@@ -3364,7 +3370,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         source: "openai",
         ingestionPolicy: "exclude",
         createdAt: new Date().toISOString(),
-        payload: { instruction: q.question, includeTranscriptTail: true },
+        payload: { instruction: spokenInstruction(q), includeTranscriptTail: true },
       };
       ledger.commitCommand(command, decide, service.publish, undefined, undefined, {
         desktop: true,

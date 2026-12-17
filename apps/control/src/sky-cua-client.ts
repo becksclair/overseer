@@ -3,10 +3,11 @@ import { constants } from "node:fs";
 import { lstat, open, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { z } from "zod";
 import {
   copyFolder,
+  displayFolder,
   isMissing,
   isOwn,
   isPrivate,
@@ -32,6 +33,8 @@ const ORPHAN_AGE_MS = 120_000;
 /** Requests of this process whose copy is still theirs to remove. */
 const active = new Set<string>();
 let followUp: ReturnType<typeof setTimeout> | undefined;
+
+const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 
 const targetSchema = z.object({
   pid: z.int32().positive(),
@@ -161,6 +164,111 @@ export async function captureSkyCuaWindow(
     return png;
   } catch {
     throw new SkyCuaCaptureError();
+  }
+}
+
+const displayCopy = new RegExp(`^${uuid}\\.(?:webp|jpg)$`);
+const displaySchema = z.object({
+  type: z.literal("screenshot"),
+  snapshot: z.object({
+    environment: z.object({
+      displays: z.array(
+        z.object({ index: z.int().min(0), name: z.string().nullish(), primary: z.boolean() }),
+      ),
+    }),
+    capture: z.object({
+      capture_scope: z.literal("display"),
+      display: z.object({ index: z.int().min(0) }),
+      logical_rect: z.object({
+        x: z.number(),
+        y: z.number(),
+        width: z.number().positive(),
+        height: z.number().positive(),
+      }),
+      pixel_size: z.object({ width: z.int().positive(), height: z.int().positive() }),
+      inspection_image_path: z.string(),
+      model_image_format: z.enum(["webp", "jpeg"]),
+    }),
+  }),
+});
+
+/**
+ * Takes a picture of one whole display. Unlike a window capture, the service chooses the name of
+ * the file, so only its answer can say what to remove: a caller that leaves early is answered at
+ * once, and the file is removed when that answer arrives.
+ */
+export async function captureSkyCuaDisplay(
+  socketPath: string,
+  index: number,
+  signal: AbortSignal,
+  isCurrent: () => boolean = () => true,
+) {
+  const stop = AbortSignal.any([signal, AbortSignal.timeout(CAPTURE_TIMEOUT_MS)]);
+  stop.throwIfAborted();
+  await checkSkyCuaService(socketPath, stop);
+  const answer = exchange(
+    socketPath,
+    { type: "screenshot", display_target: { display_index: index } },
+    AbortSignal.timeout(RESPONSE_TIMEOUT_MS),
+    () => !stop.aborted && isCurrent(),
+  );
+  const picture = answer.then(async (response) => {
+    const code = z.object({ type: z.literal("error"), code: z.string() }).safeParse(response);
+    if (code.success) return { refused: code.data.code };
+    const path = z
+      .object({ snapshot: z.object({ capture: z.object({ inspection_image_path: z.string() }) }) })
+      .parse(response).snapshot.capture.inspection_image_path;
+    const encoded = await takeDisplayCopy(path);
+    try {
+      const { environment, capture: taken } = displaySchema.parse(response).snapshot;
+      if (stop.aborted || taken.display.index !== index) throw new SkyCuaCaptureError();
+      const png = await toPng(encoded, {
+        mime_type: `image/${taken.model_image_format}`,
+        dimensions: taken.pixel_size,
+      });
+      return {
+        png,
+        ...taken.pixel_size,
+        bounds: taken.logical_rect,
+        displays: environment.displays,
+      };
+    } finally {
+      encoded.fill(0);
+    }
+  });
+  const stopped = Promise.withResolvers<never>();
+  const onStop = () => stopped.reject(new SkyCuaCaptureError());
+  stop.addEventListener("abort", onStop, { once: true });
+  if (stop.aborted) onStop();
+  try {
+    return await Promise.race([picture, stopped.promise]);
+  } catch (error) {
+    // Nobody takes a picture that arrives after this.
+    void picture.then(
+      (late) => "png" in late && late.png.fill(0),
+      () => {},
+    );
+    throw error;
+  } finally {
+    stop.removeEventListener("abort", onStop);
+  }
+}
+
+/** Reads a display picture from the service's own folder. It is gone from disk before that. */
+async function takeDisplayCopy(path: string) {
+  const name = basename(path);
+  if (!displayCopy.test(name) || path !== join(await displayFolder(), name))
+    throw new SkyCuaCaptureError();
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
+  const file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const entry = await file.stat();
+    await unlink(path);
+    if (!entry.isFile() || !isOwn(entry) || entry.nlink !== 1 || entry.size > MAX_IMAGE_BYTES)
+      throw new SkyCuaCaptureError();
+    return await file.readFile();
+  } finally {
+    await file.close();
   }
 }
 
@@ -382,7 +490,6 @@ async function takeCopy(
   }
 }
 
-const uuid = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 /** Copies the service makes on its own after a launch, an activation or a refused action. */
 const serviceCopy = new RegExp(`^(?:destination|recovery)-${uuid}-${uuid}\\.(?:webp|jpg)$`);
 

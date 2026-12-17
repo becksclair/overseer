@@ -164,6 +164,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 function desktopRead(name: string) {
   return (
     name === "desktop_list_windows" ||
+    name === "desktop_look" ||
     name === "desktop_observe" ||
     name === "desktop_inspect_elements" ||
     name === "desktop_list_folder" ||
@@ -436,7 +437,7 @@ function readEvidence({ original, data }: Frame) {
     if (!data || typeof data !== "object" || !("kind" in data) || data.kind !== "elements") return;
     return digest({ ...data, observationId: undefined, next: undefined });
   }
-  if (original.name !== "desktop_list_windows" && original.name !== "desktop_observe") return;
+  if (!["desktop_list_windows", "desktop_look", "desktop_observe"].includes(original.name)) return;
   if (!data || typeof data !== "object" || ("kind" in data && data.kind === "refused")) return;
   const shot = "observation" in data ? data.observation : undefined;
   const view = shot && typeof shot === "object" ? { ...shot, id: undefined } : undefined;
@@ -1008,7 +1009,7 @@ function lookupKind({ original: { name }, data, image }: Frame, step?: FileStep)
     Array.isArray(data.windows)
   )
     return "windows";
-  if (name === "desktop_observe" && image) return "view";
+  if ((name === "desktop_observe" || name === "desktop_look") && image) return "view";
   if (
     (name === "desktop_observe" ||
       name === "desktop_activate_window" ||
@@ -2746,6 +2747,7 @@ export class ObservationRun {
       this.#names.some(
         (name) =>
           name !== "desktop_list_windows" &&
+          name !== "desktop_look" &&
           name !== "desktop_observe" &&
           name !== "desktop_inspect_elements",
       )

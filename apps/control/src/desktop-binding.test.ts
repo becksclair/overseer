@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -269,9 +269,8 @@ test("resolving an ambiguous app spends no part of the one-image read", async ()
     "desktop",
   );
   expect(png[0]).toBe(0);
-  await expect(Promise.resolve(observe({ pid: 5, window_id: 8 }))).rejects.toThrow(
-    "outside the live grant",
-  );
+  const third = await inspectStep(await observe({ pid: 5, window_id: 8 }));
+  expect(third!.data).toMatchObject({ kind: "refused", code: "ReadLimit" });
   expect(calls).toBe(2);
 });
 
@@ -299,6 +298,7 @@ function proposalFixture(
   readOnly = false,
   lookFirst = false,
   readFiles?: () => DesktopFilesResult,
+  mode: "read" | "on" = readOnly ? "read" : "on",
 ) {
   const access = new DesktopAccess({
     preview: { start() {}, stop() {}, latest: () => undefined },
@@ -311,8 +311,8 @@ function proposalFixture(
     () => true,
     () => {},
   );
-  if (!readOnly) access.set(owner, true);
-  const run = access.begin(owner, "private-run", readOnly ? "read" : "on")!;
+  if (mode === "on") access.set(owner, true);
+  const run = access.begin(owner, "private-run", mode)!;
   const state = {
     latest: undefined as string | undefined,
     stopped: [] as string[],
@@ -358,30 +358,39 @@ function proposalFixture(
 }
 
 test.each<
-  [string, { mode?: "read"; front?: string; files?: boolean; correcting?: boolean }, string[]]
+  [
+    string,
+    { mode?: "read"; question?: true; front?: string; files?: boolean; correcting?: boolean },
+    string[],
+  ]
 >([
-  ["nothing known in front", {}, ["desktop_list_windows"]],
-  ["an app in front", { front: "com.example.Notes" }, ["desktop_list_windows", "desktop_observe"]],
+  ["nothing known in front", {}, ["desktop_look"]],
+  ["an app in front", { front: "com.example.Notes" }, ["desktop_look", "desktop_observe"]],
   [
     "an app in front and a folder open",
     { front: "com.example.Notes", files: true },
-    ["desktop_list_windows", "desktop_observe", "desktop_list_folder"],
+    ["desktop_look", "desktop_observe", "desktop_list_folder"],
   ],
   [
     "Finder in front of its open folder",
     { front: "com.apple.finder", files: true },
-    ["desktop_list_windows", "desktop_list_folder"],
+    ["desktop_look", "desktop_list_folder"],
   ],
   [
     "Finder without an open folder",
     { front: "com.apple.finder" },
-    ["desktop_list_windows", "desktop_observe"],
+    ["desktop_look", "desktop_observe"],
   ],
-  ["its own window in front", { front: "com.heliasar.overseer" }, ["desktop_list_windows"]],
-  ["a password manager in front", { front: "com.1password.1password" }, ["desktop_list_windows"]],
-  ["a question", { mode: "read", front: "com.example.Notes" }, []],
+  ["its own window in front", { front: "com.heliasar.overseer" }, ["desktop_look"]],
+  ["a password manager in front", { front: "com.1password.1password" }, ["desktop_look"]],
+  [
+    "a question",
+    { question: true, front: "com.example.Notes" },
+    ["desktop_look", "desktop_observe"],
+  ],
+  ["a question with Computer Use off", { mode: "read", front: "com.example.Notes" }, []],
   ["a correction of a finished file change", { files: true, correcting: true }, []],
-])("the opening reads with %s", (_name, { mode, front, files, correcting }, expected) => {
+])("the opening reads with %s", (_name, { mode, question, front, files, correcting }, expected) => {
   const latest = () =>
     front ? { pid: 1, windowId: 2, appId: front, observedAtMs: Date.now() } : undefined;
   const { signal } = new AbortController();
@@ -406,7 +415,7 @@ test.each<
       cancel() {},
     },
     {
-      readOnly: mode === "read",
+      readOnly: question ?? mode === "read",
       ...(files && {
         files: {
           tools: desktopFileTools,
@@ -428,6 +437,131 @@ test.each<
     expect(
       binding.tools.find((tool) => tool.name === name)!.inputSchema.safeParse(args).success,
     ).toBe(true);
+});
+
+const screen = (windows: object[]) =>
+  ({
+    kind: "screen",
+    omitted: 0,
+    screen: {
+      display: 0,
+      width: 1440,
+      height: 810,
+      displays: [{ index: 0, primary: true }],
+      windows,
+      png: new Uint8Array(pixels),
+    },
+  }) as Extract<SkyDesktopResult, { kind: "screen" }>;
+
+describe("a question with Computer Use on", () => {
+  const terminal = { ...draft, pid: 2, window_id: 20, app: "Terminal", title: "zsh" };
+  const browser = {
+    ...draft,
+    pid: 3,
+    window_id: 30,
+    app: "Browser",
+    title: "Videos",
+    focused: false,
+  };
+  function asking() {
+    let views = 0;
+    const p = proposalFixture(
+      async (name, args) => {
+        if (name === "desktop_look") {
+          p.state.latest = undefined;
+          return screen([terminal, browser]);
+        }
+        if (name === "desktop_list_windows")
+          return { kind: "windows", windows: [terminal, browser], omitted: 0 };
+        const { app } = args as { app?: string };
+        const window = [terminal, browser].find((item) => item.app === app);
+        if (!window)
+          return {
+            kind: "refused",
+            code: "WindowNotFound",
+            reason: "",
+            windows: [terminal, browser],
+          };
+        p.state.latest = "view-" + ++views;
+        return {
+          kind: "observation",
+          observation: {
+            id: p.state.latest,
+            window,
+            width: 10,
+            height: 10,
+            elements: [],
+            omitted: 0,
+            accessibility: "complete",
+            png: new Uint8Array(pixels),
+          },
+        };
+      },
+      true,
+      true,
+      undefined,
+      "on",
+    );
+    const step = async (name: string, args: object = {}) =>
+      inspectStep(await p.batch([[name, args]])[0]);
+    return { ...p, step };
+  }
+
+  test("looks at a second window after the first", async () => {
+    const { binding, step, state } = asking();
+    expect((await step("desktop_list_windows"))!.data).toMatchObject({ kind: "windows" });
+    expect((await step("desktop_observe", { app: "Terminal" }))!.data).toMatchObject({
+      observation: { window: { app: "Terminal" } },
+    });
+    expect((await step("desktop_list_windows"))!.data).toMatchObject({ kind: "windows" });
+    expect((await step("desktop_observe", { app: "Browser" }))!.data).toMatchObject({
+      observation: { window: { app: "Browser" } },
+    });
+    expect(binding.desktop!.canReport!()).toBe(true);
+    expect(state.stopped).toEqual([]);
+  });
+
+  test("sees the whole display and gets no input tool", async () => {
+    const { binding, step } = asking();
+    const seen = await step("desktop_look");
+    expect(seen).toMatchObject({
+      current: true,
+      data: { kind: "screen", screen: { display: 0, windows: [{ pid: 2 }, { pid: 3 }] } },
+    });
+    expect(JSON.stringify(seen!.data)).not.toContain("png");
+    expect(binding.desktop!.canReport!()).toBe(true);
+    expect(binding.tools.map(({ name }) => name).toSorted()).toEqual([
+      "desktop_inspect_elements",
+      "desktop_list_windows",
+      "desktop_look",
+      "desktop_observe",
+    ]);
+  });
+
+  test("can answer honestly after a misheard name finds nothing", async () => {
+    const { binding, step, state } = asking();
+    expect((await step("desktop_observe", { app: "break" }))!.data).toMatchObject({
+      code: "WindowNotFound",
+    });
+    expect(binding.desktop!.canReport!()).toBe(true);
+    expect(state.stopped).toEqual([]);
+  });
+
+  test("keeps a window observed after the display in the same proposal", async () => {
+    const { batch, binding } = asking();
+    binding.desktop!.openWith!();
+    const frames = await Promise.all(
+      (
+        await Promise.all(
+          batch([
+            ["desktop_look", {}],
+            ["desktop_observe", { app: "Terminal" }],
+          ]),
+        )
+      ).map(inspectStep),
+    );
+    expect(frames.map((frame) => frame!.current)).toEqual([true, true]);
+  });
 });
 
 const launched: SkyDesktopResult = {
@@ -461,6 +595,7 @@ test.each([
         const answer = (name: string) => {
           if (name === refusedRead) return refusal;
           if (name === "desktop_list_windows") return { kind: "windows", windows: [], omitted: 0 };
+          if (name === "desktop_look") return screen([]);
           if (name === "desktop_observe") return refusal;
           if (name === "desktop_launch_app") return launched;
           if (name === "desktop_move_file") return movedFile;
@@ -534,7 +669,7 @@ test("a refused opening look uses none of the Brain's own attempts", async () =>
   let reached = 0;
   const busy = { kind: "refused", code: "DesktopBusy", reason: "" } as const;
   const { binding, batch } = proposalFixture(async () => (reached++, busy), false, true);
-  const look = () => Promise.allSettled(batch([["desktop_list_windows", {}]]));
+  const look = () => Promise.allSettled(batch([["desktop_look", {}]]));
   expect(binding.desktop!.openWith!()).toHaveLength(1);
   await look();
   for (let attempt = 1; attempt <= 3; attempt++) await look();
@@ -950,9 +1085,9 @@ test.each([true, false])(
     expect(p.binding.desktop!.canReport!("observed")).toBe(true);
     expect(p.binding.desktop!.canReport!("effect")).toBe(reading);
     if (reading)
-      await expect(Promise.resolve(p.batch([["desktop_observe", {}]])[0])).rejects.toThrow(
-        "outside the live grant",
-      );
+      expect((await inspectStep(await p.batch([["desktop_observe", {}]])[0]))!.data).toMatchObject({
+        code: "ReadLimit",
+      });
     const page = await p.batch([[read, { observation: "held" }]])[0];
     p.state.latest = "replacement";
     expect((await inspectStep(page))?.current).toBe(false);
@@ -1091,7 +1226,8 @@ test("preflighted siblings cannot spend the same token twice or grant a second p
       kind: "refused",
       code: readOnly ? "ReadLimit" : "StaleObservation",
     });
-    expect(p.binding.desktop!.canReport!()).toBe(false);
+    // The one look that was allowed still answers a question.
+    expect(p.binding.desktop!.canReport!()).toBe(readOnly);
   }
 });
 

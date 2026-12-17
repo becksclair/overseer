@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
+import { OVERSEER_APP } from "./desktop-preview.ts";
 import {
   skyNative,
   SkyRefusal,
@@ -16,6 +17,7 @@ import {
   type SkyElement,
   type SkyNative,
   type SkyOutcome,
+  type SkyScreen,
   type SkyShot,
   type SkyWindow,
 } from "./sky-desktop-native.ts";
@@ -35,6 +37,21 @@ export type SkyDesktopWindow = {
   title: string;
   focused: boolean;
   hidden: boolean;
+};
+/** One whole display and the windows on all of them, front to back. */
+export type SkyDesktopScreen = {
+  display: number;
+  /** Size of `png`, which is this display. */
+  width: number;
+  height: number;
+  displays: { index: number; name?: string; primary: boolean }[];
+  /** `box` is left, top, width and height in the picture of the window's own `display`. */
+  windows: (SkyDesktopWindow & {
+    display?: number;
+    box?: [number, number, number, number];
+  })[];
+  /** Owned by the caller, who erases it after use. */
+  png: Uint8Array;
 };
 export type SkyDesktopElement = {
   id: number;
@@ -106,6 +123,7 @@ export type SkyDesktopResult =
       next?: string;
     }
   | { kind: "observation"; observation: SkyDesktopObservation }
+  | { kind: "screen"; screen: SkyDesktopScreen; omitted: number }
   | {
       kind: "action";
       action: SkyDesktopCall["name"];
@@ -249,6 +267,7 @@ const reasons: Record<string, string> = {
   StaleObservation: "This observation is not the newest one. Observe the window, then act on that.",
   SnapshotStale: "The window changed since it was observed. Choose again from this observation.",
   AmbiguousApp: "Several windows match. Choose one by pid and window_id.",
+  DisplayNotFound: "There is no such display. Choose an index from displays, or omit it.",
   WindowNotFound:
     "No open window matches. For a web page, use the browser's app name or a listed pid and window_id.",
   UnknownCursor: "This cursor does not continue this observation and find. Start without one.",
@@ -422,6 +441,54 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
     if ("code" in found) return refused(found.code, attached(found.windows));
     const { observed, png } = await see(found.window, live);
     return { kind: "observation" as const, observation: view(observed, png, args.find) };
+  }
+
+  /** A picture of everything, which no input can be aimed at. */
+  async function look(
+    { display }: SkyDesktopArguments<"desktop_look">,
+    live: Live,
+    previous: Promise<void>,
+  ): Promise<SkyDesktopResult> {
+    const windows = await list(live);
+    await previous;
+    if (!isLive(live)) return cancelled(false);
+    const front = windows.find((window) => !window.hidden && window.appId !== OVERSEER_APP);
+    const index = display ?? front?.display ?? 0;
+    // The service keeps only its newest capture, so an earlier observation can take no more input.
+    keep(undefined);
+    const screen = await native.screen(index, live).catch((error: unknown) => {
+      if (error instanceof SkyRefusal && error.code === "InvalidRequest" && isLive(live))
+        return undefined;
+      throw error;
+    });
+    if (!screen) return refused("DisplayNotFound");
+    if (!isLive(live)) {
+      screen.png.fill(0);
+      return cancelled(false);
+    }
+    const { png, width, height, displays } = screen;
+    return {
+      kind: "screen",
+      omitted: Math.max(0, windows.length - MAX_WINDOWS),
+      screen: {
+        display: index,
+        width,
+        height,
+        displays: displays.map(({ index: at, name, primary }) => ({
+          index: at,
+          name: name ? clip(name) : undefined,
+          primary,
+        })),
+        windows: windows.slice(0, MAX_WINDOWS).map((window) =>
+          Object.assign(describe(window), {
+            display: window.display,
+            box:
+              window.display === index && window.bounds ? boxIn(window.bounds, screen) : undefined,
+          }),
+        ),
+        png,
+      },
+    };
   }
 
   /** Reads on in the capture already held, so it asks nothing of the service and spends nothing. */
@@ -917,6 +984,8 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
         case "desktop_inspect_elements":
           await previous;
           return await inspect(call.args, live);
+        case "desktop_look":
+          return await look(call.args, live, previous);
         case "desktop_observe":
           return await observe(call.args, live, previous);
         case "desktop_activate_window":
@@ -946,6 +1015,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       };
       const discovery =
         call.name === "desktop_list_windows" ||
+        call.name === "desktop_look" ||
         call.name === "desktop_observe" ||
         call.name === "desktop_inspect_elements";
       const previous = captured;
@@ -955,7 +1025,7 @@ export function skyDesktop(native: SkyNative): SkyDesktop {
       const done = result.then(() => {});
       if (discovery) {
         idle = Promise.all([idle, done]).then(() => {});
-        if (call.name === "desktop_observe" || call.name === "desktop_inspect_elements")
+        if (call.name !== "desktop_list_windows")
           captured = Promise.all([previous, done]).then(() => {});
       } else {
         written = captured = idle = done;
@@ -2173,6 +2243,18 @@ const plain = (text: string) => text.replace(/\r\n?/g, "\n").normalize("NFC");
 
 function clip(text: string) {
   return text.length > MAX_LABEL_CHARS ? `${text.slice(0, MAX_LABEL_CHARS)}…` : text;
+}
+
+/** Where a window is in the picture of its display, rounded to whole pixels. */
+function boxIn(window: SkyScreen["bounds"], { width, height, bounds }: SkyScreen) {
+  const across = width / bounds.width;
+  const down = height / bounds.height;
+  return [
+    (window.x - bounds.x) * across,
+    (window.y - bounds.y) * down,
+    window.width * across,
+    window.height * down,
+  ].map(Math.round) as [number, number, number, number];
 }
 
 function describe({ pid, windowId, appId, app, title, focused, hidden }: SkyWindow) {

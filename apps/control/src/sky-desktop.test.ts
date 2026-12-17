@@ -72,6 +72,7 @@ const verifiedReceipt = (revision: number) => ({
 
 let root: string;
 let copies: string;
+let displays: string;
 let service: Awaited<ReturnType<typeof startService>>;
 /** The one text field in the default window. */
 const editor = () => service.elements[1]!;
@@ -90,6 +91,8 @@ beforeEach(async () => {
   process.env.TMPDIR = root;
   copies = join(root, `sky-cua-uid-${process.geteuid?.()}`, "appshots");
   mkdirSync(copies, { recursive: true, mode: 0o700 });
+  displays = join(copies, "../captures");
+  mkdirSync(displays, { mode: 0o700 });
   service = await startService(join(root, "service.sock"));
   desktop = skyDesktop(skyNative(service.socketPath, async () => undefined));
 });
@@ -135,6 +138,8 @@ async function startService(socketPath: string) {
     newest: "",
     capabilities: ["appshot_capture.v1"],
     capture: (_request: Json): Answer | Promise<Answer> => undefined,
+    /** Two displays side by side. Runs before the picture of one is published. */
+    beforeDisplay: undefined as (() => void | Promise<void>) | undefined,
     /** Applies an action. Returning an answer replaces the successful one. */
     act: (_action: Action, _peer: Socket): Answer | Promise<Answer> => undefined,
     /** The receipt of a checked press. */
@@ -167,6 +172,34 @@ async function startService(socketPath: string) {
         };
       case "list_windows":
         return { type: "list_windows", environment: {}, windows: fake.windows, diagnostics: [] };
+      case "screenshot": {
+        const index = request.display_target.display_index;
+        if (index > 1) return { type: "error", code: "InvalidRequest", message: "Private" };
+        await fake.beforeDisplay?.();
+        fake.newest = randomUUID();
+        const path = join(displays, `${randomUUID()}.webp`);
+        writeFileSync(path, fake.screen, { mode: 0o644 });
+        return {
+          type: "screenshot",
+          snapshot: {
+            snapshot_id: fake.newest,
+            environment: {
+              displays: [
+                { index: 0, primary: true },
+                { index: 1, name: "Side", primary: false },
+              ],
+            },
+            capture: {
+              capture_scope: "display",
+              display: { index },
+              logical_rect: { x: index * 400, y: 0, width: 400, height: 200 },
+              pixel_size: fake.size,
+              inspection_image_path: path,
+              model_image_format: "webp",
+            },
+          },
+        };
+      }
       case "mac_appshot":
         return (await fake.capture(request)) ?? appshot(request);
       case "mac_action":
@@ -5191,5 +5224,86 @@ describe("installation", () => {
     expect(woken).toBe(1);
     expect(existsSync(socketPath)).toBe(true);
     idle.dispose();
+  });
+});
+
+const place = (window: Json, index: number, x: number) =>
+  Object.assign(window, {
+    bounds: { x, y: 20, width: 200, height: 100, space: "desktop_logical" },
+    display: { index },
+  });
+
+describe("a look at the whole display", () => {
+  test("shows every window, front to back, and where it is in the picture", async () => {
+    const [notes, paint] = service.windows;
+    place(notes!, 1, 500);
+    place(paint!, 0, 40);
+    const result = await invoke("desktop_look", {});
+    if (result.kind !== "screen") throw new Error(result.kind);
+    // Without a choice, it is the display that the front window is on.
+    expect(result.screen).toMatchObject({
+      display: 1,
+      width: 200,
+      height: 100,
+      displays: [
+        { index: 0, primary: true },
+        { index: 1, name: "Side", primary: false },
+      ],
+      windows: [
+        { app: "Notes", title: "Draft", display: 1, box: [50, 10, 100, 50] },
+        { app: "Paint", title: "Canvas", display: 0 },
+      ],
+    });
+    expect(result.screen.windows[1]!.box).toBeUndefined();
+    expect((await new Bun.Image(result.screen.png).metadata()).format).toBe("png");
+    expect(readdirSync(displays)).toEqual([]);
+
+    const other = await invoke("desktop_look", { display: 0 });
+    expect(other).toMatchObject({
+      screen: { display: 0, windows: [{ app: "Notes" }, { app: "Paint", box: [20, 10, 100, 50] }] },
+    });
+    expect(await invoke("desktop_look", { display: 4 })).toMatchObject({
+      kind: "refused",
+      code: "DisplayNotFound",
+    });
+  });
+
+  test("passes over this app's own window to choose the display", async () => {
+    const [own, paint] = service.windows;
+    place(own!, 0, 0).app_id = "com.heliasar.overseer";
+    place(paint!, 1, 500);
+    expect(await invoke("desktop_look", {})).toMatchObject({ screen: { display: 1 } });
+  });
+
+  test("retires the observation before it, and leaves the one after it usable", async () => {
+    const before = await observe();
+    await invoke("desktop_look", {});
+    expect(desktop.isLatest(before.id)).toBe(false);
+    expect(await click(before.id)).toMatchObject({ code: "StaleObservation" });
+    const [, after] = await Promise.all([invoke("desktop_look", {}), observe()]);
+    expect(desktop.isLatest(after.id)).toBe(true);
+    expect(await click(after.id)).toMatchObject({ kind: "action", completed: true });
+  });
+
+  test("removes a picture that arrives after the caller has gone", async () => {
+    const gate = Promise.withResolvers<void>();
+    const asked = Promise.withResolvers<void>();
+    service.beforeDisplay = () => {
+      asked.resolve();
+      return gate.promise;
+    };
+    const stop = new AbortController();
+    const result = invoke("desktop_look", {}, stop.signal);
+    await asked.promise;
+    stop.abort();
+    expect(await result).toEqual({ kind: "cancelled", dispatched: false });
+    gate.resolve();
+    await until(() => service.newest !== "" && readdirSync(displays).length === 0);
+  });
+
+  test("never reads a file outside the service's own folder", async () => {
+    displays = root;
+    expect(await invoke("desktop_look", {})).toMatchObject({ code: "ServiceUnavailable" });
+    expect(readdirSync(root).some((name) => name.endsWith(".webp"))).toBe(true);
   });
 });

@@ -213,6 +213,8 @@ export type VisualQuestion = {
   question: string;
   trigger: "armed" | "voice";
   desktopMode?: DesktopMode;
+  /** What the assistant had just asked. It tells what a plain yes agreed to, and is no request. */
+  desktopOffer?: string;
   /** Earlier scoped caller instructions and corrections, for reference only. Never replay as work. */
   desktopReferences?: readonly string[];
   /** Previous host receipt for an explicit correction. No file identity or authority. */
@@ -415,6 +417,8 @@ type DialogueTurn = {
   provisionalVisual?: boolean;
   desktopSpeech?: DesktopSpeech;
   desktopPhrase?: DesktopPhrase;
+  /** What the assistant had just asked when the caller said this. */
+  assistantAsked?: string;
   startMs?: number;
   endMs?: number;
   screenConnectionEpoch?: number;
@@ -422,6 +426,12 @@ type DialogueTurn = {
 };
 type Dialogue = DialogueTurn[];
 const asksSomething = (text = "") => /[?\uFF1F]/u.test(text);
+/** The last question in what she was just told, which a plain yes answers. */
+const lastQuestion = (text = "") =>
+  text
+    .match(/[^.!?\uFF1F\n]+[?\uFF1F]/gu)
+    ?.at(-1)
+    ?.trim();
 type VisualTurnState = {
   turnId: string;
   connectionEpoch?: number;
@@ -513,7 +523,7 @@ type ActiveCall = {
   /** Finished turns, oldest first. */
   dialogue: Dialogue;
   /** Her last finished turn held a question, whichever kind of turn it was. */
-  asked?: boolean;
+  asked?: string;
   /** Finished user turns that no delegation has claimed yet, oldest first. `settle` ends their routing. */
   unclaimed?: Array<{ request: Request; timer: Timer; settle(): void; recover(): void }>;
   /** A delegation whose words have not arrived yet. */
@@ -1940,7 +1950,7 @@ export class OpenAiLiveGateway {
     if (!text) return;
     const context = call.dialogue.filter((entry) => !entry.visual).slice(-6);
     // Screen answers never enter the dialogue, but their questions can be answered too.
-    if (role === "assistant") call.asked = asksSomething(text);
+    if (role === "assistant") call.asked = lastQuestion(text);
     const armedCapture =
       role === "user"
         ? (turn.armedCapture ??
@@ -1968,7 +1978,12 @@ export class OpenAiLiveGateway {
       endMs: turn.endMs,
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
       ...(provisionalVisual ? { provisionalVisual: true } : {}),
-      ...(desktopSpeech ? { desktopSpeech } : {}),
+      ...(desktopSpeech
+        ? {
+            desktopSpeech,
+            assistantAsked: lastQuestion(call.open.assistant?.text) ?? call.asked,
+          }
+        : {}),
       ...(screenConnectionEpoch !== undefined ? { screenConnectionEpoch } : {}),
       ...(turn.androidScreen ? { androidScreen: turn.androidScreen } : {}),
     };
@@ -2190,9 +2205,24 @@ export class OpenAiLiveGateway {
     ];
   }
 
+  /** What the caller last asked to have looked at, while nothing runs that could be meant instead. */
+  private desktopAsked(call: ActiveCall, turn: DialogueTurn) {
+    if (call.desktopWork) return [];
+    const before = call.dialogue.slice(0, call.dialogue.lastIndexOf(turn));
+    return before
+      .filter((entry) => entry.role === "user")
+      .slice(-4)
+      .filter((entry) => {
+        const visual = call.visualTurns.get(entry);
+        return visual?.desktopMode === "on" && !visual.desktopAction && !visual.cleared;
+      })
+      .map(({ text }) => text);
+  }
+
   private inspection(call: ActiveCall, turn: DialogueTurn, dialogue: Dialogue) {
     const desktop = turn.provisionalVisual ? turn.desktopSpeech : undefined;
     const prior = desktop?.mode === "on" && this.desktopReferences(call);
+    const asked = desktop?.mode === "on" ? this.desktopAsked(call, turn) : [];
     return {
       dialogue: prior
         ? [...prior, turn.text].map((text) => ({ role: "user" as const, text }))
@@ -2206,6 +2236,9 @@ export class OpenAiLiveGateway {
             desktopActive: !!call.desktopWork,
             desktopHeld: !!call.desktopWork?.detailTimer,
             desktopReference: !!prior,
+            ...(asked.length && { desktopAsked: asked }),
+            ...(desktop.mode === "on" &&
+              turn.assistantAsked && { assistantAsked: turn.assistantAsked }),
             ...(completedFileChange(call, desktop) && { desktopFileVerified: true }),
           }
         : {}),
@@ -3100,6 +3133,7 @@ export class OpenAiLiveGateway {
           question: turn.text,
           trigger: route === "desktop" ? "voice" : route,
           ...(desktopMode ? { desktopMode } : {}),
+          ...(desktopMode === "on" && turn.assistantAsked && { desktopOffer: turn.assistantAsked }),
           ...(turn.desktopPhrase && { phrase: turn.desktopPhrase }),
           ...(state.references ? { desktopReferences: state.references } : {}),
           ...(state.references &&
