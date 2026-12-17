@@ -513,6 +513,56 @@ describe("createOwnerFaceGate", () => {
     expect(calls).toBe(1);
   });
 
+  test("revokes sticky owner match when async re-verification sees a stranger in the same box", async () => {
+    const resolvers: Array<(vector: readonly number[]) => void> = [];
+    const seenTensors: Float32Array[] = [];
+    const asyncEmbedder: FaceEmbedder = {
+      normalize: "raw",
+      embed(tensor) {
+        seenTensors.push(new Float32Array(tensor));
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    };
+    const gate = createOwnerFaceGate({
+      embedder: asyncEmbedder,
+      embedding: makeEmbedding([1, 0, 0]),
+      reverifyIntervalMs: 500,
+      occlusionGraceMs: 1_000,
+    });
+    const rgba = solidRgba(64, 64, 200, 120, 40);
+    const frame = {
+      atMs: 0,
+      faces: [{ landmarks: testLandmarks(), faceBox: FACE_BOX_A }],
+      width: 64,
+      height: 64,
+      rgba,
+    };
+
+    expect(gate.evaluate(frame).status).toBe("non_owner");
+    expect(resolvers).toHaveLength(1);
+    // Raw SFace normalization preserves [0..255] channel values instead of [-1..1].
+    expect(Math.max(...seenTensors[0]!)).toBeGreaterThan(100);
+
+    resolvers[0]!([1, 0, 0]);
+    await Bun.sleep(0);
+    expect(gate.evaluate({ ...frame, atMs: 66 }).status).toBe("matched");
+
+    // Next re-verify triggers asynchronously in the exact same bounding box.
+    expect(gate.evaluate({ ...frame, atMs: 600 }).status).toBe("matched");
+    expect(resolvers).toHaveLength(2);
+
+    // Async re-verification completes with a stranger vector on an earlier frame timestamp (600ms),
+    // then the next frame arrives at 666ms -> sticky match MUST be revoked immediately.
+    resolvers[1]!([0, 1, 0]);
+    await Bun.sleep(0);
+    const revoked = gate.evaluate({ ...frame, atMs: 666 });
+    expect(revoked.status).toBe("non_owner");
+    expect(revoked.similarity).toBeCloseTo(0, 5);
+    expect(gate.evaluate({ ...frame, atMs: 733 }).status).toBe("non_owner");
+  });
+
   test("reports occluded when the tracked owner face drops, then no_face after grace", () => {
     const rig = queuedEmbedder([[1, 0, 0]]);
     const gate = createOwnerFaceGate({
@@ -875,7 +925,10 @@ describe("loadOnnxFaceEmbedder", () => {
     await embedder.ready();
     expect(loaderCalls).toBe(1);
     expect(createArgs?.model).toBe("/models/arcface-w600k.onnx");
-    expect(createArgs?.options).toEqual({ executionProviders: ["webgpu", "wasm"] });
+    expect(createArgs?.options).toEqual({
+      executionProviders: ["webgpu", "wasm"],
+      logSeverityLevel: 3,
+    });
     expect(await embedder.embed(new Float32Array(10))).toEqual([1, 0, 0, 0]);
     expect(loaderCalls).toBe(1);
   });
@@ -932,5 +985,63 @@ describe("loadOnnxFaceEmbedder", () => {
       },
     });
     await expect(badOutput.embed(new Float32Array(4))).rejects.toThrow("non-finite");
+  });
+
+  test("configures local overseer-onnx://wasm/, SFace raw normalization, dynamic input/output names, and safe byte copies", async () => {
+    const wasmEnv: {
+      wasmPaths?: string | Record<string, string>;
+      numThreads?: number;
+      proxy?: boolean;
+    } = {};
+    let seenFeedKey: string | undefined;
+    let released = 0;
+    const callerBytes = Uint8Array.of(9, 8, 7, 6);
+
+    const embedder = loadOnnxFaceEmbedder({
+      modelBytes: callerBytes,
+      modelName: "face_recognition_sface_2021dec.onnx",
+      moduleLoader: async () => ({
+        env: { wasm: wasmEnv },
+        Tensor: class FakeTensor {
+          constructor(
+            readonly type: string,
+            readonly data: Float32Array,
+            readonly dims: readonly number[],
+          ) {}
+        },
+        InferenceSession: {
+          async create(model: string | Uint8Array) {
+            if (model instanceof Uint8Array) {
+              // Simulate ORT transferring/detaching the buffer passed to create().
+              structuredClone(model, { transfer: [model.buffer] });
+            }
+            return {
+              inputNames: ["data"],
+              outputNames: ["fc1"],
+              async run(feeds: Record<string, unknown>) {
+                seenFeedKey = Object.keys(feeds)[0];
+                return { fc1: { data: Float32Array.from([0.5, 0.5, 0.5, 0.5]) } };
+              },
+              async release() {
+                released += 1;
+              },
+            };
+          },
+        },
+      }),
+    });
+
+    expect(embedder.normalize).toBe("raw");
+    const vec = await embedder.embed(new Float32Array(112 * 112 * 3));
+    expect(wasmEnv).toEqual({
+      wasmPaths: "overseer-onnx://wasm/",
+      numThreads: 1,
+      proxy: false,
+    });
+    expect(seenFeedKey).toBe("data");
+    expect(vec).toEqual([0.5, 0.5, 0.5, 0.5]);
+    expect([...callerBytes]).toEqual([9, 8, 7, 6]);
+    await embedder.close();
+    expect(released).toBe(1);
   });
 });

@@ -45,6 +45,7 @@ export interface AffectModelAssets {
   landmarkerBytes?: Uint8Array;
   landmarkerUrl?: string;
   embedderBytes?: Uint8Array;
+  embedderModelName?: string;
   embedderUrl?: string;
 }
 
@@ -91,8 +92,18 @@ async function defaultCreateBackend(
 }
 
 function defaultCreateEmbedder(models: AffectModelAssets): OnnxFaceEmbedder | null {
-  if (models.embedderBytes) return loadOnnxFaceEmbedder({ modelBytes: models.embedderBytes });
-  if (models.embedderUrl) return loadOnnxFaceEmbedder({ modelUrl: models.embedderUrl });
+  if (models.embedderBytes) {
+    return loadOnnxFaceEmbedder({
+      modelBytes: models.embedderBytes,
+      modelName: models.embedderModelName ?? "face_recognition_sface_2021dec.onnx",
+    });
+  }
+  if (models.embedderUrl) {
+    return loadOnnxFaceEmbedder({
+      modelUrl: models.embedderUrl,
+      ...(models.embedderModelName ? { modelName: models.embedderModelName } : {}),
+    });
+  }
   return null;
 }
 
