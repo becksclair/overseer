@@ -15,6 +15,7 @@ import { openingReads, readAhead, type EarlyReads } from "./desktop-ahead.ts";
 import { bindDesktop } from "./desktop-binding.ts";
 import type { DesktopFiles } from "./desktop-files.ts";
 import { createDesktopPhrases } from "./desktop-phrases.ts";
+import type { CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
@@ -334,9 +335,11 @@ export type OperatorRuntimeOptions = Omit<
   | "desktopAccess"
   | "onDesktopEdge"
   | "camera"
+  | "cameraAffect"
   | "canStartCamera"
 > & {
   camera?: CameraSessions;
+  cameraAffect?: CameraAffectSessions;
   desktop?: {
     installed: () => boolean;
     open: () => SkyDesktop | undefined;
@@ -3708,6 +3711,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         });
       },
       onSnapshotCleared: clearVisualContext,
+      camera: options.camera,
+      cameraAffect: options.cameraAffect,
       canStartCamera: (sessionId) => {
         const voice = openAiConnections.get(sessionId);
         return voice?.state === "ready" && voice.owner === "desktop";

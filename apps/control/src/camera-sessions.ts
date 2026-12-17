@@ -2,6 +2,7 @@ import {
   createChatVision,
   createSceneWatcher,
   type Answer,
+  type CameraFrame,
   type FrameBuffer,
   type SceneClock,
   type SceneWatcher,
@@ -56,6 +57,8 @@ export interface CameraSessionsOptions {
   createWatcher: (clock: SceneClock, onError: (message: string) => void) => Watcher;
   /** Silent context for the voice model. Returns false when it could not be taken. */
   note: (sessionId: string, note: CameraNote) => boolean;
+  /** Called whenever a camera session ends (stop, disconnect, timeout, or close). */
+  onEnded?: (sessionId: string) => void;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -230,6 +233,25 @@ export class CameraSessions {
     return this.#cameras.has(sessionId);
   }
 
+  /**
+   * Returns up to `maxFrames` (1-2) recent in-memory 640 px frames for this session,
+   * spaced by at least `spacingMs` when two are available. Never touches disk or logs.
+   */
+  recentFrames(sessionId: string, maxFrames = 2, spacingMs = 1_500): readonly CameraFrame[] {
+    const camera = this.#cameras.get(sessionId);
+    if (!camera) return [];
+    const now = camera.clock.now();
+    const recent = camera.watcher.buffer.between(Math.max(0, now - 6_000), now);
+    if (recent.length === 0) return [];
+    const newest = recent[recent.length - 1]!;
+    if (maxFrames <= 1) return [newest];
+    for (let i = recent.length - 2; i >= 0; i -= 1) {
+      const candidate = recent[i]!;
+      if (newest.atMs - candidate.atMs >= spacingMs) return [candidate, newest];
+    }
+    return [newest];
+  }
+
   /** What the camera has shown lately, for work asked for while it is on. Words only, no images. */
   recentLog(sessionId: string): string | undefined {
     const camera = this.#cameras.get(sessionId);
@@ -352,6 +374,7 @@ export class CameraSessions {
     this.#cameras.delete(camera.sessionId);
     const { costUsd } = camera.watcher.usage();
     camera.watcher.close();
+    this.#options.onEnded?.(camera.sessionId);
     this.#options.note(camera.sessionId, { kind: "off" });
     this.#options.log?.(
       `Camera off: ${camera.frames} frames, ${camera.questions} looks, ${camera.failures} failures, ${dollars(costUsd)} for descriptions`,

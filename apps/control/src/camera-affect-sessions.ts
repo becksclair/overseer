@@ -1,0 +1,263 @@
+/**
+ * Opt-in per-session camera affect coordinator on the control daemon.
+ *
+ * Off by default (`OVERSEER_CAMERA_AFFECT=1` alongside `OVERSEER_CAMERA=1`).
+ * Receives compact Layer 3 `AffectTriggerSnapshot`s from the desktop renderer only when a local
+ * sustained delta, fatigue trend, contradiction, or acute-distress candidate fires (~1-2x/min),
+ * attaches up to 2 recent in-memory 640 px frames already held by `CameraSessions`, calls the
+ * batched Decisions API (`gpt-6-luna`) through `createAffectPolicyController`, and routes the
+ * resulting four-tier social action to `OpenAiLiveGateway.noteCameraAffect`.
+ *
+ * Privacy:
+ * - Raw frames, blendshapes, embeddings, and affect cues stay in memory only.
+ * - Diagnostics receive only non-content `AffectDiagnosticEvent` metadata (tier, suppressedReason,
+ *   latencyMs, costUsd — never cues, state labels, blendshapes, or images).
+ */
+import {
+  AFFECT_STANDING_INSTRUCTION,
+  PERCEIVED_STATES,
+  createAffectPolicyController,
+  createDecisionsAffectJudge,
+  type AffectDiagnosticEvent,
+  type AffectJudge,
+  type AffectPolicyController,
+  type AffectTriggerSnapshot,
+  type CameraFrame,
+  type DialogueTurn,
+} from "@overseer/camera-affect";
+import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
+import { z } from "zod";
+
+const TriggerReasonSchema = z.enum([
+  "sustained_delta",
+  "fatigue_sustained",
+  "contradiction",
+  "acute_distress_candidate",
+  "recovery_to_baseline",
+]);
+
+const ContradictionSchema = z.enum([
+  "smiling_while_venting",
+  "verbal_fine_visual_slump",
+  "flat_voice_heavy_droop",
+  "laughing_while_tense",
+]);
+
+const MicroExpressionKindSchema = z.enum([
+  "smile_flash",
+  "brow_furrow_flash",
+  "wince_flash",
+  "eyebrow_raise_flash",
+]);
+
+const PerceivedStateSchema = z.enum(PERCEIVED_STATES);
+
+const finite = z.number().finite();
+
+export const AffectTriggerSnapshotSchema = z.object({
+  atMs: finite.min(0),
+  reason: TriggerReasonSchema,
+  persistenceMs: finite.min(0),
+  baselineReady: z.boolean(),
+  baselineSampleCount: z.number().int().min(0),
+  deltas: z.object({
+    smileDelta: finite.min(-2).max(2),
+    frownDelta: finite.min(-2).max(2),
+    browFurrowDelta: finite.min(-2).max(2),
+    browInnerUpDelta: finite.min(-2).max(2),
+    squintDelta: finite.min(-2).max(2),
+    jawOpenDelta: finite.min(-2).max(2),
+    eyeClosureDelta: finite.min(-2).max(2),
+    headPitchDroopDeg: finite.min(-90).max(90),
+    gazeAwayRatio: finite.min(0).max(1),
+  }),
+  fatigue: z.object({
+    perclos30s: finite.min(0).max(1),
+    slowBlinkCount30s: z.number().int().min(0).max(200),
+    meanBlinkDurationMs: finite.min(0).max(60_000),
+    yawnCount60s: z.number().int().min(0).max(60),
+    headDroopSustainedMs: finite.min(0),
+  }),
+  microExpressions: z
+    .array(
+      z.object({
+        kind: MicroExpressionKindSchema,
+        startedAtMs: finite.min(0),
+        durationMs: finite.min(0).max(5_000),
+        peakDelta: finite.min(0).max(2),
+        afterAssistantTurnAtMs: finite.min(0).optional(),
+      }),
+    )
+    .max(12),
+  contradictions: z.array(ContradictionSchema).max(8),
+  hypotheses: z
+    .array(
+      z.object({
+        state: PerceivedStateSchema,
+        score: finite.min(0).max(1),
+        evidence: z.array(z.string().max(160)).max(5),
+      }),
+    )
+    .max(5),
+  uncertainty: finite.min(0).max(1),
+  acousticSummary: z.object({
+    speechMaskedRatio: finite.min(0).max(1),
+    longPauseMs: finite.min(0),
+    pitchFlatness: finite.min(0).max(1),
+    sniffleSobBurstCount: z.number().int().min(0).max(500),
+  }),
+  recentDialogue: z
+    .array(
+      z.object({
+        role: z.enum(["user", "assistant"]),
+        text: z.string().max(500),
+        atMs: finite.min(0),
+      }),
+    )
+    .max(6),
+  acuteDistressStage1: z.boolean(),
+  observableCues: z.array(z.string().max(180)).max(6),
+});
+
+export function parseAffectTriggerSnapshot(
+  input: unknown,
+): { ok: true; snapshot: AffectTriggerSnapshot } | { ok: false; reason: string } {
+  const parsed = AffectTriggerSnapshotSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, reason: "Invalid affect trigger payload" };
+  return { ok: true, snapshot: parsed.data };
+}
+
+export interface CameraAffectSessionsOptions {
+  /** Factory for the Layer 4 judge (defaults to `createDecisionsAffectJudge` in image mode). */
+  createJudge: () => AffectJudge;
+  /** Reads up to 2 recent in-memory 640 px frames for the active camera session. */
+  recentFrames: (sessionId: string) => readonly CameraFrame[];
+  /** Reads up to 6 recent finished voice dialogue turns for contradiction context. */
+  recentDialogue?: (sessionId: string) => readonly DialogueTurn[];
+  /** Returns true when the voice session is in standby (suppresses proactive cues). */
+  isStandby?: (sessionId: string) => boolean;
+  /** Delivers the chosen tier (`enabled`, `attune`, `soft_inquire`, `direct_inquire`) to the voice gateway. */
+  noteAffect: (sessionId: string, note: CameraAffectVoiceNote) => boolean;
+  /** Strictly non-content diagnostic sink (tier, suppressedReason, latencyMs, costUsd only). */
+  onDiagnostic?: (sessionId: string, event: AffectDiagnosticEvent) => void;
+}
+
+interface SessionPolicy {
+  cameraId: string;
+  policy: AffectPolicyController;
+  inFlight: boolean;
+}
+
+export interface CameraAffectHandleOutcome {
+  accepted: boolean;
+  effectiveAction?: "remain_silent" | "attune" | "soft_inquire" | "direct_inquire";
+  suppressedReason?: string;
+}
+
+/**
+ * Coordinates opt-in affect evaluation across active camera sessions.
+ * Keeps at most one evaluation in flight per session and clears all state when the camera stops.
+ */
+export class CameraAffectSessions {
+  readonly #options: CameraAffectSessionsOptions;
+  readonly #sessions = new Map<string, SessionPolicy>();
+
+  constructor(options: CameraAffectSessionsOptions) {
+    this.#options = options;
+  }
+
+  async handleTrigger(
+    sessionId: string,
+    cameraId: string,
+    snapshot: AffectTriggerSnapshot,
+  ): Promise<CameraAffectHandleOutcome> {
+    let entry = this.#sessions.get(sessionId);
+    if (entry && entry.cameraId !== cameraId) {
+      entry.policy.reset();
+      entry = undefined;
+    }
+    if (!entry) {
+      const judge = this.#options.createJudge();
+      const policy = createAffectPolicyController({
+        judge,
+        onDiagnostic: (event) => this.#options.onDiagnostic?.(sessionId, event),
+      });
+      entry = { cameraId, policy, inFlight: false };
+      this.#sessions.set(sessionId, entry);
+    }
+
+    if (entry.inFlight) return { accepted: false };
+    entry.inFlight = true;
+    try {
+      this.#options.noteAffect(sessionId, {
+        kind: "enabled",
+        instruction: AFFECT_STANDING_INSTRUCTION,
+      });
+
+      const dialogue =
+        snapshot.recentDialogue.length > 0
+          ? snapshot.recentDialogue
+          : (this.#options.recentDialogue?.(sessionId) ?? []).slice(-6);
+      const enriched: AffectTriggerSnapshot =
+        dialogue === snapshot.recentDialogue ? snapshot : { ...snapshot, recentDialogue: dialogue };
+
+      const frames = this.#options.recentFrames(sessionId);
+      const standby = this.#options.isStandby?.(sessionId) ?? false;
+
+      const result = await entry.policy.evaluate({
+        snapshot: enriched,
+        ...(frames.length > 0 ? { frames } : {}),
+        standby,
+      });
+
+      // Camera or session may have closed while the Decisions API request was in flight.
+      if (this.#sessions.get(sessionId) !== entry) return { accepted: false };
+      if (!result.ok) return { accepted: true };
+
+      const { decision } = result;
+      if (decision.effectiveAction !== "remain_silent" && decision.cueText) {
+        if (decision.effectiveAction === "attune") {
+          this.#options.noteAffect(sessionId, { kind: "attune", text: decision.cueText });
+        } else if (decision.effectiveAction === "soft_inquire") {
+          this.#options.noteAffect(sessionId, { kind: "soft_inquire", text: decision.cueText });
+        } else if (
+          decision.effectiveAction === "direct_inquire" &&
+          decision.directInquireVerified
+        ) {
+          this.#options.noteAffect(sessionId, { kind: "direct_inquire", text: decision.cueText });
+        }
+      }
+
+      return {
+        accepted: true,
+        effectiveAction: decision.effectiveAction,
+        ...(decision.suppressedReason ? { suppressedReason: decision.suppressedReason } : {}),
+      };
+    } finally {
+      entry.inFlight = false;
+    }
+  }
+
+  closeSession(sessionId: string): void {
+    const entry = this.#sessions.get(sessionId);
+    if (!entry) return;
+    entry.policy.reset();
+    this.#sessions.delete(sessionId);
+  }
+
+  closeAll(): void {
+    for (const entry of this.#sessions.values()) entry.policy.reset();
+    this.#sessions.clear();
+  }
+}
+
+/** Production factory backed by the Decisions API (`gpt-6-luna`, image mode with 1-2 640 px frames). */
+export function createOpenAiAffectJudgeFactory(apiKey: string): () => AffectJudge {
+  return () =>
+    createDecisionsAffectJudge({
+      mode: "decisions-image",
+      apiKey,
+      detail: "low",
+      timeoutMs: 6_000,
+    });
+}

@@ -1,3 +1,4 @@
+import { AFFECT_NOTE_END, AFFECT_NOTE_HEADER, AFFECT_NOTE_START } from "@overseer/camera-affect";
 import { CAMERA_LOG_HEADER } from "./camera-sessions.ts";
 
 /** Longest text kept from one field. A longer one is cut and its full length recorded. */
@@ -8,7 +9,7 @@ const EVENT_VALUES = 50_000;
 const MAX_DEPTH = 24;
 
 const sensitiveKey =
-  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|secret|credentials?|capability|sdp|token))$/iu;
+  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|secret|credentials?|capability|sdp|token))$/iu;
 
 const credentialShapes: [RegExp, string][] = [
   [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],
@@ -55,6 +56,13 @@ const cameraSceneLog = new RegExp(
   `${escapedCameraLogHeader}(?:(?:\\r?\\n|\\\\n)(?:\\(\\d+ earlier entries are left out\\.\\)|\\d+ s ago: (?:${rawSceneEntry}|${jsonSceneEntry})))*`,
   "gu",
 );
+const escapedAffectHeader = AFFECT_NOTE_HEADER.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const escapedAffectStart = AFFECT_NOTE_START.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const escapedAffectEnd = AFFECT_NOTE_END.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const affectNoteBlock = new RegExp(
+  `(?:${escapedAffectHeader}(?:\\r?\\n|\\\\n))?${escapedAffectStart}[\\s\\S]*?(?:${escapedAffectEnd}|$)`,
+  "gu",
+);
 
 /** The values of environment variables that hold a credential, which no shape can recognize. */
 export function environmentSecrets(environment: NodeJS.ProcessEnv): string[] {
@@ -99,7 +107,8 @@ export function sanitize(fields: Record<string, unknown>, secrets: Iterable<stri
     safe = safe
       .replace(dataUri, (found) => `[omitted data, ${found.length} characters]`)
       .replace(encodedBytes, (found) => `[omitted data, ${found.length} characters]`)
-      .replace(cameraSceneLog, "[omitted camera log]");
+      .replace(cameraSceneLog, "[omitted camera log]")
+      .replace(affectNoteBlock, "[omitted affect note]");
     for (const [shape, label] of credentialShapes) safe = safe.replace(shape, label);
     const kept = Math.min(safe.length, FIELD_CHARS, chars);
     chars -= kept;

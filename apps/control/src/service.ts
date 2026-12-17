@@ -61,6 +61,7 @@ import { createPhoneMcpHandler } from "./phone-mcp.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
+import { parseAffectTriggerSnapshot, type CameraAffectSessions } from "./camera-affect-sessions.ts";
 import type { CameraSessions } from "./camera-sessions.ts";
 import { SnapshotStore, type SnapshotMetadata } from "./snapshot-store.ts";
 import type { T3ThreadWatcher } from "./t3-thread-watcher.ts";
@@ -244,6 +245,8 @@ export type ControlServiceOptions = {
   desktopAccess?: DesktopAccess;
   /** Holds live camera frames in memory. Left out, the camera cannot be switched on. */
   camera?: Pick<CameraSessions, "frame" | "isOn" | "stop" | "closeConnection" | "closeAll">;
+  /** Opt-in camera affect coordinator. Off by default unless OVERSEER_CAMERA_AFFECT=1. */
+  cameraAffect?: Pick<CameraAffectSessions, "handleTrigger" | "closeSession" | "closeAll">;
   /** Whether a voice call is up on this session for a camera to join. */
   canStartCamera?: (sessionId: string) => boolean;
   onDesktopEdge?: (owner: DesktopOwner, phase: "start" | "end") => void;
@@ -1393,8 +1396,57 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request", 400);
         }
       }
-      if (url.pathname === "/v1/camera" && request.method === "GET")
-        return json({ available: options.camera !== undefined && authenticated.kind === "admin" });
+      if (url.pathname === "/v1/camera" && request.method === "GET") {
+        const available = options.camera !== undefined && authenticated.kind === "admin";
+        return json({
+          available,
+          ...(available && options.cameraAffect !== undefined ? { affectAvailable: true } : {}),
+        });
+      }
+      const cameraAffectMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera\/affect$/);
+      if (cameraAffectMatch && request.method === "POST") {
+        if (authenticated.kind !== "admin")
+          return errorResponse("forbidden", "Desktop authorization required", 403);
+        const { camera, cameraAffect } = options;
+        if (!camera || !cameraAffect)
+          return errorResponse("unavailable", "Camera affect awareness is not enabled", 404);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(cameraAffectMatch[1]!);
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        const clientId = request.headers.get("x-client-id");
+        const epoch = Number(request.headers.get("x-connection-epoch"));
+        const cameraId = request.headers.get("x-camera-id") ?? "";
+        if (!clientId || !Number.isInteger(epoch) || epoch < 1)
+          return errorResponse(
+            "unauthorized",
+            "x-client-id and x-connection-epoch are required",
+            401,
+          );
+        if (!/^[A-Za-z0-9-]{8,64}$/u.test(cameraId))
+          return errorResponse("invalid_request", "x-camera-id is required", 400);
+        if (!isDesktopConnection(sessionId, clientId, epoch))
+          return errorResponse("forbidden", "This is not an active desktop connection", 403);
+        if (!camera.isOn(sessionId))
+          return errorResponse("conflict", "The camera is not active for this session", 409);
+        let payload: unknown;
+        try {
+          const rawBytes = await readBoundedRequestBytes(request, 64 * 1024);
+          payload = JSON.parse(new TextDecoder().decode(rawBytes));
+        } catch (error) {
+          return errorResponse(
+            "invalid_request",
+            "Invalid affect trigger JSON",
+            error instanceof RequestBodyTooLarge ? 413 : 400,
+          );
+        }
+        const checked = parseAffectTriggerSnapshot(payload);
+        if (!checked.ok) return errorResponse("invalid_request", checked.reason, 400);
+        const outcome = await cameraAffect.handleTrigger(sessionId, cameraId, checked.snapshot);
+        return json(outcome, 200);
+      }
       const cameraMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/camera$/);
       if (cameraMatch && (request.method === "POST" || request.method === "DELETE")) {
         if (authenticated.kind !== "admin")
@@ -3823,6 +3875,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       closed = true;
       options.desktopAccess?.close();
       options.camera?.closeAll();
+      options.cameraAffect?.closeAll();
       codingApprovals.close();
       reminders.stop();
       await routines.stop();
