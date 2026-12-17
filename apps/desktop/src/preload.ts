@@ -49,10 +49,16 @@ contextBridge.exposeInMainWorld("overseer", {
   },
   camera: {
     available: () => ipcRenderer.invoke("camera-available"),
+    affectAvailable: () => ipcRenderer.invoke("camera-affect-available"),
     access: () => ipcRenderer.invoke("camera-access"),
     begin: (input: { cameraId: string; sessionId: string; connectionEpoch: number }) =>
       ipcRenderer.invoke("camera-begin", input),
     frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
+    affect: (input: unknown) => ipcRenderer.invoke("camera-affect", input),
+    ownerProfile: () => ipcRenderer.invoke("camera-owner-profile-get"),
+    saveOwnerProfile: (embedding: unknown) =>
+      ipcRenderer.invoke("camera-owner-profile-save", embedding),
+    clearOwnerProfile: () => ipcRenderer.invoke("camera-owner-profile-clear"),
     end: (cameraId: string) => ipcRenderer.invoke("camera-end", cameraId),
     onStopped: (listener: (stopped: { cameraId: string; reason: string }) => void) => {
       const handler = (

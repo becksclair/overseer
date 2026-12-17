@@ -53,9 +53,14 @@ describe("camera main process", () => {
     const main = await read("main-runtime.ts");
     for (const channel of [
       "camera-available",
+      "camera-affect-available",
       "camera-access",
       "camera-begin",
       "camera-frame",
+      "camera-affect",
+      "camera-owner-profile-get",
+      "camera-owner-profile-save",
+      "camera-owner-profile-clear",
       "camera-end",
     ]) {
       const at = main.indexOf(`ipc.handle("${channel}"`);

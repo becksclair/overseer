@@ -52,6 +52,8 @@ export interface CameraHostPorts {
 export interface CameraHost {
   begin(input: unknown): { ok: true } | { ok: false; reason: string };
   frame(input: unknown): Promise<CameraFrameResult>;
+  /** Forwards one compact Layer 3 affect trigger snapshot to the daemon. */
+  affect(input: unknown): Promise<{ accepted: boolean }>;
   /** The page ended the session. Does nothing when it already ended. */
   end(cameraId: unknown): Promise<void>;
   /** Ends the session on this side and tells the page. Does nothing when none is open. */
@@ -69,6 +71,8 @@ interface Session {
 
 const sessionEndpoint = (session: Session) =>
   `/v1/sessions/${encodeURIComponent(session.connection.sessionId)}/camera`;
+
+const affectEndpoint = (session: Session) => `${sessionEndpoint(session)}/affect`;
 
 const identityOf = (session: Session): CameraRequestIdentity => ({
   clientId: session.connection.clientId,
@@ -180,6 +184,44 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
       return outcome.status !== undefined && outcome.status >= 400 && outcome.status < 500
         ? "refused"
         : "failed";
+    },
+
+    async affect(input) {
+      const current = session;
+      if (!current || !input || typeof input !== "object" || Array.isArray(input))
+        return { accepted: false };
+      const payload = input as { cameraId?: unknown; snapshot?: unknown };
+      if (!isCameraId(payload.cameraId) || payload.cameraId !== current.cameraId)
+        return { accepted: false };
+      if (
+        !payload.snapshot ||
+        typeof payload.snapshot !== "object" ||
+        Array.isArray(payload.snapshot)
+      )
+        return { accepted: false };
+      if (!sameConnection(ports.connection(), current.connection)) return { accepted: false };
+      let body: Uint8Array<ArrayBuffer>;
+      try {
+        body = new TextEncoder().encode(JSON.stringify(payload.snapshot));
+      } catch {
+        return { accepted: false };
+      }
+      if (body.byteLength > 64 * 1024) return { accepted: false };
+      const abort = new AbortController();
+      try {
+        const outcome = await ports.post({
+          endpoint: affectEndpoint(current),
+          headers: {
+            ...cameraRequestHeaders(identityOf(current)),
+            "Content-Type": "application/json",
+          },
+          body,
+          signal: abort.signal,
+        });
+        return { accepted: outcome.ok };
+      } catch {
+        return { accepted: false };
+      }
     },
 
     async end(cameraId) {

@@ -60,6 +60,7 @@ interface Window {
     };
     camera: {
       available(): Promise<boolean>;
+      affectAvailable(): Promise<boolean>;
       access(): Promise<
         { granted: true; synthetic?: boolean } | { granted: false; reason: string }
       >;
@@ -71,6 +72,15 @@ interface Window {
       frame(
         frame: import("./camera-frame.ts").CameraFramePayload,
       ): Promise<"accepted" | "refused" | "failed" | "ended">;
+      affect(input: {
+        cameraId: string;
+        snapshot: import("@overseer/camera-affect").AffectTriggerSnapshot;
+      }): Promise<{ accepted: boolean }>;
+      ownerProfile(): Promise<import("@overseer/camera-affect").OwnerEmbedding | null>;
+      saveOwnerProfile(
+        embedding: import("@overseer/camera-affect").OwnerEmbedding,
+      ): Promise<{ ok: boolean }>;
+      clearOwnerProfile(): Promise<{ ok: boolean }>;
       end(cameraId: string): Promise<void>;
       onStopped(listener: (stopped: { cameraId: string; reason: string }) => void): () => void;
     };

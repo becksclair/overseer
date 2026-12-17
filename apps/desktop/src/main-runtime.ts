@@ -62,6 +62,12 @@ import { ownedControlTokenPath, startOwnedDaemon, type OwnedDaemon } from "./own
 import { installMacReleaseUpdater } from "./mac-release-updater.ts";
 import { resolveMicrophoneAccess } from "./microphone-access.ts";
 import { resolveCameraAccess } from "./camera-access.ts";
+import {
+  deleteOwnerEmbedding,
+  loadOwnerEmbedding,
+  saveOwnerEmbedding,
+  validateOwnerEmbedding,
+} from "./camera-affect-owner-gate.ts";
 import { createCameraHost, type CameraHost } from "./camera-host.ts";
 import { withWebRtcWarpTrials } from "./webrtc-field-trials.ts";
 import {
@@ -940,6 +946,7 @@ function createWindow() {
   });
   cameraByWindow.set(ownerWebContentsId, cameraHost);
   const notFromDesktopCamera = "Camera requests must come from the desktop window";
+  const ownerEmbeddingPath = path.join(app.getPath("userData"), "camera-owner-embedding.json");
   window.webContents.ipc.handle("camera-available", async (event) => {
     if (!fromDesktopPage(event)) return false;
     const offered = await controlHttpRequest("/v1/camera", {
@@ -947,6 +954,16 @@ function createWindow() {
     });
     return (
       offered.available && (offered.body as { available?: unknown } | undefined)?.available === true
+    );
+  });
+  window.webContents.ipc.handle("camera-affect-available", async (event) => {
+    if (!fromDesktopPage(event)) return false;
+    const offered = await controlHttpRequest("/v1/camera", {
+      signal: AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS),
+    });
+    return (
+      offered.available &&
+      (offered.body as { affectAvailable?: unknown } | undefined)?.affectAvailable === true
     );
   });
   window.webContents.ipc.handle("camera-access", (event) =>
@@ -965,6 +982,37 @@ function createWindow() {
   window.webContents.ipc.handle("camera-frame", (event, frame) =>
     fromDesktopPage(event) ? cameraHost.frame(frame) : "ended",
   );
+  window.webContents.ipc.handle("camera-affect", (event, input) =>
+    fromDesktopPage(event) ? cameraHost.affect(input) : { accepted: false },
+  );
+  window.webContents.ipc.handle("camera-owner-profile-get", async (event) => {
+    if (!fromDesktopPage(event)) return null;
+    try {
+      return await loadOwnerEmbedding(ownerEmbeddingPath);
+    } catch {
+      return null;
+    }
+  });
+  window.webContents.ipc.handle("camera-owner-profile-save", async (event, input) => {
+    if (!fromDesktopPage(event)) return { ok: false };
+    const validated = validateOwnerEmbedding(input);
+    if (!validated) return { ok: false };
+    try {
+      await saveOwnerEmbedding(ownerEmbeddingPath, validated);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
+  window.webContents.ipc.handle("camera-owner-profile-clear", async (event) => {
+    if (!fromDesktopPage(event)) return { ok: false };
+    try {
+      await deleteOwnerEmbedding(ownerEmbeddingPath);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  });
   window.webContents.ipc.handle("camera-end", async (event, cameraId) => {
     if (fromDesktopPage(event)) await cameraHost.end(cameraId);
   });

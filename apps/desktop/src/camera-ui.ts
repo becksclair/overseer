@@ -5,6 +5,7 @@
  * The preview and the capture read the same stream. Nothing is kept: frames go to the main
  * process as typed arrays and no image is turned into a data URL, logged or stored.
  */
+import { createBrowserCameraAffectRuntime } from "./camera-affect-runtime.ts";
 import { captureCamera } from "./camera-capture.ts";
 import {
   cameraFrameFromCandidate,
@@ -70,6 +71,7 @@ async function openStream(synthetic: boolean | undefined): Promise<MediaStream> 
 
 export function bindCamera(elements: CameraElements): CameraController {
   const { button, panel, preview, title, stop, notice, live } = elements;
+  const affect = createBrowserCameraAffectRuntime();
   let stream: MediaStream | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let shownNotice: string | undefined;
@@ -84,15 +86,23 @@ export function bindCamera(elements: CameraElements): CameraController {
       let released = false;
       stream = opened;
       return {
-        start({ onFrame, onEnded }) {
+        start({ cameraId, onFrame, onEnded }) {
           for (const track of opened.getVideoTracks())
             track.addEventListener("ended", () => !released && onEnded(), { once: true });
           capture = captureCamera(opened, {
             onFrame: (candidate) => onFrame(cameraFrameFromCandidate(candidate)),
           });
+          if (cameraId) {
+            affect.start({
+              cameraId,
+              video: preview,
+              synthetic: access.synthetic === true,
+            });
+          }
         },
         stop() {
           released = true;
+          affect.stop();
           if (capture) capture.stop();
           else for (const track of opened.getTracks()) track.stop();
           if (stream === opened) stream = undefined;

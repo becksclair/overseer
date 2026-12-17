@@ -50,7 +50,7 @@ export type CameraFrameOutcome = "accepted" | "refused" | "failed" | "ended";
 
 /** The open camera. `stop` releases every track and may be called any number of times. */
 export interface CameraSource {
-  start(handlers: { onFrame(frame: CameraFrame): void; onEnded(): void }): void;
+  start(handlers: { cameraId?: string; onFrame(frame: CameraFrame): void; onEnded(): void }): void;
   stop(): void;
 }
 
@@ -234,6 +234,7 @@ export function createCameraController(ports: CameraPorts, onView: (view: Camera
       armWatchdog(run);
       render();
       source.start({
+        cameraId,
         onFrame: (frame) => {
           if (run.stopped) return;
           // Only the newest waiting frame is kept.
