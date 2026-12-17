@@ -31,6 +31,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  sessionPlanControlMessageSchema,
+  sessionPlanMutationResultSchema,
+  sessionPlanSuccessResultSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
   SpokenFarewell,
@@ -70,8 +73,10 @@ import {
   mountReminderCreateCard,
   mountReminderMoveCard,
   mountPausedReminders,
+  mountPlanChecklistPanel,
   mountProblemReporter,
   mountReminderStrip,
+  type PlanChecklistPanelApi,
 } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
@@ -866,11 +871,49 @@ const chatTimeline = mountChatTimeline(timeline, {
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
   },
+  onSubmitEditableTable: async (markdown) => {
+    setChatDrawer(true);
+    await submitComposer(markdown, []);
+  },
   openLink: (url) => {
     void window.overseer.openLink(url);
   },
 });
 chatTimeline.clear("Start or resume a session.");
+
+function parseDesktopPlanResult(
+  result:
+    | { available: true; body: unknown }
+    | { available: false; reason: string; status?: number; body?: unknown },
+) {
+  if (result.available) return sessionPlanMutationResultSchema.parse(result.body);
+  if (result.status === 409 && result.body !== undefined)
+    return sessionPlanMutationResultSchema.parse(result.body);
+  throw new Error(result.reason);
+}
+
+const desktopPlanApi: PlanChecklistPanelApi = {
+  async getPlan(sessionId) {
+    const result = await window.overseer.sessionPlan.get(sessionId);
+    if (!result.available) throw new Error(result.reason);
+    return sessionPlanSuccessResultSchema.parse(result.body).plan;
+  },
+  async replacePlan(sessionId, request) {
+    return parseDesktopPlanResult(await window.overseer.sessionPlan.replace(sessionId, request));
+  },
+  async patchItem(sessionId, itemId, request) {
+    return parseDesktopPlanResult(
+      await window.overseer.sessionPlan.patchItem(sessionId, itemId, request),
+    );
+  },
+};
+const planChecklistHost = document.createElement("div");
+planChecklistHost.className = "plan-checklist-host";
+chatDrawer.append(planChecklistHost);
+const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
+  api: desktopPlanApi,
+  defaultCollapsed: true,
+});
 
 function entry(role: ChatTimelineRow["role"], text: string) {
   chatTimeline.append({ role, text });
@@ -1322,6 +1365,7 @@ async function discardComposerAttachments() {
 
 function clearTimeline(message = "Start or resume a voice session.") {
   chatTimeline.clear(message);
+  planChecklist.setSession(undefined);
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;
@@ -1973,6 +2017,7 @@ window.overseer.control.onMessage((raw) => {
       controlLost = false;
       computerUse.bindConnection(identity);
       syncCamera();
+      planChecklist.setSession(identity.sessionId, null, String(identity.connectionEpoch));
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
@@ -2026,6 +2071,9 @@ window.overseer.control.onMessage((raw) => {
     else if (message.type === "PluginsChanged") {
       const parsed = pluginsChangedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    } else if (message.type === "session.plan") {
+      const parsed = sessionPlanControlMessageSchema.parse(message);
+      planChecklist.updatePlan(parsed.sessionId, parsed.plan);
     } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;

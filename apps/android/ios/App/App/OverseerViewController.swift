@@ -139,6 +139,7 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
     "connectControl", "sendControl", "disconnectControl", "saveChatAsset",
     "getSessionCatalogStatus", "getSessionCatalogPage", "getSessionCatalogItem",
     "previewHistoryDeletion", "retryHistoryDeletion", "getOperatorModel", "setOperatorModel",
+    "getSessionPlan", "replaceSessionPlan", "patchSessionPlanItem",
     "getSettingsCapabilities", "getDefaultSettings", "patchDefaultSettings", "getReminders",
     "ackReminderItem", "resumeReminder", "createOpenAiCall", "endOpenAiCall",
     "createGeminiEphemeralToken", "uploadChatAttachment",
@@ -323,6 +324,9 @@ final class DevicePlugin: CAPPlugin, CAPBridgedPlugin {
   @objc func retryHistoryDeletion(_ call: CAPPluginCall) { execute(call) }
   @objc func getOperatorModel(_ call: CAPPluginCall) { execute(call) }
   @objc func setOperatorModel(_ call: CAPPluginCall) { execute(call) }
+  @objc func getSessionPlan(_ call: CAPPluginCall) { execute(call) }
+  @objc func replaceSessionPlan(_ call: CAPPluginCall) { execute(call) }
+  @objc func patchSessionPlanItem(_ call: CAPPluginCall) { execute(call) }
   @objc func getSettingsCapabilities(_ call: CAPPluginCall) { execute(call) }
   @objc func getDefaultSettings(_ call: CAPPluginCall) { execute(call) }
   @objc func patchDefaultSettings(_ call: CAPPluginCall) { execute(call) }

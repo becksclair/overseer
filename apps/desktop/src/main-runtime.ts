@@ -139,7 +139,7 @@ type ControlSocketRecord = {
 
 type ControlHttpResult =
   | { available: true; body: unknown }
-  | { available: false; reason: string; status?: number; code?: unknown };
+  | { available: false; reason: string; status?: number; code?: unknown; body?: unknown };
 
 type ControlHttpInit = Omit<RequestInit, "body"> & {
   body?: RequestInit["body"] | ReturnType<typeof createReadStream>;
@@ -617,6 +617,7 @@ async function controlHttpRequest(
       status: response.status,
       code: body?.error?.code,
       reason: body?.error?.message ?? `control HTTP ${response.status}`,
+      ...(body !== undefined ? { body } : {}),
     };
   }
   return { available: true, body };
@@ -2169,6 +2170,39 @@ ipcMain.handle("history-deletion-retry", (_event, clientId, deletionOperationId)
   return controlHttpRequest(
     `/v1/history/deletion-operations/${encodeURIComponent(deletionOperationId)}/retry`,
     { method: "POST", headers: { "X-Client-Id": clientId } },
+  );
+});
+
+const putOrPatchPlanJson = (endpoint: string, method: "PUT" | "PATCH", body: unknown) =>
+  controlHttpRequest(endpoint, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+ipcMain.handle("session-plan-get", (_event, sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/plan`);
+});
+ipcMain.handle("session-plan-replace", (_event, sessionId, body) => {
+  if (typeof sessionId !== "string" || !sessionId || !body || typeof body !== "object")
+    return { available: false, reason: "invalid session plan request" };
+  return putOrPatchPlanJson(`/v1/sessions/${encodeURIComponent(sessionId)}/plan`, "PUT", body);
+});
+ipcMain.handle("session-plan-patch-item", (_event, sessionId, itemId, body) => {
+  if (
+    typeof sessionId !== "string" ||
+    !sessionId ||
+    typeof itemId !== "string" ||
+    !itemId ||
+    !body ||
+    typeof body !== "object"
+  )
+    return { available: false, reason: "invalid session plan item request" };
+  return putOrPatchPlanJson(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/plan/items/${encodeURIComponent(itemId)}`,
+    "PATCH",
+    body,
   );
 });
 

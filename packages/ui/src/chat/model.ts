@@ -43,6 +43,8 @@ export interface ChatTimelineOptions {
   openLink?: (url: string) => void;
   composer?: HTMLElement;
   onPinnedChange?: (pinned: boolean) => void;
+  /** Submit an edited `editable-table` card back into the conversation. */
+  onSubmitEditableTable?: (markdown: string) => void | Promise<void>;
   assistantName?: string;
 }
 

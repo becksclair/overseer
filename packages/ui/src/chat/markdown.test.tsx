@@ -62,6 +62,20 @@ test("file attachments offer the native save action when the host supplies it", 
   expect(html).not.toContain("<a ");
 });
 
+test("renders a valid editable-table fence as an interactive card and keeps invalid fences as code", () => {
+  const html = render(
+    ["```editable-table", "| Task | Done |", "| --- | --- |", "| Draft | no |", "```"].join("\n"),
+  );
+  expect(html).toContain('class="editable-table-card"');
+  expect(html).toContain('aria-label="Row 1, Column 1"');
+  expect(html).toContain(">Submit to Kate</button>");
+
+  const invalid = render("```editable-table\nnot a table\n```");
+  expect(invalid).not.toContain("editable-table-card");
+  expect(invalid).toContain("Copy code");
+  expect(invalid).toContain("not a table");
+});
+
 test("ignores executable markdown and keeps fenced HTML as code", () => {
   const html = render(
     "<script>boom()</script>\n\n[link](javascript:boom)\n\n```html\n<button>text</button>\n```",

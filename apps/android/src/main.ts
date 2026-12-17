@@ -14,6 +14,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  sessionPlanControlMessageSchema,
+  sessionPlanMutationResultSchema,
+  sessionPlanSuccessResultSchema,
   operatorModelChoiceSchema,
   operatorReasoningChoice,
   problemReportResultSchema,
@@ -125,11 +128,13 @@ import {
   mountActionApprovalCard,
   mountBtwDrawer,
   mountDraftCard,
+  mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
   mountReminderStrip,
   parseBtwCommand,
   readVoiceOrbBands,
+  type PlanChecklistPanelApi,
   type VoiceOrbActivity,
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
@@ -182,6 +187,11 @@ type NativeBridge = {
   setOperatorModel(
     options: { sessionId: string } & OperatorModelChoice,
   ): Promise<OperatorModelChoice>;
+  getSessionPlan(options: { sessionId: string }): Promise<unknown>;
+  replaceSessionPlan(options: { sessionId: string } & Record<string, unknown>): Promise<unknown>;
+  patchSessionPlanItem(
+    options: { sessionId: string; itemId: string } & Record<string, unknown>,
+  ): Promise<unknown>;
   getDefaultSettings(): Promise<DefaultSettingsRecord>;
   patchDefaultSettings(options: {
     expectedRevision: number;
@@ -1082,8 +1092,32 @@ const chatTimeline = mountChatTimeline(conversation, {
   onPinnedChange: (pinned) => {
     $("#jump-latest").hidden = pinned;
   },
+  onSubmitEditableTable: submitEditedTable,
 });
 $("#jump-latest").addEventListener("click", () => chatTimeline.jumpToLatest());
+
+const androidPlanApi: PlanChecklistPanelApi = {
+  async getPlan(sessionId) {
+    return sessionPlanSuccessResultSchema.parse(await Native.getSessionPlan({ sessionId })).plan;
+  },
+  async replacePlan(sessionId, request) {
+    return sessionPlanMutationResultSchema.parse(
+      await Native.replaceSessionPlan({ sessionId, ...request }),
+    );
+  },
+  async patchItem(sessionId, itemId, request) {
+    return sessionPlanMutationResultSchema.parse(
+      await Native.patchSessionPlanItem({ sessionId, itemId, ...request }),
+    );
+  },
+};
+const planChecklistHost = document.createElement("div");
+planChecklistHost.className = "plan-checklist-host";
+$("#conversation-panel").append(planChecklistHost);
+const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
+  api: androidPlanApi,
+  defaultCollapsed: true,
+});
 
 function clearChat(keepComposer = false) {
   if (!keepComposer) composerAttachments.reset();
@@ -1093,6 +1127,7 @@ function clearChat(keepComposer = false) {
   }
   chatProjection.clear();
   chatTimeline.clear();
+  planChecklist.setSession(undefined);
   actionApprovalCard.show(null);
   draftCard.show(null);
   btwClient.rejectPending("Conversation changed before side question answered");
@@ -1791,6 +1826,7 @@ async function onControlMessage(raw: string) {
     if (acceptanceStartupEvents.length < 64) acceptanceStartupEvents.push("session");
     const next = owningClientSessionSchema.parse(message);
     if (!thread.acceptSession(next)) return;
+    planChecklist.setSession(next.sessionId, null, String(next.connectionEpoch));
     openAiMedia?.resumeControl(next);
     stagedGeminiSnapshot = undefined;
     lastGeminiContextDelivery = undefined;
@@ -1826,6 +1862,11 @@ async function onControlMessage(raw: string) {
   if (message.type === "PluginsChanged") {
     const parsed = pluginsChangedControlMessageSchema.parse(message);
     document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    return;
+  }
+  if (message.type === "session.plan") {
+    const parsed = sessionPlanControlMessageSchema.parse(message);
+    planChecklist.updatePlan(parsed.sessionId, parsed.plan);
     return;
   }
   if (message.type === "event") {
@@ -3529,6 +3570,35 @@ taskForm.addEventListener("submit", (event) => {
   chatDrawerController.open();
   void submitTypedTask().catch(showError);
 });
+async function submitInstruction(instruction: string, files: File[], clearComposerFor?: string) {
+  if (!thread.target) await openThread();
+  if (!thread.ready || activeTaskId) return;
+  const taskId = crypto.randomUUID();
+  const session = thread.identity;
+  if (!session) return;
+  activeTaskId = taskId;
+  updateComposer();
+  try {
+    const attachmentIds = [];
+    for (const file of files) attachmentIds.push(await uploadFile(file, session));
+    if (thread.identity !== session) throw new Error("Thread changed while preparing the message");
+    await sendCommand(
+      "TaskSteer",
+      { instruction, ...(attachmentIds.length ? { attachmentIds } : {}) },
+      taskId,
+    );
+    if (thread.identity?.sessionId === session.sessionId) {
+      if (clearComposerFor !== undefined && taskInput.value.trim() === clearComposerFor)
+        taskInput.value = "";
+      for (const file of files) selectedFiles.delete(file);
+      renderSelectedFiles();
+    }
+    updateComposer();
+  } catch (error) {
+    clearTask(taskId);
+    throw error;
+  }
+}
 async function submitTypedTask() {
   const instruction = taskInput.value.trim();
   if (taskInput.disabled || !instruction) return;
@@ -3544,33 +3614,14 @@ async function submitTypedTask() {
     }
     return;
   }
+  await submitInstruction(instruction, [...selectedFiles], instruction);
+}
+async function submitEditedTable(markdown: string) {
+  chatDrawerController.open();
   if (!thread.target) await openThread();
-  if (!thread.ready || activeTaskId) return;
-  const taskId = crypto.randomUUID();
-  const session = thread.identity;
-  if (!session) return;
-  const files = [...selectedFiles];
-  activeTaskId = taskId;
-  updateComposer();
-  try {
-    const attachmentIds = [];
-    for (const file of files) attachmentIds.push(await uploadFile(file, session));
-    if (thread.identity !== session) throw new Error("Thread changed while preparing the message");
-    await sendCommand(
-      "TaskSteer",
-      { instruction, ...(attachmentIds.length ? { attachmentIds } : {}) },
-      taskId,
-    );
-    if (thread.identity?.sessionId === session.sessionId) {
-      if (taskInput.value.trim() === instruction) taskInput.value = "";
-      for (const file of files) selectedFiles.delete(file);
-      renderSelectedFiles();
-    }
-    updateComposer();
-  } catch (error) {
-    clearTask(taskId);
-    throw error;
-  }
+  if (!thread.ready) throw new Error("Control session is not ready.");
+  if (activeTaskId) throw new Error("The operator is already handling a task.");
+  await submitInstruction(markdown, []);
 }
 taskInput.addEventListener("input", updateComposer);
 taskInput.addEventListener("keydown", (event) => {

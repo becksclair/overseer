@@ -87,3 +87,13 @@ export {
   type BtwControlClient,
   type BtwControlTransport,
 } from "./btw-client.ts";
+export { EditableTableCard, type EditableTableCardProps } from "./editable-table-card.tsx";
+export {
+  formatPlanConflictNotice,
+  mountPlanChecklistPanel,
+  nextStatusForToggle,
+  PlanChecklistPanel,
+  planProgress,
+  type PlanChecklistPanelApi,
+  type PlanChecklistPanelProps,
+} from "./plan-checklist-panel.tsx";

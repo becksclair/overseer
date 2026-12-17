@@ -120,6 +120,13 @@ contextBridge.exposeInMainWorld("overseer", {
     list: () => ipcRenderer.invoke("devices-list"),
     revoke: (deviceId: string) => ipcRenderer.invoke("devices-revoke", deviceId),
   },
+  sessionPlan: {
+    get: (sessionId: string) => ipcRenderer.invoke("session-plan-get", sessionId),
+    replace: (sessionId: string, body: unknown) =>
+      ipcRenderer.invoke("session-plan-replace", sessionId, body),
+    patchItem: (sessionId: string, itemId: string, body: unknown) =>
+      ipcRenderer.invoke("session-plan-patch-item", sessionId, itemId, body),
+  },
   plugins: {
     list: () => ipcRenderer.invoke("plugins-list"),
     install: (body: unknown) => ipcRenderer.invoke("plugins-install", body),

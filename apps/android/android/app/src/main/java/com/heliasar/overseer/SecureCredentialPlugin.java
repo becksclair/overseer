@@ -958,6 +958,86 @@ public class SecureCredentialPlugin extends Plugin {
     @PluginMethod public void getOperatorModel(PluginCall call) { operatorModel(call, false); }
     @PluginMethod public void setOperatorModel(PluginCall call) { operatorModel(call, true); }
 
+    private static String sessionPlanPath(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return null;
+        return "/v1/sessions/" + encodePathComponent(sessionId) + "/plan";
+    }
+
+    private void runPlanHttp(PluginCall call, String path, String method, JSONObject body) {
+        runHttp(call, pluginIo, () -> {
+            DeviceConfig device = config();
+            Request request = new Request.Builder()
+                .url(endpoint(device, path))
+                .header("Authorization", "Bearer " + device.credential())
+                .header("X-Client-Id", "android:" + device.deviceId())
+                .method(method, RequestBody.create(body.toString(), Clients.JSON))
+                .build();
+            try (Response response = Clients.REQUEST.newCall(request).execute()) {
+                ResponseBody responseBody = response.body();
+                String text = responseBody == null ? "" : responseBody.string();
+                if (text.length() > 1024 * 1024) throw new IOException("Response too large");
+                if (response.isSuccessful()) return text.isEmpty() ? new JSONObject() : new JSONObject(text);
+                if (response.code() == 409) {
+                    try {
+                        return new JSONObject(text);
+                    } catch (JSONException malformed) {
+                        throw new HttpStatusException(409);
+                    }
+                }
+                throw new HttpStatusException(response.code());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void getSessionPlan(PluginCall call) {
+        String path = sessionPlanPath(call.getString("sessionId"));
+        if (path == null) {
+            call.reject("Session ID is required", "INVALID_ARGUMENT");
+            return;
+        }
+        runHttp(call, path, "GET", null);
+    }
+
+    @PluginMethod
+    public void replaceSessionPlan(PluginCall call) {
+        String path = sessionPlanPath(call.getString("sessionId"));
+        if (path == null) {
+            call.reject("Session ID is required", "INVALID_ARGUMENT");
+            return;
+        }
+        try {
+            JSONObject body = new JSONObject(call.getData().toString());
+            body.remove("sessionId");
+            runPlanHttp(call, path, "PUT", body);
+        } catch (JSONException error) {
+            call.reject("Invalid session plan request", "INVALID_ARGUMENT", error);
+        }
+    }
+
+    @PluginMethod
+    public void patchSessionPlanItem(PluginCall call) {
+        String sessionId = call.getString("sessionId");
+        String itemId = call.getString("itemId");
+        if (sessionId == null || sessionId.isBlank() || itemId == null || itemId.isBlank()) {
+            call.reject("Session and item IDs are required", "INVALID_ARGUMENT");
+            return;
+        }
+        try {
+            JSONObject body = new JSONObject(call.getData().toString());
+            body.remove("sessionId");
+            body.remove("itemId");
+            runPlanHttp(
+                call,
+                "/v1/sessions/" + encodePathComponent(sessionId) + "/plan/items/" + encodePathComponent(itemId),
+                "PATCH",
+                body
+            );
+        } catch (JSONException error) {
+            call.reject("Invalid session plan item request", "INVALID_ARGUMENT", error);
+        }
+    }
+
     @PluginMethod public void getProblemReportDefaultModel(PluginCall call) {
         runHttp(call, "/v1/problem-reports/default-model", "GET", null);
     }

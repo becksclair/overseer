@@ -51,6 +51,11 @@ enum DeviceAPI {
     guard let http = response as? HTTPURLResponse else {
       throw DeviceError("Invalid service response")
     }
+    if http.statusCode == 409
+      && (operation == "replaceSessionPlan" || operation == "patchSessionPlanItem")
+    {
+      return (data, http)
+    }
     guard (200..<300).contains(http.statusCode) else {
       if operation == "resumeReminder", http.statusCode == 400,
         let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -101,6 +106,17 @@ enum DeviceAPI {
         method = "PATCH"
         body.removeValue(forKey: "sessionId")
       }
+    case "getSessionPlan":
+      path = try thread() + "/plan"
+    case "replaceSessionPlan":
+      path = try thread() + "/plan"
+      method = "PUT"
+      body.removeValue(forKey: "sessionId")
+    case "patchSessionPlanItem":
+      path = try thread() + "/plan/items/" + (try component(try call.required("itemId")))
+      method = "PATCH"
+      body.removeValue(forKey: "sessionId")
+      body.removeValue(forKey: "itemId")
     case "getSettingsCapabilities":
       var query: [String] = []
       if let search = call.getString("search"), !search.isEmpty {

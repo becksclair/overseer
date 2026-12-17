@@ -1,0 +1,260 @@
+.plan-checklist-host {
+  position: absolute;
+  top: calc(var(--grip-height, var(--drawer-handle-height, 1.25rem)) + 0.35rem);
+  right: max(0.75rem, env(safe-area-inset-right));
+  z-index: 25;
+  width: min(24rem, calc(100% - 1.5rem));
+  pointer-events: none;
+}
+
+.chat-drawer[data-open="false"] .plan-checklist-host {
+  display: none;
+}
+
+.plan-checklist-host .plan-checklist {
+  pointer-events: auto;
+}
+
+.plan-checklist {
+  color-scheme: light dark;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.85rem;
+  background: var(--t3-card-translucent);
+  color: var(--t3-foreground);
+  box-shadow: 0 10px 30px var(--t3-drawer-shadow);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  backdrop-filter: blur(12px);
+}
+
+.plan-checklist__header {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.plan-checklist__toggle {
+  color-scheme: light dark;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 1.7rem;
+  height: 1.7rem;
+  padding: 0;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 0.45rem;
+  background: var(--t3-grouped-card);
+  color: var(--t3-foreground-secondary);
+  cursor: pointer;
+}
+
+.plan-checklist__toggle:hover {
+  background: var(--t3-row-hover);
+  color: var(--t3-foreground);
+}
+
+.plan-checklist__toggle:focus-visible,
+.plan-checklist button:focus-visible,
+.plan-checklist input:focus-visible,
+.plan-checklist select:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 1px;
+}
+
+.plan-checklist__heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex: 1;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.plan-checklist__heading strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.86rem;
+}
+
+.plan-checklist__meta {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 0.45rem;
+  color: var(--t3-foreground-muted);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-checklist__progress,
+.plan-checklist__revision {
+  padding: 0.08rem 0.35rem;
+  border-radius: 999px;
+  border: 1px solid var(--t3-border-subtle);
+  background: var(--t3-grouped-card);
+}
+
+.plan-checklist__revision {
+  color: var(--t3-primary-text);
+}
+
+.plan-checklist__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-height: 0;
+}
+
+.plan-checklist__notice {
+  margin: 0;
+  padding: 0.4rem 0.55rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--t3-danger-border);
+  background: var(--t3-danger);
+  color: var(--t3-danger-foreground);
+  font-size: 0.76rem;
+}
+
+.plan-checklist__error {
+  margin: 0;
+  color: var(--t3-danger-foreground);
+  font-size: 0.76rem;
+}
+
+.plan-checklist__status,
+.plan-checklist__empty {
+  margin: 0;
+  color: var(--t3-foreground-muted);
+  font-size: 0.76rem;
+}
+
+.plan-checklist__items {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+  max-height: 15rem;
+  overflow: auto;
+}
+
+.plan-checklist__item {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.3rem;
+  border: 1px solid var(--t3-border-subtle);
+  border-radius: 0.5rem;
+  background: var(--t3-card);
+}
+
+.plan-checklist__item[data-done] .plan-checklist__text {
+  text-decoration: line-through;
+  color: var(--t3-foreground-muted);
+}
+
+.plan-checklist__item[data-status="blocked"] {
+  border-color: var(--t3-danger-border);
+}
+
+.plan-checklist__item input[type="checkbox"] {
+  color-scheme: light dark;
+  accent-color: var(--t3-primary);
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  cursor: pointer;
+}
+
+.plan-checklist__text,
+.plan-checklist__add input,
+.plan-checklist__status {
+  color-scheme: light dark;
+  min-width: 0;
+  padding: 0.28rem 0.4rem;
+  border: 1px solid var(--t3-input-border);
+  border-radius: 0.4rem;
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.plan-checklist__text {
+  flex: 1;
+}
+
+.plan-checklist__status {
+  flex: none;
+  max-width: 6.4rem;
+}
+
+.plan-checklist__delete,
+.plan-checklist__add button {
+  color-scheme: light dark;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-height: 1.8rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 0.45rem;
+  background: var(--t3-grouped-card);
+  color: var(--t3-foreground);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.plan-checklist__delete {
+  border-color: var(--t3-danger-border);
+  background: var(--t3-danger);
+  color: var(--t3-danger-foreground);
+}
+
+.plan-checklist__delete:hover:not(:disabled),
+.plan-checklist__add button:hover:not(:disabled) {
+  background: var(--t3-row-hover);
+}
+
+.plan-checklist__delete:hover:not(:disabled) {
+  background: var(--t3-danger);
+}
+
+.plan-checklist button:disabled,
+.plan-checklist input:disabled,
+.plan-checklist select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.plan-checklist__add {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.plan-checklist__add input {
+  flex: 1;
+}
+
+.plan-checklist[data-collapsed] {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.plan-checklist[data-collapsed] .plan-checklist__heading {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+}
