@@ -395,8 +395,8 @@ test("a disk that fails is reported once, without content, and recovers", async 
 
   rmSync(join(root, "diagnostics"));
   now += 2000;
-  // Over the limit itself, but it finds the disk back.
-  note("recovered");
+  // There is no room left to keep this one, but it must still find the disk back.
+  note("too much", { text: "word ".repeat(400) });
   await log.flushed();
   note("recovered");
   const events = await written(root, log);

@@ -111,10 +111,11 @@ export class DiagnosticLog {
         }) + "\n";
       if (this.#queued + line.length > this.#limits.pendingBytes) {
         this.#dropped++;
-        return;
+      } else {
+        this.#queue.push(line);
+        this.#queued += line.length;
       }
-      this.#queue.push(line);
-      this.#queued += line.length;
+      // Also when full: only a write that succeeds makes room again.
       this.#write();
     } catch (error) {
       this.#dropped++;
