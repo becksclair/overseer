@@ -49,12 +49,17 @@ async function closeApp() {
   const ended =
     child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : once(child, "exit");
   try {
-    // The production shell normally hides on close. Destroy only this fixture's
-    // windows to finish their recordings before the Electron process exits.
+    // Defer quit outside synchronous CDP evaluation so Wayland teardown does not deadlock,
+    // then destroy any remaining hidden windows and exit if quit alone stalls.
     const quit = app
       .evaluate(({ app: application, BrowserWindow }) => {
-        for (const window of BrowserWindow.getAllWindows()) window.destroy();
-        setImmediate(() => application.exit(0));
+        setTimeout(() => {
+          application.quit();
+          setTimeout(() => {
+            for (const window of BrowserWindow.getAllWindows()) window.destroy();
+            application.exit(0);
+          }, 1000);
+        }, 0);
       })
       .catch(() => undefined);
     await Promise.race([
@@ -406,20 +411,48 @@ try {
   ]);
   const { port } = JSON.parse(line);
   assert(Number.isInteger(port) && port > 0);
+  const isMac = process.platform === "darwin";
+  const linuxSessionEnv = isMac
+    ? {}
+    : Object.fromEntries(
+        [
+          "WAYLAND_DISPLAY",
+          "XDG_RUNTIME_DIR",
+          "XDG_SESSION_TYPE",
+          "DISPLAY",
+          "DBUS_SESSION_BUS_ADDRESS",
+          "LIBVA_DRIVER_NAME",
+          "EGL_PLATFORM",
+          "WLR_RENDERER",
+          "SKY_BOX",
+          "SKY_BOX_RUN_ID",
+        ]
+          .filter((key) => process.env[key])
+          .map((key) => [key, process.env[key]]),
+      );
   app = await _electron.launch({
     ...(interactive
       ? {}
       : { recordVideo: { dir: join(home, "video"), size: { width: 520, height: 720 } } }),
-    executablePath: join(build, "Electron.app/Contents/MacOS/Electron"),
+    executablePath: isMac
+      ? join(build, "Electron.app/Contents/MacOS/Electron")
+      : join(build, "electron/electron"),
     args: [
       resolve("apps/desktop"),
-      "-AppleShowScrollBars",
-      "Always",
+      ...(isMac
+        ? ["-AppleShowScrollBars", "Always"]
+        : [
+            "--no-sandbox",
+            ...(process.env.WAYLAND_DISPLAY
+              ? ["--ozone-platform=wayland", "--enable-features=UseOzonePlatform"]
+              : []),
+          ]),
       `--user-data-dir=${join(home, "profile")}`,
       // The scripted-run switch: camera and analysis checks supply synthetic stand-ins.
       ...(camera || analysis ? ["--synthetic-mic"] : []),
     ],
     env: {
+      ...linuxSessionEnv,
       HOME: home,
       PATH: "/usr/bin:/bin",
       OVERSEER_CONTROL_URL: `ws://127.0.0.1:${port}/v1/control`,

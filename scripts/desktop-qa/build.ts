@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { buildDesktopArtifacts } from "../build-desktop";
@@ -12,25 +12,53 @@ function run(argv: string[]) {
   if (!result.success) throw new Error(`${argv[0]} exited ${result.exitCode}`);
 }
 
+async function copyTree(source: string, destination: string) {
+  if (process.platform === "darwin") {
+    run(["/usr/bin/ditto", source, destination]);
+    return;
+  }
+  await rm(destination, { recursive: true, force: true });
+  run(["cp", "-a", source, destination]);
+}
+
+async function stageLinuxFfmpegWrapper(playwrightCoreDir: string) {
+  const manifest = JSON.parse(
+    await readFile(resolve(playwrightCoreDir, "browsers.json"), "utf8"),
+  ) as { browsers: Array<{ name: string; revision: string }> };
+  const revision = manifest.browsers.find((entry) => entry.name === "ffmpeg")?.revision;
+  if (!revision) throw new Error("Could not find ffmpeg revision in playwright-core browsers.json");
+  const dir = resolve(output, "media", `ffmpeg-${revision}`);
+  await mkdir(dir, { recursive: true });
+  const wrapper = resolve(dir, "ffmpeg-linux");
+  await writeFile(wrapper, '#!/bin/sh\nexec /usr/bin/ffmpeg "$@"\n', "utf8");
+  await chmod(wrapper, 0o755);
+  await writeFile(resolve(dir, "INSTALLATION_COMPLETE"), "", "utf8");
+}
+
 await mkdir(output, { recursive: true });
-run(["/usr/bin/ditto", resolve(root, "packages/personas/personas"), resolve(output, "personas")]);
+await copyTree(resolve(root, "packages/personas/personas"), resolve(output, "personas"));
 await buildDesktopArtifacts({ outputRoot: resolve(root, "apps/desktop/dist") });
 run(["node", resolve(dirname(appRequire.resolve("electron/package.json")), "install.js")]);
 const executable = appRequire("electron") as string;
-run(["/usr/bin/ditto", resolve(dirname(executable), "../.."), resolve(output, "Electron.app")]);
-run([
-  "/usr/bin/ditto",
-  dirname(appRequire.resolve("playwright-core/package.json")),
-  resolve(output, "playwright-core"),
-]);
-run([
-  "/usr/bin/env",
-  `PLAYWRIGHT_BROWSERS_PATH=${resolve(output, "media")}`,
-  "node",
-  resolve(output, "playwright-core/cli.js"),
-  "install",
-  "ffmpeg",
-]);
+const playwrightCoreDir = dirname(appRequire.resolve("playwright-core/package.json"));
+await copyTree(playwrightCoreDir, resolve(output, "playwright-core"));
+if (process.platform === "darwin") {
+  await copyTree(resolve(dirname(executable), "../.."), resolve(output, "Electron.app"));
+  run([
+    "/usr/bin/env",
+    `PLAYWRIGHT_BROWSERS_PATH=${resolve(output, "media")}`,
+    "node",
+    resolve(output, "playwright-core/cli.js"),
+    "install",
+    "ffmpeg",
+  ]);
+} else {
+  await copyTree(dirname(executable), resolve(output, "electron"));
+  const bunBinary = resolve(output, "bun");
+  await copyFile(await realpath(process.execPath), bunBinary);
+  await chmod(bunBinary, 0o755);
+  await stageLinuxFfmpegWrapper(playwrightCoreDir);
+}
 run([
   "bun",
   "build",
