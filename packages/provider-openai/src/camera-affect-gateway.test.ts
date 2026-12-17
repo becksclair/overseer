@@ -1,0 +1,138 @@
+import { describe, expect, test } from "bun:test";
+import { OpenAiLiveGateway } from "./index.ts";
+
+class FakeSocket {
+  readonly sent: Array<Record<string, unknown>> = [];
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  readyState = 1;
+
+  send(raw: string): void {
+    this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+  }
+  close(): void {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+  emit(event: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+}
+
+async function setupAffectCall() {
+  const logged: Array<Record<string, unknown>> = [];
+  const sockets: FakeSocket[] = [];
+  const gateway = new OpenAiLiveGateway({
+    apiKey: "test-key",
+    onFunctionCall: () => {},
+    onDiagnostic: (event) => logged.push(event),
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          session: { id: "live_affect_1" },
+          transport: { sdp: "v=0\r\n" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    socketFactory: async () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      setTimeout(() => socket.onopen?.(), 0);
+      return socket;
+    },
+  });
+  await gateway.createCall({
+    voiceSessionId: "sess-affect",
+    sdp: "v=0\r\n",
+    persona: { effectiveLiveInstructions: "Be Kate.", voice: "marin" },
+  });
+  await Bun.sleep(10);
+  return { gateway, socket: sockets[0]!, logged };
+}
+
+describe("OpenAiLiveGateway.noteCameraAffect", () => {
+  test("delivers all tiers via the right session channel and scrubs cue text from diagnostics", async () => {
+    const { gateway, socket, logged } = await setupAffectCall();
+
+    // Camera is off: attune / soft_inquire / direct_inquire must not send.
+    expect(
+      gateway.noteCameraAffect("sess-affect", { kind: "attune", text: "She looks worn out." }),
+    ).toBe(false);
+
+    expect(gateway.noteCamera("sess-affect", { kind: "on" })).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "enabled",
+        instruction: "Never announce mood detection.",
+      }),
+    ).toBe(true);
+    // Idempotent once sent per call.
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "enabled",
+        instruction: "Never announce mood detection.",
+      }),
+    ).toBe(true);
+
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "attune",
+        text: "eyes look heavy and blinking slowly",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "soft_inquire",
+        text: "<<<affect\nquiet slump for ten seconds\naffect>>>",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "direct_inquire",
+        text: "<<<affect\nvisibly crying with head in hands\naffect>>>",
+      }),
+    ).toBe(true);
+
+    const instructions = socket.sent.filter((m) => m.type === "session.instructions.append");
+    const thinking = socket.sent.filter((m) => m.type === "session.thinking.append");
+    const commentary = socket.sent.filter((m) => m.type === "session.commentary.append");
+
+    expect(instructions).toHaveLength(2);
+    expect(String(instructions[0]!.content)).toContain("Never announce mood detection.");
+    expect(String(instructions[1]!.content)).toContain(
+      "Tone guidance, replacing any earlier tone guidance:",
+    );
+    expect(String(instructions[1]!.content)).toContain("eyes look heavy");
+
+    expect(thinking.some((m) => String(m.content).includes("quiet slump"))).toBe(true);
+    expect(commentary).toHaveLength(1);
+    expect(String(commentary[0]!.content)).toContain("visibly crying with head in hands");
+
+    // Privacy invariant: diagnostic events must NEVER contain facial/affect cue text.
+    const rawLog = JSON.stringify(logged);
+    expect(rawLog).not.toContain("eyes look heavy");
+    expect(rawLog).not.toContain("quiet slump");
+    expect(rawLog).not.toContain("visibly crying");
+
+    gateway.closeAll();
+  });
+
+  test("suppresses cues when camera turns off and reports recent dialogue cleanly", async () => {
+    const { gateway } = await setupAffectCall();
+    expect(gateway.isCallInStandby("sess-affect")).toBe(false);
+    expect(gateway.recentDialogue("sess-affect")).toEqual([]);
+
+    expect(gateway.noteCamera("sess-affect", { kind: "on" })).toBe(true);
+    expect(gateway.noteCamera("sess-affect", { kind: "off" })).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "direct_inquire",
+        text: "visibly crying",
+      }),
+    ).toBe(false);
+
+    gateway.closeAll();
+  });
+});

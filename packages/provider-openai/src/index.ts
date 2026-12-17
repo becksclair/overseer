@@ -638,7 +638,18 @@ type ActiveCall = {
   lastCapabilitiesNote?: string;
   pendingCapabilities?: { force: boolean };
   lastContextRatio?: number;
+  /** Whether the opt-in camera affect standing instruction has been appended on this call. */
+  cameraAffectStandingSent?: boolean;
+  /** Affect tone-guidance or verified distress check-in waiting for her to finish speaking. */
+  pendingAffectAttune?: string;
+  pendingAffectDirectInquire?: string;
 };
+
+export type CameraAffectVoiceNote =
+  | { kind: "enabled"; instruction: string }
+  | { kind: "attune"; text: string }
+  | { kind: "soft_inquire"; text: string }
+  | { kind: "direct_inquire"; text: string };
 
 const idPattern = /^[A-Za-z0-9_-]{1,256}$/;
 // Closing a handoff for a related turn proves neither delivery nor completion.
@@ -2250,6 +2261,16 @@ export class OpenAiLiveGateway {
     if (role === "assistant" && route && call.register.pending) {
       if (this.append(call, "instructions", undefined, call.register.pending))
         call.register.pending = undefined;
+    }
+    if (role === "assistant" && route && call.camera === "on" && !call.standby) {
+      if (call.pendingAffectAttune) {
+        if (this.append(call, "instructions", undefined, call.pendingAffectAttune, true))
+          call.pendingAffectAttune = undefined;
+      }
+      if (call.pendingAffectDirectInquire) {
+        if (this.append(call, "commentary", undefined, call.pendingAffectDirectInquire, true))
+          call.pendingAffectDirectInquire = undefined;
+      }
     }
     // So is background found while she was speaking.
     if (role === "assistant" && route) {
@@ -4132,7 +4153,78 @@ export class OpenAiLiveGateway {
     return true;
   }
 
+  /**
+   * Deliver an opt-in camera affect cue to the voice model using the four-tier reaction ladder:
+   * - `enabled`: appends the standing affect instruction once per call via `session.instructions.append`
+   * - `attune`: updates `Tone guidance` silently via `session.instructions.append` (integrated with `register`)
+   * - `soft_inquire`: appends an observable tentative cue silently via `session.thinking.append`
+   * - `direct_inquire`: proactive warm check-in via `session.commentary.append` (or idle nudge while speaking),
+   *   strictly suppressed during standby or when the camera is off
+   */
+  noteCameraAffect(voiceSessionId: string, note: CameraAffectVoiceNote): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return false;
+    if (note.kind === "enabled") {
+      if (call.cameraAffectStandingSent) return true;
+      const instruction = trimmed(note.instruction);
+      if (!instruction) return false;
+      if (call.open.assistant) return false;
+      const sent = this.append(call, "instructions", undefined, instruction);
+      if (sent) call.cameraAffectStandingSent = true;
+      return sent;
+    }
+    if (call.camera !== "on" || call.standby) return false;
+    const text = trimmed(note.text);
+    if (!text) return false;
+    if (note.kind === "attune") {
+      const line = `${REGISTER_PREFIX} ${clip(text, 400, "")}`;
+      if (call.open.assistant) {
+        call.pendingAffectAttune = line;
+        return true;
+      }
+      if (this.append(call, "instructions", undefined, line, true)) {
+        call.pendingAffectAttune = undefined;
+        return true;
+      }
+      call.pendingAffectAttune = line;
+      return false;
+    }
+    if (note.kind === "soft_inquire") {
+      if (call.open.assistant) return false;
+      return this.append(call, "thinking", undefined, clip(text, 700, ""), true);
+    }
+    // direct_inquire — verified acute distress only; if she is mid-sentence, wait for her turn to finish.
+    const clipped = clip(text, 700, "");
+    if (call.open.assistant) {
+      call.pendingAffectDirectInquire = clipped;
+      return true;
+    }
+    return this.append(call, "commentary", undefined, clipped, true);
+  }
+
+  /** Bounded recent finished turns for opt-in affect contradiction checks. */
+  recentDialogue(
+    voiceSessionId: string,
+    limit = 6,
+  ): Array<{ role: "user" | "assistant"; text: string; atMs: number }> {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed) return [];
+    const safeLimit = Math.max(1, Math.min(12, limit));
+    return call.dialogue.slice(-safeLimit).map((turn) => ({
+      role: turn.role,
+      text: turn.text,
+      atMs: turn.endMs ?? turn.startMs ?? 0,
+    }));
+  }
+
+  /** Whether the active call is currently in standby (suppresses proactive camera affect cues). */
+  isCallInStandby(voiceSessionId: string): boolean {
+    return this.calls.get(voiceSessionId)?.standby === true;
+  }
+
   private endCamera(call: ActiveCall): boolean {
+    call.pendingAffectAttune = undefined;
+    call.pendingAffectDirectInquire = undefined;
     if (!call.camera) return true;
     const told = this.append(call, "thinking", undefined, CAMERA_OFF_NOTE);
     call.camera = told ? undefined : "ending";
