@@ -1056,13 +1056,13 @@ button:active:not(:disabled) {
   }
 }
 
-#settings-panel .call-location-setting {
+#settings-panel :is(.call-location-setting, .plugins-setting) {
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid var(--glass-edge);
   font-size: 15px;
 }
-.call-location-setting :is(label, button) {
+:is(.call-location-setting, .plugins-setting) :is(label, button) {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1076,12 +1076,12 @@ button:active:not(:disabled) {
   font: inherit;
   text-align: start;
 }
-.call-location-setting button::after {
+:is(.call-location-setting, .plugins-setting) button::after {
   content: "›";
   color: var(--glass-secondary);
   font-size: 21px;
 }
-.call-location-setting small {
+:is(.call-location-setting, .plugins-setting) small {
   color: var(--glass-secondary);
   padding-bottom: 6px;
 }

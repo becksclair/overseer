@@ -135,7 +135,8 @@ enum DeviceAPI {
       method = "POST"
     case "removePluginMarketplace":
       let id = try call.required("id")
-      guard id.range(of: "^[a-z0-9]+(?:[._-][a-z0-9]+)*$", options: .regularExpression) != nil else {
+      guard id.range(of: "\\A[a-z0-9]+(?:[._-][a-z0-9]+)*\\z", options: .regularExpression) != nil
+      else {
         throw DeviceError("Invalid marketplace ID")
       }
       path = "/v1/plugins/marketplaces/" + (try component(id))
@@ -143,7 +144,8 @@ enum DeviceAPI {
       body = [:]
     case "refreshPluginMarketplace":
       let id = try call.required("id")
-      guard id.range(of: "^[a-z0-9]+(?:[._-][a-z0-9]+)*$", options: .regularExpression) != nil else {
+      guard id.range(of: "\\A[a-z0-9]+(?:[._-][a-z0-9]+)*\\z", options: .regularExpression) != nil
+      else {
         throw DeviceError("Invalid marketplace ID")
       }
       path = "/v1/plugins/marketplaces/" + (try component(id)) + "/refresh"

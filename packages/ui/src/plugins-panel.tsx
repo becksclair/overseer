@@ -71,10 +71,11 @@ function formatRefreshed(value: string | null): string {
 export function PluginsPanel({ active, onBack, api, className }: PluginsPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginsSnapshot>();
   const [loading, setLoading] = useState(false);
-  const [busyKey, setBusyKey] = useState<string>();
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
   const [pendingUninstall, setPendingUninstall] = useState<InstalledPluginSummary>();
+  const [uninstallError, setUninstallError] = useState<string>();
   const [installSource, setInstallSource] = useState("");
   const [showAddMarketplace, setShowAddMarketplace] = useState(false);
   const [marketplaceName, setMarketplaceName] = useState("");
@@ -83,6 +84,26 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const loadSequence = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+
+  const anyBusy = busyKeys.size > 0;
+  const isBusy = (key: string) => busyKeys.has(key);
+
+  const addBusy = (key: string) => {
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  };
+
+  const removeBusy = (key: string) => {
+    setBusyKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  };
 
   const refreshList = useCallback(async () => {
     const seq = ++loadSequence.current;
@@ -107,6 +128,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       setError(undefined);
       setStatusMessage(undefined);
       setPendingUninstall(undefined);
+      setUninstallError(undefined);
       return;
     }
     void refreshList();
@@ -122,19 +144,46 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
   const runMutation = async (
     key: string,
     action: () => Promise<PluginsSnapshot>,
-    successText?: string,
-  ) => {
-    setBusyKey(key);
+    options: {
+      successText?: string;
+      onError?: (message: string) => void;
+    } = {},
+  ): Promise<boolean> => {
+    const seq = ++loadSequence.current;
+    addBusy(key);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const next = pluginsSnapshotSchema.parse(await action());
-      setSnapshot(next);
-      if (successText) setStatusMessage(successText);
+      if (!activeRef.current) return true;
+      if (seq >= loadSequence.current) {
+        loadSequence.current = seq;
+        setSnapshot(next);
+      }
+      if (options.successText) setStatusMessage(options.successText);
+      return true;
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Plugin update failed.");
+      const message = cause instanceof Error ? cause.message : "Plugin update failed.";
+      if (activeRef.current) {
+        if (options.onError) options.onError(message);
+        else setError(message);
+      }
+      return false;
     } finally {
-      setBusyKey(undefined);
+      removeBusy(key);
+    }
+  };
+
+  const openAuthUrlSafely = async (authUrl: string): Promise<boolean> => {
+    if (!api.openAuthorizationUrl) return false;
+    try {
+      await api.openAuthorizationUrl(authUrl);
+      return true;
+    } catch (cause) {
+      if (activeRef.current) {
+        setError(cause instanceof Error ? cause.message : "Could not open sign-in URL.");
+      }
+      return false;
     }
   };
 
@@ -142,7 +191,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     void runMutation(
       `enable:${plugin.name}`,
       () => api.setEnabled({ plugin: plugin.name, enabled }),
-      `${plugin.displayName} ${enabled ? "enabled" : "disabled"}.`,
+      { successText: `${plugin.displayName} ${enabled ? "enabled" : "disabled"}.` },
     );
   };
 
@@ -150,7 +199,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     void runMutation(
       `tier:${plugin.name}`,
       () => api.setPermission({ plugin: plugin.name, permissionTier: tier }),
-      `${plugin.displayName} set to ${TIER_LABELS[tier]}.`,
+      { successText: `${plugin.displayName} set to ${TIER_LABELS[tier]}.` },
     );
   };
 
@@ -160,11 +209,12 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     force = false,
   ) => {
     const key = `oauth:${plugin.name}:${serverName}`;
-    setBusyKey(key);
+    addBusy(key);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const result = await api.startOAuth({ plugin: plugin.name, server: serverName, force });
+      if (!activeRef.current) return;
       if (result.alreadyAuthorized) {
         setStatusMessage(`${plugin.displayName} (${serverName}) is already connected.`);
         await refreshList();
@@ -174,10 +224,12 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
         const authUrl = result.authorizationUrl;
         setPendingAuthUrls((prev) => ({ ...prev, [key]: authUrl }));
         if (api.openAuthorizationUrl) {
-          await api.openAuthorizationUrl(authUrl);
-          setStatusMessage(
-            `Opened sign-in for ${plugin.displayName} (${serverName}) in your browser.`,
-          );
+          const opened = await openAuthUrlSafely(authUrl);
+          if (opened && activeRef.current) {
+            setStatusMessage(
+              `Opened sign-in for ${plugin.displayName} (${serverName}) in your browser.`,
+            );
+          }
         } else {
           setStatusMessage(
             `Sign-in started on the daemon host for ${plugin.displayName} (${serverName}). Complete it on your computer or via overseerd plugins mcp connect.`,
@@ -186,9 +238,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       }
       await refreshList();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not start sign-in.");
+      if (activeRef.current) {
+        setError(cause instanceof Error ? cause.message : "Could not start sign-in.");
+      }
     } finally {
-      setBusyKey(undefined);
+      removeBusy(key);
     }
   };
 
@@ -203,7 +257,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
     void runMutation(
       `disconnect:${plugin.name}:${serverName}`,
       () => api.disconnectOAuth({ plugin: plugin.name, server: serverName }),
-      `Disconnected ${plugin.displayName} (${serverName}).`,
+      { successText: `Disconnected ${plugin.displayName} (${serverName}).` },
     );
   };
 
@@ -215,10 +269,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       "install:direct",
       async () => {
         const next = await api.install({ source: trimmed, replace: true });
-        setInstallSource("");
+        if (activeRef.current) setInstallSource("");
         return next;
       },
-      "Plugin installed.",
+      { successText: "Plugin installed." },
     );
   };
 
@@ -231,28 +285,34 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       "marketplace:add",
       async () => {
         const next = await api.upsertMarketplace({ name, url });
-        setMarketplaceName("");
-        setMarketplaceUrl("");
-        setShowAddMarketplace(false);
+        if (activeRef.current) {
+          setMarketplaceName("");
+          setMarketplaceUrl("");
+          setShowAddMarketplace(false);
+        }
         return next;
       },
-      `Added marketplace "${name}".`,
+      { successText: `Added marketplace "${name}".` },
     );
   };
 
   const handleConfirmUninstall = async (event: React.MouseEvent) => {
     event.preventDefault();
-    if (!pendingUninstall) return;
+    if (!pendingUninstall || anyBusy) return;
     const target = pendingUninstall;
-    await runMutation(
+    setUninstallError(undefined);
+    const ok = await runMutation(
       `uninstall:${target.name}`,
-      async () => {
-        const next = await api.uninstall({ plugin: target.name });
-        setPendingUninstall(undefined);
-        return next;
+      () => api.uninstall({ plugin: target.name }),
+      {
+        successText: `Uninstalled ${target.displayName}.`,
+        onError: (message) => setUninstallError(message),
       },
-      `Uninstalled ${target.displayName}.`,
     );
+    if (ok && activeRef.current) {
+      setPendingUninstall(undefined);
+      setUninstallError(undefined);
+    }
   };
 
   const plugins = snapshot?.plugins ?? [];
@@ -275,7 +335,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
           variant="ghost"
           size="icon"
           aria-label="Refresh plugins"
-          disabled={loading || !!busyKey}
+          disabled={loading || anyBusy}
           onClick={() => void refreshList()}
         >
           <RefreshCw aria-hidden="true" />
@@ -343,7 +403,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                     role="switch"
                     aria-label={`Enable ${plugin.displayName}`}
                     checked={plugin.enabled}
-                    disabled={busyKey === `enable:${plugin.name}`}
+                    disabled={anyBusy}
                     onChange={(event) => handleToggleEnabled(plugin, event.target.checked)}
                   />
                 </label>
@@ -355,7 +415,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                   <select
                     aria-label={`Permission tier for ${plugin.displayName}`}
                     value={plugin.permissionTier}
-                    disabled={busyKey === `tier:${plugin.name}`}
+                    disabled={anyBusy}
                     onChange={(event) =>
                       handlePermissionChange(plugin, event.target.value as PluginPermissionTier)
                     }
@@ -371,8 +431,11 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                     variant="ghost"
                     size="sm"
                     aria-label={`Uninstall ${plugin.displayName}`}
-                    disabled={!!busyKey}
-                    onClick={() => setPendingUninstall(plugin)}
+                    disabled={anyBusy}
+                    onClick={() => {
+                      setUninstallError(undefined);
+                      setPendingUninstall(plugin);
+                    }}
                   >
                     <Trash2 aria-hidden="true" /> Uninstall
                   </Button>
@@ -395,8 +458,6 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                   {plugin.mcpServers.map((server) => {
                     const authKey = `oauth:${plugin.name}:${server.name}`;
                     const authUrl = pendingAuthUrls[authKey];
-                    const busy =
-                      busyKey === authKey || busyKey === `disconnect:${plugin.name}:${server.name}`;
                     return (
                       <div className="plugin-server-row" key={server.name}>
                         <div className="plugin-server-row__info">
@@ -424,7 +485,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                 <Button
                                   variant="outline"
                                   size="sm"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => void handleConnect(plugin, server.name, true)}
                                 >
                                   Reconnect
@@ -432,27 +493,38 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                 <Button
                                   variant="ghost"
                                   size="sm"
-                                  disabled={busy}
+                                  disabled={anyBusy}
                                   onClick={() => handleDisconnect(plugin, server.name)}
                                 >
                                   Disconnect
                                 </Button>
                               </>
                             ) : server.oauthStatus === "connecting" ? (
-                              authUrl && api.openAuthorizationUrl ? (
+                              <>
+                                {authUrl && api.openAuthorizationUrl ? (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={anyBusy}
+                                    onClick={() => void openAuthUrlSafely(authUrl)}
+                                  >
+                                    Open sign-in
+                                  </Button>
+                                ) : null}
                                 <Button
-                                  variant="outline"
+                                  variant="ghost"
                                   size="sm"
-                                  onClick={() => void api.openAuthorizationUrl?.(authUrl)}
+                                  disabled={anyBusy}
+                                  onClick={() => void handleConnect(plugin, server.name, false)}
                                 >
-                                  Open sign-in
+                                  Restart sign-in
                                 </Button>
-                              ) : null
+                              </>
                             ) : (
                               <Button
                                 variant="default"
                                 size="sm"
-                                disabled={busy}
+                                disabled={anyBusy}
                                 onClick={() => void handleConnect(plugin, server.name, false)}
                               >
                                 Connect
@@ -484,6 +556,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
             <Button
               variant="outline"
               size="sm"
+              disabled={anyBusy}
               onClick={() => setShowAddMarketplace((current) => !current)}
             >
               <Plus aria-hidden="true" /> Add
@@ -513,13 +586,14 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                 />
               </label>
               <div className="plugins-form__row">
-                <Button type="submit" size="sm" disabled={busyKey === "marketplace:add"}>
-                  {busyKey === "marketplace:add" ? "Adding…" : "Save marketplace"}
+                <Button type="submit" size="sm" disabled={anyBusy}>
+                  {isBusy("marketplace:add") ? "Adding…" : "Save marketplace"}
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
+                  disabled={anyBusy}
                   onClick={() => setShowAddMarketplace(false)}
                 >
                   Cancel
@@ -540,30 +614,26 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                   <Button
                     variant="ghost"
                     size="sm"
-                    disabled={busyKey === `mp-refresh:${mp.id}`}
+                    disabled={anyBusy}
                     onClick={() =>
-                      void runMutation(
-                        `mp-refresh:${mp.id}`,
-                        () => api.refreshMarketplace(mp.id),
-                        `Refreshed ${mp.name}.`,
-                      )
+                      void runMutation(`mp-refresh:${mp.id}`, () => api.refreshMarketplace(mp.id), {
+                        successText: `Refreshed ${mp.name}.`,
+                      })
                     }
                   >
                     <RefreshCw aria-hidden="true" />
-                    {busyKey === `mp-refresh:${mp.id}` ? "Refreshing…" : "Refresh"}
+                    {isBusy(`mp-refresh:${mp.id}`) ? "Refreshing…" : "Refresh"}
                   </Button>
                   {!mp.builtin ? (
                     <Button
                       variant="ghost"
                       size="icon"
                       aria-label={`Remove ${mp.name} marketplace`}
-                      disabled={!!busyKey}
+                      disabled={anyBusy}
                       onClick={() =>
-                        void runMutation(
-                          `mp-remove:${mp.id}`,
-                          () => api.removeMarketplace(mp.id),
-                          `Removed ${mp.name}.`,
-                        )
+                        void runMutation(`mp-remove:${mp.id}`, () => api.removeMarketplace(mp.id), {
+                          successText: `Removed ${mp.name}.`,
+                        })
                       }
                     >
                       <Trash2 aria-hidden="true" />
@@ -599,7 +669,7 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                         <Button
                           variant={entry.installed ? "outline" : "default"}
                           size="sm"
-                          disabled={busyKey === installKey}
+                          disabled={anyBusy}
                           onClick={() =>
                             void runMutation(
                               installKey,
@@ -609,13 +679,15 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                                   plugin: entry.name,
                                   replace: entry.installed,
                                 }),
-                              entry.installed
-                                ? `Updated ${entry.name}.`
-                                : `Installed ${entry.name}.`,
+                              {
+                                successText: entry.installed
+                                  ? `Updated ${entry.name}.`
+                                  : `Installed ${entry.name}.`,
+                              },
                             )
                           }
                         >
-                          {busyKey === installKey
+                          {isBusy(installKey)
                             ? "Installing…"
                             : entry.installed
                               ? "Update"
@@ -654,12 +726,8 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                 value={installSource}
                 onChange={(event) => setInstallSource(event.target.value)}
               />
-              <Button
-                type="submit"
-                size="sm"
-                disabled={!installSource.trim() || busyKey === "install:direct"}
-              >
-                {busyKey === "install:direct" ? "Installing…" : "Install"}
+              <Button type="submit" size="sm" disabled={!installSource.trim() || anyBusy}>
+                {isBusy("install:direct") ? "Installing…" : "Install"}
               </Button>
             </div>
           </form>
@@ -669,7 +737,10 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       <AlertDialog
         open={!!pendingUninstall}
         onOpenChange={(open) => {
-          if (!open && !busyKey) setPendingUninstall(undefined);
+          if (!open && !anyBusy) {
+            setPendingUninstall(undefined);
+            setUninstallError(undefined);
+          }
         }}
       >
         <AlertDialogContent>
@@ -680,19 +751,24 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
               immediately.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {uninstallError ? (
+            <p className="plugins-panel__error" role="alert">
+              {uninstallError}
+            </p>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel asChild>
-              <Button variant="outline" disabled={!!busyKey}>
+              <Button variant="outline" disabled={anyBusy}>
                 Cancel
               </Button>
             </AlertDialogCancel>
             <AlertDialogAction asChild>
               <Button
                 variant="destructive"
-                disabled={!!busyKey}
+                disabled={anyBusy}
                 onClick={(event) => void handleConfirmUninstall(event)}
               >
-                {busyKey ? "Uninstalling…" : "Uninstall"}
+                {anyBusy ? "Uninstalling…" : "Uninstall"}
               </Button>
             </AlertDialogAction>
           </AlertDialogFooter>

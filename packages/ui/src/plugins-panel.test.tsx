@@ -47,4 +47,15 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   // Never hardcode hex/rgb colors inside plugins-panel.css — keep everything driven by theme.css tokens.
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
+  expect(css).toContain("white-space: normal");
+
+  const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
+  expect(glassCss).toContain(".plugins-panel");
+  expect(glassCss).toContain('[data-panel="plugins"]');
+
+  const androidHtml = await Bun.file(
+    new URL("../../../apps/android/index.html", import.meta.url),
+  ).text();
+  expect(androidHtml).toContain('class="plugins-setting" id="plugins-setting"');
+  expect(androidHtml).toContain("data-open-plugins");
 });

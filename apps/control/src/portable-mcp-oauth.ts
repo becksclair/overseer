@@ -8,9 +8,9 @@ import type {
   OAuthClientMetadata,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { isSafePluginAuthorizationUrl } from "@overseer/protocol";
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { isIP } from "node:net";
 import { join } from "node:path";
 import { z } from "zod";
 import { fingerprint, PortableMcpError, type PortableMcpServerId } from "./portable-mcp-target.ts";
@@ -68,11 +68,7 @@ async function readStoredState(path: string): Promise<StoredOAuthState | undefin
 }
 
 export function isSafeAuthorizationUrl(url: URL): boolean {
-  if (url.username || url.password) return false;
-  if (url.protocol === "https:") return true;
-  if (url.protocol !== "http:") return false;
-  const host = url.hostname;
-  return host === "localhost" || host === "[::1]" || (isIP(host) === 4 && host.startsWith("127."));
+  return isSafePluginAuthorizationUrl(url.href);
 }
 
 async function writeStoredState(path: string, state: StoredOAuthState): Promise<void> {
@@ -138,6 +134,7 @@ type ProviderOptions = {
   redirectUrl?: string;
   onRedirect?: (authorizationUrl: URL) => void | Promise<void>;
   interactive: boolean;
+  isCancelled?: () => boolean;
 };
 
 /**
@@ -210,7 +207,9 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveClientInformation(clientInformation: OAuthClientInformationMixed): Promise<void> {
+    this.#assertNotCancelled();
     const existing = await this.#baseRecord();
+    this.#assertNotCancelled();
     await writeStoredState(this.#path, {
       ...existing,
       clientInformation: clientInformation as Record<string, unknown>,
@@ -223,7 +222,9 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
+    this.#assertNotCancelled();
     const existing = await this.#baseRecord();
+    this.#assertNotCancelled();
     await writeStoredState(this.#path, {
       ...existing,
       tokens: tokens as StoredOAuthState["tokens"],
@@ -258,11 +259,19 @@ export class OverseerMcpOAuthProvider implements OAuthClientProvider {
   }
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
+    this.#assertNotCancelled();
     const existing = await this.#baseRecord();
+    this.#assertNotCancelled();
     await writeStoredState(this.#path, {
       ...existing,
       discoveryState: state as unknown as Record<string, unknown>,
     });
+  }
+
+  #assertNotCancelled(): void {
+    if (this.#options.isCancelled?.()) {
+      throw new PortableMcpError("OAuth connection was cancelled.");
+    }
   }
 
   async invalidateCredentials(
@@ -345,6 +354,17 @@ export async function startPortableMcpOAuthConnect(options: {
   const timeoutMs = options.timeoutMs ?? 5 * 60_000;
   let capturedAuthUrl: URL | undefined;
   let provider!: OverseerMcpOAuthProvider;
+  const cancelAbort = new AbortController();
+  const baseFetch = options.fetchFn ?? fetch;
+  const cancellableFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    if (cancelAbort.signal.aborted) {
+      return Promise.reject(new PortableMcpError("OAuth connection was cancelled."));
+    }
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, cancelAbort.signal])
+      : cancelAbort.signal;
+    return baseFetch(input, { ...init, signal });
+  }) as typeof fetch;
   const callbackPromise = Promise.withResolvers<{ code: string; state: string | null }>();
   callbackPromise.promise.catch(() => undefined);
 
@@ -393,6 +413,7 @@ export async function startPortableMcpOAuthConnect(options: {
     scope,
     redirectUrl,
     interactive: true,
+    isCancelled: () => cancelAbort.signal.aborted,
     onRedirect(url) {
       if (!isSafeAuthorizationUrl(url)) {
         throw new PortableMcpError(
@@ -417,7 +438,7 @@ export async function startPortableMcpOAuthConnect(options: {
     const initial = await auth(provider, {
       serverUrl: options.serverUrl,
       scope,
-      fetchFn: options.fetchFn,
+      fetchFn: cancellableFetch,
     });
     if (initial === "AUTHORIZED") {
       cleanup(true);
@@ -443,6 +464,7 @@ export async function startPortableMcpOAuthConnect(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancel = () => {
     clearTimeout(timer);
+    cancelAbort.abort();
     callbackPromise.reject(new PortableMcpError("OAuth connection was cancelled."));
     cleanup(true);
   };
@@ -452,18 +474,25 @@ export async function startPortableMcpOAuthConnect(options: {
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
+        cancelAbort.abort();
         reject(new PortableMcpError("OAuth connection timed out waiting for browser approval."));
       }, timeoutMs);
       timer.unref?.();
     });
     try {
       const { code } = await Promise.race([callbackPromise.promise, deadline]);
+      if (cancelAbort.signal.aborted) {
+        throw new PortableMcpError("OAuth connection was cancelled.");
+      }
       const finalResult = await auth(provider, {
         serverUrl: options.serverUrl,
         authorizationCode: code,
         scope,
-        fetchFn: options.fetchFn,
+        fetchFn: cancellableFetch,
       });
+      if (cancelAbort.signal.aborted) {
+        throw new PortableMcpError("OAuth connection was cancelled.");
+      }
       if (finalResult !== "AUTHORIZED") {
         throw new PortableMcpError("OAuth token exchange did not complete.");
       }

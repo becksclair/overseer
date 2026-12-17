@@ -27,6 +27,7 @@ import {
   type PluginsPanelApi,
 } from "@overseer/ui";
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 
 type Panel = "sessions" | "settings" | "plugins";
@@ -55,10 +56,18 @@ function setPanel(panel?: Panel) {
 function usePanelActive(panel: Panel) {
   const [active, setActive] = useState(document.documentElement.dataset.panel === panel);
   useEffect(() => {
-    const listener = (event: Event) =>
-      setActive((event as CustomEvent<Panel | undefined>).detail === panel);
-    document.addEventListener("overseer-panel-change", listener);
-    return () => document.removeEventListener("overseer-panel-change", listener);
+    const sync = () => setActive(document.documentElement.dataset.panel === panel);
+    sync();
+    document.addEventListener("overseer-panel-change", sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-panel"],
+    });
+    return () => {
+      document.removeEventListener("overseer-panel-change", sync);
+      observer.disconnect();
+    };
   }, [panel]);
   return active;
 }
@@ -93,13 +102,15 @@ const androidPluginsApi: PluginsPanelApi = {
 
 function AndroidPluginsPanel() {
   const active = usePanelActive("plugins");
-  return (
+  const host = document.querySelector("#app") ?? document.body;
+  return createPortal(
     <PluginsPanel
       active={active}
       onBack={() => setPanel("settings")}
       api={androidPluginsApi}
       className="panel"
-    />
+    />,
+    host,
   );
 }
 

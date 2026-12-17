@@ -4314,7 +4314,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
         fingerprint,
       } satisfies PluginsChangedControlMessage);
       for (const socket of clients.keys()) {
-        if ((socket as any).readyState === 1) (socket as any).send(encoded);
+        if ((socket as any).readyState !== 1) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
       }
     },
     sendVoiceNativeDraft(sessionId: string, connectionEpoch: number, draft: unknown): boolean {

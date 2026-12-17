@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { createWriteStream } from "node:fs";
 import {
   lstat,
@@ -36,6 +37,22 @@ export class PluginMarketplaceError extends Error {
   }
 }
 
+function isValidGitHubSegment(segment: string): boolean {
+  if (!segment || segment.length > 100) return false;
+  if (segment === "." || segment === ".." || segment.startsWith(".") || segment.endsWith("."))
+    return false;
+  if (segment.includes("..")) return false;
+  return /^[A-Za-z0-9_.-]+$/.test(segment);
+}
+
+function isValidGitHubRef(ref: string): boolean {
+  if (!ref || ref.length > 128) return false;
+  if (ref === "." || ref === ".." || ref.includes("..") || ref.includes("\\") || ref.includes("\0"))
+    return false;
+  if (ref.startsWith("/") || ref.endsWith("/")) return false;
+  return !ref.split("/").some((part) => part === "" || part === "." || part === "..");
+}
+
 const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
   z.strictObject({
     source: z.literal("local"),
@@ -43,8 +60,20 @@ const marketplacePluginSourceSchema = z.discriminatedUnion("source", [
   }),
   z.strictObject({
     source: z.literal("github"),
-    repo: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/),
-    ref: z.string().trim().min(1).max(128).optional(),
+    repo: z
+      .string()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+      .refine((value) => {
+        const [owner, repo] = value.split("/");
+        return Boolean(owner && repo && isValidGitHubSegment(owner) && isValidGitHubSegment(repo));
+      }, "Invalid GitHub owner/repo."),
+    ref: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine(isValidGitHubRef, "Invalid GitHub ref.")
+      .optional(),
     path: z.string().trim().min(1).optional(),
   }),
   z.strictObject({
@@ -166,24 +195,26 @@ function githubHeaders(url: URL, token: string | undefined, accept?: string): He
   return headers;
 }
 
-export function isSafeHttpsArchiveUrl(url: URL): boolean {
-  if (url.protocol !== "https:" || url.username || url.password) return false;
-  const host = url.hostname.toLowerCase();
-  if (host === "localhost" || host === "[::1]" || host.endsWith(".localhost")) return false;
-  if (isIP(host) === 4) {
-    const [a, b] = host.split(".").map(Number);
+function isSafePublicIp(address: string): boolean {
+  const stripped = address.replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(stripped) === 4) {
+    const [a, b] = stripped.split(".").map(Number);
     if (
+      a === undefined ||
+      b === undefined ||
       a === 0 ||
       a === 10 ||
+      (a === 100 && b >= 64 && b <= 127) ||
       a === 127 ||
       (a === 169 && b === 254) ||
-      (a === 172 && b !== undefined && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
     ) {
       return false;
     }
+    return true;
   }
-  const stripped = host.replace(/^\[|\]$/g, "");
   if (isIP(stripped) === 6) {
     if (
       stripped === "::1" ||
@@ -191,12 +222,58 @@ export function isSafeHttpsArchiveUrl(url: URL): boolean {
       stripped.startsWith("::ffff:") ||
       stripped.startsWith("fc") ||
       stripped.startsWith("fd") ||
-      /^fe[89ab]/.test(stripped)
+      /^fe[89ab]/.test(stripped) ||
+      stripped.startsWith("ff")
     ) {
       return false;
     }
+    return true;
+  }
+  return false;
+}
+
+export function isSafeHttpsArchiveUrl(url: URL): boolean {
+  if (url.protocol !== "https:" || url.username || url.password) return false;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".ts.net")
+  ) {
+    return false;
+  }
+  const stripped = host.replace(/^\[|\]$/g, "");
+  if (isIP(stripped) !== 0) {
+    return isSafePublicIp(stripped);
   }
   return true;
+}
+
+async function assertSafeDownloadTarget(url: URL, resolveDns: boolean): Promise<void> {
+  if (!isSafeHttpsArchiveUrl(url)) {
+    throw new PluginMarketplaceError(`Refused unsafe archive download URL "${url.href}".`);
+  }
+  if (!resolveDns) return;
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host) !== 0) return;
+  let records: Array<{ address: string }>;
+  try {
+    records = await dnsLookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new PluginMarketplaceError(`Could not resolve archive host "${host}".`);
+  }
+  if (records.length === 0 || records.some((r) => !isSafePublicIp(r.address))) {
+    throw new PluginMarketplaceError(`Refused unsafe archive download URL "${url.href}".`);
+  }
+}
+
+function formatLimitLabel(maxBytes: number): string {
+  const mib = maxBytes / (1024 * 1024);
+  return `${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB`;
 }
 
 async function readBoundedResponseBytes(
@@ -204,14 +281,16 @@ async function readBoundedResponseBytes(
   maxBytes: number,
   label: string,
 ): Promise<Uint8Array> {
+  const limitText = formatLimitLabel(maxBytes);
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+    await response.body?.cancel().catch(() => undefined);
+    throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
   }
   if (!response.body) {
     const buf = new Uint8Array(await response.arrayBuffer());
     if (buf.byteLength > maxBytes) {
-      throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+      throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
     }
     return buf;
   }
@@ -225,7 +304,7 @@ async function readBoundedResponseBytes(
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => undefined);
-        throw new PluginMarketplaceError(`${label} exceeds the 32 MiB download limit.`);
+        throw new PluginMarketplaceError(`${label} exceeds the ${limitText} download limit.`);
       }
       chunks.push(value);
     }
@@ -247,12 +326,11 @@ async function downloadHttpsArchive(
   signal: AbortSignal | undefined,
   label: string,
   githubToken?: string,
+  resolveDns = false,
 ): Promise<Uint8Array> {
   let current = new URL(initialUrl);
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-    if (!isSafeHttpsArchiveUrl(current)) {
-      throw new PluginMarketplaceError(`Refused unsafe archive download URL "${current.href}".`);
-    }
+    await assertSafeDownloadTarget(current, resolveDns);
     const headers =
       githubToken && isGitHubTokenHost(current)
         ? { authorization: `Bearer ${githubToken}`, "user-agent": "overseer-plugin-installer" }
@@ -264,6 +342,7 @@ async function downloadHttpsArchive(
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
+      await response.body?.cancel().catch(() => undefined);
       if (!location || hop === MAX_REDIRECT_HOPS) {
         throw new PluginMarketplaceError(
           `Archive download redirected too many times or lacked Location.`,
@@ -273,6 +352,7 @@ async function downloadHttpsArchive(
       continue;
     }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new PluginMarketplaceError(
         `Failed to download ${label.toLowerCase()} (HTTP ${response.status}).`,
       );
@@ -299,7 +379,9 @@ export function parseGitHubRepoUrl(
     url.protocol !== "https:" ||
     url.hostname !== "github.com" ||
     url.username ||
-    url.password
+    url.password ||
+    url.search ||
+    url.hash
   ) {
     return;
   }
@@ -307,10 +389,12 @@ export function parseGitHubRepoUrl(
     .replace(/\.git$/, "")
     .split("/")
     .filter(Boolean);
-  if (segments.length < 2) return;
+  if (segments.length !== 2 && !(segments.length >= 4 && segments[2] === "tree")) {
+    return;
+  }
   const [owner, repo, maybeTree, ref, ...rest] = segments;
-  if (!owner || !repo) return;
-  if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) return;
+  if (!owner || !repo || !isValidGitHubSegment(owner) || !isValidGitHubSegment(repo)) return;
+  if (maybeTree === "tree" && (!ref || !isValidGitHubRef(ref))) return;
   const subPath = maybeTree === "tree" && ref && rest.length > 0 ? rest.join("/") : undefined;
   return {
     owner,
@@ -504,6 +588,7 @@ export type FullPluginInstallOptions = {
   expectedSha256?: string;
   sourceMetadata?: PluginInstallSource;
   githubToken?: string;
+  treatAsArchive?: boolean;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
 };
@@ -528,7 +613,7 @@ export async function installFullPluginPackage(
   sourcePathOrUrl: string,
   options: FullPluginInstallOptions,
 ): Promise<FullPluginInstallResult> {
-  const githubSource = parseGitHubRepoUrl(sourcePathOrUrl);
+  const githubSource = options.treatAsArchive ? undefined : parseGitHubRepoUrl(sourcePathOrUrl);
   if (githubSource) {
     return installFromGitHubRepo(
       githubSource.owner,
@@ -559,13 +644,15 @@ export async function installFullPluginPackage(
     const remoteUrl = URL.parse(sourcePathOrUrl);
     if (remoteUrl && remoteUrl.protocol === "https:") {
       const fetchFn = options.fetchFn ?? fetch;
-      const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
+      const resolveDns = options.fetchFn === undefined;
+      const token = await resolveGitHubToken(options.githubToken, resolveDns);
       const bytes = await downloadHttpsArchive(
         sourcePathOrUrl,
         fetchFn,
         options.signal,
         "Plugin archive",
         token,
+        resolveDns,
       );
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       files = await extractArchiveToStaging(bytes, staging, options.expectedSha256);
@@ -805,7 +892,11 @@ async function trySelectiveGitHubDownload(
     );
   }
 
-  const downloadRef = parsed.data.sha ?? ref;
+  const candidateSha = parsed.data.sha;
+  const downloadRef = candidateSha && /^[a-f0-9]{40}$/i.test(candidateSha) ? candidateSha : ref;
+  if (!isValidGitHubRef(downloadRef)) {
+    throw new PluginMarketplaceError("Invalid GitHub tree reference.");
+  }
   const subset: Record<string, Uint8Array> = {};
   let totalBytes = 0;
   for (let i = 0; i < selected.length; i += GITHUB_FETCH_CONCURRENCY) {
@@ -863,6 +954,7 @@ async function installSubdirFromRemoteTarball(
     options.signal,
     "Repository archive",
     githubToken,
+    options.fetchFn === undefined,
   );
   const archive = new Bun.Archive(rawTarball);
   const entries = await archive.files();
@@ -907,6 +999,9 @@ async function installFromGitHubRepo(
   pluginName: string,
   options: FullPluginInstallOptions,
 ): Promise<FullPluginInstallResult> {
+  if (!isValidGitHubSegment(owner) || !isValidGitHubSegment(repo) || !isValidGitHubRef(ref)) {
+    throw new PluginMarketplaceError(`Invalid GitHub repository or ref "${owner}/${repo}@${ref}".`);
+  }
   const relSubdir = normalizeRepoSubdir(subdir);
   const fetchFn = options.fetchFn ?? fetch;
   const token = await resolveGitHubToken(options.githubToken, options.fetchFn === undefined);
@@ -968,6 +1063,7 @@ export async function installFromMarketplace(
     return installFullPluginPackage(entry.source.url, {
       ...nextOptions,
       expectedSha256: entry.source.sha256,
+      treatAsArchive: true,
     });
   }
 

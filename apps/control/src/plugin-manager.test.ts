@@ -406,3 +406,130 @@ test("PluginManager startOAuth -> loopback callback -> connected -> disconnect u
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("rejects spoofed PNG icons, clamps oversized fields, and cancels in-flight OAuth token writes on disconnect", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-hardening-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDirectory = join(dir, "plugin-state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory,
+    roots: [pluginsRoot],
+  });
+
+  // Spoofed .png with HTML payload must not produce iconDataUrl.
+  const spoofDir = createSamplePluginDir(dir, "spoof-plug", {
+    logo: "./assets/icon.png",
+    logoBytes: Buffer.from("<html>not a png</html>"),
+  });
+
+  let releaseToken!: () => void;
+  const tokenStarted = new Promise<void>((resolve) => {
+    const gate = new Promise<void>((r) => {
+      releaseToken = r;
+    });
+    void gate;
+    resolve();
+  });
+  let tokenEntered!: () => void;
+  const waitTokenEntered = new Promise<void>((r) => {
+    tokenEntered = r;
+  });
+  const tokenRelease = new Promise<void>((r) => {
+    releaseToken = r;
+  });
+
+  const slowTokenFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+      return Response.json({
+        resource: "https://spoof-plug.example.test/mcp",
+        authorization_servers: ["https://auth.example.test"],
+        scopes_supported: ["read"],
+      });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return Response.json({
+        issuer: "https://auth.example.test",
+        authorization_endpoint: "https://auth.example.test/authorize",
+        token_endpoint: "https://auth.example.test/token",
+        registration_endpoint: "https://auth.example.test/register",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+      });
+    }
+    if (url.pathname === "/register") {
+      const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+      return Response.json(
+        {
+          client_id: "dcr-client-2",
+          redirect_uris: reqBody.redirect_uris ?? ["http://127.0.0.1/oauth/callback"],
+          token_endpoint_auth_method: "none",
+        },
+        { status: 201 },
+      );
+    }
+    if (url.pathname === "/token") {
+      tokenEntered();
+      await tokenRelease;
+      if (init?.signal?.aborted) throw new Error("aborted");
+      return Response.json({
+        access_token: "should_never_be_saved",
+        token_type: "Bearer",
+      });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  const manager = new PluginManager({
+    stateStore: ledger.plugins,
+    grants,
+    pool,
+    stateDirectory,
+    pluginsRoot,
+    fetchFn: slowTokenFetch,
+    oauthTimeoutMs: 10_000,
+  });
+
+  try {
+    await tokenStarted;
+    await manager.install({ source: spoofDir, enable: false }, { allowLocalPaths: true });
+
+    // Seed an oversized cached tool name (>160 chars) and ensure snapshot clamps cleanly.
+    ledger.plugins.saveCachedTools("spoof-plug", "api", "rev-1", [
+      {
+        name: "x".repeat(250),
+        inputSchema: { type: "object" },
+      },
+    ]);
+
+    const snap = pluginsSnapshotSchema.parse(await manager.snapshot());
+    expect(snap.plugins[0]?.iconDataUrl).toBeUndefined();
+    expect(snap.plugins[0]?.mcpServers[0]?.cachedTools?.[0]?.length).toBe(160);
+
+    // Start OAuth, complete callback so /token POST begins, then disconnect mid-exchange.
+    const started = await manager.startOAuth({ plugin: "spoof-plug", server: "api" });
+    const authUrl = new URL(started.authorizationUrl!);
+    const redirectUri = authUrl.searchParams.get("redirect_uri")!;
+    const state = authUrl.searchParams.get("state")!;
+    const cbRes = await fetch(`${redirectUri}?code=code-abc&state=${encodeURIComponent(state)}`);
+    expect(cbRes.status).toBe(200);
+
+    await waitTokenEntered;
+    await manager.disconnectOAuth({ plugin: "spoof-plug", server: "api" });
+    releaseToken();
+    await Bun.sleep(50);
+
+    const afterRace = pluginsSnapshotSchema.parse(await manager.snapshot());
+    expect(afterRace.plugins[0]?.mcpServers[0]?.oauthStatus).toBe("needs_auth");
+  } finally {
+    releaseToken();
+    manager.close();
+    await pool.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

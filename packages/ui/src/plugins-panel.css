@@ -1,6 +1,7 @@
 .plugins-panel {
   color-scheme: light dark;
   color: var(--t3-foreground);
+  white-space: normal;
 }
 
 .plugins-panel__heading {
