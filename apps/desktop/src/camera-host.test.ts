@@ -25,7 +25,12 @@ function frameFor(cameraId = ID, atMs = 250) {
 
 function fixture() {
   const log: string[] = [];
-  const posts: Array<{ endpoint: string; headers: Record<string, string>; body: Uint8Array }> = [];
+  const posts: Array<{
+    endpoint: string;
+    headers: Record<string, string>;
+    body: Uint8Array;
+    timeoutMs?: number;
+  }> = [];
   const stopped: Array<[string, CameraHostStopReason]> = [];
   const state = {
     connection: { ...CONNECTION } as CameraConnection | undefined,
@@ -37,7 +42,12 @@ function fixture() {
   const ports: CameraHostPorts = {
     connection: () => state.connection,
     post: (request) => {
-      posts.push({ endpoint: request.endpoint, headers: request.headers, body: request.body });
+      posts.push({
+        endpoint: request.endpoint,
+        headers: request.headers,
+        body: request.body,
+        timeoutMs: request.timeoutMs,
+      });
       log.push("post");
       if (!state.holdPosts) return Promise.resolve(state.reply);
       return new Promise((resolve, reject) => {
@@ -233,5 +243,24 @@ describe("camera host", () => {
     await failing.end(ID);
     expect(failing.active()).toBe(false);
     expect(host.active()).toBe(false);
+  });
+
+  test("affect posts use an 8 s timeout and abort cleanly when the session stops", async () => {
+    const { host, posts, log, state } = fixture();
+    state.holdPosts = true;
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+
+    const pending = host.affect({
+      cameraId: ID,
+      snapshot: { atMs: 1_000, trigger: "sustained_delta" },
+    });
+    await Promise.resolve();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera/affect");
+    expect(posts[0]!.timeoutMs).toBe(8_000);
+
+    await host.stop("user");
+    expect(await pending).toEqual({ accepted: false });
+    expect(log).toContain("post aborted");
   });
 });

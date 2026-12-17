@@ -58,6 +58,7 @@ describe("camera main process", () => {
       "camera-begin",
       "camera-frame",
       "camera-affect",
+      "camera-affect-models",
       "camera-owner-profile-get",
       "camera-owner-profile-save",
       "camera-owner-profile-clear",

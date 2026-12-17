@@ -32,7 +32,7 @@ import {
   readMacSelectedText,
 } from "./mac-snapshot.ts";
 import os from "node:os";
-import { mkdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import WebSocketClient from "ws";
@@ -142,6 +142,21 @@ type ControlHttpInit = Omit<RequestInit, "body"> & {
 
 /** A camera request that has not been answered by now is a lost frame, well inside the 5 s limit. */
 const CAMERA_REQUEST_TIMEOUT_MS = 3_000;
+
+async function readFirstModelBytes(
+  candidates: ReadonlyArray<string | undefined>,
+): Promise<Uint8Array | undefined> {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const bytes = await readFile(candidate);
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } catch {
+      // Try next local model path.
+    }
+  }
+  return undefined;
+}
 
 const packagedMac = process.platform === "darwin" && app.isPackaged;
 const primaryInstance = !packagedMac || app.requestSingleInstanceLock();
@@ -921,12 +936,15 @@ function createWindow() {
           }
         : undefined;
     },
-    post: async ({ endpoint, headers, body, signal }) => {
+    post: async ({ endpoint, headers, body, signal, timeoutMs }) => {
       const sent = await controlHttpRequest(endpoint, {
         method: "POST",
         headers,
         body,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(CAMERA_REQUEST_TIMEOUT_MS)]),
+        signal: AbortSignal.any([
+          signal,
+          AbortSignal.timeout(timeoutMs ?? CAMERA_REQUEST_TIMEOUT_MS),
+        ]),
       });
       return sent.available ? { ok: true } : { ok: false, status: sent.status };
     },
@@ -985,6 +1003,30 @@ function createWindow() {
   window.webContents.ipc.handle("camera-affect", (event, input) =>
     fromDesktopPage(event) ? cameraHost.affect(input) : { accepted: false },
   );
+  window.webContents.ipc.handle("camera-affect-models", async (event) => {
+    if (!fromDesktopPage(event)) return {};
+    const userDataModels = path.join(app.getPath("userData"), "models");
+    const homeModels = path.join(os.homedir(), ".overseer", "models");
+    const evalModels = path.join(os.homedir(), ".local", "share", "overseer-affect-eval", "models");
+    const [landmarkerBytes, embedderBytes] = await Promise.all([
+      readFirstModelBytes([
+        process.env.OVERSEER_AFFECT_FACE_LANDMARKER_PATH,
+        path.join(userDataModels, "face_landmarker.task"),
+        path.join(homeModels, "face_landmarker.task"),
+        path.join(evalModels, "face_landmarker.task"),
+      ]),
+      readFirstModelBytes([
+        process.env.OVERSEER_AFFECT_FACE_EMBEDDER_PATH,
+        path.join(userDataModels, "face_recognition_sface_2021dec.onnx"),
+        path.join(homeModels, "face_recognition_sface_2021dec.onnx"),
+        path.join(evalModels, "face_recognition_sface_2021dec.onnx"),
+      ]),
+    ]);
+    return {
+      ...(landmarkerBytes ? { landmarkerBytes } : {}),
+      ...(embedderBytes ? { embedderBytes } : {}),
+    };
+  });
   window.webContents.ipc.handle("camera-owner-profile-get", async (event) => {
     if (!fromDesktopPage(event)) return null;
     try {

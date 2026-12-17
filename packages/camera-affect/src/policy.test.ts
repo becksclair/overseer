@@ -467,4 +467,25 @@ describe("affect policy controller", () => {
       latencyMs: 8_000,
     });
   });
+
+  test("preserves judge safety-lock suppressedReason when allowing a downgraded soft_inquire", async () => {
+    const events: AffectDiagnosticEvent[] = [];
+    const judge = stubJudge(() => ({
+      perceivedState: "distressed",
+      socialAction: "direct_inquire",
+      effectiveAction: "soft_inquire",
+      suppressedReason: "stage2_unverified",
+      stateConfidence: 0.82,
+      actionConfidence: 0.75,
+    }));
+    const controller = createAffectPolicyController({
+      judge,
+      onDiagnostic: (event) => events.push(event),
+    });
+
+    const result = await controller.evaluate({ snapshot: snapshotAt(5_000) });
+    expect(result.ok && result.decision.effectiveAction).toBe("soft_inquire");
+    expect(result.ok && result.decision.suppressedReason).toBe("stage2_unverified");
+    expect(events[0]?.suppressedReason).toBe("stage2_unverified");
+  });
 });

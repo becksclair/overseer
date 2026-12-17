@@ -39,6 +39,7 @@ export interface CameraHostPorts {
     headers: Record<string, string>;
     body: Uint8Array<ArrayBuffer>;
     signal: AbortSignal;
+    timeoutMs?: number;
   }): Promise<{ ok: boolean; status?: number }>;
   remove(request: { endpoint: string; headers: Record<string, string> }): Promise<void>;
   /** Whether the voice bubble can show that the camera is on. Without it there is no camera. */
@@ -67,7 +68,10 @@ interface Session {
   cameraId: string;
   connection: CameraConnection;
   sending?: { abort: AbortController; done: Promise<void> };
+  affectSending?: { abort: AbortController; done: Promise<void> };
 }
+
+const AFFECT_REQUEST_TIMEOUT_MS = 8_000;
 
 const sessionEndpoint = (session: Session) =>
   `/v1/sessions/${encodeURIComponent(session.connection.sessionId)}/camera`;
@@ -97,9 +101,10 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
       session = undefined;
       ports.onActive(false);
     }
-    // A frame already on its way must not reach the daemon after the DELETE.
+    // A frame or affect request already on its way must not reach the daemon after the DELETE.
     closing.sending?.abort.abort();
-    await closing.sending?.done;
+    closing.affectSending?.abort.abort();
+    await Promise.all([closing.sending?.done, closing.affectSending?.done]);
     await ports
       .remove({
         endpoint: sessionEndpoint(closing),
@@ -207,20 +212,30 @@ export function createCameraHost(ports: CameraHostPorts): CameraHost {
         return { accepted: false };
       }
       if (body.byteLength > 64 * 1024) return { accepted: false };
+      if (current.affectSending) return { accepted: false };
       const abort = new AbortController();
+      const request = ports.post({
+        endpoint: affectEndpoint(current),
+        headers: {
+          ...cameraRequestHeaders(identityOf(current)),
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: abort.signal,
+        timeoutMs: AFFECT_REQUEST_TIMEOUT_MS,
+      });
+      const done = request.then(
+        () => {},
+        () => {},
+      );
+      current.affectSending = { abort, done };
       try {
-        const outcome = await ports.post({
-          endpoint: affectEndpoint(current),
-          headers: {
-            ...cameraRequestHeaders(identityOf(current)),
-            "Content-Type": "application/json",
-          },
-          body,
-          signal: abort.signal,
-        });
-        return { accepted: outcome.ok };
+        const outcome = await request;
+        return { accepted: session === current && outcome.ok };
       } catch {
         return { accepted: false };
+      } finally {
+        if (current.affectSending?.abort === abort) current.affectSending = undefined;
       }
     },
 

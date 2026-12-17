@@ -992,6 +992,7 @@ const camera = bindCamera({
   stop: element<HTMLButtonElement>("#camera-stop"),
   notice: element<HTMLElement>("#camera-notice"),
   live: element<HTMLElement>("#camera-live"),
+  getAudioStream: () => microphone,
 });
 
 /** Tells the camera what the call is now, so it can turn itself off when the call no longer allows it. */

@@ -640,8 +640,10 @@ type ActiveCall = {
   lastContextRatio?: number;
   /** Whether the opt-in camera affect standing instruction has been appended on this call. */
   cameraAffectStandingSent?: boolean;
-  /** Affect tone-guidance or verified distress check-in waiting for her to finish speaking. */
+  /** Affect cues waiting for her to finish speaking (all sent with `scene: true` privacy). */
+  pendingAffectStanding?: string;
   pendingAffectAttune?: string;
+  pendingAffectSoftInquire?: string;
   pendingAffectDirectInquire?: string;
 };
 
@@ -1664,6 +1666,7 @@ export class OpenAiLiveGateway {
     this.flushBackground(call);
     // The camera note may be gone too. The next frame says it again.
     if (call.camera === "on") call.camera = undefined;
+    call.cameraAffectStandingSent = undefined;
     this.opts.onContextCompacted?.({
       voiceSessionId: call.voiceSessionId,
       providerSessionId: call.providerSessionId,
@@ -2263,9 +2266,19 @@ export class OpenAiLiveGateway {
         call.register.pending = undefined;
     }
     if (role === "assistant" && route && call.camera === "on" && !call.standby) {
+      if (call.pendingAffectStanding && !call.cameraAffectStandingSent) {
+        if (this.append(call, "instructions", undefined, call.pendingAffectStanding)) {
+          call.cameraAffectStandingSent = true;
+          call.pendingAffectStanding = undefined;
+        }
+      }
       if (call.pendingAffectAttune) {
         if (this.append(call, "instructions", undefined, call.pendingAffectAttune, true))
           call.pendingAffectAttune = undefined;
+      }
+      if (call.pendingAffectSoftInquire) {
+        if (this.append(call, "thinking", undefined, call.pendingAffectSoftInquire, true))
+          call.pendingAffectSoftInquire = undefined;
       }
       if (call.pendingAffectDirectInquire) {
         if (this.append(call, "commentary", undefined, call.pendingAffectDirectInquire, true))
@@ -4168,9 +4181,15 @@ export class OpenAiLiveGateway {
       if (call.cameraAffectStandingSent) return true;
       const instruction = trimmed(note.instruction);
       if (!instruction) return false;
-      if (call.open.assistant) return false;
+      if (call.open.assistant) {
+        call.pendingAffectStanding = instruction;
+        return true;
+      }
       const sent = this.append(call, "instructions", undefined, instruction);
-      if (sent) call.cameraAffectStandingSent = true;
+      if (sent) {
+        call.cameraAffectStandingSent = true;
+        call.pendingAffectStanding = undefined;
+      }
       return sent;
     }
     if (call.camera !== "on" || call.standby) return false;
@@ -4190,8 +4209,16 @@ export class OpenAiLiveGateway {
       return false;
     }
     if (note.kind === "soft_inquire") {
-      if (call.open.assistant) return false;
-      return this.append(call, "thinking", undefined, clip(text, 700, ""), true);
+      const clipped = clip(text, 700, "");
+      if (call.open.assistant) {
+        call.pendingAffectSoftInquire = clipped;
+        return true;
+      }
+      if (this.append(call, "thinking", undefined, clipped, true)) {
+        call.pendingAffectSoftInquire = undefined;
+        return true;
+      }
+      return false;
     }
     // direct_inquire — verified acute distress only; if she is mid-sentence, wait for her turn to finish.
     const clipped = clip(text, 700, "");
@@ -4223,7 +4250,9 @@ export class OpenAiLiveGateway {
   }
 
   private endCamera(call: ActiveCall): boolean {
+    call.pendingAffectStanding = undefined;
     call.pendingAffectAttune = undefined;
+    call.pendingAffectSoftInquire = undefined;
     call.pendingAffectDirectInquire = undefined;
     if (!call.camera) return true;
     const told = this.append(call, "thinking", undefined, CAMERA_OFF_NOTE);

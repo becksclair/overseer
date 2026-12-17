@@ -84,4 +84,88 @@ describe("createCameraAffectRuntime", () => {
     expect(stopped).toBe(true);
     expect(runtime.active()).toBe(false);
   });
+
+  test("non-synthetic startup passes resolved model assets, supports enrolled owner gate, and closes extractor + embedder on stop", async () => {
+    const landmarkerBytes = new Uint8Array([1, 2, 3]);
+    const embedderBytes = new Uint8Array([4, 5, 6]);
+    let seenLandmarkerBytes: Uint8Array | undefined;
+    let seenEmbedderBytes: Uint8Array | undefined;
+    let backendClosed = false;
+    let embedderClosed = false;
+
+    const runtime = createCameraAffectRuntime({
+      checkAvailable: async () => true,
+      loadModels: async () => ({ landmarkerBytes, embedderBytes }),
+      loadOwnerProfile: async () => ({
+        version: 1,
+        model: "sface",
+        dims: 4,
+        vector: [0.5, 0.5, 0.5, 0.5],
+        enrolledAt: "2026-12-17T00:00:00Z",
+      }),
+      createBackend: async (models) => {
+        seenLandmarkerBytes = models.landmarkerBytes;
+        return {
+          detectForVideo: () => ({ faceLandmarks: [] }),
+          close: () => {
+            backendClosed = true;
+          },
+        };
+      },
+      createEmbedder: (models) => {
+        seenEmbedderBytes = models.embedderBytes;
+        return {
+          model: "sface",
+          embed: () => [0.5, 0.5, 0.5, 0.5],
+          close: () => {
+            embedderClosed = true;
+          },
+        };
+      },
+      sendTrigger: async () => ({ accepted: true }),
+    });
+
+    // In Bun without DOM canvas, pipeline.start() throws and triggers cleanup via stop().
+    runtime.start({
+      cameraId: "11111111-1111-1111-1111-111111111111",
+      video: {} as HTMLVideoElement,
+      synthetic: false,
+    });
+    await Bun.sleep(20);
+    expect(seenLandmarkerBytes).toBe(landmarkerBytes);
+    expect(seenEmbedderBytes).toBe(embedderBytes);
+    expect(backendClosed).toBe(true);
+    expect(embedderClosed).toBe(true);
+  });
+
+  test("fails closed when an owner profile is enrolled but no local embedder model is available", async () => {
+    let backendClosed = false;
+    const runtime = createCameraAffectRuntime({
+      checkAvailable: async () => true,
+      loadModels: async () => ({ landmarkerBytes: new Uint8Array([1, 2, 3]) }),
+      loadOwnerProfile: async () => ({
+        version: 1,
+        model: "sface",
+        dims: 4,
+        vector: [0.5, 0.5, 0.5, 0.5],
+        enrolledAt: "2026-12-17T00:00:00Z",
+      }),
+      createBackend: async () => ({
+        detectForVideo: () => ({ faceLandmarks: [] }),
+        close: () => {
+          backendClosed = true;
+        },
+      }),
+      sendTrigger: async () => ({ accepted: true }),
+    });
+
+    runtime.start({
+      cameraId: "11111111-1111-1111-1111-111111111111",
+      video: {} as HTMLVideoElement,
+      synthetic: false,
+    });
+    await Bun.sleep(20);
+    expect(backendClosed).toBe(true);
+    expect(runtime.active()).toBe(false);
+  });
 });

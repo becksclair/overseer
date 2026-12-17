@@ -76,6 +76,10 @@ interface Window {
         cameraId: string;
         snapshot: import("@overseer/camera-affect").AffectTriggerSnapshot;
       }): Promise<{ accepted: boolean }>;
+      affectModels(): Promise<{
+        landmarkerBytes?: Uint8Array;
+        embedderBytes?: Uint8Array;
+      }>;
       ownerProfile(): Promise<import("@overseer/camera-affect").OwnerEmbedding | null>;
       saveOwnerProfile(
         embedding: import("@overseer/camera-affect").OwnerEmbedding,

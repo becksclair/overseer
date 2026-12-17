@@ -27,6 +27,8 @@ export interface CameraElements {
   stop: HTMLButtonElement;
   notice: HTMLElement;
   live: HTMLElement;
+  /** Optional live call microphone stream for Layer 2 local acoustic disambiguation. */
+  getAudioStream?: () => MediaStream | undefined;
 }
 
 /** What a script supplies in a scripted run, in place of the device. */
@@ -70,7 +72,7 @@ async function openStream(synthetic: boolean | undefined): Promise<MediaStream> 
 }
 
 export function bindCamera(elements: CameraElements): CameraController {
-  const { button, panel, preview, title, stop, notice, live } = elements;
+  const { button, panel, preview, title, stop, notice, live, getAudioStream } = elements;
   const affect = createBrowserCameraAffectRuntime();
   let stream: MediaStream | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +98,7 @@ export function bindCamera(elements: CameraElements): CameraController {
             affect.start({
               cameraId,
               video: preview,
+              audioStream: getAudioStream?.() ?? null,
               synthetic: access.synthetic === true,
             });
           }

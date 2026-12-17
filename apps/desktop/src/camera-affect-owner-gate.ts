@@ -904,12 +904,13 @@ export interface OnnxSessionLike {
 export interface OnnxRuntimeLike {
   Tensor: new (type: "float32", data: Float32Array, dims: readonly number[]) => unknown;
   InferenceSession: {
-    create(model: string, options?: Record<string, unknown>): Promise<OnnxSessionLike>;
+    create(model: string | Uint8Array, options?: Record<string, unknown>): Promise<OnnxSessionLike>;
   };
 }
 
 export interface OnnxFaceEmbedderOptions {
   modelUrl?: string;
+  modelBytes?: Uint8Array;
   modelName?: string;
   inputName?: string;
   outputName?: string;
@@ -982,14 +983,15 @@ export function loadOnnxFaceEmbedder(options: OnnxFaceEmbedderOptions = {}): Onn
     const loadedRuntime = await loadRuntime();
     if (session) return { runtime: loadedRuntime, session };
     if (sessionPromise) return { runtime: loadedRuntime, session: await sessionPromise };
-    if (!options.modelUrl) throw new Error("loadOnnxFaceEmbedder requires modelUrl");
+    const modelSource = options.modelBytes ?? options.modelUrl;
+    if (!modelSource) throw new Error("loadOnnxFaceEmbedder requires modelUrl or modelBytes");
     const sessionOptions: Record<string, unknown> = {
       ...(options.executionProviders
         ? { executionProviders: [...options.executionProviders] }
         : { executionProviders: ["wasm"] }),
       ...options.sessionOptions,
     };
-    sessionPromise = loadedRuntime.InferenceSession.create(options.modelUrl, sessionOptions);
+    sessionPromise = loadedRuntime.InferenceSession.create(modelSource, sessionOptions);
     session = await sessionPromise;
     return { runtime: loadedRuntime, session };
   };

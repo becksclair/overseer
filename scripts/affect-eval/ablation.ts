@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  AFFECT_DEFAULTS,
   createAffectPolicyController,
   createDecisionsAffectJudge,
   createFakeAffectJudge,
@@ -453,7 +454,11 @@ export function createDefaultAffectJudgeFactory(options: {
       highConfidence: numberSetting(settings, "highConfidence", 0.68),
       moderateConfidence: numberSetting(settings, "moderateConfidence", 0.55),
       attuneCooldownMs: numberSetting(settings, "attuneCooldownMs", 25_000),
-      softInquireCooldownMs: numberSetting(settings, "softInquireCooldownMs", 60_000),
+      softInquireCooldownMs: numberSetting(
+        settings,
+        "softInquireCooldownMs",
+        AFFECT_DEFAULTS.softInquireCooldownMs,
+      ),
       directInquireCooldownMs: numberSetting(settings, "directInquireCooldownMs", 10 * 60_000),
     });
     return {

@@ -21,11 +21,12 @@ class FakeSocket {
   }
 }
 
-async function setupAffectCall() {
+async function setupAffectCall(timing?: { assistantTurnGapMs?: number }) {
   const logged: Array<Record<string, unknown>> = [];
   const sockets: FakeSocket[] = [];
   const gateway = new OpenAiLiveGateway({
     apiKey: "test-key",
+    ...(timing ? { timing } : {}),
     onFunctionCall: () => {},
     onDiagnostic: (event) => logged.push(event),
     fetch: async () =>
@@ -132,6 +133,56 @@ describe("OpenAiLiveGateway.noteCameraAffect", () => {
         text: "visibly crying",
       }),
     ).toBe(false);
+
+    gateway.closeAll();
+  });
+
+  test("queues standing instruction and soft_inquire while assistant is speaking and flushes in order on endTurn", async () => {
+    const { gateway, socket } = await setupAffectCall({ assistantTurnGapMs: 25 });
+    expect(gateway.noteCamera("sess-affect", { kind: "on" })).toBe(true);
+
+    // Simulate Kate speaking (open assistant turn).
+    socket.emit({ type: "session.output_transcript.delta", delta: "Sure, let me check." });
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "enabled",
+        instruction: "Standing affect rule.",
+      }),
+    ).toBe(true);
+    expect(
+      gateway.noteCameraAffect("sess-affect", {
+        kind: "soft_inquire",
+        text: "<<<affect\nquiet slump\naffect>>>",
+      }),
+    ).toBe(true);
+
+    // Neither sent yet while she is still speaking.
+    expect(
+      socket.sent.some(
+        (m) =>
+          m.type === "session.instructions.append" &&
+          String(m.content).includes("Standing affect rule"),
+      ),
+    ).toBe(false);
+    expect(
+      socket.sent.some(
+        (m) => m.type === "session.thinking.append" && String(m.content).includes("quiet slump"),
+      ),
+    ).toBe(false);
+
+    // Assistant turn finishes after assistantTurnGapMs -> standing flushes before soft_inquire.
+    await Bun.sleep(60);
+
+    const standingIdx = socket.sent.findIndex(
+      (m) =>
+        m.type === "session.instructions.append" &&
+        String(m.content).includes("Standing affect rule"),
+    );
+    const softIdx = socket.sent.findIndex(
+      (m) => m.type === "session.thinking.append" && String(m.content).includes("quiet slump"),
+    );
+    expect(standingIdx).toBeGreaterThan(-1);
+    expect(softIdx).toBeGreaterThan(standingIdx);
 
     gateway.closeAll();
   });

@@ -123,7 +123,7 @@ export function createAffectPolicyController(
             ...original,
             effectiveAction: "soft_inquire",
             directInquireVerified: false,
-            suppressedReason: undefined,
+            ...(original.suppressedReason ? { suppressedReason: original.suppressedReason } : {}),
           };
         }
       } else {
