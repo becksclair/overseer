@@ -39,7 +39,8 @@ export type EarlyReads = {
 
 /**
  * Starts the reads now. They are worth nothing once she has spoken again, another window has come
- * to the front or `aheadMs` has passed, and are then erased instead of handed over.
+ * to the front or `aheadMs` has passed, and are then erased instead of handed over. A slow read
+ * that is already being waited for is still the newest there is.
  */
 export function readAhead(
   native: SkyDesktop,
@@ -48,11 +49,10 @@ export function readAhead(
 ): EarlyReads {
   const { signal, current: isCurrent, speechEpoch, preview } = live;
   const since = { at: Date.now(), epoch: speechEpoch(), front: preview() };
-  function fresh() {
+  function unchanged() {
     const front = preview();
     return (
       isCurrent() &&
-      Date.now() - since.at < aheadMs &&
       speechEpoch() === since.epoch &&
       front?.pid === since.front?.pid &&
       front?.windowId === since.front?.windowId &&
@@ -72,11 +72,11 @@ export function readAhead(
   }
   return {
     async take(name, args) {
-      if (!fresh()) drop();
+      if (!unchanged() || Date.now() - since.at >= aheadMs) drop();
       const early = started.get(key(name, args));
       started.delete(key(name, args));
       const result = await early?.catch(() => undefined);
-      if (!result || (result.kind !== "cancelled" && fresh())) return result;
+      if (!result || (result.kind !== "cancelled" && unchanged())) return result;
       erase(result);
       return undefined;
     },

@@ -532,6 +532,25 @@ test("a refused opening look uses none of the Brain's own attempts", async () =>
   expect(reached).toBe(4);
 });
 
+test.each<[string, boolean, string[]]>([
+  ["nothing else is known", false, ["I couldn't reach the Mac desktop service."]],
+  ["the Mac has answered since", true, []],
+])(
+  "a Brain that gives up after a refused opening look says why when %s",
+  async (_, later, said) => {
+    const answers: SkyDesktopResult[] = [
+      { kind: "refused", code: "ServiceUnavailable", reason: "" },
+      { kind: "windows", windows: [], omitted: 0 },
+    ];
+    const { binding, batch, state } = proposalFixture(async () => answers.shift()!, false, true);
+    binding.desktop!.openWith!();
+    await Promise.all(batch([["desktop_list_windows", {}]]));
+    if (later) await Promise.all(batch([["desktop_list_windows", {}]]));
+    expect(binding.desktop!.canReport!("effect")).toBe(false);
+    expect(state.stopped).toEqual(said);
+  },
+);
+
 const inspectStep = async (token: unknown) =>
   consumeComputerObservation(
     token,

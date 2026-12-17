@@ -745,6 +745,8 @@ export function bindDesktop(
   /** The host chose the current reads itself. A refusal says nothing about the request, so the
    * Brain sees it without it counting against the answer. */
   let opening: "next" | "now" | undefined;
+  /** Why they were refused, for a Brain that gives up on them. Empty once the Mac has answered. */
+  let openingRefusal: string | undefined;
   let count = 0;
   let retry: string | undefined;
   let status: string | undefined;
@@ -962,6 +964,8 @@ export function bindDesktop(
         throw new Error("Desktop work is no longer current");
       if (!reading && view?.window?.app) options.workingIn?.({ app: view.window.app });
       const guess = !!opening && result.kind === "refused";
+      if (guess) openingRefusal ??= refusalNotice(result.code);
+      else if (result.kind !== "refused") openingRefusal = "";
       // A refused step can itself carry a fresh image. A list made alongside
       // an action is independent of its proof, and cannot prove the action by itself.
       if (
@@ -1139,7 +1143,8 @@ export function bindDesktop(
         const scope = reportScope(claim);
         if (!scope) {
           desktopTelemetry({ kind: "failure", id, status: "blocked", operation: "report" });
-          const refusal = proposal?.refusal ?? fileRefusal() ?? evidence.refusal();
+          const refusal =
+            proposal?.refusal ?? fileRefusal() ?? evidence.refusal() ?? openingRefusal;
           if (refusal && current())
             options.stopped?.(verifiedFile ? "I verified a file change. " + refusal : refusal);
         }
@@ -1371,7 +1376,7 @@ export function bindDesktop(
         ? native.fileContext?.(handle, run.speechEpoch())
         : undefined;
     let cause: SkyCause | undefined;
-    const early = opening && (await options.early?.take(name, args));
+    const early = opening && options.early && (await options.early.take(name, args));
     const result =
       early ||
       (await native.invoke(name, args, {
