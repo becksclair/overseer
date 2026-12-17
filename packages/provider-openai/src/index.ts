@@ -2209,7 +2209,8 @@ export class OpenAiLiveGateway {
     if (!text) return;
     const context = this.contextOf(call, turn);
     // Screen answers never enter the dialogue, but their questions can be answered too.
-    if (role === "assistant") call.asked = lastQuestion(text);
+    if (role === "assistant" && !turn.analysis && !turn.analysisForgotten)
+      call.asked = lastQuestion(text);
     const armedCapture =
       role === "user"
         ? (turn.armedCapture ??
@@ -4438,7 +4439,10 @@ export class OpenAiLiveGateway {
     content: string,
     opts: { scene?: boolean; markAffectStanding?: boolean } = {},
   ): boolean {
-    if (this.append(call, "instructions", undefined, content, opts.scene ?? false)) {
+    if (
+      !call.pendingAnalysisInstructions?.length &&
+      this.append(call, "instructions", undefined, content, opts.scene ?? false)
+    ) {
       if (opts.markAffectStanding) {
         call.cameraAffectStandingSent = true;
         call.pendingAffectStanding = undefined;
@@ -4454,6 +4458,10 @@ export class OpenAiLiveGateway {
     if (!pending || pending.length === 0) return;
     while (pending.length > 0) {
       const next = pending[0]!;
+      if (next.markAffectStanding && call.camera !== "on") {
+        pending.shift();
+        continue;
+      }
       if (!this.append(call, "instructions", undefined, next.content, next.scene ?? false)) break;
       if (next.markAffectStanding) {
         call.cameraAffectStandingSent = true;
@@ -4649,6 +4657,13 @@ export class OpenAiLiveGateway {
     call.pendingAffectAttune = undefined;
     call.pendingAffectSoftInquire = undefined;
     call.pendingAffectDirectInquire = undefined;
+    if (call.pendingAnalysisInstructions?.length) {
+      call.pendingAnalysisInstructions = call.pendingAnalysisInstructions.filter(
+        (entry) => !entry.markAffectStanding,
+      );
+      if (call.pendingAnalysisInstructions.length === 0)
+        call.pendingAnalysisInstructions = undefined;
+    }
     if (!call.camera) return true;
     const told = this.append(call, "thinking", undefined, CAMERA_OFF_NOTE);
     call.camera = told ? undefined : "ending";

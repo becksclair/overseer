@@ -444,6 +444,7 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
 
   test("queues Analysis Mode exit instructions across transient sideband disconnect and flushes on reconnect", async () => {
     const ctx = await setupAnalysisCall({ affectStanding: "Affect standing: subtle." });
+    ctx.gateway.noteCamera("sess-analysis", { kind: "on" });
     expect(ctx.gateway.setAnalysisMode("sess-analysis", true, { source: "ui" })).toBe(true);
 
     // Simulate transient sideband drop before exiting Analysis Mode.

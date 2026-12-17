@@ -474,6 +474,7 @@ export class VoiceOrb {
       this.listen = target.listen;
       this.think = target.think;
       this.speak = target.speak;
+      this.analysis = analysisMode ? 1 : 0;
       this.hasState = true;
     }
     if (this.state.reduceMotion || next.previewTimeMs !== undefined || next.phase === "inactive") {
@@ -756,7 +757,10 @@ export class VoiceOrb {
 
   private updateState(delta: number) {
     const target = resolveVoiceOrbState(this.state.phase, this.state.activity);
-    const instant = this.state.reduceMotion || this.state.previewTimeMs !== undefined;
+    const instant =
+      this.state.reduceMotion ||
+      this.state.previewTimeMs !== undefined ||
+      this.state.phase === "inactive";
     const blend = instant ? 1 : 1 - Math.exp(-delta / 0.28);
     this.listen += (target.listen - this.listen) * blend;
     this.think += (target.think - this.think) * blend;

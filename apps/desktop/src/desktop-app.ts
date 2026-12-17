@@ -290,15 +290,23 @@ const analysisMode = createAnalysisModeController(
   {
     async onEnter() {
       if (!identity) throw new Error("No active voice session.");
+      const { sessionId, connectionEpoch } = identity;
       const result = await window.overseer.setAnalysisMode({
-        sessionId: identity.sessionId,
-        connectionEpoch: identity.connectionEpoch,
+        sessionId,
+        connectionEpoch,
         active: true,
       });
       if (!result.available) {
         showError(new Error(result.reason));
         throw new Error(result.reason);
       }
+      if (
+        !running ||
+        !identity ||
+        identity.sessionId !== sessionId ||
+        identity.connectionEpoch !== connectionEpoch
+      )
+        return;
       syncDesktopOrb(true);
       void bubbleClient.setAnalysisMode(true).catch(reportBubblePresentationError);
     },

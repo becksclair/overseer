@@ -150,9 +150,32 @@ export class AnalysisModeCoordinator {
         }
 
         if (hadPrior) {
-          await operator
-            .dispatch({ kind: "abort", commandId: `analysis-abort-${epoch}-${++this.#commandSeq}` })
-            .catch(() => undefined);
+          const drainAbort = new AbortController();
+          const onParentAbort = () => drainAbort.abort();
+          abort.signal.addEventListener("abort", onParentAbort, { once: true });
+          try {
+            const abortStream = await operator.events(drainAbort.signal);
+            const abortDispatch = await operator
+              .dispatch({
+                kind: "abort",
+                commandId: `analysis-abort-${epoch}-${++this.#commandSeq}`,
+              })
+              .catch(() => undefined);
+            if (abortDispatch?.kind === "accepted") {
+              for await (const event of abortStream) {
+                if (
+                  event.kind === "completed" ||
+                  event.kind === "failed" ||
+                  event.kind === "cancelled"
+                ) {
+                  break;
+                }
+              }
+            }
+          } finally {
+            abort.signal.removeEventListener("abort", onParentAbort);
+            drainAbort.abort();
+          }
           if (
             this.#closed ||
             this.#sessions.get(sessionId)?.epoch !== epoch ||

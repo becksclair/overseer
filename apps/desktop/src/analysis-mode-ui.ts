@@ -163,6 +163,11 @@ export function createAnalysisModeController(
 
   const exitWith = async (forget: boolean) => {
     if (state.busy || !state.callRunning || !state.active) return;
+    const restoreFocus =
+      typeof document !== "undefined" &&
+      document.activeElement !== null &&
+      typeof pill.contains === "function" &&
+      pill.contains(document.activeElement);
     state.busy = true;
     render();
     try {
@@ -171,6 +176,9 @@ export function createAnalysisModeController(
     } finally {
       state.busy = false;
       render();
+      if (restoreFocus && !state.active && !toggleButton.hidden && !toggleButton.disabled) {
+        toggleButton.focus?.();
+      }
     }
   };
 

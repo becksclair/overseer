@@ -1124,4 +1124,29 @@ describe("VoiceOrb", () => {
     expect(mainCanvas!.context2d.calls).toContain("arc");
     expect(mainCanvas!.context2d.calls).toContain("fill");
   });
+
+  test("transitioning from active Analysis Mode to phase inactive snaps cleanly out of slate-cyan without freezing", () => {
+    const webgl = new FakeWebGl();
+    const harness = installDomHarness({ webgl });
+    const orb = new VoiceOrb();
+    orb.setState({ phase: "active", activity: "listening", analysisMode: true });
+    let now = harness.now;
+    for (let i = 0; i < 90; i++) {
+      now += 32;
+      harness.flush(now);
+    }
+
+    // Transition to inactive with analysisMode: false (e.g. call ended) -> snaps immediately to full live palette + corona.
+    webgl.calls.length = 0;
+    orb.setState({ phase: "inactive", activity: "idle", analysisMode: false });
+    expect(webgl.calls.filter(({ name }) => name === "drawArrays")).toHaveLength(3);
+    expect(uniform1fValue(webgl, "u_coronaOpacity")).toBeCloseTo(1, 3);
+    const mainColor = webgl.calls
+      .find(
+        ({ name, values }) =>
+          name === "uniform3f" && (values[0] as { name?: string })?.name === "u_mainColor",
+      )!
+      .values.slice(1) as number[];
+    expect(mainColor[0]!).toBeCloseTo(1, 2);
+  });
 });

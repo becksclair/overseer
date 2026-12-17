@@ -211,4 +211,107 @@ describe("AnalysisModeCoordinator", () => {
     // FlightRecorder skips ephemeral Analysis Brain events so queries don't loop back into telemetry.
     expect(recorder.query("sess-privacy").events).toHaveLength(0);
   });
+
+  test("superseding an in-flight ask() drains the prior run's async cancelled event before dispatching Q2", async () => {
+    const subscribers = new Set<(event: { kind: string; text?: string }) => void>();
+    const emit = (event: { kind: string; text?: string }) => {
+      for (const listener of subscribers) listener(event);
+    };
+    let activePrompt: string | undefined;
+    let resolveQ1Started!: () => void;
+    const q1Started = new Promise<void>((r) => {
+      resolveQ1Started = r;
+    });
+
+    const fakeOperator = {
+      events(signal?: AbortSignal) {
+        const queue: Array<{ kind: string; text?: string }> = [];
+        let wake: (() => void) | undefined;
+        const listener = (event: { kind: string; text?: string }) => {
+          queue.push(event);
+          wake?.();
+          wake = undefined;
+        };
+        subscribers.add(listener);
+        let closed = false;
+        const close = () => {
+          closed = true;
+          subscribers.delete(listener);
+          wake?.();
+          wake = undefined;
+        };
+        signal?.addEventListener("abort", close, { once: true });
+        return Promise.resolve({
+          async *[Symbol.asyncIterator]() {
+            try {
+              for (;;) {
+                while (queue.length > 0) yield queue.shift()!;
+                if (closed || signal?.aborted) break;
+                await new Promise<void>((r) => {
+                  wake = r;
+                });
+              }
+            } finally {
+              subscribers.delete(listener);
+            }
+          },
+        });
+      },
+      async dispatch(action: { kind: string; text?: string; commandId: string }) {
+        if (action.kind === "prompt") {
+          activePrompt = action.text;
+          if (action.text === "Q1") {
+            resolveQ1Started();
+          } else {
+            setTimeout(() => {
+              emit({ kind: "assistant-text", text: `Answer: ${action.text}` });
+              emit({ kind: "completed" });
+            }, 5);
+          }
+          return { kind: "accepted" as const, commandId: action.commandId };
+        }
+        if (action.kind === "abort") {
+          // Mimic BrainOperator: accept immediately, emit prior run's async `cancelled` on next tick.
+          const wasRunning = activePrompt !== undefined;
+          activePrompt = undefined;
+          setTimeout(() => emit({ kind: "cancelled" }), wasRunning ? 10 : 0);
+          return { kind: "accepted" as const, commandId: action.commandId };
+        }
+        return { kind: "rejected" as const, commandId: action.commandId, reason: "unsupported" };
+      },
+    };
+
+    const coordinator = new AnalysisModeCoordinator({
+      createEphemeral: async () => fakeOperator as never,
+      discard: async () => undefined,
+    });
+    cleanups.push(() => coordinator.close());
+
+    const flightRecorder = new SessionFlightRecorder();
+    const affectTrace = new AffectTraceRing();
+    cleanups.push(() => flightRecorder.close());
+    const deps = {
+      model: MODEL,
+      flightRecorder,
+      affectTrace,
+      getSessionState: () => ({
+        sessionId: "sess-overlap",
+        analysisMode: true,
+        standby: false,
+        desktopAccess: { mode: "off", expired: false, held: false },
+        camera: { active: false, affectEnabled: false },
+        tasks: { active: null, waiting: null },
+        availableReplayTools: [],
+      }),
+    };
+
+    coordinator.enter("sess-overlap", MODEL);
+    const q1Promise = coordinator.ask("sess-overlap", "Q1", deps);
+    await q1Started;
+    const q2Promise = coordinator.ask("sess-overlap", "Q2", deps);
+
+    const [r1, r2] = await Promise.all([q1Promise, q2Promise]);
+    expect(r1).toMatchObject({ ok: false, cancelled: true });
+    expect(r2).toEqual({ ok: true, text: "Answer: Q2" });
+  });
 });
