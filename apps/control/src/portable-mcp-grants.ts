@@ -75,6 +75,11 @@ export class PortableMcpGrants {
     ]);
   }
 
+  /** Remove every MCP grant belonging to one plugin (even if its manifest is no longer on disk). */
+  disablePlugin(plugin: string) {
+    this.database.run("DELETE FROM portable_mcp_grants WHERE plugin = ?", [plugin]);
+  }
+
   get({ plugin, server }: PortableMcpServerId) {
     return this.database
       .query<Grant, [string, string]>(
@@ -88,6 +93,16 @@ export class PortableMcpGrants {
     this.database.run(
       `UPDATE portable_mcp_grants SET tools_revision = ?
        WHERE plugin = ? AND server = ? AND id = ? AND invalidated = 0 AND tools_revision IS NULL`,
+      [toolsRevision, plugin, server, grant.id],
+    );
+    return this.get({ plugin, server });
+  }
+
+  /** Atomically update the pinned tool catalog revision on an active, non-invalidated grant. */
+  repin({ plugin, server }: PortableMcpServerId, grant: Grant, toolsRevision: string) {
+    this.database.run(
+      `UPDATE portable_mcp_grants SET tools_revision = ?
+       WHERE plugin = ? AND server = ? AND id = ? AND invalidated = 0`,
       [toolsRevision, plugin, server, grant.id],
     );
     return this.get({ plugin, server });

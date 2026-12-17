@@ -1,0 +1,429 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Ledger } from "./ledger.ts";
+import {
+  fetchMarketplaceCatalog,
+  installFromMarketplace,
+  installFullPluginPackage,
+  uninstallFullPluginPackage,
+} from "./plugin-marketplace.ts";
+import { PortableMcpGrants } from "./portable-mcp-grants.ts";
+
+function makeTempEnv() {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-marketplace-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDirectory = join(dir, "plugin-state");
+  const ledger = new Ledger(join(dir, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  return {
+    dir,
+    pluginsRoot,
+    stateDirectory,
+    ledger,
+    grants,
+    [Symbol.dispose]() {
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function samplePluginFiles(
+  name = "sample-connector",
+  mcpUrl = "https://connector.example.test/mcp",
+) {
+  return {
+    "plugin.json": JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name,
+      version: "1.2.3",
+      description: "Sample connector plugin",
+      extensions: {
+        "com.openai": {
+          interface: {
+            displayName: "Sample Connector",
+            shortDescription: "Controls sample gear",
+            category: "Media",
+          },
+        },
+      },
+    }),
+    "mcp.json": JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+      mcpServers: {
+        sample: {
+          type: "streamable-http",
+          url: mcpUrl,
+          extensions: {
+            "com.openai": {
+              auth: {
+                type: "oauth",
+                client: { mode: "dcr" },
+                baseScopes: ["sample.read"],
+                defaultScopes: ["sample.read", "sample.write"],
+              },
+            },
+          },
+        },
+      },
+    }),
+    "skills/sample-skill/SKILL.md":
+      "---\nname: sample-skill\ndescription: Use for sample commands.\n---\nAlways check status first.\n",
+    "skills/sample-skill/references/guide.md": "# Guide\nReference details.\n",
+  };
+}
+
+test("installs full plugin from local directory, skips disallowed files/symlinks, and uninstalls cleanly", async () => {
+  using env = makeTempEnv();
+  const srcDir = join(env.dir, "src-plugin");
+  mkdirSync(join(srcDir, "skills/sample-skill/references"), { recursive: true });
+  for (const [rel, content] of Object.entries(samplePluginFiles())) {
+    writeFileSync(join(srcDir, rel), content);
+  }
+  writeFileSync(join(srcDir, ".env"), "SECRET=should-not-be-copied");
+  writeFileSync(join(env.dir, "outside.txt"), "secret");
+  symlinkSync(
+    join(env.dir, "outside.txt"),
+    join(srcDir, "skills/sample-skill/references/escape.md"),
+  );
+
+  const installed = await installFullPluginPackage(srcDir, {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+    permissionTier: "allow_low_risk",
+  });
+
+  expect(installed.plugin).toBe("sample-connector");
+  expect(installed.displayName).toBe("Sample Connector");
+  expect(installed.mcpServers).toEqual(["sample"]);
+  expect(installed.skills).toEqual(["sample-skill"]);
+  expect(installed.enabled).toBe(true);
+  expect(existsSync(join(installed.destination, ".env"))).toBe(false);
+  expect(existsSync(join(installed.destination, "skills/sample-skill/references/escape.md"))).toBe(
+    false,
+  );
+  expect(env.grants.get({ plugin: "sample-connector", server: "sample" })).not.toBeNull();
+
+  // Replacing with an invalid archive preserves the existing installation.
+  const brokenDir = join(env.dir, "broken-plugin");
+  mkdirSync(brokenDir, { recursive: true });
+  writeFileSync(join(brokenDir, "plugin.json"), "{invalid-json");
+  await expect(
+    installFullPluginPackage(brokenDir, {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      replace: true,
+    }),
+  ).rejects.toThrow("No valid plugin manifest");
+  expect(existsSync(join(installed.destination, "plugin.json"))).toBe(true);
+
+  const removed = await uninstallFullPluginPackage("sample-connector", {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(removed).toEqual({ removed: true });
+  expect(existsSync(installed.destination)).toBe(false);
+  expect(env.grants.get({ plugin: "sample-connector", server: "sample" })).toBeNull();
+  expect(env.ledger.plugins.getInstallation("sample-connector")).toBeUndefined();
+});
+
+test("installs from .tar.gz archive with top-level wrapper directory and verifies SHA-256", async () => {
+  using env = makeTempEnv();
+  const wrapped: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(samplePluginFiles("wrapped-plugin"))) {
+    wrapped[`wrapped-plugin-v1.0.0/${rel}`] = content;
+  }
+  const tarBytes = await new Bun.Archive(wrapped, { compress: "gzip" }).bytes();
+  const tarPath = join(env.dir, "wrapped.tar.gz");
+  writeFileSync(tarPath, tarBytes);
+  const digest = createHash("sha256").update(tarBytes).digest("hex");
+
+  await expect(
+    installFullPluginPackage(tarPath, {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      expectedSha256: "0".repeat(64),
+    }),
+  ).rejects.toThrow("SHA-256 digest mismatch");
+
+  const result = await installFullPluginPackage(tarPath, {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+    expectedSha256: digest,
+  });
+  expect(result.plugin).toBe("wrapped-plugin");
+  expect(result.skills).toEqual(["sample-skill"]);
+});
+
+test("installs from mock GitHub marketplace with local subdir, github repo, and archive sources", async () => {
+  using env = makeTempEnv();
+
+  const repoArchiveBytes = await new Bun.Archive(
+    {
+      "heliasar-marketplace-main/plugins/local-one/plugin.json":
+        samplePluginFiles("local-one")["plugin.json"],
+      "heliasar-marketplace-main/plugins/local-one/mcp.json":
+        samplePluginFiles("local-one")["mcp.json"],
+      "heliasar-marketplace-main/plugins/local-one/skills/sample-skill/SKILL.md":
+        samplePluginFiles("local-one")["skills/sample-skill/SKILL.md"],
+    },
+    { compress: "gzip" },
+  ).bytes();
+
+  const ghSubdirArchiveBytes = await new Bun.Archive(
+    {
+      "external-repo-main/sub/gh-one/plugin.json": samplePluginFiles("gh-one")["plugin.json"],
+      "external-repo-main/sub/gh-one/mcp.json": samplePluginFiles("gh-one")["mcp.json"],
+    },
+    { compress: "gzip" },
+  ).bytes();
+
+  const catalogJson = {
+    name: "heliasar",
+    interface: { displayName: "Heliasar" },
+    plugins: [
+      {
+        name: "local-one",
+        source: { source: "local", path: "./plugins/local-one" },
+      },
+      {
+        name: "gh-one",
+        source: {
+          source: "github",
+          repo: "becksclair/external-repo",
+          ref: "main",
+          path: "sub/gh-one",
+        },
+      },
+    ],
+  };
+
+  const mockFetch = (async (input: RequestInfo | URL) => {
+    const href = String(input);
+    if (
+      href ===
+      "https://raw.githubusercontent.com/becksclair/heliasar-marketplace/main/.agents/plugins/marketplace.json"
+    ) {
+      return Response.json(catalogJson);
+    }
+    if (href === "https://codeload.github.com/becksclair/heliasar-marketplace/tar.gz/main") {
+      return new Response(repoArchiveBytes, { status: 200 });
+    }
+    if (href === "https://codeload.github.com/becksclair/external-repo/tar.gz/main") {
+      return new Response(ghSubdirArchiveBytes, { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+
+  const catalog = await fetchMarketplaceCatalog(
+    "https://github.com/becksclair/heliasar-marketplace",
+    {
+      fetchFn: mockFetch,
+    },
+  );
+  expect(catalog.plugins.map((p) => p.name)).toEqual(["local-one", "gh-one"]);
+
+  const localRes = await installFromMarketplace(
+    "heliasar",
+    "https://github.com/becksclair/heliasar-marketplace",
+    "local-one",
+    {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: mockFetch,
+    },
+  );
+  expect(localRes.plugin).toBe("local-one");
+  expect(localRes.skills).toEqual(["sample-skill"]);
+
+  const ghRes = await installFromMarketplace(
+    "heliasar",
+    "https://github.com/becksclair/heliasar-marketplace",
+    "gh-one",
+    {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: mockFetch,
+    },
+  );
+  expect(ghRes.plugin).toBe("gh-one");
+  expect(env.ledger.plugins.getInstallation("gh-one")?.source).toEqual({
+    kind: "marketplace",
+    marketplaceId: "heliasar",
+    plugin: "gh-one",
+    url: "https://github.com/becksclair/heliasar-marketplace",
+  });
+
+  // Marketplace entry whose archive declares a different plugin name must be rejected.
+  const mismatchArchive = await new Bun.Archive(
+    {
+      "plugin.json": samplePluginFiles("unrelated-plugin")["plugin.json"],
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const mismatchFetch = (async (input: RequestInfo | URL) => {
+    const href = String(input);
+    if (href.endsWith("/marketplace.json")) {
+      return Response.json({
+        name: "bad",
+        plugins: [
+          {
+            name: "expected-plugin",
+            source: { source: "archive", url: "https://files.example.test/p.tar.gz" },
+          },
+        ],
+      });
+    }
+    if (href === "https://files.example.test/p.tar.gz") {
+      return new Response(mismatchArchive, { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  }) as typeof fetch;
+  await expect(
+    installFromMarketplace("bad", "https://github.com/becksclair/bad-mp", "expected-plugin", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+      fetchFn: mismatchFetch,
+    }),
+  ).rejects.toThrow('declared name "unrelated-plugin", expected "expected-plugin"');
+
+  for (const unsafeTarget of [
+    "http://127.0.0.1:8080/secret.tar.gz",
+    "https://[::ffff:127.0.0.1]/secret.tar.gz",
+    "https://[fe90::1]/secret.tar.gz",
+  ]) {
+    const redirectFetch = (async () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: unsafeTarget },
+      })) as unknown as typeof fetch;
+    await expect(
+      installFullPluginPackage("https://files.example.test/redirect.tar.gz", {
+        pluginsRoot: env.pluginsRoot,
+        stateDirectory: env.stateDirectory,
+        stateStore: env.ledger.plugins,
+        grants: env.grants,
+        fetchFn: redirectFetch,
+      }),
+    ).rejects.toThrow("Refused unsafe archive download URL");
+  }
+
+  // Archive containing .claude-plugin/README.md + .claude-plugin/plugin.json keeps .claude-plugin prefix.
+  const claudeArchive = await new Bun.Archive(
+    {
+      ".claude-plugin/README.md": "# Notes",
+      ".claude-plugin/plugin.json": JSON.stringify({ name: "claude-pack", version: "1.0.0" }),
+    },
+    { compress: "gzip" },
+  ).bytes();
+  const claudeTar = join(env.dir, "claude-pack.tar.gz");
+  writeFileSync(claudeTar, claudeArchive);
+  const claudeRes = await installFullPluginPackage(claudeTar, {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(claudeRes.plugin).toBe("claude-pack");
+
+  // Uninstalling a plugin whose directory is already gone still clears orphaned SQLite grants.
+  env.grants.enable({ plugin: "ghost-plugin", server: "s1" }, "rev-1");
+  await expect(
+    uninstallFullPluginPackage("../escape", {
+      pluginsRoot: env.pluginsRoot,
+      stateDirectory: env.stateDirectory,
+      stateStore: env.ledger.plugins,
+      grants: env.grants,
+    }),
+  ).rejects.toThrow("Invalid plugin name");
+  const ghostRemoved = await uninstallFullPluginPackage("ghost-plugin", {
+    pluginsRoot: env.pluginsRoot,
+    stateDirectory: env.stateDirectory,
+    stateStore: env.ledger.plugins,
+    grants: env.grants,
+  });
+  expect(ghostRemoved).toEqual({ removed: false });
+  expect(env.grants.get({ plugin: "ghost-plugin", server: "s1" })).toBeNull();
+});
+
+test("CLI overseerd plugins install and uninstall round-trip cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-plugin-cli-"));
+  const srcDir = join(dir, "cli-src");
+  const pluginsRoot = join(dir, "plugins");
+  const database = join(dir, "ledger.sqlite");
+  const entrypoint = join(import.meta.dir, "main.ts");
+  try {
+    mkdirSync(join(srcDir, "skills/sample-skill/references"), { recursive: true });
+    for (const [rel, content] of Object.entries(samplePluginFiles("cli-connector"))) {
+      writeFileSync(join(srcDir, rel), content);
+    }
+
+    const env = { HOME: dir, OVERSEER_DATABASE: database };
+    const installed = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        entrypoint,
+        "plugins",
+        "install",
+        srcDir,
+        "--permission",
+        "full_access",
+        "--root",
+        pluginsRoot,
+      ],
+      { cwd: dir, env },
+    );
+    expect(installed.exitCode).toBe(0);
+    const installJson = JSON.parse(installed.stdout.toString()) as {
+      plugin: string;
+      permissionTier: string;
+      enabled: boolean;
+    };
+    expect(installJson.plugin).toBe("cli-connector");
+    expect(installJson.permissionTier).toBe("full_access");
+    expect(installJson.enabled).toBe(true);
+    expect(existsSync(join(pluginsRoot, "cli-connector/plugin.json"))).toBe(true);
+
+    const uninstalled = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        entrypoint,
+        "plugins",
+        "uninstall",
+        "cli-connector",
+        "--root",
+        pluginsRoot,
+      ],
+      { cwd: dir, env },
+    );
+    expect(uninstalled.exitCode).toBe(0);
+    expect(JSON.parse(uninstalled.stdout.toString())).toEqual({
+      plugin: "cli-connector",
+      removed: true,
+    });
+    expect(existsSync(join(pluginsRoot, "cli-connector"))).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -30,6 +30,16 @@ export async function main(): Promise<void> {
       await portablePluginImportCommand(args.slice(2));
       return;
     }
+    if (args[1] === "install") {
+      const { pluginInstallCommand } = await import("./plugin-cli.ts");
+      await pluginInstallCommand(args.slice(2));
+      return;
+    }
+    if (args[1] === "uninstall") {
+      const { pluginUninstallCommand } = await import("./plugin-cli.ts");
+      await pluginUninstallCommand(args.slice(2));
+      return;
+    }
     if (args[1] === "desktop-commands") {
       const { desktopCommandsCommand } = await import("./portable-command-drafts.ts");
       await desktopCommandsCommand(args.slice(2));
@@ -41,7 +51,8 @@ export async function main(): Promise<void> {
       return;
     }
     const usage = "Usage: overseerd plugins list [--root DIRECTORY ...]";
-    if (args[1] !== "list") throw new StartupError("Usage: overseerd plugins list|import|rule|mcp");
+    if (args[1] !== "list")
+      throw new StartupError("Usage: overseerd plugins list|import|install|uninstall|rule|mcp");
     if (args.length === 3 && args[2] === "--help") {
       console.log(usage);
       return;

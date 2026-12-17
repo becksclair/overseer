@@ -6,6 +6,7 @@ export const manifestPaths = {
   agent: "plugin.json",
   cursor: ".cursor-plugin/plugin.json",
   codex: ".codex-plugin/plugin.json",
+  claude: ".claude-plugin/plugin.json",
 } as const;
 export type PluginFormat = keyof typeof manifestPaths;
 
@@ -51,6 +52,41 @@ export const compatibleManifest = metadata.extend({
 });
 export type PluginManifest = z.infer<typeof compatibleManifest>;
 
+export const openaiPluginInterfaceSchema = z.object({
+  displayName: text.max(128).optional(),
+  shortDescription: text.max(160).optional(),
+  longDescription: text.max(2048).optional(),
+  developerName: text.max(128).optional(),
+  category: text.max(64).optional(),
+  capabilities: z.array(text.max(64)).max(16).optional(),
+  logo: text.max(256).optional(),
+  logoDark: text.max(256).optional(),
+  composerIcon: text.max(256).optional(),
+  composerIconDark: text.max(256).optional(),
+  brandColor: text.max(32).optional(),
+  brandColorDark: text.max(32).optional(),
+  defaultPrompt: z
+    .union([text.max(512), z.array(text.max(512)).max(6)])
+    .nullable()
+    .optional(),
+  websiteURL: z.url({ protocol: /^https?$/ }).optional(),
+});
+export type OpenAiPluginInterface = z.infer<typeof openaiPluginInterfaceSchema>;
+
+export const openaiMcpAuthSchema = z.strictObject({
+  type: z.literal("oauth"),
+  client: z
+    .strictObject({
+      mode: z.enum(["dcr", "cimd", "static"]),
+      clientId: text.max(256).optional(),
+      clientMetadataUrl: z.url({ protocol: /^https$/ }).optional(),
+    })
+    .optional(),
+  baseScopes: z.array(text.max(128)).max(32).optional(),
+  defaultScopes: z.array(text.max(128)).max(32).optional(),
+});
+export type OpenAiMcpAuth = z.infer<typeof openaiMcpAuthSchema>;
+
 export const skillMetadata = z.object({
   name: z
     .string()
@@ -73,6 +109,7 @@ const stdio = z.object({
 const remote = z.object({
   url: z.url({ protocol: /^https?$/ }),
   headers: strings.optional(),
+  extensions: configObject.optional(),
 });
 
 function hasSafePathSegments(value: string) {
@@ -147,11 +184,32 @@ const compatibleRemote = remote.extend({
   command: z.never().optional(),
 });
 
+function parseRemoteAuth(extensions: Record<string, unknown> | undefined): {
+  valid: boolean;
+  auth?: OpenAiMcpAuth;
+} {
+  if (!extensions || !Object.hasOwn(extensions, "com.openai")) return { valid: true };
+  const openai = configObject.safeParse(extensions["com.openai"]);
+  if (!openai.success) return { valid: false };
+  if (!Object.hasOwn(openai.data, "auth")) return { valid: true };
+  const parsed = openaiMcpAuthSchema.safeParse(openai.data.auth);
+  if (!parsed.success) return { valid: false };
+  return { valid: true, auth: parsed.data };
+}
+
 export function parseMcpServer(value: unknown, agent: boolean) {
   const local = (agent ? agentStdio : compatibleStdio).safeParse(value).data;
   if (local) return { ...local, type: "stdio" as const };
   const http = (agent ? agentRemote : compatibleRemote).safeParse(value).data;
-  if (http) return { ...http, type: "streamable-http" as const };
+  if (!http) return;
+  const { valid, auth } = parseRemoteAuth(http.extensions);
+  if (!valid) return;
+  return {
+    type: "streamable-http" as const,
+    url: http.url,
+    ...(http.headers && { headers: http.headers }),
+    ...(auth && { auth }),
+  };
 }
 
 export const hookEvents = z.record(z.string(), z.array(z.unknown()));

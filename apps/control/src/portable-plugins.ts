@@ -1,6 +1,7 @@
-import { lstat, open, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { ContainedDirectory } from "./contained-directory.ts";
 import {
   agentManifest,
   agentMcpConfig,
@@ -8,8 +9,10 @@ import {
   configObject,
   hookEvents,
   manifestPaths,
+  openaiPluginInterfaceSchema,
   parseMcpServer,
   skillMetadata,
+  type OpenAiPluginInterface,
   type PluginFormat,
   type PluginManifest,
 } from "./portable-plugins-schema.ts";
@@ -210,7 +213,7 @@ export async function readPortableSkill(file: FileHandle, path: string) {
   const data = skillMetadata.parse(await skillFrontmatter(file));
   if (data.name !== basename(dirname(path)))
     throw new Error("Skill name must match its directory.");
-  return { name: data.name, path };
+  return { name: data.name, description: data.description, path };
 }
 
 async function skillFrontmatter(file: FileHandle) {
@@ -369,16 +372,34 @@ export async function readPortablePluginManifest(
     const extras = Object.keys(raw as object).filter((key) => !Object.hasOwn(schema.shape, key));
     for (const key of extras.toSorted())
       report(file, `Ignored unsupported manifest field "${key}".`);
+    let uiInterface: OpenAiPluginInterface | undefined;
     const extensions = configObject.safeParse(manifest.extensions);
     if (extensions.success) {
-      for (const name of Object.keys(extensions.data).toSorted())
+      for (const name of Object.keys(extensions.data).toSorted()) {
+        if (name === "com.openai") {
+          const openai = configObject.safeParse(extensions.data[name]);
+          if (openai.success && Object.hasOwn(openai.data, "interface")) {
+            const parsedInterface = openaiPluginInterfaceSchema.safeParse(openai.data.interface);
+            if (parsedInterface.success) uiInterface = parsedInterface.data;
+            else report(file, 'Ignored invalid "com.openai.interface" extension.');
+            for (const extra of Object.keys(openai.data)
+              .filter((k) => k !== "interface")
+              .toSorted()) {
+              report(file, `Ignored client extension "com.openai.${extra}".`);
+            }
+          } else {
+            report(file, `Ignored client extension "${name}".`);
+          }
+          continue;
+        }
         report(file, `Ignored client extension "${name}".`);
+      }
     } else if (manifest.extensions !== undefined) {
       report(file, 'Ignored invalid "extensions" field.');
     }
     if (await hasEntry(join(root, ".app.json"), report))
       report(join(root, ".app.json"), "Ignored vendor app configuration.");
-    return { format, manifest, file };
+    return { format, manifest, file, uiInterface };
   }
 }
 
@@ -442,7 +463,7 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
       directories.add(pluginRoot);
       const selected = await readPortablePluginManifest(pluginRoot, report);
       if (!selected) continue;
-      const { format, manifest, file } = selected;
+      const { format, manifest, file, uiInterface } = selected;
       const { name, version, description } = manifest;
       const first = names.get(name);
       if (first) {
@@ -455,6 +476,7 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
         name,
         version,
         description,
+        ...(uiInterface && { interface: uiInterface }),
         format,
         root: pluginRoot,
         manifest: relative(pluginRoot, file),
@@ -465,14 +487,24 @@ async function discoverPackages(configuredRoots?: readonly string[]) {
   return { roots, plugins, diagnostics };
 }
 
+export type DiscoveredPortablePluginPackage = Awaited<
+  ReturnType<typeof discoverPackages>
+>["plugins"][number];
+
+/** Rich in-process plugin catalog including skill descriptions, UI interface, and full MCP declarations. */
+export async function discoverPortablePluginPackages(configuredRoots?: readonly string[]) {
+  return discoverPackages(configuredRoots);
+}
+
 export async function discoverPortablePlugins(configuredRoots?: readonly string[]) {
   const { roots, plugins, diagnostics } = await discoverPackages(configuredRoots);
   return {
     roots,
-    plugins: plugins.map(({ components, ...plugin }) =>
+    plugins: plugins.map(({ components, interface: _uiInterface, ...plugin }) =>
       Object.assign(plugin, {
         components: {
           ...components,
+          skills: components.skills.map(({ name, path }) => ({ name, path })),
           mcpServers: components.mcpServers.map(({ name, declaration }) => ({
             name,
             transport: declaration.type,
@@ -482,6 +514,82 @@ export async function discoverPortablePlugins(configuredRoots?: readonly string[
     ),
     diagnostics,
   };
+}
+
+const MAX_PLUGIN_SKILL_BYTES = 64 * 1024;
+const FRONTMATTER_BLOCK = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+async function readBoundedUtf8(handle: FileHandle, maxBytes: number): Promise<string> {
+  const stats = await handle.stat();
+  if (!stats.isFile() || stats.size > maxBytes)
+    throw new Error("Plugin document exceeds size limit.");
+  const bytes = Buffer.alloc(stats.size);
+  for (let offset = 0; offset < bytes.length;) {
+    const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+}
+
+/** Read a discovered plugin skill's markdown body and list any contained `references/` files. */
+export async function readPortablePluginSkillContent(pluginRoot: string, skillPath: string) {
+  if (!packageRelative(skillPath) || basename(skillPath) !== "SKILL.md")
+    throw new Error("Invalid plugin skill path.");
+  const root = await realpath(pluginRoot);
+  using directory = new ContainedDirectory(root);
+  await using handle = await directory.openFile(skillPath);
+  const raw = await readBoundedUtf8(handle, MAX_PLUGIN_SKILL_BYTES);
+  const match = raw.match(FRONTMATTER_BLOCK);
+  if (!match) throw new Error("Skill is missing YAML frontmatter.");
+  const meta = skillMetadata.parse(Bun.YAML.parse(match[1]!));
+  if (meta.name !== basename(dirname(skillPath)))
+    throw new Error("Skill name does not match its directory.");
+  const body = raw
+    .slice(match[0].length)
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .trim();
+
+  const references: string[] = [];
+  const refsRelDir = join(dirname(skillPath), "references");
+  const refsAbsDir = join(root, refsRelDir);
+  try {
+    const refsReal = await realpath(refsAbsDir);
+    if (within(root, refsReal) && (await stat(refsReal)).isDirectory()) {
+      for (const entry of (await readdir(refsReal, { withFileTypes: true })).toSorted((a, b) =>
+        a.name.localeCompare(b.name, "en"),
+      )) {
+        if (!entry.isFile() || entry.name.startsWith(".")) continue;
+        references.push(join("references", entry.name));
+      }
+    }
+  } catch {
+    // No references directory; fine.
+  }
+
+  return { name: meta.name, description: meta.description, body, references };
+}
+
+/** Read one contained file under a plugin skill's `references/` directory. */
+export async function readPortablePluginReferenceContent(
+  pluginRoot: string,
+  skillPath: string,
+  referenceRelPath: string,
+) {
+  if (
+    !packageRelative(skillPath) ||
+    basename(skillPath) !== "SKILL.md" ||
+    !packageRelative(referenceRelPath)
+  )
+    throw new Error("Invalid plugin reference path.");
+  const normalized = referenceRelPath.replace(/^\.\//, "");
+  if (!normalized.startsWith("references/") || normalized.split("/").some((p) => p.startsWith(".")))
+    throw new Error("Reference path must stay inside the skill's references/ directory.");
+  const targetRel = join(dirname(skillPath), normalized);
+  const root = await realpath(pluginRoot);
+  using directory = new ContainedDirectory(root);
+  await using handle = await directory.openFile(targetRel);
+  return await readBoundedUtf8(handle, MAX_PLUGIN_SKILL_BYTES);
 }
 
 export async function findPortableMcpServer(

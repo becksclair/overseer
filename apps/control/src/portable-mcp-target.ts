@@ -4,6 +4,7 @@ import { access, chmod, copyFile, mkdir, mkdtemp, realpath, rm, stat } from "nod
 import { validateHeaderName, validateHeaderValue } from "node:http";
 import { isIP } from "node:net";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
+import type { OpenAiMcpAuth } from "./portable-plugins-schema.ts";
 import { findPortableMcpServer } from "./portable-plugins.ts";
 
 export type PortableMcpServerId = { plugin: string; server: string };
@@ -16,7 +17,12 @@ export type PortableMcpTarget =
       cwd: string;
       env: Record<string, string>;
     }
-  | { type: "streamable-http"; url: string; headers: Record<string, string> };
+  | {
+      type: "streamable-http";
+      url: string;
+      headers: Record<string, string>;
+      oauth?: OpenAiMcpAuth;
+    };
 
 export class PortableMcpError extends Error {}
 
@@ -81,7 +87,11 @@ const managedHeaders = new Set([
   "transfer-encoding",
 ]);
 
-function remoteTarget(rawUrl: string, fields: Record<string, string> = {}): PortableMcpTarget {
+function remoteTarget(
+  rawUrl: string,
+  fields: Record<string, string> = {},
+  oauth?: OpenAiMcpAuth,
+): PortableMcpTarget {
   const url = new URL(rawUrl);
   const host = url.hostname;
   const loopback =
@@ -104,7 +114,7 @@ function remoteTarget(rawUrl: string, fields: Record<string, string> = {}): Port
       throw new PortableMcpError("An MCP header is duplicated or reserved by the transport.");
     headers[lower] = value;
   }
-  return { type: "streamable-http", url: url.href, headers };
+  return { type: "streamable-http", url: url.href, headers, ...(oauth && { oauth }) };
 }
 
 export async function resolvePortableMcpTarget(
@@ -118,7 +128,7 @@ export async function resolvePortableMcpTarget(
   const identity = [id.plugin, id.server, root];
   try {
     if (declaration.type === "streamable-http") {
-      const target = remoteTarget(declaration.url, declaration.headers);
+      const target = remoteTarget(declaration.url, declaration.headers, declaration.auth);
       return { target, revision: fingerprint([...identity, target]) };
     }
 
