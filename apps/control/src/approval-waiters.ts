@@ -70,33 +70,24 @@ export class WaiterRegistry {
 }
 
 /**
- * How often a waiter asks its caller whether anyone still wants the answer. Durable changes wake it
- * at once; this only bounds how long a run that ended or lost its owner without a notify (a
- * reconnect, a reset, a closing service) keeps its card open. It never re-reads the waited row.
- */
-export const LIVENESS_CHECK_MS = 1_000;
-
-/**
- * Waits until `key` is notified, `signal` aborts, `remaining()` runs out, or `isCurrent()` turns
- * false. `remaining` is re-read after each liveness check, so a moved clock is honoured then.
+ * Waits until `key` is notified, `signal` aborts, or `remaining()` runs out, with zero periodic
+ * polling. Re-checks `isCurrent()` on wakeup so an owner or lifecycle change ends the wait.
  */
 export async function waitForChange(
   waiters: WaiterRegistry,
   key: string,
   remaining: () => number,
-  options: { signal?: AbortSignal; isCurrent: () => boolean; livenessMs?: number },
+  options: { signal?: AbortSignal; isCurrent: () => boolean },
 ): Promise<WaitOutcome | "stale"> {
-  const livenessMs = options.livenessMs ?? LIVENESS_CHECK_MS;
-  for (;;) {
-    const left = remaining();
-    if (left <= 0) return "timeout";
-    const outcome = await waiters.wait(key, {
-      timeoutMs: Math.min(left, livenessMs),
-      signal: options.signal,
-    });
-    if (outcome !== "timeout") return outcome;
-    if (!options.isCurrent()) return "stale";
-  }
+  if (!options.isCurrent()) return "stale";
+  const left = remaining();
+  if (left <= 0) return "timeout";
+  const outcome = await waiters.wait(key, {
+    timeoutMs: left,
+    signal: options.signal,
+  });
+  if (!options.isCurrent()) return "stale";
+  return outcome;
 }
 
 const shared = new WeakMap<object, Map<string, WaiterRegistry>>();

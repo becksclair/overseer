@@ -86,16 +86,13 @@ test("waitForChange ends on a notify, an abort, the deadline, or a caller that s
     return current;
   };
 
-  const notified = waitForChange(waiters, "a", () => 60_000, { isCurrent, livenessMs: 5 });
+  const notified = waitForChange(waiters, "a", () => 60_000, { isCurrent });
   waiters.notify("a");
   expect(await notified).toBe("notified");
-  expect(probes).toBe(0);
+  expect(probes).toBe(2);
 
   expect(await waitForChange(waiters, "a", () => 0, { isCurrent })).toBe("timeout");
-  let left = 12;
-  expect(
-    await waitForChange(waiters, "a", () => (left -= 5), { isCurrent, livenessMs: 60_000 }),
-  ).toBe("timeout");
+  expect(await waitForChange(waiters, "a", () => 5, { isCurrent })).toBe("timeout");
 
   const controller = new AbortController();
   const aborted = waitForChange(waiters, "a", () => 60_000, {
@@ -105,12 +102,13 @@ test("waitForChange ends on a notify, an abort, the deadline, or a caller that s
   controller.abort();
   expect(await aborted).toBe("aborted");
 
-  // The caller is asked only at each liveness tick, and a lost caller ends the wait there.
+  // Zero periodic polling while idle: isCurrent() is not polled until notified.
   probes = 0;
-  const stale = waitForChange(waiters, "a", () => 60_000, { isCurrent, livenessMs: 5 });
+  const stale = waitForChange(waiters, "a", () => 60_000, { isCurrent });
   await Bun.sleep(30);
-  expect(probes).toBeGreaterThan(0);
+  expect(probes).toBe(1);
   current = false;
+  waiters.notify("a");
   expect(await stale).toBe("stale");
   expect(waiters.size()).toBe(0);
 });

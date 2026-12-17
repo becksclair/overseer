@@ -349,8 +349,7 @@ export class DaemonToolApprovals {
    * card, withdraws an unanswered approval so nobody can answer it afterwards.
    *
    * The wait reads nothing until something wakes it: a commit here, an abort, expiry, or
-   * `notifyChanged()`. A rule edited elsewhere is noticed when its editor calls `notifyChanged()`;
-   * a lost owner is also noticed at the next liveness check.
+   * `notifyChanged()`. A rule edit or ownership/lifecycle change wakes it via `notifyChanged()`.
    */
   async awaitDecision(
     approvalId: string,

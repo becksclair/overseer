@@ -84,10 +84,11 @@ import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import {
   daemonToolScopeKey,
   isDaemonApprovalId,
+  notifyDaemonToolApprovalsChanged,
   type DaemonToolOwner,
   type DaemonToolScope,
 } from "./daemon-tool-approvals.ts";
-import { DaemonDrafts, type DraftTransport } from "./daemon-drafts.ts";
+import { DaemonDrafts, notifyDaemonDraftsChanged, type DraftTransport } from "./daemon-drafts.ts";
 import {
   DaemonReminderMoves,
   DaemonReminderPauses,
@@ -1224,10 +1225,24 @@ export function createControlService(options: ControlServiceOptions = {}) {
       );
   };
 
+  const notifyDecisionWaiters = () => {
+    notifyDaemonToolApprovalsChanged(ledger.database);
+    notifyDaemonDraftsChanged(ledger.database);
+  };
+
   const publish = (event: EventEnvelope) => {
     note("session.event", { session: event.sessionId, event });
-    if (event.type === "SessionOwnerChanged")
+    if (event.type === "SessionOwnerChanged") {
       options.desktopAccess?.close(event.sessionId, event.connectionEpoch);
+      notifyDecisionWaiters();
+    } else if (
+      event.type === "HistoryDeleted" ||
+      event.type === "TaskCompleted" ||
+      event.type === "TaskFailed" ||
+      event.type === "TaskCancelled"
+    ) {
+      notifyDecisionWaiters();
+    }
     for (const [socket, data] of clients) {
       if (
         data.sessionId === event.sessionId &&
@@ -1277,6 +1292,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           } catch {
             /* closed concurrently */
           }
+      notifyDecisionWaiters();
       return json(revoked);
     } catch (error) {
       return requestFailure(error, "invalid_request");
@@ -1963,10 +1979,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
                   ? (body.action as Parameters<WatchRulesBroker["addRule"]>[0]["action"])
                   : "badge",
             });
+            notifyDecisionWaiters();
             return json({ rule }, 201);
           }
           if (request.method === "DELETE" && watchRuleMatch[1]) {
             const removed = watchRules.removeRule(decodeURIComponent(watchRuleMatch[1]));
+            if (removed) notifyDecisionWaiters();
             return json({ ok: true, removed });
           }
         } catch (error) {
@@ -3014,6 +3032,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
         if (closedData.sessionId && closedData.epoch) {
           options.desktopAccess?.close(closedData.sessionId, closedData.epoch);
           options.camera?.closeConnection(closedData.sessionId, closedData.epoch);
+          notifyDecisionWaiters();
         }
         phoneActions.disconnect(socket);
         closedData.androidScreen?.finish();
@@ -3164,6 +3183,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 sendApprovalCards(previous);
               }
             if (snapshots.clear(init.sessionId)) options.onSnapshotCleared?.(init.sessionId);
+            notifyDecisionWaiters();
             const persona = ledger.personaSnapshot(init.sessionId);
             const generation = ledger.operatorGeneration(init.sessionId);
             const geminiInstructions =
@@ -3632,6 +3652,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 void options.codingWorkers?.afterReset(command.sessionId);
                 void options.brainSubagents?.closeForSession(command.sessionId);
                 options.desktopAccess?.close(command.sessionId);
+                notifyDecisionWaiters();
                 attachDesktop(socket);
                 options.afterReset?.(command.sessionId);
               } catch (error) {
@@ -3660,6 +3681,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               data.clientId,
               data.principal.kind === "device" ? data.principal.deviceId : undefined,
             );
+            notifyDecisionWaiters();
             socket.send(
               JSON.stringify({
                 type: "command",
@@ -4349,6 +4371,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
       options.cameraAffect?.closeAll();
       codingApprovals.close();
       pluginApprovals.close();
+      notifyDecisionWaiters();
       reminders.stop();
       await routines.stop();
       options.t3Watcher?.stop();
