@@ -136,6 +136,17 @@ function sanitizeEventPayload(value: Record<string, unknown>): Record<string, un
   return sanitize(value, secrets);
 }
 
+/** A null-prototype copy holding only plain JSON values, so `__proto__` keys stay inert data. */
+function plainScratchpad(source: Record<string, unknown>): Record<string, unknown> {
+  const copy = Object.create(null) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    const serialized = JSON.stringify(value);
+    if (serialized !== undefined) copy[key] = JSON.parse(serialized) as unknown;
+  }
+  return copy;
+}
+
 export type PluginSubagentRuntimeOptions = {
   agentId: string;
   voiceSessionId: string;
@@ -145,6 +156,10 @@ export type PluginSubagentRuntimeOptions = {
   authorize?: PortableMcpCallAuthorization;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
+  /** Skills a resumed subagent already loaded; they are not loaded or logged again. */
+  initialLoadedSkills?: readonly string[];
+  /** The resumed subagent's `store()` values; read from the store when omitted. */
+  initialScratchpad?: Record<string, unknown>;
 };
 
 export type PluginSubagentRuntime = {
@@ -167,8 +182,8 @@ export async function createPluginSubagentRuntime(
   const pluginByName = new Map(plugins.map((pkg) => [pkg.name, pkg]));
   const bindings = buildNamespaceBindings(plugins, pool);
   const bindingByNamespace = new Map(bindings.map((b) => [b.namespace, b]));
-  const loadedSkillKeys = new Set<string>();
-  const codeStore = Object.create(null) as Record<string, unknown>;
+  const loadedSkillKeys = new Set<string>(options.initialLoadedSkills ?? []);
+  let codeStore = plainScratchpad(options.initialScratchpad ?? store.getScratchpad(agentId));
   const autoLoadedSkillsOnInit: {
     plugin: string;
     skill: string;
@@ -215,7 +230,8 @@ export async function createPluginSubagentRuntime(
     };
   };
 
-  // Single-skill plugins auto-load their SKILL.md immediately so zero extra turns are wasted.
+  // Single-skill plugins auto-load their SKILL.md immediately so zero extra turns are wasted. A
+  // resumed subagent still gets the body in its prompt, without a second load event.
   for (const pkg of plugins) {
     if (pkg.components.skills.length === 1) {
       const onlySkill = pkg.components.skills[0]!;
@@ -359,6 +375,7 @@ export async function createPluginSubagentRuntime(
     '2. Use `codemode` to inspect schemas with `await api("<namespace>")` or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>.<tool>(args)`).',
     "3. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs OAuth connection in Settings.",
     "4. If a tool requires owner approval and is denied, report the denial plainly without working around it.",
+    "5. Inside `codemode`, `store(key, value)` and `load(key)` keep structured data across codemode runs and daemon restarts (up to 256 KB). Keep large intermediate results there and return only the filtered slice or page you need, instead of echoing big raw JSON back.",
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
@@ -618,12 +635,23 @@ export async function createPluginSubagentRuntime(
         });
 
         const durationMs = Math.round(performance.now() - started);
-        if (result.ok) {
+        let storeWarning: string | undefined;
+        if (
+          result.ok &&
+          (Object.keys(result.storeWrites.set).length > 0 || result.storeWrites.delete.length > 0)
+        ) {
+          const candidate = plainScratchpad(codeStore);
           for (const [k, v] of Object.entries(result.storeWrites.set)) {
-            codeStore[k] = v;
+            candidate[k] = v;
           }
           for (const k of result.storeWrites.delete) {
-            delete codeStore[k];
+            delete candidate[k];
+          }
+          try {
+            // Scrubbed and size-checked before anything is written; a refusal changes nothing.
+            codeStore = plainScratchpad(store.setScratchpad(agentId, candidate));
+          } catch (error) {
+            storeWarning = `store() writes were discarded and earlier stored values are unchanged: ${error instanceof Error ? error.message : String(error)}`;
           }
         }
 
@@ -642,6 +670,7 @@ export async function createPluginSubagentRuntime(
             errorKind: result.error.kind,
             errorMessage: result.error.message,
           }),
+          ...(storeWarning && { storeWarning }),
         });
         store.appendEvent(agentId, voiceSessionId, "codemode_run", runDetail);
         note("plugin.codemode_run", { session: voiceSessionId, agentId, ...runDetail });
@@ -655,6 +684,7 @@ export async function createPluginSubagentRuntime(
             output: result.output,
             calls: result.calls,
             ...(autoLoadedThisRun.length > 0 && { autoLoadedSkills: autoLoadedThisRun }),
+            ...(storeWarning && { storeWarning }),
           },
         };
       }
