@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { ActionApproval, CommandEnvelope } from "@overseer/protocol";
 import { createHash, randomUUID } from "node:crypto";
+import { sharedWaiterRegistry, waitForChange, type WaiterRegistry } from "./approval-waiters.ts";
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 import type { WatchRule, WatchRulesBroker } from "./watch-rules.ts";
 
@@ -43,8 +44,6 @@ type ApprovalReceipt = { duplicate: boolean; outcome: CommandOutcome };
 export type WatchRemovalDecision =
   | { kind: "approval"; approvalId: string; outcome: ReceiptStatus | "expired" }
   | { kind: "denied"; reason: string };
-
-const DECISION_POLL_MS = 100;
 
 type ApprovalRow = {
   approval_id: string;
@@ -124,8 +123,20 @@ function challenge(row: ApprovalRow, ruleName: string): WatchRemovalApproval {
   };
 }
 
+/**
+ * Wakes waiters on the approvals of one ledger connection. Call it after changing what a waiter
+ * checks outside this class: a watch rule, the run's owner, or the clock in a test.
+ */
+export function notifyDaemonToolApprovalsChanged(database: Database, approvalId?: string): void {
+  const waiters = sharedWaiterRegistry(database, "daemon-tool-approvals");
+  if (approvalId === undefined) waiters.notifyAll();
+  else waiters.notify(approvalId);
+}
+
 export class DaemonToolApprovals {
   private readonly database: Database;
+  /** Shared by every instance on this connection, so any instance's commit wakes every waiter. */
+  private readonly waiters: WaiterRegistry;
 
   constructor(
     private readonly ledger: Ledger,
@@ -133,11 +144,19 @@ export class DaemonToolApprovals {
     private readonly now: () => number = Date.now,
   ) {
     this.database = ledger.database;
+    this.waiters = sharedWaiterRegistry(this.database, "daemon-tool-approvals");
+  }
+
+  /** Wakes waiters on one approval, or on all of them, to re-read their state now. */
+  notifyChanged(approvalId?: string): void {
+    notifyDaemonToolApprovalsChanged(this.database, approvalId);
   }
 
   propose(scope: DaemonToolScope, ruleId: string): WatchRemovalApproval | "missing" | "uncertain" {
-    return this.database
+    let superseded: string | undefined;
+    const proposed = this.database
       .transaction((): WatchRemovalApproval | "missing" | "uncertain" => {
+        superseded = undefined;
         const key = daemonToolScopeKey(scope);
         const last = this.database
           .query<ApprovalRow, [string]>(`
@@ -160,6 +179,7 @@ export class DaemonToolApprovals {
           this.database
             .query("UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ?")
             .run(last.approval_id);
+          superseded = last.approval_id;
         }
         if (!rule || !ruleHash) return "missing";
 
@@ -190,6 +210,8 @@ export class DaemonToolApprovals {
         };
       })
       .immediate();
+    if (superseded !== undefined) this.waiters.notify(superseded);
+    return proposed;
   }
 
   currentCard(owner: DaemonToolOwner, scope: DaemonToolScope | undefined): ActionApproval | null {
@@ -282,7 +304,19 @@ export class DaemonToolApprovals {
       })
       .immediate();
     if ("outcome" in admitted) return admitted;
+    try {
+      return this.settle(command, admitted, authenticatedScope);
+    } finally {
+      // Every path from here commits a claim and settles it, so a waiter hears the answer at once.
+      this.waiters.notify(admitted.approval_id);
+    }
+  }
 
+  private settle(
+    command: DaemonApprovalCommand,
+    admitted: ApprovalRow,
+    authenticatedScope: () => string,
+  ): ApprovalReceipt {
     // The claim is already durable. A crash or failed receipt can't make this approval reusable.
     let ruleWasPresent: boolean | undefined;
     const execute = this.database.transaction((): ApprovalReceipt => {
@@ -313,6 +347,9 @@ export class DaemonToolApprovals {
    * Wait for the owner's durable answer to a proposal. A decision recorded before the wait starts
    * is reported at once. A run that ends or loses its owner, or a rule that no longer matches its
    * card, withdraws an unanswered approval so nobody can answer it afterwards.
+   *
+   * The wait reads nothing until something wakes it: a commit here, an abort, expiry, or
+   * `notifyChanged()`. A rule edit or ownership/lifecycle change wakes it via `notifyChanged()`.
    */
   async awaitDecision(
     approvalId: string,
@@ -341,15 +378,10 @@ export class DaemonToolApprovals {
           approvalId,
           outcome: row.status === "pending" ? "expired" : "indeterminate",
         };
-      const delay = Math.min(DECISION_POLL_MS, remaining);
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", done);
-          resolve();
-        };
-        const timer = setTimeout(done, delay);
-        signal?.addEventListener("abort", done, { once: true });
+      // Nothing is read while waiting: an answer, a withdrawal, an abort or expiry wakes this.
+      await waitForChange(this.waiters, approvalId, () => row.expires_at - this.now(), {
+        signal,
+        isCurrent,
       });
     }
   }
@@ -375,13 +407,14 @@ export class DaemonToolApprovals {
 
   /** Closes an unanswered card for good. A claimed or settled answer keeps its result and receipt. */
   private withdraw(approvalId: string): boolean {
-    return (
+    const withdrawn =
       this.database
         .query(
           "UPDATE daemon_tool_approvals SET status = 'superseded' WHERE approval_id = ? AND status = 'pending'",
         )
-        .run(approvalId).changes === 1
-    );
+        .run(approvalId).changes === 1;
+    if (withdrawn) this.waiters.notify(approvalId);
+    return withdrawn;
   }
 
   private receiptFor(command: DaemonApprovalCommand, row: ApprovalRow): ApprovalReceipt {

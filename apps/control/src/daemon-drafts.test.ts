@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DaemonDrafts,
   draftRevisionHash,
+  notifyDaemonDraftsChanged,
   type DraftDelivery,
   type DraftEditCommand,
   type DraftRespondCommand,
@@ -421,6 +422,8 @@ test("a send that never settles stops the model's wait, and its later result sti
     const sending = drafts.respond(confirm, current);
     const waiting = decision(drafts, draft);
     now += 60 * 1_000;
+    // Waiters sleep until their real deadline; a test that moves its clock wakes them itself.
+    notifyDaemonDraftsChanged(ledger.database, draft.draftId);
     expect(await waiting).toEqual({
       kind: "draft",
       draftId: draft.draftId,
@@ -435,6 +438,73 @@ test("a send that never settles stops the model's wait, and its later result sti
     expect(drafts.lookup(confirm, scope)).toMatchObject({ outcome: { status: "succeeded" } });
     expect(await decision(drafts, draft)).toMatchObject({ outcome: "sent" });
     expect(calls).toHaveLength(1);
+  } finally {
+    held.resolve();
+    ledger.close();
+  }
+});
+
+test("an idle draft reads nothing while it waits and wakes as soon as an edit or send commits", async () => {
+  const held = Promise.withResolvers<void>();
+  const { transport } = fixtureTransport(async (delivery) => {
+    await held.promise;
+    return { status: "sent", messageRef: `fixture:${delivery.draftId}` };
+  });
+  const { ledger, drafts } = open(transport);
+  try {
+    const draft = proposed(drafts);
+    let resolvedAt = 0;
+    const waiting = decision(drafts, draft).then((result) => {
+      resolvedAt = performance.now();
+      return result;
+    });
+
+    const reads: string[] = [];
+    const query = ledger.database.query.bind(ledger.database);
+    const prepare = ledger.database.prepare.bind(ledger.database);
+    const count = (sql: string) => {
+      if (/^\s*SELECT/iu.test(sql)) reads.push(sql);
+    };
+    const spies = [
+      spyOn(ledger.database, "query").mockImplementation(((sql: string) => {
+        count(sql);
+        return query(sql);
+      }) as typeof ledger.database.query),
+      spyOn(ledger.database, "prepare").mockImplementation(((sql: string) => {
+        count(sql);
+        return prepare(sql);
+      }) as typeof ledger.database.prepare),
+    ];
+    try {
+      // The old loop read the draft ten times a second; an idle wait now reads nothing.
+      await Bun.sleep(350);
+      expect(reads).toEqual([]);
+
+      // An edit wakes the waiter, which re-reads once and waits on the new revision.
+      drafts.edit(edit(draft, "idle-edit", "Edited while idle."), current);
+      reads.length = 0;
+      await Bun.sleep(0);
+      expect(reads.filter((sql) => sql.includes("daemon_drafts"))).toHaveLength(1);
+      await Bun.sleep(200);
+      expect(reads.filter((sql) => sql.includes("daemon_drafts"))).toHaveLength(1);
+
+      const card = drafts.currentCard(scope, scope);
+      if (card?.state !== "pending") throw new Error("Expected the edited draft");
+      const sending = drafts.respond(send(card, "idle-send"), current);
+      // The claim wakes the waiter, which sees the send in flight and keeps waiting quietly.
+      await Bun.sleep(200);
+      reads.length = 0;
+      held.resolve();
+      expect(await sending).toMatchObject({ outcome: { status: "succeeded" } });
+      const committedAt = performance.now();
+      expect(await waiting).toMatchObject({ revision: 2, outcome: "sent" });
+      expect(resolvedAt - committedAt).toBeLessThan(5);
+      expect(reads.filter((sql) => sql.includes("FROM daemon_drafts WHERE draft_id"))).toHaveLength(
+        1,
+      );
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   } finally {
     held.resolve();
     ledger.close();

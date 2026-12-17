@@ -2,6 +2,10 @@ import type { Database } from "bun:sqlite";
 import type { BrainTranscriptRecord, BrainTranscripts } from "@overseer/brain-operator";
 import type { OperatorModelSelection } from "@overseer/operator-contract";
 import { z } from "zod";
+import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
+
+/** Largest scratchpad kept for one subagent, measured as serialized UTF-8 JSON. */
+export const MAX_SUBAGENT_SCRATCHPAD_BYTES = 256 * 1024;
 
 export const brainSubagentTypeSchema = z.enum(["plugin", "general"]);
 export type BrainSubagentType = z.infer<typeof brainSubagentTypeSchema>;
@@ -13,6 +17,7 @@ export const brainSubagentStatusSchema = z.enum([
   "failed",
   "cancelled",
   "closed",
+  "interrupted",
 ]);
 export type BrainSubagentStatus = z.infer<typeof brainSubagentStatusSchema>;
 
@@ -27,7 +32,9 @@ export type BrainSubagentEventType =
   | "completed"
   | "failed"
   | "cancelled"
-  | "closed";
+  | "closed"
+  | "interrupted"
+  | "rehydrated";
 
 export type BrainSubagentRecord = {
   agentId: string;
@@ -77,6 +84,7 @@ type SubagentRow = {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  scratchpad_json?: string;
 };
 
 type EntryRow = {
@@ -97,10 +105,10 @@ type EventRow = {
   created_at: string;
 };
 
-/** Schema 59: durable Brain subagent metadata, isolated child transcripts, and structured call events. */
-export function migrateBrainSubagents(database: Database): void {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS brain_subagents (
+/** The current `brain_subagents` table; `name` lets a rebuild create it beside the old one. */
+function subagentsTableSql(name: string, ifNotExists = false): string {
+  return `
+    CREATE TABLE ${ifNotExists ? "IF NOT EXISTS " : ""}${name} (
       agent_id TEXT PRIMARY KEY,
       voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
       thread_generation INTEGER NOT NULL CHECK (thread_generation > 0),
@@ -108,45 +116,112 @@ export function migrateBrainSubagents(database: Database): void {
       task_name TEXT NOT NULL,
       plugins_json TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL
-        CHECK (status IN ('idle', 'running', 'completed', 'failed', 'cancelled', 'closed')),
+        CHECK (status IN ('idle', 'running', 'completed', 'failed', 'cancelled', 'closed', 'interrupted')),
       model_json TEXT NOT NULL,
       summary TEXT,
       last_error TEXT,
       loaded_skills_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      closed_at TEXT
+      closed_at TEXT,
+      scratchpad_json TEXT NOT NULL DEFAULT '{}'
     ) STRICT;
+  `;
+}
 
-    CREATE INDEX IF NOT EXISTS brain_subagents_session_gen
-      ON brain_subagents (voice_session_id, thread_generation, updated_at DESC);
+const CHILD_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS brain_subagent_entries (
+    agent_id TEXT NOT NULL REFERENCES brain_subagents(agent_id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    capture_role TEXT CHECK (capture_role IN ('user', 'assistant')),
+    capture_text TEXT,
+    committed_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, sequence),
+    CHECK ((capture_role IS NULL) = (capture_text IS NULL))
+  ) STRICT;
 
-    CREATE TABLE IF NOT EXISTS brain_subagent_entries (
-      agent_id TEXT NOT NULL REFERENCES brain_subagents(agent_id) ON DELETE CASCADE,
-      sequence INTEGER NOT NULL CHECK (sequence > 0),
-      kind TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      capture_role TEXT CHECK (capture_role IN ('user', 'assistant')),
-      capture_text TEXT,
-      committed_at TEXT NOT NULL,
-      PRIMARY KEY (agent_id, sequence),
-      CHECK ((capture_role IS NULL) = (capture_text IS NULL))
-    ) STRICT;
+  CREATE TABLE IF NOT EXISTS brain_subagent_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL REFERENCES brain_subagents(agent_id) ON DELETE CASCADE,
+    voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) STRICT;
+`;
 
-    CREATE TABLE IF NOT EXISTS brain_subagent_events (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      agent_id TEXT NOT NULL REFERENCES brain_subagents(agent_id) ON DELETE CASCADE,
-      voice_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-      event_type TEXT NOT NULL,
-      detail_json TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    ) STRICT;
+const INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS brain_subagents_session_gen
+    ON brain_subagents (voice_session_id, thread_generation, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS brain_subagent_events_agent
+    ON brain_subagent_events (agent_id, seq);
+  CREATE INDEX IF NOT EXISTS brain_subagent_events_session
+    ON brain_subagent_events (voice_session_id, seq);
+`;
 
-    CREATE INDEX IF NOT EXISTS brain_subagent_events_agent
-      ON brain_subagent_events (agent_id, seq);
-    CREATE INDEX IF NOT EXISTS brain_subagent_events_session
-      ON brain_subagent_events (voice_session_id, seq);
-  `);
+const SCHEMA_59_COLUMNS = [
+  "agent_id",
+  "voice_session_id",
+  "thread_generation",
+  "agent_type",
+  "task_name",
+  "plugins_json",
+  "status",
+  "model_json",
+  "summary",
+  "last_error",
+  "loaded_skills_json",
+  "created_at",
+  "updated_at",
+  "closed_at",
+].join(", ");
+const ENTRY_COLUMNS = "agent_id, sequence, kind, payload, capture_role, capture_text, committed_at";
+const EVENT_COLUMNS = "seq, agent_id, voice_session_id, event_type, detail_json, created_at";
+
+function subagentsTableIsCurrent(database: Database): boolean | undefined {
+  const row = database
+    .query<{ sql: string }, []>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'brain_subagents'",
+    )
+    .get();
+  if (!row) return undefined;
+  return row.sql.includes("'interrupted'") && row.sql.includes("scratchpad_json");
+}
+
+/**
+ * Schema 59 created the tables; schema 60 adds the `interrupted` status and `scratchpad_json`.
+ * Safe to run at any version and inside or outside a transaction. A schema 59 table is rebuilt
+ * with its child rows copied aside first, so the rebuild never cascades a delete into them, even
+ * with foreign keys enforced (SQLite ignores `PRAGMA foreign_keys` inside a transaction).
+ */
+export function migrateBrainSubagents(database: Database): void {
+  database.transaction(() => {
+    if (subagentsTableIsCurrent(database) === false) {
+      database.exec(`
+        CREATE TEMP TABLE brain_subagent_entries_v60 AS
+          SELECT ${ENTRY_COLUMNS} FROM main.brain_subagent_entries;
+        CREATE TEMP TABLE brain_subagent_events_v60 AS
+          SELECT ${EVENT_COLUMNS} FROM main.brain_subagent_events;
+        DROP TABLE main.brain_subagent_entries;
+        DROP TABLE main.brain_subagent_events;
+        ${subagentsTableSql("main.brain_subagents_v60")}
+        INSERT INTO main.brain_subagents_v60 (${SCHEMA_59_COLUMNS})
+          SELECT ${SCHEMA_59_COLUMNS} FROM main.brain_subagents;
+        DROP TABLE main.brain_subagents;
+        ALTER TABLE main.brain_subagents_v60 RENAME TO brain_subagents;
+        ${CHILD_TABLES_SQL}
+        INSERT INTO main.brain_subagent_entries (${ENTRY_COLUMNS})
+          SELECT ${ENTRY_COLUMNS} FROM temp.brain_subagent_entries_v60;
+        INSERT INTO main.brain_subagent_events (${EVENT_COLUMNS})
+          SELECT ${EVENT_COLUMNS} FROM temp.brain_subagent_events_v60 ORDER BY seq;
+        DROP TABLE temp.brain_subagent_entries_v60;
+        DROP TABLE temp.brain_subagent_events_v60;
+      `);
+    }
+    database.exec(`${subagentsTableSql("brain_subagents", true)}${CHILD_TABLES_SQL}${INDEXES_SQL}`);
+  })();
 }
 
 function parseJsonArray(raw: string): string[] {
@@ -191,13 +266,27 @@ function parseSubagentThreadId(threadId: string): string {
  * can introspect every subagent's state, skills, code-mode/MCP calls, and transcript turns.
  */
 export class BrainSubagentStore {
+  #schemaChecked = false;
+
   constructor(private readonly database: Database) {}
+
+  /**
+   * Upgrades a schema 59 table on first use. The store is built before the ledger migrates, and a
+   * ledger already at schema 59 never reruns that step, so the store checks once for itself.
+   */
+  #ready(): Database {
+    if (!this.#schemaChecked) {
+      this.#schemaChecked = true;
+      if (subagentsTableIsCurrent(this.database) === false) migrateBrainSubagents(this.database);
+    }
+    return this.database;
+  }
 
   /** Pi transcript adapter for `subagent:<agentId>` threads. */
   readonly transcripts: BrainTranscripts = {
     load: (threadId) => {
       const agentId = parseSubagentThreadId(threadId);
-      return this.database
+      return this.#ready()
         .query<EntryRow, [string]>(
           `SELECT sequence, kind, payload, capture_role, capture_text, committed_at
            FROM brain_subagent_entries WHERE agent_id = ? ORDER BY sequence`,
@@ -214,7 +303,7 @@ export class BrainSubagentStore {
     commit: (threadId, record) => {
       const agentId = parseSubagentThreadId(threadId);
       const committedAt = new Date().toISOString();
-      this.database.transaction(() => {
+      this.#ready().transaction(() => {
         const next =
           (this.database
             .query<{ last: number | null }, [string]>(
@@ -251,7 +340,7 @@ export class BrainSubagentStore {
     now?: string;
   }): BrainSubagentRecord {
     const now = input.now ?? new Date().toISOString();
-    this.database.run(
+    this.#ready().run(
       `INSERT INTO brain_subagents
        (agent_id, voice_session_id, thread_generation, agent_type, task_name, plugins_json,
         status, model_json, loaded_skills_json, created_at, updated_at)
@@ -273,7 +362,7 @@ export class BrainSubagentStore {
   }
 
   get(agentId: string): BrainSubagentRecord | undefined {
-    const row = this.database
+    const row = this.#ready()
       .query<SubagentRow, [string]>(`SELECT * FROM brain_subagents WHERE agent_id = ?`)
       .get(agentId);
     return row ? mapSubagent(row) : undefined;
@@ -294,7 +383,7 @@ export class BrainSubagentStore {
       clauses.push("status != 'closed'");
     }
     params.push(limit);
-    return this.database
+    return this.#ready()
       .query<SubagentRow, (string | number)[]>(
         `SELECT * FROM brain_subagents WHERE ${clauses.join(" AND ")}
          ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
@@ -310,7 +399,7 @@ export class BrainSubagentStore {
   ): BrainSubagentRecord | undefined {
     const now = details.now ?? new Date().toISOString();
     const closedAt = status === "closed" ? now : null;
-    this.database.run(
+    this.#ready().run(
       `UPDATE brain_subagents
        SET status = ?,
            summary = CASE WHEN ? THEN ? ELSE summary END,
@@ -332,21 +421,77 @@ export class BrainSubagentStore {
     return this.get(agentId);
   }
 
-  /** Marks any in-memory subagents left `idle`/`running` by a prior crashed/restarted daemon as cancelled. */
+  /**
+   * Startup sweep: a turn that was `running` when the daemon stopped can't still be running, so it
+   * becomes `interrupted` (with an event saying so) and can be resumed by `send_input`. Idle and
+   * completed subagents keep their state and survive the restart.
+   */
   abandonUnsettled(now = new Date().toISOString()): number {
-    const result = this.database.run(
-      `UPDATE brain_subagents
-       SET status = 'cancelled',
-           last_error = COALESCE(last_error, 'Daemon restarted before subagent completed.'),
-           updated_at = ?
-       WHERE status IN ('idle', 'running')`,
-      [now],
+    const database = this.#ready();
+    return database.transaction(() => {
+      const swept = database
+        .query<{ agent_id: string; voice_session_id: string }, []>(
+          `SELECT agent_id, voice_session_id FROM brain_subagents WHERE status = 'running'`,
+        )
+        .all();
+      if (swept.length === 0) return 0;
+      database.run(
+        `UPDATE brain_subagents
+         SET status = 'interrupted',
+             last_error = COALESCE(last_error, 'Daemon restarted while subagent was running.'),
+             updated_at = ?
+         WHERE status = 'running'`,
+        [now],
+      );
+      for (const row of swept) {
+        this.appendEvent(
+          row.agent_id,
+          row.voice_session_id,
+          "interrupted",
+          { reason: "daemon_restart" },
+          now,
+        );
+      }
+      return swept.length;
+    })();
+  }
+
+  /** Same as `abandonUnsettled`, named for what it does at daemon startup. */
+  sweepInterruptedOnStartup(now = new Date().toISOString()): number {
+    return this.abandonUnsettled(now);
+  }
+
+  /** The subagent's persisted code-mode `store()` values, or an empty object. */
+  getScratchpad(agentId: string): Record<string, unknown> {
+    const row = this.#ready()
+      .query<{ scratchpad_json: string }, [string]>(
+        `SELECT scratchpad_json FROM brain_subagents WHERE agent_id = ?`,
+      )
+      .get(agentId);
+    return row ? safeJsonObject(row.scratchpad_json) : {};
+  }
+
+  /**
+   * Replaces the subagent's scratchpad and returns what was kept. String values are scrubbed of
+   * credentials and environment secrets, and anything larger than `MAX_SUBAGENT_SCRATCHPAD_BYTES`
+   * is refused whole, before anything is written.
+   */
+  setScratchpad(
+    agentId: string,
+    scratchpad: Record<string, unknown>,
+    now = new Date().toISOString(),
+  ): Record<string, unknown> {
+    const { safe, serialized } = serializeScratchpad(scratchpad);
+    const result = this.#ready().run(
+      `UPDATE brain_subagents SET scratchpad_json = ?, updated_at = ? WHERE agent_id = ?`,
+      [serialized, now, agentId],
     );
-    return result.changes;
+    if (result.changes !== 1) throw new Error(`Subagent "${agentId}" does not exist.`);
+    return safe;
   }
 
   recordLoadedSkill(agentId: string, skillKey: string, now = new Date().toISOString()): void {
-    this.database.transaction(() => {
+    this.#ready().transaction(() => {
       const existing = this.get(agentId);
       if (!existing) return;
       if (existing.loadedSkills.includes(skillKey)) return;
@@ -365,7 +510,7 @@ export class BrainSubagentStore {
     detail: Record<string, unknown>,
     now = new Date().toISOString(),
   ): void {
-    this.database.run(
+    this.#ready().run(
       `INSERT INTO brain_subagent_events (agent_id, voice_session_id, event_type, detail_json, created_at)
        VALUES (?, ?, ?, ?, ?)`,
       [agentId, voiceSessionId, eventType, JSON.stringify(detail), now],
@@ -374,7 +519,7 @@ export class BrainSubagentStore {
 
   listEvents(agentId: string, limit = 50): BrainSubagentEventRecord[] {
     const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
-    return this.database
+    return this.#ready()
       .query<EventRow, [string, number]>(
         `SELECT seq, agent_id, voice_session_id, event_type, detail_json, created_at
          FROM (
@@ -398,7 +543,7 @@ export class BrainSubagentStore {
 
   readTranscriptTurns(agentId: string, limit = 20): BrainSubagentTranscriptTurn[] {
     const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.database
+    const rows = this.#ready()
       .query<EntryRow, [string, number]>(
         `SELECT sequence, kind, payload, capture_role, capture_text, committed_at
          FROM (
@@ -435,6 +580,57 @@ export class BrainSubagentStore {
     }
     return turns.slice(-bounded);
   }
+}
+
+/**
+ * Scrubs every string value in a scratchpad of credential shapes and environment secrets. Key
+ * names are kept as they are, so a stored `nextPageToken` cursor is not redacted by its name.
+ */
+export function sanitizeScratchpad(scratchpad: Record<string, unknown>): Record<string, unknown> {
+  const secrets = new Set(environmentSecrets(process.env));
+  const scrub = (value: unknown): unknown => {
+    if (typeof value === "string") return sanitize({ value }, secrets).value;
+    if (Array.isArray(value)) return value.map(scrub);
+    if (value !== null && typeof value === "object") {
+      const copy: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value)) {
+        Object.defineProperty(copy, key, {
+          value: scrub(item),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
+    }
+    return value;
+  };
+  const plain = JSON.parse(JSON.stringify(scratchpad) ?? "{}") as unknown;
+  const safe = scrub(plain);
+  return safe !== null && typeof safe === "object" && !Array.isArray(safe)
+    ? (safe as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * Scrubs and serializes a scratchpad, refusing one over the size limit whole rather than silently
+ * cutting values a later turn depends on.
+ */
+export function serializeScratchpad(scratchpad: Record<string, unknown>): {
+  safe: Record<string, unknown>;
+  serialized: string;
+} {
+  const tooLarge = (bytes: number) =>
+    new Error(
+      `Subagent scratchpad is ${bytes} bytes; the limit is ${MAX_SUBAGENT_SCRATCHPAD_BYTES} bytes. Store a filtered or paginated subset instead.`,
+    );
+  const rawBytes = Buffer.byteLength(JSON.stringify(scratchpad) ?? "{}", "utf8");
+  if (rawBytes > MAX_SUBAGENT_SCRATCHPAD_BYTES) throw tooLarge(rawBytes);
+  const safe = sanitizeScratchpad(scratchpad);
+  const serialized = JSON.stringify(safe);
+  const bytes = Buffer.byteLength(serialized, "utf8");
+  if (bytes > MAX_SUBAGENT_SCRATCHPAD_BYTES) throw tooLarge(bytes);
+  return { safe, serialized };
 }
 
 function safeJsonObject(raw: string): Record<string, unknown> {
@@ -479,4 +675,12 @@ function extractMessageTurn(
   } catch {
     // Ignore malformed payload.
   }
+}
+
+/** Daemon startup sweep: marks turns left `running` by a stopped daemon `interrupted`. */
+export function sweepInterruptedOnStartup(
+  store: BrainSubagentStore,
+  now = new Date().toISOString(),
+): number {
+  return store.abandonUnsettled(now);
 }

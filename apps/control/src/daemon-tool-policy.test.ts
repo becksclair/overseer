@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperatorAvailability } from "@overseer/operator-contract";
-import { type DaemonApprovalCommand, type DaemonToolScope } from "./daemon-tool-approvals.ts";
+import {
+  notifyDaemonToolApprovalsChanged,
+  type DaemonApprovalCommand,
+  type DaemonToolScope,
+} from "./daemon-tool-approvals.ts";
 import {
   DaemonToolPolicy,
   daemonPolicyToolNames,
@@ -377,6 +381,8 @@ test("a proposed removal waits for the owner's durable decision and reports it",
     const expiry = policy.awaitDecision(third, live);
     await Bun.sleep(30);
     now += 3 * 60 * 1_000;
+    // Waiters sleep until their real deadline; a test that moves its clock wakes them itself.
+    notifyDaemonToolApprovalsChanged(ledger.database, third);
     expect(await expiry).toEqual({ kind: "approval", approvalId: third, outcome: "expired" });
     expect(() => policy.respond(response(third, "late-approve"), () => originalScope)).toThrow(
       /expired/,
@@ -409,6 +415,7 @@ test("a proposed removal waits for the owner's durable decision and reports it",
     const stuck = policy.awaitDecision(fourth, live);
     await Bun.sleep(30);
     now += 3 * 60 * 1_000;
+    notifyDaemonToolApprovalsChanged(ledger.database);
     expect(await stuck).toEqual({ kind: "approval", approvalId: fourth, outcome: "indeterminate" });
     expect(broker.listRules()).toEqual([slow, expiring, cancelled]);
   } finally {
@@ -475,7 +482,8 @@ test("a rule that changes or disappears ends the wait without touching a claimed
       const waiting = policy.awaitDecision(approvalId, live);
       store.removeRule(rule.id);
       if (replaced) store.addRule({ ...rule, action: "nudge" });
-      // The clock is fixed, so only the rule can end this wait.
+      // The clock is fixed, so only the rule can end this wait. Whoever edits a rule wakes waiters.
+      notifyDaemonToolApprovalsChanged(ledger.database);
       expect(await waiting).toEqual({
         kind: "denied",
         reason: "The watch rule changed before the owner answered",
@@ -500,6 +508,56 @@ test("a rule that changes or disappears ends the wait without touching a claimed
       duplicate: true,
       outcome: { status: "succeeded" },
     });
+  } finally {
+    ledger.close();
+  }
+});
+
+test("an idle approval reads nothing while it waits and wakes as soon as the answer commits", async () => {
+  const ledger = new Ledger(":memory:");
+  try {
+    const currentScope = () => originalScope;
+    const broker = new WatchRulesBroker({ store: new WatchRuleStore(ledger.database) });
+    const policy = new DaemonToolPolicy(ledger);
+    const user = policy.bind("user", currentScope);
+    const rule = broker.addRule({ name: "Idle rule", action: "badge" });
+    const { approvalId } = approvalFrom(user.invoke("remove_watch_rule", { ruleId: rule.id }));
+    let resolvedAt = 0;
+    const waiting = policy.awaitDecision(approvalId, { isCurrent: () => true }).then((result) => {
+      resolvedAt = performance.now();
+      return result;
+    });
+
+    const reads: string[] = [];
+    const query = ledger.database.query.bind(ledger.database);
+    const prepare = ledger.database.prepare.bind(ledger.database);
+    const count = (sql: string) => {
+      if (/^\s*SELECT/iu.test(sql)) reads.push(sql);
+    };
+    const spies = [
+      spyOn(ledger.database, "query").mockImplementation(((sql: string) => {
+        count(sql);
+        return query(sql);
+      }) as typeof ledger.database.query),
+      spyOn(ledger.database, "prepare").mockImplementation(((sql: string) => {
+        count(sql);
+        return prepare(sql);
+      }) as typeof ledger.database.prepare),
+    ];
+    try {
+      // The old loop read the row ten times a second; an idle wait now reads nothing.
+      await Bun.sleep(350);
+      expect(reads).toEqual([]);
+
+      policy.respond(response(approvalId, "idle-deny", "deny"), currentScope);
+      const committedAt = performance.now();
+      reads.length = 0;
+      expect(await waiting).toEqual({ kind: "approval", approvalId, outcome: "denied" });
+      expect(resolvedAt - committedAt).toBeLessThan(5);
+      expect(reads).toHaveLength(1);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   } finally {
     ledger.close();
   }

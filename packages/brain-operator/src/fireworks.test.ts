@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BrainOperatorManager } from "./index.ts";
-import { fireworksRoute } from "./fireworks.ts";
+import { FIREWORKS_CONTEXT_WINDOW, fireworksRoute } from "./fireworks.ts";
 import { requestedModel } from "./requested-model.ts";
 import { startCompletionsFixture } from "./testing/completions-fixture.ts";
 import { freshTestDirectory } from "./testing/test-directory.ts";
@@ -61,12 +61,13 @@ for (const [id, other, checkpoint] of [
 ] as const) {
   test(`Fireworks ${checkpoint} reports only its own High request and refuses a different router`, async () => {
     const route = fireworksRoute(undefined, [], "http://127.0.0.1:1/v1", id);
+    expect(FIREWORKS_CONTEXT_WINDOW).toBe(1_048_576);
     expect(route.model).toMatchObject({
       id,
       provider: "fireworks",
       name: `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
       input: ["text", "image"],
-      contextWindow: 128000,
+      contextWindow: 1_048_576,
       maxTokens: 8192,
     });
     expect(route.streamOptions).toEqual({ maxTokens: 8192, maxRetries: 0 });
@@ -129,5 +130,61 @@ test("a plain Brain question survives an overloaded router, and only that refusa
     }
   } finally {
     fixture.stop();
+  }
+});
+
+test("production Fireworks requests always set stream_options.include_usage and context_length_exceeded_behavior", async () => {
+  const key = join(await freshTestDirectory("fireworks-usage-"), "key");
+  await writeFile(key, "fw_synthetic\n", { mode: 0o600 });
+  const receivedBodies: Array<Record<string, unknown>> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = (await req.json()) as Record<string, unknown>;
+      receivedBodies.push(body);
+      const text = {
+        model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+      };
+      const usage = {
+        model: "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        choices: [],
+        usage: {
+          prompt_tokens: 100,
+          completion_tokens: 12,
+          total_tokens: 112,
+          prompt_tokens_details: { cached_tokens: 40 },
+          completion_tokens_details: { reasoning_tokens: 5 },
+        },
+      };
+      return new Response(
+        `data: ${JSON.stringify(text)}\n\ndata: ${JSON.stringify(usage)}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const manager = new BrainOperatorManager({
+    systemPrompt: "Synthetic usage test",
+    fireworksKeyFile: key,
+    fireworksTestBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+  });
+  try {
+    const operator = await manager.create("usage-test", 1, {
+      instanceId: "fireworks",
+      model: latest,
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+    const events = await operator.events();
+    await operator.dispatch({ kind: "prompt", text: "Hello", commandId: "u1" });
+    for await (const event of events) {
+      if (["completed", "failed", "cancelled"].includes(event.kind)) break;
+    }
+    expect(receivedBodies).toHaveLength(1);
+    expect(receivedBodies[0]?.stream_options).toEqual({ include_usage: true });
+    expect(receivedBodies[0]?.context_length_exceeded_behavior).toBe("error");
+  } finally {
+    await manager.close();
+    server.stop(true);
   }
 });

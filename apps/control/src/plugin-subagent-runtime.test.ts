@@ -269,3 +269,145 @@ test("PluginSubagentRuntime auto-loads single-skill plugins, warms MCP lazily vi
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("codemode store() and load() persist across a runtime rebuilt from SQLite after a restart", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-plugin-store-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const path = join(root, "ledger.sqlite");
+  const sessionId = "session-store-1";
+  const pluginDir = join(pluginsRoot, "notes-plugin");
+  mkdirSync(join(pluginDir, "skills/notes-guide"), { recursive: true });
+  writeFileSync(
+    join(pluginDir, "plugin.json"),
+    JSON.stringify({
+      $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+      name: "notes-plugin",
+      description: "Notes",
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, "skills/notes-guide/SKILL.md"),
+    "---\nname: notes-guide\ndescription: Notes guide.\n---\nPage through notes ten at a time.\n",
+  );
+
+  let ledger = new Ledger(path);
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+  ledger.subagents.create({
+    agentId: "ag_store",
+    voiceSessionId: sessionId,
+    threadGeneration: 1,
+    agentType: "plugin",
+    taskName: "Page notes",
+    plugins: ["notes-plugin"],
+    model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+  });
+  const catalog = await discoverPortablePluginPackages([pluginsRoot]);
+  const open = (current: Ledger, resumed = false) => {
+    const pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(current.database),
+      stateStore: current.plugins,
+      stateDirectory: stateDir,
+      roots: [pluginsRoot],
+    });
+    const record = current.subagents.get("ag_store")!;
+    return createPluginSubagentRuntime({
+      agentId: "ag_store",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      pool,
+      store: current.subagents,
+      ...(resumed && { initialLoadedSkills: record.loadedSkills }),
+    }).then((runtime) => ({ runtime, pool }));
+  };
+  type Run = { data: { ok: boolean; value?: unknown; storeWarning?: string } };
+  const run = async (runtime: { binding: { invoke: Function } }, code: string) =>
+    (await runtime.binding.invoke(
+      "codemode",
+      { code },
+      { toolCallId: crypto.randomUUID() },
+    )) as Run;
+
+  try {
+    const first = await open(ledger);
+    try {
+      expect(first.runtime.systemPrompt).toContain("`store(key, value)` and `load(key)`");
+      expect(first.runtime.loadedSkills()).toEqual(["notes-plugin/notes-guide"]);
+      const stored = await run(
+        first.runtime,
+        `store("rows", [1, 2, 3]); store("cursor", "page-2"); return load("cursor");`,
+      );
+      expect(stored.data).toMatchObject({ ok: true, value: "page-2" });
+      expect(ledger.subagents.getScratchpad("ag_store")).toEqual({
+        rows: [1, 2, 3],
+        cursor: "page-2",
+      });
+
+      // An oversize write is refused whole: nothing changes in memory or SQLite.
+      const oversize = await run(
+        first.runtime,
+        `store("cursor", "page-3"); for (const k of ["a", "b", "c"]) store(k, "x".repeat(100000)); return true;`,
+      );
+      expect(oversize.data).toMatchObject({ ok: true });
+      expect(oversize.data.storeWarning).toContain("limit is 262144 bytes");
+      expect(ledger.subagents.getScratchpad("ag_store")).toEqual({
+        rows: [1, 2, 3],
+        cursor: "page-2",
+      });
+      expect(
+        (await run(first.runtime, `return [load("cursor"), load("a") ?? null];`)).data.value,
+      ).toEqual(["page-2", null]);
+
+      // Values containing URL query parameters stay lossless in memory for the current session
+      // while SQLite stores the sanitized copy and surfaces a storeWarning naming the key.
+      const sanitized = await run(
+        first.runtime,
+        `store("nextUrl", "https://api.example.com/items?pageToken=tok123&code=abc"); return load("nextUrl");`,
+      );
+      expect(sanitized.data).toMatchObject({
+        ok: true,
+        value: "https://api.example.com/items?pageToken=tok123&code=abc",
+      });
+      expect(sanitized.data.storeWarning).toContain("nextUrl");
+      expect((await run(first.runtime, `return load("nextUrl");`)).data.value).toBe(
+        "https://api.example.com/items?pageToken=tok123&code=abc",
+      );
+      expect(String(ledger.subagents.getScratchpad("ag_store").nextUrl)).not.toContain("abc");
+      await run(first.runtime, `store("nextUrl", undefined); return true;`);
+    } finally {
+      await first.runtime.close();
+      await first.pool.close();
+    }
+    ledger.close();
+
+    // A new daemon process: the runtime is rebuilt only from what SQLite kept.
+    ledger = new Ledger(path);
+    const skillEventsBefore = ledger.subagents
+      .listEvents("ag_store")
+      .filter((event) => event.eventType === "skill_loaded").length;
+    expect(skillEventsBefore).toBe(1);
+    const second = await open(ledger, true);
+    try {
+      expect(second.runtime.loadedSkills()).toEqual(["notes-plugin/notes-guide"]);
+      expect(second.runtime.systemPrompt).toContain("Page through notes ten at a time.");
+      expect(
+        ledger.subagents.listEvents("ag_store").filter((e) => e.eventType === "skill_loaded"),
+      ).toHaveLength(1);
+      const resumed = await run(
+        second.runtime,
+        `const cursor = load("cursor"); store("cursor", "page-3"); return { cursor, rows: load("rows").length };`,
+      );
+      expect(resumed.data).toMatchObject({ ok: true, value: { cursor: "page-2", rows: 3 } });
+      expect(ledger.subagents.getScratchpad("ag_store")).toEqual({
+        rows: [1, 2, 3],
+        cursor: "page-3",
+      });
+    } finally {
+      await second.runtime.close();
+      await second.pool.close();
+    }
+  } finally {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

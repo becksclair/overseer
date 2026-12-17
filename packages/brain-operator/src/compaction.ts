@@ -1,0 +1,518 @@
+/**
+ * Neutral context compaction helpers for `@overseer/brain-operator` (ADR 0001: no Pi types in exports).
+ */
+
+export type CompactionThresholds = {
+  backgroundTriggerTokens: number;
+  compactAtTokens: number;
+  keepRecentTokens: number;
+};
+
+export type CompactionSummarizeInput = {
+  messages: readonly unknown[];
+  previousSummary?: string;
+  signal?: AbortSignal;
+};
+
+export type CompactionConfig = Partial<CompactionThresholds> & {
+  enabled?: boolean;
+  modelOverrides?: Record<string, Partial<CompactionThresholds>>;
+  summarize?: (input: CompactionSummarizeInput) => Promise<string>;
+};
+
+export type CompactionCut<T = unknown> = {
+  cutIndex: number;
+  toSummarize: T[];
+  toKeep: T[];
+};
+
+export type CompactionRecordPayload = {
+  summary: string;
+  firstKeptSequence: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  compactedAt: string;
+  model?: string;
+};
+
+export const DEFAULT_COMPACTION_CONFIG: Readonly<CompactionThresholds> = {
+  backgroundTriggerTokens: 360_000,
+  compactAtTokens: 400_000,
+  keepRecentTokens: 40_000,
+};
+
+export const COMPACTION_SUMMARY_PREFIX = "[Compacted conversation summary]\n";
+
+const CHARS_PER_TOKEN = 4;
+const IMAGE_TOKENS = 1_200;
+const MAX_FORMAT_CHARS = 120_000;
+const MAX_EXTRACTIVE_CHARS = 4_000;
+
+const OVERFLOW_PATTERNS: readonly RegExp[] = [
+  /context_length_exceeded/i,
+  /maximum context length/i,
+  /context window(?:\s+(?:exceeded|limit|full|overflow))?/i,
+  /exceeds?\s+(?:the\s+)?(?:model'?s?\s+)?(?:maximum\s+)?context/i,
+  /prompt is too long/i,
+  /input is too long/i,
+  /too many tokens/i,
+  /token limit exceeded/i,
+  /exceeds?\s+(?:the\s+)?maximum\s+(?:number\s+of\s+)?tokens/i,
+  /maximum number of tokens/i,
+  /reduce the length of the messages/i,
+];
+
+type MessageLike = {
+  role?: unknown;
+  content?: unknown;
+  timestamp?: unknown;
+  stopReason?: unknown;
+  toolCallId?: unknown;
+  toolName?: unknown;
+  toolsAdded?: unknown;
+  toolsRemoved?: unknown;
+  usage?: {
+    input?: unknown;
+    output?: unknown;
+    cacheRead?: unknown;
+    cacheWrite?: unknown;
+    totalTokens?: unknown;
+  };
+};
+
+function asMessage(value: unknown): MessageLike | undefined {
+  return value !== null && typeof value === "object" ? (value as MessageLike) : undefined;
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function finiteNonNegative(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Resolves effective compaction thresholds for `modelId` and `contextWindow`, applying per-model
+ * overrides and clamping safely when `contextWindow` is smaller than the configured ceiling.
+ */
+export function effectiveCompactionThresholds(
+  modelId: string,
+  contextWindow: number,
+  config?: CompactionConfig,
+): CompactionThresholds {
+  const override = config?.modelOverrides?.[modelId];
+  let compactAtTokens =
+    override?.compactAtTokens ??
+    config?.compactAtTokens ??
+    DEFAULT_COMPACTION_CONFIG.compactAtTokens;
+  let backgroundTriggerTokens =
+    override?.backgroundTriggerTokens ??
+    config?.backgroundTriggerTokens ??
+    DEFAULT_COMPACTION_CONFIG.backgroundTriggerTokens;
+  let keepRecentTokens =
+    override?.keepRecentTokens ??
+    config?.keepRecentTokens ??
+    DEFAULT_COMPACTION_CONFIG.keepRecentTokens;
+
+  if (Number.isFinite(contextWindow) && contextWindow > 0) {
+    compactAtTokens = Math.min(compactAtTokens, Math.floor(contextWindow * 0.85));
+  }
+  compactAtTokens = Math.max(1, Math.floor(compactAtTokens));
+  backgroundTriggerTokens = Math.max(
+    0,
+    Math.min(Math.floor(backgroundTriggerTokens), Math.floor(compactAtTokens * 0.9)),
+  );
+  keepRecentTokens = Math.max(
+    0,
+    Math.min(Math.floor(keepRecentTokens), Math.floor(compactAtTokens * 0.25)),
+  );
+
+  return {
+    backgroundTriggerTokens,
+    compactAtTokens,
+    keepRecentTokens,
+  };
+}
+
+/** Fast heuristic token estimate for a single message (char/4 + fixed image token estimate). */
+export function estimateMessageTokens(message: unknown): number {
+  const msg = asMessage(message);
+  if (!msg) return 0;
+
+  let chars = 0;
+  let imageTokens = 0;
+
+  if (typeof msg.content === "string") {
+    chars += msg.content.length;
+  } else if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue;
+      const block = part as Record<string, unknown>;
+      if (block.type === "text" && typeof block.text === "string") {
+        chars += block.text.length;
+      } else if (block.type === "thinking" && typeof block.thinking === "string") {
+        chars += block.thinking.length;
+      } else if (block.type === "toolCall") {
+        if (typeof block.name === "string") chars += block.name.length;
+        chars += safeJsonStringify(block.arguments).length;
+      } else if (block.type === "image" || block.type === "image_url") {
+        imageTokens += IMAGE_TOKENS;
+      } else {
+        chars += safeJsonStringify(block).length;
+      }
+    }
+  }
+
+  if (msg.role === "system") {
+    if (Array.isArray(msg.toolsAdded) && msg.toolsAdded.length) {
+      chars += safeJsonStringify(msg.toolsAdded).length;
+    }
+    if (Array.isArray(msg.toolsRemoved) && msg.toolsRemoved.length) {
+      chars += safeJsonStringify(msg.toolsRemoved).length;
+    }
+  }
+
+  return Math.ceil(chars / CHARS_PER_TOKEN) + imageTokens;
+}
+
+function assistantUsageTokens(message: MessageLike): number {
+  if (message.role !== "assistant" || !message.usage) return 0;
+  if (message.stopReason === "aborted" || message.stopReason === "error") return 0;
+  const total = finiteNonNegative(message.usage.totalTokens);
+  if (total > 0) return total;
+  const input = finiteNonNegative(message.usage.input);
+  const cacheRead = finiteNonNegative(message.usage.cacheRead);
+  const cacheWrite = finiteNonNegative(message.usage.cacheWrite);
+  const output = finiteNonNegative(message.usage.output);
+  return input + cacheRead + cacheWrite + output;
+}
+
+/**
+ * Estimates total context tokens for `messages`, preferring provider-reported usage on the latest
+ * applicable assistant turn plus heuristic estimates for all messages after it.
+ */
+export function estimateMessagesTokens(messages: readonly unknown[]): number {
+  let latestPrefixTimestamp = Number.NEGATIVE_INFINITY;
+  let lastUsageIndex = -1;
+  let lastUsageTokens = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = asMessage(messages[i]);
+    if (!msg) continue;
+    const ts =
+      typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
+        ? msg.timestamp
+        : undefined;
+    if (msg.role === "assistant") {
+      // A newer prefix message (such as a compaction summary) invalidates older usage totals.
+      const usageApplies =
+        ts === undefined ||
+        latestPrefixTimestamp === Number.NEGATIVE_INFINITY ||
+        ts >= latestPrefixTimestamp;
+      const usage = usageApplies ? assistantUsageTokens(msg) : 0;
+      if (usage > 0) {
+        lastUsageIndex = i;
+        lastUsageTokens = usage;
+      }
+    }
+    if (ts !== undefined && ts > latestPrefixTimestamp) {
+      latestPrefixTimestamp = ts;
+    }
+  }
+
+  if (lastUsageIndex >= 0) {
+    let trailing = 0;
+    for (let i = lastUsageIndex + 1; i < messages.length; i++) {
+      trailing += estimateMessageTokens(messages[i]);
+    }
+    return lastUsageTokens + trailing;
+  }
+
+  let total = 0;
+  for (const message of messages) {
+    total += estimateMessageTokens(message);
+  }
+  return total;
+}
+
+function toolCallIdsOf(message: unknown): string[] {
+  const msg = asMessage(message);
+  if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return [];
+  const ids: string[] = [];
+  for (const block of msg.content) {
+    if (
+      block &&
+      typeof block === "object" &&
+      (block as Record<string, unknown>).type === "toolCall" &&
+      typeof (block as Record<string, unknown>).id === "string" &&
+      (block as Record<string, unknown>).id !== ""
+    ) {
+      ids.push((block as Record<string, unknown>).id as string);
+    }
+  }
+  return ids;
+}
+
+function toolResultCallIdOf(message: unknown): string | undefined {
+  const msg = asMessage(message);
+  if (msg?.role !== "toolResult") return undefined;
+  return typeof msg.toolCallId === "string" && msg.toolCallId !== "" ? msg.toolCallId : undefined;
+}
+
+const FENCED_COMPACTION =
+  /^<untrusted_data_([0-9a-f]{32}) source="compaction">([\s\S]*)<\/untrusted_data_\1>$/;
+
+export function isCompactionSummaryMessage(message: unknown): boolean {
+  const msg = asMessage(message);
+  if (msg?.role !== "user") return false;
+  if (typeof msg.content === "string") return msg.content.startsWith(COMPACTION_SUMMARY_PREFIX);
+  if (Array.isArray(msg.content) && msg.content.length > 0) {
+    const first = msg.content[0] as Record<string, unknown> | undefined;
+    return (
+      first?.type === "text" &&
+      typeof first.text === "string" &&
+      first.text.startsWith(COMPACTION_SUMMARY_PREFIX)
+    );
+  }
+  return false;
+}
+
+export function extractPreviousCompactionSummary(messages: readonly unknown[]): string | undefined {
+  for (const message of messages) {
+    if (!isCompactionSummaryMessage(message)) continue;
+    const msg = asMessage(message)!;
+    const text =
+      typeof msg.content === "string"
+        ? msg.content
+        : typeof (msg.content as Array<{ text?: unknown }>)[0]?.text === "string"
+          ? ((msg.content as Array<{ text: string }>)[0]!.text as string)
+          : "";
+    const body = text.slice(COMPACTION_SUMMARY_PREFIX.length).trim();
+    if (!body) continue;
+    const fenced = FENCED_COMPACTION.exec(body);
+    if (fenced?.[2]) {
+      try {
+        const parsed: unknown = JSON.parse(fenced[2]);
+        if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
+      } catch {
+        // Fall through to raw fenced text.
+      }
+      return fenced[2].trim();
+    }
+    return body;
+  }
+  return undefined;
+}
+
+/**
+ * Selects a compaction cut point that preserves any leading system message, retains roughly
+ * `keepRecentTokens` of the newest history, and never splits an assistant `toolCall` from its
+ * matching `toolResult` messages.
+ */
+export function selectCut<T>(
+  messages: readonly T[],
+  keepRecentTokens: number,
+): CompactionCut<T> | undefined {
+  if (messages.length === 0) return undefined;
+
+  const startIndex = asMessage(messages[0])?.role === "system" ? 1 : 0;
+  const nonSystemCount = messages
+    .slice(startIndex)
+    .filter((m) => asMessage(m)?.role !== "system" && !isCompactionSummaryMessage(m)).length;
+  // Require more than one non-system exchange so a single turn is never trivially compacted.
+  if (nonSystemCount <= 2) return undefined;
+
+  const budget = Math.max(0, keepRecentTokens);
+  let keptTokens = 0;
+  let cutIndex = messages.length;
+  for (let i = messages.length - 1; i >= startIndex; i--) {
+    const tokens = estimateMessageTokens(messages[i]);
+    if (cutIndex < messages.length && keptTokens + tokens > budget) {
+      break;
+    }
+    keptTokens += tokens;
+    cutIndex = i;
+  }
+
+  // Index toolCallId -> assistant message index for O(1) lookup.
+  const callIndexById = new Map<string, number>();
+  for (let i = startIndex; i < messages.length; i++) {
+    for (const id of toolCallIdsOf(messages[i])) {
+      callIndexById.set(id, i);
+    }
+  }
+
+  // Tool-pair safety invariant: pull matching assistant toolCall messages into the kept suffix
+  // whenever any kept toolResult references them.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const keptCallIds = new Set<string>();
+    for (let i = cutIndex; i < messages.length; i++) {
+      for (const id of toolCallIdsOf(messages[i])) {
+        keptCallIds.add(id);
+      }
+    }
+    for (let i = cutIndex; i < messages.length; i++) {
+      const resultId = toolResultCallIdOf(messages[i]);
+      if (resultId && !keptCallIds.has(resultId)) {
+        const owner = callIndexById.get(resultId);
+        if (owner !== undefined && owner < cutIndex) {
+          cutIndex = owner;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Never start the kept suffix with an orphaned toolResult that has no matching toolCall.
+  while (cutIndex < messages.length) {
+    const msg = asMessage(messages[cutIndex]);
+    if (msg?.role !== "toolResult") break;
+    const resultId = toolResultCallIdOf(msg);
+    const owner = resultId ? callIndexById.get(resultId) : undefined;
+    if (owner !== undefined && owner >= cutIndex) break;
+    cutIndex++;
+  }
+
+  // Avoid keeping a stale compaction summary as the first kept item when compacting again.
+  while (cutIndex < messages.length && isCompactionSummaryMessage(messages[cutIndex])) {
+    cutIndex++;
+  }
+
+  if (cutIndex <= startIndex || cutIndex >= messages.length) return undefined;
+
+  const toSummarize = messages.slice(startIndex, cutIndex);
+  const meaningfulPrefix = toSummarize.some(
+    (m) => asMessage(m)?.role !== "system" && !isCompactionSummaryMessage(m),
+  );
+  if (!meaningfulPrefix) return undefined;
+
+  const toKeep = messages.slice(cutIndex);
+  return { cutIndex, toSummarize, toKeep };
+}
+
+function extractErrorText(errorOrMessage: unknown): string {
+  if (typeof errorOrMessage === "string") return errorOrMessage;
+  if (errorOrMessage instanceof Error) return errorOrMessage.message;
+  if (errorOrMessage && typeof errorOrMessage === "object") {
+    const record = errorOrMessage as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const key of ["errorMessage", "message", "code", "type"]) {
+      if (typeof record[key] === "string") parts.push(record[key] as string);
+    }
+    if (record.error && typeof record.error === "object") {
+      parts.push(extractErrorText(record.error));
+    }
+    return parts.join(" ");
+  }
+  return "";
+}
+
+/** Detects provider context-length-exceeded errors across Fireworks, OpenAI, Anthropic, and Ollama. */
+export function isContextOverflowError(errorOrMessage: unknown): boolean {
+  const text = extractErrorText(errorOrMessage);
+  if (!text) return false;
+  return OVERFLOW_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function snippetOf(message: unknown, maxPerMessage: number, includeToolResults = true): string {
+  const msg = asMessage(message);
+  if (!msg) return "";
+  const role = typeof msg.role === "string" ? msg.role : "unknown";
+  if (role === "system") return "";
+  if (role === "toolResult" && !includeToolResults) {
+    const toolName = typeof msg.toolName === "string" ? msg.toolName : "unknown";
+    return `tool:${toolName}: [result omitted]`;
+  }
+
+  const parts: string[] = [];
+  if (typeof msg.content === "string") {
+    if (msg.content.trim()) parts.push(msg.content.trim());
+  } else if (Array.isArray(msg.content)) {
+    for (const raw of msg.content) {
+      if (!raw || typeof raw !== "object") continue;
+      const block = raw as Record<string, unknown>;
+      if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+        parts.push(block.text.trim());
+      } else if (block.type === "toolCall" && typeof block.name === "string") {
+        const args = safeJsonStringify(block.arguments).slice(0, 200);
+        parts.push(`[tool_call ${block.name}(${args})]`);
+      } else if (block.type === "image" || block.type === "image_url") {
+        parts.push("[image]");
+      }
+    }
+  }
+  if (!parts.length) return "";
+  const label =
+    role === "toolResult" && typeof msg.toolName === "string" ? `tool:${msg.toolName}` : role;
+  const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+  const clipped = joined.length > maxPerMessage ? `${joined.slice(0, maxPerMessage - 1)}…` : joined;
+  return `${label}: ${clipped}`;
+}
+
+/** Renders a bounded plain-text transcript segment for compaction summarization. */
+export function formatMessagesForCompaction(
+  messages: readonly unknown[],
+  maxChars = MAX_FORMAT_CHARS,
+): string {
+  const lines: string[] = [];
+  let used = 0;
+  for (const message of messages) {
+    if (isCompactionSummaryMessage(message)) continue;
+    const line = snippetOf(message, 2_000);
+    if (!line) continue;
+    if (used + line.length + 1 > maxChars) {
+      const remaining = maxChars - used - 16;
+      if (remaining > 40) lines.push(`${line.slice(0, remaining)}…`);
+      lines.push("[earlier details truncated]");
+      break;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Bounded deterministic fallback summary used when the compaction LLM call fails or is unavailable,
+ * ensuring compaction never bricks a thread.
+ */
+export function extractiveCompactionSummary(
+  messages: readonly unknown[],
+  previousSummary?: string,
+): string {
+  const sections: string[] = [];
+  if (previousSummary?.trim()) {
+    const trimmed = previousSummary.trim();
+    const priorCap = Math.floor(MAX_EXTRACTIVE_CHARS * 0.4);
+    sections.push(
+      `Earlier summary: ${trimmed.length > priorCap ? `${trimmed.slice(0, priorCap - 1)}…` : trimmed}`,
+    );
+  }
+  const budget = MAX_EXTRACTIVE_CHARS - sections.join("\n").length - 64;
+  const lines: string[] = [];
+  let used = 0;
+  const maxPerLine = 240;
+  for (const message of messages) {
+    if (isCompactionSummaryMessage(message)) continue;
+    const line = snippetOf(message, maxPerLine, false);
+    if (!line) continue;
+    if (used + line.length + 1 > budget) {
+      lines.push("…(earlier turns condensed)");
+      break;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  if (lines.length) {
+    sections.push(`Condensed turns:\n${lines.join("\n")}`);
+  }
+  return sections.join("\n\n").trim() || "Earlier conversation turns were compacted.";
+}

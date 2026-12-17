@@ -7,6 +7,7 @@ import {
   type DraftMessage,
 } from "@overseer/protocol";
 import { createHash, randomUUID } from "node:crypto";
+import { sharedWaiterRegistry, waitForChange, type WaiterRegistry } from "./approval-waiters.ts";
 import {
   daemonToolScopeKey,
   type DaemonToolOwner,
@@ -15,7 +16,6 @@ import {
 import type { CommandOutcome, Ledger } from "./ledger.ts";
 
 const DRAFT_LIFETIME_MS = 10 * 60 * 1_000;
-const DECISION_POLL_MS = 100;
 /** How long the model waits on a send still in flight before hearing that it's unknown. */
 const SEND_WAIT_MS = 30 * 1_000;
 
@@ -158,10 +158,22 @@ function reviewedCard(row: DraftRow, taskId: string) {
   return card.success ? card.data : null;
 }
 
+/**
+ * Wakes waiters on the drafts of one ledger connection. Call it after changing what a waiter checks
+ * outside this class: the run's owner, or the clock in a test.
+ */
+export function notifyDaemonDraftsChanged(database: Database, draftId?: string): void {
+  const waiters = sharedWaiterRegistry(database, "daemon-drafts");
+  if (draftId === undefined) waiters.notifyAll();
+  else waiters.notify(draftId);
+}
+
 export class DaemonDrafts {
   private readonly database: Database;
   /** Claims whose transport call is still running in this process, with when each began. */
   private readonly sending = new Map<string, number>();
+  /** Shared by every instance on this connection, so any instance's commit wakes every waiter. */
+  private readonly waiters: WaiterRegistry;
 
   constructor(
     private readonly ledger: Ledger,
@@ -169,6 +181,12 @@ export class DaemonDrafts {
     private readonly now: () => number = Date.now,
   ) {
     this.database = ledger.database;
+    this.waiters = sharedWaiterRegistry(this.database, "daemon-drafts");
+  }
+
+  /** Wakes waiters on one draft, or on all of them, to re-read their state now. */
+  notifyChanged(draftId?: string): void {
+    notifyDaemonDraftsChanged(this.database, draftId);
   }
 
   get available(): boolean {
@@ -180,8 +198,10 @@ export class DaemonDrafts {
     const transport = this.transport;
     if (!transport) throw new Error("No draft transport is configured");
     message = draftMessageSchema.parse(message);
-    return this.database
+    let superseded: string | undefined;
+    const proposed = this.database
       .transaction((): DraftRevision | "uncertain" => {
+        superseded = undefined;
         const key = daemonToolScopeKey(scope);
         const hash = draftRevisionHash(transport.channel, message);
         const last = this.database
@@ -195,6 +215,7 @@ export class DaemonDrafts {
           if (last.scope_key === key && last.revision_hash === hash && last.expires_at > now)
             return revisionOf(last);
           this.supersede(last);
+          superseded = last.draft_id;
         }
         const draftId = `daemon:draft:${randomUUID()}`;
         const expiresAt = now + DRAFT_LIFETIME_MS;
@@ -202,6 +223,8 @@ export class DaemonDrafts {
         return { draftId, revision: 1, revisionHash: hash, expiresAt };
       })
       .immediate();
+    if (superseded !== undefined) this.waiters.notify(superseded);
+    return proposed;
   }
 
   currentCard(owner: DaemonToolOwner, scope: DaemonToolScope | undefined): DraftCard | null {
@@ -248,8 +271,10 @@ export class DaemonDrafts {
   /** Replace the subject and body of the displayed revision with the owner's edit. */
   edit(command: DraftEditCommand, currentScope: () => DaemonToolScope | undefined): DraftReceipt {
     const { draftId, baseRevision, revisionHash, subject, body } = command.payload;
-    return this.database
+    let edited = false;
+    const receipt = this.database
       .transaction((): DraftReceipt => {
+        edited = false;
         const scope = this.authenticate(command, currentScope);
         const key = daemonToolScopeKey(scope);
         const base = this.revision(draftId, baseRevision);
@@ -288,9 +313,12 @@ export class DaemonDrafts {
         const outcome: CommandOutcome = { status: "succeeded", eventRefs: [] };
         this.ledger.reserveDaemonApprovalReceipt(command);
         this.ledger.completeDaemonApprovalReceipt(command, outcome);
+        edited = true;
         return { duplicate: false, outcome };
       })
       .immediate();
+    if (edited) this.waiters.notify(draftId);
+    return receipt;
   }
 
   /**
@@ -327,6 +355,8 @@ export class DaemonDrafts {
       })
       .immediate();
     if ("outcome" in admitted) return admitted;
+    // A waiter sees the claim at once and keeps waiting only while this process is sending.
+    this.waiters.notify(draftId);
 
     const settle = (status: TerminalStatus, messageRef?: string): DraftReceipt => {
       try {
@@ -335,6 +365,8 @@ export class DaemonDrafts {
           .immediate();
       } catch {
         return { duplicate: false, outcome: { status: "indeterminate", eventRefs: [] } };
+      } finally {
+        this.waiters.notify(draftId);
       }
     };
     let key: string;
@@ -362,6 +394,8 @@ export class DaemonDrafts {
       return settle("indeterminate");
     } finally {
       this.sending.delete(claimKey);
+      // A settlement that failed to commit leaves the claim with no send running; say so now.
+      this.waiters.notify(draftId);
     }
   }
 
@@ -376,11 +410,12 @@ export class DaemonDrafts {
     for (;;) {
       if (signal?.aborted || !isCurrent()) {
         // Nobody will hear the outcome, so the open revision can't be sent. A claimed send settles.
-        this.database
+        const withdrawn = this.database
           .query(
             "UPDATE daemon_drafts SET status = 'superseded' WHERE draft_id = ? AND status = 'pending'",
           )
-          .run(draftId);
+          .run(draftId).changes;
+        if (withdrawn > 0) this.waiters.notify(draftId);
         return { kind: "denied", reason: "Tool binding is no longer active" };
       }
       const row = this.database
@@ -396,22 +431,18 @@ export class DaemonDrafts {
         revision: row.revision,
         outcome,
       });
+      let remaining: () => number;
       if (row.status === "claimed") {
         // The claim is never reopened; a late transport result still settles the owner's receipt.
         const started = this.sending.get(`${draftId}:${row.revision}`);
         if (started === undefined || this.now() - started >= SEND_WAIT_MS)
           return decided("indeterminate");
+        remaining = () => SEND_WAIT_MS - (this.now() - started);
       } else if (row.status !== "pending") return decided(row.status);
       else if (row.expires_at <= this.now()) return decided("expired");
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", done);
-          resolve();
-        };
-        const timer = setTimeout(done, DECISION_POLL_MS);
-        signal?.addEventListener("abort", done, { once: true });
-      });
+      else remaining = () => row.expires_at - this.now();
+      // Nothing is read while waiting: a claim, edit, settlement, abort or deadline wakes this.
+      await waitForChange(this.waiters, draftId, remaining, { signal, isCurrent });
     }
   }
 

@@ -407,7 +407,8 @@ async function startDaemon(
     true,
     allowFireworksPluginRoute,
   );
-  // Any subagent left idle/running from a prior crashed/restarted daemon cannot still be live.
+  // Any subagent left running from a prior crashed/restarted daemon is marked interrupted;
+  // idle/completed subagents survive restart and rehydrate lazily on send_input.
   ledger.subagents.abandonUnsettled();
   const pluginStateDir = join(dirname(ledgerPath), "plugin-state");
   const pluginGrants = new PortableMcpGrants(ledger.database);

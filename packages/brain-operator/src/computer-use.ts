@@ -16,6 +16,7 @@ import {
   type OperatorToolBinding,
 } from "@overseer/operator-contract";
 import { completionsAmbientSettings } from "./chat-completions.ts";
+import { DEFAULT_COMPACTION_CONFIG } from "./compaction.ts";
 import { dictatedFileNames, fileSuffix } from "./dictated-names.ts";
 import { type fireworksRoute, separateFireworksAnswer } from "./fireworks.ts";
 import type { DesktopAdapterRecord } from "./testing/desktop-provider-meter.ts";
@@ -2683,11 +2684,16 @@ function desktopBudget(
   route: ReturnType<typeof fireworksRoute>,
   correction?: Correction,
   failure?: WindowFailure,
+  compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
 ) {
   const {
     model,
     streamOptions: { maxTokens },
   } = route;
+  const effectiveModel = {
+    ...model,
+    contextWindow: Math.min(model.contextWindow, compactAtTokens),
+  };
   const messages = body.messages;
   if (!Array.isArray(messages)) throw unavailable();
   const group = images.length ? messages.at(-1) : undefined;
@@ -2717,7 +2723,7 @@ function desktopBudget(
       },
     ];
     const projected = normalizeContext({ messages: [{ role: "user", timestamp: 0, content }] });
-    return clampMaxTokensToContext(model, projected, maxTokens) === maxTokens;
+    return clampMaxTokensToContext(effectiveModel, projected, maxTokens) === maxTokens;
   };
   if (!fits("")) throw unavailable();
   return { fits, latest, messages };
@@ -2762,6 +2768,7 @@ export class ObservationRun {
     readonly route: ReturnType<typeof fireworksRoute>,
     readonly binding: OperatorToolBinding,
     readonly fence: (value: unknown) => string,
+    readonly compactAtTokens: number = DEFAULT_COMPACTION_CONFIG.compactAtTokens,
   ) {
     const [seedA = 0n, seedB = 0n] = crypto.getRandomValues(new BigUint64Array(2));
     this.#imageSeedA = seedA;
@@ -3173,6 +3180,7 @@ export class ObservationRun {
               this.route,
               correction,
               failure,
+              this.compactAtTokens,
             );
             let suffix = "";
             let notice: { role: string; content: string } | undefined;

@@ -324,7 +324,10 @@ test("the conversation record the model remembers is the same with the log on", 
       kind,
       payload
         .replaceAll(/"(?:timestamp|durationMs)":[\d.]+/gu, "")
-        .replaceAll(/[0-9a-f]{32}|\b[0-9a-f]{8}\b|call_\w+|chatcmpl\w+/gu, "id"),
+        .replaceAll(
+          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|\b[0-9a-f]{8}\b|call_\w+|chatcmpl\w+/gu,
+          "id",
+        ),
     ]);
   const off = await failingCall(dataFolder(), false);
   const root = dataFolder();

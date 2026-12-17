@@ -196,9 +196,9 @@ async function startGate(extra: (ledger: Ledger) => ControlServiceOptions = () =
   const invocations: Promise<unknown>[] = [];
   cleanups.push(async () => {
     live = false;
-    await Promise.allSettled(invocations);
     for (const socket of sockets) socket.close();
     await service.close();
+    await Promise.allSettled(invocations);
     lane[Symbol.dispose]();
     ledger.close();
   });

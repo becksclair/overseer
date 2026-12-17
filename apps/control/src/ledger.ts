@@ -1206,6 +1206,11 @@ export class Ledger {
         migrateBrainSubagents(this.database);
         this.database.exec("PRAGMA user_version = 59");
       });
+    if (version < 60)
+      this.transaction(() => {
+        migrateBrainSubagents(this.database);
+        this.database.exec("PRAGMA user_version = 60");
+      });
   }
 
   /** A request held until T3 Code answers waits as `queued`, outside the one-task slot. */

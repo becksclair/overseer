@@ -9,6 +9,7 @@ import { z } from "zod";
 import type {
   BrainSubagentEventRecord,
   BrainSubagentRecord,
+  BrainSubagentStatus,
   BrainSubagentStore,
   BrainSubagentTranscriptTurn,
   BrainSubagentType,
@@ -55,6 +56,12 @@ export const mutatingSubagentToolNames = new Set<string>([
 const MAX_ACTIVE_AGENTS_PER_SESSION = 6;
 const DEFAULT_WAIT_TIMEOUT_MS = 90_000;
 const MAX_WAIT_TIMEOUT_MS = 180_000;
+/** Statuses a subagent with no live thread (after a restart) can be resumed from by `send_input`. */
+const REHYDRATABLE_STATUSES: ReadonlySet<BrainSubagentStatus> = new Set([
+  "idle",
+  "completed",
+  "interrupted",
+]);
 
 const GENERAL_SUBAGENT_SYSTEM_PROMPT = [
   "You are a focused Overseer subagent executing a bounded task on behalf of the main Brain.",
@@ -193,6 +200,13 @@ export class BrainSubagentCoordinator {
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
   readonly #seenFingerprintBySession = new Map<string, string>();
+  /** Cold resumes in flight, so concurrent `send_input` calls open one thread per subagent. */
+  readonly #rehydrating = new Map<string, Promise<LiveSubagent | { denied: string }>>();
+  /**
+   * Unique to this coordinator. A resumed thread restores the command IDs it already admitted and
+   * answers those without running them, so new command IDs must never repeat an earlier daemon's.
+   */
+  readonly #instanceId = randomUUID().replace(/-/g, "").slice(0, 12);
   #closed = false;
 
   constructor(options: BrainSubagentCoordinatorOptions) {
@@ -753,9 +767,19 @@ export class BrainSubagentCoordinator {
     authorizePluginCall: PortableMcpCallAuthorization | undefined,
     parentSignal: AbortSignal | undefined,
   ) {
-    const live = this.#live.get(input.target);
+    let live = this.#live.get(input.target);
+    if (!live) {
+      const resumed = await this.#rehydrate(
+        sessionId,
+        threadGeneration,
+        input.target,
+        authorizePluginCall,
+        parentSignal,
+      );
+      if ("denied" in resumed) return { kind: "denied" as const, reason: resumed.denied };
+      live = resumed;
+    }
     if (
-      !live ||
       live.closing ||
       live.voiceSessionId !== sessionId ||
       live.threadGeneration !== threadGeneration
@@ -798,7 +822,7 @@ export class BrainSubagentCoordinator {
         await live.operator
           .dispatch({
             kind: "abort",
-            commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+            commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
           })
           .catch(() => undefined);
         await live.activeRun.catch(() => undefined);
@@ -849,6 +873,197 @@ export class BrainSubagentCoordinator {
       source: "portable-mcp",
       data: summarizeAgent(record),
     };
+  }
+
+  /**
+   * Reopens a subagent that has no live thread here (it outlived a daemon restart) from its durable
+   * record: Pi restores the transcript, and a plugin runtime gets back its loaded skills and
+   * `store()` scratchpad. Concurrent calls for one subagent share a single attempt.
+   */
+  async #rehydrate(
+    sessionId: string,
+    threadGeneration: number,
+    agentId: string,
+    authorizePluginCall: PortableMcpCallAuthorization | undefined,
+    parentSignal: AbortSignal | undefined,
+  ): Promise<LiveSubagent | { denied: string }> {
+    const pending = this.#rehydrating.get(agentId);
+    if (pending) {
+      await pending;
+      const resumed = this.#live.get(agentId);
+      if (resumed) return resumed;
+    }
+    const attempt = this.#openFromRecord(
+      sessionId,
+      threadGeneration,
+      agentId,
+      authorizePluginCall,
+      parentSignal,
+    );
+    this.#rehydrating.set(agentId, attempt);
+    try {
+      return await attempt;
+    } finally {
+      if (this.#rehydrating.get(agentId) === attempt) this.#rehydrating.delete(agentId);
+    }
+  }
+
+  async #openFromRecord(
+    sessionId: string,
+    threadGeneration: number,
+    agentId: string,
+    authorizePluginCall: PortableMcpCallAuthorization | undefined,
+    parentSignal: AbortSignal | undefined,
+  ): Promise<LiveSubagent | { denied: string }> {
+    const existing = this.#live.get(agentId);
+    if (existing) return existing;
+    const record = this.#options.store.get(agentId);
+    if (
+      !record ||
+      record.voiceSessionId !== sessionId ||
+      record.threadGeneration !== threadGeneration
+    ) {
+      return {
+        denied: `Subagent "${agentId}" is not active in this session. Spawn a new one with spawn_agent.`,
+      };
+    }
+    if (!REHYDRATABLE_STATUSES.has(record.status)) {
+      return {
+        denied: `Subagent "${agentId}" is ${record.status} and cannot be resumed. Spawn a new one with spawn_agent.`,
+      };
+    }
+    if (this.#closed) return { denied: `Subagent "${agentId}" is no longer active.` };
+
+    const activeCount = [...this.#live.values()].filter(
+      (entry) => entry.voiceSessionId === sessionId && !entry.closing,
+    ).length;
+    const reservedCount = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
+    if (activeCount + reservedCount >= MAX_ACTIVE_AGENTS_PER_SESSION) {
+      return {
+        denied: `Active subagent limit (${MAX_ACTIVE_AGENTS_PER_SESSION}) reached for this session. Close an existing agent with close_agent before resuming "${agentId}".`,
+      };
+    }
+    // Reserve the slot synchronously, before any async work, exactly as spawn_agent does.
+    this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
+    let reservationReleased = false;
+    const releaseReservation = () => {
+      if (reservationReleased) return;
+      reservationReleased = true;
+      const cur = this.#reservedSpawnsBySession.get(sessionId) ?? 0;
+      if (cur <= 1) this.#reservedSpawnsBySession.delete(sessionId);
+      else this.#reservedSpawnsBySession.set(sessionId, cur - 1);
+    };
+    const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
+    const pluginEpochs = new Map(
+      record.plugins.map((name) => [name, this.#pluginCloseEpoch.get(name) ?? 0]),
+    );
+    const invalidated = () =>
+      this.#closed ||
+      parentSignal?.aborted === true ||
+      (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
+      record.plugins.some(
+        (name) => (this.#pluginCloseEpoch.get(name) ?? 0) !== pluginEpochs.get(name),
+      );
+    const cancelled = { denied: `Resuming subagent "${agentId}" was cancelled.` };
+
+    let pluginRuntime: PluginSubagentRuntime | undefined;
+    let operator: OperatorContract | undefined;
+    let liveRef: LiveSubagent | undefined;
+    const discard = async () => {
+      await pluginRuntime?.close().catch(() => undefined);
+      if (operator) await this.#options.brain.discard(operator).catch(() => undefined);
+    };
+    try {
+      let systemPrompt = GENERAL_SUBAGENT_SYSTEM_PROMPT;
+      if (record.agentType === "plugin") {
+        const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots);
+        if (invalidated()) return cancelled;
+        const byName = new Map(discovered.plugins.map((pkg) => [pkg.name, pkg]));
+        const scopedPackages: DiscoveredPortablePluginPackage[] = [];
+        for (const name of record.plugins) {
+          const pkg = byName.get(name);
+          if (!pkg) {
+            return {
+              denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is no longer installed. Spawn a new subagent after reinstalling it.`,
+            };
+          }
+          if (!this.#options.stateStore.getInstallation(name)?.enabled) {
+            return {
+              denied: `Subagent "${agentId}" cannot be resumed: plugin "${name}" is disabled. Enable it in Settings -> Plugins first.`,
+            };
+          }
+          scopedPackages.push(pkg);
+        }
+        pluginRuntime = await createPluginSubagentRuntime({
+          agentId,
+          voiceSessionId: sessionId,
+          plugins: scopedPackages,
+          pool: this.#options.pool,
+          store: this.#options.store,
+          authorize: async (invocation) => {
+            const delegate = liveRef?.currentAuthorize ?? authorizePluginCall;
+            if (delegate) return delegate(invocation);
+            return invocation.decision === "allow";
+          },
+          initialLoadedSkills: record.loadedSkills,
+          initialScratchpad: this.#options.store.getScratchpad(agentId),
+        });
+        if (invalidated()) {
+          await discard();
+          return cancelled;
+        }
+        systemPrompt = pluginRuntime.systemPrompt;
+      }
+
+      // Pi restores the subagent's whole transcript from brain_subagent_entries.
+      operator = await this.#options.brain.createSubagent(agentId, record.model, systemPrompt, {
+        transcripts: this.#options.store.transcripts,
+        allowTools: true,
+        admit: () => {
+          const entry = this.#live.get(agentId);
+          return !this.#closed && entry !== undefined && !entry.closing;
+        },
+      });
+      // A close_agent that landed while the thread opened keeps the subagent closed.
+      if (invalidated() || this.#options.store.get(agentId)?.status === "closed") {
+        await discard();
+        return cancelled;
+      }
+
+      const live: LiveSubagent = {
+        agentId,
+        voiceSessionId: sessionId,
+        threadGeneration,
+        agentType: record.agentType,
+        plugins: record.plugins,
+        operator,
+        pluginRuntime,
+        currentAuthorize: authorizePluginCall,
+        turnLock: Promise.resolve(),
+        closing: false,
+        commandSeq: 0,
+      };
+      liveRef = live;
+      this.#live.set(agentId, live);
+      releaseReservation();
+
+      const detail = {
+        previousStatus: record.status,
+        agentType: record.agentType,
+        plugins: record.plugins,
+        loadedSkills: pluginRuntime?.loadedSkills() ?? record.loadedSkills,
+        model: `${record.model.instanceId}/${record.model.model}`,
+      };
+      this.#options.store.appendEvent(agentId, sessionId, "rehydrated", detail);
+      note("subagent.rehydrated", { session: sessionId, agentId, ...detail });
+      return live;
+    } catch (error) {
+      await discard();
+      const safeErr = sanitizeText(error instanceof Error ? error.message : String(error));
+      return { denied: `Could not resume subagent "${agentId}": ${safeErr}` };
+    } finally {
+      releaseReservation();
+    }
   }
 
   async #handleWait(
@@ -904,7 +1119,7 @@ export class BrainSubagentCoordinator {
           void entry.operator
             .dispatch({
               kind: "abort",
-              commandId: `subagent-abort-${entry.agentId}-${++entry.commandSeq}`,
+              commandId: `subagent-abort-${entry.agentId}-${this.#instanceId}-${++entry.commandSeq}`,
             })
             .catch(() => undefined);
         }
@@ -927,7 +1142,7 @@ export class BrainSubagentCoordinator {
     live.activeAbort = abort;
     this.#options.store.updateStatus(live.agentId, "running", { lastError: null });
 
-    const commandId = `subagent-${live.agentId}-${++live.commandSeq}`;
+    const commandId = `subagent-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`;
     let run!: Promise<void>;
     run = (async () => {
       let iterator: AsyncIterator<import("@overseer/operator-contract").OperatorEvent> | undefined;
@@ -1051,7 +1266,7 @@ export class BrainSubagentCoordinator {
       void live.operator
         .dispatch({
           kind: "abort",
-          commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+          commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
         })
         .catch(() => undefined);
     };
@@ -1075,7 +1290,7 @@ export class BrainSubagentCoordinator {
         await live.operator
           .dispatch({
             kind: "abort",
-            commandId: `subagent-abort-${live.agentId}-${++live.commandSeq}`,
+            commandId: `subagent-abort-${live.agentId}-${this.#instanceId}-${++live.commandSeq}`,
           })
           .catch(() => undefined);
         live.activeAbort?.abort();

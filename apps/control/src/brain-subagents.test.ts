@@ -28,10 +28,24 @@ function makeFakeBrainFactory(
     turn: number,
     tools?: OperatorDispatchContext["tools"],
   ) => Promise<string> | string,
-): SubagentBrainFactory & { discarded: string[] } {
+): SubagentBrainFactory & {
+  discarded: string[];
+  created: string[];
+  commandIds: string[];
+  replayed: string[];
+  restored: Map<string, number>;
+} {
   const discarded: string[] = [];
+  const created: string[] = [];
+  const commandIds: string[] = [];
+  const replayed: string[] = [];
+  const restored = new Map<string, number>();
   return {
     discarded,
+    created,
+    commandIds,
+    replayed,
+    restored,
     async createSubagent(agentId, model, _systemPrompt, options) {
       let turn = 0;
       let listeners: ((event: OperatorEvent) => void)[] = [];
@@ -42,6 +56,17 @@ function makeFakeBrainFactory(
       };
 
       const threadId = `subagent:${agentId}`;
+      created.push(agentId);
+      // Like Pi: a reopened thread restores its transcript and the command IDs it admitted, and
+      // answers a repeated command ID as accepted without running it.
+      const history = options?.transcripts?.load(threadId) ?? [];
+      restored.set(agentId, history.length);
+      const admitted = new Set(
+        history.flatMap((record) => {
+          const commandId = (JSON.parse(record.payload) as { commandId?: string }).commandId;
+          return commandId ? [commandId] : [];
+        }),
+      );
       let eventSeq = 0;
       const operator: OperatorContract = {
         target: { projectId: "overseer:brain", threadId, model },
@@ -62,11 +87,20 @@ function makeFakeBrainFactory(
           if (action.kind !== "prompt") {
             return { kind: "rejected", commandId: action.commandId, reason: "unsupported" };
           }
+          if (admitted.has(action.commandId)) {
+            replayed.push(action.commandId);
+            return { kind: "accepted", commandId: action.commandId };
+          }
+          admitted.add(action.commandId);
+          commandIds.push(action.commandId);
           turn += 1;
           const currentTurn = turn;
           options?.transcripts?.commit(threadId, {
             kind: "message",
-            payload: JSON.stringify({ message: { role: "user", content: action.text } }),
+            payload: JSON.stringify({
+              commandId: action.commandId,
+              message: { role: "user", content: action.text },
+            }),
           });
           queueMicrotask(async () => {
             try {
@@ -680,3 +714,175 @@ test("ControlService binds plugin subagent tools on read-only voice turns while 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Each fixture reply shows what the subagent remembered: its codemode store and turn number.
+const restartFixtureReply = async (
+  _id: string,
+  prompt: string,
+  turn: number,
+  tools?: OperatorDispatchContext["tools"],
+) => {
+  if (prompt === "slow") await Bun.sleep(50);
+  if (!tools) return `turn ${turn}: ${prompt}`;
+  const result = (await tools.invoke(
+    "codemode",
+    {
+      code: `const before = load("cursor") ?? "none"; store("cursor", ${JSON.stringify(prompt)}); return before;`,
+    },
+    { toolCallId: crypto.randomUUID() },
+  )) as { data: { value: string } };
+  return `turn ${turn}: ${prompt} (cursor was ${result.data.value})`;
+};
+
+test("idle, completed and interrupted subagents survive a daemon restart and resume on send_input", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "overseer-subagent-restart-"));
+  const pluginsRoot = join(dir, "plugins");
+  const stateDir = join(dir, "plugin-state");
+  const path = join(dir, "ledger.sqlite");
+  const sessionId = "session-restart";
+  for (const name of ["notes-plugin", "spare-plugin"]) {
+    const pluginDir = join(pluginsRoot, name);
+    mkdirSync(join(pluginDir, "skills/guide"), { recursive: true });
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name,
+        description: `${name} fixture`,
+      }),
+    );
+    writeFileSync(
+      join(pluginDir, "skills/guide/SKILL.md"),
+      `---\nname: guide\ndescription: ${name} guide.\n---\nFollow the ${name} guide.\n`,
+    );
+  }
+
+  const model: OperatorModelSelection = {
+    instanceId: "openai-codex",
+    model: "gpt-6.1-terra",
+    options: [],
+  };
+  const start = (ledger: Ledger, brain: SubagentBrainFactory) => {
+    const pool = new PortableMcpPool({
+      grants: new PortableMcpGrants(ledger.database),
+      stateStore: ledger.plugins,
+      stateDirectory: stateDir,
+      roots: [pluginsRoot],
+    });
+    const coordinator = new BrainSubagentCoordinator({
+      brain,
+      store: ledger.subagents,
+      stateStore: ledger.plugins,
+      pool,
+      stateDirectory: stateDir,
+      pluginsRoots: [pluginsRoot],
+      resolveModel: () => model,
+    });
+    const binding = coordinator.bind({ sessionId, threadGeneration: 1, isCurrent: () => true });
+    let calls = 0;
+    const call = (name: string, args: Record<string, unknown>) =>
+      binding.invoke(name, args, { toolCallId: `call-${++calls}` }) as Promise<{
+        kind: string;
+        reason?: string;
+        data?: { agentId: string; status: string; summary: string; loadedSkills: string[] };
+      }>;
+    return { coordinator, pool, call };
+  };
+
+  const firstLedger = new Ledger(path);
+  firstLedger.startSessionConnection(sessionId, "openai", "desktop");
+  for (const plugin of ["notes-plugin", "spare-plugin"])
+    firstLedger.plugins.upsertInstallation({ plugin, enabled: true });
+  const firstBrain = makeFakeBrainFactory(restartFixtureReply);
+  const first = start(firstLedger, firstBrain);
+  let second: ReturnType<typeof start> | undefined;
+  let secondLedger: Ledger | undefined;
+  try {
+    const spawn = async (task: string, plugins?: string[]) => {
+      const spawned = await first.call("spawn_agent", {
+        task_name: task,
+        message: `${task} start`,
+        ...(plugins && { plugins }),
+      });
+      expect(spawned.data?.status).toBe("completed");
+      return spawned.data!.agentId;
+    };
+    const completed = await spawn("Plugin worker", ["notes-plugin"]);
+    const idle = await spawn("Idle helper");
+    const interrupted = await spawn("Crashed helper");
+    const closed = await spawn("Closed helper");
+    const disabled = await spawn("Spare worker", ["spare-plugin"]);
+    expect(firstLedger.subagents.getScratchpad(completed)).toEqual({
+      cursor: "Plugin worker start",
+    });
+    expect(await first.call("close_agent", { target: closed })).toMatchObject({
+      data: { status: "closed" },
+    });
+    // What a stopped daemon leaves behind: one subagent idle, one mid-turn.
+    firstLedger.subagents.updateStatus(idle, "idle");
+    firstLedger.subagents.updateStatus(interrupted, "running");
+
+    // Restart: a new ledger connection, the startup sweep, and a fresh coordinator and brain.
+    secondLedger = new Ledger(path);
+    expect(secondLedger.subagents.abandonUnsettled()).toBe(1);
+    secondLedger.plugins.upsertInstallation({ plugin: "spare-plugin", enabled: false });
+    expect(secondLedger.subagents.get(interrupted)?.status).toBe("interrupted");
+    expect(secondLedger.subagents.get(idle)?.status).toBe("idle");
+    const secondBrain = makeFakeBrainFactory(restartFixtureReply);
+    second = start(secondLedger, secondBrain);
+
+    // A plugin worker comes back with its transcript, loaded skills and codemode store.
+    const resumed = await second.call("send_input", { target: completed, message: "next page" });
+    expect(resumed).toMatchObject({
+      kind: "untrusted",
+      data: {
+        status: "completed",
+        summary: "turn 1: next page (cursor was Plugin worker start)",
+        loadedSkills: ["notes-plugin/guide"],
+      },
+    });
+    expect(secondBrain.restored.get(completed)).toBe(2);
+    expect(secondLedger.subagents.getScratchpad(completed)).toEqual({ cursor: "next page" });
+    const events = secondLedger.subagents.listEvents(completed).map((e) => e.eventType);
+    expect(events.filter((type) => type === "skill_loaded")).toHaveLength(1);
+    expect(events).toContain("rehydrated");
+
+    // Concurrent calls to one cold subagent open its thread once.
+    const racing = await Promise.all([
+      second.call("send_input", { target: interrupted, message: "slow" }),
+      second.call("send_input", { target: interrupted, message: "resume", wait: false }),
+    ]);
+    expect(racing[0]).toMatchObject({ data: { status: "completed", summary: "turn 1: slow" } });
+    expect(racing[1]).toMatchObject({ kind: "denied", reason: expect.stringContaining("running") });
+    expect(secondBrain.created.filter((id) => id === interrupted)).toHaveLength(1);
+
+    expect(await second.call("send_input", { target: idle, message: "wake" })).toMatchObject({
+      data: { status: "completed", summary: "turn 1: wake" },
+    });
+
+    // A closed subagent stays closed, and a resumed plugin worker needs its plugin enabled.
+    expect(await second.call("send_input", { target: closed, message: "again" })).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining("is closed and cannot be resumed"),
+    });
+    expect(await second.call("send_input", { target: disabled, message: "again" })).toMatchObject({
+      kind: "denied",
+      reason: expect.stringContaining('plugin "spare-plugin" is disabled'),
+    });
+    expect(secondBrain.created).not.toContain(closed);
+    expect(secondBrain.created).not.toContain(disabled);
+
+    // No command ID repeats across daemons, so the restored thread never skips a new prompt.
+    const allCommandIds = [...firstBrain.commandIds, ...secondBrain.commandIds];
+    expect(new Set(allCommandIds).size).toBe(allCommandIds.length);
+    expect(secondBrain.replayed).toEqual([]);
+  } finally {
+    await second?.coordinator.close();
+    await second?.pool.close();
+    await first.coordinator.close();
+    await first.pool.close();
+    secondLedger?.close();
+    firstLedger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
