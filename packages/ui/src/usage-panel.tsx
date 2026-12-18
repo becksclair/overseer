@@ -74,8 +74,7 @@ export function UsagePanel({ active, onBack, api, initialSnapshot, className }: 
         if (!activeRef.current || seq !== loadSequence.current) return;
         setLoadError(cause instanceof Error ? cause.message : "Could not load usage and cost.");
       } finally {
-        if (!options?.background && activeRef.current && seq === loadSequence.current)
-          setLoading(false);
+        if (activeRef.current && seq === loadSequence.current) setLoading(false);
       }
     },
     [api],
