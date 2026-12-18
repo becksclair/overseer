@@ -105,4 +105,14 @@ describe("Desktop live phone-call UI wiring", () => {
     expect(main).toContain('"/v1/phone-line/active-call/hangup"');
     expect(app).toContain("mountPhoneCallPanel");
   });
+
+  it("anchors the live phone-call card below the topbar with top clearance and bounded vertical scrolling", () => {
+    const css = readFileSync(resolve(desktopRoot, "src/ambient-app.css"), "utf8");
+
+    expect(css).toContain("#phone-call-panel-root:empty");
+    expect(css).toMatch(
+      /\.voice-stage:has\(#phone-call-panel-root:not\(:empty\)\)\s*\{[^}]*align-content:\s*start;[^}]*overflow-y:\s*auto;[^}]*padding:\s*1rem\s+max\(/s,
+    );
+    expect(css).toMatch(/\.voice-stage\s*\{[^}]*align-content:\s*safe center;/s);
+  });
 });
