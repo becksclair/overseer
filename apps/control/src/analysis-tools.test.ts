@@ -70,12 +70,17 @@ test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic a
   );
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("voiceTriggers.recentEvaluations");
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("analysis.trigger");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Dolores");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("localTime");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("1 decimal place");
   const spanish = analysisBrainSystemPrompt("es-ES");
   expect(spanish).toContain("anfitrión de Westworld");
+  expect(spanish).toContain("Dolores");
   expect(spanish).toContain("español peninsular");
   expect(spanish).toContain("inspect_work_graph");
   expect(spanish).toContain("voiceTriggers.recentEvaluations");
   expect(spanish).toContain("analysis.trigger");
+  expect(spanish).toContain("localTime");
 });
 
 test("inspect tools return grounded JSON and reject extra or invalid arguments", async () => {
