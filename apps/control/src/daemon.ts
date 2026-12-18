@@ -519,6 +519,7 @@ async function startDaemon(
     grants: pluginGrants,
     pool: pluginMcpPool,
     stateDirectory: pluginStateDir,
+    secretPlane: onePassword,
     onPluginInvalidated: (pluginName) => brainSubagents.closeForPlugin(pluginName),
     resolveOAuthCallbackOrigin: async () => {
       try {
@@ -905,7 +906,11 @@ async function startDaemon(
     brainSubagents,
     plugins: pluginManager,
     onePassword,
-    onOnePasswordSettingsChanged: () => pluginMcpPool.evictAll(),
+    onOnePasswordSettingsChanged: async () => {
+      await brainSubagents.closeAllPluginSubagents();
+      await pluginMcpPool.evictAll();
+      await pluginManager.notifyChanged().catch(() => undefined);
+    },
     excludeSessionFromHindsight: (sessionId, threadGeneration) => {
       hindsightExcludedScopes.add(`${sessionId}/${threadGeneration}`);
       return true;

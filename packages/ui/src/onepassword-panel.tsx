@@ -40,39 +40,17 @@ function formatVaultList(vaults: readonly string[]): string {
   return vaults.join(", ");
 }
 
-function formatPluginSecretRefs(bindings: Readonly<Record<string, readonly string[]>>): string {
-  const lines: string[] = [];
+export function listAuthorizedPluginSecretBindings(
+  bindings: Readonly<Record<string, readonly string[]>> | undefined,
+): Array<{ serverKey: string; reference: string }> {
+  if (!bindings) return [];
+  const rows: Array<{ serverKey: string; reference: string }> = [];
   for (const [serverKey, refs] of Object.entries(bindings).toSorted(([a], [b]) =>
     a.localeCompare(b),
   )) {
-    for (const ref of refs) lines.push(`${serverKey} = ${ref}`);
+    for (const reference of refs) rows.push({ serverKey, reference });
   }
-  return lines.join("\n");
-}
-
-function parsePluginSecretRefs(raw: string): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
-  for (const line of raw.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) {
-      throw new Error(
-        `Invalid plugin binding "${trimmed}". Use "<plugin>/<server> = op://<vault>/<item>/<field>".`,
-      );
-    }
-    const key = trimmed.slice(0, eq).trim();
-    const ref = trimmed.slice(eq + 1).trim();
-    if (!key || !ref) {
-      throw new Error(
-        `Invalid plugin binding "${trimmed}". Use "<plugin>/<server> = op://<vault>/<item>/<field>".`,
-      );
-    }
-    const existing = out[key] ?? [];
-    if (!existing.includes(ref)) existing.push(ref);
-    out[key] = existing;
-  }
-  return out;
+  return rows;
 }
 
 function tokenStatusBadge(status: OnePasswordTokenStatus | undefined): {
@@ -81,7 +59,7 @@ function tokenStatusBadge(status: OnePasswordTokenStatus | undefined): {
 } {
   switch (status) {
     case "ok":
-      return { label: "Token configured (0600)", tone: "ok" };
+      return { label: "Token configured", tone: "ok" };
     case "insecure_permissions":
       return { label: "Insecure permissions", tone: "warn" };
     case "not_regular_file":
@@ -143,18 +121,50 @@ function ModeTestStatusRow({
   );
 }
 
+export function AuthorizedPluginSecretsList({
+  bindings,
+  busy,
+  onRevoke,
+}: {
+  bindings: ReadonlyArray<{ serverKey: string; reference: string }>;
+  busy: boolean;
+  onRevoke: (serverKey: string, reference: string) => void;
+}) {
+  if (bindings.length === 0) return null;
+  return (
+    <div className="onepassword-bindings">
+      <span className="onepassword-bindings__label">Authorized plugin secrets</span>
+      {bindings.map(({ serverKey, reference }) => (
+        <div className="onepassword-binding-row" key={`${serverKey}:${reference}`}>
+          <div className="onepassword-binding-row__copy">
+            <strong>{serverKey}</strong>
+            <code>{reference}</code>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => onRevoke(serverKey, reference)}
+          >
+            Revoke
+          </Button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function OnePasswordPanel({ active, onBack, api, className }: OnePasswordPanelProps) {
   const [snapshot, setSnapshot] = useState<OnePasswordSettingsSnapshot>();
   const [enabled, setEnabled] = useState(false);
-  const [tokenPath, setTokenPath] = useState("");
   const [tokenInput, setTokenInput] = useState("");
   const [desktopAccountName, setDesktopAccountName] = useState("");
   const [saVaultsText, setSaVaultsText] = useState("");
   const [desktopVaultsText, setDesktopVaultsText] = useState("");
-  const [pluginBindingsText, setPluginBindingsText] = useState("");
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [savingCount, setSavingCount] = useState(0);
+  const [testingCount, setTestingCount] = useState(0);
   const [error, setError] = useState<string>();
   const [statusMessage, setStatusMessage] = useState<string>();
   const [testResult, setTestResult] = useState<OnePasswordTestResponse>();
@@ -162,14 +172,15 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
   const loadSeq = useRef(0);
   activeRef.current = active;
 
+  const saving = savingCount > 0;
+  const testing = testingCount > 0;
+
   const applySnapshot = (next: OnePasswordSettingsSnapshot) => {
     setSnapshot(next);
     setEnabled(next.enabled);
-    setTokenPath(next.serviceAccountTokenPath);
     setDesktopAccountName(next.desktopAccountName ?? "");
     setSaVaultsText(formatVaultList(next.allowedServiceAccountVaults));
     setDesktopVaultsText(formatVaultList(next.allowedDesktopVaults));
-    setPluginBindingsText(formatPluginSecretRefs(next.allowedPluginSecretRefs));
     // Never retain or echo the raw token input after load or save.
     setTokenInput("");
   };
@@ -207,73 +218,94 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
   const handleSave = async (event: FormEvent) => {
     event.preventDefault();
     if (busy || !snapshot) return;
-    setSaving(true);
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const trimmedToken = tokenInput.trim();
       const trimmedAccount = desktopAccountName.trim();
-      const allowedPluginSecretRefs = parsePluginSecretRefs(pluginBindingsText);
       const payload: OnePasswordSettingsUpdate = {
         enabled,
-        serviceAccountTokenPath: tokenPath.trim(),
         ...(trimmedToken ? { serviceAccountToken: trimmedToken } : {}),
         desktopAccountName: trimmedAccount ? trimmedAccount : null,
         allowedServiceAccountVaults: parseVaultList(saVaultsText),
         allowedDesktopVaults: parseVaultList(desktopVaultsText),
-        allowedPluginSecretRefs,
       };
       const next = onePasswordSettingsSnapshotSchema.parse(await api.update(payload));
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       applySnapshot(next);
       setTestResult(undefined);
       setStatusMessage(
         trimmedToken
-          ? "Saved 1Password settings and updated the 0600 Service Account token file."
+          ? "Saved 1Password settings and updated the Service Account token."
           : "Saved 1Password settings.",
       );
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Could not save 1Password settings.");
       }
     } finally {
-      if (activeRef.current) setSaving(false);
+      setSavingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const handleClearToken = async () => {
     if (busy) return;
-    setSaving(true);
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const next = onePasswordSettingsSnapshotSchema.parse(
         await api.update({
-          serviceAccountTokenPath: tokenPath.trim(),
           clearServiceAccountToken: true,
         }),
       );
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       applySnapshot(next);
       setTestResult(undefined);
-      setStatusMessage("Cleared the Service Account token file.");
+      setStatusMessage("Cleared the Service Account token.");
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Could not clear Service Account token.");
       }
     } finally {
-      if (activeRef.current) setSaving(false);
+      setSavingCount((count) => Math.max(0, count - 1));
+    }
+  };
+
+  const handleRevokePluginSecret = async (serverKey: string, reference: string) => {
+    if (busy || !snapshot) return;
+    const seq = ++loadSeq.current;
+    setSavingCount((count) => count + 1);
+    setError(undefined);
+    setStatusMessage(undefined);
+    try {
+      const next = onePasswordSettingsSnapshotSchema.parse(
+        await api.update({ revokePluginSecret: { serverKey, reference } }),
+      );
+      if (!activeRef.current || seq !== loadSeq.current) return;
+      setSnapshot(next);
+      setStatusMessage(`Revoked ${reference} for ${serverKey}.`);
+    } catch (cause) {
+      if (activeRef.current && seq === loadSeq.current) {
+        setError(cause instanceof Error ? cause.message : "Could not revoke plugin secret.");
+      }
+    } finally {
+      setSavingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const handleTestConnection = async () => {
     if (busy) return;
-    setTesting(true);
+    const seq = ++loadSeq.current;
+    setTestingCount((count) => count + 1);
     setError(undefined);
     setStatusMessage(undefined);
     try {
       const result = onePasswordTestResponseSchema.parse(await api.testConnection());
-      if (!activeRef.current) return;
+      if (!activeRef.current || seq !== loadSeq.current) return;
       setTestResult(result);
       setStatusMessage(
         result.ok
@@ -281,16 +313,19 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
           : "1Password connection check reported issues below.",
       );
     } catch (cause) {
-      if (activeRef.current) {
+      if (activeRef.current && seq === loadSeq.current) {
         setError(cause instanceof Error ? cause.message : "Connection test failed.");
       }
     } finally {
-      if (activeRef.current) setTesting(false);
+      setTestingCount((count) => Math.max(0, count - 1));
     }
   };
 
   const badge = tokenStatusBadge(snapshot?.tokenStatus);
   const desktopSupported = snapshot?.desktopAuthSupported ?? true;
+  const authorizedPluginBindings = listAuthorizedPluginSecretBindings(
+    snapshot?.allowedPluginSecretRefs,
+  );
 
   return (
     <aside
@@ -359,7 +394,8 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
             <div>
               <h3 id="op-sa-heading">Service Account (headless)</h3>
               <p className="onepassword-card__sub">
-                Used for plugin op:// injection and shared/agent vaults on macOS and Linux.
+                Used for shared/agent vaults and plugin op:// secrets. Approve individual plugin
+                secrets on each plugin’s card in Settings → Plugins.
               </p>
             </div>
             <span
@@ -376,18 +412,6 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
           </div>
 
           <label className="onepassword-field">
-            <span>Token file path</span>
-            <input
-              type="text"
-              required
-              disabled={busy}
-              value={tokenPath}
-              onChange={(event) => setTokenPath(event.target.value)}
-              placeholder="~/.overseer/1password-sa.token"
-            />
-          </label>
-
-          <label className="onepassword-field">
             <span className="onepassword-field__label-row">
               <span>Service Account token</span>
               <KeyRound size={14} aria-hidden="true" />
@@ -400,12 +424,13 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
               onChange={(event) => setTokenInput(event.target.value)}
               placeholder={
                 snapshot?.tokenConfigured
-                  ? "Saved in 0600 file — paste new token to replace"
-                  : "Paste ops_... token (stored in 0600 file only)"
+                  ? "Saved locally — paste new token to replace"
+                  : "Paste ops_... token from 1Password"
               }
             />
             <span className="onepassword-field__hint">
-              Saved tokens are never echoed back or stored in SQLite, transcripts, or daemon.env.
+              Stored in an owner-only file managed by Overseer — never echoed back or saved in
+              SQLite, transcripts, or daemon.env.
             </span>
           </label>
 
@@ -428,19 +453,11 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
             </span>
           </label>
 
-          <label className="onepassword-field">
-            <span>Allowed plugin op:// bindings</span>
-            <textarea
-              disabled={busy}
-              value={pluginBindingsText}
-              onChange={(event) => setPluginBindingsText(event.target.value)}
-              placeholder="my-plugin/api = op://Agents/MyService/api_key"
-            />
-            <span className="onepassword-field__hint">
-              One binding per line (&lt;plugin&gt;/&lt;server&gt; = op://vault/item/field). Plugins
-              can only inject references you explicitly authorize here.
-            </span>
-          </label>
+          <AuthorizedPluginSecretsList
+            bindings={authorizedPluginBindings}
+            busy={busy}
+            onRevoke={(serverKey, reference) => void handleRevokePluginSecret(serverKey, reference)}
+          />
 
           {snapshot?.tokenConfigured ? (
             <div className="onepassword-actions">
@@ -451,7 +468,7 @@ export function OnePasswordPanel({ active, onBack, api, className }: OnePassword
                 disabled={busy}
                 onClick={() => void handleClearToken()}
               >
-                Clear token file
+                Clear token
               </Button>
             </div>
           ) : null}

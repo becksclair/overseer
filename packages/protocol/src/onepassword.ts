@@ -108,6 +108,13 @@ export const onePasswordSettingsUpdateSchema = z
     allowedServiceAccountVaults: z.array(onePasswordVaultNameSchema).max(64).optional(),
     allowedDesktopVaults: z.array(onePasswordVaultNameSchema).max(64).optional(),
     allowedPluginSecretRefs: onePasswordPluginSecretRefsSchema.optional(),
+    revokePluginSecret: z
+      .object({
+        serverKey: onePasswordPluginServerKeySchema,
+        reference: onePasswordSecretRefSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict()
   .superRefine((value, context) => {
@@ -116,6 +123,13 @@ export const onePasswordSettingsUpdateSchema = z
         code: "custom",
         message: "Cannot set and clear the Service Account token in the same request.",
         path: ["clearServiceAccountToken"],
+      });
+    }
+    if (value.allowedPluginSecretRefs !== undefined && value.revokePluginSecret !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "Cannot replace and atomically revoke plugin secrets in the same request.",
+        path: ["revokePluginSecret"],
       });
     }
   });

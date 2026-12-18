@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { OnePasswordPanel, type OnePasswordPanelApi } from "./onepassword-panel.tsx";
+import {
+  AuthorizedPluginSecretsList,
+  listAuthorizedPluginSecretBindings,
+  OnePasswordPanel,
+  type OnePasswordPanelApi,
+} from "./onepassword-panel.tsx";
 
 const noopApi: OnePasswordPanelApi = {
   get: async () => ({
@@ -67,8 +72,40 @@ test("OnePasswordPanel renders accessible structure, password-masked token field
   expect(html).toContain("Test Connection");
   expect(html).toContain("Save settings");
   expect(html).toContain("Allowed Service Account vaults");
-  expect(html).toContain("Allowed plugin op:// bindings");
   expect(html).toContain("Allowed Desktop / Personal vaults");
+  // Token file path and raw plugin op:// bindings textarea are intentionally absent from UI.
+  expect(html).not.toContain("Token file path");
+  expect(html).not.toContain("Allowed plugin op:// bindings");
+
+  expect(listAuthorizedPluginSecretBindings(undefined)).toEqual([]);
+  expect(
+    listAuthorizedPluginSecretBindings({
+      "z-plugin/api": ["op://Agents/Z/token"],
+      "a-plugin/api": ["op://Agents/A/key", "op://Agents/A/secret"],
+    }),
+  ).toEqual([
+    { serverKey: "a-plugin/api", reference: "op://Agents/A/key" },
+    { serverKey: "a-plugin/api", reference: "op://Agents/A/secret" },
+    { serverKey: "z-plugin/api", reference: "op://Agents/Z/token" },
+  ]);
+
+  expect(
+    renderToStaticMarkup(
+      <AuthorizedPluginSecretsList bindings={[]} busy={false} onRevoke={() => {}} />,
+    ),
+  ).toBe("");
+
+  const bindingsHtml = renderToStaticMarkup(
+    <AuthorizedPluginSecretsList
+      bindings={[{ serverKey: "my-plugin/api", reference: "op://Agents/MyService/api_key" }]}
+      busy={false}
+      onRevoke={() => {}}
+    />,
+  );
+  expect(bindingsHtml).toContain("Authorized plugin secrets");
+  expect(bindingsHtml).toContain("my-plugin/api");
+  expect(bindingsHtml).toContain("op://Agents/MyService/api_key");
+  expect(bindingsHtml).toContain("Revoke");
 
   const css = await Bun.file(new URL("./onepassword-panel.css", import.meta.url)).text();
   expect(css).toContain("color-scheme: light dark");

@@ -199,6 +199,7 @@ export class BrainSubagentCoordinator {
   readonly #reservedSpawnsBySession = new Map<string, number>();
   readonly #sessionCloseEpoch = new Map<string, number>();
   readonly #pluginCloseEpoch = new Map<string, number>();
+  #allPluginsCloseEpoch = 0;
   readonly #seenFingerprintBySession = new Map<string, string>();
   /** Cold resumes in flight, so concurrent `send_input` calls open one thread per subagent. */
   readonly #rehydrating = new Map<string, Promise<LiveSubagent | { denied: string }>>();
@@ -349,6 +350,12 @@ export class BrainSubagentCoordinator {
   async closeForPlugin(pluginName: string): Promise<void> {
     this.#pluginCloseEpoch.set(pluginName, (this.#pluginCloseEpoch.get(pluginName) ?? 0) + 1);
     const matching = [...this.#live.values()].filter((entry) => entry.plugins.includes(pluginName));
+    await Promise.all(matching.map((entry) => this.#closeLive(entry)));
+  }
+
+  async closeAllPluginSubagents(): Promise<void> {
+    this.#allPluginsCloseEpoch += 1;
+    const matching = [...this.#live.values()].filter((entry) => entry.plugins.length > 0);
     await Promise.all(matching.map((entry) => this.#closeLive(entry)));
   }
 
@@ -581,6 +588,7 @@ export class BrainSubagentCoordinator {
     // Reserve slot synchronously before any async work to bound parallel spawn_agent calls.
     this.#reservedSpawnsBySession.set(sessionId, reservedCount + 1);
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
+    const allPluginsEpoch = this.#allPluginsCloseEpoch;
     const pluginEpochs = new Map(
       requestedPlugins.map((name) => [name, this.#pluginCloseEpoch.get(name) ?? 0]),
     );
@@ -588,6 +596,7 @@ export class BrainSubagentCoordinator {
       this.#closed ||
       parentSignal?.aborted === true ||
       (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
+      (requestedPlugins.length > 0 && this.#allPluginsCloseEpoch !== allPluginsEpoch) ||
       requestedPlugins.some(
         (name) => (this.#pluginCloseEpoch.get(name) ?? 0) !== pluginEpochs.get(name),
       );
@@ -954,6 +963,7 @@ export class BrainSubagentCoordinator {
       else this.#reservedSpawnsBySession.set(sessionId, cur - 1);
     };
     const sessionEpoch = this.#sessionCloseEpoch.get(sessionId) ?? 0;
+    const allPluginsEpoch = this.#allPluginsCloseEpoch;
     const pluginEpochs = new Map(
       record.plugins.map((name) => [name, this.#pluginCloseEpoch.get(name) ?? 0]),
     );
@@ -961,6 +971,7 @@ export class BrainSubagentCoordinator {
       this.#closed ||
       parentSignal?.aborted === true ||
       (this.#sessionCloseEpoch.get(sessionId) ?? 0) !== sessionEpoch ||
+      (record.plugins.length > 0 && this.#allPluginsCloseEpoch !== allPluginsEpoch) ||
       record.plugins.some(
         (name) => (this.#pluginCloseEpoch.get(name) ?? 0) !== pluginEpochs.get(name),
       );

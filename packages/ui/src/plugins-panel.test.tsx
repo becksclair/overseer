@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  PluginServerSecretReferences,
   PluginsPanel,
   prunePendingAuthUrls,
   shouldOpenPluginAuthUrlInBrowser,
@@ -53,6 +54,8 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).toContain("white-space: normal");
+  expect(css).toContain(".plugin-secret-refs");
+  expect(css).toContain(".plugin-secret-ref");
 
   const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
   expect(glassCss).toContain(".plugins-panel");
@@ -187,4 +190,43 @@ test("prunePendingAuthUrls drops completed, disconnected, and removed servers wh
       ],
     }),
   ).toBe(next);
+});
+
+const noopIsBusy = () => false;
+const noopToggleSecret = () => {};
+
+test("PluginServerSecretReferences renders desktop Allow/Revoke buttons and mobile read-only approval badges", () => {
+  const desktopHtml = renderToStaticMarkup(
+    <PluginServerSecretReferences
+      pluginName="fastmail"
+      serverName="api"
+      secretReferences={["op://Agents/Fastmail/allowed", "op://Agents/Fastmail/pending"]}
+      allowedSecretReferences={["op://Agents/Fastmail/allowed"]}
+      canManage={true}
+      anyBusy={false}
+      isBusy={noopIsBusy}
+      onToggle={noopToggleSecret}
+    />,
+  );
+  expect(desktopHtml).toContain("op://Agents/Fastmail/allowed");
+  expect(desktopHtml).toContain("Allowed");
+  expect(desktopHtml).toContain("Revoke");
+  expect(desktopHtml).toContain("op://Agents/Fastmail/pending");
+  expect(desktopHtml).toContain("Needs approval");
+  expect(desktopHtml).toContain("Allow");
+
+  const mobileHtml = renderToStaticMarkup(
+    <PluginServerSecretReferences
+      pluginName="fastmail"
+      serverName="api"
+      secretReferences={["op://Agents/Fastmail/pending"]}
+      allowedSecretReferences={[]}
+      canManage={false}
+      anyBusy={false}
+      isBusy={noopIsBusy}
+      onToggle={noopToggleSecret}
+    />,
+  );
+  expect(mobileHtml).toContain("Approve on desktop");
+  expect(mobileHtml).not.toContain("<button");
 });

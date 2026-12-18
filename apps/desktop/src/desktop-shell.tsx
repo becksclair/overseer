@@ -561,6 +561,10 @@ const desktopPluginsApi: PluginsPanelApi = {
     unwrapPluginResult(window.overseer.plugins.setPermission(request), (b) =>
       pluginsSnapshotSchema.parse(b),
     ),
+  setSecretAccess: (request) =>
+    unwrapPluginResult(window.overseer.plugins.setSecretAccess(request), (b) =>
+      pluginsSnapshotSchema.parse(b),
+    ),
   startOAuth: (request) =>
     unwrapPluginResult(window.overseer.plugins.startOAuth(request), (b) =>
       pluginOAuthStartResponseSchema.parse(b),
