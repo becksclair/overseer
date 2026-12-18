@@ -6189,6 +6189,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               );
             })(),
             baselineReady: affectStatus?.baselineReady ?? false,
+            ...(affectStatus?.ownerGateStatus
+              ? { ownerGateStatus: affectStatus.ownerGateStatus }
+              : {}),
             spatial: summarizeFramePose(options.camera?.latestPose(sessionId)) ?? null,
           },
           tasks: {

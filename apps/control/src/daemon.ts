@@ -1001,7 +1001,8 @@ async function startDaemon(
       return cameraAffect &&
         settings.cameraEnabled &&
         settings.affectEnabled &&
-        camera?.isOn(voiceSessionId)
+        camera?.isOn(voiceSessionId) &&
+        cameraAffect.sessionStatus(voiceSessionId).active
         ? AFFECT_STANDING_INSTRUCTION
         : undefined;
     },

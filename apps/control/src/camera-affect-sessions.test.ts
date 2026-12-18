@@ -11,7 +11,11 @@ import {
 import type { CameraAffectVoiceNote } from "@overseer/provider-openai";
 import { AffectTraceRing } from "./analysis-affect-trace.ts";
 import { SpatialTraceRing } from "./analysis-spatial-trace.ts";
-import { CameraAffectSessions, parseAffectTriggerSnapshot } from "./camera-affect-sessions.ts";
+import {
+  CameraAffectSessions,
+  parseAffectSessionStatus,
+  parseAffectTriggerSnapshot,
+} from "./camera-affect-sessions.ts";
 import { sanitize } from "./diagnostic-sanitize.ts";
 
 function sampleSnapshot(overrides: Partial<AffectTriggerSnapshot> = {}): AffectTriggerSnapshot {
@@ -293,13 +297,14 @@ describe("CameraAffectSessions", () => {
       },
     });
 
-    // Rear camera (walking outdoors) must never run affect inference on passersby.
+    // Rear camera (walking outdoors) must never run affect inference on passersby or mark session active.
     const rear = await sessions.handleTrigger("s-walk", "cam-1", sampleSnapshot({ atMs: 1_000 }));
     expect(rear).toEqual({
       accepted: true,
       effectiveAction: "remain_silent",
       suppressedReason: "rear_camera",
     });
+    expect(sessions.sessionStatus("s-walk")).toEqual({ active: false, baselineReady: false });
     expect(judgeCalls).toBe(0);
     expect(notes).toHaveLength(0);
 
@@ -396,5 +401,64 @@ describe("CameraAffectSessions", () => {
 
     await sessions.handleTrigger("s-flip", "cam-1", sampleSnapshot({ atMs: 2_500 }));
     expect(seenFrameIds).toEqual(["f-front"]);
+  });
+
+  test("tracks zero-cost affect session status and baseline readiness before any trigger fires", () => {
+    let judgeCalls = 0;
+    const sessions = new CameraAffectSessions({
+      createJudge: () => ({
+        mode: "decisions-image",
+        async judge() {
+          judgeCalls += 1;
+          throw new Error("judge should not run for status updates");
+        },
+      }),
+      recentFrames: () => [],
+      noteAffect: () => true,
+    });
+
+    expect(parseAffectSessionStatus({ active: true, baselineReady: false }).ok).toBe(true);
+    expect(parseAffectSessionStatus({ active: "yes", baselineReady: false }).ok).toBe(false);
+
+    // Before any producer reports status, session is inactive (prevents Analysis Mode exit leak).
+    expect(sessions.sessionStatus("s-ipad")).toEqual({ active: false, baselineReady: false });
+
+    expect(
+      sessions.noteStatus("s-ipad", "cam-1", {
+        active: true,
+        baselineReady: false,
+        ownerGateStatus: "disabled",
+      }),
+    ).toEqual({ accepted: true });
+    expect(sessions.sessionStatus("s-ipad")).toEqual({
+      active: true,
+      baselineReady: false,
+      ownerGateStatus: "disabled",
+    });
+
+    sessions.noteStatus("s-ipad", "cam-1", {
+      active: true,
+      baselineReady: true,
+      baselineSampleCount: 150,
+      ownerGateStatus: "disabled",
+    });
+    expect(sessions.sessionStatus("s-ipad")).toEqual({
+      active: true,
+      baselineReady: true,
+      ownerGateStatus: "disabled",
+    });
+
+    // Flipping to rear camera clears active and baselineReady without invoking the judge.
+    sessions.noteStatus("s-ipad", "cam-1", {
+      active: false,
+      baselineReady: true,
+      ownerGateStatus: "disabled",
+    });
+    expect(sessions.sessionStatus("s-ipad")).toEqual({
+      active: false,
+      baselineReady: false,
+      ownerGateStatus: "disabled",
+    });
+    expect(judgeCalls).toBe(0);
   });
 });

@@ -11,6 +11,7 @@ type StartRequest = {
   sessionId: string;
   connectionEpoch: number;
   facing: CameraFacing;
+  affectEnabled?: boolean;
   recordTrace?: boolean;
 };
 
@@ -101,8 +102,8 @@ function setup(
       stops.push(request?.reason);
       return stopImpl(request);
     },
-    async addListener(_event, listener) {
-      onState = listener;
+    async addListener(event, listener) {
+      if (event === "state") onState = listener as (state: LiveCameraState) => void;
       return {
         async remove() {
           listenerRemoved = true;
@@ -431,4 +432,98 @@ test("treats UNIMPLEMENTED plugin errors silently as unavailable", async () => {
   await controls.syncAvailability();
   expect(toggleButton.hidden).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test("passes affectEnabled when daemon reports affectAvailable and forwards affectSample events", async () => {
+  const toggleButton = element();
+  const indicator = element();
+  const facingLabel = element();
+  const flipButton = element();
+  const stopButton = element();
+  const starts: StartRequest[] = [];
+  const receivedSamples: unknown[] = [];
+  const postedStatuses: unknown[] = [];
+  let onAffectSample: ((sample: unknown) => void) | undefined;
+  let affectListenerRemoved = false;
+
+  const native: NativeLiveCamera = {
+    availability: async () => ({ available: true, affectAvailable: true }),
+    start: async (request) => {
+      starts.push(request);
+      return { active: true, cameraId: "cam-11111111", facing: request.facing };
+    },
+    switchFacing: async (request) => ({
+      active: true,
+      cameraId: "cam-11111111",
+      facing: request.facing,
+    }),
+    stop: async () => ({ stopped: true }),
+    postAffect: async () => ({ accepted: true }),
+    postAffectStatus: async (payload) => {
+      postedStatuses.push(payload);
+      return { accepted: true };
+    },
+    addListener: (async (event: string, listener: (value: unknown) => void) => {
+      if (event === "affectSample") onAffectSample = listener;
+      return {
+        async remove() {
+          if (event === "affectSample") affectListenerRemoved = true;
+        },
+      };
+    }) as NativeLiveCamera["addListener"],
+  };
+
+  const controls = createLiveCameraControls(
+    {
+      toggleButton: toggleButton as unknown as HTMLButtonElement,
+      indicator: indicator as unknown as HTMLElement,
+      facingLabel: facingLabel as unknown as HTMLElement,
+      flipButton: flipButton as unknown as HTMLButtonElement,
+      stopButton: stopButton as unknown as HTMLButtonElement,
+      defaultFacing: "user",
+      activeSession: () => ({ sessionId: "sess-1", connectionEpoch: 2 }),
+      canCapture: () => true,
+      onAffectSample: (sample) => receivedSamples.push(sample),
+      onError: () => {},
+    },
+    native,
+  );
+
+  await tick();
+  await controls.syncAvailability();
+  expect(controls.affectAvailable()).toBe(true);
+
+  await click(toggleButton);
+  expect(starts).toEqual([
+    {
+      sessionId: "sess-1",
+      connectionEpoch: 2,
+      facing: "user",
+      affectEnabled: true,
+      recordTrace: false,
+    },
+  ]);
+
+  onAffectSample?.({
+    cameraId: "cam-11111111",
+    sample: {
+      atMs: 100,
+      facePresent: true,
+      confidence: 0.9,
+      ownerGate: { status: "disabled", faceCount: 1 },
+    },
+  });
+  expect(receivedSamples).toHaveLength(1);
+
+  const statusRes = await controls.postAffectStatus("cam-11111111", {
+    active: true,
+    baselineReady: true,
+    ownerGateStatus: "disabled",
+  });
+  expect(statusRes).toEqual({ accepted: true });
+  expect(postedStatuses).toHaveLength(1);
+
+  controls.dispose();
+  await tick();
+  expect(affectListenerRemoved).toBe(true);
 });

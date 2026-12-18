@@ -1031,6 +1031,9 @@ function createWindow() {
   window.webContents.ipc.handle("camera-affect", (event, input) =>
     fromDesktopPage(event) ? cameraHost.affect(input) : { accepted: false },
   );
+  window.webContents.ipc.handle("camera-affect-status", (event, input) =>
+    fromDesktopPage(event) ? cameraHost.affectStatus(input) : { accepted: false },
+  );
   window.webContents.ipc.handle("camera-affect-models", async (event) => {
     if (!fromDesktopPage(event)) return {};
     const userDataModels = path.join(app.getPath("userData"), "models");

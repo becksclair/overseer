@@ -1,4 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import type { AffectTriggerSnapshot } from "@overseer/camera-affect";
+import type { MobileAffectStatusPayload, NativeAffectSampleEvent } from "./camera-affect-mobile.ts";
 
 export type CameraFacing = "user" | "environment";
 export type LiveCameraAvailability = {
@@ -20,13 +22,26 @@ export type NativeLiveCamera = {
     sessionId: string;
     connectionEpoch: number;
     facing: CameraFacing;
+    affectEnabled?: boolean;
     recordTrace?: boolean;
   }): Promise<LiveCameraState>;
   switchFacing(options: { facing: CameraFacing }): Promise<LiveCameraState>;
   stop(options?: { reason?: string }): Promise<{ stopped: boolean; traceDir?: string }>;
+  postAffect?(options: {
+    cameraId: string;
+    snapshot: AffectTriggerSnapshot;
+  }): Promise<{ accepted: boolean }>;
+  postAffectStatus?(options: {
+    cameraId: string;
+    status: MobileAffectStatusPayload;
+  }): Promise<{ accepted: boolean }>;
   addListener(
     event: "state",
     listener: (state: LiveCameraState) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    event: "affectSample",
+    listener: (sample: NativeAffectSampleEvent) => void,
   ): Promise<PluginListenerHandle>;
 };
 
@@ -50,6 +65,8 @@ export function createLiveCameraControls(
     activeSession: () => { sessionId: string; connectionEpoch: number } | undefined;
     canCapture: () => boolean;
     onStateChange?: (state: LiveCameraState) => void;
+    onAvailabilityChange?: (availability: { available: boolean; affectAvailable: boolean }) => void;
+    onAffectSample?: (sample: NativeAffectSampleEvent) => void;
     onError: (error: unknown) => void;
   },
   native: NativeLiveCamera = bridge,
@@ -63,11 +80,13 @@ export function createLiveCameraControls(
   let starting = false;
   let disposed = false;
   let available = false;
+  let affectAvailable = false;
   let suppressed = false;
   let operationToken = 0;
   let availabilityToken = 0;
   let pendingStopReason: string | undefined;
   let listenerHandle: PluginListenerHandle | undefined;
+  let affectListenerHandle: PluginListenerHandle | undefined;
 
   function render() {
     options.indicator.hidden = !active;
@@ -119,6 +138,7 @@ export function createLiveCameraControls(
         sessionId: session.sessionId,
         connectionEpoch: session.connectionEpoch,
         facing,
+        ...(affectAvailable ? { affectEnabled: true } : {}),
         recordTrace,
       });
       if (disposed) {
@@ -230,6 +250,16 @@ export function createLiveCameraControls(
         return;
       }
       listenerHandle = handle;
+      if (options.onAffectSample) {
+        const affectHandle = await native.addListener("affectSample", (sample) => {
+          if (!disposed) options.onAffectSample?.(sample);
+        });
+        if (disposed) {
+          await affectHandle.remove();
+          return;
+        }
+        affectListenerHandle = affectHandle;
+      }
     } catch (error) {
       if (!isUnimplementedPluginError(error)) report(error);
     }
@@ -239,8 +269,10 @@ export function createLiveCameraControls(
     if (disposed) return;
     if (!pluginSupported) {
       available = false;
+      affectAvailable = false;
       suppressed = false;
       render();
+      options.onAvailabilityChange?.({ available, affectAvailable });
       return;
     }
     const token = ++availabilityToken;
@@ -248,14 +280,18 @@ export function createLiveCameraControls(
       const result = await native.availability();
       if (disposed || token !== availabilityToken) return;
       available = result.available === true;
+      affectAvailable = available && result.affectAvailable === true;
       suppressed = false;
       render();
+      options.onAvailabilityChange?.({ available, affectAvailable });
       if (!available && (active || starting)) await stop("unavailable");
     } catch (error) {
       if (disposed || token !== availabilityToken) return;
       available = false;
+      affectAvailable = false;
       suppressed = false;
       render();
+      options.onAvailabilityChange?.({ available, affectAvailable });
       if (active || starting) await stop("unavailable");
       if (!isUnimplementedPluginError(error)) report(error);
     }
@@ -285,6 +321,30 @@ export function createLiveCameraControls(
   return {
     syncAvailability,
     stop,
+    affectAvailable: () => affectAvailable,
+    currentState: () => state,
+    async postAffect(
+      cameraId: string,
+      snapshot: AffectTriggerSnapshot,
+    ): Promise<{ accepted: boolean }> {
+      if (disposed || !pluginSupported || !native.postAffect) return { accepted: false };
+      try {
+        return await native.postAffect({ cameraId, snapshot });
+      } catch {
+        return { accepted: false };
+      }
+    },
+    async postAffectStatus(
+      cameraId: string,
+      status: MobileAffectStatusPayload,
+    ): Promise<{ accepted: boolean }> {
+      if (disposed || !pluginSupported || !native.postAffectStatus) return { accepted: false };
+      try {
+        return await native.postAffectStatus({ cameraId, status });
+      } catch {
+        return { accepted: false };
+      }
+    },
     async onCallEnded() {
       if (disposed) return;
       suppressed = true;
@@ -319,6 +379,9 @@ export function createLiveCameraControls(
       const handle = listenerHandle;
       listenerHandle = undefined;
       if (handle) void handle.remove().catch(() => {});
+      const affectHandle = affectListenerHandle;
+      affectListenerHandle = undefined;
+      if (affectHandle) void affectHandle.remove().catch(() => {});
     },
   };
 }

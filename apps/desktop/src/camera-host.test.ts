@@ -263,4 +263,23 @@ describe("camera host", () => {
     expect(await pending).toEqual({ accepted: false });
     expect(log).toContain("post aborted");
   });
+
+  test("affectStatus posts to /camera/affect/status and aborts cleanly on stop", async () => {
+    const { host, posts, log, state } = fixture();
+    state.holdPosts = true;
+    host.begin({ cameraId: ID, sessionId: "s 1", connectionEpoch: 3 });
+
+    const pending = host.affectStatus({
+      cameraId: ID,
+      status: { active: true, baselineReady: true, ownerGateStatus: "disabled" },
+    });
+    await Promise.resolve();
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.endpoint).toBe("/v1/sessions/s%201/camera/affect/status");
+    expect(posts[0]!.timeoutMs).toBe(3_000);
+
+    await host.stop("user");
+    expect(await pending).toEqual({ accepted: false });
+    expect(log).toContain("post aborted");
+  });
 });

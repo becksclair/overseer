@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createFakeAffectJudge } from "@overseer/camera-affect";
 import { createFakeVision, createSceneWatcher } from "@overseer/camera-vision";
 import type { OperatorContract, OperatorManagerContract } from "@overseer/operator-contract";
+import { CameraAffectSessions } from "./camera-affect-sessions.ts";
 import { CameraSessions, type CameraUpload } from "./camera-sessions.ts";
 import { Ledger } from "./ledger.ts";
 import { createOperatorRuntime } from "./runtime.ts";
@@ -329,6 +331,12 @@ describe("camera route", () => {
         }),
       note: () => true,
     });
+    const cameraAffect = new CameraAffectSessions({
+      createJudge: () => createFakeAffectJudge(),
+      recentFrames: (sessionId) => camera.recentFrames(sessionId),
+      latestPose: (sessionId) => camera.latestPose(sessionId),
+      noteAffect: () => true,
+    });
     const ledger = new Ledger(":memory:");
     ledger.operatorDriver = "t3";
     const runtime = await createOperatorRuntime({
@@ -336,6 +344,7 @@ describe("camera route", () => {
       ledger,
       operators,
       camera,
+      cameraAffect,
       authenticate: (request) => {
         const token = request.headers.get("authorization");
         if (token === "Bearer admin") return { kind: "admin" };
@@ -437,6 +446,52 @@ describe("camera route", () => {
     expect(accepted.status).toBe(204);
     expect(camera.isOn("ipad-sess-1")).toBe(true);
     expect(camera.latestPose("ipad-sess-1")).toMatchObject({ facing: "user", pitchDeg: 10 });
+
+    // iPad can report affect baseline readiness with device auth and zero LLM judge calls.
+    expect(cameraAffect.sessionStatus("ipad-sess-1")).toEqual({
+      active: false,
+      baselineReady: false,
+    });
+    const affectStatusResp = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/affect/status`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer ipad",
+          "Content-Type": "application/json",
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+        },
+        body: JSON.stringify({
+          active: true,
+          baselineReady: true,
+          baselineSampleCount: 160,
+          ownerGateStatus: "disabled",
+        }),
+      },
+    );
+    expect(affectStatusResp.status).toBe(200);
+    expect(await affectStatusResp.json()).toEqual({ accepted: true });
+    expect(cameraAffect.sessionStatus("ipad-sess-1")).toEqual({
+      active: true,
+      baselineReady: true,
+      ownerGateStatus: "disabled",
+    });
+
+    const badStatusResp = await fetch(
+      `http://127.0.0.1:${runtime.port}/v1/sessions/ipad-sess-1/camera/affect/status`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer ipad",
+          "Content-Type": "application/json",
+          "x-connection-epoch": String(epoch),
+          "x-camera-id": "skadi-cam-01",
+        },
+        body: JSON.stringify({ active: "nope" }),
+      },
+    );
+    expect(badStatusResp.status).toBe(400);
 
     // A desktop caller cannot hijack the mobile camera session.
     const desktopHijack = await uploadFrame(500, "Bearer admin", { "x-client-id": "desktop-1" });

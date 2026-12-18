@@ -61,6 +61,7 @@ contextBridge.exposeInMainWorld("overseer", {
       ipcRenderer.invoke("camera-begin", input),
     frame: (frame: unknown) => ipcRenderer.invoke("camera-frame", frame),
     affect: (input: unknown) => ipcRenderer.invoke("camera-affect", input),
+    affectStatus: (input: unknown) => ipcRenderer.invoke("camera-affect-status", input),
     affectModels: () => ipcRenderer.invoke("camera-affect-models"),
     ownerProfile: () => ipcRenderer.invoke("camera-owner-profile-get"),
     saveOwnerProfile: (embedding: unknown) =>

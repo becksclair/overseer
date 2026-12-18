@@ -31,6 +31,7 @@ describe("createCameraAffectRuntime", () => {
 
   test("forwards Layer 3 triggers from a scripted synthetic source and stops cleanly", async () => {
     const triggers: AffectTriggerSnapshot[] = [];
+    const statuses: Array<{ active: boolean; baselineReady: boolean }> = [];
     let emitVisual: ((sample: VisualSample) => void) | undefined;
     let emitAcoustic: ((sample: AcousticSample) => void) | undefined;
     let stopped = false;
@@ -40,6 +41,10 @@ describe("createCameraAffectRuntime", () => {
       loadOwnerProfile: async () => null,
       sendTrigger: async (_id, snapshot) => {
         triggers.push(snapshot);
+        return { accepted: true };
+      },
+      sendStatus: async (_id, status) => {
+        statuses.push({ active: status.active, baselineReady: status.baselineReady });
         return { accepted: true };
       },
       syntheticSource: () => ({
@@ -70,6 +75,8 @@ describe("createCameraAffectRuntime", () => {
       );
     }
     expect(triggers).toHaveLength(0);
+    expect(statuses).toContainEqual({ active: true, baselineReady: false });
+    expect(statuses).toContainEqual({ active: true, baselineReady: true });
 
     for (let atMs = 10_100; atMs <= 18_000; atMs += 100) {
       emitAcoustic?.(makeAcousticSample({ atMs, speechActive: false }));
@@ -188,5 +195,48 @@ describe("createCameraAffectRuntime", () => {
     expect(urlSface?.normalize).toBe("raw");
 
     expect(defaultCreateEmbedder({})).toBeNull();
+  });
+
+  test("retries rejected startup affect status reports after backoff until accepted", async () => {
+    let now = 0;
+    let allowAccept = false;
+    const attempts: Array<{ baselineReady: boolean; accepted: boolean }> = [];
+    let emitVisual: ((sample: VisualSample) => void) | undefined;
+
+    const runtime = createCameraAffectRuntime({
+      nowMs: () => now,
+      checkAvailable: async () => true,
+      loadOwnerProfile: async () => null,
+      sendTrigger: async () => ({ accepted: true }),
+      sendStatus: async (_id, status) => {
+        const accepted = allowAccept;
+        attempts.push({ baselineReady: status.baselineReady, accepted });
+        return { accepted };
+      },
+      syntheticSource: () => ({
+        start({ onVisual }) {
+          emitVisual = onVisual;
+          return () => {};
+        },
+      }),
+    });
+
+    runtime.start({
+      cameraId: "11111111-1111-1111-1111-111111111111",
+      video: {} as HTMLVideoElement,
+      synthetic: true,
+    });
+    await Bun.sleep(10);
+    expect(attempts).toEqual([{ baselineReady: false, accepted: false }]);
+
+    allowAccept = true;
+    now = 1_600;
+    emitVisual?.(makeVisualSample({ atMs: 1_600 }));
+    await Bun.sleep(10);
+    expect(attempts).toEqual([
+      { baselineReady: false, accepted: false },
+      { baselineReady: false, accepted: true },
+    ]);
+    runtime.stop();
   });
 });
