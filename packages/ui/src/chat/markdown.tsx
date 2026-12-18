@@ -6,6 +6,8 @@ import highlight from "highlight.js/lib/common";
 import katex from "katex";
 import type { Element, Nodes, Root } from "hast";
 import { Code2, Network, WrapText } from "lucide-react";
+import { EDITABLE_TABLE_FENCE, parseEditableMarkdownTable } from "@overseer/protocol";
+import { EditableTableCard } from "../editable-table-card.tsx";
 import { CopyButton } from "./copy-button.tsx";
 import { MarkdownLink } from "./markdown-link.tsx";
 import { Media, PreviewableImage } from "./media.tsx";
@@ -117,7 +119,7 @@ function Diagram({ code, fallback }: { code: string; fallback: ReactNode }) {
   return <PreviewableImage url={image.url} title="Mermaid diagram" />;
 }
 
-function Fence({ node }: { node: Element | undefined }) {
+function Fence({ node, options }: { node: Element | undefined; options: ChatTimelineOptions }) {
   const codeElement = node?.children.find(
     (child) => child.type === "element" && child.tagName === "code",
   );
@@ -141,6 +143,18 @@ function Fence({ node }: { node: Element | undefined }) {
     return highlight.highlight(code, { language, ignoreIllegals: true }).value;
   }, [language, code]);
   if (["math", "latex", "tex"].includes(language)) return <MathExpression value={code} block />;
+  if (language === EDITABLE_TABLE_FENCE) {
+    const table = parseEditableMarkdownTable(code);
+    if (table) {
+      const onSubmit = options.onSubmitEditableTable;
+      return (
+        <EditableTableCard
+          table={table}
+          onSubmit={onSubmit ? (markdown) => onSubmit(markdown) : undefined}
+        />
+      );
+    }
+  }
   const content = (
     <pre className={wrap ? "chat-code-wrap" : undefined}>
       {markup ? <code dangerouslySetInnerHTML={{ __html: markup }} /> : <code>{code}</code>}
@@ -224,7 +238,7 @@ export function ChatMarkdown({
       );
     };
     return {
-      pre: ({ node }) => <Fence node={node} />,
+      pre: ({ node }) => <Fence node={node} options={options} />,
       code: ({ className, children }) =>
         className?.includes("math-inline") ? (
           <MathExpression value={String(children)} block={false} />

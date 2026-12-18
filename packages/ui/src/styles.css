@@ -1,6 +1,9 @@
 @import "./theme.css";
 @import "./plugins-panel.css";
 @import "./onepassword-panel.css";
+@import "./btw-drawer.css";
+@import "./editable-table-card.css";
+@import "./plan-checklist-panel.css";
 
 .action-approval-card {
   display: grid;

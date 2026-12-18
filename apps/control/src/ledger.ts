@@ -141,6 +141,7 @@ import {
   purgeDaemonReminderCreates,
 } from "./daemon-reminder-creates.ts";
 import { migrateQuietPrepFailovers, purgeQuietPrepFailovers } from "./quiet-prep-failover.ts";
+import { purgeSessionPlans } from "./session-plan-store.ts";
 import { migrateTaskEffortChoices } from "./task-effort-choice.ts";
 import { BrainTranscriptStore, migrateBrainSchema } from "./brain-transcript-store.ts";
 import { migrateHindsightReceipts } from "./hindsight-receipts.ts";
@@ -7838,6 +7839,7 @@ export class Ledger {
       purgeDaemonReminderPauses(this.database, expected.session_id);
       purgeQuietPrepFailovers(this.database, expected.session_id);
       purgeDaemonReminderCreates(this.database, expected.session_id);
+      purgeSessionPlans(this.database, expected.session_id);
       this.database
         .query(`
           INSERT INTO deletion_tombstones (

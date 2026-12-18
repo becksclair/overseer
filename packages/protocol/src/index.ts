@@ -1,6 +1,32 @@
 import { z } from "zod";
 import { draftEditPayloadSchema, draftRespondPayloadSchema } from "./draft-card.ts";
 export {
+  BTW_QUESTION_MAX_LENGTH,
+  BTW_REQUEST_ID_MAX_LENGTH,
+  btwAskCommandSchema,
+  btwAskFailureResponseSchema,
+  btwAskRequestSchema,
+  btwAskResponseSchema,
+  btwAskSuccessResponseSchema,
+  btwCancelCommandSchema,
+  btwClientCommandSchema,
+  btwErrorEventSchema,
+  btwResultEventSchema,
+  btwServerEventSchema,
+} from "./btw.ts";
+export type {
+  BtwAskCommand,
+  BtwAskFailureResponse,
+  BtwAskRequest,
+  BtwAskResponse,
+  BtwAskSuccessResponse,
+  BtwCancelCommand,
+  BtwClientCommand,
+  BtwErrorEvent,
+  BtwResultEvent,
+  BtwServerEvent,
+} from "./btw.ts";
+export {
   computerUseControlSchema,
   computerUseStateSchema,
   desktopSpeechSchema,
@@ -21,6 +47,48 @@ export type {
 } from "./action-approval.ts";
 export { draftCardControlMessageSchema, draftMessageSchema } from "./draft-card.ts";
 export type { DraftCard, DraftCardControlMessage, DraftMessage } from "./draft-card.ts";
+export {
+  EDITABLE_TABLE_FENCE,
+  parseEditableMarkdownTable,
+  serializeEditableMarkdownTable,
+} from "./editable-table.ts";
+export type { EditableMarkdownTable, EditableTableAlignment } from "./editable-table.ts";
+export {
+  SESSION_PLAN_ITEM_NOTES_MAX,
+  SESSION_PLAN_ITEM_TEXT_MAX,
+  SESSION_PLAN_MAX_ITEMS,
+  SESSION_PLAN_TITLE_MAX,
+  sessionPlanConflictResultSchema,
+  sessionPlanConflictSchema,
+  sessionPlanControlMessageSchema,
+  sessionPlanItemNotFoundResultSchema,
+  sessionPlanItemPatchRequestSchema,
+  sessionPlanItemSchema,
+  sessionPlanItemStatusSchema,
+  sessionPlanMutationResultSchema,
+  sessionPlanReplaceRequestSchema,
+  sessionPlanResultSchema,
+  sessionPlanSchema,
+  sessionPlanSetRequestSchema,
+  sessionPlanSuccessResultSchema,
+  sessionPlanToolOpSchema,
+  sessionPlanToolUpdateRequestSchema,
+} from "./session-plan.ts";
+export type {
+  SessionPlan,
+  SessionPlanConflictResult,
+  SessionPlanControlMessage,
+  SessionPlanItem,
+  SessionPlanItemNotFoundResult,
+  SessionPlanItemPatchRequest,
+  SessionPlanItemStatus,
+  SessionPlanMutationResult,
+  SessionPlanReplaceRequest,
+  SessionPlanSetRequest,
+  SessionPlanSuccessResult,
+  SessionPlanToolOp,
+  SessionPlanToolUpdateRequest,
+} from "./session-plan.ts";
 export { reminderPauseControlMessageSchema } from "./reminder-pause.ts";
 export type { ReminderPause, ReminderPauseControlMessage } from "./reminder-pause.ts";
 export { reminderCreateControlMessageSchema } from "./reminder-create.ts";

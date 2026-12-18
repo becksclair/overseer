@@ -98,6 +98,8 @@ import {
   validateClientDesktopSpeechMessage,
 } from "./main-runtime-computer-use.ts";
 import {
+  btwAskCommandSchema,
+  btwCancelCommandSchema,
   isSafePluginAuthorizationUrl,
   marketplaceIdSchema,
   OPENAI_WEBRTC_DATA_CHANNEL_ID,
@@ -137,7 +139,7 @@ type ControlSocketRecord = {
 
 type ControlHttpResult =
   | { available: true; body: unknown }
-  | { available: false; reason: string; status?: number; code?: unknown };
+  | { available: false; reason: string; status?: number; code?: unknown; body?: unknown };
 
 type ControlHttpInit = Omit<RequestInit, "body"> & {
   body?: RequestInit["body"] | ReturnType<typeof createReadStream>;
@@ -615,6 +617,7 @@ async function controlHttpRequest(
       status: response.status,
       code: body?.error?.code,
       reason: body?.error?.message ?? `control HTTP ${response.status}`,
+      ...(body !== undefined ? { body } : {}),
     };
   }
   return { available: true, body };
@@ -1605,6 +1608,16 @@ ipcMain.handle("control-send", (event, message) => {
     return { sent: false, reason: "control is disconnected" };
   const payload = JSON.stringify(message);
   if (payload.length > 256 * 1024) return { sent: false, reason: "control message is too large" };
+  if (message?.type === "btw.ask" || message?.type === "btw.cancel") {
+    const parsed =
+      message.type === "btw.ask"
+        ? btwAskCommandSchema.safeParse(message)
+        : btwCancelCommandSchema.safeParse(message);
+    if (!parsed.success) return { sent: false, reason: "invalid side question request" };
+    if (!record.identity || parsed.data.sessionId !== record.identity.sessionId)
+      return { sent: false, reason: "side question session is stale" };
+    return sendControlFrame(record.socket, parsed.data);
+  }
   if (message?.type === CLIENT_DESKTOP_SPEECH_TYPE) {
     const validated = validateClientDesktopSpeechMessage(message, record.identity);
     if (!validated.ok) return { sent: false, reason: validated.reason };
@@ -2157,6 +2170,39 @@ ipcMain.handle("history-deletion-retry", (_event, clientId, deletionOperationId)
   return controlHttpRequest(
     `/v1/history/deletion-operations/${encodeURIComponent(deletionOperationId)}/retry`,
     { method: "POST", headers: { "X-Client-Id": clientId } },
+  );
+});
+
+const putOrPatchPlanJson = (endpoint: string, method: "PUT" | "PATCH", body: unknown) =>
+  controlHttpRequest(endpoint, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+ipcMain.handle("session-plan-get", (_event, sessionId) => {
+  if (typeof sessionId !== "string" || !sessionId)
+    return { available: false, reason: "invalid session id" };
+  return controlHttpRequest(`/v1/sessions/${encodeURIComponent(sessionId)}/plan`);
+});
+ipcMain.handle("session-plan-replace", (_event, sessionId, body) => {
+  if (typeof sessionId !== "string" || !sessionId || !body || typeof body !== "object")
+    return { available: false, reason: "invalid session plan request" };
+  return putOrPatchPlanJson(`/v1/sessions/${encodeURIComponent(sessionId)}/plan`, "PUT", body);
+});
+ipcMain.handle("session-plan-patch-item", (_event, sessionId, itemId, body) => {
+  if (
+    typeof sessionId !== "string" ||
+    !sessionId ||
+    typeof itemId !== "string" ||
+    !itemId ||
+    !body ||
+    typeof body !== "object"
+  )
+    return { available: false, reason: "invalid session plan item request" };
+  return putOrPatchPlanJson(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/plan/items/${encodeURIComponent(itemId)}`,
+    "PATCH",
+    body,
   );
 });
 

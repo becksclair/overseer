@@ -61,6 +61,13 @@ import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
 import { createPhoneMcpHandler } from "./phone-mcp.ts";
+import {
+  BTW_HTTP_BODY_MAX_BYTES,
+  handleBtwHttpRequest,
+  handleBtwWsMessage,
+  isBtwWsMessage,
+  type BtwEndpoint,
+} from "./btw-routes.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -166,8 +173,16 @@ import {
   type ReminderCreateControlMessage,
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
+  type SessionPlanControlMessage,
   type SettingsCapabilities,
 } from "@overseer/protocol";
+import {
+  createSessionPlanToolBinding,
+  SESSION_PLAN_READ_TOOL_NAME,
+  SESSION_PLAN_UPDATE_TOOL_NAME,
+  SessionPlanStore,
+} from "./session-plan-store.ts";
+import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 export { Ledger } from "./ledger.ts";
 
 export type CallDevice = {
@@ -309,6 +324,8 @@ export type ControlServiceOptions = {
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
+  /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
+  sessionPlans?: SessionPlanStore;
   /**
    * The enabled learning library's saved procedures, for the local desktop owner's typed tasks.
    * Without it no procedure is offered, and no task is recorded as evidence to learn from.
@@ -355,6 +372,8 @@ export type ControlServiceOptions = {
     active: boolean;
     forget?: boolean;
   }) => { active: boolean } | Promise<{ active: boolean }>;
+  /** Ephemeral `/btw` side questions: never persisted to the main session transcript. */
+  btw?: BtwEndpoint;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
@@ -851,6 +870,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
   const authenticate = options.authenticate ?? (() => true);
   const decide = options.decide ?? (() => []);
   const clients = new Map<ServerWebSocket<SocketData>, SocketData>();
+  const sessionPlans = options.sessionPlans ?? new SessionPlanStore(ledger.database);
+  const stopSessionPlanBroadcast = sessionPlans.onChanged((plan) => {
+    const encoded = JSON.stringify({
+      type: "session.plan",
+      sessionId: plan.sessionId,
+      plan,
+    } satisfies SessionPlanControlMessage);
+    for (const [socket, data] of clients) {
+      if (data.sessionId !== plan.sessionId || (socket as any).readyState !== 1) continue;
+      try {
+        (socket as any).send(encoded);
+      } catch {
+        // A closing socket must not interrupt remaining plan broadcasts.
+      }
+    }
+  });
   const phoneActions = new PhoneActions();
   const handoffs = new AndroidHandoffs(ledger.database, options.handoffPush);
   const routines = ledger.reminders.routineRunner(options.routineExecutors ?? {}, {
@@ -1382,6 +1417,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
       }
       const authenticated = principal(await authenticate(request));
       if (!authenticated) return errorResponse("unauthorized", "Unauthorized", 401);
+      const sessionPlanRoute = matchSessionPlanRoute(url.pathname);
+      if (sessionPlanRoute) {
+        return handleSessionPlanRoute({
+          request,
+          match: sessionPlanRoute,
+          store: sessionPlans,
+          authorize: (sessionId) => {
+            ledger.assertSessionAuthorized(
+              sessionId,
+              authenticated.kind === "device" ? authenticated.deviceId : undefined,
+            );
+            return ledger.operatorGeneration(sessionId)?.threadGeneration ?? 1;
+          },
+          readBody: readBoundedRequestBody,
+        });
+      }
       const assetMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/assets\/([a-zA-Z0-9-]+)$/);
       if (assetMatch && request.method === "GET") {
         try {
@@ -2892,6 +2943,33 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request");
         }
       }
+      const btwMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/btw$/);
+      if (btwMatch && request.method === "POST") {
+        if (!options.btw)
+          return errorResponse("unavailable", "Side questions are unavailable", 503);
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(btwMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID");
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID");
+        if (authenticated.kind === "device")
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        try {
+          bunServer.timeout(request, 0);
+          const body = await readBoundedRequestBody(request, BTW_HTTP_BODY_MAX_BYTES);
+          return await handleBtwHttpRequest({ btw: options.btw, sessionId, body });
+        } catch (error) {
+          if (error instanceof RequestBodyTooLarge)
+            return errorResponse("invalid_request", "Side question request is too large", 413);
+          return requestFailure(error, "invalid_request");
+        }
+      }
       const sessionSettingsMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/settings$/);
       if (sessionSettingsMatch) {
         let sessionId: string;
@@ -3434,6 +3512,31 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 reason: error instanceof Error ? error.message : "Analysis mode request failed",
               });
             }
+            return;
+          }
+          if (isBtwWsMessage(value)) {
+            await handleBtwWsMessage({
+              btw: options.btw,
+              value,
+              sessionId: data.sessionId,
+              authorize: (sessionId) => {
+                if (!data.epoch) throw new Error("Control session is incomplete");
+                if (data.principal.kind === "device")
+                  ledger.assertSessionAuthorized(sessionId, data.principal.deviceId);
+                const current = ledger.currentSessionConnection(sessionId);
+                if (!current || current.connectionEpoch !== data.epoch)
+                  throw new Error("Control session is stale");
+              },
+              send: (event) => {
+                if (closed || !clients.has(socket)) return false;
+                try {
+                  socket.send(JSON.stringify(event));
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            });
             return;
           }
           if (
@@ -4008,7 +4111,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === obsidianFindNotesToolName ||
           name === obsidianReadNoteToolName ||
           name === findProceduresToolName ||
-          name === readProcedureToolName,
+          name === readProcedureToolName ||
+          name === SESSION_PLAN_READ_TOOL_NAME ||
+          name === SESSION_PLAN_UPDATE_TOOL_NAME,
       )
         ? undefined
         : offered;
@@ -4042,6 +4147,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 : undefined,
             })
           : undefined;
+      const sessionPlanBinding =
+        !lookup && (trigger === "user" || ephemeralReplay)
+          ? createSessionPlanToolBinding({
+              store: sessionPlans,
+              voiceSessionId: sessionId,
+              threadGeneration: expected.threadGeneration,
+              isCurrent,
+              allowUpdates: !ephemeralReplay,
+            })
+          : undefined;
       const registry: OperatorToolBinding = {
         tools: [
           ...binding.tools,
@@ -4053,6 +4168,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...(memory?.tools ?? []),
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
+          ...(sessionPlanBinding?.tools ?? []),
           ...(portable?.tools ?? []),
         ],
         async invoke(name, args, call) {
@@ -4197,6 +4313,11 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (subagentBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await subagentBinding.invoke(name, args, call);
+            return call.signal?.aborted || !isCurrent() ? denied : result;
+          }
+          if (sessionPlanBinding?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await sessionPlanBinding.invoke(name, args, call);
             return call.signal?.aborted || !isCurrent() ? denied : result;
           }
           if (portable?.tools.some((tool) => tool.name === name)) {
@@ -4409,6 +4530,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
     async close() {
       if (closed) return;
       closed = true;
+      stopSessionPlanBroadcast();
       options.desktopAccess?.close();
       options.camera?.closeAll();
       options.cameraAffect?.closeAll();

@@ -517,6 +517,7 @@ describe("a brain generation's system prompt", () => {
       ledger.startSessionConnection("voice-1", "openai", "desktop", DEFAULT_VOICE_SETTINGS);
       const valid = ledger.personaSnapshot("voice-1");
       expect(brainForegroundPrompt(valid)).toContain(valid.raw.operator);
+      expect(brainForegroundPrompt(valid)).toContain("```editable-table");
       for (const broken of [
         null,
         { ...valid, schemaVersion: 2 },

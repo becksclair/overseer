@@ -53,6 +53,10 @@ const BRAIN_OPERATOR_CONTRACT = [
   "recommendation. Never invent or conceal tool results, changes, completion, cancellation or",
   "approvals. Report the result, and any step that failed or was skipped, exactly enough to be",
   "relayed faithfully.",
+  "When presenting a structured list or table the user is likely to edit (such as a grocery list,",
+  "budget, itinerary, or tracklist), you may format it inside a fenced ```editable-table block",
+  "containing a single GFM Markdown table (optionally preceded by a title line) so the UI renders",
+  "an inline editor they can submit back.",
 ].join(" ");
 
 /** Static 2-line instruction keeping prompt cacheable while plugins change dynamically mid-session. */

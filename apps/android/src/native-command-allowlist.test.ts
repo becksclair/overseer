@@ -18,6 +18,10 @@ test("Android native bridge admits only outbound Gemini control messages", async
   expect(commandTypes).toContain('"DraftRespond"');
   expect(commandTypes).toContain('"DraftEdit"');
   expect(commandTypes).toContain('"analysis-mode.set"');
+  expect(commandTypes).toContain('"btw.ask"');
+  expect(commandTypes).toContain('"btw.cancel"');
+  expect(commandTypes).not.toContain('"btw.result"');
+  expect(commandTypes).not.toContain('"btw.error"');
   expect(commandTypes).not.toContain('"analysis-mode.result"');
   expect(commandTypes).not.toContain('"gemini.tool.result"');
   expect(source).not.toContain('type.startsWith("gemini.")');
@@ -32,6 +36,9 @@ test("Android native bridge admits only outbound Gemini control messages", async
   )?.[1];
   expect(iosCommands).toBeDefined();
   expect(iosCommands).toContain('"analysis-mode.set"');
+  expect(iosCommands).toContain('"btw.ask"');
+  expect(iosCommands).toContain('"btw.cancel"');
+  expect(iosCommands).not.toContain('"btw.result"');
   expect(iosCommands).not.toContain('"analysis-mode.result"');
 });
 

@@ -13,7 +13,7 @@ type VoiceProvider =
   | { provider: "gemini"; available: false; reason: string };
 type SettingsResponse =
   | { available: true; body: unknown }
-  | { available: false; reason: string; status?: number; code?: string };
+  | { available: false; reason: string; status?: number; code?: string; body?: unknown };
 type AttachmentMetadata = {
   id: string;
   filename: string;
@@ -145,6 +145,11 @@ interface Window {
       issueEnrollment(): Promise<SettingsResponse>;
       list(): Promise<SettingsResponse>;
       revoke(deviceId: string): Promise<SettingsResponse>;
+    };
+    sessionPlan: {
+      get(sessionId: string): Promise<SettingsResponse>;
+      replace(sessionId: string, body: unknown): Promise<SettingsResponse>;
+      patchItem(sessionId: string, itemId: string, body: unknown): Promise<SettingsResponse>;
     };
     plugins: {
       list(): Promise<SettingsResponse>;

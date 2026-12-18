@@ -31,6 +31,9 @@ import {
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
   sessionDeletionStatusSchema,
+  sessionPlanControlMessageSchema,
+  sessionPlanMutationResultSchema,
+  sessionPlanSuccessResultSchema,
   operatorReasoningChoice,
   settingsCapabilitiesSchema,
   SpokenFarewell,
@@ -61,14 +64,19 @@ import {
   LoaderCircle,
   Plus,
   X,
+  createBtwControlClient,
   mountActionApprovalCard,
+  mountBtwDrawer,
   mountDraftCard,
   mountReminderPauseCard,
+  parseBtwCommand,
   mountReminderCreateCard,
   mountReminderMoveCard,
   mountPausedReminders,
+  mountPlanChecklistPanel,
   mountProblemReporter,
   mountReminderStrip,
+  type PlanChecklistPanelApi,
 } from "@overseer/ui";
 import { enhanceNativeSelects, refreshEnhancedSelect } from "@overseer/ui/select-enhancer";
 import { createElement } from "react";
@@ -386,6 +394,14 @@ type ComposerAttachment = ComposerFenceFile & {
 const composerAttachments = new Map<string, ComposerAttachment>();
 /** Set when the control socket drops, even while a call keeps the old identity for recovery. */
 let controlLost = false;
+const btwClient = createBtwControlClient({
+  send: (message) => window.overseer.control.send(message),
+  sessionId: () => identity?.sessionId,
+});
+const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
+  ask: (question) => btwClient.ask(question),
+  cancel: () => btwClient.cancel(),
+});
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.
 let renderedAttachmentIds = new Set<string>();
@@ -855,11 +871,49 @@ const chatTimeline = mountChatTimeline(timeline, {
   onPinnedChange: (pinned) => {
     jumpLatestButton.hidden = pinned;
   },
+  onSubmitEditableTable: async (markdown) => {
+    setChatDrawer(true);
+    await submitComposer(markdown, []);
+  },
   openLink: (url) => {
     void window.overseer.openLink(url);
   },
 });
 chatTimeline.clear("Start or resume a session.");
+
+function parseDesktopPlanResult(
+  result:
+    | { available: true; body: unknown }
+    | { available: false; reason: string; status?: number; body?: unknown },
+) {
+  if (result.available) return sessionPlanMutationResultSchema.parse(result.body);
+  if (result.status === 409 && result.body !== undefined)
+    return sessionPlanMutationResultSchema.parse(result.body);
+  throw new Error(result.reason);
+}
+
+const desktopPlanApi: PlanChecklistPanelApi = {
+  async getPlan(sessionId) {
+    const result = await window.overseer.sessionPlan.get(sessionId);
+    if (!result.available) throw new Error(result.reason);
+    return sessionPlanSuccessResultSchema.parse(result.body).plan;
+  },
+  async replacePlan(sessionId, request) {
+    return parseDesktopPlanResult(await window.overseer.sessionPlan.replace(sessionId, request));
+  },
+  async patchItem(sessionId, itemId, request) {
+    return parseDesktopPlanResult(
+      await window.overseer.sessionPlan.patchItem(sessionId, itemId, request),
+    );
+  },
+};
+const planChecklistHost = document.createElement("div");
+planChecklistHost.className = "plan-checklist-host";
+chatDrawer.append(planChecklistHost);
+const planChecklist = mountPlanChecklistPanel(planChecklistHost, {
+  api: desktopPlanApi,
+  defaultCollapsed: true,
+});
 
 function entry(role: ChatTimelineRow["role"], text: string) {
   chatTimeline.append({ role, text });
@@ -1205,26 +1259,30 @@ function updateComposerAvailability() {
   const readyCount = [...composerAttachments.values()].filter(
     (item) => item.state === "ready",
   ).length;
-  const canCompose = !activeTaskId && !selectedCatalogItem()?.deletion;
+  const deleting = Boolean(selectedCatalogItem()?.deletion);
+  const canCompose = !activeTaskId && !deleting;
+  const btwQuestion = parseBtwCommand(taskInput.value);
+  const canBtw = btwQuestion !== null && !deleting;
   chatTimeline.setThinking(!!activeTaskId && !!identity && !pendingApproval && !pendingQuestion);
   chatMic.setAttribute("aria-pressed", String(running));
   chatMic.setAttribute("aria-label", running ? "End voice call" : "Start voice call");
   chatMic.title = chatMic.getAttribute("aria-label")!;
-  sendTaskButton.hidden = !!activeTaskId;
+  sendTaskButton.hidden = !!activeTaskId && !canBtw;
   cancelButton.disabled = heldTasks.stopTarget(activeTaskId) === undefined;
   operatorPicker.setSession(
     sessionSelection.mode === "resume" ? sessionSelection.sessionId : undefined,
     !canCompose,
   );
   const hasText = taskInput.value.trim().length > 0;
-  taskInput.disabled = !canCompose;
+  // `/btw` side questions stay available while a foreground turn is running.
+  taskInput.disabled = deleting;
   commandButton.disabled = !commandScope();
-  computerUse.setSessionBlocked(Boolean(selectedCatalogItem()?.deletion));
+  computerUse.setSessionBlocked(deleting);
   chooser.current();
   lookPicker.current();
   addAttachmentButton.disabled = !canCompose || uploading || readyCount >= MAX_ATTACHMENT_FILES;
   const sendBlock = composerSendBlock(composerAttachments.values());
-  sendTaskButton.disabled = !canCompose || !hasText || !!sendBlock;
+  sendTaskButton.disabled = (!canCompose && !canBtw) || !hasText || (!canBtw && !!sendBlock);
   if (sendBlock) sendTaskButton.title = sendBlock;
   else sendTaskButton.removeAttribute("title");
 }
@@ -1307,6 +1365,7 @@ async function discardComposerAttachments() {
 
 function clearTimeline(message = "Start or resume a voice session.") {
   chatTimeline.clear(message);
+  planChecklist.setSession(undefined);
   chatProjection.clear();
   void bubbleClient.setText(message).catch(reportBubblePresentationError);
   activeTaskId = undefined;
@@ -1315,6 +1374,8 @@ function clearTimeline(message = "Start or resume a voice session.") {
   pendingQuestion = undefined;
   actionApprovalCard.show(null);
   draftCard.show(null);
+  btwClient.rejectPending("Conversation changed before side question answered");
+  btwDrawer.dismiss();
   reminderPauseCard.show(null);
   reminderCreateCard.show(null);
   reminderMoveCard.show(null);
@@ -1950,11 +2011,13 @@ function receiveReminderPause(message: ReminderPauseControlMessage) {
 window.overseer.control.onMessage((raw) => {
   try {
     const message = JSON.parse(raw) as Record<string, unknown>;
+    if (btwClient.handleMessage(message)) return;
     if (message.type === "session") {
       identity = owningClientSessionSchema.parse(message);
       controlLost = false;
       computerUse.bindConnection(identity);
       syncCamera();
+      planChecklist.setSession(identity.sessionId, null, String(identity.connectionEpoch));
       if (stagedActionApproval) {
         receiveActionApproval(stagedActionApproval);
         stagedActionApproval = undefined;
@@ -2008,6 +2071,9 @@ window.overseer.control.onMessage((raw) => {
     else if (message.type === "PluginsChanged") {
       const parsed = pluginsChangedControlMessageSchema.parse(message);
       document.dispatchEvent(new CustomEvent("overseer-plugins-changed", { detail: parsed }));
+    } else if (message.type === "session.plan") {
+      const parsed = sessionPlanControlMessageSchema.parse(message);
+      planChecklist.updatePlan(parsed.sessionId, parsed.plan);
     } else if (message.type === "event") handleControlEvent(message.event as EventEnvelope);
     else if (message.type === "error") {
       const error = message.error as { message?: string } | undefined;
@@ -2043,6 +2109,8 @@ window.overseer.control.onStatus(() => {
   deliveryController.rejectPending(
     new Error("Control disconnected before result recovery completed"),
   );
+  btwClient.rejectPending("Control disconnected before side question answered");
+  btwDrawer.dismiss();
   void refreshServiceStatus();
   controlLost = true;
   if (!running) {
@@ -3118,12 +3186,28 @@ async function submitComposer(instruction: string, attachmentIds: string[]) {
   );
 }
 
+async function submitBtwQuestion(rawInstruction: string, question: string) {
+  setChatDrawer(true);
+  await ensureComposerControl();
+  btwDrawer.ask(question);
+  if (taskInput.value.trim() === rawInstruction) {
+    taskInput.value = "";
+    taskInput.dispatchEvent(new Event("input"));
+  }
+  resizeTaskInput();
+}
+
 taskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   setChatDrawer(true);
   const instruction = taskInput.value.trim();
   // The button may be stale; never send while a shown file would be left out.
   syncComposerFence();
+  const btwQuestion = parseBtwCommand(instruction);
+  if (btwQuestion !== null) {
+    void submitBtwQuestion(instruction, btwQuestion).catch(showError);
+    return;
+  }
   const attachmentIds = composerAttachmentIds(composerAttachments.values());
   if (!instruction || !attachmentIds) return;
   void submitComposer(instruction, attachmentIds).catch(showError);

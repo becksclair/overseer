@@ -8,6 +8,7 @@ import Foundation
     "QuestionRespond",
     "SessionRelease", "SessionReset", "HistoryDeleteSession", "HistoryDeleteAll",
     "analysis-mode.set",
+    "btw.ask", "btw.cancel",
     "client.delivery.read", "client.delivery.ack", "client.late_outcome.retrieve",
     "client.command.lookup",
     "gemini.transport.started", "gemini.transport.ended", "gemini.tool.call",
