@@ -104,14 +104,17 @@ class WearActivity : ComponentActivity() {
             val pagerState = rememberPagerState(pageCount = { 2 })
             val scope = rememberCoroutineScope()
 
-            LaunchedEffect(returnToPrimaryPageToken) {
-                if (returnToPrimaryPageToken > 0) {
+            val resetToken = returnToPrimaryPageToken
+            LaunchedEffect(resetToken) {
+                if (resetToken > 0) {
                     try {
                         if (pagerState.currentPage != 0) {
                             pagerState.scrollToPage(0)
                         }
                     } finally {
-                        returningToPrimaryPage = false
+                        if (returnToPrimaryPageToken == resetToken) {
+                            returningToPrimaryPage = false
+                        }
                     }
                 }
             }
