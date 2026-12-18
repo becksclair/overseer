@@ -7,6 +7,7 @@ import {
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { endPhoneCallToolName, sendDtmfToolName } from "./phone-call-tools.ts";
+import { endVoiceCallToolName } from "./voice-call-tools.ts";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_search";
 
@@ -23,6 +24,7 @@ export const DEFAULT_CORE_BRAIN_TOOLS: ReadonlySet<string> = new Set([
   "js",
   endPhoneCallToolName,
   sendDtmfToolName,
+  endVoiceCallToolName,
 ]);
 
 const CATEGORY_NAMESPACES: readonly CodeModeDiscoveryNamespace[] = [

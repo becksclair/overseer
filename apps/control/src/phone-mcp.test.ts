@@ -15,11 +15,13 @@ function harness(
   owner: "android" | "desktop" = "android",
   handoff?: Parameters<typeof createPhoneMcpHandler>[0]["handoff"],
   closestName = "Closest",
+  endVoiceCall?: Parameters<typeof createPhoneMcpHandler>[0]["endVoiceCall"],
 ) {
   const actions: { sessionId: string; action: PhoneAction }[] = [];
   let now = 100;
   const handler = createPhoneMcpHandler({
     handoff,
+    endVoiceCall,
     now: () => now,
     search: async () => [
       { name: "Far", address: "B", ...coords, latitude: 40.46 },
@@ -88,10 +90,34 @@ describe("operator phone tools", () => {
       "open_link",
       "find_nearby_place",
       "walk_to_place",
+      "end_voice_call",
     ]);
     const fromBrowser = body({ jsonrpc: "2.0", id: 9, method: "tools/list" });
     fromBrowser.headers.set("Origin", "https://unrelated.example");
     expect((await handler(fromBrowser, session)).status).toBe(403);
+  });
+
+  test("end_voice_call validates optional reason and delegates hangup to the daemon callback", async () => {
+    const ended: Array<{ sessionId: string; reason?: string }> = [];
+    const { call } = harness("android", undefined, "Closest", async (sessionId, reason) => {
+      ended.push({ sessionId, reason });
+      return { ok: true, ending: true, reason };
+    });
+
+    expect((await call("end_voice_call", { reason: "   " })).isError).toBe(true);
+    expect((await call("end_voice_call", { extra: true })).isError).toBe(true);
+    expect(ended).toEqual([]);
+
+    const ok = await call("end_voice_call", { reason: "User asked to hang up" });
+    expect(ok.isError).toBe(false);
+    expect(ok.structuredContent).toMatchObject({
+      status: "ending",
+      reason: "User asked to hang up",
+    });
+    expect(ended).toEqual([{ sessionId: session, reason: "User asked to hang up" }]);
+
+    const unavailable = harness("desktop");
+    expect((await unavailable.call("end_voice_call", {})).isError).toBe(true);
   });
 
   test("opening a link only dispatches a validated HTTPS URL to the caller", async () => {

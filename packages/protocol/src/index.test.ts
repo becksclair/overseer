@@ -469,6 +469,28 @@ describe.skipIf(!geminiEnabled(process.env))("Gemini normalized control contract
         result: { status: "completed", summary: "wrong contract" },
       }),
     ).toThrow();
+    expect(
+      parseGeminiControlClientMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.call",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "call-end",
+        name: "end_voice_call",
+        arguments: { reason: "User asked to hang up" },
+      }),
+    ).toMatchObject({ name: "end_voice_call", arguments: { reason: "User asked to hang up" } });
+    expect(
+      parseGeminiControlServerMessage({
+        schemaVersion: 1,
+        type: "gemini.tool.result",
+        logicalCallId: "live-1",
+        generation: 1,
+        providerCallId: "call-end",
+        name: "end_voice_call",
+        result: { status: "ending" },
+      }),
+    ).toMatchObject({ name: "end_voice_call", result: { status: "ending" } });
   });
 });
 

@@ -181,9 +181,10 @@ export type FunctionCall = {
      * architecture. Wave 3 may also invoke the runtime bridge method directly.
      */
     | "end_phone_call"
-    | "send_dtmf";
+    | "send_dtmf"
+    | "end_voice_call";
   instruction?: string;
-  /** For `end_phone_call`. */
+  /** For `end_phone_call` and `end_voice_call`. */
   reason?: string;
   /** For `send_dtmf`; validated by the runtime tool schema. */
   digits?: string;
@@ -392,6 +393,16 @@ export const DEFAULT_TIMING = {
   reconnectMaxMs: 5_000,
   /** The recording is polled for at this interval after hang-up. */
   recordingPollMs: 3_000,
+  /** Quiet pause after assistant speech before a tool-requested hangup closes the call. */
+  callEndQuietMs: 1_200,
+  /** Extra drain margin after estimated assistant playout end before hanging up. */
+  callEndPlayoutBufferMs: 500,
+  /** Maximum wait for assistant speech to begin after a tool-requested hangup becomes ready. */
+  callEndNoSpeechMs: 2_500,
+  /** Maximum wait for a pending operator result before draining a tool-requested hangup anyway. */
+  callEndResultWaitMs: 8_000,
+  /** Hard ceiling after a tool-requested hangup becomes ready so a rambling reply still ends. */
+  callEndMaxWaitMs: 12_000,
 };
 
 /** One step of a call for the host's private, local log. It carries what was said. */
@@ -740,6 +751,16 @@ type ActiveCall = {
   farewell?: SpokenFarewell;
   inputClockOrigin?: number;
   outputPlayoutUntil?: number;
+  lastAssistantTranscriptAt?: number;
+  pendingEnd?: {
+    reason?: string;
+    waitingForResult: boolean;
+    armedAt: number;
+    readyAt?: number;
+    spokeAfterReady: boolean;
+    timer?: Timer;
+    onEnd?: () => void;
+  };
   reconnectAttempt: number;
   reconnectTimer?: Timer;
   reconnectAbort: AbortController;
@@ -1922,7 +1943,9 @@ export class OpenAiLiveGateway {
       this.delegated(call, event.delegation?.id, event.event_id);
     else if (
       event.type === "session.function_call" &&
-      (event.name === "end_phone_call" || event.name === "send_dtmf")
+      (event.name === "end_phone_call" ||
+        event.name === "send_dtmf" ||
+        event.name === "end_voice_call")
     ) {
       const args =
         typeof event.arguments === "string"
@@ -2330,27 +2353,30 @@ export class OpenAiLiveGateway {
     if (call.standby && role === "user" && event.delta.trim())
       this.setStandby(call, false, event.event_id);
     call.lastTranscriptAt = Date.now();
-    if ((call.farewell || call.ordinary) && call.connected) {
+    if (call.connected) {
       // A caller's audio has already happened when its transcript arrives. Anchor the
       // session clock there so a short reply scheduled after a gap cannot close early.
       if (role === "user" && Number.isFinite(event.end_ms))
         call.inputClockOrigin = call.lastTranscriptAt - event.end_ms;
-      if (
-        call.farewell &&
-        role === "assistant" &&
-        Number.isFinite(event.start_ms) &&
-        Number.isFinite(event.end_ms)
-      ) {
-        // Keep the queued duration too, for late or batched transcripts.
-        const queuedUntil =
-          Math.max(call.outputPlayoutUntil ?? 0, call.lastTranscriptAt) +
-          Math.max(0, event.end_ms - event.start_ms);
-        call.outputPlayoutUntil = Math.max(
-          queuedUntil,
-          (call.inputClockOrigin ?? 0) + event.end_ms,
-        );
+      if (role === "assistant") {
+        call.lastAssistantTranscriptAt = call.lastTranscriptAt;
+        if (Number.isFinite(event.start_ms) && Number.isFinite(event.end_ms)) {
+          // Keep the queued duration too, for late or batched transcripts.
+          const queuedUntil =
+            Math.max(call.outputPlayoutUntil ?? 0, call.lastTranscriptAt) +
+            Math.max(0, event.end_ms - event.start_ms);
+          call.outputPlayoutUntil = Math.max(
+            queuedUntil,
+            (call.inputClockOrigin ?? 0) + event.end_ms,
+          );
+        }
+        if (call.pendingEnd && !call.pendingEnd.waitingForResult) {
+          call.pendingEnd.spokeAfterReady = true;
+          this.schedulePendingEndCheck(call);
+        }
       }
-      call.farewell?.hear(role, event.delta, role === "user" ? event.start_ms : event.end_ms);
+      if (call.farewell)
+        call.farewell.hear(role, event.delta, role === "user" ? event.start_ms : event.end_ms);
     }
     // She is speaking, so any acknowledgement owed has started.
     if (role === "assistant") call.ackDueUntil = undefined;
@@ -5892,6 +5918,99 @@ export class OpenAiLiveGateway {
         outputPrompts.questionPrompt({ prompt: trimmed(output.prompt), choices }),
       );
     }
+    if (
+      call.pendingEnd?.waitingForResult &&
+      (output.status === "completed" ||
+        output.status === "failed" ||
+        output.status === "cancelled" ||
+        output.status === "unavailable")
+    ) {
+      call.pendingEnd.waitingForResult = false;
+      call.pendingEnd.readyAt = Date.now();
+      call.pendingEnd.spokeAfterReady = false;
+      this.schedulePendingEndCheck(call);
+    }
+  }
+
+  /**
+   * Schedule a graceful end for an active voice call once any pending operator reply and
+   * assistant goodbye playout finish. Idempotent while an end is already armed.
+   */
+  requestCallEnd(
+    target: { voiceSessionId: string; providerSessionId?: string },
+    options?: {
+      reason?: string;
+      waitForResult?: boolean;
+      onEnd?: () => void;
+    },
+  ): boolean {
+    const call = this.calls.get(target.voiceSessionId);
+    if (
+      !call ||
+      call.closed ||
+      (target.providerSessionId && call.providerSessionId !== target.providerSessionId)
+    )
+      return false;
+    if (call.pendingEnd) {
+      if (!options?.waitForResult && call.pendingEnd.waitingForResult) {
+        call.pendingEnd.waitingForResult = false;
+        call.pendingEnd.readyAt = Date.now();
+        call.pendingEnd.spokeAfterReady = false;
+        this.schedulePendingEndCheck(call);
+      }
+      return true;
+    }
+    const now = Date.now();
+    const waitForResult = Boolean(options?.waitForResult) && !call.analysis;
+    call.pendingEnd = {
+      reason: options?.reason,
+      waitingForResult: waitForResult,
+      armedAt: now,
+      ...(waitForResult ? {} : { readyAt: now }),
+      spokeAfterReady: false,
+      onEnd: options?.onEnd,
+    };
+    this.schedulePendingEndCheck(call);
+    return true;
+  }
+
+  private schedulePendingEndCheck(call: ActiveCall): void {
+    const pending = call.pendingEnd;
+    if (!pending || call.closed || this.calls.get(call.voiceSessionId) !== call) return;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = undefined;
+    }
+    const now = Date.now();
+    if (pending.waitingForResult) {
+      const waitUntil = pending.armedAt + this.timing.callEndResultWaitMs;
+      if (now < waitUntil) {
+        pending.timer = setTimeout(() => this.schedulePendingEndCheck(call), waitUntil - now);
+        return;
+      }
+      pending.waitingForResult = false;
+      pending.readyAt = now;
+      pending.spokeAfterReady = false;
+    }
+    const readyAt = pending.readyAt ?? now;
+    const hardDeadline = readyAt + this.timing.callEndMaxWaitMs;
+    const playoutDoneAt = (call.outputPlayoutUntil ?? 0) + this.timing.callEndPlayoutBufferMs;
+    const lastOutputDoneAt = (call.lastAssistantTranscriptAt ?? 0) + this.timing.callEndQuietMs;
+    const desiredEndAt = pending.spokeAfterReady
+      ? Math.max(playoutDoneAt, lastOutputDoneAt)
+      : Math.max(playoutDoneAt, lastOutputDoneAt, readyAt + this.timing.callEndNoSpeechMs);
+    const dueAt = Math.min(hardDeadline, desiredEndAt);
+    if (now < dueAt) {
+      pending.timer = setTimeout(
+        () => this.schedulePendingEndCheck(call),
+        Math.max(10, dueAt - now),
+      );
+      return;
+    }
+    call.pendingEnd = undefined;
+    this.diagnose(call, "call.end_requested", { reason: pending.reason });
+    if (pending.onEnd) pending.onEnd();
+    else this.closeCall(call.voiceSessionId);
   }
 
   /** The exact media call still exists, including during a sideband reconnect. */
@@ -5973,6 +6092,8 @@ export class OpenAiLiveGateway {
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
     call.farewell?.close();
+    if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
+    call.pendingEnd = undefined;
     call.ordinary = undefined;
     call.reconnectAbort.abort();
     for (const timer of [
@@ -6006,6 +6127,8 @@ export class OpenAiLiveGateway {
     if (call.desktopSpeech || call.desktopWork) this.endDesktopSpeech(call, "cancel");
     call.desktopRequest = undefined;
     call.farewell?.close();
+    if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
+    call.pendingEnd = undefined;
     call.ordinary = undefined;
     call.closed = true;
     call.pendingSwap = undefined;
@@ -6124,6 +6247,8 @@ export class OpenAiLiveGateway {
     call.desktopRequest = undefined;
     call.recentDesktopAction = undefined;
     call.farewell?.close();
+    if (call.pendingEnd?.timer) clearTimeout(call.pendingEnd.timer);
+    call.pendingEnd = undefined;
     if (call.ordinary && !this.captureBlocked(call)) call.ordinary.close(call.inputClockOrigin);
     call.ordinary = undefined;
     // Keep what was said up to the hang-up, without acting on it.

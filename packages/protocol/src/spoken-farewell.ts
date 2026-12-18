@@ -86,7 +86,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       completion:
         /^(?:nothing else|that (?:s|is) (?:all|it)|i (?:don t|do not) need anything else)\b/u,
       hangupRequest: new RegExp(
-        `^(?:(?:okay|ok|${assistant}|please)[\\s,!.]+)*(?:(?:can|could|would) you (?:please )?)?(?:hang up(?: (?:this|the) call)?|end (?:this|the) call)(?:[, ]+(?:please|thanks|thank you|${assistant}))*[.!?\\s]*$`,
+        `^(?:(?:okay|ok|alright|all right|yeah|well|hey|so|${assistant}|please)[\\s,!.]+)*(?:(?:can|could|would) you (?:please )?|you can (?:please )?|go ahead and )?(?:hang up(?: (?:this|the)(?: voice| phone)? call| the phone)?|end (?:this|the)(?: voice)? call)(?:[, ]+(?:now|for me|please|thanks|thank you|${assistant}))*[.!?\\s]*$`,
         "iu",
       ),
     }),
@@ -131,7 +131,7 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       completion:
         /^(?:nada mas|eso es todo|ya esta|no necesito nada mas|con eso me vale|con eso vale|ya estaria)\b/u,
       hangupRequest: new RegExp(
-        `^(?:(?:vale|okay|ok|oye|por favor|${assistant}) +)*(?:(?:puedes|podrias) +)?(?:(?:colgar|cuelga)(?: +(?:la llamada|esta llamada))?|(?:terminar|termina|corta|cortar) +(?:la llamada|esta llamada))(?: +(?:por favor|gracias|${assistant}))*$`,
+        `^(?:(?:vale|bueno|venga|okay|ok|oye|por favor|porfa|${assistant}) +)*(?:(?:puedes|podrias) +)?(?:(?:colgar|cuelga)(?: +(?:la llamada|esta llamada))?|(?:terminar|termina|corta|cortar) +(?:la llamada|esta llamada))(?: +(?:ya|ahora|por favor|porfa|gracias|${assistant}))*$`,
         "u",
       ),
     }),
