@@ -238,6 +238,54 @@ export class HindsightIntegration {
     };
   }
 
+  /**
+   * Idempotently retains a server-scrubbed learned preference or venue fact (for example after an
+   * autonomous outbound phone errand) into either stock Hindsight or Collective memory.
+   * Respects `captureEnabled`, short-circuits on existing receipts, and handles deleted sessions.
+   */
+  async retainLearnedFact(input: {
+    scope: HindsightScope;
+    requestKey: string;
+    content: string;
+    occurredAt?: string;
+  }): Promise<RetainResult | undefined> {
+    if (this.#closing || !this.captureEnabled) return undefined;
+    const content = input.content.trim();
+    if (!content) return undefined;
+    const request = hindsightRetainRequest(
+      input.scope,
+      "tool",
+      input.requestKey,
+      this.memory.destination,
+      content,
+      this.memory.documentId,
+    );
+    const previous = this.replay(request);
+    if (previous) return previous.kind === "retain" ? previous : undefined;
+
+    const safeReserve = (): boolean => {
+      try {
+        return this.receipts.reserve(request);
+      } catch {
+        return false;
+      }
+    };
+
+    const collective = this.memory instanceof CollectiveMemory;
+    if (collective) {
+      return this.retain(request, content, () => !this.#closing && this.captureEnabled, {
+        role: "assistant",
+        occurredAt: input.occurredAt ?? new Date().toISOString(),
+        reserve: safeReserve,
+      });
+    }
+    if (!safeReserve()) {
+      const replayed = this.replay(request);
+      return replayed?.kind === "retain" ? replayed : undefined;
+    }
+    return this.retain(request, content, () => !this.#closing && this.captureEnabled);
+  }
+
   close() {
     return (this.#closing ??= Promise.all([
       this.memory.close(),

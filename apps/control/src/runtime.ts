@@ -34,6 +34,8 @@ import {
   createRuntimePhoneLineLiveEndpoint,
   type ActivePhoneCallRuntimeRecord,
 } from "./phone-line-live-routes.ts";
+import { OutboundErrandOrchestrator, type OutboundResearchSources } from "./outbound-errand.ts";
+import type { HindsightIntegration } from "./hindsight-capture.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -446,6 +448,17 @@ export type OperatorRuntimeOptions = Omit<
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
   skyphonePluginRoots?: readonly string[];
+  /** Optional Hindsight integration with learned-fact retention for outbound errand wrap-up. */
+  hindsight?: Pick<HindsightIntegration, "bind" | "beginLiveCapture"> &
+    Partial<Pick<HindsightIntegration, "retainLearnedFact">>;
+  /** Optional custom OutboundErrandOrchestrator instance (defaults to runtime-owned coordinator). */
+  outboundErrands?: OutboundErrandOrchestrator;
+  /** Pre-call multi-source research providers for autonomous outbound errands. */
+  outboundResearchSources?: OutboundResearchSources;
+  /** Optional wait (ms) for an owner chat reply on high-urgency escalations before callback fallback. */
+  urgentEscalationChatWaitMs?: number;
+  /** Returns true when a session generation is excluded from Hindsight capture (e.g. after 1Password read). */
+  isSessionExcludedFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Safe phone auth transition observer (never receives passphrases). */
   onPhoneAuthEvent?: (event: {
     type: "phone_auth_unlocked" | "phone_auth_locked_out";
@@ -1395,6 +1408,18 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
       service.broadcastPhoneCallEnded(event.sessionId, event.reason ?? "Call ended");
+      if (outboundErrands?.activeCallForSession(event.sessionId)) {
+        const pendingTurns = phoneTurnQueues.get(event.sessionId);
+        void Promise.resolve(pendingTurns)
+          .catch(() => undefined)
+          .then(() =>
+            outboundErrands?.handlePhoneCallEnded({
+              phoneSessionId: event.sessionId,
+              connected: true,
+            }),
+          )
+          .catch((error: unknown) => options.onError?.(error));
+      }
     }
     try {
       options.onPhoneCallToolEvent?.(event);
@@ -1482,6 +1507,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
     outboundBrief?: string;
+    allowOwnerEscalation?: boolean;
+    personaIdOverride?: string;
+    voiceOverride?: string;
+    errandId?: string;
     skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
@@ -1499,10 +1528,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
       ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
       ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
+      ...(meta?.allowOwnerEscalation !== undefined
+        ? { allowOwnerEscalation: meta.allowOwnerEscalation }
+        : {}),
+      ...(meta?.personaIdOverride !== undefined
+        ? { personaIdOverride: meta.personaIdOverride }
+        : {}),
+      ...(meta?.voiceOverride !== undefined ? { voiceOverride: meta.voiceOverride } : {}),
+      ...(meta?.errandId !== undefined ? { errandId: meta.errandId } : {}),
       ...(meta?.skyphoneSkills !== undefined ? { skyphoneSkills: meta.skyphoneSkills } : {}),
     };
     phoneCallMeta.set(sessionId, merged);
     return merged;
+  };
+  const resolvePersonaOverride = (
+    personaId: string | undefined,
+    fallback: ReturnType<Ledger["personaSnapshot"]>,
+  ) => {
+    if (!personaId) return fallback;
+    try {
+      return ledger.personaPackage(personaId);
+    } catch {
+      return fallback;
+    }
   };
   const resolveOwnerPersonaForLocale = (locale: VoiceLocale) => {
     const targetId = locale === "es-ES" ? "marta" : "sky";
@@ -1662,9 +1710,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
     }
     const mergedMeta = mergePhoneCallMeta(sessionId, meta);
+    const allowOwnerEscalation =
+      mergedMeta.allowOwnerEscalation !== undefined
+        ? mergedMeta.allowOwnerEscalation
+        : mergedMeta.callDirection === "outbound";
     phoneTrustSessions.set(sessionId, {
       gate,
-      ...(mergedMeta.callDirection === "outbound" ? { allowOwnerEscalation: true } : {}),
+      ...(allowOwnerEscalation ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
       hasExplicitCallerMeta: nextHasMeta,
     });
@@ -1680,7 +1732,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (existing?.autoAttached) {
       if (existing.gate.authState === "owner_unlocked") return;
       if (existing.hasExplicitCallerMeta || !nextHasMeta) {
-        if (mergedMeta.callDirection === "outbound") existing.allowOwnerEscalation = true;
+        if (mergedMeta.allowOwnerEscalation !== undefined) {
+          existing.allowOwnerEscalation = mergedMeta.allowOwnerEscalation;
+        } else if (mergedMeta.callDirection === "outbound") {
+          existing.allowOwnerEscalation = true;
+        }
         return;
       }
     }
@@ -2272,6 +2328,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       activePhoneCalls.delete(sessionId);
       phoneTrustSessions.delete(sessionId);
       phoneTurnQueues.delete(sessionId);
+      outboundErrands?.forgetSession(sessionId);
     }
 
     const finalized = ledger.finalizeDeletion(operation.deletionOperationId);
@@ -2585,9 +2642,23 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (recovering) connection.capture = undefined;
     options.openAiRealtime!.closeCall(sessionId);
     connection.capture = undefined;
+    const endedPhoneErrandSession =
+      !recovering && outboundErrands?.activeCallForSession(sessionId) ? sessionId : undefined;
+    const pendingTurns = endedPhoneErrandSession ? phoneTurnQueues.get(sessionId) : undefined;
     if (!recovering) {
       phoneCallSessions.delete(sessionId);
       clearAutoPhoneTrustGate(sessionId);
+    }
+    if (endedPhoneErrandSession) {
+      void Promise.resolve(pendingTurns)
+        .catch(() => undefined)
+        .then(() =>
+          outboundErrands?.handlePhoneCallEnded({
+            phoneSessionId: endedPhoneErrandSession,
+            connected: true,
+          }),
+        )
+        .catch((error: unknown) => options.onError?.(error));
     }
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
@@ -4424,12 +4495,38 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       brief: motionBrief(motion, sessionLocale(sessionId)),
     });
   };
+  let outboundErrands: OutboundErrandOrchestrator | undefined;
+  const ownsOutboundErrands = !options.outboundErrands;
   try {
     service = createControlService({
       ...options,
       ledger,
       desktopAccess,
+      outboundErrandTool: (input) =>
+        outboundErrands
+          ? outboundErrands.bindOwnerTool(input)
+          : {
+              tools: [],
+              invoke: async () => ({
+                kind: "denied",
+                reason: "Outbound errand orchestrator is not initialized.",
+              }),
+            },
+      onOwnerEscalation:
+        options.onOwnerEscalation ??
+        (async (escalation) => {
+          if (!outboundErrands) {
+            return {
+              delivered: false,
+              status: "recorded",
+              channel: "unreached",
+              note: "Owner escalation coordinator is not initialized.",
+            };
+          }
+          return outboundErrands.handleOwnerEscalation(escalation);
+        }),
       isPhoneCallSession: (sessionId) => isPhoneCallSessionId(sessionId),
+      sessionTrustTier: (sessionId) => sessionTrustTier(sessionId),
       isPhoneCallActive: (sessionId) => {
         const connection = openAiConnections.get(sessionId);
         return (
@@ -4589,7 +4686,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         getAuthState: (sessionId) => sessionAuthState(sessionId),
         getPersona: (sessionId) => {
           try {
-            const snap = ledger.personaSnapshot(sessionId);
+            const base = ledger.personaSnapshot(sessionId);
+            const snap = resolvePersonaOverride(
+              phoneCallMeta.get(sessionId)?.personaIdOverride,
+              base,
+            );
             return { id: snap.id, displayName: snap.displayName };
           } catch {
             return undefined;
@@ -4792,15 +4893,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const existingConn = openAiConnections.get(sessionId);
             const hadActivePhoneConn =
               existingConn?.state === "ready" && existingConn.sessionChannel === "phone_call";
+            let claimedErrandId: string | undefined;
             try {
               let skyphoneSkills: LoadedSkyphoneSkill[] = [];
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
+                  const existingMeta = phoneCallMeta.get(sessionId);
+                  const hadActiveErrandBefore = Boolean(
+                    outboundErrands?.activeCallForSession(sessionId),
+                  );
+                  const claimedErrand = outboundErrands?.claimPendingOutboundCall({
+                    phoneSessionId: sessionId,
+                    dialedNumber: callerNumber ?? existingMeta?.callerNumber,
+                    callDirection: callDirection ?? existingMeta?.callDirection,
+                  });
+                  claimedErrandId = !hadActiveErrandBefore ? claimedErrand?.errandId : undefined;
+                  const effectiveInitDirection = claimedErrand
+                    ? "outbound"
+                    : (callDirection ?? existingMeta?.callDirection);
+                  const effectiveInitBrief =
+                    outboundBrief ??
+                    claimedErrand?.brief.renderedPrompt ??
+                    existingMeta?.outboundBrief;
                   await ensureAutoPhoneTrustGate(sessionId, {
                     ...(callerNumber !== undefined ? { callerNumber } : {}),
-                    ...(callDirection ? { callDirection } : {}),
-                    ...(outboundBrief ? { outboundBrief } : {}),
+                    ...(effectiveInitDirection ? { callDirection: effectiveInitDirection } : {}),
+                    ...(effectiveInitBrief ? { outboundBrief: effectiveInitBrief } : {}),
+                    ...(claimedErrand
+                      ? {
+                          allowOwnerEscalation: claimedErrand.kind === "errand",
+                          personaIdOverride: claimedErrand.personaId,
+                          ...(claimedErrand.voice ? { voiceOverride: claimedErrand.voice } : {}),
+                          errandId: claimedErrand.errandId,
+                        }
+                      : {}),
                   });
                   if (sessionAuthState(sessionId) === "external_public") {
                     skyphoneSkills = await loadSkyphoneSkills({
@@ -4921,19 +5048,27 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   // The persona's own text is frozen with the session. The call rules belong to
                   // the voice API: a Live session has no tools, so it gets the Live rules, not the
                   // tool contract the persona snapshot carries for other providers.
-                  const locale = personaLanguage(persona);
+                  const effectivePersona =
+                    resolvedSessionChannel === "phone_call" && !isOwnerSession
+                      ? resolvePersonaOverride(currentPhoneMeta?.personaIdOverride, persona)
+                      : persona;
+                  const locale = personaLanguage(effectivePersona);
                   const contracts = personaContracts(locale);
-                  const voice = resolvePersonaVoice(
-                    persona,
-                    "openai",
-                    settings.desired.realtime.voice,
-                    { fallbackToDefault: true },
-                  );
+                  const requestedVoice =
+                    resolvedSessionChannel === "phone_call" &&
+                    !isOwnerSession &&
+                    currentPhoneMeta?.personaIdOverride
+                      ? (currentPhoneMeta.voiceOverride ?? undefined)
+                      : settings.desired.realtime.voice;
+                  const voice = resolvePersonaVoice(effectivePersona, "openai", requestedVoice, {
+                    fallbackToDefault: true,
+                  });
                   if (
                     resolvedSessionChannel === "phone_call" &&
                     currentAuthState === "owner_locked"
                   ) {
-                    const lockedName = persona.id === "base" ? "Overseer" : persona.displayName;
+                    const lockedName =
+                      effectivePersona.id === "base" ? "Overseer" : effectivePersona.displayName;
                     return {
                       effectiveLiveInstructions: buildOwnerLockedVerificationPrompt({
                         locale,
@@ -4946,14 +5081,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   }
                   if (resolvedSessionChannel === "phone_call" && !isOwnerSession) {
                     const built = buildExternalPublicPhoneInstructions({
-                      persona,
+                      persona: effectivePersona,
                       phoneLine: ledger.phoneLineSettings(),
                       callDirection: effectiveCallDirection,
                       outboundBrief: effectiveOutboundBrief,
                       skyphoneSkills,
                       allowOwnerEscalation: Boolean(
-                        phoneTrustSessions.get(sessionId)?.allowOwnerEscalation ||
-                        effectiveCallDirection === "outbound",
+                        currentPhoneMeta?.allowOwnerEscalation !== undefined
+                          ? currentPhoneMeta.allowOwnerEscalation
+                          : phoneTrustSessions.get(sessionId)?.allowOwnerEscalation ||
+                              effectiveCallDirection === "outbound",
                       ),
                     });
                     return {
@@ -5074,6 +5211,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               return { answerSdp: call.answerSdp };
             } catch (error) {
+              if (claimedErrandId) {
+                outboundErrands?.releaseClaimedOutboundCall(sessionId, claimedErrandId);
+              }
               if (!analysisSwap && resolvedSessionChannel === "phone_call" && !hadActivePhoneConn) {
                 if (!hadPhoneCallBefore) phoneCallSessions.delete(sessionId);
                 if (!previousGateEntry) clearAutoPhoneTrustGate(sessionId);
@@ -5310,6 +5450,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           return;
         }
         if (command.type === "TaskSteer") {
+          if (
+            !isPhoneCallSessionId(command.sessionId) &&
+            sessionTrustTier(command.sessionId) === "owner"
+          ) {
+            outboundErrands?.recordOwnerChatReply(command.sessionId, command.payload.instruction);
+          }
           const pending = ledger.taskDispatchForCommand(command.commandId);
           if (!pending) throw new Error(`Missing task dispatch ${command.commandId}`);
           await dispatchPending(pending, {
@@ -5335,6 +5481,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     throw error;
   }
   t3Watcher?.start();
+  outboundErrands =
+    options.outboundErrands ??
+    new OutboundErrandOrchestrator({
+      getPhoneLineSettings: () => ledger.phoneLineSettings(),
+      phoneLineControl: options.phoneLineControl ?? service.phoneLineControl,
+      researchSources: options.outboundResearchSources,
+      deliverOwnerChat: (input) => service.deliverOwnerChatMessage(input),
+      nowFollowup: () => options.nowFollowup?.(),
+      retainHindsight: options.hindsight?.retainLearnedFact
+        ? async (input) => {
+            if (
+              options.isSessionExcludedFromHindsight?.(
+                input.scope.sessionId,
+                input.scope.threadGeneration,
+              )
+            ) {
+              return false;
+            }
+            const retained = await options.hindsight!.retainLearnedFact!(input);
+            return retained?.status === "completed";
+          }
+        : undefined,
+      readSessionEvents: (phoneSessionId) => {
+        try {
+          return ledger.replay(phoneSessionId, 0).events;
+        } catch {
+          return [];
+        }
+      },
+      readSessionThreadGeneration: (ownerSessionId) =>
+        ledger.operatorGeneration(ownerSessionId)?.threadGeneration ?? 1,
+      asyncScrubber: options.phoneDataScrubber,
+      urgentEscalationChatWaitMs: options.urgentEscalationChatWaitMs,
+      onError: options.onError,
+    });
   const unsubscribeWorkGraph = options.workGraph?.subscribe((snapshot) => {
     service.broadcastWorkGraphChanged(snapshot.sessionId, snapshot);
   });
@@ -7157,6 +7338,13 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       },
       service.publish,
     );
+    if (
+      turn.role === "user" &&
+      !isPhoneCallSessionId(turn.voiceSessionId) &&
+      sessionTrustTier(turn.voiceSessionId) === "owner"
+    ) {
+      outboundErrands?.recordOwnerChatReply(turn.voiceSessionId, text);
+    }
     // The offer to hold a request is answered in her next turns, or not at all.
     if (
       turn.role === "user" &&
@@ -7663,16 +7851,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           // Fall through to the session snapshot if unavailable.
         }
       }
-      const snapshot = ledger.personaSnapshot(sessionId);
+      const baseSnapshot = ledger.personaSnapshot(sessionId);
       if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
-        return snapshot;
+        return baseSnapshot;
       }
+      const meta = phoneCallMeta.get(sessionId);
+      const snapshot = resolvePersonaOverride(meta?.personaIdOverride, baseSnapshot);
       const phoneLine = ledger.phoneLineSettings();
       const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
-      const meta = phoneCallMeta.get(sessionId);
       const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
       const allowOwnerEscalation = Boolean(
-        entry?.allowOwnerEscalation || callDirection === "outbound",
+        meta?.allowOwnerEscalation !== undefined
+          ? meta.allowOwnerEscalation
+          : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
@@ -7712,14 +7903,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
         return undefined;
       }
-      const snapshot = ledger.personaSnapshot(sessionId);
+      const meta = phoneCallMeta.get(sessionId);
+      const snapshot = resolvePersonaOverride(
+        meta?.personaIdOverride,
+        ledger.personaSnapshot(sessionId),
+      );
       const phoneLine = ledger.phoneLineSettings();
       const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
       const entry = phoneTrustSessions.get(sessionId);
-      const meta = phoneCallMeta.get(sessionId);
       const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
       const allowOwnerEscalation = Boolean(
-        entry?.allowOwnerEscalation || callDirection === "outbound",
+        meta?.allowOwnerEscalation !== undefined
+          ? meta.allowOwnerEscalation
+          : entry?.allowOwnerEscalation || callDirection === "outbound",
       );
       const locale = personaLanguage(snapshot);
       const contextBlock = buildPhoneCallContextBlock({
@@ -8040,8 +8236,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     broadcastCallCostUpdated: service.broadcastCallCostUpdated,
     broadcastWorkGraphChanged: service.broadcastWorkGraphChanged,
     pendingApprovalNodes: service.pendingApprovalNodes,
+    outboundErrands: outboundErrands!,
     async close() {
       closing = true;
+      if (ownsOutboundErrands) outboundErrands?.close();
       unsubscribeWorkGraph?.();
       unsubscribePlugins?.();
       await analysisCoordinator?.close().catch((error: unknown) => options.onError?.(error));

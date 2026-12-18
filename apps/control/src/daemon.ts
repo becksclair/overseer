@@ -34,6 +34,7 @@ import { PluginManager } from "./plugin-manager.ts";
 import { OnePasswordSecretPlane } from "./onepassword-secrets.ts";
 import { PhoneLinePassphraseStore } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge } from "./phone-line-control.ts";
+import { createDaemonOutboundResearchSources } from "./outbound-errand.ts";
 import { configurePersonalReferenceRead } from "./personal-reference-tool.ts";
 import { configureNowFollowupWrite } from "./now-followup-tool.ts";
 import {
@@ -888,6 +889,7 @@ async function startDaemon(
         | "sessionTrustTier"
         | "sessionAuthState"
         | "phoneTrustGate"
+        | "outboundErrands"
       >
     | undefined;
   const recordingsDirectory = process.env.OVERSEER_RECORD_CALLS_DIR;
@@ -1219,6 +1221,37 @@ async function startDaemon(
     phoneLinePassphrase,
     phoneLineControl,
     phoneDataScrubber,
+    outboundResearchSources: createDaemonOutboundResearchSources({
+      hindsight,
+      obsidian: () => obsidian,
+      fastmailRead,
+      ...(phoneToolsFixture
+        ? (() => {
+            const fixtureSources = createFixtureLookupSources(phoneToolsFixture);
+            return {
+              ...(fixtureSources.email ? { emailToolBinding: fixtureSources.email } : {}),
+              ...(fixtureSources.whatsapp ? { whatsappToolBinding: fixtureSources.whatsapp } : {}),
+              ...(fixtureSources.hindsight
+                ? { hindsightToolBinding: fixtureSources.hindsight }
+                : {}),
+            };
+          })()
+        : {}),
+      googlePlacesApiKey: process.env.OVERSEER_GOOGLE_PLACES_API_KEY,
+      placeSearch: process.env.OVERSEER_GOOGLE_PLACES_API_KEY
+        ? googlePlaceSearch(process.env.OVERSEER_GOOGLE_PLACES_API_KEY)
+        : photonPlaceSearch(),
+      getOwnerPhoneNumbers: () => ledger.phoneLineSettings().ownerPhoneNumbers,
+      publicWebBinding: () => {
+        const ownerPhoneNumbers = ledger.phoneLineSettings().ownerPhoneNumbers;
+        return phoneToolsFixture
+          ? createFixturePublicWebVerifyBinding(phoneToolsFixture, ownerPhoneNumbers)
+          : createPublicWebVerifyBinding({
+              braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY,
+              ownerPhoneNumbers,
+            });
+      },
+    }),
     personalReference: (sessionId) =>
       personalReference
         ? {
@@ -1397,14 +1430,15 @@ async function startDaemon(
         });
         return { delivered: true, status: "delivered", channel: "selftest_fixture" };
       }
-      // Production owner chat / callback delivery lands in Wave 4; report truthfully that no live
-      // owner channel delivered this escalation yet so the model never tells a caller Bex replied.
-      return {
-        delivered: false,
-        status: "queued",
-        channel: "pending_owner_channel",
-        note: "Escalation was logged for follow-up, but no live owner chat or callback channel is connected yet; do not tell the caller that Bex has been notified.",
-      };
+      if (!voice?.outboundErrands) {
+        return {
+          delivered: false,
+          status: "recorded",
+          channel: "unreached",
+          note: "Owner escalation coordinator is not ready yet; do not tell the caller that Bex has been notified.",
+        };
+      }
+      return voice.outboundErrands.handleOwnerEscalation(escalation);
     },
     onPhoneAuthEvent: (event) => {
       phoneToolsTelemetry.record({
@@ -1423,6 +1457,8 @@ async function startDaemon(
       hindsightExcludedScopes.add(`${sessionId}/${threadGeneration}`);
       return true;
     },
+    isSessionExcludedFromHindsight: (sessionId, threadGeneration) =>
+      hindsightExcludedScopes.has(`${sessionId}/${threadGeneration}`),
     judgeToolIntent,
     portableRead: portableMcp?.configuredPortableMcpRead(
       portableSelection,
