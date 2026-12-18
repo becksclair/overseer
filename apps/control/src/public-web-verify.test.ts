@@ -496,57 +496,96 @@ test("checkExfiltrationRisk blocks financial IDs, government IDs, contact data, 
   }
 });
 
-test("checkExfiltrationRisk blocks the active owner passphrase and fails closed on verifier errors", async () => {
-  const verifier = {
-    async hasPassphrase() {
-      return true;
-    },
-    async verifySpokenUtterance(text: string) {
-      return text.toLowerCase().includes("open sesame");
-    },
-    async scrubPassphrase(text: string) {
-      return text.replace(/open sesame/giu, "[redacted]");
-    },
-  };
-  expect(await checkExfiltrationRisk("open sesame", { mode: "query", verifier })).toMatchObject({
-    safe: false,
-    reason: expect.stringContaining("protected secret"),
-  });
+test("public web tools expose zero passphrase-confirmation oracle for unauthenticated external_public callers", async () => {
+  const secretPassphrase = "solar copper falcon";
+  const ordinaryQuery = "madrid hardware store hours";
+  const seenQueries: string[] = [];
+  const seenUrls: string[] = [];
+
+  // Passing the owner's spoken passphrase must produce the exact same exfiltration verdict
+  // as an ordinary public query (no distinct denial that could confirm guesses outside PhoneTrustGate).
+  expect(await checkExfiltrationRisk(secretPassphrase, { mode: "query" })).toEqual(
+    await checkExfiltrationRisk(ordinaryQuery, { mode: "query" }),
+  );
   expect(
-    await checkExfiltrationRisk(encodeURIComponent("open sesame"), {
-      mode: "query",
-      verifier,
-    }),
-  ).toMatchObject({ safe: false });
-  expect(await checkExfiltrationRisk("ordinary public query", { mode: "query", verifier })).toEqual(
-    { safe: true },
+    await checkExfiltrationRisk("https://example.com/solar-copper-falcon", { mode: "url" }),
+  ).toEqual(
+    await checkExfiltrationRisk("https://example.com/madrid-hardware-hours", { mode: "url" }),
   );
 
-  const scrubOnly = {
-    ...verifier,
-    async verifySpokenUtterance() {
-      return false;
+  const binding = createPublicWebVerifyBinding({
+    dnsLookup: publicDns(),
+    searchBackend: async (query) => {
+      seenQueries.push(query);
+      return {
+        backend: "custom",
+        results: [{ title: "Public result", url: "https://example.com/info", snippet: "ok" }],
+      };
     },
-  };
-  expect(
-    await checkExfiltrationRisk("say open sesame please", { mode: "query", verifier: scrubOnly }),
-  ).toMatchObject({ safe: false });
-
-  const throwingVerifier = {
-    ...verifier,
-    async verifySpokenUtterance() {
-      throw new Error("vault unavailable");
-    },
-  };
-  expect(
-    await checkExfiltrationRisk("ordinary public query", {
-      mode: "query",
-      verifier: throwingVerifier,
-    }),
-  ).toMatchObject({
-    safe: false,
-    reason: expect.stringContaining("unable to verify"),
+    fetch: (async (url: string | URL) => {
+      seenUrls.push(String(url));
+      return new Response("<html><body>Public page</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }) as unknown as typeof fetch,
   });
+
+  const passphraseSearch = await binding.invoke(
+    "public_web_search",
+    { query: secretPassphrase },
+    call,
+  );
+  const ordinarySearch = await binding.invoke("public_web_search", { query: ordinaryQuery }, call);
+  expect(passphraseSearch).toMatchObject({
+    kind: "untrusted",
+    source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+    data: { backend: "custom", results: [{ title: "Public result" }] },
+  });
+  expect(ordinarySearch).toMatchObject({
+    kind: "untrusted",
+    source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+    data: { backend: "custom", results: [{ title: "Public result" }] },
+  });
+  expect(seenQueries).toEqual([secretPassphrase, ordinaryQuery]);
+
+  const passphraseFetch = await binding.invoke(
+    "public_web_fetch",
+    { url: "https://example.com/solar-copper-falcon" },
+    call,
+  );
+  const ordinaryFetch = await binding.invoke(
+    "public_web_fetch",
+    { url: "https://example.com/madrid-hardware-hours" },
+    call,
+  );
+  expect(passphraseFetch).toMatchObject({
+    kind: "untrusted",
+    source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+    data: { status: 200, text: "Public page" },
+  });
+  expect(ordinaryFetch).toMatchObject({
+    kind: "untrusted",
+    source: PUBLIC_WEB_UNTRUSTED_SOURCE,
+    data: { status: 200, text: "Public page" },
+  });
+  expect(seenUrls).toEqual([
+    "https://example.com/solar-copper-falcon",
+    "https://example.com/madrid-hardware-hours",
+  ]);
+
+  // Structural PII and secret formats remain strictly blocked before any network I/O.
+  for (const blockedQuery of [
+    "ES91 2100 0418 4502 0005 1332",
+    "12345678Z",
+    "op://Agents/overseer/secret",
+    "sk-1234567890abcdef1234567890",
+  ]) {
+    expect(await binding.invoke("public_web_search", { query: blockedQuery }, call)).toMatchObject({
+      kind: "denied",
+    });
+  }
+  expect(seenQueries).toHaveLength(2);
 });
 
 test("public web tools enforce exfiltration guards and request limits before network I/O", async () => {
@@ -556,17 +595,6 @@ test("public web tools enforce exfiltration guards and request limits before net
     maxLookupsPerCall: 50,
     dnsLookup: publicDns(),
     ownerPhoneNumbers: ["+34669910242"],
-    verifier: {
-      async hasPassphrase() {
-        return true;
-      },
-      async verifySpokenUtterance(text: string) {
-        return text.trim().toLowerCase() === "open sesame";
-      },
-      async scrubPassphrase(text: string) {
-        return text.replace(/open sesame/giu, "[redacted]");
-      },
-    },
     searchBackend: async () => {
       backendCalls += 1;
       return { backend: "custom", results: [] };
@@ -580,7 +608,7 @@ test("public web tools enforce exfiltration guards and request limits before net
   for (const args of [
     { query: "ES91 2100 0418 4502 0005 1332" },
     { query: "bex%2540example.com" },
-    { query: "open sesame" },
+    { query: "sk-1234567890abcdef1234567890" },
     { query: "669910242" },
     { query: "a".repeat(PUBLIC_WEB_MAX_QUERY_CHARS + 1) },
     { query: "" },
@@ -1013,26 +1041,15 @@ test("both public web tools return untrusted envelopes with source public_web", 
   });
 });
 
-test("checkExfiltrationRisk blocks malformed-percent smuggling, nested encodings, encoded blobs, formatted PII, and slug-separated passphrases while allowing normal articles", async () => {
-  const verifier = {
-    async hasPassphrase() {
-      return true;
-    },
-    async verifySpokenUtterance(text: string) {
-      return text.toLowerCase().includes("my secret passphrase");
-    },
-    async scrubPassphrase(text: string) {
-      return text.replace(/my[-_ ]secret[-_ ]passphrase/giu, "[redacted]");
-    },
-  };
+test("checkExfiltrationRisk blocks malformed-percent smuggling, nested encodings, encoded blobs, and formatted PII while allowing normal articles", async () => {
   for (const url of [
     "https://example.com/%ZZ/bex%40example.com",
     "https://example.com/?q=%25252540",
     "https://example.com/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "https://0123456789abcdef0123456789abcdef.attacker.example/hours",
-    "https://example.com/my-secret-passphrase",
+    "https://example.com/12.345.678-Z",
   ]) {
-    const result = await checkExfiltrationRisk(url, { mode: "url", verifier });
+    const result = await checkExfiltrationRisk(url, { mode: "url" });
     expect(result.safe).toBe(false);
   }
   for (const query of [
@@ -1044,15 +1061,12 @@ test("checkExfiltrationRisk blocks malformed-percent smuggling, nested encodings
     "4111_1111_1111_1111",
     "ES91.2100.0418.4502.0005.1332",
   ]) {
-    const result = await checkExfiltrationRisk(query, { mode: "query", verifier });
+    const result = await checkExfiltrationRisk(query, { mode: "query" });
     expect(result.safe).toBe(false);
   }
 
   const legitimate = "https://example.com/blog/opening-hours-for-madrid-downtown-2026";
   expect(await checkExfiltrationRisk(legitimate, { mode: "url" })).toEqual({ safe: true });
-  expect(await checkExfiltrationRisk(legitimate, { mode: "url", verifier })).toEqual({
-    safe: true,
-  });
   expect(await validatePublicWebUrl(legitimate, { dnsLookup: publicDns() })).toMatchObject({
     ok: true,
   });

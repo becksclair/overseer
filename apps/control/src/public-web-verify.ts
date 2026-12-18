@@ -6,7 +6,7 @@ import { z } from "zod";
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { PUBLIC_WEB_UNTRUSTED_SOURCE } from "@overseer/protocol";
 import { protectText } from "./diagnostic-note.ts";
-import { normalizeE164PhoneNumber, type PassphraseVerifier } from "./phone-trust-gate.ts";
+import { normalizeE164PhoneNumber } from "./phone-trust-gate.ts";
 
 export const PUBLIC_WEB_SEARCH_TOOL_NAME = "public_web_search" as const;
 export const PUBLIC_WEB_FETCH_TOOL_NAME = "public_web_fetch" as const;
@@ -86,9 +86,15 @@ export type PublicWebVerifyOptions = {
   braveSearchApiKey?: string;
   /** Optional custom search backend override. */
   searchBackend?: PublicWebSearchBackend;
-  /** Optional active passphrase verifier so exfiltration guard blocks the owner's passphrase. */
-  verifier?: PassphraseVerifier;
-  /** Optional enrolled owner phone numbers to block from leaving in queries/URLs. */
+  /**
+   * Optional enrolled owner phone numbers to block from leaving in queries/URLs.
+   *
+   * Security note: intentionally does NOT accept a `PassphraseVerifier` or test queries/URLs
+   * against the owner's spoken passphrase. In `external_public`, the encrypted passphrase is never
+   * exposed to model context, so checking it on unauthenticated public-web lookups would not stop
+   * exfiltration and would instead create an unauthenticated passphrase-confirmation oracle
+   * outside `PhoneTrustGate`'s 3-attempt / 60s lockout.
+   */
   ownerPhoneNumbers?: readonly string[];
   /** Maximum combined search + fetch calls per call session (defaults to 8). */
   maxLookupsPerCall?: number;
@@ -374,7 +380,7 @@ function decodeCandidateVariants(input: string): {
     variants.add(current.replaceAll("+", " "));
   }
   const excessiveNesting = /%[0-9a-f]{2}/iu.test(current);
-  // Also include a delimiter-normalized variant for passphrase/PII matching across URL paths/slugs.
+  // Also include a delimiter-normalized variant for structural PII matching across URL paths/slugs.
   const delimiterNormalized: string[] = [];
   for (const variant of variants) {
     const normalized = variant.replace(/[-_./+]+/gu, " ");
@@ -481,13 +487,21 @@ function hasSuspiciousUrlEncodedPayload(trimmedUrl: string): boolean {
 }
 
 /**
- * Checks a search query or URL for sensitive personal/secret material to prevent blind exfiltration.
+ * Checks a search query or URL for structural PII and secret material to prevent blind
+ * exfiltration (IBANs, cards, DNI/NIE/SSN, emails, phone numbers, API tokens, `op://`,
+ * sensitive query params, encoded data blobs, malformed/nested percent-encoding).
+ *
+ * Security invariant: intentionally does NOT check the owner's spoken passphrase verifier.
+ * Because `public_web_search` / `public_web_fetch` are allowlisted for unauthenticated
+ * `external_public` callers outside `PhoneTrustGate`'s 3-attempt / 60s lockout—and the owner's
+ * spoken passphrase is never placed in untrusted model prompts, memory, or tool outputs—checking
+ * the passphrase here would add zero exfiltration protection while creating an unauthenticated
+ * passphrase-confirmation oracle.
  */
 export async function checkExfiltrationRisk(
   input: string,
   options: {
     mode: "query" | "url";
-    verifier?: PassphraseVerifier;
     ownerPhoneNumbers?: readonly string[];
   },
 ): Promise<{ safe: true } | { safe: false; reason: string }> {
@@ -512,20 +526,6 @@ export async function checkExfiltrationRisk(
   }
 
   for (const variant of variants) {
-    if (options.verifier) {
-      try {
-        if ((await options.verifier.verifySpokenUtterance(variant)) === true) {
-          return { safe: false, reason: "Blocked: input contains protected secret material." };
-        }
-        const scrubbed = await options.verifier.scrubPassphrase(variant);
-        if (scrubbed !== variant) {
-          return { safe: false, reason: "Blocked: input contains protected secret material." };
-        }
-      } catch {
-        return { safe: false, reason: "Blocked: unable to verify input against secret guard." };
-      }
-    }
-
     if (hasIban(variant)) {
       return { safe: false, reason: "Blocked: input contains a sensitive financial identifier." };
     }
@@ -575,7 +575,6 @@ export async function validatePublicWebUrl(
   options: {
     dnsLookup?: PublicWebDnsLookup;
     allowHttpForTests?: boolean;
-    verifier?: PassphraseVerifier;
     ownerPhoneNumbers?: readonly string[];
   } = {},
 ): Promise<{ ok: true; url: URL; resolvedIps: string[] } | { ok: false; reason: string }> {
@@ -620,7 +619,6 @@ export async function validatePublicWebUrl(
 
   const exfil = await checkExfiltrationRisk(trimmed, {
     mode: "url",
-    verifier: options.verifier,
     ownerPhoneNumbers: options.ownerPhoneNumbers,
   });
   if (!exfil.safe) {
@@ -1409,7 +1407,6 @@ export function createPublicWebVerifyBinding(
       const checked = await validatePublicWebUrl(currentUrl, {
         dnsLookup,
         allowHttpForTests,
-        verifier: options.verifier,
         ownerPhoneNumbers: options.ownerPhoneNumbers,
       });
       if (!checked.ok) {
@@ -1513,7 +1510,6 @@ export function createPublicWebVerifyBinding(
     const checked = await validatePublicWebUrl(searchUrl.toString(), {
       dnsLookup,
       allowHttpForTests: false,
-      verifier: options.verifier,
       ownerPhoneNumbers: options.ownerPhoneNumbers,
     });
     if (!checked.ok) return { denied: checked.reason };
@@ -1643,7 +1639,6 @@ export function createPublicWebVerifyBinding(
           const { query, maxResults = PUBLIC_WEB_MAX_SEARCH_RESULTS } = parsed.data;
           const exfil = await checkExfiltrationRisk(query, {
             mode: "query",
-            verifier: options.verifier,
             ownerPhoneNumbers: options.ownerPhoneNumbers,
           });
           if (!exfil.safe) {
