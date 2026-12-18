@@ -1,10 +1,21 @@
 import { expect, test } from "bun:test";
+import type {
+  ConnectorEventSubscriptionSummary,
+  ConnectorEventsSnapshot,
+} from "@overseer/protocol";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  ConnectorEventsSection,
+  PluginServerEventBadges,
   PluginServerSecretReferences,
   PluginsPanel,
+  formatConnectorEventArguments,
+  performConnectorEventMutation,
   prunePendingAuthUrls,
+  refreshConnectorEvents,
+  revokeConnectorEventSubscription,
   shouldOpenPluginAuthUrlInBrowser,
+  updateConnectorEventSubscription,
   type PluginsPanelApi,
 } from "./plugins-panel.tsx";
 
@@ -194,6 +205,301 @@ test("prunePendingAuthUrls drops completed, disconnected, and removed servers wh
 
 const noopIsBusy = () => false;
 const noopToggleSecret = () => {};
+
+const baseSubscription: ConnectorEventSubscriptionSummary = {
+  id: "sub-active",
+  plugin: "linear",
+  server: "api",
+  eventName: "issue.updated",
+  arguments: { team: "ENG", status: "open" },
+  remoteSubscriptionId: "remote-1",
+  state: "active",
+  ttlMs: 3_600_000,
+  refreshBeforeMs: Date.now() + 3_600_000,
+  hydrationMode: "read_only_summary",
+  deliveryAction: "auto",
+  instructions: null,
+  createdAt: "2026-12-18T09:00:00.000Z",
+  updatedAt: "2026-12-18T09:00:00.000Z",
+  lastEventAt: "2026-12-18T09:15:00.000Z",
+  lastError: null,
+  consecutiveFailures: 0,
+};
+
+const eventsSnapshot = (
+  overrides: Partial<ConnectorEventsSnapshot> = {},
+): ConnectorEventsSnapshot => ({
+  configured: true,
+  eventsOrigin: "https://events.example.test",
+  allowLoopback: false,
+  catalogs: [],
+  subscriptions: [baseSubscription],
+  ...overrides,
+});
+
+test("PluginServerEventBadges renders event capabilities and server-specific refresh control", () => {
+  const html = renderToStaticMarkup(
+    <PluginServerEventBadges
+      serverName="api"
+      cachedEventCount={3}
+      activeSubscriptionCount={2}
+      canRefresh={true}
+      anyBusy={false}
+      refreshing={false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(html).toContain("3 events");
+  expect(html).toContain("2 active subscriptions");
+  expect(html).toContain('aria-label="Refresh events for api"');
+  expect(html).toContain("Refresh events");
+
+  const singular = renderToStaticMarkup(
+    <PluginServerEventBadges
+      serverName="api"
+      cachedEventCount={1}
+      activeSubscriptionCount={1}
+      canRefresh={false}
+      anyBusy={false}
+      refreshing={false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(singular).toContain("1 event");
+  expect(singular).toContain("1 active subscription");
+  expect(singular).not.toContain("Refresh events");
+
+  const none = renderToStaticMarkup(
+    <PluginServerEventBadges
+      serverName="api"
+      cachedEventCount={0}
+      activeSubscriptionCount={0}
+      canRefresh={true}
+      anyBusy={false}
+      refreshing={false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(none).toBe("");
+});
+
+test("ConnectorEventsSection shows OVERSEER_EVENTS_ORIGIN callout when unconfigured and origin when configured", () => {
+  const unconfigured = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={eventsSnapshot({ configured: false, eventsOrigin: null, subscriptions: [] })}
+      canRefresh={true}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(unconfigured).toContain("OVERSEER_EVENTS_ORIGIN");
+  expect(unconfigured).toContain("Tailscale Serve");
+  expect(unconfigured).toContain("Webhook origin not configured");
+  expect(unconfigured).toContain("No connector event subscriptions yet.");
+
+  const configured = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={eventsSnapshot({ allowLoopback: true })}
+      canRefresh={true}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(configured).toContain("Webhook origin ready");
+  expect(configured).toContain("https://events.example.test");
+  expect(configured).toContain("loopback dev");
+  expect(configured).toContain('aria-label="Refresh events"');
+});
+
+test("ConnectorEventsSection renders active, paused, and degraded subscriptions with metadata and controls", () => {
+  const paused: ConnectorEventSubscriptionSummary = {
+    ...baseSubscription,
+    id: "sub-paused",
+    plugin: "fastmail",
+    server: "mail",
+    eventName: "email.received",
+    arguments: {},
+    state: "paused",
+    hydrationMode: "pointer_only",
+    deliveryAction: "nudge",
+    lastEventAt: null,
+    refreshBeforeMs: null,
+  };
+  const degraded: ConnectorEventSubscriptionSummary = {
+    ...baseSubscription,
+    id: "sub-degraded",
+    plugin: "calendar",
+    server: "cal",
+    eventName: "event.created",
+    state: "degraded",
+    deliveryAction: "badge",
+    lastError: "Upstream connector unavailable",
+    consecutiveFailures: 3,
+  };
+  const html = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={eventsSnapshot({ subscriptions: [baseSubscription, paused, degraded] })}
+      canRefresh={true}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+      onUpdateSubscription={() => {}}
+      onUnsubscribe={() => {}}
+    />,
+  );
+
+  expect(html).toContain("linear / api");
+  expect(html).toContain("issue.updated");
+  expect(html).toContain("team: &quot;ENG&quot;, status: &quot;open&quot;");
+  expect(html).toContain("read_only_summary");
+  expect(html).toContain("auto");
+  expect(html).toContain("Last event:");
+  expect(html).toContain("Next renewal:");
+  expect(html).toContain('aria-label="Pause issue.updated"');
+
+  expect(html).toContain("fastmail / mail");
+  expect(html).toContain("email.received");
+  expect(html).toContain("Paused");
+  expect(html).toContain("pointer_only");
+  expect(html).toContain("nudge");
+  expect(html).toContain("Last event: None yet");
+  expect(html).toContain("Next renewal: Not scheduled");
+  expect(html).toContain('aria-label="Resume email.received"');
+
+  expect(html).toContain("calendar / cal");
+  expect(html).toContain("event.created");
+  expect(html).toContain("Degraded");
+  expect(html).toContain("badge");
+  expect(html).toContain("Upstream connector unavailable");
+  expect(html).toContain("3 consecutive failures");
+  expect(html).toContain('aria-label="Pause event.created"');
+  expect(html).toContain('aria-label="Revoke event.created"');
+  expect(formatConnectorEventArguments({ status: "open", count: 2 })).toBe(
+    'status: "open", count: 2',
+  );
+});
+
+test("event subscription actions invoke API with expected arguments and refresh state", async () => {
+  const calls: unknown[] = [];
+  let refreshes = 0;
+  const api: PluginsPanelApi = {
+    ...noopApi,
+    listEvents: async () => eventsSnapshot(),
+    refreshEvents: async (request) => {
+      calls.push(["refreshEvents", request]);
+      return eventsSnapshot();
+    },
+    updateEventSubscription: async (id, request) => {
+      calls.push(["updateEventSubscription", id, request]);
+      return { ...baseSubscription, id, state: request.action === "pause" ? "paused" : "active" };
+    },
+    unsubscribeEvent: async (id) => {
+      calls.push(["unsubscribeEvent", id]);
+      return { removed: true };
+    },
+  };
+  const refresh = async () => {
+    refreshes += 1;
+  };
+
+  await performConnectorEventMutation({
+    action: () => refreshConnectorEvents(api),
+    refresh,
+  });
+  await performConnectorEventMutation({
+    action: () => refreshConnectorEvents(api, { plugin: "linear", server: "api" }),
+    refresh,
+  });
+  await performConnectorEventMutation({
+    action: () => updateConnectorEventSubscription(api, "sub-active", { action: "pause" }),
+    refresh,
+  });
+  await performConnectorEventMutation({
+    action: () => updateConnectorEventSubscription(api, "sub-paused", { action: "resume" }),
+    refresh,
+  });
+  await performConnectorEventMutation({
+    action: () => revokeConnectorEventSubscription(api, "sub-active"),
+    refresh,
+  });
+
+  expect(calls).toEqual([
+    ["refreshEvents", undefined],
+    ["refreshEvents", { plugin: "linear", server: "api" }],
+    ["updateEventSubscription", "sub-active", { action: "pause" }],
+    ["updateEventSubscription", "sub-paused", { action: "resume" }],
+    ["unsubscribeEvent", "sub-active"],
+  ]);
+  expect(refreshes).toBe(5);
+});
+
+test("ConnectorEventsSection handles pending/revoking states, empty lastError, loading/error states, and invalid unsubscribe responses", async () => {
+  const pendingHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={eventsSnapshot({
+        subscriptions: [
+          {
+            ...baseSubscription,
+            id: "sub-pending",
+            eventName: "whatsapp.chat_activity",
+            state: "pending",
+            lastError: "",
+          },
+          {
+            ...baseSubscription,
+            id: "sub-revoking",
+            eventName: "whatsapp.send_failed",
+            state: "revoking",
+            lastError: null,
+          },
+        ],
+      })}
+      canRefresh={true}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+      onUpdateSubscription={() => {}}
+      onUnsubscribe={() => {}}
+    />,
+  );
+  expect(pendingHtml).toContain("Pending");
+  expect(pendingHtml).toContain("Revoking");
+  expect(pendingHtml).not.toContain('aria-label="Pause whatsapp.chat_activity"');
+  expect(pendingHtml).not.toContain('aria-label="Resume whatsapp.chat_activity"');
+  expect(pendingHtml).not.toContain('role="alert"');
+
+  const loadingHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={undefined}
+      canRefresh={false}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(loadingHtml).toContain("Loading connector event subscriptions");
+
+  const errorHtml = renderToStaticMarkup(
+    <ConnectorEventsSection
+      snapshot={undefined}
+      error="Connector events endpoint unreachable"
+      canRefresh={false}
+      anyBusy={false}
+      isBusy={() => false}
+      onRefresh={() => {}}
+    />,
+  );
+  expect(errorHtml).toContain("Connector events endpoint unreachable");
+  expect(errorHtml).toContain('role="alert"');
+
+  const badApi: PluginsPanelApi = {
+    ...noopApi,
+    unsubscribeEvent: async () => ({ removed: "nope" }) as unknown as { removed: boolean },
+  };
+  await expect(revokeConnectorEventSubscription(badApi, "sub-active")).rejects.toThrow();
+});
 
 test("PluginServerSecretReferences renders desktop Allow/Revoke buttons and mobile read-only approval badges", () => {
   const desktopHtml = renderToStaticMarkup(

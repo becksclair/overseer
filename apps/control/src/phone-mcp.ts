@@ -147,6 +147,18 @@ const describeTools = (owner: ActionOwner) => [
       additionalProperties: false,
     },
   },
+  {
+    name: "end_voice_call",
+    description:
+      "End the active Overseer voice call cleanly once your brief goodbye finishes playing. Use whenever the user asks you to hang up or end the voice call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", minLength: 1, maxLength: 240 },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const toolsByOwner = {
@@ -267,6 +279,10 @@ export function createPhoneMcpHandler(options: {
     threadId: string,
     action: Extract<PhoneAction, { kind: "walk_to" }>,
   ) => Promise<{ status: "queued" | "awaiting_tap" | "unavailable"; message?: string }>;
+  endVoiceCall?: (
+    threadId: string,
+    reason?: string,
+  ) => Promise<{ ok: boolean; ending?: boolean; reason?: string }>;
   search?: PlaceSearch;
   now?: () => number;
 }) {
@@ -291,6 +307,23 @@ export function createPhoneMcpHandler(options: {
     signal: AbortSignal,
   ) {
     switch (name) {
+      case "end_voice_call": {
+        if (
+          Object.keys(args).some((key) => key !== "reason") ||
+          (args.reason !== undefined && !shortText(args.reason, 240))
+        )
+          return failure("Optional reason must be a non-empty string up to 240 characters.");
+        if (!options.endVoiceCall)
+          return failure("Ending the active voice call is unavailable on this daemon.");
+        const reason = typeof args.reason === "string" ? args.reason.trim() : undefined;
+        const result = await options.endVoiceCall(sessionId, reason);
+        if (!result.ok) return failure(result.reason ?? "There is no active voice call to end.");
+        return toolResult({
+          status: "ending",
+          reason: reason ?? "Assistant ended the voice call",
+          note: "The voice call will end automatically as soon as your reply finishes. Give a short, natural goodbye (plus any requested answer) with no follow-up questions.",
+        });
+      }
       case "cancel_after_call_playback": {
         if (Object.keys(args).length) return failure("Cancellation takes no arguments.");
         const result = await options.dispatch(sessionId, { kind: "cancel_after_call_playback" });

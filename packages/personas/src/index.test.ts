@@ -183,7 +183,12 @@ describe("persona packages", () => {
       // Providers with tools (Gemini) get the tool contract with the persona.
       expect(persona.effective.live).toEndWith(LIVE_RUNTIME_CONTRACT);
       expect(persona.effective.operator).toEndWith(OPERATOR_RUNTIME_CONTRACT);
-      for (const tool of ["delegate_to_operator", "steer_operator", "cancel_operator_task"])
+      for (const tool of [
+        "delegate_to_operator",
+        "steer_operator",
+        "cancel_operator_task",
+        "end_voice_call",
+      ])
         expect(persona.effective.live).toContain(tool);
     }
     expect(base.raw.live).not.toMatch(/\bBex\b|\bKate\b|intimat|profan|filthy/i);
@@ -200,7 +205,12 @@ describe("persona packages", () => {
     expect(marta.raw.live).toMatch(/Empieza por la respuesta/i);
     expect(marta.raw.live).toMatch(/Di siempre la verdad/i);
     expect(marta.raw.operator).toMatch(/español peninsular/i);
-    for (const tool of ["delegate_to_operator", "steer_operator", "cancel_operator_task"])
+    for (const tool of [
+      "delegate_to_operator",
+      "steer_operator",
+      "cancel_operator_task",
+      "end_voice_call",
+    ])
       expect(marta.effective.live).toContain(tool);
   });
 
