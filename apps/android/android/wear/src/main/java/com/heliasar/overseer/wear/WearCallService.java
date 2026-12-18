@@ -79,11 +79,13 @@ public final class WearCallService extends Service {
     }
 
     public interface Listener { void onState(State state); }
+    public interface MessageListener { void onMessage(String sessionId, WearPhone.ChatMessage message); }
 
     private static final int NOTIFICATION_ID = 1;
     private static final String CHANNEL = "overseer_wrist_call";
     private static final String START = "start", END = "end";
     private static final Set<Listener> observers = new LinkedHashSet<>();
+    private static final Set<MessageListener> messageObservers = new LinkedHashSet<>();
     // WearableListenerService may answer a status request on its binder looper.
     private static volatile State state = State.idle("");
     private static WearCallService current;
@@ -100,6 +102,8 @@ public final class WearCallService extends Service {
         observer.onState(state);
     }
     public static void removeListener(Listener observer) { observers.remove(observer); }
+    public static void observeMessages(MessageListener observer) { messageObservers.add(observer); }
+    public static void removeMessageListener(MessageListener observer) { messageObservers.remove(observer); }
 
     private static void publish(State next) {
         state = next;
@@ -145,6 +149,19 @@ public final class WearCallService extends Service {
         Object active = body.opt("active");
         if (current != null && state.matches(node, body) && active instanceof Boolean) {
             current.update(state.withAnalysisMode((Boolean) active));
+        }
+    }
+    static void remoteMessageAppended(String node, JSONObject body) {
+        if (!state.matches(node, body)) return;
+        JSONObject raw = body.optJSONObject("message");
+        if (raw == null) return;
+        try {
+            WearPhone.ChatMessage message = WearPhone.ChatMessage.fromJson(raw);
+            String sessionId = body.optString("sessionId", "");
+            for (MessageListener listener : new ArrayList<>(messageObservers)) {
+                listener.onMessage(sessionId, message);
+            }
+        } catch (org.json.JSONException ignored) {
         }
     }
 

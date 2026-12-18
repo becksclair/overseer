@@ -168,9 +168,12 @@ import {
   androidDeviceListResponseSchema,
   SESSION_CATALOG_DEFAULT_LIMIT,
   SESSION_CATALOG_MAX_LIMIT,
+  SESSION_CHAT_MESSAGES_DEFAULT_LIMIT,
+  SESSION_CHAT_MESSAGES_MAX_LIMIT,
   sessionCatalogCursorSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
+  sessionChatMessagesPageSchema,
   parseCommandEnvelope,
   parseClientDeliveryControlClientMessage,
   parseClientDeliveryControlServerMessage,
@@ -627,16 +630,41 @@ function imageSize(value: string | null): { width: number; height: number } | un
   return size.width > 0 && size.height > 0 ? size : undefined;
 }
 
-function sessionCatalogLimit(url: URL): number {
+function positiveLimitParam(url: URL, defaultLimit: number, maxLimit: number): number {
   const values = url.searchParams.getAll("limit");
   if (values.length > 1) throw new Error("limit must be specified at most once");
   const value = values[0];
-  if (value === undefined) return SESSION_CATALOG_DEFAULT_LIMIT;
+  if (value === undefined) return defaultLimit;
   if (!/^[1-9][0-9]*$/.test(value)) throw new Error("limit must be a strict positive integer");
   const limit = Number(value);
-  if (!Number.isSafeInteger(limit) || limit > SESSION_CATALOG_MAX_LIMIT)
-    throw new Error(`limit must be between 1 and ${SESSION_CATALOG_MAX_LIMIT}`);
+  if (!Number.isSafeInteger(limit) || limit > maxLimit)
+    throw new Error(`limit must be between 1 and ${maxLimit}`);
   return limit;
+}
+
+function sessionCatalogLimit(url: URL): number {
+  return positiveLimitParam(url, SESSION_CATALOG_DEFAULT_LIMIT, SESSION_CATALOG_MAX_LIMIT);
+}
+
+function sessionChatMessagesLimit(url: URL): number {
+  return positiveLimitParam(
+    url,
+    SESSION_CHAT_MESSAGES_DEFAULT_LIMIT,
+    SESSION_CHAT_MESSAGES_MAX_LIMIT,
+  );
+}
+
+function sessionChatBeforeSequence(url: URL): number | null {
+  const values = url.searchParams.getAll("beforeSequence");
+  if (values.length > 1) throw new Error("beforeSequence must be specified at most once");
+  const value = values[0];
+  if (value === undefined) return null;
+  if (!/^[1-9][0-9]*$/.test(value))
+    throw new Error("beforeSequence must be a strict positive integer");
+  const sequence = Number(value);
+  if (!Number.isSafeInteger(sequence))
+    throw new Error("beforeSequence must be a safe positive integer");
+  return sequence;
 }
 
 function decodeSessionCatalogCursor(
@@ -2708,6 +2736,47 @@ export function createControlService(options: ControlServiceOptions = {}) {
         }
         const session = ledger.sessionCatalogSession(catalogDeviceId, sessionId, library);
         return session ? json(session) : errorResponse("not_found", "Session not found", 404);
+      }
+      const sessionMessagesMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/messages$/);
+      if (sessionMessagesMatch && request.method === "GET") {
+        let sessionId: string;
+        try {
+          sessionId = decodeURIComponent(sessionMessagesMatch[1] ?? "");
+        } catch {
+          return errorResponse("invalid_request", "Invalid session ID", 400);
+        }
+        if (!sessionId) return errorResponse("invalid_request", "Invalid session ID", 400);
+        if (authenticated.kind === "device") {
+          try {
+            ledger.assertSessionAuthorized(sessionId, authenticated.deviceId);
+          } catch (error) {
+            return requestFailure(error, "forbidden", 403);
+          }
+        }
+        let limit: number;
+        let beforeSequence: number | null;
+        try {
+          limit = sessionChatMessagesLimit(url);
+          beforeSequence = sessionChatBeforeSequence(url);
+        } catch (error) {
+          return requestFailure(error, "invalid_request", 400);
+        }
+        try {
+          return json(
+            sessionChatMessagesPageSchema.parse(
+              ledger.sessionChatMessages(sessionId, { limit, beforeSequence }),
+            ),
+          );
+        } catch (error) {
+          if (busy(error)) return ledgerBusy();
+          if (
+            error instanceof Error &&
+            (error.message.startsWith("Unknown session ") ||
+              error.message.startsWith("Deleted session "))
+          )
+            return errorResponse("not_found", "Session not found", 404);
+          return requestFailure(error, "invalid_request", 400);
+        }
       }
       if (url.pathname === "/v1/history/deletion-previews" && request.method === "POST") {
         const actorId =

@@ -1,5 +1,10 @@
 import { Database } from "bun:sqlite";
-import { parseEventEnvelope, type EventEnvelope, type SessionOwner } from "@overseer/protocol";
+import {
+  parseEventEnvelope,
+  type EventEnvelope,
+  type SessionChatMessage,
+  type SessionOwner,
+} from "@overseer/protocol";
 
 type ProjectionEventRow = {
   envelope_json: string;
@@ -77,4 +82,166 @@ export function pendingTaskRequest(
   if (event.type === "TaskApprovalRequired")
     return { event, requestId: event.payload.approvalId, kind: "approval" };
   return null;
+}
+
+const CHAT_MESSAGE_EVENT_TYPES = [
+  "UserTurnFinal",
+  "AssistantTurnFinal",
+  "TaskAccepted",
+  "TaskProgress",
+  "TaskDisplay",
+  "TaskQuestion",
+  "TaskApprovalRequired",
+  "TaskCompleted",
+  "TaskCancelled",
+  "TaskFailed",
+  "SessionError",
+] as const;
+
+const CHAT_MESSAGE_EVENT_SQL = CHAT_MESSAGE_EVENT_TYPES.map((type) => `'${type}'`).join(", ");
+
+/** Projects persisted session events into user and assistant chat messages, matching chat-events.ts. */
+export function projectSessionChatMessages(
+  database: Database,
+  sessionId: string,
+  beforeSequence: number | null = null,
+): SessionChatMessage[] {
+  const sequenceClause = beforeSequence === null ? "" : "AND sequence < ?";
+  const params: Array<string | number> =
+    beforeSequence === null ? [sessionId] : [sessionId, beforeSequence];
+  const rows = database
+    .query<{ envelope_json: string }, Array<string | number>>(`
+      SELECT envelope_json
+      FROM session_events
+      WHERE session_id = ?
+        AND event_type IN (${CHAT_MESSAGE_EVENT_SQL})
+        AND (event_type != 'TaskProgress' OR json_extract(envelope_json, '$.payload.started') = 1)
+        ${sequenceClause}
+      ORDER BY sequence
+    `)
+    .all(...params);
+
+  let activeTaskId: string | undefined;
+  const replies = new Map<string, string[]>();
+  const messages: SessionChatMessage[] = [];
+
+  const finishTask = (taskId?: string) => {
+    if (!taskId) return;
+    if (activeTaskId === taskId) activeTaskId = undefined;
+    replies.delete(taskId);
+  };
+
+  for (const row of rows) {
+    const event = parseEventEnvelope(JSON.parse(row.envelope_json));
+    if (event.type === "TaskAccepted" && !event.payload.queued) activeTaskId = event.taskId;
+    else if (event.type === "TaskProgress" && event.payload.started) activeTaskId = event.taskId;
+
+    switch (event.type) {
+      case "UserTurnFinal": {
+        const text = event.payload.text.trim();
+        if (text)
+          messages.push({
+            id: event.eventId,
+            sequence: event.sequence,
+            role: "user",
+            text,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "TaskAccepted": {
+        const submission = event.payload.submission;
+        if (!submission) break;
+        const trimmed = submission.text.trim();
+        const attachments = submission.attachments
+          .map((item) => item.filename.trim())
+          .filter(Boolean);
+        const text = trimmed || attachments.join(", ");
+        if (text)
+          messages.push({
+            id: `${event.eventId}:submission`,
+            sequence: event.sequence,
+            role: "user",
+            text,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "AssistantTurnFinal": {
+        const taskId = event.taskId ?? (event.source === "operator" ? activeTaskId : undefined);
+        if (taskId) {
+          const parts = replies.get(taskId);
+          if (parts) parts.push(event.payload.text);
+          else replies.set(taskId, [event.payload.text]);
+        }
+        if (event.payload.displayed) break;
+        const text = event.payload.text.trim();
+        if (text)
+          messages.push({
+            id: event.eventId,
+            sequence: event.sequence,
+            role: "assistant",
+            text,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "TaskDisplay": {
+        const trimmed = event.payload.text.trim();
+        const assets = event.payload.assets.map((item) => item.title.trim()).filter(Boolean);
+        const text = trimmed || assets.join(", ");
+        if (text)
+          messages.push({
+            id: event.eventId,
+            sequence: event.sequence,
+            role: "assistant",
+            text,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "TaskQuestion":
+      case "TaskApprovalRequired": {
+        const text = event.payload.prompt.trim();
+        if (text)
+          messages.push({
+            id: event.eventId,
+            sequence: event.sequence,
+            role: "assistant",
+            text,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "TaskCompleted": {
+        const reply = event.taskId ? replies.get(event.taskId) : undefined;
+        const rawSummary = event.payload.summary;
+        const summary = rawSummary?.trim();
+        const alreadySpoken =
+          rawSummary !== undefined &&
+          (reply?.includes(rawSummary) || rawSummary === reply?.join("\n\n"));
+        finishTask(event.taskId);
+        if (summary && !alreadySpoken)
+          messages.push({
+            id: event.eventId,
+            sequence: event.sequence,
+            role: "assistant",
+            text: summary,
+            createdAt: event.createdAt,
+          });
+        break;
+      }
+      case "TaskCancelled":
+      case "TaskFailed":
+        finishTask(event.taskId);
+        break;
+      case "SessionError":
+        if (event.taskId) replies.delete(event.taskId);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return messages;
 }
