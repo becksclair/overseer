@@ -133,6 +133,7 @@ contextBridge.exposeInMainWorld("overseer", {
     uninstall: (body: unknown) => ipcRenderer.invoke("plugins-uninstall", body),
     setEnabled: (body: unknown) => ipcRenderer.invoke("plugins-enable", body),
     setPermission: (body: unknown) => ipcRenderer.invoke("plugins-permission", body),
+    setSecretAccess: (body: unknown) => ipcRenderer.invoke("plugins-secret-access", body),
     startOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-start", body),
     disconnectOAuth: (body: unknown) => ipcRenderer.invoke("plugins-oauth-disconnect", body),
     upsertMarketplace: (body: unknown) => ipcRenderer.invoke("plugins-marketplace-upsert", body),

@@ -53,6 +53,8 @@ test("PluginsPanel renders accessible structure and theme-aware CSS across light
   expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   expect(css).not.toMatch(/\brgba?\(/);
   expect(css).toContain("white-space: normal");
+  expect(css).toContain(".plugin-secret-refs");
+  expect(css).toContain(".plugin-secret-ref");
 
   const glassCss = await Bun.file(new URL("./glass.css", import.meta.url)).text();
   expect(glassCss).toContain(".plugins-panel");

@@ -2075,6 +2075,9 @@ ipcMain.handle("plugins-enable", (_event, body) => postPluginJson("/v1/plugins/e
 ipcMain.handle("plugins-permission", (_event, body) =>
   postPluginJson("/v1/plugins/permission", body),
 );
+ipcMain.handle("plugins-secret-access", (_event, body) =>
+  postPluginJson("/v1/plugins/secret-access", body),
+);
 ipcMain.handle("plugins-oauth-start", (_event, body) =>
   postPluginJson("/v1/plugins/oauth/start", body, PLUGIN_NETWORK_TIMEOUT_MS),
 );

@@ -22,6 +22,7 @@ export const pluginServerSummarySchema = z.strictObject({
   cachedToolCount: z.number().int().min(0),
   cachedTools: z.array(z.string().min(1).max(160)).max(256).optional(),
   secretReferences: z.array(z.string().min(5).max(512)).max(32).optional(),
+  allowedSecretReferences: z.array(z.string().min(5).max(512)).max(32).optional(),
   lastError: z.string().min(1).max(400).optional(),
 });
 export type PluginServerSummary = z.infer<typeof pluginServerSummarySchema>;
@@ -126,6 +127,22 @@ export const pluginPermissionRequestSchema = z.strictObject({
   permissionTier: pluginPermissionTierSchema,
 });
 export type PluginPermissionRequest = z.infer<typeof pluginPermissionRequestSchema>;
+
+export const pluginSecretAccessRequestSchema = z.strictObject({
+  plugin: pluginNameSchema,
+  server: z.string().trim().min(1).max(120),
+  reference: z
+    .string()
+    .trim()
+    .min(5)
+    .max(512)
+    .refine(
+      (value) => value.startsWith("op://") && !/[\r\n\0]/u.test(value),
+      "Secret reference must start with op:// and contain no control characters.",
+    ),
+  allowed: z.boolean(),
+});
+export type PluginSecretAccessRequest = z.infer<typeof pluginSecretAccessRequestSchema>;
 
 export const pluginOAuthStartRequestSchema = z.strictObject({
   plugin: pluginNameSchema,

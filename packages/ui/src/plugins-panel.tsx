@@ -10,6 +10,7 @@ import {
   type PluginOAuthStartResponse,
   type PluginPermissionRequest,
   type PluginPermissionTier,
+  type PluginSecretAccessRequest,
   type PluginsSnapshot,
   type PluginUninstallRequest,
 } from "@overseer/protocol";
@@ -33,6 +34,7 @@ export type PluginsPanelApi = {
   uninstall(request: PluginUninstallRequest): Promise<PluginsSnapshot>;
   setEnabled(request: PluginEnableRequest): Promise<PluginsSnapshot>;
   setPermission(request: PluginPermissionRequest): Promise<PluginsSnapshot>;
+  setSecretAccess?: (request: PluginSecretAccessRequest) => Promise<PluginsSnapshot>;
   startOAuth(request: PluginOAuthStartRequest): Promise<PluginOAuthStartResponse>;
   disconnectOAuth(request: PluginOAuthDisconnectRequest): Promise<PluginsSnapshot>;
   upsertMarketplace(request: PluginMarketplaceUpsertRequest): Promise<PluginsSnapshot>;
@@ -267,6 +269,25 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
       `tier:${plugin.name}`,
       () => api.setPermission({ plugin: plugin.name, permissionTier: tier }),
       { successText: `${plugin.displayName} set to ${TIER_LABELS[tier]}.` },
+    );
+  };
+
+  const handleSecretAccess = (
+    plugin: InstalledPluginSummary,
+    serverName: string,
+    reference: string,
+    allowed: boolean,
+  ) => {
+    if (!api.setSecretAccess) return;
+    const setSecretAccess = api.setSecretAccess;
+    void runMutation(
+      `secret:${plugin.name}:${serverName}:${reference}`,
+      () => setSecretAccess({ plugin: plugin.name, server: serverName, reference, allowed }),
+      {
+        successText: allowed
+          ? `Allowed ${reference} for ${plugin.displayName} (${serverName}).`
+          : `Revoked ${reference} for ${plugin.displayName} (${serverName}).`,
+      },
     );
   };
 
@@ -623,9 +644,44 @@ export function PluginsPanel({ active, onBack, api, className }: PluginsPanelPro
                         ) : null}
 
                         {server.secretReferences && server.secretReferences.length > 0 ? (
-                          <div className="plugin-card__meta">
-                            1Password refs (must be allowed in Settings → 1Password):{" "}
-                            <code>{server.secretReferences.join(", ")}</code>
+                          <div className="plugin-secret-refs">
+                            {server.secretReferences.map((reference) => {
+                              const allowed =
+                                server.allowedSecretReferences?.includes(reference) ?? false;
+                              const secretKey = `secret:${plugin.name}:${server.name}:${reference}`;
+                              return (
+                                <div className="plugin-secret-ref" key={reference}>
+                                  <div className="plugin-secret-ref__copy">
+                                    <code>{reference}</code>
+                                    <span
+                                      className={
+                                        allowed
+                                          ? "plugin-pill plugin-pill--ok"
+                                          : "plugin-pill plugin-pill--warn"
+                                      }
+                                    >
+                                      {allowed
+                                        ? "Allowed"
+                                        : api.setSecretAccess
+                                          ? "Needs approval"
+                                          : "Approve on desktop"}
+                                    </span>
+                                  </div>
+                                  {api.setSecretAccess ? (
+                                    <Button
+                                      variant={allowed ? "ghost" : "outline"}
+                                      size="sm"
+                                      disabled={anyBusy}
+                                      onClick={() =>
+                                        handleSecretAccess(plugin, server.name, reference, !allowed)
+                                      }
+                                    >
+                                      {isBusy(secretKey) ? "Saving…" : allowed ? "Revoke" : "Allow"}
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
                           </div>
                         ) : null}
 

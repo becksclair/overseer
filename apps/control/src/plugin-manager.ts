@@ -14,6 +14,7 @@ import {
   type PluginOAuthStartResponse,
   type PluginOAuthStatus,
   type PluginPermissionRequest,
+  type PluginSecretAccessRequest,
   type PluginServerSummary,
   type PluginsSnapshot,
   type PluginUninstallRequest,
@@ -22,6 +23,8 @@ import { ContainedDirectory } from "./contained-directory.ts";
 import {
   containsOnePasswordReference,
   extractOnePasswordReferences,
+  OnePasswordError,
+  type OnePasswordSecretPlane,
 } from "./onepassword-secrets.ts";
 import {
   fetchMarketplaceCatalog,
@@ -74,6 +77,7 @@ export type PluginManagerOptions = {
   grants: PortableMcpGrants;
   pool: PortableMcpPool;
   stateDirectory: string;
+  secretPlane?: OnePasswordSecretPlane;
   pluginsRoot?: string;
   discoveryRoots?: readonly string[];
   onPluginInvalidated?: (pluginName: string) => Promise<void> | void;
@@ -108,6 +112,29 @@ type PendingOAuthEntry = {
   server: string;
   session: OAuthConnectSession;
 };
+
+function declaredSecretReferencesForServer(
+  declaration: DiscoveredPortablePluginPackage["components"]["mcpServers"][number]["declaration"],
+): string[] {
+  const declaredSecretRefs: string[] = [];
+  const rawSecretRecord =
+    declaration.type === "streamable-http" ? declaration.headers : declaration.env;
+  if (!rawSecretRecord) return declaredSecretRefs;
+  const seenRefs = new Set<string>();
+  for (const rawValue of Object.values(rawSecretRecord)) {
+    if (!containsOnePasswordReference(rawValue)) continue;
+    try {
+      for (const match of extractOnePasswordReferences(rawValue)) {
+        if (seenRefs.has(match.raw) || declaredSecretRefs.length >= 32) continue;
+        seenRefs.add(match.raw);
+        declaredSecretRefs.push(match.raw.slice(0, 512));
+      }
+    } catch {
+      // Malformed op:// declarations are rejected during target resolution.
+    }
+  }
+  return declaredSecretRefs;
+}
 
 function serverKey(plugin: string, server: string): string {
   return `${plugin}\0${server}`;
@@ -263,6 +290,8 @@ export class PluginManager {
     const installations = new Map(
       this.options.stateStore.listInstallations().map((rec) => [rec.plugin, rec]),
     );
+    const allowedRefsByServer =
+      (await this.options.secretPlane?.listAllowedPluginSecretRefs().catch(() => undefined)) ?? {};
     const managedRoot = await realpath(this.#pluginsRoot).catch(() => undefined);
 
     const installedNames = new Set<string>();
@@ -301,26 +330,9 @@ export class PluginManager {
           .slice(0, 256)
           .map((t) => t.name.slice(0, 160))
           .filter(Boolean);
-        const declaredSecretRefs: string[] = [];
-        const rawSecretRecord =
-          server.declaration.type === "streamable-http"
-            ? server.declaration.headers
-            : server.declaration.env;
-        if (rawSecretRecord) {
-          const seenRefs = new Set<string>();
-          for (const rawValue of Object.values(rawSecretRecord)) {
-            if (!containsOnePasswordReference(rawValue)) continue;
-            try {
-              for (const match of extractOnePasswordReferences(rawValue)) {
-                if (seenRefs.has(match.raw) || declaredSecretRefs.length >= 32) continue;
-                seenRefs.add(match.raw);
-                declaredSecretRefs.push(match.raw.slice(0, 512));
-              }
-            } catch {
-              // Malformed op:// declarations are rejected during target resolution.
-            }
-          }
-        }
+        const declaredSecretRefs = declaredSecretReferencesForServer(server.declaration);
+        const allowedForServer = new Set(allowedRefsByServer[`${pkg.name}/${server.name}`] ?? []);
+        const allowedSecretRefs = declaredSecretRefs.filter((ref) => allowedForServer.has(ref));
         mcpServers.push({
           name: server.name.slice(0, 120),
           type: server.declaration.type,
@@ -333,6 +345,7 @@ export class PluginManager {
             ? { cachedTools: cachedToolNames }
             : {}),
           ...(declaredSecretRefs.length > 0 ? { secretReferences: declaredSecretRefs } : {}),
+          ...(allowedSecretRefs.length > 0 ? { allowedSecretReferences: allowedSecretRefs } : {}),
           ...(lastError ? { lastError } : {}),
         });
       }
@@ -418,7 +431,13 @@ export class PluginManager {
           name: p.name,
           enabled: p.enabled,
           tier: p.permissionTier,
-          servers: p.mcpServers.map((s) => [s.name, s.oauthStatus, s.cachedToolCount, s.lastError]),
+          servers: p.mcpServers.map((s) => [
+            s.name,
+            s.oauthStatus,
+            s.cachedToolCount,
+            s.lastError,
+            s.allowedSecretReferences ?? [],
+          ]),
         })),
         marketplaces: marketplaces.map((m) => [m.id, m.url, m.refreshedAt]),
       }),
@@ -521,6 +540,7 @@ export class PluginManager {
       } catch (error) {
         throw this.#wrapError(error);
       }
+      await this.options.secretPlane?.revokePluginSecrets(request.plugin).catch(() => undefined);
       return this.#emitChange();
     });
   }
@@ -567,6 +587,55 @@ export class PluginManager {
       this.options.stateStore.setPermissionTier(request.plugin, request.permissionTier);
       return this.#emitChange();
     });
+  }
+
+  async setSecretAccess(request: PluginSecretAccessRequest): Promise<PluginsSnapshot> {
+    return this.#runSerialized(async () => {
+      this.#assertOpen();
+      if (!this.options.secretPlane) {
+        throw new PluginManagerError("unavailable", "1Password secret plane is unavailable.", 503);
+      }
+      const pkg = await this.#requirePackage(request.plugin);
+      const server = pkg.components.mcpServers.find((entry) => entry.name === request.server);
+      if (!server) {
+        throw new PluginManagerError(
+          "not_found",
+          `MCP server "${request.plugin}/${request.server}" was not found.`,
+          404,
+        );
+      }
+      if (request.allowed) {
+        const declared = declaredSecretReferencesForServer(server.declaration);
+        if (!declared.includes(request.reference)) {
+          throw new PluginManagerError(
+            "invalid_request",
+            `MCP server "${request.plugin}/${request.server}" does not declare that secret reference.`,
+            400,
+          );
+        }
+      }
+      try {
+        await this.options.secretPlane.setPluginSecretAllowed(
+          request.plugin,
+          request.server,
+          request.reference,
+          request.allowed,
+        );
+      } catch (error) {
+        throw this.#wrapError(error);
+      }
+      if (request.allowed) {
+        await this.options.pool.evict({ plugin: request.plugin, server: request.server });
+      } else {
+        await this.#invalidatePluginRuntime(request.plugin);
+      }
+      return this.#emitChange();
+    });
+  }
+
+  async notifyChanged(): Promise<PluginsSnapshot | undefined> {
+    if (this.#closed) return undefined;
+    return this.#emitChange();
   }
 
   async startOAuth(request: PluginOAuthStartRequest): Promise<PluginOAuthStartResponse> {
@@ -981,6 +1050,9 @@ export class PluginManager {
 
   #wrapError(error: unknown, fallbackStatus = 400): PluginManagerError {
     if (error instanceof PluginManagerError) return error;
+    if (error instanceof OnePasswordError) {
+      return new PluginManagerError(error.code, error.message, error.status);
+    }
     if (error instanceof PluginMarketplaceError || error instanceof PortableMcpError) {
       return new PluginManagerError("plugin_error", error.message, fallbackStatus);
     }

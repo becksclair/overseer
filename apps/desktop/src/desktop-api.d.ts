@@ -161,6 +161,9 @@ interface Window {
       setPermission(
         body: import("@overseer/protocol").PluginPermissionRequest,
       ): Promise<SettingsResponse>;
+      setSecretAccess(
+        body: import("@overseer/protocol").PluginSecretAccessRequest,
+      ): Promise<SettingsResponse>;
       startOAuth(
         body: import("@overseer/protocol").PluginOAuthStartRequest,
       ): Promise<SettingsResponse>;

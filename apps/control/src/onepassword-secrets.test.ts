@@ -464,3 +464,33 @@ test("Foreground op_resolve_secret fails closed when Hindsight exclusion fails a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("setPluginSecretAllowed serializes concurrent grants and revokePluginSecrets scopes to one plugin", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-op-bindings-"));
+  try {
+    const plane = new OnePasswordSecretPlane({
+      configPath: join(root, "onepassword.json"),
+      defaultTokenPath: join(root, "1password-sa.token"),
+      platform: "darwin",
+    });
+
+    await Promise.all([
+      plane.setPluginSecretAllowed("alpha", "api", "op://Agents/Svc/key1", true),
+      plane.setPluginSecretAllowed("alpha", "api", "op://Agents/Svc/key2", true),
+      plane.setPluginSecretAllowed("beta", "api", "op://Agents/Other/key", true),
+    ]);
+
+    expect(await plane.listAllowedPluginSecretRefs()).toEqual({
+      "alpha/api": ["op://Agents/Svc/key1", "op://Agents/Svc/key2"],
+      "beta/api": ["op://Agents/Other/key"],
+    });
+
+    expect(await plane.revokePluginSecrets("alpha")).toBe(true);
+    expect(await plane.revokePluginSecrets("alpha")).toBe(false);
+    expect(await plane.listAllowedPluginSecretRefs()).toEqual({
+      "beta/api": ["op://Agents/Other/key"],
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

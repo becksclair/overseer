@@ -1,4 +1,7 @@
 import {
+  onePasswordPluginSecretRefsSchema,
+  onePasswordPluginServerKeySchema,
+  onePasswordSecretRefSchema,
   onePasswordSettingsSnapshotSchema,
   onePasswordSettingsUpdateSchema,
   onePasswordTestResponseSchema,
@@ -584,6 +587,7 @@ export class OnePasswordSecretPlane {
   #cachedConfig?: PersistedOnePasswordConfig;
   #serviceAccountClient?: { digest: string; promise: Promise<OnePasswordSdkClientLike> };
   #desktopClient?: { accountName: string; promise: Promise<OnePasswordSdkClientLike> };
+  #mutationQueue: Promise<void> = Promise.resolve();
 
   constructor(options: OnePasswordSecretPlaneOptions = {}) {
     this.#configPath = options.configPath ?? join(homedir(), ".overseer", "onepassword.json");
@@ -771,56 +775,146 @@ export class OnePasswordSecretPlane {
     });
   }
 
+  #runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#mutationQueue.then(fn, fn);
+    this.#mutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** Return a defensive copy of currently authorized per-plugin `op://` references. */
+  async listAllowedPluginSecretRefs(): Promise<Record<string, string[]>> {
+    const config = await this.loadConfig();
+    return structuredClone(config.allowedPluginSecretRefs);
+  }
+
+  /** Authorize or revoke a single `op://` secret reference for a plugin MCP server. */
+  async setPluginSecretAllowed(
+    plugin: string,
+    server: string,
+    reference: string,
+    allowed: boolean,
+  ): Promise<OnePasswordSettingsSnapshot> {
+    return this.#runSerialized(async () => {
+      const bindingKey = `${plugin}/${server}`;
+      if (!onePasswordPluginServerKeySchema.safeParse(bindingKey).success) {
+        throw new OnePasswordError(
+          "config_invalid",
+          `Invalid plugin server key "${bindingKey}".`,
+          400,
+        );
+      }
+      const trimmedRef = reference.trim();
+      if (!onePasswordSecretRefSchema.safeParse(trimmedRef).success) {
+        throw new OnePasswordError("invalid_reference", "Invalid 1Password secret reference.", 400);
+      }
+      if (allowed) {
+        // Validate strict op://<vault>/<item>/<field> shape before persisting an allow entry.
+        parseOnePasswordReference(trimmedRef);
+      }
+      const current = await this.loadConfig();
+      const nextRefs: Record<string, string[]> = { ...current.allowedPluginSecretRefs };
+      const existing = nextRefs[bindingKey] ?? [];
+      if (allowed) {
+        if (!existing.includes(trimmedRef)) {
+          nextRefs[bindingKey] = [...existing, trimmedRef];
+        }
+      } else {
+        const remaining = existing.filter((item) => item !== trimmedRef);
+        if (remaining.length > 0) nextRefs[bindingKey] = remaining;
+        else delete nextRefs[bindingKey];
+      }
+      const checked = onePasswordPluginSecretRefsSchema.safeParse(nextRefs);
+      if (!checked.success) {
+        throw new OnePasswordError(
+          "config_invalid",
+          checked.error.issues.map((issue) => issue.message).join("; ") ||
+            "Invalid plugin secret bindings.",
+          400,
+        );
+      }
+      await this.#saveConfig({
+        ...current,
+        allowedPluginSecretRefs: dedupePluginSecretRefs(checked.data),
+      });
+      return this.snapshot();
+    });
+  }
+
+  /** Remove all authorized `op://` secret references for an uninstalled plugin. */
+  async revokePluginSecrets(plugin: string): Promise<boolean> {
+    return this.#runSerialized(async () => {
+      const current = await this.loadConfig();
+      const prefix = `${plugin}/`;
+      const nextRefs: Record<string, string[]> = {};
+      let removed = false;
+      for (const [key, refs] of Object.entries(current.allowedPluginSecretRefs)) {
+        if (key.startsWith(prefix)) removed = true;
+        else nextRefs[key] = refs;
+      }
+      if (!removed) return false;
+      await this.#saveConfig({
+        ...current,
+        allowedPluginSecretRefs: nextRefs,
+      });
+      return true;
+    });
+  }
+
   /** Update persisted settings and optionally write or clear the `0600` Service Account token file. */
   async updateSettings(rawUpdate: OnePasswordSettingsUpdate): Promise<OnePasswordSettingsSnapshot> {
-    const parsed = onePasswordSettingsUpdateSchema.safeParse(rawUpdate);
-    if (!parsed.success) {
-      throw new OnePasswordError(
-        "config_invalid",
-        parsed.error.issues.map((issue) => issue.message).join("; ") ||
-          "Invalid 1Password settings update.",
-      );
-    }
-    const update = parsed.data;
-    const current = await this.loadConfig();
-    const nextTokenPath = update.serviceAccountTokenPath ?? current.serviceAccountTokenPath;
-    this.#assertAllowedTokenPath(nextTokenPath);
+    return this.#runSerialized(async () => {
+      const parsed = onePasswordSettingsUpdateSchema.safeParse(rawUpdate);
+      if (!parsed.success) {
+        throw new OnePasswordError(
+          "config_invalid",
+          parsed.error.issues.map((issue) => issue.message).join("; ") ||
+            "Invalid 1Password settings update.",
+        );
+      }
+      const update = parsed.data;
+      const current = await this.loadConfig();
+      const nextTokenPath = update.serviceAccountTokenPath ?? current.serviceAccountTokenPath;
+      this.#assertAllowedTokenPath(nextTokenPath);
 
-    if (update.serviceAccountToken !== undefined) {
-      await this.writeServiceAccountToken(update.serviceAccountToken, nextTokenPath);
-    } else if (update.clearServiceAccountToken === true) {
-      await this.clearServiceAccountToken(nextTokenPath);
-    }
+      if (update.serviceAccountToken !== undefined) {
+        await this.writeServiceAccountToken(update.serviceAccountToken, nextTokenPath);
+      } else if (update.clearServiceAccountToken === true) {
+        await this.clearServiceAccountToken(nextTokenPath);
+      }
 
-    const nextConfig: PersistedOnePasswordConfig = {
-      enabled: update.enabled ?? current.enabled,
-      serviceAccountTokenPath: nextTokenPath,
-      desktopAccountName:
-        update.desktopAccountName !== undefined
-          ? update.desktopAccountName
-          : current.desktopAccountName,
-      allowedServiceAccountVaults:
-        update.allowedServiceAccountVaults !== undefined
-          ? dedupeVaults(update.allowedServiceAccountVaults)
-          : current.allowedServiceAccountVaults,
-      allowedDesktopVaults:
-        update.allowedDesktopVaults !== undefined
-          ? dedupeVaults(update.allowedDesktopVaults)
-          : current.allowedDesktopVaults,
-      allowedPluginSecretRefs:
-        update.allowedPluginSecretRefs !== undefined
-          ? dedupePluginSecretRefs(update.allowedPluginSecretRefs)
-          : current.allowedPluginSecretRefs,
-    };
+      const nextConfig: PersistedOnePasswordConfig = {
+        enabled: update.enabled ?? current.enabled,
+        serviceAccountTokenPath: nextTokenPath,
+        desktopAccountName:
+          update.desktopAccountName !== undefined
+            ? update.desktopAccountName
+            : current.desktopAccountName,
+        allowedServiceAccountVaults:
+          update.allowedServiceAccountVaults !== undefined
+            ? dedupeVaults(update.allowedServiceAccountVaults)
+            : current.allowedServiceAccountVaults,
+        allowedDesktopVaults:
+          update.allowedDesktopVaults !== undefined
+            ? dedupeVaults(update.allowedDesktopVaults)
+            : current.allowedDesktopVaults,
+        allowedPluginSecretRefs:
+          update.allowedPluginSecretRefs !== undefined
+            ? dedupePluginSecretRefs(update.allowedPluginSecretRefs)
+            : current.allowedPluginSecretRefs,
+      };
 
-    if (nextConfig.serviceAccountTokenPath !== current.serviceAccountTokenPath) {
-      this.#serviceAccountClient = undefined;
-    }
-    if (nextConfig.desktopAccountName !== current.desktopAccountName) {
-      this.#desktopClient = undefined;
-    }
-    await this.#saveConfig(nextConfig);
-    return this.snapshot();
+      if (nextConfig.serviceAccountTokenPath !== current.serviceAccountTokenPath) {
+        this.#serviceAccountClient = undefined;
+      }
+      if (nextConfig.desktopAccountName !== current.desktopAccountName) {
+        this.#desktopClient = undefined;
+      }
+      await this.#saveConfig(nextConfig);
+      return this.snapshot();
+    });
   }
 
   async #getServiceAccountClient(): Promise<OnePasswordSdkClientLike> {

@@ -165,6 +165,7 @@ import {
   pluginOAuthDisconnectRequestSchema,
   pluginOAuthStartRequestSchema,
   pluginPermissionRequestSchema,
+  pluginSecretAccessRequestSchema,
   pluginUninstallRequestSchema,
   callUsageRollupSchema,
   monthlyUsageRollupSchema,
@@ -2839,6 +2840,21 @@ export function createControlService(options: ControlServiceOptions = {}) {
             const body = await readPluginJson(pluginPermissionRequestSchema, "plugin permission");
             if (body instanceof Response) return body;
             return json(await options.plugins.setPermissionTier(body));
+          }
+          if (url.pathname === "/v1/plugins/secret-access" && request.method === "POST") {
+            if (authenticated.kind !== "admin") {
+              return errorResponse(
+                "forbidden",
+                "Authorizing plugin 1Password secrets requires desktop administrator access.",
+                403,
+              );
+            }
+            const body = await readPluginJson(
+              pluginSecretAccessRequestSchema,
+              "plugin secret access",
+            );
+            if (body instanceof Response) return body;
+            return json(await options.plugins.setSecretAccess(body));
           }
           if (url.pathname === "/v1/plugins/oauth/start" && request.method === "POST") {
             bunServer.timeout(request, 0);
