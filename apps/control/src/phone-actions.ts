@@ -3,7 +3,9 @@ import { isCoordinates } from "./phone-places.ts";
 import {
   isIntentCandidateId,
   shortText,
+  type CallMotion,
   type IntentCandidate,
+  type MotionActivity,
   type PhoneAction,
   type PhoneResult,
 } from "./phone-mcp.ts";
@@ -20,6 +22,50 @@ const uncertain = (): PhoneResult => ({
   status: "unavailable",
   message: "The device did not confirm the result. Check its state before retrying.",
 });
+const motionActivities: ReadonlySet<MotionActivity> = new Set([
+  "walking",
+  "running",
+  "cycling",
+  "in_vehicle",
+  "still",
+]);
+const movingActivities: ReadonlySet<MotionActivity> = new Set([
+  "walking",
+  "running",
+  "cycling",
+  "in_vehicle",
+]);
+const MAX_FUTURE_OBSERVATION_MS = 5 * 60_000;
+const MAX_STALE_OBSERVATION_MS = 30 * 60_000;
+const MAX_MOTION_CLOCK_SKEW_MS = 60_000;
+const MAX_MOVING_DURATION_MS = 6 * 60 * 60_000;
+const MAX_STILL_DURATION_MS = 24 * 60 * 60_000;
+
+export function parseCallMotion(value: unknown, now = Date.now()): CallMotion | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return;
+  const record = value as Record<string, unknown>;
+  const activity = record.activity;
+  if (typeof activity !== "string" || !motionActivities.has(activity as MotionActivity)) return;
+  if (typeof record.since !== "string" || typeof record.observedAt !== "string") return;
+  const sinceMs = Date.parse(record.since);
+  const observedAtMs = Date.parse(record.observedAt);
+  if (!Number.isFinite(sinceMs) || !Number.isFinite(observedAtMs)) return;
+  if (observedAtMs > now + MAX_FUTURE_OBSERVATION_MS) return;
+  if (now - observedAtMs > MAX_STALE_OBSERVATION_MS) return;
+  if (sinceMs > observedAtMs + MAX_MOTION_CLOCK_SKEW_MS) return;
+  const clampedSinceMs = Math.min(sinceMs, observedAtMs);
+  const maxDurationMs = movingActivities.has(activity as MotionActivity)
+    ? MAX_MOVING_DURATION_MS
+    : MAX_STILL_DURATION_MS;
+  if (observedAtMs - clampedSinceMs > maxDurationMs) return;
+  return {
+    activity: activity as MotionActivity,
+    since: new Date(clampedSinceMs).toISOString(),
+    observedAt: new Date(observedAtMs).toISOString(),
+  };
+}
 
 function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
   if (value && typeof value === "object" && "status" in value) {
@@ -56,19 +102,23 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
       return { status: "intents", candidates };
     }
     if (kind === "local_context" && result.status === "local_context") {
-      const locality = typeof result.locality === "string" && result.locality.trim();
+      const rawLocality = typeof result.locality === "string" ? result.locality.trim() : "";
+      const locality =
+        rawLocality && rawLocality.length <= 256 && !/[\r\n]/u.test(rawLocality)
+          ? rawLocality
+          : undefined;
       const time = typeof result.observedAt === "string" ? Date.parse(result.observedAt) : NaN;
-      if (
-        locality &&
-        locality.length <= 256 &&
-        !/[\r\n]/u.test(locality) &&
-        Number.isFinite(time)
-      ) {
+      const observedAt =
+        typeof locality === "string" && Number.isFinite(time)
+          ? new Date(time).toISOString()
+          : undefined;
+      const motion = parseCallMotion(result.motion);
+      if (typeof locality === "string" && observedAt) {
         const center = result.weatherCenter;
         return {
           status: "local_context",
           locality,
-          observedAt: new Date(time).toISOString(),
+          observedAt,
           ...(center && isCoordinates(center)
             ? {
                 weatherCenter: {
@@ -77,8 +127,10 @@ function phoneResult(value: unknown, kind: PhoneAction["kind"]): PhoneResult {
                 },
               }
             : {}),
+          ...(motion ? { motion } : {}),
         };
       }
+      if (motion) return { status: "local_context", motion };
     }
     if (kind === "capture_window_snapshot" && result.status === "captured") {
       const snapshotId = typeof result.snapshotId === "string" && result.snapshotId.trim();

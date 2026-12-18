@@ -776,6 +776,48 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void callMotion(PluginCall call) {
+        controlTimer.post(() -> {
+            if (!(getActivity() instanceof MainActivity activity) || activity.isDestroyed()) {
+                call.reject("Open Overseer to manage motion.");
+                return;
+            }
+            if (Boolean.TRUE.equals(call.getBoolean("settings"))) {
+                activity.startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", activity.getPackageName(), null)));
+            }
+            Boolean enabled = call.getBoolean("enabled");
+            if (enabled != null) activity.phoneActions.enableCallMotion(enabled);
+            if (Boolean.TRUE.equals(call.getBoolean("offer"))) activity.phoneActions.offerCallMotion(call::resolve);
+            else call.resolve(activity.phoneActions.motionPreferences());
+        });
+    }
+
+    private boolean hasActiveOpenAiCall(ControlResume target) {
+        if (target == null || !target.ready || !"openai".equals(target.provider)
+                || target.sessionId == null || target.epoch <= 0) return false;
+        if (target.voiceCallId != null) return true;
+        WearCallBinding wrist = WearPhoneService.binding(getContext());
+        return wrist != null && target.sessionId.equals(wrist.session());
+    }
+
+    private void sendCallMotion(WebSocket socket, ControlResume target, JSONObject motion) {
+        if (socket == null || !hasActiveOpenAiCall(target)) return;
+        socket.send(new JSObject().put("type", "call.motion")
+            .put("sessionId", target.sessionId)
+            .put("connectionEpoch", target.epoch)
+            .put("motion", motion != null ? motion : JSONObject.NULL).toString());
+    }
+
+    static void motionChanged(JSONObject motion) {
+        SecureCredentialPlugin plugin = current;
+        if (plugin == null) return;
+        synchronized (plugin) {
+            plugin.sendCallMotion(plugin.controlSocket, plugin.resume, motion);
+        }
+    }
+
+    @PluginMethod
     public void revoke(PluginCall call) {
         io.execute(() -> {
             try {
@@ -1668,6 +1710,7 @@ public class SecureCredentialPlugin extends Plugin {
                                     if (target.ready) {
                                         cancelHandshakeDeadline();
                                         WearPhoneService.selected(getContext(), target.sessionId);
+                                        sendCallMotion(socket, target, CallMotion.currentSnapshot(getContext()));
                                     }
                                 }
                             } else if ("error".equals(type) && !target.ready) {

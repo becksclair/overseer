@@ -162,6 +162,7 @@ type EnrollmentStatus = {
   origin?: string;
 };
 type CallLocationPreferences = { enabled: boolean; permission: "precise" | "approximate" | "off" };
+type CallMotionPreferences = { enabled: boolean; permission: "allowed" | "off" };
 type NativeBridge = {
   musicPlaybackAccess(options: { settings?: boolean }): Promise<{ enabled: boolean }>;
   defaultAssistantAccess(options: {
@@ -173,6 +174,11 @@ type NativeBridge = {
     offer?: boolean;
     settings?: boolean;
   }): Promise<CallLocationPreferences>;
+  callMotion(options: {
+    enabled?: boolean;
+    offer?: boolean;
+    settings?: boolean;
+  }): Promise<CallMotionPreferences>;
   checkPermissions(): Promise<{ microphone: string }>;
   requestPermissions(options: { permissions: ["microphone"] }): Promise<{ microphone: string }>;
   scanEnrollment(): Promise<EnrollmentStatus>;
@@ -3613,6 +3619,20 @@ locationPermission.addEventListener("click", () => {
   void Native.callLocation({ settings: true }).catch(showError);
 });
 
+const callMotionEnabled = $<HTMLInputElement>("#call-motion-enabled");
+const motionPermission = $<HTMLButtonElement>("#motion-permission");
+function renderCallMotion(value: CallMotionPreferences) {
+  callMotionEnabled.checked = value.enabled;
+  motionPermission.textContent = `Android activity permission · ${value.permission}`;
+}
+callMotionEnabled.addEventListener("change", () => {
+  const enabled = callMotionEnabled.checked;
+  void Native.callMotion?.({ enabled, offer: enabled }).then(renderCallMotion).catch(showError);
+});
+motionPermission.addEventListener("click", () => {
+  void Native.callMotion?.({ settings: true }).catch(showError);
+});
+
 const musicPlaybackAccess = $<HTMLButtonElement>("#music-playback-access");
 async function refreshMusicPlaybackAccess() {
   const { enabled } = await Native.musicPlaybackAccess({});
@@ -3800,10 +3820,13 @@ async function displayApp(status: EnrollmentStatus) {
     onEnrolledReady: () => {
       renderConnectionBadge();
     },
-    offerLocation: () =>
-      Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError),
+    offerLocation: async () => {
+      await Native.callLocation({ offer: true }).then(renderCallLocation).catch(showError);
+      await Native.callMotion?.({ offer: true }).then(renderCallMotion).catch(showError);
+    },
     readLocation: () => {
       void Native.callLocation({}).then(renderCallLocation).catch(showError);
+      void Native.callMotion?.({}).then(renderCallMotion).catch(showError);
     },
     loadBackgroundReads: async (includeCatalog) => {
       await Promise.all(startupBackgroundReads(includeCatalog));
@@ -4202,6 +4225,7 @@ void Native.addListener("foregroundReady", (event) => {
   reminderStrip.refresh();
   if (enrolled) document.dispatchEvent(new CustomEvent("overseer-plugins-changed"));
   if (enrolled || !isIPad) void Native.callLocation({}).then(renderCallLocation).catch(showError);
+  if (!isIPad) void Native.callMotion?.({}).then(renderCallMotion).catch(showError);
   if (enrolled && !isIPad) {
     void refreshMusicPlaybackAccess().catch(showError);
     void refreshDefaultAssistantAccess().catch(showError);

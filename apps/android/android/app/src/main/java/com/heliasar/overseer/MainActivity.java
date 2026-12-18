@@ -46,9 +46,19 @@ public class MainActivity extends BridgeActivity {
     final PhoneActions phoneActions = new PhoneActions(this);
     private final ActivityResultLauncher<String[]> locationGrant = registerForActivityResult(
         new ActivityResultContracts.RequestMultiplePermissions(), result -> phoneActions.permissionResult());
+    private final ActivityResultLauncher<String> activityRecognitionGrant = registerForActivityResult(
+        new ActivityResultContracts.RequestPermission(), result -> phoneActions.motionPermissionResult());
 
     void requestPhoneLocation() {
         locationGrant.launch(new String[] {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION});
+    }
+
+    void requestActivityRecognition() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            activityRecognitionGrant.launch(Manifest.permission.ACTIVITY_RECOGNITION);
+        } else {
+            phoneActions.motionPermissionResult();
+        }
     }
 
     void openUpdateInstaller(Intent intent) { updateInstaller.launch(intent); }
@@ -310,6 +320,7 @@ public class MainActivity extends BridgeActivity {
         if (SecureCredentialPlugin.hasStoredEnrollment(this)) HandoffWorker.sync(this);
         SecureCredentialPlugin.foregroundChanged(true, outcome.autoStart(), outcome.autoStart() ? outcome.id() : 0L);
         phoneActions.resumeLocationIfReady();
+        phoneActions.resumeMotionIfReady();
         if (!BuildConfig.DEBUG) {
             if (outcome.invoked()) ReleaseUpdates.resumeDeferred(this);
             else ReleaseUpdates.resume(this);

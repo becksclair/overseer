@@ -23,6 +23,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -39,6 +40,7 @@ final class PhoneActions {
     private final ExecutorService intentDiscovery = Executors.newSingleThreadExecutor();
     private final CallLocality locality;
     private final ArrayList<Consumer<JSObject>> startupOffers = new ArrayList<>();
+    private final ArrayList<Consumer<JSObject>> motionOffers = new ArrayList<>();
     private LocationRequest location;
     // A timed-out dialog may still deliver a permission result; don't assign it to a new request.
     boolean permissionDialog;
@@ -70,6 +72,20 @@ final class PhoneActions {
         resumeLocationIfReady();
     }
 
+    JSObject motionPreferences() {
+        return CallMotion.preferences(activity);
+    }
+
+    JSObject enableCallMotion(boolean enabled) {
+        CallMotion.setEnabled(activity, enabled);
+        return motionPreferences();
+    }
+
+    void offerCallMotion(Consumer<JSObject> done) {
+        motionOffers.add(done);
+        resumeMotionIfReady();
+    }
+
     void stopped() {
         // A late geocoder callback must never deliver a result for a departed activity.
         locality.clear();
@@ -78,14 +94,27 @@ final class PhoneActions {
     void run(String sessionId, String voiceCallId, PhoneAction action, BooleanSupplier current, Consumer<JSObject> reply) {
         if (!current.getAsBoolean()) return;
         if ("local_context".equals(action.kind())) {
-            if (!contextEnabled() || !hasLocationPermission() || !canOpenActivity()) {
+            JSONObject motion = CallMotion.currentSnapshot(activity);
+            if (contextEnabled() && hasLocationPermission() && canOpenActivity()) {
+                locality.get(result -> {
+                    if (!current.getAsBoolean()) return;
+                    JSONObject latestMotion = CallMotion.currentSnapshot(activity);
+                    if (contextEnabled() && hasLocationPermission() && canOpenActivity()
+                            && "local_context".equals(result.optString("status"))) {
+                        JSObject combined = copy(result);
+                        if (latestMotion != null) combined.put("motion", latestMotion);
+                        reply.accept(combined);
+                    } else if (latestMotion != null) {
+                        reply.accept(new JSObject().put("status", "local_context").put("motion", latestMotion));
+                    } else {
+                        reply.accept(unavailable("Foreground call location is unavailable."));
+                    }
+                });
+            } else if (motion != null) {
+                reply.accept(new JSObject().put("status", "local_context").put("motion", motion));
+            } else {
                 reply.accept(unavailable("Foreground call location is unavailable."));
-                return;
             }
-            locality.get(result -> {
-                if (current.getAsBoolean()) reply.accept(contextEnabled() && hasLocationPermission() && canOpenActivity()
-                    ? result : unavailable("Foreground call location is unavailable."));
-            });
             return;
         }
         String key = sessionId + ":" + action.id();
@@ -158,6 +187,15 @@ final class PhoneActions {
 
     static JSObject unavailable(String reason) {
         return new JSObject().put("status", "unavailable").put("message", reason);
+    }
+
+    private static JSObject copy(JSObject source) {
+        JSObject copy = new JSObject();
+        for (var keys = source.keys(); keys.hasNext();) {
+            String key = keys.next();
+            copy.put(key, source.opt(key));
+        }
+        return copy;
     }
 
     private boolean canOpenActivity() {
@@ -283,6 +321,29 @@ final class PhoneActions {
         permissionDialog = false;
         permissionReturned = true;
         resumeLocationIfReady();
+        resumeMotionIfReady();
+    }
+
+    void motionPermissionResult() {
+        permissionDialog = false;
+        resumeMotionIfReady();
+        resumeLocationIfReady();
+    }
+
+    void resumeMotionIfReady() {
+        if (!resumed || permissionDialog) return;
+        CallMotion.syncRegistration(activity);
+        if (motionOffers.isEmpty()) return;
+        if (CallMotion.isEnabled(activity) && !CallMotion.hasPermission(activity)
+                && !CallMotion.wasOffered(activity) && canOpenActivity()) {
+            CallMotion.markOffered(activity);
+            permissionDialog = true;
+            activity.requestActivityRecognition();
+            return;
+        }
+        var waiting = new ArrayList<>(motionOffers);
+        motionOffers.clear();
+        for (var done : waiting) done.accept(motionPreferences());
     }
 
     void resumeLocationIfReady() {
@@ -316,6 +377,8 @@ final class PhoneActions {
         locality.destroy();
         for (var done : startupOffers) done.accept(locationPreferences());
         startupOffers.clear();
+        for (var done : motionOffers) done.accept(motionPreferences());
+        motionOffers.clear();
     }
 
     private final class LocationRequest {

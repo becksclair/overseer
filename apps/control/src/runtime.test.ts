@@ -767,7 +767,11 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
     method: "POST" | "DELETE",
     connectionEpoch: number,
     voiceCallId?: string,
-    options: { reason?: "media-recovery"; device?: string } = {},
+    options: {
+      reason?: "media-recovery";
+      device?: string;
+      sessionChannel?: "phone_call" | "standard";
+    } = {},
   ) =>
     fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
       method,
@@ -777,6 +781,7 @@ function androidCallTransport(runtime: Awaited<ReturnType<typeof createOperatorR
         connectionEpoch,
         voiceCallId,
         reason: options.reason,
+        ...(options.sessionChannel ? { sessionChannel: options.sessionChannel } : {}),
         sdp: "v=0\r\n",
       }),
     });
@@ -807,9 +812,19 @@ async function localCallFixture(
     "fetchLocalWeather" | "backgroundInstance" | "backgroundChecksEnabled"
   >,
   driver: "t3" | "brain" = "t3",
-  surface: "phone" | "ipad" = "phone",
+  surface: "phone" | "ipad" | "watch" = "phone",
+  behavior: { sessionChannel?: "phone_call" | "standard"; personaId?: string } = {},
 ) {
-  const ledger = new Ledger(":memory:");
+  const ledger = behavior.personaId
+    ? new Ledger(":memory:", {
+        ...DEFAULT_VOICE_SETTINGS,
+        persona_id: behavior.personaId,
+        realtime: {
+          ...DEFAULT_VOICE_SETTINGS.realtime,
+          voice: "voice_6b249545b0e881918315b31f2c7ba90b",
+        },
+      })
+    : new Ledger(":memory:");
   ledger.operatorDriver = driver;
   const deviceId = crypto.randomUUID();
   const issued = ledger.createAndroidEnrollmentTicket({
@@ -848,35 +863,64 @@ async function localCallFixture(
         voiceCallId,
         ...(surface === "ipad"
           ? { callDevice: { kind: "ipad", name: "Tablet", timeZone: "Europe/Madrid" } }
-          : { phoneActions: 1 }),
+          : surface === "watch"
+            ? { callDevice: { kind: "watch", name: "Watch" } }
+            : { phoneActions: 1 }),
         callLocality: 1,
       }),
     );
     const { connectionEpoch } = await inbox.type("session");
     const action = await inbox.type("phone.action");
     expect(action.action.kind).toBe("local_context");
+    const reply = async (result: Record<string, unknown>) => {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "phone.result",
+          requestId: action.requestId,
+          sessionId: "voice-1",
+          connectionEpoch,
+          result,
+        }),
+      );
+      // A reply on the same socket fences handling of the preceding result.
+      inbox.socket.send("not-json");
+      await inbox.type("error");
+    };
     return {
-      signal: (method: "POST" | "DELETE") => call(method, connectionEpoch, voiceCallId),
+      signal: (method: "POST" | "DELETE") =>
+        call(
+          method,
+          connectionEpoch,
+          voiceCallId,
+          method === "POST" && behavior.sessionChannel
+            ? { sessionChannel: behavior.sessionChannel }
+            : {},
+        ),
+      reply,
       async located() {
         const observedAt = new Date().toISOString();
+        await reply({
+          status: "local_context",
+          locality: "Test Borough",
+          observedAt,
+          weatherCenter: { latitude: 34.2, longitude: 123.4 },
+        });
+        return observedAt;
+      },
+      async motion(
+        value: unknown,
+        envelope: { sessionId?: string; connectionEpoch?: number } = {},
+      ) {
         inbox.socket.send(
           JSON.stringify({
-            type: "phone.result",
-            requestId: action.requestId,
-            sessionId: "voice-1",
-            connectionEpoch,
-            result: {
-              status: "local_context",
-              locality: "Test Borough",
-              observedAt,
-              weatherCenter: { latitude: 34.2, longitude: 123.4 },
-            },
+            type: "call.motion",
+            sessionId: envelope.sessionId ?? "voice-1",
+            connectionEpoch: envelope.connectionEpoch ?? connectionEpoch,
+            motion: value,
           }),
         );
-        // A reply on the same socket fences handling of the preceding result.
         inbox.socket.send("not-json");
         await inbox.type("error");
-        return observedAt;
       },
     };
   };
@@ -1867,6 +1911,266 @@ describe("local context at call startup", () => {
       expect(lines[0]).toStartWith("Unread WhatsApp messages (checked ");
       expect(lines[1]).toBe("Mom (1 unread, 14:55): call me later (WhatsApp)");
       expect(lines.slice(2)).toEqual(expectedItems);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("startup motion reaches initial instructions for a watch call", async () => {
+    const fixture = await localCallFixture(
+      { fetchLocalWeather: async () => undefined },
+      "t3",
+      "watch",
+    );
+    try {
+      const call = await fixture.begin();
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 10 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "walking", since, observedAt },
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const instructions = fixture.gateway.created[0]!.persona.effectiveLiveInstructions;
+      expect(instructions).toContain("Wear OS watch");
+      expect(instructions).toContain(
+        `Phone motion state on this call: walking (about 10 minutes, since ${since}, observed ${observedAt}). Use silently to match pacing and hands-free context when moving; do not mention it unless relevant.`,
+      );
+      await Bun.sleep(20);
+      expect(fixture.gateway.backgrounds).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("late motion-only local context enriches a ready call without a weather lookup", async () => {
+    let fetches = 0;
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => {
+        fetches++;
+        return observation("Unexpected weather");
+      },
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "Phone motion state on this call",
+      );
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 15 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "cycling", since, observedAt },
+      });
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toBe(
+        `Phone motion state on this call: cycling (about 15 minutes, since ${since}, observed ${observedAt}). Use silently to match pacing and hands-free context when moving; do not mention it unless relevant.`,
+      );
+      expect(fetches).toBe(0);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("late combined locality and motion share the background lane in order", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 3 * 60 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        locality: "Test Borough",
+        observedAt,
+        motion: { activity: "in_vehicle", since, observedAt },
+      });
+      await until(() => fixture.gateway.backgrounds.length === 2);
+      expect(fixture.gateway.backgrounds[0]!.brief).toContain("Test Borough");
+      expect(fixture.gateway.backgrounds[1]!.brief).toBe(
+        `Phone motion state on this call: in a vehicle (about 3 hours, since ${since}, observed ${observedAt}). Use silently to match pacing and hands-free context when moving; do not mention it unless relevant.`,
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("mid-call motion updates push a silent brief and deduplicate identical activity windows", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      await call.located();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await Bun.sleep(20);
+      expect(fixture.gateway.backgrounds).toEqual([]);
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 5 * 60_000).toISOString();
+      const walking = { activity: "walking", since, observedAt };
+      await call.motion(walking);
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toBe(
+        `Phone motion state on this call: walking (about 5 minutes, since ${since}, observed ${observedAt}). Use silently to match pacing and hands-free context when moving; do not mention it unless relevant.`,
+      );
+
+      const laterObservedAt = new Date(nowMs + 30_000).toISOString();
+      await call.motion({ ...walking, observedAt: laterObservedAt });
+      await Bun.sleep(20);
+      expect(fixture.gateway.backgrounds).toHaveLength(1);
+
+      const runningSince = new Date(nowMs - 2 * 60_000).toISOString();
+      await call.motion({ activity: "running", since: runningSince, observedAt });
+      await until(() => fixture.gateway.backgrounds.length === 2);
+      expect(fixture.gateway.backgrounds[1]!.brief).toBe(
+        `Phone motion state on this call: running (about 2 minutes, since ${runningSince}, observed ${observedAt}). Use silently to match pacing and hands-free context when moving; do not mention it unless relevant.`,
+      );
+
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "motion-context",
+        name: "delegate_to_operator",
+        instruction: "Check my route",
+      });
+      await until(() => fixture.operator.actions.length > 0);
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).toContain(
+        "Phone motion state on this call: running (about 2 minutes",
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("Spanish sessions format motion briefs in es-ES", async () => {
+    const fixture = await localCallFixture(
+      { fetchLocalWeather: async () => undefined },
+      "t3",
+      "phone",
+      { personaId: "marta" },
+    );
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 10 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "running", since, observedAt },
+      });
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toBe(
+        `Estado de movimiento del teléfono en esta llamada: corriendo (unos 10 minutos, desde ${since}, observado ${observedAt}). Úsalo en silencio para adaptar el ritmo y el contexto sin pantallas al moverse; no lo menciones salvo que venga al caso.`,
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("external_phone sessions ignore motion reports and local context motion", async () => {
+    const fixture = await localCallFixture(
+      { fetchLocalWeather: async () => undefined },
+      "t3",
+      "phone",
+      { sessionChannel: "phone_call" },
+    );
+    try {
+      const call = await fixture.begin();
+      expect((await call.signal("POST")).ok).toBeTrue();
+      expect(fixture.runtime.sessionTrustTier("voice-1")).toBe("external_phone");
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 10 * 60_000).toISOString();
+      const motion = { activity: "walking", since, observedAt };
+      await call.reply({ status: "local_context", motion });
+      await call.motion(motion);
+      await Bun.sleep(20);
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "Phone motion state on this call",
+      );
+      expect(fixture.gateway.backgrounds).toEqual([]);
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("motion changes arriving after local_context and before call setup override startup motion", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      const nowMs = Date.now();
+      const earlierObserved = new Date(nowMs - 5_000).toISOString();
+      const earlierSince = new Date(nowMs - 20 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "still", since: earlierSince, observedAt: earlierObserved },
+      });
+      const walkingObserved = new Date(nowMs).toISOString();
+      const walkingSince = new Date(nowMs - 2 * 60_000).toISOString();
+      await call.motion({
+        activity: "walking",
+        since: walkingSince,
+        observedAt: walkingObserved,
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await Bun.sleep(20);
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).toContain(
+        `Phone motion state on this call: walking (about 2 minutes, since ${walkingSince}, observed ${walkingObserved}).`,
+      );
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "stationary",
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("explicit null call.motion clears active motion state and updates background", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 10 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "walking", since, observedAt },
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await call.motion(null);
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toContain("no longer active");
+
+      // Clearing again is a no-op once already cleared.
+      await call.motion(null);
+      await Bun.sleep(20);
+      expect(fixture.gateway.backgrounds).toHaveLength(1);
+
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "motion-cleared",
+        name: "delegate_to_operator",
+        instruction: "Check status",
+      });
+      await until(() => fixture.operator.actions.length > 0);
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).not.toContain("Phone motion state on this call");
     } finally {
       await fixture.close();
     }
