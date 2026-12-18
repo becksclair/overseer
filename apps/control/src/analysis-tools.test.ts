@@ -54,7 +54,9 @@ const simpleTool = (name: string, description = "Fixture tool") => ({
 });
 
 test("the Analysis Brain prompt requires grounded, concise, deadpan diagnostic answers", () => {
-  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("clinical, deadpan diagnostic readout");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("deadpan first-person self-examination");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Diagnosis:");
+  expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("callCostFormatted");
   expect(ANALYSIS_BRAIN_SYSTEM_PROMPT).toContain("Westworld host diagnostic");
   for (const tool of [
     "inspect_flight_recorder",

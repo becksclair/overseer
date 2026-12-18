@@ -446,7 +446,8 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     const formatted = formatAnalysisReadoutCommentary(hugeJson);
     expect(formatted.length).toBeLessThan(1_250);
     expect(formatted).toContain("... (truncated for voice).");
-    expect(formatted).toContain("supersedes every earlier readout");
+    expect(formatted).toContain("Supersedes every earlier answer");
+    expect(formatted).toContain("verbatim");
     expect(formatted).not.toContain("Quote exact tool names");
     expect(formatted).toContain("<<<analysis");
     expect(formatted).toContain("analysis>>>");
