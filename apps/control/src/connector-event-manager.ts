@@ -318,6 +318,12 @@ export class ConnectorEventManager {
     });
   }
 
+  getSubscriptionSummary(id: string): ConnectorEventSubscriptionSummary | undefined {
+    const existing = this.#store.getSubscription(id);
+    if (!existing || existing.state === "revoking") return undefined;
+    return clampSummaryForSnapshot(this.#store.toSafeSummary(existing));
+  }
+
   getServerEventSummary(
     plugin: string,
     server: string,
