@@ -802,16 +802,16 @@ public class SecureCredentialPlugin extends Plugin {
     }
 
     private void sendCallMotion(WebSocket socket, ControlResume target, JSONObject motion) {
-        if (socket == null || motion == null || !hasActiveOpenAiCall(target)) return;
+        if (socket == null || !hasActiveOpenAiCall(target)) return;
         socket.send(new JSObject().put("type", "call.motion")
             .put("sessionId", target.sessionId)
             .put("connectionEpoch", target.epoch)
-            .put("motion", motion).toString());
+            .put("motion", motion != null ? motion : JSONObject.NULL).toString());
     }
 
     static void motionChanged(JSONObject motion) {
         SecureCredentialPlugin plugin = current;
-        if (plugin == null || motion == null) return;
+        if (plugin == null) return;
         synchronized (plugin) {
             plugin.sendCallMotion(plugin.controlSocket, plugin.resume, motion);
         }

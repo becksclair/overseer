@@ -93,7 +93,6 @@ public final class WearPhoneService extends WearableListenerService {
     }
 
     static void motionChanged(JSONObject motion) {
-        if (motion == null) return;
         Network.IO.execute(() -> {
             Bootstrap active = control;
             if (active == null || !active.ready || active.socket == null) return;
@@ -101,7 +100,7 @@ public final class WearPhoneService extends WearableListenerService {
                 JSONObject frame = new JSONObject().put("type", "call.motion")
                     .put("sessionId", active.session)
                     .put("connectionEpoch", active.epoch)
-                    .put("motion", motion);
+                    .put("motion", motion != null ? motion : JSONObject.NULL);
                 if (!active.socket.send(frame.toString()))
                     Log.w("OverseerWear", "Could not queue watch call motion");
             } catch (JSONException ignored) {

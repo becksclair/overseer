@@ -415,8 +415,8 @@ export type ControlServiceOptions = {
   phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
-  /** Receives validated mid-call motion state reports from the device. */
-  onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion) => void;
+  /** Receives validated mid-call motion state reports (or null to clear) from the device. */
+  onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion | null) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
   onePassword?: OnePasswordSecretPlane;
   /** Encrypted-at-rest Phone Line spoken owner passphrase store. */
@@ -3881,6 +3881,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
               value.connectionEpoch !== data.epoch
             )
               return;
+            if (value.motion === null) {
+              options.onCallMotion?.(data.sessionId, data.epoch, null);
+              return;
+            }
             const motion = parseCallMotion(value.motion);
             if (motion) options.onCallMotion?.(data.sessionId, data.epoch, motion);
             return;

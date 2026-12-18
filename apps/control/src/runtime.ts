@@ -272,6 +272,7 @@ type CallSurroundings = {
   weather?: WeatherBrief;
   measured?: CallWeatherSample;
   motion?: CallMotion;
+  motionClearedAtMs?: number;
 };
 
 const voiceTurnId = (providerSessionId: string, role: "user" | "assistant", startMs: number) =>
@@ -1268,6 +1269,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     };
     return request;
   }
+  type PendingMotionUpdate = {
+    motion: CallMotion | null;
+    observedAtMs: number;
+  };
   type AndroidCallIntent = {
     recovering?: boolean;
     callDevice?: CallDevice;
@@ -1275,6 +1280,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     connectionEpoch: number;
     ended: boolean;
     localityRequest?: ReturnType<typeof requestLocality>;
+    pendingMotion?: PendingMotionUpdate;
   };
   const androidCallIntents = new Map<string, AndroidCallIntent>();
   type OpenAiCreation = {
@@ -4201,6 +4207,39 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       appName: snap.window.ownerName,
     };
   };
+  const applyCallMotionUpdate = (
+    sessionId: string,
+    voice: OpenAiConnection,
+    motion: CallMotion | null,
+  ) => {
+    const surroundings = voice.surroundings;
+    if (!surroundings) return;
+    if (motion === null) {
+      surroundings.motionClearedAtMs = Date.now();
+      if (!surroundings.motion) return;
+      delete surroundings.motion;
+      options.openAiRealtime?.addBackground?.({
+        voiceSessionId: sessionId,
+        providerSessionId: voice.providerSessionId,
+        brief: controlPrompts(sessionLocale(sessionId)).motionClearedBrief,
+      });
+      return;
+    }
+    if (
+      surroundings.motion &&
+      ((surroundings.motion.activity === motion.activity &&
+        surroundings.motion.since === motion.since) ||
+        Date.parse(motion.observedAt) < Date.parse(surroundings.motion.observedAt))
+    )
+      return;
+    delete surroundings.motionClearedAtMs;
+    surroundings.motion = motion;
+    options.openAiRealtime?.addBackground?.({
+      voiceSessionId: sessionId,
+      providerSessionId: voice.providerSessionId,
+      brief: motionBrief(motion, sessionLocale(sessionId)),
+    });
+  };
   try {
     service = createControlService({
       ...options,
@@ -4227,24 +4266,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (sessionTrustTier(sessionId) !== "owner") return;
         const voice = openAiConnections.get(sessionId);
         if (
-          voice?.state !== "ready" ||
-          voice.connectionEpoch !== connectionEpoch ||
-          !voice.surroundings
-        )
+          voice?.state === "ready" &&
+          voice.connectionEpoch === connectionEpoch &&
+          voice.surroundings
+        ) {
+          applyCallMotionUpdate(sessionId, voice, motion);
           return;
-        if (
-          voice.surroundings.motion &&
-          ((voice.surroundings.motion.activity === motion.activity &&
-            voice.surroundings.motion.since === motion.since) ||
-            Date.parse(motion.observedAt) < Date.parse(voice.surroundings.motion.observedAt))
-        )
-          return;
-        voice.surroundings.motion = motion;
-        options.openAiRealtime?.addBackground?.({
-          voiceSessionId: sessionId,
-          providerSessionId: voice.providerSessionId,
-          brief: motionBrief(motion, sessionLocale(sessionId)),
-        });
+        }
+        const intent = androidCallIntents.get(sessionId);
+        if (intent && !intent.ended && intent.connectionEpoch === connectionEpoch) {
+          const observedAtMs = motion ? Date.parse(motion.observedAt) : Date.now();
+          if (!intent.pendingMotion || observedAtMs >= intent.pendingMotion.observedAtMs)
+            intent.pendingMotion = { motion, observedAtMs };
+        }
       },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
@@ -4598,6 +4632,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               const surroundings: CallSurroundings = existingConnection?.surroundings
                 ? { ...existingConnection.surroundings }
                 : {};
+              const startupPendingMotion =
+                isOwnerSession && intent?.connectionEpoch === connectionEpoch
+                  ? intent.pendingMotion
+                  : undefined;
               if (!existingConnection && isOwnerSession && lookup?.ready) {
                 const location = localContextLocation(lookup.ready);
                 if (location) {
@@ -4606,6 +4644,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     surroundings.weather = recentWeather(location);
                 }
                 if (lookup.ready.motion) surroundings.motion = lookup.ready.motion;
+              }
+              if (startupPendingMotion) {
+                const existingObservedMs = surroundings.motion
+                  ? Date.parse(surroundings.motion.observedAt)
+                  : -Infinity;
+                if (startupPendingMotion.observedAtMs >= existingObservedMs) {
+                  if (startupPendingMotion.motion) {
+                    surroundings.motion = startupPendingMotion.motion;
+                  } else {
+                    delete surroundings.motion;
+                    surroundings.motionClearedAtMs = startupPendingMotion.observedAtMs;
+                  }
+                }
               }
               // Freeze consent and the transcript boundary before the sideband can record speech.
               // Never start owner Hindsight live capture for an external_phone session.
@@ -4770,10 +4821,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               if (analysisSwap === "exit") {
                 drainHiddenLateOutcomesForActiveCall(sessionId, owner.connectionEpoch);
               }
-              if (sessionTrustTier(sessionId) === "owner" && lookup) {
-                void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
-                  (error: unknown) => options.onError?.(error),
-                );
+              if (sessionTrustTier(sessionId) === "owner") {
+                if (
+                  intent?.connectionEpoch === connectionEpoch &&
+                  intent.pendingMotion &&
+                  intent.pendingMotion !== startupPendingMotion
+                ) {
+                  applyCallMotionUpdate(sessionId, connection, intent.pendingMotion.motion);
+                }
+                if (lookup) {
+                  void enrichCall(sessionId, connection, surroundings, lookup.result).catch(
+                    (error: unknown) => options.onError?.(error),
+                  );
+                }
               }
               return { answerSdp: call.answerSdp };
             } catch (error) {
@@ -6259,7 +6319,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       surroundings.location = location;
       background(locationBrief(location, locale));
     }
-    if (context.motion && !surroundings.motion) {
+    if (
+      context.motion &&
+      !surroundings.motion &&
+      (surroundings.motionClearedAtMs === undefined ||
+        Date.parse(context.motion.observedAt) > surroundings.motionClearedAtMs)
+    ) {
       surroundings.motion = context.motion;
       background(motionBrief(context.motion, locale));
     }

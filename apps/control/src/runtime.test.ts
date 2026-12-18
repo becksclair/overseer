@@ -2103,6 +2103,78 @@ describe("local context at call startup", () => {
       await fixture.close();
     }
   });
+
+  test("motion changes arriving after local_context and before call setup override startup motion", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      const nowMs = Date.now();
+      const earlierObserved = new Date(nowMs - 5_000).toISOString();
+      const earlierSince = new Date(nowMs - 20 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "still", since: earlierSince, observedAt: earlierObserved },
+      });
+      const walkingObserved = new Date(nowMs).toISOString();
+      const walkingSince = new Date(nowMs - 2 * 60_000).toISOString();
+      await call.motion({
+        activity: "walking",
+        since: walkingSince,
+        observedAt: walkingObserved,
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await Bun.sleep(20);
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).toContain(
+        `Phone motion state on this call: walking (about 2 minutes, since ${walkingSince}, observed ${walkingObserved}).`,
+      );
+      expect(fixture.gateway.created[0]!.persona.effectiveLiveInstructions).not.toContain(
+        "stationary",
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("explicit null call.motion clears active motion state and updates background", async () => {
+    const fixture = await localCallFixture({
+      fetchLocalWeather: async () => undefined,
+    });
+    try {
+      const call = await fixture.begin();
+      const nowMs = Date.now();
+      const observedAt = new Date(nowMs).toISOString();
+      const since = new Date(nowMs - 10 * 60_000).toISOString();
+      await call.reply({
+        status: "local_context",
+        motion: { activity: "walking", since, observedAt },
+      });
+      expect((await call.signal("POST")).ok).toBeTrue();
+      await call.motion(null);
+      await until(() => fixture.gateway.backgrounds.length === 1);
+      expect(fixture.gateway.backgrounds[0]!.brief).toContain("no longer active");
+
+      // Clearing again is a no-op once already cleared.
+      await call.motion(null);
+      await Bun.sleep(20);
+      expect(fixture.gateway.backgrounds).toHaveLength(1);
+
+      await fixture.runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "motion-cleared",
+        name: "delegate_to_operator",
+        instruction: "Check status",
+      });
+      await until(() => fixture.operator.actions.length > 0);
+      const action = fixture.operator.actions[0];
+      if (action?.kind !== "prompt") throw new Error("Missing operator prompt");
+      expect(action.deviceContext).not.toContain("Phone motion state on this call");
+    } finally {
+      await fixture.close();
+    }
+  });
 });
 
 describe("operator runtime", () => {

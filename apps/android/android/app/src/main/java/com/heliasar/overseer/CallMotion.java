@@ -43,9 +43,14 @@ final class CallMotion {
 
     static void setEnabled(Context c, boolean enabled) {
         Context app = c.getApplicationContext();
+        boolean hadSnapshot = !enabled && prefs(app).contains(KEY_SNAPSHOT);
         prefs(app).edit().putBoolean(KEY_ENABLED, enabled).apply();
         if (!enabled) prefs(app).edit().remove(KEY_SNAPSHOT).apply();
         syncRegistration(app);
+        if (hadSnapshot) {
+            SecureCredentialPlugin.motionChanged(null);
+            WearPhoneService.motionChanged(null);
+        }
     }
 
     static boolean hasPermission(Context c) {
@@ -170,6 +175,9 @@ final class CallMotion {
                 || prior.sinceMs() != next.sinceMs())) {
             SecureCredentialPlugin.motionChanged(wire);
             WearPhoneService.motionChanged(wire);
+        } else if (wire == null && prior != null) {
+            SecureCredentialPlugin.motionChanged(null);
+            WearPhoneService.motionChanged(null);
         }
     }
 
