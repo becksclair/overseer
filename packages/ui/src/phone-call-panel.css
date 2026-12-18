@@ -1,0 +1,258 @@
+.phone-call-panel {
+  color-scheme: light dark;
+  display: grid;
+  gap: 0.65rem;
+  width: min(100%, 34rem);
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--t3-border);
+  border-radius: 1rem;
+  background: var(--t3-card);
+  color: var(--t3-foreground);
+  box-shadow: 0 8px 24px var(--t3-drawer-shadow);
+  font-size: 0.86rem;
+}
+
+.phone-call-panel[data-tone="live"],
+.phone-call-panel[data-tone="locked"] {
+  border-color: var(--t3-danger-border);
+}
+
+.phone-call-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.phone-call-panel__title-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.phone-call-panel__status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.22rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--t3-secondary);
+  color: var(--t3-foreground);
+}
+
+.phone-call-panel__status-badge[data-tone="live"] {
+  background: var(--t3-danger);
+  border: 1px solid var(--t3-danger-border);
+  color: var(--t3-danger-foreground);
+}
+
+.phone-call-panel__status-badge[data-tone="locked"] {
+  background: var(--t3-danger);
+  border: 1px solid var(--t3-danger-border);
+  color: var(--t3-danger-foreground);
+}
+
+.phone-call-panel__status-badge[data-tone="unlocked"] {
+  background: var(--t3-prominent-action);
+  color: var(--t3-prominent-action-foreground);
+}
+
+.phone-call-panel__vocalis {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.75rem;
+  color: var(--t3-foreground-muted);
+}
+
+.phone-call-panel__vocalis[data-healthy="true"] {
+  color: var(--t3-audio-accent);
+}
+
+.phone-call-panel__hangup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.phone-call-panel__meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  padding: 0.45rem 0.65rem;
+  border-radius: 0.7rem;
+  background: var(--t3-grouped-card);
+  border: 1px solid var(--t3-border-subtle);
+}
+
+.phone-call-panel__caller,
+.phone-call-panel__persona {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.phone-call-panel__caller-id {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.phone-call-panel__pill {
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  background: var(--t3-card-alt);
+  border: 1px solid var(--t3-border);
+  color: var(--t3-foreground-secondary);
+}
+
+.phone-call-panel__persona-label {
+  font-size: 0.75rem;
+  color: var(--t3-foreground-muted);
+}
+
+.phone-call-panel__transcript {
+  display: grid;
+  gap: 0.4rem;
+  max-height: 11rem;
+  overflow-y: auto;
+  padding: 0.55rem 0.65rem;
+  border-radius: 0.75rem;
+  background: var(--t3-thread-canvas);
+  border: 1px solid var(--t3-border-subtle);
+}
+
+.phone-call-panel__empty {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--t3-placeholder);
+}
+
+.phone-call-panel__turn {
+  display: grid;
+  gap: 0.12rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.55rem;
+  background: var(--t3-card-alt);
+}
+
+.phone-call-panel__turn[data-role="whisper"] {
+  background: var(--t3-user-bubble);
+  color: var(--t3-user-bubble-foreground);
+  border-left: 2px solid var(--t3-primary);
+}
+
+.phone-call-panel__turn-role {
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--t3-foreground-muted);
+}
+
+.phone-call-panel__turn[data-role="whisper"] .phone-call-panel__turn-role {
+  color: var(--t3-user-bubble-skill-foreground);
+}
+
+.phone-call-panel__turn-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.phone-call-panel__whisper-form {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.phone-call-panel__whisper-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.48rem 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--t3-input-border);
+  background: var(--t3-input);
+  color: var(--t3-foreground);
+  font: inherit;
+}
+
+.phone-call-panel__whisper-input::placeholder {
+  color: var(--t3-placeholder);
+}
+
+.phone-call-panel__whisper-input:focus-visible,
+.phone-call-panel__hangup:focus-visible,
+.phone-call-panel__whisper-send:focus-visible {
+  outline: 2px solid var(--t3-focus);
+  outline-offset: 2px;
+}
+
+.phone-call-panel__whisper-send {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.phone-call-panel__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.74rem;
+}
+
+.phone-call-panel__hint {
+  color: var(--t3-foreground-muted);
+}
+
+.phone-call-panel__feedback {
+  font-weight: 500;
+  color: var(--t3-primary-text);
+}
+
+.phone-call-panel__feedback[data-error="true"] {
+  color: var(--t3-danger-foreground);
+}
+
+.phone-call-panel__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-contrast: more) {
+  .phone-call-panel,
+  .phone-call-panel__meta,
+  .phone-call-panel__transcript,
+  .phone-call-panel__whisper-input {
+    border-width: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  .phone-call-panel,
+  .phone-call-panel__meta,
+  .phone-call-panel__transcript,
+  .phone-call-panel__status-badge,
+  .phone-call-panel__whisper-input {
+    border: 1px solid CanvasText;
+  }
+}

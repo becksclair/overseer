@@ -25,6 +25,10 @@ import {
   type BtwContextSnapshot,
 } from "./btw-mode.ts";
 import type { AnalysisSessionStateSnapshot } from "./analysis-tools.ts";
+import {
+  createRuntimePhoneLineLiveEndpoint,
+  type ActivePhoneCallRuntimeRecord,
+} from "./phone-line-live-routes.ts";
 import { desktopTelemetry } from "./desktop-telemetry.ts";
 import { note } from "./diagnostic-note.ts";
 import { withToolDiagnostics } from "./diagnostic-tools.ts";
@@ -398,6 +402,8 @@ export type OperatorRuntimeOptions = Omit<
       callDevice?: CallDevice;
       /** Present for SkyPhone sessions; ordinary desktop/Android calls omit it. */
       sessionChannel?: SessionChannel;
+      /** Per-call recording opt-out; always `false` for SkyPhone sessions. */
+      recordCalls?: boolean;
       signal?: AbortSignal;
       sdp: string;
       dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
@@ -433,6 +439,12 @@ export type OperatorRuntimeOptions = Omit<
       providerSessionId: string;
       brief: string;
     }): void;
+    /** Silent owner whisper-steer injected into an active SkyPhone call. */
+    deliverPhoneWhisper?(input: {
+      voiceSessionId: string;
+      providerSessionId?: string;
+      instruction: string;
+    }): boolean;
     /** The latest silent update about one watched thing; a newer one replaces it. */
     noteWatch?(input: {
       voiceSessionId: string;
@@ -1277,6 +1289,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   const openAiConnections = new Map<string, OpenAiConnection>();
   /** Sessions explicitly marked as SkyPhone phone-call sessions (by call request or options). */
   const phoneCallSessions = new Set<string>();
+  const activePhoneCalls = new Map<string, ActivePhoneCallRuntimeRecord>();
   const isPhoneCallSessionId = (sessionId: string): boolean => {
     const connection = openAiConnections.get(sessionId);
     return (
@@ -1290,6 +1303,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       // Ending the phone call immediately retires phone-call mode for this session. The existing
       // per-connection binding still answers a repeated end_phone_call idempotently.
       phoneCallSessions.delete(event.sessionId);
+      activePhoneCalls.delete(event.sessionId);
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
     }
@@ -1995,6 +2009,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       await options.nodeRepl?.closeSession(sessionId).catch(() => undefined);
       options.deferredTools?.clearSession(sessionId);
       phoneCallSessions.delete(sessionId);
+      activePhoneCalls.delete(sessionId);
       phoneTrustSessions.delete(sessionId);
       phoneTurnQueues.delete(sessionId);
     }
@@ -2276,6 +2291,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   ) => {
     // A call that is only replacing its media keeps its camera.
     if (!recovering) {
+      activePhoneCalls.delete(sessionId);
       options.camera?.closeSession(sessionId);
       options.cameraAffect?.closeSession(sessionId);
       options.analysisMode?.affectTrace?.clearSession(sessionId);
@@ -4245,6 +4261,82 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             },
           }
         : {}),
+      phoneLineLive: createRuntimePhoneLineLiveEndpoint({
+        getActiveRecord: () => {
+          for (const [sessionId, record] of activePhoneCalls.entries()) {
+            const conn = openAiConnections.get(sessionId);
+            if (!conn || conn.state === "closed") {
+              activePhoneCalls.delete(sessionId);
+              continue;
+            }
+            if (conn.state === "ready" && conn.sessionChannel === "phone_call") return record;
+          }
+          return undefined;
+        },
+        getAuthState: (sessionId) => sessionAuthState(sessionId),
+        getPersona: (sessionId) => {
+          try {
+            const snap = ledger.personaSnapshot(sessionId);
+            return { id: snap.id, displayName: snap.displayName };
+          } catch {
+            return undefined;
+          }
+        },
+        getPhoneLineSettings: () => ledger.phoneLineSettings(),
+        readSessionEvents: (sessionId) => {
+          try {
+            return ledger.replay(sessionId, 0).events;
+          } catch {
+            return [];
+          }
+        },
+        deliverWhisper: (sessionId, instruction) => {
+          const conn = openAiConnections.get(sessionId);
+          if (!conn || conn.state !== "ready" || conn.sessionChannel !== "phone_call") return false;
+          if (options.openAiRealtime?.deliverPhoneWhisper) {
+            return options.openAiRealtime.deliverPhoneWhisper({
+              voiceSessionId: sessionId,
+              providerSessionId: conn.providerSessionId,
+              instruction,
+            });
+          }
+          return false;
+        },
+        hangupCall: async (sessionId, reason) => {
+          const conn = openAiConnections.get(sessionId);
+          if (!conn || conn.state !== "ready") {
+            activePhoneCalls.delete(sessionId);
+            return { ok: false, ended: false, reason: "No active phone call to hang up." };
+          }
+          let toolOutcome: unknown;
+          try {
+            if (options.phoneCallControl) {
+              toolOutcome = await invokePhoneCallToolFor(
+                sessionId,
+                conn,
+                endPhoneCallToolName,
+                { reason },
+                `owner-hangup:${crypto.randomUUID()}`,
+              );
+            }
+          } finally {
+            closeOpenAiConnection(sessionId, conn, false);
+            activePhoneCalls.delete(sessionId);
+            phoneCallSessions.delete(sessionId);
+          }
+          const deniedReason =
+            typeof toolOutcome === "object" &&
+            toolOutcome !== null &&
+            (toolOutcome as { kind?: unknown }).kind === "denied" &&
+            typeof (toolOutcome as { reason?: unknown }).reason === "string"
+              ? (toolOutcome as { reason: string }).reason
+              : undefined;
+          if (options.phoneCallControl && deniedReason) {
+            return { ok: false, ended: false, reason: deniedReason };
+          }
+          return { ok: true, ended: true };
+        },
+      }),
       executeDeletion,
       retryDeletion,
       launchProblemReport: options.operators.launchProblemReport?.bind(options.operators),
@@ -4291,6 +4383,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             sessionChannel,
             callerNumber,
             callDirection,
+            recordCalls,
             toolContext,
           }) => {
             const configuredPhoneCall = options.isPhoneCallSession?.(sessionId) === true;
@@ -4421,6 +4514,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
+                recordCalls: resolvedSessionChannel === "phone_call" ? false : recordCalls,
                 sdp,
                 ...(isOwnerSession && callDevice && { callDevice }),
                 ...(intent || openAiConnections.get(sessionId)?.voiceCallId
@@ -4479,9 +4573,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               }
               if (intent) intent.recovering = false;
               openAiConnections.set(sessionId, connection);
-              if (resolvedSessionChannel === "phone_call") phoneCallSessions.add(sessionId);
-              else {
+              if (resolvedSessionChannel === "phone_call") {
+                phoneCallSessions.add(sessionId);
+                const existingRecord = activePhoneCalls.get(sessionId);
+                activePhoneCalls.set(sessionId, {
+                  sessionId,
+                  phase: "active",
+                  callerNumber: callerNumber ?? existingRecord?.callerNumber ?? null,
+                  callDirection: callDirection ?? existingRecord?.callDirection ?? "inbound",
+                  startedAt: existingRecord?.startedAt ?? new Date().toISOString(),
+                  whispers: existingRecord?.whispers ?? [],
+                });
+              } else {
                 phoneCallSessions.delete(sessionId);
+                activePhoneCalls.delete(sessionId);
                 clearAutoPhoneTrustGate(sessionId);
               }
               if (sessionTrustTier(sessionId) === "owner") {
@@ -4607,6 +4712,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
         else if (session.sessionChannel === "standard") {
           phoneCallSessions.delete(session.sessionId);
+          activePhoneCalls.delete(session.sessionId);
           clearAutoPhoneTrustGate(session.sessionId);
           const connection = openAiConnections.get(session.sessionId);
           if (connection?.state === "ready" && connection.sessionChannel === "phone_call")
@@ -7262,6 +7368,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       geminiConnections.clear();
       phoneTrustSessions.clear();
       phoneTurnQueues.clear();
+      activePhoneCalls.clear();
       await service.close();
       if (ownsLedger) ledger.close();
     },

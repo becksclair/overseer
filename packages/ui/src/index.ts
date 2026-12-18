@@ -98,3 +98,12 @@ export {
   type PlanChecklistPanelProps,
 } from "./plan-checklist-panel.tsx";
 export { UsagePanel, type UsagePanelApi, type UsagePanelProps } from "./usage-panel.tsx";
+export {
+  describePhoneCallStatus,
+  describeVocalisHealth,
+  mountPhoneCallPanel,
+  PhoneCallPanel,
+  type PhoneCallPanelApi,
+  type PhoneCallPanelController,
+  type PhoneCallPanelProps,
+} from "./phone-call-panel.tsx";

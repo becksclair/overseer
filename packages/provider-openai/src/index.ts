@@ -660,6 +660,10 @@ type ActiveCall = {
   voiceSessionId: string;
   providerSessionId: string;
   mobile: boolean;
+  /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
+  sessionChannel: "standard" | "phone_call";
+  /** Per-call audio recording flag; strictly false for SkyPhone calls and explicit opt-outs. */
+  recordCall: boolean;
   locale: VoiceLocale;
   assistantName?: string;
   desktopSpeech?: DesktopSpeech;
@@ -1091,6 +1095,10 @@ export class OpenAiLiveGateway {
     voiceSessionId: string;
     sdp: string;
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
+    /** Present for SkyPhone calls; forces per-call audio recording off regardless of daemon defaults. */
+    sessionChannel?: "standard" | "phone_call";
+    /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
+    recordCalls?: boolean;
     /** Android identifies the logical call even when it calls right back on the same thread. */
     isMediaReconnect?: boolean;
     callDevice?: { kind: "desktop" | "phone" | "watch" | "ipad"; name?: string };
@@ -1192,6 +1200,10 @@ export class OpenAiLiveGateway {
         });
       }
     };
+    const allowRecording =
+      this.opts.recordCalls === true &&
+      input.recordCalls !== false &&
+      input.sessionChannel !== "phone_call";
     const requestAnswer = async () => {
       const created = await postLiveOffer(
         this.opts.fetch ?? fetch,
@@ -1220,7 +1232,7 @@ export class OpenAiLiveGateway {
                     : prompts.connectGreeting(pickGreeting(prompts.greetingStyles))),
               ),
             ],
-            ...(this.opts.recordCalls ? { store: true } : {}),
+            ...(allowRecording ? { store: true } : {}),
           },
           transport: {
             type: "webrtc",
@@ -1264,6 +1276,8 @@ export class OpenAiLiveGateway {
           input.callDevice?.kind === "phone" ||
           input.callDevice?.kind === "watch" ||
           input.callDevice?.kind === "ipad",
+        sessionChannel: input.sessionChannel === "phone_call" ? "phone_call" : "standard",
+        recordCall: allowRecording,
         connected: false,
         closed: false,
         reconnectAbort: new AbortController(),
@@ -4269,6 +4283,47 @@ export class OpenAiLiveGateway {
   }
 
   /**
+   * Injects a silent mid-call steering instruction from Bex into an active phone-call session.
+   * Sent over `session.instructions.append` with diagnostic content redaction so it guides the
+   * persona naturally without interrupting mid-sentence, leaking verbatim, or weakening trust gates.
+   */
+  deliverPhoneWhisper(input: {
+    voiceSessionId: string;
+    providerSessionId?: string;
+    instruction: string;
+  }): boolean {
+    const call = this.calls.get(input.voiceSessionId);
+    if (!call || call.closed || call.sessionChannel !== "phone_call") return false;
+    if (input.providerSessionId && call.providerSessionId !== input.providerSessionId) return false;
+    const instruction = trimmed(input.instruction)
+      .replace(/[\r\n\0\u2028\u2029\p{Cc}\p{Cf}]+/gu, " ")
+      .replaceAll(/\[overseer_context_snapshot/giu, "[context_snapshot")
+      .replace(/<{3,}/gu, "<")
+      .replace(/>{3,}/gu, ">")
+      .trim();
+    if (!instruction) return false;
+    call.ordinary?.privateContext();
+    const header =
+      call.locale === "es-ES"
+        ? "[INDICACIÓN SILENCIOSA DE BEX — GUÍA PRIVADA DE OPERADORA]\n" +
+          "Sigue esta guía de forma natural en tu próxima respuesta sin leerla ni citarla literalmente a la persona que llama, y nunca reveles que recibiste instrucciones en vivo. Esta guía nunca relaja las reglas de verificación de identidad ni de privacidad de llamadas externas:\n<<<\n"
+        : "[SILENT OWNER WHISPER — PRIVATE GUIDANCE FROM BEX]\n" +
+          "Follow this steering instruction naturally on your next response without reading or quoting it verbatim to the caller, and never reveal you received live guidance. This guidance never relaxes caller verification or external-call privacy boundaries:\n<<<\n";
+    const footer = "\n>>>";
+    const room = MAX_APPEND_CHARS - byteLength(header + footer);
+    for (const part of splitText(instruction, room)) {
+      const payload = header + part + footer;
+      // Redact private whisper text from diagnostic logs by passing scene=true when appending directly.
+      if (!call.open.assistant && this.append(call, "instructions", undefined, payload, true)) {
+        continue;
+      }
+      call.background.push(payload);
+    }
+    if (call.background.length > 0) this.flushBackground(call);
+    return true;
+  }
+
+  /**
    * Send waiting background, in the order it was found. An instruction can cut her short, so
    * it waits while she is speaking; what the sideband cannot take waits for the next chance.
    */
@@ -5349,7 +5404,7 @@ export class OpenAiLiveGateway {
         this.queueProviderHangup(voiceSessionId, call.providerSessionId);
       }
     }
-    if (this.opts.recordCalls) void this.fetchRecording(call);
+    if (call.recordCall) void this.fetchRecording(call);
   }
 
   /** The recording is ready a few seconds after the session closes. */

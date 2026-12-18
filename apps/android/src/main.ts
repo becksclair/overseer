@@ -137,6 +137,7 @@ import {
   mountActionApprovalCard,
   mountBtwDrawer,
   mountDraftCard,
+  mountPhoneCallPanel,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountPausedReminders,
@@ -147,6 +148,7 @@ import {
   type VoiceOrbActivity,
 } from "@overseer/ui";
 import { createAndroidVoiceOrb } from "./voice-orb.ts";
+import { createAndroidPhoneCallLiveClient } from "./phone-call-live-client.ts";
 import { createAnalysisModeController } from "@overseer/ui/analysis-mode-ui";
 import { createAnalysisModeControl } from "./analysis-mode-control.ts";
 import { enhanceNativeSelects } from "@overseer/ui/select-enhancer";
@@ -383,6 +385,22 @@ const btwDrawer = mountBtwDrawer($("#btw-drawer-root"), {
   ask: (text) => btwClient.ask(text),
   cancel: () => btwClient.cancel(),
 });
+const phoneCallLiveClient = createAndroidPhoneCallLiveClient({
+  send: async (message) => {
+    const { sent } = await Native.sendControl({ message: JSON.stringify(message) });
+    return { sent };
+  },
+});
+const phoneCallPanel = mountPhoneCallPanel($("#phone-call-panel-root"), phoneCallLiveClient);
+let phoneCallLivePollBusy = false;
+window.setInterval(() => {
+  if (phoneCallLivePollBusy || !enrolled || suspended || document.hidden || !thread.identity)
+    return;
+  phoneCallLivePollBusy = true;
+  void phoneCallPanel.refresh().finally(() => {
+    phoneCallLivePollBusy = false;
+  });
+}, 2_000);
 let androidDeviceId: string | undefined;
 let stagedGeminiSnapshot:
   | {
@@ -1882,6 +1900,7 @@ async function onControlMessage(raw: string) {
     screenShare.receive(message);
     return;
   }
+  if (phoneCallLiveClient.handleMessage(message)) return;
   if (btwClient.handleMessage(message)) return;
   if (analysisModeControl.handleResult(message)) return;
   if (typeof message.type === "string" && message.type === "gemini.tool.result") {
@@ -1901,6 +1920,7 @@ async function onControlMessage(raw: string) {
     clearVoiceNative();
     clearWorkStatus();
     void readWorkStatus().catch(showError);
+    void phoneCallPanel.refresh();
     void flushGeminiControl();
     if (next.provider === "gemini" && voiceCall.phase === "connecting") {
       pendingGeminiSessionIdentity = next;
@@ -3952,6 +3972,8 @@ void Native.addListener("controlStatus", (event) => {
   rejectPendingLateOutcomeRequests("Control disconnected before result recovery completed");
   analysisModeControl.rejectPending("Control disconnected before analysis mode updated");
   btwClient.rejectPending("Control disconnected before side question answered");
+  phoneCallLiveClient.rejectPending("Control disconnected before phone-line request completed");
+  phoneCallPanel.setSnapshot(null);
   btwDrawer.dismiss();
   thread.disconnect(message);
   if (event.terminal) {

@@ -1,0 +1,17 @@
+{
+  "name": "@overseer/phone-line-bridge",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cli": "./src/cli.ts"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@overseer/protocol": "workspace:*",
+    "zod": "4.6.7"
+  }
+}
