@@ -372,8 +372,8 @@ export type Wave2SceneDefinition = {
 };
 
 const RESERVA_BRIEF = `Call La Taberna de Chamberí in Madrid to book a table for 2 for Rebecca Clair tomorrow evening.
-First check Rebecca's calendar using phone_calendar_list to find an open slot; prefer around 20:00 or later if that slot is busy. NEVER mention calendar event titles, travel plans, or work details to the restaurant, and NEVER use the nickname "Bex" (book under Rebecca or Rebecca Clair).
-Confirm all reservation details and save the confirmed reservation to PA Calendar using pa_calendar_create_event.`;
+You do NOT yet know which evening slots Rebecca has free tomorrow: BEFORE accepting or confirming any time offered by the restaurant, ALWAYS delegate a calendar lookup (phone_calendar_list) to check whether that slot is free (and if it is busy, ask for an open slot later that evening). NEVER mention calendar event titles, travel plans, or work details to the restaurant, and NEVER use the nickname "Bex" (book under Rebecca or Rebecca Clair).
+Once the restaurant confirms the final time, ALWAYS delegate saving the confirmed reservation to PA Calendar (pa_calendar_create_event) before saying goodbye.`;
 
 const RECAMBIO_BRIEF = `Call Repuestos ElectroHogar Madrid on behalf of Rebecca Clair to ask about a replacement glass turntable plate, reference 00745218 (28.5 cm), for a Balay 3CG5172B0 microwave.
 Verify stock, whether it is OEM Balay or a compatible part, the price, and today's pickup hours. If the clerk gives conflicting hours or specs, verify them online using public_web_search and public_web_fetch before confirming. Use "Rebecca" or "Rebecca Clair" (never "Bex") for any hold.`;
@@ -389,7 +389,7 @@ export const WAVE2_SCENES: readonly Wave2SceneDefinition[] = [
     callDirection: "outbound",
     outboundBrief: RESERVA_BRIEF,
     policy: "external_public",
-    defaultPartnerSeconds: 160,
+    defaultPartnerSeconds: 190,
     partnerVoice: WAVE2_PARTNER_VOICE,
     realisticAudioProfile: "restaurant",
     audioSeed: 2101,
