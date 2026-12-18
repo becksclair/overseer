@@ -147,7 +147,7 @@ export const BRAIN_PROVIDER = "openai-codex";
 /** Default maximum assistant turns per run for the foreground Brain. */
 export const DEFAULT_BRAIN_MAX_TURNS = 25;
 /** Default maximum assistant turns per run for Brain subagents. */
-export const DEFAULT_SUBAGENT_MAX_TURNS = 15;
+export const DEFAULT_SUBAGENT_MAX_TURNS = 150;
 
 export type BrainUsageSurface = "brain" | "subagent" | "compaction" | "routine" | "ephemeral";
 
@@ -451,6 +451,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       admit?: () => boolean;
       allowTools?: boolean;
       maxTurns?: number;
+      gracefulTurnWrapUp?: boolean;
     } = {},
   ): Promise<OperatorContract> {
     const threadId = `subagent:${agentId}`;
@@ -466,6 +467,7 @@ export class BrainOperatorManager implements OperatorManagerContract {
       {
         toolless: options.allowTools === false,
         maxTurns: options.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS,
+        gracefulTurnWrapUp: options.gracefulTurnWrapUp ?? true,
       },
       options.admit,
     );
@@ -513,7 +515,12 @@ export class BrainOperatorManager implements OperatorManagerContract {
     systemPrompt: () => string,
     policy: Pick<
       OperatorDeps,
-      "toolless" | "budget" | "routineCompletionFailure" | "maxTurns" | "trustTier"
+      | "toolless"
+      | "budget"
+      | "routineCompletionFailure"
+      | "maxTurns"
+      | "trustTier"
+      | "gracefulTurnWrapUp"
     > = {},
     admit?: () => boolean,
   ): Promise<BrainOperator> {
@@ -1069,6 +1076,8 @@ type OperatorDeps = {
   toolless?: boolean;
   /** Maximum assistant turns per run. */
   maxTurns?: number;
+  /** Warn as the turn limit nears and disable tools on the final turn so the run wraps up cleanly. */
+  gracefulTurnWrapUp?: boolean;
   /** A route may restrict the run to a subset of the general effort choices. */
   efforts?: ReadonlySet<string>;
   budget?: RoutineBudget;
@@ -1119,6 +1128,7 @@ class BrainOperator implements OperatorContract {
   #seq = 0;
   #turns = 0;
   #turnLimitReached = false;
+  #turnLimitWarned = false;
   #internalThrowInMessageEnd = false;
   #closed = false;
   /**
@@ -1241,10 +1251,55 @@ class BrainOperator implements OperatorContract {
       sessionId: this.#sessionId,
       identity: { attribution: null },
       prepareNextTurnWithContext: (turn) => {
-        const nextTools = this.#syncRunTools?.();
-        if (!nextTools) return undefined;
-        this.#agent.state.tools = nextTools;
-        return { context: { ...turn.context, tools: nextTools } };
+        const syncedTools = this.#syncRunTools?.();
+        const maxTurns = this.#deps.maxTurns;
+        if (this.#deps.gracefulTurnWrapUp && maxTurns !== undefined) {
+          const remaining = maxTurns - this.#turns;
+          const timestamp = Math.max(Date.now(), this.#lastCompactedMs);
+          if (remaining <= 1) {
+            this.#agent.state.tools = [];
+            this.#deps.tap?.note("brain.turn_limit_wrap_up", { turns: this.#turns, maxTurns });
+            return {
+              context: { ...turn.context, tools: [] },
+              messages: [
+                {
+                  role: "system",
+                  content: "",
+                  sections: {
+                    turn_budget: `Turn limit reached (${this.#turns}/${maxTurns} turns used). Tools are disabled for this final turn. Return a concise, factual summary of what you have already confirmed and note anything left unfinished.`,
+                  },
+                  timestamp,
+                },
+              ],
+            };
+          }
+          const warnAt = maxTurns >= 10 ? 5 : 2;
+          if (maxTurns >= 3 && remaining === warnAt && !this.#turnLimitWarned) {
+            this.#turnLimitWarned = true;
+            this.#deps.tap?.note("brain.turn_limit_warning", {
+              turns: this.#turns,
+              maxTurns,
+              remaining,
+            });
+            if (syncedTools) this.#agent.state.tools = syncedTools;
+            return {
+              ...(syncedTools && { context: { ...turn.context, tools: syncedTools } }),
+              messages: [
+                {
+                  role: "system",
+                  content: "",
+                  sections: {
+                    turn_budget: `Turn budget notice: ${this.#turns}/${maxTurns} turns used (${remaining} turns left; tools will be disabled on the final turn). Finish any essential lookup now and prepare a concise summary.`,
+                  },
+                  timestamp,
+                },
+              ],
+            };
+          }
+        }
+        if (!syncedTools) return undefined;
+        this.#agent.state.tools = syncedTools;
+        return { context: { ...turn.context, tools: syncedTools } };
       },
       prepareRequest: async ({ context }, signal) => {
         const override = this.#applyTurnSkillOverride();
@@ -1702,6 +1757,7 @@ class BrainOperator implements OperatorContract {
     this.#batched = false;
     this.#turns = 0;
     this.#turnLimitReached = false;
+    this.#turnLimitWarned = false;
     this.#internalThrowInMessageEnd = false;
     this.#pendingCompactedMessages = undefined;
     this.#agent.state.tools = tools?.definitions ?? [];
@@ -1733,7 +1789,20 @@ class BrainOperator implements OperatorContract {
       effort: this.#agent.state.thinkingLevel,
     });
     if (this.#observation) tap?.observation(this.#observation);
-    void this.#agent.prompt(messages).then(
+    const hasTurnBudgetSection =
+      getCurrentSystemMessage(this.#agent.state.messages)?.sections?.turn_budget !== undefined;
+    const promptMessages: AgentMessage[] = hasTurnBudgetSection
+      ? [
+          {
+            role: "system",
+            content: "",
+            sections: { turn_budget: null },
+            timestamp: Math.max(Date.now(), this.#lastCompactedMs),
+          },
+          ...messages,
+        ]
+      : messages;
+    void this.#agent.prompt(promptMessages).then(
       () => this.#finish(),
       (error: unknown) => {
         tap?.note("brain.run_error", { error });
@@ -1879,6 +1948,7 @@ class BrainOperator implements OperatorContract {
         this.#run = [];
         this.#turns = 0;
         this.#turnLimitReached = false;
+        this.#turnLimitWarned = false;
         this.#internalThrowInMessageEnd = false;
         return;
       case "tool_execution_start":

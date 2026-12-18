@@ -16,6 +16,7 @@ import { createAnalysisToolBinding } from "./analysis-tools.ts";
 import { BrainSubagentCoordinator, type SubagentBrainFactory } from "./brain-subagents.ts";
 import type { DaemonToolScope } from "./daemon-tool-approvals.ts";
 import { Ledger } from "./ledger.ts";
+import { PLUGIN_DISCOVERY_PROMPT } from "./operator-drivers.ts";
 import { PluginApprovals } from "./plugin-approvals.ts";
 import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
@@ -1206,3 +1207,154 @@ test("skill override restores defaults after failed turn and evaluates compactio
     await provider.stop();
   }
 }, 25_000);
+
+test("spawn_agent skills[] preloads matching multi-skill plugin skills on turn 0 and rejects invalid hints", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-subagents-skills-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const sessionId = "session-skills-1";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+  // Two multi-skill plugins sharing one overlapping skill name ("shared") and unique skills.
+  for (const [pluginName, skills] of [
+    ["devspace", ["t3-orchestration", "shared"]],
+    ["other-plugin", ["other-skill", "shared"]],
+  ] as const) {
+    const dir = join(pluginsRoot, pluginName);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: pluginName,
+        description: `Plugin ${pluginName}`,
+      }),
+    );
+    for (const skill of skills) {
+      mkdirSync(join(dir, `skills/${skill}`), { recursive: true });
+      writeFileSync(
+        join(dir, `skills/${skill}/SKILL.md`),
+        `---\nname: ${skill}\ndescription: Guide for ${pluginName}/${skill}\n---\nBODY:${pluginName}/${skill}\n`,
+      );
+    }
+    ledger.plugins.upsertInstallation({ plugin: pluginName, enabled: true });
+  }
+
+  const capturedPrompts = new Map<string, string>();
+  const baseFakeBrain = makeFakeBrainFactory((_agentId, prompt) => `handled: ${prompt}`);
+  const fakeBrain: SubagentBrainFactory = {
+    async createSubagent(agentId, model, systemPrompt, options) {
+      capturedPrompts.set(agentId, systemPrompt);
+      return baseFakeBrain.createSubagent(agentId, model, systemPrompt, options);
+    },
+    discard: (op) => baseFakeBrain.discard(op),
+  };
+
+  const pool = new PortableMcpPool({
+    grants,
+    stateStore: ledger.plugins,
+    stateDirectory: stateDir,
+    roots: [pluginsRoot],
+  });
+  const coordinator = new BrainSubagentCoordinator({
+    brain: fakeBrain,
+    store: ledger.subagents,
+    stateStore: ledger.plugins,
+    pool,
+    stateDirectory: stateDir,
+    pluginsRoots: [pluginsRoot],
+    resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
+  });
+
+  try {
+    const binding = coordinator.bind({
+      sessionId,
+      threadGeneration: 1,
+      isCurrent: () => true,
+    });
+
+    // Rejects skills on general subagents.
+    const generalDenied = (await binding.invoke(
+      "spawn_agent",
+      {
+        task_name: "General with skill",
+        message: "hi",
+        agent_type: "general",
+        skills: ["t3-orchestration"],
+      },
+      { toolCallId: "s-1" },
+    )) as { kind: string; reason: string };
+    expect(generalDenied.kind).toBe("denied");
+    expect(generalDenied.reason).toContain('agent_type="plugin"');
+
+    // Rejects unknown skill and lists available skills.
+    const unknownDenied = (await binding.invoke(
+      "spawn_agent",
+      {
+        task_name: "Bad skill",
+        message: "hi",
+        plugins: ["devspace"],
+        skills: ["nonexistent"],
+      },
+      { toolCallId: "s-2" },
+    )) as { kind: string; reason: string };
+    expect(unknownDenied.kind).toBe("denied");
+    expect(unknownDenied.reason).toContain("devspace/t3-orchestration");
+
+    // Rejects ambiguous bare skill across multiple scoped plugins.
+    const ambiguousDenied = (await binding.invoke(
+      "spawn_agent",
+      {
+        task_name: "Ambiguous",
+        message: "hi",
+        plugins: ["devspace", "other-plugin"],
+        skills: ["shared"],
+      },
+      { toolCallId: "s-3" },
+    )) as { kind: string; reason: string };
+    expect(ambiguousDenied.kind).toBe("denied");
+    expect(ambiguousDenied.reason).toContain('specify "plugin/shared"');
+
+    // Accepts bare unique skill name AND qualified plugin/skill hint, preloading on turn 0.
+    const spawned = (await binding.invoke(
+      "spawn_agent",
+      {
+        task_name: "Check T3 threads",
+        message: "List active threads",
+        plugins: ["devspace", "other-plugin"],
+        skills: ["t3-orchestration", "other-plugin/shared"],
+      },
+      { toolCallId: "s-4" },
+    )) as {
+      kind: string;
+      data: { agentId: string; status: string; loadedSkills: string[] };
+    };
+    expect(spawned.kind).toBe("untrusted");
+    expect(spawned.data.status).toBe("completed");
+    expect(spawned.data.loadedSkills).toEqual(["devspace/t3-orchestration", "other-plugin/shared"]);
+
+    const sysPrompt = capturedPrompts.get(spawned.data.agentId) ?? "";
+    expect(sysPrompt).toContain("BODY:devspace/t3-orchestration");
+    expect(sysPrompt).toContain("BODY:other-plugin/shared");
+    expect(sysPrompt).not.toContain("BODY:devspace/shared");
+
+    const spawnEvent = ledger.subagents
+      .listEvents(spawned.data.agentId)
+      .find((e) => e.eventType === "spawn");
+    expect(spawnEvent?.detail.preloadSkills).toEqual([
+      "devspace/t3-orchestration",
+      "other-plugin/shared",
+    ]);
+
+    expect(PLUGIN_DISCOVERY_PROMPT).toContain("coding threads/projects");
+    expect(PLUGIN_DISCOVERY_PROMPT).toContain("skills: [...]");
+    expect(PLUGIN_DISCOVERY_PROMPT).toContain("ambient intelligence");
+  } finally {
+    await coordinator.close();
+    await pool.close();
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

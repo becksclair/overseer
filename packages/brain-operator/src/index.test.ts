@@ -13034,7 +13034,7 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
 
   test("enforces configurable maxTurns cap cleanly before executing extra tool calls", async () => {
     expect(DEFAULT_BRAIN_MAX_TURNS).toBe(25);
-    expect(DEFAULT_SUBAGENT_MAX_TURNS).toBe(15);
+    expect(DEFAULT_SUBAGENT_MAX_TURNS).toBe(150);
 
     const keyFile = join(await freshTestDirectory("fw-maxturns-"), "key");
     await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
@@ -13084,6 +13084,128 @@ describe("onUsage, persisted providerSessionId, maxTurns, and 400k compaction", 
     const subSeen = await untilTerminal(subEvents);
     expect(subCalls).toHaveLength(0);
     expect(subSeen.at(-1)).toMatchObject({
+      kind: "failed",
+      message: "turn_limit: maximum turns reached",
+    });
+  });
+
+  test("subagents warn before maxTurns, disable tools on the final turn for a graceful wrap-up, restore tools on follow-up, and still hard-stop misbehaving tool calls", async () => {
+    const keyFile = join(await freshTestDirectory("fw-wrapup-"), "key");
+    await writeFile(keyFile, "fw_synthetic\n", { mode: 0o600 });
+    const fwFixture = startCompletionsFixture();
+    cleanup.push(() => fwFixture.stop());
+
+    const seenSystemNotices: string[] = [];
+    const seenToolCounts: number[] = [];
+    fwFixture.inspect((messages, tools) => {
+      seenToolCounts.push(tools.length);
+      const lastSystem = messages.findLast((m) => m.role === "system");
+      seenSystemNotices.push(typeof lastSystem?.content === "string" ? lastSystem.content : "");
+      if (tools.length > 0) {
+        fwFixture.end({ toolCall: "ping", toolArguments: "{}" });
+      } else {
+        fwFixture.end({});
+      }
+    });
+    fwFixture.answer(() => "Graceful summary from fetched data.");
+
+    const diagnostics: Array<Record<string, unknown>> = [];
+    const { manager } = await setup({
+      fireworksKeyFile: keyFile,
+      fireworksTestBaseUrl: fwFixture.baseUrl,
+      onDiagnostic: (event) => diagnostics.push(event),
+    });
+
+    const toolCalls: string[] = [];
+    const subagent = await manager.createSubagent(
+      "wrap-up-worker",
+      {
+        instanceId: FIREWORKS_PROVIDER,
+        model: FIREWORKS_BRAIN_MODEL,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      "Subagent prompt.",
+      { maxTurns: 3 },
+    );
+
+    const events = await subscribe(subagent);
+    await subagent.dispatch(
+      { kind: "prompt", text: "gather everything", commandId: "wrap-1" },
+      { tools: loopTool(toolCalls) },
+    );
+    const seen = await untilTerminal(events);
+
+    // Turn 1: tools enabled -> executes ping (1).
+    // Turn 2: heads-up warning (2 turns left), tools still enabled -> executes ping (2).
+    // Turn 3: final wrap-up turn, tools disabled -> produces clean text summary, no hard throw!
+    expect(fwFixture.requests).toHaveLength(3);
+    expect(toolCalls).toHaveLength(2);
+    expect(seenToolCounts).toEqual([1, 1, 0]);
+    expect(seenSystemNotices[1]).toContain("Turn budget notice: 1/3 turns used (2 turns left");
+    expect(seenSystemNotices[2]).toContain("Turn limit reached (2/3 turns used)");
+    expect(seenSystemNotices[2]).toContain("Tools are disabled for this final turn");
+    expect(seen.at(-1)).toMatchObject({ kind: "completed" });
+    expect(
+      seen.some(
+        (e) =>
+          e.kind === "assistant-text" && e.text.includes("Graceful summary from fetched data."),
+      ),
+    ).toBe(true);
+    expect(diagnostics.some((d) => d.type === "brain.turn_limit_warning")).toBe(true);
+    expect(diagnostics.some((d) => d.type === "brain.turn_limit_wrap_up")).toBe(true);
+    expect(diagnostics.some((d) => d.type === "brain.turn_limit")).toBe(false);
+
+    // Follow-up dispatch restores tools, clears stale turn-budget notices, and resets the turn counter cleanly.
+    let followupCalls = 0;
+    const followupSystems: string[] = [];
+    fwFixture.inspect((messages, tools) => {
+      const system = messages
+        .filter((m) => m.role === "system")
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      followupSystems.push(system);
+      if (followupCalls++ === 0) {
+        expect(tools.length).toBe(1);
+        fwFixture.end({ toolCall: "ping", toolArguments: "{}" });
+      } else {
+        fwFixture.end({});
+      }
+    });
+    fwFixture.answer(() => "Follow-up complete.");
+    await subagent.dispatch(
+      { kind: "prompt", text: "one more quick lookup", commandId: "wrap-2" },
+      { tools: loopTool(toolCalls) },
+    );
+    const followupSeen = await untilTerminal(events);
+    expect(followupSeen.at(-1)).toMatchObject({ kind: "completed" });
+    expect(toolCalls).toHaveLength(3);
+    expect(followupSystems[0]).not.toContain("Turn limit reached");
+    expect(followupSystems[0]).not.toContain("Turn budget notice");
+
+    // Safety net: if a broken model STILL emits a toolCall on the final turn despite tools: [],
+    // the hard turn_limit guard still stops it BEFORE any tool runs.
+    fwFixture.inspect(() => {
+      fwFixture.end({ toolCall: "ping", toolArguments: "{}" });
+    });
+    const rogueCalls: string[] = [];
+    const rogue = await manager.createSubagent(
+      "rogue-worker",
+      {
+        instanceId: FIREWORKS_PROVIDER,
+        model: FIREWORKS_BRAIN_MODEL,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      "Subagent prompt.",
+      { maxTurns: 2 },
+    );
+    const rogueEvents = await subscribe(rogue);
+    await rogue.dispatch(
+      { kind: "prompt", text: "keep calling", commandId: "rogue-1" },
+      { tools: loopTool(rogueCalls) },
+    );
+    const rogueSeen = await untilTerminal(rogueEvents);
+    expect(rogueCalls).toHaveLength(1);
+    expect(rogueSeen.at(-1)).toMatchObject({
       kind: "failed",
       message: "turn_limit: maximum turns reached",
     });

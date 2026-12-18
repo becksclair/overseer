@@ -1,3 +1,4 @@
+import { DEFAULT_SUBAGENT_MAX_TURNS } from "@overseer/brain-operator";
 import {
   CODEMODE_TOOL_DESCRIPTION,
   codeModeFindToolNamed,
@@ -34,6 +35,12 @@ import type { SkillModelEffortOverride } from "./skill-model-effort.ts";
 const CODEMODE_TOOL_NAME = "codemode";
 const LOAD_SKILL_TOOL_NAME = "load_plugin_skill";
 const READ_REFERENCE_TOOL_NAME = "read_plugin_reference";
+/** Namespaces above this size skip arbitrary schema inlining unless referenced by preloaded skills. */
+const MAX_AUTO_INLINE_CATALOG_TOOLS = 25;
+/** Token budget for inline declarations in the subagent's codemode prompt section. */
+const CODEMODE_SECTION_TOKEN_BUDGET = 4_000;
+/** Cap on skill-referenced tool declarations inlined on turn 0. */
+const MAX_SKILL_INLINED_TOOLS = 20;
 /** Foreground-only secret retrieval tools that must NEVER be exposed to plugin subagents. */
 const FORBIDDEN_SUBAGENT_TOOLS = new Set<string>(onePasswordToolNames);
 
@@ -153,6 +160,77 @@ function plainScratchpad(source: Record<string, unknown>): Record<string, unknow
   return copy;
 }
 
+/**
+ * Resolve `"plugin/skill"` or a unique bare `"skill"` name against a subagent's scoped plugins.
+ * Uses `indexOf("/")` so malformed multi-slash hints fail closed instead of dropping the suffix.
+ */
+export function resolveScopedPluginSkill(
+  rawQuery: string,
+  plugins: readonly DiscoveredPortablePluginPackage[],
+):
+  | { ok: true; pkg: DiscoveredPortablePluginPackage; skillName: string }
+  | { ok: false; kind: "empty" | "not_found" | "ambiguous"; matches?: string[] } {
+  const query = rawQuery.trim();
+  if (!query) return { ok: false, kind: "empty" };
+  const slash = query.indexOf("/");
+  if (slash !== -1) {
+    const pluginName = query.slice(0, slash);
+    const skillName = query.slice(slash + 1);
+    const pkg = plugins.find((p) => p.name === pluginName);
+    if (!pkg || !skillName || !pkg.components.skills.some((s) => s.name === skillName)) {
+      return { ok: false, kind: "not_found" };
+    }
+    return { ok: true, pkg, skillName };
+  }
+  const matches = plugins.filter((pkg) => pkg.components.skills.some((s) => s.name === query));
+  if (matches.length === 0) return { ok: false, kind: "not_found" };
+  if (matches.length > 1) {
+    return { ok: false, kind: "ambiguous", matches: matches.map((m) => m.name) };
+  }
+  return { ok: true, pkg: matches[0]!, skillName: query };
+}
+
+function selectSkillInlinedTools(
+  preloadedSkills: readonly { plugin: string; body: string }[],
+  bindings: readonly NamespaceBinding[],
+): Set<string> {
+  const selected = new Set<string>();
+  if (preloadedSkills.length === 0) return selected;
+
+  let estimatedTokens = 0;
+  for (const item of preloadedSkills) {
+    const tokens = new Set<string>();
+    for (const span of item.body.matchAll(/```[\s\S]*?```|`[^`\n]+`/g)) {
+      for (const match of span[0].matchAll(/\b([a-z][a-z0-9_-]{2,})\b/gi)) {
+        if (match[1]) tokens.add(match[1]);
+      }
+    }
+    if (tokens.size === 0) continue;
+
+    for (const binding of bindings) {
+      if (binding.plugin.name !== item.plugin) continue;
+      for (const tool of binding.tools) {
+        const qualified = `${binding.namespace}__${tool.name}`;
+        if (selected.has(qualified)) continue;
+        if (!tokens.has(tool.name) && !tokens.has(qualified)) continue;
+
+        const approxChars =
+          tool.name.length +
+          (tool.description?.length ?? 0) +
+          JSON.stringify(tool.inputSchema ?? {}).length;
+        const cost = Math.max(20, Math.ceil(approxChars / 4));
+        if (selected.size >= MAX_SKILL_INLINED_TOOLS) return selected;
+        if (selected.size > 0 && estimatedTokens + cost > CODEMODE_SECTION_TOKEN_BUDGET) {
+          continue;
+        }
+        selected.add(qualified);
+        estimatedTokens += cost;
+      }
+    }
+  }
+  return selected;
+}
+
 export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   agentId: string;
   voiceSessionId: string;
@@ -162,8 +240,12 @@ export type PluginSubagentRuntimeOptions = SessionChannelContext & {
   authorize?: PortableMcpCallAuthorization;
   timeoutMs?: number;
   maxConcurrentWorkers?: number;
+  /** Per-run turn budget advertised in the subagent prompt (defaults to `DEFAULT_SUBAGENT_MAX_TURNS`). */
+  maxTurns?: number;
   /** Session context; phone-call-only plugins are filtered out unless marked phone-call. */
   session?: SessionChannelContext;
+  /** Skill keys (`"plugin/skill"` or unique `"skill"`) to preload into the prompt on turn 0. */
+  preloadSkills?: readonly string[];
   /** Skills a resumed subagent already loaded; they are not loaded or logged again. */
   initialLoadedSkills?: readonly string[];
   /** The resumed subagent's `store()` values; read from the store when omitted. */
@@ -229,7 +311,7 @@ export async function createPluginSubagentRuntime(
     const firstLoad = !loadedSkillKeys.has(key);
     loadedSkillKeys.add(key);
     if (loaded.executionOverride) {
-      if (trigger === "single_skill_init") {
+      if (trigger === "single_skill_init" || trigger === "spawn_skill_hint") {
         // Rehydrated subagents already executed turn 1 with the init override; do not re-arm it.
         if (firstLoad) {
           if (pendingInitSkillOverride && pendingInitSkillOverrideSource) {
@@ -292,15 +374,33 @@ export async function createPluginSubagentRuntime(
     };
   };
 
-  // Single-skill plugins auto-load their SKILL.md immediately so zero extra turns are wasted. A
-  // resumed subagent still gets the body in its prompt, without a second load event.
+  // Single-skill plugins and explicit spawn skill hints preload their SKILL.md immediately so
+  // zero extra turns are wasted. A resumed subagent still gets the body in its prompt, without a
+  // second load event.
+  const preloadedSkillKeys = new Set<string>();
+  const preloadSkill = async (
+    pkg: DiscoveredPortablePluginPackage,
+    skillName: string,
+    trigger: "single_skill_init" | "spawn_skill_hint",
+  ) => {
+    const key = `${pkg.name}/${skillName}`;
+    if (preloadedSkillKeys.has(key)) return;
+    const loaded = await recordSkillLoad(pkg, skillName, true, trigger).catch(() => undefined);
+    if (loaded) {
+      preloadedSkillKeys.add(key);
+      preloadedSkillKeys.add(`${loaded.plugin}/${loaded.skill}`);
+      autoLoadedSkillsOnInit.push(loaded);
+    }
+  };
   for (const pkg of plugins) {
     if (pkg.components.skills.length === 1) {
-      const onlySkill = pkg.components.skills[0]!;
-      const loaded = await recordSkillLoad(pkg, onlySkill.name, true, "single_skill_init").catch(
-        () => undefined,
-      );
-      if (loaded) autoLoadedSkillsOnInit.push(loaded);
+      await preloadSkill(pkg, pkg.components.skills[0]!.name, "single_skill_init");
+    }
+  }
+  for (const rawHint of options.preloadSkills ?? []) {
+    const resolved = resolveScopedPluginSkill(rawHint, plugins);
+    if (resolved.ok) {
+      await preloadSkill(resolved.pkg, resolved.skillName, "spawn_skill_hint");
     }
   }
 
@@ -373,37 +473,19 @@ export async function createPluginSubagentRuntime(
       "(name: string): Promise<{ plugin: string; skill: string; body: string; references: string[] }>",
     async execute(rawArg, context) {
       const query = typeof rawArg === "string" ? rawArg.trim() : "";
-      if (!query) throw new Error("Provide a skill name or 'plugin/skill'.");
-      if (query.includes("/")) {
-        const [pluginName, skillName] = query.split("/", 2);
-        const pkg = pluginName ? pluginByName.get(pluginName) : undefined;
-        if (!pkg || !skillName) throw new Error(`Unknown plugin skill "${query}".`);
-        const loaded = await recordSkillLoad(
-          pkg,
-          skillName,
-          false,
-          "codemode_skill_global",
-          context?.signal,
-        );
-        if (!loaded) throw new Error(`Skill "${skillName}" not found in plugin "${pkg.name}".`);
-        return loaded;
-      }
-      const matches: { pkg: DiscoveredPortablePluginPackage; skillName: string }[] = [];
-      for (const pkg of plugins) {
-        if (pkg.components.skills.some((s) => s.name === query)) {
-          matches.push({ pkg, skillName: query });
+      const resolved = resolveScopedPluginSkill(query, plugins);
+      if (!resolved.ok) {
+        if (resolved.kind === "empty") throw new Error("Provide a skill name or 'plugin/skill'.");
+        if (resolved.kind === "ambiguous") {
+          throw new Error(
+            `Skill "${query}" matches multiple plugins (${resolved.matches!.join(", ")}); specify "plugin/${query}".`,
+          );
         }
+        throw new Error(`Unknown plugin skill "${query}".`);
       }
-      if (matches.length === 0) throw new Error(`Unknown plugin skill "${query}".`);
-      if (matches.length > 1) {
-        throw new Error(
-          `Skill "${query}" matches multiple plugins (${matches.map((m) => m.pkg.name).join(", ")}); specify "plugin/${query}".`,
-        );
-      }
-      const match = matches[0]!;
       return (await recordSkillLoad(
-        match.pkg,
-        match.skillName,
+        resolved.pkg,
+        resolved.skillName,
         false,
         "codemode_skill_global",
         context?.signal,
@@ -440,16 +522,22 @@ export async function createPluginSubagentRuntime(
         : ""),
   );
 
-  const codemodeOverview = renderCodeModeSection(getCatalog(), 4_000) ?? "";
+  const catalog = getCatalog();
+  const inlinedTools = selectSkillInlinedTools(autoLoadedSkillsOnInit, bindings);
+  const sectionBudget =
+    catalog.tools.length > MAX_AUTO_INLINE_CATALOG_TOOLS ? 0 : CODEMODE_SECTION_TOKEN_BUDGET;
+  const codemodeOverview = renderCodeModeSection(catalog, sectionBudget, inlinedTools) ?? "";
+  const maxTurns = options.maxTurns ?? DEFAULT_SUBAGENT_MAX_TURNS;
   const systemPrompt = [
     "You are a focused Overseer plugin subagent executing connector work on behalf of the main Brain.",
     "Report factual results concisely and accurately for the main Brain to relay. Never invent tool outputs, device states, or actions not confirmed by tool calls.",
     "Workflow:",
-    "1. Before calling unfamiliar tools in a multi-skill plugin, load the matching skill with `load_plugin_skill` (or `await skill(...)` inside `codemode`) so you follow the owner's preferences and conventions.",
-    '2. Use `codemode` to inspect schemas with `await api("<namespace>")` or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>.<tool>(args)`).',
-    "3. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs OAuth connection in Settings.",
-    "4. If a tool requires owner approval and is denied, report the denial plainly without working around it.",
-    "5. Inside `codemode`, `store(key, value)` and `load(key)` keep structured data across codemode runs and daemon restarts (up to 256 KB). Keep large intermediate results there and return only the filtered slice or page you need, instead of echoing big raw JSON back.",
+    "1. Before calling unfamiliar tools in a multi-skill plugin, load any needed skill not already marked `[loaded below]` with `load_plugin_skill` (or `await skill(...)` inside `codemode`) so you follow the owner's preferences and conventions.",
+    '2. Use `codemode` to inspect schemas with `await api("<namespace>")`, `await api("tool_a", "tool_b")`, or `await searchTools(...)` and chain MCP calls cleanly in JavaScript (`await tools.<namespace>__<tool>(args)` or `await tools.<namespace>.<tool>(args)`).',
+    `3. Work within your ${maxTurns}-turn budget (tools are disabled on the final turn so you can summarize). Combine discovery, pagination, filtering, and aggregation inside one \`codemode\` run whenever possible, and return compact counts plus the relevant active/recent/top items directly instead of paging whole dumps back to yourself across turns.`,
+    "4. If a tool returns an OAuth sign-in error, do not retry in a loop — report clearly which plugin needs OAuth connection in Settings.",
+    "5. If a tool requires owner approval and is denied, report the denial plainly without working around it.",
+    "6. Inside `codemode`, `store(key, value)` and `load(key)` persist compact structured data across codemode runs and daemon restarts (up to 256 KB total). Do not `store()` raw API responses when a projection, summary, or direct return suffices, and clear stale keys with `store(key, undefined)` before storing new data.",
     ...(skillSections.length > 0 ? ["## Scoped Plugin Skills\n" + skillSections.join("\n\n")] : []),
     ...(preloadedSkillBodies.length > 0
       ? ["## Preloaded Skills\n" + preloadedSkillBodies.join("\n\n")]
