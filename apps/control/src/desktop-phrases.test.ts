@@ -233,7 +233,6 @@ async function call({ on = true } = {}) {
     operators,
     authenticate,
     openAiRealtime: gateway,
-    brainCredentialsConfigured: true,
     backgroundChecksEnabled: false,
     desktop: {
       installed: () => true,

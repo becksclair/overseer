@@ -33,8 +33,7 @@ export function brainOptInSteps(destination: string): string[] {
   return [
     "1. Make sure ~/.overseer/daemon.env has this line, then restart Overseer:",
     `   OVERSEER_BRAIN_CREDENTIALS=${daemonEnvValue(destination)}`,
-    "2. Brain is the default when Settings > Operator driver is Environment (unless OVERSEER_OPERATOR_DRIVER=t3).",
-    "   If T3 Code is selected there, choose Environment or Brain and click Save driver.",
+    "2. New conversations and Reset use Brain automatically.",
     "3. Existing conversations keep their driver until you Reset them.",
   ];
 }

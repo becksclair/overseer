@@ -140,7 +140,6 @@ import { windowKey, windowPicker } from "./window-picker.ts";
 import type { MacEligibleWindow } from "./mac-snapshot.ts";
 import { cameraSettingsForm } from "./camera-settings-form.ts";
 import { bindOwnerFaceEnrollment } from "./owner-enrollment.ts";
-import { operatorDriverForm } from "./operator-driver-form.ts";
 import { learningStatusRefresher } from "./learning-status.ts";
 import {
   appendSessionCatalogPage,
@@ -353,9 +352,6 @@ const settingsStatus = element<HTMLElement>("#settings-status");
 const personaSelect = element<HTMLSelectElement>("#settings-persona");
 const modelSelect = element<HTMLSelectElement>("#settings-model");
 const effortSelect = element<HTMLSelectElement>("#settings-effort");
-const driverForm = element<HTMLFormElement>("#operator-driver-form");
-const driverSelect = element<HTMLSelectElement>("#settings-driver");
-const driverNote = element<HTMLElement>("#settings-driver-note");
 const cameraSettingsFieldset = element<HTMLFieldSetElement>("#camera-settings-form");
 const cameraEnabledInput = element<HTMLInputElement>("#settings-camera-enabled");
 const cameraAffectEnabledInput = element<HTMLInputElement>("#settings-camera-affect-enabled");
@@ -660,33 +656,17 @@ function base64ToBytes(value: string): Uint8Array {
 
 const pretty = (value: string) =>
   value.replaceAll("_", " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const effortLabel = (value: string) => (value === "xhigh" ? "Extra High" : pretty(value));
 function option(select: HTMLSelectElement, value: string, label = pretty(value)) {
   const item = document.createElement("option");
   item.value = value;
   item.textContent = label;
   select.append(item);
 }
-const operatorDriver = operatorDriverForm({
-  get: () => window.overseer.settings.operatorDriver(),
-  put: (body) => window.overseer.settings.updateOperatorDriver(body),
-  render: ({ choices, selected }) => {
-    driverSelect.replaceChildren(
-      ...choices.map((choice) =>
-        Object.assign(document.createElement("option"), {
-          value: choice.value,
-          textContent: choice.label,
-          disabled: choice.disabled,
-        }),
-      ),
-    );
-    driverSelect.value = selected;
-    refreshEnhancedSelect(driverSelect);
-    driverForm.hidden = false;
-  },
-  note: (text) => {
-    driverNote.textContent = text;
-  },
-});
+function setSettingsStatus(text: string) {
+  settingsStatus.textContent = text;
+  settingsStatus.hidden = text.length === 0;
+}
 const cameraSettings = cameraSettingsForm({
   get: () => window.overseer.settings.camera(),
   put: (body) => window.overseer.settings.updateCamera(body),
@@ -712,7 +692,7 @@ const cameraSettings = cameraSettingsForm({
 });
 async function loadSettings() {
   const [capabilitiesResult, defaultsResult] = await Promise.all([
-    window.overseer.settings.capabilities(),
+    window.overseer.settings.capabilities(undefined, false, true),
     window.overseer.settings.defaults(),
   ]);
   if (!capabilitiesResult.available) throw new Error(capabilitiesResult.reason);
@@ -727,17 +707,21 @@ async function loadSettings() {
   modelSelect.replaceChildren();
   for (const model of capabilities.realtime.models.filter((modelEntry) => modelEntry.selectable))
     option(modelSelect, model.id, `${model.label} (${model.id})`);
-  const reasoning = operatorReasoningChoice(defaults.settings.operator, capabilities.operator);
+  const reasoning = operatorReasoningChoice(
+    defaults.settings.operator,
+    capabilities.operator,
+    capabilities.brain,
+  );
   reasoningOptionId = reasoning?.id;
   effortSelect.replaceChildren();
-  for (const effort of reasoning?.values ?? []) option(effortSelect, effort);
+  for (const effort of reasoning?.values ?? []) option(effortSelect, effort, effortLabel(effort));
   effortSelect.disabled = !reasoning;
   modelSelect.value = defaults.settings.realtime.model;
   personaSelect.value = defaults.settings.persona_id;
   if (reasoning) effortSelect.value = reasoning.value;
   for (const select of [personaSelect, modelSelect, effortSelect]) refreshEnhancedSelect(select);
   defaultsForm.hidden = false;
-  settingsStatus.textContent = `Revision ${defaultsRevision}`;
+  setSettingsStatus("");
 }
 function setServiceStatus(online: boolean) {
   // Reconcile reminders acknowledged elsewhere while this client could not reach the daemon.
@@ -3340,31 +3324,27 @@ defaultsForm.addEventListener("submit", (event) => {
       ? withOperatorOption(defaultsSettings.operator, reasoningOptionId, effortSelect.value)
       : defaultsSettings.operator,
   };
-  settingsStatus.textContent = "Saving…";
+  setSettingsStatus("Saving…");
   void window.overseer.settings
     .updateDefaults({ expectedRevision: defaultsRevision, settings })
     .then((result) => {
       if (!result.available) {
-        settingsStatus.textContent =
-          result.code === "revision_conflict" ? "Conflict: reload defaults" : result.reason;
+        setSettingsStatus(
+          result.code === "revision_conflict" ? "Conflict: reload defaults" : result.reason,
+        );
         return;
       }
       const body = defaultSettingsRecordSchema.parse(result.body);
       defaultsRevision = body.revision;
       defaultsSettings = body.settings;
-      settingsStatus.textContent = `Saved · revision ${defaultsRevision}`;
+      setSettingsStatus("Saved");
     })
     .catch((error) => {
-      settingsStatus.textContent = `Error: ${error instanceof Error ? error.message : "settings update failed"}`;
+      setSettingsStatus(
+        `Error: ${error instanceof Error ? error.message : "settings update failed"}`,
+      );
       showError(error);
     });
-});
-driverForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  void operatorDriver.save(driverSelect.value).catch((error) => {
-    driverNote.textContent = `Error: ${error instanceof Error ? error.message : "driver update failed"}`;
-    showError(error);
-  });
 });
 cameraEnabledInput.addEventListener("change", () => {
   void cameraSettings.update({ cameraEnabled: cameraEnabledInput.checked }).catch((error) => {
@@ -3378,15 +3358,16 @@ cameraAffectEnabledInput.addEventListener("change", () => {
     showError(error);
   });
 });
-const refreshOperatorDriver = () =>
-  operatorDriver.load().catch((error) => {
-    driverNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "driver request failed"}`;
-  });
 const refreshCameraSettings = () =>
   cameraSettings.load().catch((error) => {
     cameraSettingsNote.textContent = `Unavailable: ${error instanceof Error ? error.message : "camera settings request failed"}`;
   });
-void refreshOperatorDriver();
+const refreshDefaultsSettings = () =>
+  loadSettings().catch((error) => {
+    setSettingsStatus(
+      `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`,
+    );
+  });
 void refreshCameraSettings();
 void ownerFace.load();
 const refreshLearningStatus = learningStatusRefresher({
@@ -3401,14 +3382,12 @@ const refreshLearningStatus = learningStatusRefresher({
 // Reread on each opening, so a choice saved elsewhere or a failed first load is not kept.
 document.addEventListener("overseer-panel-change", (event) => {
   if ((event as CustomEvent<string>).detail !== "settings") return;
-  void refreshOperatorDriver();
+  void refreshDefaultsSettings();
   void refreshCameraSettings();
   void ownerFace.load();
   void refreshLearningStatus();
 });
-void loadSettings().catch((error) => {
-  settingsStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "settings request failed"}`;
-});
+void refreshDefaultsSettings();
 void refreshSessionCatalog().catch((error) => {
   sessionLibraryStatus.textContent = `Unavailable: ${error instanceof Error ? error.message : "session catalog request failed"}`;
 });

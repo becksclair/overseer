@@ -104,14 +104,11 @@ contextBridge.exposeInMainWorld("overseer", {
   settings: {
     operatorModel: (sessionId: string, choice?: unknown) =>
       ipcRenderer.invoke("session-operator-model", sessionId, choice),
-    capabilities: (search?: string, includeFavorites?: boolean) =>
-      ipcRenderer.invoke("settings-capabilities", search, includeFavorites),
+    capabilities: (search?: string, includeFavorites?: boolean, includeBrain?: boolean) =>
+      ipcRenderer.invoke("settings-capabilities", search, includeFavorites, includeBrain),
     defaults: () => ipcRenderer.invoke("settings-defaults-get"),
     updateDefaults: (body: unknown) => ipcRenderer.invoke("settings-defaults-patch", body),
-    operatorDriver: () => ipcRenderer.invoke("settings-operator-driver-get"),
     learningStatus: () => ipcRenderer.invoke("learning-status"),
-    updateOperatorDriver: (body: unknown) =>
-      ipcRenderer.invoke("settings-operator-driver-put", body),
     camera: () => ipcRenderer.invoke("settings-camera-get"),
     updateCamera: (body: unknown) => ipcRenderer.invoke("settings-camera-put", body),
   },

@@ -167,7 +167,6 @@ async function session(paths: NativeReviewPaths, id: string, mode: "discover" | 
       operators: new OperatorDrivers(t3, brain, (sessionId, generation) =>
         ledger.operatorGenerationDriver(sessionId, generation),
       ),
-      brainCredentialsConfigured: true,
       authenticate: () => ({ kind: "admin", ownedDesktop: true }),
       procedureDiscovery: procedureDiscovery(paths.workspace),
       nativeLearning: { paths, signal: controller.signal },

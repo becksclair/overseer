@@ -1640,11 +1640,51 @@ describe("brain operator", () => {
     expect(manager.create("voice-3", 1, MODEL, "full-access")).rejects.toThrow("closed");
   });
 
-  test("the catalog lists codex models with reasoning effort", async () => {
+  test("the catalog lists codex models with provider-catalog reasoning efforts", async () => {
     const { manager } = await setup();
-    const catalog = await manager.catalog("terra");
-    expect(catalog.providers[0]?.instanceId).toBe(BRAIN_PROVIDER);
-    expect(catalog.providers[0]?.models.map((m) => m.id)).toContain("gpt-6.1-terra");
+    const catalog = await manager.catalog();
+    const provider = catalog.providers[0];
+    expect(provider?.instanceId).toBe(BRAIN_PROVIDER);
+    const terra = provider?.models.find((m) => m.id === "gpt-6.1-terra");
+    const astra = provider?.models.find((m) => m.id === "gpt-6.3-astra");
+    expect(terra?.options).toEqual([
+      {
+        id: "reasoningEffort",
+        values: ["none", "low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    ]);
+    expect(astra?.options).toEqual([
+      {
+        id: "reasoningEffort",
+        values: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    ]);
+  });
+
+  test("codex sends catalog-supported efforts including none, xhigh, and max", async () => {
+    const { manager, fixture } = await setup();
+    for (const [index, effort] of (
+      ["none", "low", "medium", "high", "xhigh", "max"] as const
+    ).entries()) {
+      const operator = await manager.create(`codex-effort-${effort}`, index + 1, {
+        instanceId: BRAIN_PROVIDER,
+        model: "gpt-6.1-terra",
+        options: [{ id: "reasoningEffort", value: effort }],
+      });
+      const events = (await operator.events())[Symbol.asyncIterator]();
+      await operator.dispatch({ kind: "prompt", text: `Ask ${effort}`, commandId: `c-${effort}` });
+      expect((await untilTerminal(events)).at(-1)?.kind).toBe("completed");
+    }
+    expect(fixture.requests.map((request) => request.reasoningEffort)).toEqual([
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
   });
 });
 
@@ -12461,14 +12501,14 @@ describe("Fireworks foreground Brain", () => {
       "foreground",
     );
     await expect(manager.create("session", 2, { ...selection, options: [] })).rejects.toThrow(
-      "high",
+      "supported effort",
     );
     await expect(manager.createRoutine("routine", selection)).rejects.toThrow("foreground");
-    // Toolless ephemeral children (quietPrep) run on Fireworks with high effort and refuse tools.
+    // Toolless ephemeral children (quietPrep) run on Fireworks with a supported effort and refuse tools.
     const quietChild = await manager.createEphemeral("child", selection, "test");
     await expect(
-      manager.createEphemeral("child-low", { ...selection, options: [] }, "test"),
-    ).rejects.toThrow("high");
+      manager.createEphemeral("child-empty", { ...selection, options: [] }, "test"),
+    ).rejects.toThrow("supported effort");
     expect(
       (
         await quietChild.dispatch(modelPrompt("override"), {
@@ -12477,7 +12517,7 @@ describe("Fireworks foreground Brain", () => {
       ).kind,
     ).toBe("rejected");
     await manager.discard(quietChild);
-    expect((await operator.dispatch(modelPrompt("override"), { effort: "low" })).kind).toBe(
+    expect((await operator.dispatch(modelPrompt("override"), { effort: "medium" })).kind).toBe(
       "rejected",
     );
     expect(fixture.requests).toHaveLength(0);

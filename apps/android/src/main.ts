@@ -178,6 +178,7 @@ type NativeBridge = {
   getSettingsCapabilities(options?: {
     search?: string;
     includeFavorites?: boolean;
+    includeBrain?: boolean;
   }): Promise<SettingsCapabilities>;
   getProblemReportDefaultModel(): Promise<unknown>;
   getReminders(): Promise<unknown>;
@@ -3140,7 +3141,9 @@ function offerProviders(providers: SettingsCapabilities["realtime"]["providers"]
 }
 
 async function loadSettings() {
-  const capabilities = settingsCapabilitiesSchema.parse(await Native.getSettingsCapabilities());
+  const capabilities = settingsCapabilitiesSchema.parse(
+    await Native.getSettingsCapabilities({ includeBrain: true }),
+  );
   offerProviders(capabilities.realtime.providers);
   let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
   const root = $("#settings");
@@ -3174,9 +3177,20 @@ async function loadSettings() {
         ),
       );
     const effort = document.createElement("select");
-    const reasoning = operatorReasoningChoice(defaults.settings.operator, capabilities.operator);
+    const reasoning = operatorReasoningChoice(
+      defaults.settings.operator,
+      capabilities.operator,
+      capabilities.brain,
+    );
     reasoning?.values.forEach((item) =>
-      effort.add(new Option(item, item, item === reasoning.value, item === reasoning.value)),
+      effort.add(
+        new Option(
+          operatorEffortLabel(item),
+          item,
+          item === reasoning.value,
+          item === reasoning.value,
+        ),
+      ),
     );
     effort.disabled = !reasoning;
     form.append(
@@ -3215,6 +3229,11 @@ async function loadSettings() {
     root.append(form);
   };
   render();
+}
+function operatorEffortLabel(value: string) {
+  return value === "xhigh"
+    ? "Extra High"
+    : value.replaceAll("_", " ").replace(/\b\w/g, (character) => character.toUpperCase());
 }
 function labelled(text: string, control: HTMLElement) {
   const label = document.createElement("label");

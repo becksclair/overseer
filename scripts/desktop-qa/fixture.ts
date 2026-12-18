@@ -1,4 +1,7 @@
+import { FIREWORKS_BRAIN_MODEL } from "../../packages/operator-contract/src/index";
+import { FIREWORKS_PROVIDER } from "../../packages/brain-operator/src/index";
 import { Ledger } from "../../apps/control/src/ledger";
+import { brainCapabilitiesFor } from "../../apps/control/src/operator-drivers";
 import { createControlService } from "../../apps/control/src/service";
 import type { DaemonToolScope } from "../../apps/control/src/daemon-tool-approvals";
 import { createCodingWorkerLane } from "../../apps/control/src/worker-lane";
@@ -44,6 +47,7 @@ const service = createControlService({
   hostname: "127.0.0.1",
   port: 0,
   ledger,
+  brainCapabilities: () => brainCapabilitiesFor(FIREWORKS_PROVIDER, FIREWORKS_BRAIN_MODEL),
   codingWorkers,
   activeToolDispatch: () => active,
   draftTransport: permissions

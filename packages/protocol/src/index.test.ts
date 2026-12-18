@@ -1569,6 +1569,94 @@ describe("operator reasoning choice", () => {
     });
   });
 
+  test("prefers brain capabilities from the active provider catalog over T3 operator catalog", () => {
+    const offlineT3 = {
+      runtime_modes: ["full-access", "auto-accept-edits"] as ["full-access", "auto-accept-edits"],
+      available: false,
+      providers: [],
+    };
+    const fireworksBrain = {
+      provider: "fireworks",
+      provider_label: "Fireworks",
+      model: "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+      model_label: "DeepSeek V4.1 Flash 1214 Ultrafast",
+      effort: {
+        id: "reasoningEffort",
+        values: ["none", "low", "high", "max"],
+        default: "high",
+      },
+    };
+    const codexBrain = {
+      provider: "openai-codex",
+      provider_label: "ChatGPT (Overseer brain)",
+      model: "gpt-6.3-astra",
+      model_label: "GPT-6.3 Astra",
+      effort: {
+        id: "reasoningEffort",
+        values: ["low", "medium", "high", "xhigh", "max"],
+        default: "medium",
+      },
+    };
+
+    expect(
+      operatorReasoningChoice(
+        { ...DEFAULT_VOICE_SETTINGS.operator, options: [{ id: "reasoningEffort", value: "low" }] },
+        offlineT3,
+        fireworksBrain,
+      ),
+    ).toEqual({
+      id: "reasoningEffort",
+      values: ["none", "low", "high", "max"],
+      value: "low",
+    });
+
+    expect(
+      operatorReasoningChoice(
+        {
+          ...DEFAULT_VOICE_SETTINGS.operator,
+          options: [{ id: "reasoningEffort", value: "medium" }],
+        },
+        offlineT3,
+        fireworksBrain,
+      ),
+    ).toEqual({
+      id: "reasoningEffort",
+      values: ["none", "low", "high", "max"],
+      value: "high",
+    });
+
+    expect(
+      operatorReasoningChoice(
+        { ...DEFAULT_VOICE_SETTINGS.operator, options: [{ id: "reasoningEffort", value: "off" }] },
+        offlineT3,
+        fireworksBrain,
+      ),
+    ).toEqual({
+      id: "reasoningEffort",
+      values: ["none", "low", "high", "max"],
+      value: "none",
+    });
+
+    expect(
+      operatorReasoningChoice(
+        { ...DEFAULT_VOICE_SETTINGS.operator, options: [{ id: "reasoningEffort", value: "none" }] },
+        offlineT3,
+        codexBrain,
+      ),
+    ).toEqual({
+      id: "reasoningEffort",
+      values: ["low", "medium", "high", "xhigh", "max"],
+      value: "medium",
+    });
+
+    expect(
+      operatorReasoningChoice(DEFAULT_VOICE_SETTINGS.operator, offlineT3, {
+        ...codexBrain,
+        effort: null,
+      }),
+    ).toBeUndefined();
+  });
+
   test("operator catalog schema accepts optional favorite: true and rejects non-true values", () => {
     const catalog = {
       runtime_modes: ["full-access", "auto-accept-edits"] as const,

@@ -8,17 +8,20 @@ import {
   type ProviderStreams,
   type StreamOptions,
 } from "@earendil-works/pi-ai";
-import { createProvider } from "@earendil-works/pi-ai/models";
+import { createProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { fireworksProvider } from "@earendil-works/pi-ai/providers/fireworks";
 import {
   FIREWORKS_1017_MODEL,
   FIREWORKS_1017_SERVED_MODEL,
   FIREWORKS_BRAIN_MODEL,
   FIREWORKS_SERVED_MODEL,
+  type OperatorCatalog,
   type OperatorModelSelection,
 } from "@overseer/operator-contract";
 import { pinnedCompletionsFetch, PrivateApiKeyFile, storedKeyOnly } from "./chat-completions.ts";
 import { isContextOverflowError } from "./compaction.ts";
+import { providerModelEfforts } from "./model-efforts.ts";
 
 export const FIREWORKS_PROVIDER = "fireworks";
 export const FIREWORKS_CONTEXT_WINDOW = 1_048_576;
@@ -52,18 +55,115 @@ export function fireworksKeyReader(
 }
 
 export function isForegroundSelection(selection: OperatorModelSelection): boolean {
-  return (
-    selection.instanceId === FOREGROUND_PROVIDER &&
-    isForegroundModel(selection.model) &&
-    selection.options.length === 1 &&
-    selection.options[0]?.id === "reasoningEffort" &&
-    selection.options[0].value === "high"
-  );
+  if (
+    selection.instanceId !== FOREGROUND_PROVIDER ||
+    !isForegroundModel(selection.model) ||
+    selection.options.length !== 1 ||
+    selection.options[0]?.id !== "reasoningEffort" ||
+    typeof selection.options[0].value !== "string"
+  )
+    return false;
+  return foregroundEfforts(selection.model).includes(selection.options[0].value);
 }
 
 const terra = evaluation?.arm === "terra";
 const label = terra ? "OpenAI" : "Fireworks";
 const ENDPOINT = terra ? "https://api.openai.com/v1" : "https://api.fireworks.ai/inference/v1";
+const FIREWORKS_CATALOG_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash";
+const TERRA_THINKING_MAP: NonNullable<Model<"openai-completions">["thinkingLevelMap"]> = {
+  off: null,
+  minimal: null,
+  low: null,
+  medium: null,
+  high: "high",
+  xhigh: null,
+  max: null,
+};
+
+const fireworksCatalogModels = fireworksProvider().getModels();
+
+function fireworksThinkingLevelMap(
+  id: string,
+): NonNullable<Model<"openai-completions">["thinkingLevelMap"]> {
+  if (terra) return TERRA_THINKING_MAP;
+  const catalogModel =
+    fireworksCatalogModels.find((model) => model.id === id) ??
+    fireworksCatalogModels.find((model) => model.id === FIREWORKS_CATALOG_MODEL);
+  if (!catalogModel?.thinkingLevelMap) {
+    throw new Error(`Missing Fireworks catalog thinkingLevelMap for ${id}`);
+  }
+  return catalogModel.thinkingLevelMap;
+}
+
+function foregroundModel(
+  id: string = FOREGROUND_MODEL,
+  baseUrl = ENDPOINT,
+): Model<"openai-completions"> {
+  if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
+  const checkpoint = id === FIREWORKS_1017_MODEL ? "1017" : "1214";
+  return {
+    id,
+    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
+    api: "openai-completions",
+    provider: FOREGROUND_PROVIDER,
+    baseUrl,
+    reasoning: true,
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: terra ? 128000 : FIREWORKS_CONTEXT_WINDOW,
+    maxTokens: MAX_OUTPUT,
+    thinkingLevelMap: fireworksThinkingLevelMap(id),
+    compat: {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: true,
+      maxTokensField: tokenLimit,
+      thinkingFormat: "openai",
+    },
+  };
+}
+
+const foregroundEffortCache = new Map<string, readonly string[]>();
+
+/** Provider-catalog reasoning efforts supported by the active foreground Brain model. */
+export function foregroundEfforts(id: string = FOREGROUND_MODEL): string[] {
+  let cached = foregroundEffortCache.get(id);
+  if (!cached) {
+    cached = providerModelEfforts(foregroundModel(id));
+    foregroundEffortCache.set(id, cached);
+  }
+  return [...cached];
+}
+
+/** Operator catalog entry for the Fireworks foreground Brain model, sourced from Pi's Fireworks catalog. */
+export function foregroundCatalog(id: string = FOREGROUND_MODEL): OperatorCatalog {
+  const model = foregroundModel(id);
+  const values = providerModelEfforts(model);
+  return {
+    providers: [
+      {
+        instanceId: FOREGROUND_PROVIDER,
+        displayName: label,
+        driverKind: "brain",
+        models: [
+          {
+            id: model.id,
+            label: model.name,
+            options: values.length
+              ? [
+                  {
+                    id: "reasoningEffort",
+                    values,
+                    default: values.includes("high") ? "high" : values[0],
+                  },
+                ]
+              : [],
+          },
+        ],
+      },
+    ],
+  };
+}
 // Route caps, deliberately below the limits of the hosted model.
 const MAX_OUTPUT = 8192;
 // Fireworks refuses some requests in short bursts while a router is overloaded.
@@ -137,27 +237,8 @@ export function fireworksRoute(
   baseUrl = ENDPOINT,
   id: string = FOREGROUND_MODEL,
 ) {
-  if (!isForegroundModel(id)) throw new Error("Unrecognized foreground model");
-  const checkpoint = id === FIREWORKS_1017_MODEL ? "1017" : "1214";
-  const model: Model<"openai-completions"> = {
-    id,
-    name: terra ? "GPT-6.1 Terra" : `DeepSeek V4.1 Flash ${checkpoint} Ultrafast`,
-    api: "openai-completions",
-    provider: FOREGROUND_PROVIDER,
-    baseUrl,
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: terra ? 128000 : FIREWORKS_CONTEXT_WINDOW,
-    maxTokens: MAX_OUTPUT,
-    compat: {
-      supportsStore: false,
-      supportsDeveloperRole: false,
-      supportsReasoningEffort: true,
-      maxTokensField: tokenLimit,
-      thinkingFormat: "openai",
-    },
-  };
+  const model = foregroundModel(id, baseUrl);
+  const allowedEfforts = new Set(providerModelEfforts(model));
   const models = createModels(
     keyFile
       ? {
@@ -229,7 +310,8 @@ export function fireworksRoute(
           validate(body) {
             if (
               body.model !== id ||
-              body.reasoning_effort !== "high" ||
+              typeof body.reasoning_effort !== "string" ||
+              !allowedEfforts.has(body.reasoning_effort) ||
               body.stream !== true ||
               !Array.isArray(body.messages) ||
               !body.messages.length ||
@@ -271,6 +353,6 @@ export function fireworksRoute(
     fetch: fetchFor(),
     fetchFor,
     streamOptions: { maxTokens: MAX_OUTPUT, maxRetries: 0 },
-    efforts: new Set(["high"]),
+    efforts: new Set<string>(getSupportedThinkingLevels(model)),
   };
 }

@@ -383,6 +383,8 @@ export type OperatorRuntimeOptions = Omit<
   operators: OperatorManagerContract & {
     /** Multi-driver managers can check the generation's own backend before a queue claim. */
     probeGeneration?(voiceSessionId: string, threadGeneration: number): Promise<void>;
+    /** Active Brain provider/model catalog entry for Operator effort settings. */
+    brainCapabilities?(): import("@overseer/protocol").BrainCapabilities;
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
   openAiRealtime?: {
@@ -749,7 +751,7 @@ const desktopLookups = {
   drive: { name: googleDriveReadToolName, error: "Drive lookup is unavailable." },
   window: {
     name: skyCuaObserveToolName,
-    error: "Window observation requires Fireworks Brain on high and a fresh selection.",
+    error: "Window observation requires Fireworks Brain and a fresh selection.",
   },
 };
 
@@ -3860,11 +3862,11 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
           omitted_models: provider.omittedModels,
           models: provider.models,
         })),
+      brainCapabilities:
+        options.brainCapabilities ?? (() => options.operators.brainCapabilities?.()),
       handleGeminiMessage: handleGeminiControl,
       createGeminiEphemeralToken: options.createGeminiEphemeralToken,
       geminiEnabled: options.geminiEnabled,
-      brainCredentialsConfigured: options.brainCredentialsConfigured,
-      brainProvider: options.brainProvider,
       createOpenAiCall: options.openAiRealtime
         ? async ({ sessionId, connectionEpoch, sdp, dcid, voiceCallId, toolContext }) => {
             const ownerEventId = latestSessionOwnerEventId(ledger.database, sessionId);

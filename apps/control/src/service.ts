@@ -6,7 +6,6 @@ import { createHash } from "node:crypto";
 import { latestSessionOwner } from "./ledger-projections.ts";
 import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts";
 import type { CameraSettingsRecord } from "./camera-settings.ts";
-import type { OperatorDriverOverride } from "./operator-driver-override.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -29,6 +28,7 @@ import {
   type ObsidianReadBinding,
 } from "./obsidian-read.ts";
 import type {
+  BrainCapabilities,
   CameraSettings,
   CameraSettingsUpdate,
   CommandEnvelope,
@@ -36,8 +36,6 @@ import type {
   EventEnvelope,
   GeminiControlClientMessage,
   GeminiControlServerMessage,
-  OperatorDriverSetting,
-  OperatorDriverUpdate,
   Provider,
   SessionOwner,
 } from "@overseer/protocol";
@@ -154,7 +152,6 @@ import {
   settingsCapabilitiesSchema,
   operatorModelChoiceSchema,
   cameraSettingsUpdateSchema,
-  operatorDriverUpdateSchema,
   problemReportRequestSchema,
   MAX_ATTACHMENT_TOTAL_BYTES,
   draftMessageSchema,
@@ -354,6 +351,8 @@ export type ControlServiceOptions = {
   threadModel?: (sessionId: string, choice?: OperatorModelChoice) => Promise<OperatorModelChoice>;
   /** Live operator model catalog for the settings capabilities response. */
   operatorCatalog?: (search?: string) => Promise<SettingsCapabilities["operator"]["providers"]>;
+  /** Active Brain provider/model catalog entry for settings capabilities. */
+  brainCapabilities?: () => BrainCapabilities | undefined;
   prepareSession?: (session: SessionBootstrap) => Promise<PreparedSession>;
   /** Clears in-process state of the generation a committed Reset superseded. */
   afterReset?: (sessionId: string) => void;
@@ -382,9 +381,6 @@ export type ControlServiceOptions = {
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
-  /** Whether the daemon was given a brain credential file; it is not read or checked here. */
-  brainCredentialsConfigured?: boolean;
-  brainProvider?: "fireworks";
   onSession?: (session: {
     callDevice?: CallDevice;
     voiceCallId?: string | null;
@@ -2612,6 +2608,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           } catch (error) {
             options.onError?.(error);
           }
+        const includeBrain = url.searchParams.get("includeBrain") === "1";
+        const brain = includeBrain ? options.brainCapabilities?.() : undefined;
         return json({
           ...SETTINGS_CAPABILITIES_BASE,
           realtime: {
@@ -2620,6 +2618,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
           },
           personas: ledger.personaCatalog(),
           operator,
+          ...(brain && { brain }),
         });
       }
       if (url.pathname === "/v1/settings/defaults" && request.method === "GET")
@@ -2639,53 +2638,6 @@ export function createControlService(options: ControlServiceOptions = {}) {
             code === "revision_conflict" ? 409 : 400,
             code === "revision_conflict" ? ledger.defaultSettings() : undefined,
           );
-        }
-      }
-      if (url.pathname === "/v1/settings/operator-driver") {
-        const setting = (override: OperatorDriverOverride): OperatorDriverSetting => ({
-          revision: override.revision,
-          override: override.driver,
-          environment: ledger.operatorDriver,
-          effective: override.driver ?? ledger.operatorDriver,
-          brain_credentials_configured: options.brainCredentialsConfigured === true,
-          ...(options.brainProvider && { brain_provider: options.brainProvider }),
-        });
-        if (request.method === "GET")
-          try {
-            return json(setting(ledger.operatorDriverOverride()));
-          } catch (error) {
-            return requestFailure(error, "unavailable", 503);
-          }
-        if (request.method === "PUT") {
-          let update: OperatorDriverUpdate;
-          try {
-            update = operatorDriverUpdateSchema.parse(
-              JSON.parse(await readBoundedRequestBody(request, 1024)),
-            );
-          } catch {
-            return settingsErrorResponse("invalid_request", "Invalid driver setting", 400);
-          }
-          try {
-            return json(
-              setting(
-                ledger.setOperatorDriverOverride(
-                  update.expectedRevision,
-                  update.driver,
-                  options.brainCredentialsConfigured === true,
-                ),
-              ),
-            );
-          } catch (error) {
-            if (busy(error)) return ledgerBusy();
-            const code = errorCode(error);
-            const known = code === "revision_conflict" || code === "brain_credentials_missing";
-            return settingsErrorResponse(
-              known ? code : "invalid_request",
-              safeMessage(error),
-              code === "revision_conflict" ? 409 : 400,
-              known ? setting(ledger.operatorDriverOverride()) : undefined,
-            );
-          }
         }
       }
       if (url.pathname === "/v1/settings/camera") {

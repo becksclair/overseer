@@ -5,7 +5,9 @@ import {
   AnthropicChildManager,
   anthropicAmbientSettings,
   BRAIN_PROVIDER,
+  brainCatalog,
   FOREGROUND_PROVIDER,
+  foregroundCatalog,
   isForegroundModel,
   BrainOperatorManager,
   type BrainDiagnostic,
@@ -14,7 +16,11 @@ import {
   OllamaCloudChildManager,
   ollamaCloudAmbientSettings,
 } from "@overseer/brain-operator";
-import type { OperatorModelChoice } from "@overseer/protocol";
+import {
+  resolveBrainEffort,
+  type BrainCapabilities,
+  type OperatorModelChoice,
+} from "@overseer/protocol";
 import {
   type OperatorAvailability,
   OperatorBackendError,
@@ -97,14 +103,28 @@ export function brainForegroundPrompt(
 }
 
 /**
- * `OVERSEER_OPERATOR_DRIVER` chooses the driver for generations created from now on: `brain` (the
- * default when unset) or `t3`. Existing generations keep the driver they were created on.
+ * Resolves the active Brain provider/model and its supported reasoning efforts from Pi's provider
+ * catalog so settings screens and session creation share one source of truth.
  */
-export function operatorDriverFromEnvironment(environment: NodeJS.ProcessEnv): OperatorDriver {
-  const value = environment.OVERSEER_OPERATOR_DRIVER;
-  if (value === undefined || value === "" || value === "brain") return "brain";
-  if (value === "t3") return "t3";
-  throw new Error(`OVERSEER_OPERATOR_DRIVER must be t3 or brain, not ${JSON.stringify(value)}`);
+export function brainCapabilitiesFor(providerId: string, modelId: string): BrainCapabilities {
+  const catalog = providerId === FOREGROUND_PROVIDER ? foregroundCatalog(modelId) : brainCatalog();
+  const provider = catalog.providers.find((entry) => entry.instanceId === providerId);
+  const model = provider?.models.find((entry) => entry.id === modelId);
+  const effortOption = model?.options.find((option) => option.id === "reasoningEffort");
+  const values = effortOption?.values ?? [];
+  return {
+    provider: providerId,
+    provider_label: provider?.displayName ?? providerId,
+    model: modelId,
+    model_label: model?.label ?? modelId,
+    effort: values.length
+      ? {
+          id: "reasoningEffort",
+          values: [...values],
+          ...(effortOption?.default !== undefined && { default: effortOption.default }),
+        }
+      : null,
+  };
 }
 
 /** The Codex model also serves scheduled learning. Only foreground sessions can select Fireworks. */
@@ -295,6 +315,7 @@ export class OperatorDrivers implements OperatorManagerContract {
   readonly #brain: BrainOperatorManager;
   readonly #brainModel: string;
   readonly #brainProvider: string;
+  readonly #brainCapabilities: BrainCapabilities;
   readonly #generationDriver: GenerationDriver;
 
   constructor(
@@ -309,7 +330,12 @@ export class OperatorDrivers implements OperatorManagerContract {
     this.#brain = brain.manager;
     this.#brainModel = brain.foreground?.model ?? brain.model;
     this.#brainProvider = brain.foreground?.provider ?? BRAIN_PROVIDER;
+    this.#brainCapabilities = brainCapabilitiesFor(this.#brainProvider, this.#brainModel);
     this.#generationDriver = generationDriver;
+  }
+
+  brainCapabilities(): BrainCapabilities {
+    return this.#brainCapabilities;
   }
 
   create(
@@ -320,17 +346,24 @@ export class OperatorDrivers implements OperatorManagerContract {
   ): Promise<OperatorContract> {
     if (this.#generationDriver(voiceSessionId, threadGeneration) !== "brain")
       return this.#t3.create(voiceSessionId, threadGeneration, model, runtimeMode);
-    // Only the Codex route inherits a T3 effort. Fireworks always requests high.
+    const effort = this.#resolveBrainEffort(model.options);
     const brainModel: OperatorModelSelection = {
       instanceId: this.#brainProvider,
       model: this.#brainModel,
-      options:
-        this.#brainProvider === FOREGROUND_PROVIDER
-          ? [{ id: "reasoningEffort", value: "high" }]
-          : model.options.filter((option) => option.id === "reasoningEffort"),
+      options: effort !== undefined ? [{ id: "reasoningEffort", value: effort }] : [],
     };
     // Without a credential the thread still opens; each prompt is then rejected as unavailable.
     return this.#brain.create(voiceSessionId, threadGeneration, brainModel, runtimeMode);
+  }
+
+  #resolveBrainEffort(options: OperatorModelSelection["options"]): string | undefined {
+    const capability = this.#brainCapabilities.effort;
+    if (!capability) return undefined;
+    const resolved = resolveBrainEffort(options, capability);
+    // Fireworks always requires a valid reasoning_effort; Codex preserves omitted effort when
+    // none was supplied, and falls back to its catalog default when an unsupported effort was.
+    if (this.#brainProvider === FOREGROUND_PROVIDER || resolved.hasOption) return resolved.value;
+    return undefined;
   }
 
   bind(target: OperatorTarget): Promise<OperatorContract> {

@@ -123,6 +123,7 @@ enum DeviceAPI {
         query.append(try "search=" + component(search))
       }
       if call.getBool("includeFavorites") == true { query.append("includeFavorites=1") }
+      if call.getBool("includeBrain") == true { query.append("includeBrain=1") }
       path = "/v1/settings/capabilities" + (query.isEmpty ? "" : "?" + query.joined(separator: "&"))
     case "getDefaultSettings", "patchDefaultSettings":
       path = "/v1/settings/defaults"

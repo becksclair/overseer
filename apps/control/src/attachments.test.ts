@@ -902,10 +902,10 @@ describe("attachments on a Brain generation", () => {
     ledger.close();
   });
 
-  test("the generation's pinned driver decides, not the override for new generations", async () => {
-    // A T3 generation still takes attachments after the override moves new generations to Brain.
+  test("the generation's pinned driver decides, not the ledger default for new generations", async () => {
+    // A T3 generation still takes attachments after the ledger default moves new generations to Brain.
     const t3 = setup();
-    t3.ledger.setOperatorDriverOverride(t3.ledger.operatorDriverOverride().revision, "brain");
+    t3.ledger.operatorDriver = "brain";
     const t3Upload = await uploadNotes(t3.store, t3.epoch);
     expect(
       t3.ledger.commitCommand(
@@ -919,9 +919,9 @@ describe("attachments on a Brain generation", () => {
     await t3.store.close();
     t3.ledger.close();
 
-    // A Brain generation still refuses them after the override moves new generations to T3.
+    // A Brain generation still refuses them after the ledger default moves new generations to T3.
     const brain = brainSetup();
-    brain.ledger.setOperatorDriverOverride(brain.ledger.operatorDriverOverride().revision, "t3");
+    brain.ledger.operatorDriver = "t3";
     const brainUpload = await uploadNotes(brain.store, brain.epoch);
     expect(() =>
       brain.ledger.commitCommand(

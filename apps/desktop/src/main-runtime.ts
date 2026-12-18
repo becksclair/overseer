@@ -1977,13 +1977,17 @@ ipcMain.handle("session-operator-model", (_event, sessionId: string, choice?: un
         },
   ),
 );
-ipcMain.handle("settings-capabilities", (_event, search?: string, includeFavorites?: boolean) => {
-  const params = new URLSearchParams();
-  if (search) params.set("search", search);
-  if (includeFavorites) params.set("includeFavorites", "1");
-  const query = params.toString();
-  return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
-});
+ipcMain.handle(
+  "settings-capabilities",
+  (_event, search?: string, includeFavorites?: boolean, includeBrain?: boolean) => {
+    const params = new URLSearchParams();
+    if (search) params.set("search", search);
+    if (includeFavorites) params.set("includeFavorites", "1");
+    if (includeBrain) params.set("includeBrain", "1");
+    const query = params.toString();
+    return controlHttpRequest(`/v1/settings/capabilities${query ? `?${query}` : ""}`);
+  },
+);
 ipcMain.handle("connection-preference-get", () => ({
   saved: connectionPreferenceView(readConnectionPreference(daemonDirectory)),
   active: remoteRoute
@@ -2028,16 +2032,6 @@ ipcMain.handle("settings-defaults-get", () => controlHttpRequest("/v1/settings/d
 ipcMain.handle("settings-defaults-patch", (_event, body) =>
   controlHttpRequest("/v1/settings/defaults", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }),
-);
-ipcMain.handle("settings-operator-driver-get", () =>
-  controlHttpRequest("/v1/settings/operator-driver"),
-);
-ipcMain.handle("settings-operator-driver-put", (_event, body) =>
-  controlHttpRequest("/v1/settings/operator-driver", {
-    method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   }),

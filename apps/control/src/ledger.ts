@@ -114,12 +114,6 @@ import {
   readCameraSettings,
   writeCameraSettings,
 } from "./camera-settings.ts";
-import {
-  migrateOperatorDriverOverride,
-  type OperatorDriverOverride,
-  readOperatorDriverOverride,
-  writeOperatorDriverOverride,
-} from "./operator-driver-override.ts";
 import { migrateWatchRules } from "./watch-rule-store.ts";
 import { migrateCodingWorkerJobs, migrateStockCodingJobs } from "./worker-jobs.ts";
 import { migratePortableMcpGrants } from "./portable-mcp-grants.ts";
@@ -878,7 +872,7 @@ export class Ledger {
   readonly plugins: PluginStateStore;
   readonly subagents: BrainSubagentStore;
   readonly usage: UsageStore;
-  /** The driver new generations are created on (OVERSEER_OPERATOR_DRIVER). */
+  /** The driver new generations are created on (always "brain" in production). */
   operatorDriver: OperatorDriverName = "brain";
 
   constructor(
@@ -1135,7 +1129,7 @@ export class Ledger {
       });
     if (version < 45)
       this.transaction(() => {
-        migrateOperatorDriverOverride(this.database);
+        // Legacy migration slot (operator_driver_override was removed; Brain is always the driver).
         this.database.exec("PRAGMA user_version = 45");
       });
     if (version < 46)
@@ -2517,22 +2511,6 @@ export class Ledger {
     });
   }
 
-  /** The driver override for new generations; null while the environment selector applies. */
-  operatorDriverOverride(): OperatorDriverOverride {
-    return readOperatorDriverOverride(this.database);
-  }
-
-  setOperatorDriverOverride(
-    expectedRevision: number,
-    driver: OperatorDriverName | null,
-    brainAllowed = true,
-  ): OperatorDriverOverride {
-    return this.transaction(() => {
-      this.assertNoGlobalDeletionFreezeInside();
-      return writeOperatorDriverOverride(this.database, expectedRevision, driver, brainAllowed);
-    });
-  }
-
   updateDefaultSettings(expectedRevision: number, input: unknown): DefaultSettingsRecord {
     const settings = selectableVoiceSettingsSchema.parse(input);
     this.#personas.get(settings.persona_id);
@@ -3656,9 +3634,8 @@ export class Ledger {
         contextStartSequence,
         now,
         now,
-        // Pinned here, in the transaction that creates the generation: later changes to the
-        // override or the selector apply only to generations created after them.
-        readOperatorDriverOverride(this.database).driver ?? this.operatorDriver,
+        // Pinned in the transaction that creates the generation (always "brain" in production).
+        this.operatorDriver,
       );
   }
 
