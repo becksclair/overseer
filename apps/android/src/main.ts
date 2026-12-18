@@ -7,10 +7,12 @@ import {
   SpokenFarewell,
   createOwningClientDeliveryController,
   defaultSettingsRecordSchema,
+  dbToLinearGain,
   deletionPreviewResponseSchema,
   owningClientSessionSchema,
   parseEventEnvelope,
   pluginsChangedControlMessageSchema,
+  resolveVoiceOptionOutputGainDb,
   sessionCatalogItemSchema,
   sessionCatalogPageSchema,
   sessionCatalogStatusSchema,
@@ -463,6 +465,17 @@ function setSessionConnection(label?: string) {
 }
 
 let openAiMedia: AndroidOpenAiMedia | undefined;
+let cachedSettingsPersonas: SettingsCapabilities["personas"] = [];
+let cachedDefaultPersonaId: string | undefined;
+let cachedDefaultVoiceId: string | undefined;
+
+function activeAndroidOutputGain(): number {
+  const personaId = thread.identity?.persona.id ?? cachedDefaultPersonaId;
+  if (!personaId) return 1;
+  const persona = cachedSettingsPersonas.find((item) => item.id === personaId);
+  const gainDb = resolveVoiceOptionOutputGainDb(persona?.voices, cachedDefaultVoiceId);
+  return dbToLinearGain(gainDb);
+}
 let activeOpenAiGeneration = 0;
 let activeOpenAiCallId: string | undefined;
 let openAiCallSignaled = false;
@@ -2325,6 +2338,7 @@ async function startOpenAiMedia(
       import.meta.env.VITE_OVERSEER_ANDROID_ACCEPTANCE_OPENAI_SENDONLY === "1",
       enabled,
       acceptance,
+      activeAndroidOutputGain(),
     );
     if (enabled !== callAudio.inputEnabled) await media.setInputEnabled(callAudio.inputEnabled);
     voiceCall.assertCurrent(generation);
@@ -3416,8 +3430,11 @@ async function loadSettings() {
   const capabilities = settingsCapabilitiesSchema.parse(
     await Native.getSettingsCapabilities({ includeBrain: true }),
   );
+  cachedSettingsPersonas = capabilities.personas;
   offerProviders(capabilities.realtime.providers);
   let defaults = defaultSettingsRecordSchema.parse(await Native.getDefaultSettings());
+  cachedDefaultPersonaId = defaults.settings.persona_id;
+  cachedDefaultVoiceId = defaults.settings.realtime.voice;
   const root = $("#settings");
   const settingsResult = $("#settings-result");
   const personaName = (personaId: string) =>
@@ -3536,6 +3553,8 @@ async function loadSettings() {
       );
       const personaChanged = defaults.settings.persona_id !== previousPersonaId;
       const voiceChanged = defaults.settings.realtime.voice !== previousVoice;
+      cachedDefaultPersonaId = defaults.settings.persona_id;
+      cachedDefaultVoiceId = defaults.settings.realtime.voice;
       const activePersonaId = thread.identity?.persona.id ?? selectedCatalogRecord?.persona.id;
       const usesDifferentPersona =
         activePersonaId !== undefined && activePersonaId !== defaults.settings.persona_id;

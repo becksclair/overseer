@@ -4,6 +4,7 @@ import {
   phoneLinePassphraseInputSchema,
   phoneLineSettingsSchema,
   phoneLineSettingsUpdateSchema,
+  type PersonaVoiceOption,
   type PhoneLineSettings,
   type PhoneLineSettingsUpdate,
 } from "@overseer/protocol";
@@ -17,7 +18,7 @@ export type PhoneLinePersonaOption = {
   displayName: string;
   revision: number;
   audience?: "private" | "public";
-  voices?: ReadonlyArray<{ id: string; label: string }>;
+  voices?: readonly PersonaVoiceOption[];
 };
 
 export type PhoneLineDraft = {

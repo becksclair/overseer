@@ -35,6 +35,7 @@ export interface NativeOpenAiBridge {
       callId?: string;
       inputEnabled?: boolean;
       measurePlayback?: boolean;
+      outputGain?: number;
     },
   ): Promise<{ sdp: string }>;
   answer(options: CallId & { sdp: string }): Promise<void>;
@@ -165,7 +166,12 @@ export class AndroidOpenAiMedia {
       this.#teardownEpoch = next.connectionEpoch;
   }
 
-  async connect(sendOnly: boolean, inputEnabled = true, measurePlayback = false) {
+  async connect(
+    sendOnly: boolean,
+    inputEnabled = true,
+    measurePlayback = false,
+    outputGain?: number,
+  ) {
     await Promise.all(this.#listeners);
     this.assertCurrent();
     const { sessionId, connectionEpoch, openaiDataChannelId } = this.session;
@@ -177,6 +183,9 @@ export class AndroidOpenAiMedia {
       ...(this.callId && { callId: this.callId }),
       ...(!inputEnabled && { inputEnabled }),
       ...(measurePlayback && { measurePlayback }),
+      ...(typeof outputGain === "number" && Number.isFinite(outputGain) && outputGain !== 1
+        ? { outputGain }
+        : {}),
     });
     this.assertCurrent();
     if (this.hooks.stage) {

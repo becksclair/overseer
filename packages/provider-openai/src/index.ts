@@ -497,6 +497,18 @@ export type LiveGatewayOptions = {
    * in-memory dialogue retention of locked utterances so spoken passphrases never leak.
    */
   isPhoneAuthLocked?: (voiceSessionId: string) => boolean;
+  /**
+   * Synchronous predicate returning true once an `owner_locked` phone call has permanently locked
+   * out (max failed attempts or timeout). Permits delegating a fixed, dialogue-free `end_phone_call`
+   * hangup without exposing any locked caller text.
+   */
+  isPhoneAuthLockedOut?: (voiceSessionId: string) => boolean;
+  /**
+   * Synchronous predicate returning true while a `phone_call` session is still untrusted
+   * (`external_public` or `owner_locked`), and false once verified as `owner_unlocked` so the
+   * unlocked owner regains normal task steering and cancellation.
+   */
+  isExternalPhoneSession?: (voiceSessionId: string) => boolean;
   /** Have OpenAI store each call (30 days) and hand its recording over after hang-up. */
   recordCalls?: boolean;
   /**
@@ -2746,6 +2758,10 @@ export class OpenAiLiveGateway {
       call.heldBack.set(finished, lockedNote);
       call.ordinary?.discard();
       call.ordinary?.privateContext();
+      if (turn.delegationId && this.opts.isPhoneAuthLockedOut?.(call.voiceSessionId) === true) {
+        void this.dispatchLockedOutPhoneHangup(call, turn.delegationId, turn.folded);
+        return;
+      }
       for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
         if (id) this.tell(call, id, lockedNote);
       }
@@ -3015,6 +3031,13 @@ export class OpenAiLiveGateway {
         if (call.analysis || orphan.analysis)
           return this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
         if (
+          call.sessionChannel === "phone_call" &&
+          this.opts.isPhoneAuthLockedOut?.(call.voiceSessionId) === true
+        ) {
+          void this.dispatchLockedOutPhoneHangup(call, delegationId);
+          return;
+        }
+        if (
           orphan.phoneLocked ||
           (call.sessionChannel === "phone_call" &&
             this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true)
@@ -3027,7 +3050,7 @@ export class OpenAiLiveGateway {
           const held = call.heldBack.get(turn);
           if (held) return this.tell(call, delegationId, held);
         }
-        if (call.sessionChannel === "phone_call") {
+        if (this.isExternalPhone(call)) {
           if (turn && call.claimed.has(turn) && call.work && index === call.dialogue.length - 1) {
             return this.fold(call, delegationId);
           }
@@ -3512,7 +3535,7 @@ export class OpenAiLiveGateway {
       }
       const inspection = this.inspection(call, request.turn, dialogue);
       const activeTask = this.opts.activeTask?.(call.voiceSessionId);
-      if (call.sessionChannel === "phone_call") {
+      if (this.isExternalPhone(call)) {
         if (delegationId !== undefined) {
           if (this.opts.isPhoneAuthLocked?.(call.voiceSessionId) !== true) {
             this.promoteNonVisualTurn(call, request.turn);
@@ -4691,6 +4714,45 @@ export class OpenAiLiveGateway {
       if (!this.append(call, "instructions", undefined, content, redactDiagnostic)) return;
       call.background.shift();
     }
+  }
+
+  /** True while a phone_call session is external/locked (false once verified as owner_unlocked). */
+  private isExternalPhone(call: ActiveCall): boolean {
+    if (call.sessionChannel !== "phone_call") return false;
+    return this.opts.isExternalPhoneSession
+      ? this.opts.isExternalPhoneSession(call.voiceSessionId)
+      : true;
+  }
+
+  /**
+   * Dispatches a fixed, dialogue-free `end_phone_call` hangup request once an `owner_locked`
+   * call has permanently locked out, ensuring zero locked caller utterances reach the operator.
+   */
+  private async dispatchLockedOutPhoneHangup(
+    call: ActiveCall,
+    delegationId: string,
+    folded: string[] = [],
+  ): Promise<void> {
+    if (call.closed) return;
+    let starting;
+    do await (starting = call.starting);
+    while (starting !== call.starting);
+    if (call.closed) return;
+    if (this.opts.isPhoneAuthLockedOut?.(call.voiceSessionId) !== true) {
+      for (const id of [delegationId, ...folded]) {
+        this.tell(call, id, openAiPrompts(call.locale).notWork);
+      }
+      return;
+    }
+    const hangupInstruction =
+      "Phone call owner verification is permanently locked out. End the call cleanly using end_phone_call.";
+    if (this.opts.activeTask?.(call.voiceSessionId) !== undefined) {
+      for (const id of folded) this.fold(call, id);
+      call.work?.folded.push(delegationId);
+      await this.emit(call, "steer_operator", delegationId, hangupInstruction);
+      return;
+    }
+    await this.emit(call, "delegate_to_operator", delegationId, hangupInstruction, folded);
   }
 
   /** Builds a concise phone-call handoff prompt with recent call turns for the sandboxed Brain operator. */

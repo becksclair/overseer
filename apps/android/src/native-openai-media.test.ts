@@ -294,3 +294,19 @@ test("transport negotiation without session.started times out and releases a que
     jest.useRealTimers();
   }
 });
+
+test("connect forwards non-unity outputGain to native offer", async () => {
+  const { media, native, answered, event } = harness(4, "gain-service");
+  const connecting = media.connect(false, true, false, 1.88);
+  await answered.promise;
+  event({ id: "call", message: '{"type":"session.started"}' });
+  await connecting;
+  expect(native.offer).toHaveBeenCalledWith({
+    id: "call",
+    callId: "gain-service",
+    dcid: 4,
+    sendOnly: false,
+    outputGain: 1.88,
+  });
+  await media.close();
+});

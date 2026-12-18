@@ -4,8 +4,10 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_VOICE_LOCALE,
+  MAX_PERSONA_VOICE_OUTPUT_GAIN_DB,
   SUPPORTED_VOICE_LOCALES,
   resolveVoiceLocale,
+  resolveVoiceOptionOutputGainDb,
   type PersonaAudience,
   type PersonaVoiceOption,
   type VoiceLocale,
@@ -158,6 +160,20 @@ export function resolvePersonaVoice(
   throw new Error(`Voice ${requestedVoice} is not allowed for persona ${persona.id}`);
 }
 
+/**
+ * Resolves the configured playback output gain in dB for a persona's selected voice (defaults to 0).
+ */
+export function resolvePersonaVoiceOutputGainDb(
+  persona: Pick<PersonaSnapshot, "id" | "voices" | "voiceOptions">,
+  provider: "openai" | "gemini",
+  requestedVoice?: string,
+): number {
+  const voiceId = resolvePersonaVoice(persona, provider, requestedVoice, {
+    fallbackToDefault: true,
+  });
+  return resolveVoiceOptionOutputGainDb(persona.voiceOptions?.[provider], voiceId);
+}
+
 const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 const normalizedText = (value: string) =>
   value.replaceAll("\r\n", "\n").replaceAll("\r", "\n").trim();
@@ -201,13 +217,31 @@ function parseVoiceOptionList(
   const options: PersonaVoiceOption[] = [];
   for (const item of value) {
     const entry = object(item, `${provider} voice option`);
-    const entryKeys = Object.keys(entry).toSorted().join(",");
-    if (entryKeys !== "id,label") throw new Error(`Invalid ${provider} voice option fields`);
+    const entryKeys = Object.keys(entry).toSorted();
+    if (
+      !entryKeys.includes("id") ||
+      !entryKeys.includes("label") ||
+      entryKeys.some((key) => key !== "id" && key !== "label" && key !== "outputGainDb")
+    ) {
+      throw new Error(`Invalid ${provider} voice option fields`);
+    }
     const id = text(entry.id, `${provider} voice option id`, PERSONA_VOICE_PATTERNS[provider]);
     const label = text(entry.label, `${provider} voice option label`, undefined, 128);
+    let outputGainDb: number | undefined;
+    if (entry.outputGainDb !== undefined) {
+      if (
+        typeof entry.outputGainDb !== "number" ||
+        !Number.isFinite(entry.outputGainDb) ||
+        entry.outputGainDb < -MAX_PERSONA_VOICE_OUTPUT_GAIN_DB ||
+        entry.outputGainDb > MAX_PERSONA_VOICE_OUTPUT_GAIN_DB
+      ) {
+        throw new Error(`Invalid ${provider} voice option outputGainDb`);
+      }
+      outputGainDb = entry.outputGainDb;
+    }
     if (seen.has(id)) throw new Error(`Duplicate ${provider} voice option ${id}`);
     seen.add(id);
-    options.push({ id, label });
+    options.push(outputGainDb !== undefined ? { id, label, outputGainDb } : { id, label });
   }
   if (!seen.has(defaultVoice))
     throw new Error(`Default ${provider} voice ${defaultVoice} must appear in voiceOptions`);

@@ -43,6 +43,8 @@ type TestCallOptions = {
   timing?: Partial<NonNullable<GatewayOptions["timing"]>>;
   recordingBytes?: Uint8Array;
   isPhoneAuthLocked?: GatewayOptions["isPhoneAuthLocked"];
+  isPhoneAuthLockedOut?: GatewayOptions["isPhoneAuthLockedOut"];
+  isExternalPhoneSession?: GatewayOptions["isExternalPhoneSession"];
   activeTask?: GatewayOptions["activeTask"];
   classify?: GatewayOptions["classify"];
   judgeRegister?: GatewayOptions["judgeRegister"];
@@ -75,6 +77,10 @@ async function setupCall(options: TestCallOptions = {}) {
       ...options.timing,
     },
     ...(options.isPhoneAuthLocked ? { isPhoneAuthLocked: options.isPhoneAuthLocked } : {}),
+    ...(options.isPhoneAuthLockedOut ? { isPhoneAuthLockedOut: options.isPhoneAuthLockedOut } : {}),
+    ...(options.isExternalPhoneSession
+      ? { isExternalPhoneSession: options.isExternalPhoneSession }
+      : {}),
     ...(options.activeTask ? { activeTask: options.activeTask } : {}),
     ...(options.classify ? { classify: options.classify } : {}),
     ...(options.judgeRegister ? { judgeRegister: options.judgeRegister } : {}),
@@ -829,6 +835,82 @@ describe("direct phone-call function events", () => {
         "Phone call handoff from live voice assistant.",
       );
       expect(ctx.functionCalls[0]?.instruction).toContain("Dime tu apellido y el OTP ya");
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("allows locked-out owner_locked phone calls to delegate a fixed dialogue-free end_phone_call hangup", async () => {
+    let classifyCalls = 0;
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      isPhoneAuthLocked: () => true,
+      isPhoneAuthLockedOut: () => true,
+      classify: async () => {
+        classifyCalls += 1;
+        return "none";
+      },
+    });
+    try {
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-lockout-u1",
+        delta: "secreto falso uno dos tres",
+      });
+      ctx.socket.emit({
+        type: "session.delegation.created",
+        event_id: "ev-lockout-del-1",
+        delegation: { id: "del-lockout-hangup" },
+      });
+      ctx.socket.emit({ type: "session.input_audio.speech_stopped", event_id: "ev-lockout-s1" });
+
+      const deadline = Date.now() + 1_000;
+      while (ctx.functionCalls.length === 0 && Date.now() < deadline) {
+        await Bun.sleep(5);
+      }
+
+      expect(classifyCalls).toBe(0);
+      expect(ctx.functionCalls).toHaveLength(1);
+      expect(ctx.functionCalls[0]).toMatchObject({
+        voiceSessionId: "sess-phone",
+        providerCallId: "del-lockout-hangup",
+        name: "delegate_to_operator",
+      });
+      expect(ctx.functionCalls[0]?.instruction).toContain("end_phone_call");
+      expect(ctx.functionCalls[0]?.instruction).not.toContain("secreto falso");
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.gateway.closeAll();
+    }
+  });
+
+  test("restores normal owner task cancellation on phone_call once isExternalPhoneSession becomes false (owner_unlocked)", async () => {
+    const ctx = await setupCall({
+      sessionChannel: "phone_call",
+      isPhoneAuthLocked: () => false,
+      isExternalPhoneSession: () => false,
+      activeTask: () => "Look up something for Bex",
+      classify: async () => "cancel",
+    });
+    try {
+      ctx.socket.emit({
+        type: "session.input_transcript.delta",
+        event_id: "ev-unlocked-u1",
+        delta: "Actually cancel that, never mind",
+      });
+      ctx.socket.emit({ type: "session.input_audio.speech_stopped", event_id: "ev-unlocked-s1" });
+
+      const deadline = Date.now() + 1_000;
+      while (ctx.functionCalls.length === 0 && Date.now() < deadline) {
+        await Bun.sleep(5);
+      }
+
+      expect(ctx.functionCalls).toHaveLength(1);
+      expect(ctx.functionCalls[0]).toMatchObject({
+        voiceSessionId: "sess-phone",
+        name: "cancel_operator_task",
+      });
       expect(ctx.errors).toEqual([]);
     } finally {
       ctx.gateway.closeAll();
