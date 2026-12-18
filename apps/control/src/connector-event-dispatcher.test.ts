@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ConnectorEventDispatcher,
+  connectorWatchEventId,
   formatPointerWatchEvent,
   LOAD_PLUGIN_SKILL_TOOL_NAME,
   READ_PLUGIN_REFERENCE_TOOL_NAME,
@@ -30,7 +31,7 @@ import { PortableMcpGrants } from "./portable-mcp-grants.ts";
 import { PortableMcpPool } from "./portable-mcp-pool.ts";
 import { resolvePortableMcpTarget } from "./portable-mcp-target.ts";
 import { generateWebhookSecret } from "./standard-webhooks.ts";
-import { WatchRuleStore } from "./watch-rule-store.ts";
+import { WatchRuleStore, WatchTriageBusyError } from "./watch-rule-store.ts";
 import { WatchRulesBroker, type WatchEventRecord } from "./watch-rules.ts";
 
 function chatActivityPayload(chatId: string) {
@@ -1588,6 +1589,167 @@ describe("ConnectorEventDispatcher", () => {
       expect(fixture.store.listReceiptsForSubscription(pausedSub.id)[0]!.dispatchState).toBe(
         "pending",
       );
+
+      await dispatcher.close();
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("transient ingest errors (WatchTriageBusyError and SQLITE_BUSY) keep receipts pending and retry until delivered", async () => {
+    using server = startMockMcpServer();
+    const fixture = await createTestFixture(server.url);
+    try {
+      const sub = fixture.createSubscription({
+        hydrationMode: "pointer_only",
+        deliveryAction: "nudge",
+      });
+      const receipt = fixture.recordReceipt(sub, {
+        webhookId: "wh_transient_retry",
+        payload: chatActivityPayload("alice@s.whatsapp.net"),
+      });
+
+      let attempts = 0;
+      const reportedErrors: unknown[] = [];
+      const flakyWatchRules = {
+        hasSeen: (eventId: string) => fixture.watchRules.hasSeen(eventId),
+        ingest: async (
+          input: Parameters<WatchRulesBroker["ingest"]>[0],
+          options?: Parameters<WatchRulesBroker["ingest"]>[1],
+        ) => {
+          attempts += 1;
+          if (attempts === 1) throw new WatchTriageBusyError();
+          if (attempts === 2) {
+            const busy = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            throw busy;
+          }
+          return fixture.watchRules.ingest(input, options);
+        },
+      } as unknown as WatchRulesBroker;
+
+      const dispatcher = new ConnectorEventDispatcher({
+        store: fixture.store,
+        pool: fixture.pool,
+        watchRules: flakyWatchRules,
+        transientRetryBaseMs: 20,
+        onError: (error) => reportedErrors.push(error),
+      });
+
+      await dispatcher.dispatchReceipt(receipt, sub);
+      // Immediately after the first transient failure, the receipt must remain pending, not failed.
+      expect(fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState).toBe("pending");
+      expect(reportedErrors.length).toBeGreaterThanOrEqual(1);
+
+      // Wait for exponential backoff retries (20ms + 40ms) to succeed on attempt 3.
+      const deadline = Date.now() + 2_000;
+      while (
+        Date.now() < deadline &&
+        fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState !== "dispatched"
+      ) {
+        await Bun.sleep(15);
+      }
+
+      expect(attempts).toBe(3);
+      expect(fixture.store.listReceiptsForSubscription(sub.id)[0]!.dispatchState).toBe(
+        "dispatched",
+      );
+      expect(fixture.delivered).toHaveLength(1);
+      expect(fixture.delivered[0]!.eventId).toBe(
+        connectorWatchEventId(sub.id, "wh_transient_retry"),
+      );
+
+      await dispatcher.close();
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("replayed batch with newer tail settles already-ingested prefix without duplicate alerts", async () => {
+    using server = startMockMcpServer();
+    const fixture = await createTestFixture(server.url);
+    try {
+      const gateSub = fixture.createSubscription({
+        arguments: { lane: "gate" },
+        hydrationMode: "read_only_summary",
+        deliveryAction: "badge",
+      });
+      const targetSub = fixture.createSubscription({
+        arguments: { lane: "target" },
+        hydrationMode: "pointer_only",
+        deliveryAction: "badge",
+      });
+
+      const gateReceipt = fixture.recordReceipt(gateSub, {
+        webhookId: "wh_gate",
+        payload: chatActivityPayload("gate@s.whatsapp.net"),
+      });
+      const r1 = fixture.recordReceipt(targetSub, {
+        webhookId: "wh_replay_1",
+        payload: chatActivityPayload("alice@s.whatsapp.net"),
+      });
+      const r2 = fixture.recordReceipt(targetSub, {
+        webhookId: "wh_replay_2",
+        payload: chatActivityPayload("alice@s.whatsapp.net"),
+      });
+      const r3 = fixture.recordReceipt(targetSub, {
+        webhookId: "wh_replay_3",
+        payload: chatActivityPayload("bob@s.whatsapp.net"),
+      });
+
+      // Simulate a prior process that committed [r1, r2] to watch_events (tail = wh_replay_2)
+      // and crashed before marking receipts dispatched, after which r3 also arrived.
+      const priorDelivered = await fixture.watchRules.ingest(
+        formatPointerWatchEvent(targetSub, [r1, r2]),
+      );
+      expect(priorDelivered?.eventId).toBe(connectorWatchEventId(targetSub.id, "wh_replay_2"));
+      expect(fixture.delivered).toHaveLength(1);
+
+      // Hold the single concurrency slot so [r1, r2, r3] coalesce into one replay batch.
+      const releaseGate = Promise.withResolvers<void>();
+      const gateStarted = Promise.withResolvers<void>();
+      const fakeBrain = createFakeBrain(async () => {
+        gateStarted.resolve();
+        await releaseGate.promise;
+        return { kind: "completed", text: "Gate done." };
+      });
+
+      const dispatcher = new ConnectorEventDispatcher({
+        store: fixture.store,
+        pool: fixture.pool,
+        watchRules: fixture.watchRules,
+        brain: fakeBrain.brain,
+        resolveModel: () => TEST_MODEL,
+        maxConcurrentHydrations: 1,
+      });
+
+      dispatcher.enqueueReceipt(gateReceipt, gateSub);
+      await gateStarted.promise;
+
+      dispatcher.enqueueReceipt(r1, targetSub);
+      dispatcher.enqueueReceipt(r2, targetSub);
+      dispatcher.enqueueReceipt(r3, targetSub);
+      releaseGate.resolve();
+      await dispatcher.drainPending();
+
+      // Only r3 should be delivered for targetSub; r1 and r2 must NOT duplicate an alert.
+      const targetDeliveries = fixture.delivered.filter((event) =>
+        event.eventId.startsWith(`connector:${targetSub.id}:`),
+      );
+      expect(targetDeliveries.map((event) => event.eventId)).toEqual([
+        connectorWatchEventId(targetSub.id, "wh_replay_2"),
+        connectorWatchEventId(targetSub.id, "wh_replay_3"),
+      ]);
+      expect(targetDeliveries[1]!.summary).toContain("bob@s.whatsapp.net");
+      expect(targetDeliveries[1]!.summary).not.toContain("alice@s.whatsapp.net");
+
+      const states = fixture.store
+        .listReceiptsForSubscription(targetSub.id)
+        .map((r) => [r.webhookId, r.dispatchState]);
+      expect(states).toEqual([
+        ["wh_replay_3", "dispatched"],
+        ["wh_replay_2", "dispatched"],
+        ["wh_replay_1", "dispatched"],
+      ]);
 
       await dispatcher.close();
     } finally {

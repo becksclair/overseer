@@ -169,7 +169,14 @@ export class WatchRulesBroker {
     this.store.clearUnread();
   }
 
-  async ingest(input: WatchEventInput): Promise<WatchEventRecord | undefined> {
+  hasSeen(eventId: string): boolean {
+    return this.store.hasSeen(eventId);
+  }
+
+  async ingest(
+    input: WatchEventInput,
+    options?: { onCommit?: () => void },
+  ): Promise<WatchEventRecord | undefined> {
     if (input.source === "connector" && !this.readOnlyConnectorLaneAvailable) {
       throw new Error(
         "Connector watch events require a verified read-only background instance (fail closed)",
@@ -223,7 +230,7 @@ export class WatchRulesBroker {
     const attempt: PendingCommit = {
       digest,
       commit: Promise.resolve().then(() =>
-        this.classifyAndRecord(event, attempt, input.preferredDelivery),
+        this.classifyAndRecord(event, attempt, input.preferredDelivery, options?.onCommit),
       ),
     };
     this.pendingCommits.set(eventId, attempt);
@@ -249,6 +256,7 @@ export class WatchRulesBroker {
     event: Omit<WatchEventRecord, "delivery">,
     pending: PendingCommit,
     preferredDelivery?: WatchDeliveryAction,
+    onCommit?: () => void,
   ): Promise<WatchEventRecord | undefined> {
     const { digest } = pending;
     const claim = digest ? this.store.triageClaim(event.eventId) : null;
@@ -261,11 +269,11 @@ export class WatchRulesBroker {
       )
         throw new WatchTriageBusyError();
       // The provider may already have charged. Never re-send or speak an uncertain result.
-      return this.commitEvent({ ...event, delivery: "badge" }, claim.token);
+      return this.commitEvent({ ...event, delivery: "badge" }, claim.token, onCommit);
     }
 
     if (preferredDelivery !== undefined) {
-      return this.commitEvent({ ...event, delivery: preferredDelivery });
+      return this.commitEvent({ ...event, delivery: preferredDelivery }, undefined, onCommit);
     }
 
     const matched = this.matchDeterministic(
@@ -300,10 +308,15 @@ export class WatchRulesBroker {
     return this.commitEvent(
       { ...event, ...(matched ? { matchedRuleId: matched.id } : {}), delivery },
       token,
+      onCommit,
     );
   }
 
-  private commitEvent(record: WatchEventRecord, token?: string): WatchEventRecord | undefined {
+  private commitEvent(
+    record: WatchEventRecord,
+    token?: string,
+    onCommit?: () => void,
+  ): WatchEventRecord | undefined {
     const unread =
       record.delivery === "badge" || (record.delivery === "nudge" && !!this.deliverNudge);
     if (
@@ -314,6 +327,7 @@ export class WatchRulesBroker {
         unread,
         this.maxUnread,
         token,
+        onCommit,
       )
     )
       return record;

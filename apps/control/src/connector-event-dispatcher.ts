@@ -23,6 +23,7 @@ import {
   type DiscoveredPortablePluginPackage,
 } from "./portable-plugins.ts";
 import type { WatchDeliveryAction, WatchEventInput, WatchRulesBroker } from "./watch-rules.ts";
+import { WatchTriageBusyError } from "./watch-rule-store.ts";
 
 const DEFAULT_MAX_CONCURRENT_HYDRATIONS = 4;
 const DEFAULT_HYDRATION_MAX_TURNS = 4;
@@ -30,6 +31,9 @@ const MIN_HYDRATION_MAX_TURNS = 1;
 const MAX_HYDRATION_MAX_TURNS = 8;
 const DEFAULT_HYDRATION_TIMEOUT_MS = 30_000;
 const MIN_HYDRATION_TIMEOUT_MS = 1_000;
+const DEFAULT_TRANSIENT_RETRY_BASE_MS = 1_000;
+const MIN_TRANSIENT_RETRY_BASE_MS = 10;
+const MAX_TRANSIENT_RETRY_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 600;
 const MAX_BATCH_RECEIPTS = 16;
 const MAX_TITLE_CHARS = 160;
@@ -76,6 +80,7 @@ export type ConnectorEventDispatcherOptions = {
   hydrationMaxTurns?: number;
   hydrationTimeoutMs?: number;
   maxOutputChars?: number;
+  transientRetryBaseMs?: number;
   onError?: (error: unknown) => void;
 };
 
@@ -100,7 +105,27 @@ type SubscriptionQueue = {
   pendingByWebhookId: Map<string, QueuedReceiptItem>;
   activeWebhookWaiters: Map<string, Array<() => void>>;
   activePromise?: Promise<void>;
+  retryAttempt: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
 };
+
+export function connectorWatchEventId(subscriptionId: string, webhookId: string): string {
+  return `connector:${subscriptionId}:${webhookId}`;
+}
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error && typeof error.code === "string" ? error.code : "";
+  if (/^SQLITE_(?:BUSY|LOCKED)/i.test(code)) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /SQLITE_(?:BUSY|LOCKED)|database(?: table)? is locked/i.test(message);
+}
+
+function isTransientIngestError(error: unknown): boolean {
+  if (error instanceof WatchTriageBusyError) return true;
+  if (error instanceof Error && error.name === "WatchTriageBusyError") return true;
+  return isSqliteBusyError(error);
+}
 
 class DispatcherClosedError extends Error {
   constructor() {
@@ -452,7 +477,7 @@ export function formatPointerWatchEvent(
       : latestReceipt.receivedAt;
 
   return {
-    eventId: `connector:${subscription.id}:${latestReceipt.webhookId}`,
+    eventId: connectorWatchEventId(subscription.id, latestReceipt.webhookId),
     source: "connector",
     subjectId: computeSubjectId(subscription, envelopes, secrets),
     kind: eventName,
@@ -646,6 +671,7 @@ export class ConnectorEventDispatcher {
   readonly #hydrationMaxTurns: number;
   readonly #hydrationTimeoutMs: number;
   readonly #maxOutputChars: number;
+  readonly #transientRetryBaseMs: number;
   readonly #onError?: (error: unknown) => void;
 
   readonly #queues = new Map<string, SubscriptionQueue>();
@@ -681,6 +707,12 @@ export class ConnectorEventDispatcher {
       MIN_HYDRATION_TIMEOUT_MS,
     );
     this.#maxOutputChars = clampInteger(options.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, 80);
+    this.#transientRetryBaseMs = clampInteger(
+      options.transientRetryBaseMs,
+      DEFAULT_TRANSIENT_RETRY_BASE_MS,
+      MIN_TRANSIENT_RETRY_BASE_MS,
+      MAX_TRANSIENT_RETRY_MS,
+    );
     this.#onError = options.onError;
   }
 
@@ -723,6 +755,10 @@ export class ConnectorEventDispatcher {
 
       const activePromises: Promise<void>[] = [];
       for (const queue of this.#queues.values()) {
+        if (queue.retryTimer) {
+          clearTimeout(queue.retryTimer);
+          queue.retryTimer = undefined;
+        }
         for (const item of queue.pending) {
           for (const resolve of item.waiters) resolve();
         }
@@ -761,6 +797,7 @@ export class ConnectorEventDispatcher {
         pending: [],
         pendingByWebhookId: new Map(),
         activeWebhookWaiters: new Map(),
+        retryAttempt: 0,
       };
       this.#queues.set(subscription.id, queue);
     }
@@ -786,11 +823,47 @@ export class ConnectorEventDispatcher {
     queue.pending.push(item);
     queue.pendingByWebhookId.set(receipt.webhookId, item);
 
-    if (!queue.active && !this.#readySet.has(subscription.id)) {
+    if (!queue.active && !queue.retryTimer && !this.#readySet.has(subscription.id)) {
       this.#readySet.add(subscription.id);
       this.#readySubscriptionIds.push(subscription.id);
     }
     this.#schedule();
+  }
+
+  #scheduleRetry(queue: SubscriptionQueue, retryItems: readonly QueuedReceiptItem[]): void {
+    if (this.#closed || retryItems.length === 0) return;
+
+    const prepend: QueuedReceiptItem[] = [];
+    for (const item of retryItems) {
+      if (queue.pendingByWebhookId.has(item.receipt.webhookId)) continue;
+      const cloned: QueuedReceiptItem = {
+        receipt: item.receipt,
+        subscription: item.subscription,
+        waiters: [],
+      };
+      queue.pendingByWebhookId.set(cloned.receipt.webhookId, cloned);
+      prepend.push(cloned);
+    }
+    if (prepend.length > 0) {
+      queue.pending.unshift(...prepend);
+    }
+
+    queue.retryAttempt += 1;
+    const delayMs = Math.min(
+      MAX_TRANSIENT_RETRY_MS,
+      this.#transientRetryBaseMs * 2 ** Math.min(queue.retryAttempt - 1, 6),
+    );
+    if (queue.retryTimer) clearTimeout(queue.retryTimer);
+    queue.retryTimer = setTimeout(() => {
+      queue.retryTimer = undefined;
+      if (this.#closed || queue.active || queue.pending.length === 0) return;
+      if (!this.#readySet.has(queue.subscriptionId)) {
+        this.#readySet.add(queue.subscriptionId);
+        this.#readySubscriptionIds.push(queue.subscriptionId);
+      }
+      this.#schedule();
+    }, delayMs);
+    queue.retryTimer.unref?.();
   }
 
   #schedule(): void {
@@ -840,7 +913,7 @@ export class ConnectorEventDispatcher {
   }
 
   async #runBatch(queue: SubscriptionQueue, batchItems: QueuedReceiptItem[]): Promise<void> {
-    const receipts = batchItems.map((item) => item.receipt);
+    let remainingItems: QueuedReceiptItem[] = batchItems;
     const shutdownAbort = new AbortController();
     this.#activeAborts.add(shutdownAbort);
 
@@ -852,6 +925,35 @@ export class ConnectorEventDispatcher {
         return;
       }
 
+      // If a prior run committed `watch_events` before settling `connector_event_receipts`
+      // (for example, after a crash or split-DB test), settle the already-delivered prefix
+      // without re-hydrating or alerting twice, even if newer webhooks joined the replay batch.
+      if (typeof this.#watchRules.hasSeen === "function") {
+        let seenIndex = -1;
+        for (let i = remainingItems.length - 1; i >= 0; i -= 1) {
+          const eventId = connectorWatchEventId(
+            subscription.id,
+            remainingItems[i]!.receipt.webhookId,
+          );
+          if (this.#watchRules.hasSeen(eventId)) {
+            seenIndex = i;
+            break;
+          }
+        }
+        if (seenIndex >= 0) {
+          const alreadyDeliveredIds = remainingItems
+            .slice(0, seenIndex + 1)
+            .map((item) => item.receipt.webhookId);
+          this.#store.markReceiptsDispatched(subscription.id, alreadyDeliveredIds);
+          remainingItems = remainingItems.slice(seenIndex + 1);
+          if (remainingItems.length === 0) {
+            queue.retryAttempt = 0;
+            return;
+          }
+        }
+      }
+
+      const receipts = remainingItems.map((item) => item.receipt);
       let eventToDeliver: WatchEventInput;
       if (subscription.hydrationMode === "read_only_summary") {
         eventToDeliver = await this.#prepareReadOnlySummaryEvent(
@@ -871,25 +973,43 @@ export class ConnectorEventDispatcher {
         return;
       }
 
+      const webhookIds = receipts.map((receipt) => receipt.webhookId);
+      let committedInTransaction = false;
       try {
-        await this.#watchRules.ingest(eventToDeliver);
+        await this.#watchRules.ingest(eventToDeliver, {
+          onCommit: () => {
+            this.#store.markReceiptsDispatched(subscription.id, webhookIds);
+            committedInTransaction = true;
+          },
+        });
       } catch (error) {
-        const scrubbed = scrubError(error, subscription);
-        for (const receipt of receipts) {
-          this.#store.markReceiptFailed(subscription.id, receipt.webhookId, scrubbed);
+        if (isTransientIngestError(error)) {
+          this.#reportError(error);
+          this.#scheduleRetry(queue, remainingItems);
+          return;
+        }
+        const scrubbed = scrubError(error, latestSub);
+        try {
+          this.#store.markReceiptsFailed(subscription.id, webhookIds, scrubbed);
+        } catch (markError) {
+          this.#reportError(markError);
         }
         this.#reportError(error);
         return;
       }
 
-      for (const receipt of receipts) {
-        this.#store.markReceiptDispatched(subscription.id, receipt.webhookId);
+      if (!committedInTransaction) {
+        this.#store.markReceiptsDispatched(subscription.id, webhookIds);
       }
+      queue.retryAttempt = 0;
     } catch (error) {
       if (this.#closed || shutdownAbort.signal.aborted || error instanceof DispatcherClosedError) {
         return;
       }
       this.#reportError(error);
+      if (isTransientIngestError(error)) {
+        this.#scheduleRetry(queue, remainingItems);
+      }
     } finally {
       this.#activeAborts.delete(shutdownAbort);
       for (const waiters of queue.activeWebhookWaiters.values()) {
@@ -900,12 +1020,12 @@ export class ConnectorEventDispatcher {
       queue.activePromise = undefined;
       this.#activeCount -= 1;
 
-      if (!this.#closed && queue.pending.length > 0) {
+      if (!this.#closed && queue.pending.length > 0 && !queue.retryTimer) {
         if (!this.#readySet.has(queue.subscriptionId)) {
           this.#readySet.add(queue.subscriptionId);
           this.#readySubscriptionIds.push(queue.subscriptionId);
         }
-      } else if (queue.pending.length === 0) {
+      } else if (queue.pending.length === 0 && !queue.retryTimer) {
         this.#queues.delete(queue.subscriptionId);
       }
 
