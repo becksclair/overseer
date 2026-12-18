@@ -11,8 +11,8 @@ import ARCoreGeospatial
 /// Because `ARSession` and `AVCaptureSession` cannot hold the rear camera simultaneously, the
 /// caller pauses `AVCaptureSession` before calling `runBurst(...)` and resumes it in `onComplete`.
 /// Once an acceptable VPS lock is obtained (or the burst times out / is cancelled), `ARSession` is
-/// paused and `GARSession` is released immediately so normal CoreMotion IMU fusion carries pose
-/// forward with zero continuous ARKit drain.
+/// paused and `GARSession` is released BEFORE `onComplete` is invoked so normal CoreMotion IMU
+/// fusion carries pose forward with zero continuous ARKit drain.
 final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
   struct Outcome: Sendable {
     let lock: GeospatialPoseMath.VpsLock?
@@ -21,18 +21,21 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
     let reason: String
   }
 
-  /// Kept strictly below server `LOST_AFTER_MS` (10s) so even a full burst timeout + AVFoundation
-  /// resume never drops the active camera session on the daemon.
-  private static let burstTimeoutSeconds: TimeInterval = 5.0
+  /// Kept below server `FROZEN_AFTER_MS` (3s) to match Android (`2.2s`), so an unsuccessful burst
+  /// never freezes camera answers or approaches `LOST_AFTER_MS` (10s).
+  private static let burstTimeoutSeconds: TimeInterval = 2.2
+  /// Reject near-vertical poses where `ARCamera` `+Y` (landscape-right) diverges from the display's
+  /// screen-up fallback in `CameraPoseMath`, which would otherwise corrupt the 60s IMU heading bias.
+  private static let maxLockPitchDeg: Double = 85.0
   private static let apiKeyPlistKey = "OverseerARCoreAPIKey"
 
   private let lock = NSLock()
   private var finished = false
   private var cancelled = false
-  private var bestLock: GeospatialPoseMath.VpsLock?
   private var arSession: ARSession?
   #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
   private var garSession: GARSession?
+  private var vpsFuture: GARVPSAvailabilityFuture?
   #endif
   private var timeoutWorkItem: DispatchWorkItem?
   private var imuHeadingProvider: (() -> Double?)?
@@ -103,12 +106,12 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
   }
 
   func cancel() {
+    lock.lock()
+    cancelled = true
+    lock.unlock()
+
     workQueue.async { [weak self] in
-      guard let self else { return }
-      self.lock.lock()
-      self.cancelled = true
-      self.lock.unlock()
-      self.finish(
+      self?.finish(
         Outcome(lock: nil, permanentFailure: false, cancelled: true, reason: "cancelled")
       )
     }
@@ -118,6 +121,8 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
   private func startSessions(apiKey: String) {
     lock.lock()
     let alreadyDone = finished || cancelled
+    let startLat = gpsLatAtStart
+    let startLon = gpsLonAtStart
     lock.unlock()
     if alreadyDone {
       finish(Outcome(lock: nil, permanentFailure: false, cancelled: true, reason: "cancelled"))
@@ -180,19 +185,9 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
     arConfig.isAutoFocusEnabled = true
 
     let timeout = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      self.lock.lock()
-      let candidate = self.bestLock
-      self.lock.unlock()
-      if let candidate {
-        self.finish(
-          Outcome(lock: candidate, permanentFailure: false, cancelled: false, reason: "best_on_timeout")
-        )
-      } else {
-        self.finish(
-          Outcome(lock: nil, permanentFailure: false, cancelled: false, reason: "timeout")
-        )
-      }
+      self?.finish(
+        Outcome(lock: nil, permanentFailure: false, cancelled: false, reason: "timeout")
+      )
     }
 
     lock.lock()
@@ -206,6 +201,57 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
     arSession = ar
     timeoutWorkItem = timeout
     lock.unlock()
+
+    if let lat = startLat, let lon = startLon {
+      let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+      if CLLocationCoordinate2DIsValid(coord) {
+        let future = gar.checkVPSAvailability(coordinate: coord) { [weak self] availability in
+          guard let self else { return }
+          self.workQueue.async { [weak self] in
+            guard let self else { return }
+            switch availability {
+            case .unavailable:
+              self.finish(
+                Outcome(
+                  lock: nil,
+                  permanentFailure: false,
+                  cancelled: false,
+                  reason: "vps_unavailable"
+                )
+              )
+            case .errorNotAuthorized:
+              self.finish(
+                Outcome(
+                  lock: nil,
+                  permanentFailure: true,
+                  cancelled: false,
+                  reason: "vps_not_authorized"
+                )
+              )
+            case .errorResourceExhausted:
+              self.finish(
+                Outcome(
+                  lock: nil,
+                  permanentFailure: true,
+                  cancelled: false,
+                  reason: "vps_resource_exhausted"
+                )
+              )
+            default:
+              break
+            }
+          }
+        }
+        lock.lock()
+        if finished || cancelled {
+          lock.unlock()
+          future.cancel()
+          return
+        }
+        vpsFuture = future
+        lock.unlock()
+      }
+    }
 
     workQueue.asyncAfter(deadline: .now() + Self.burstTimeoutSeconds, execute: timeout)
     ar.run(arConfig, options: [.resetTracking, .removeExistingAnchors])
@@ -225,32 +271,39 @@ final class GeospatialBurstLocalizer: NSObject, @unchecked Sendable {
   #endif
 
   private func finish(_ outcome: Outcome) {
-    lock.lock()
-    if finished {
+    let cb: ((Outcome) -> Void)? = autoreleasepool {
+      lock.lock()
+      if finished {
+        lock.unlock()
+        return nil
+      }
+      finished = true
+      let timeout = timeoutWorkItem
+      timeoutWorkItem = nil
+      let ar = arSession
+      arSession = nil
+      #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
+      let gar = garSession
+      garSession = nil
+      let future = vpsFuture
+      vpsFuture = nil
+      #endif
+      let callback = completion
+      completion = nil
+      imuHeadingProvider = nil
       lock.unlock()
-      return
-    }
-    finished = true
-    let timeout = timeoutWorkItem
-    timeoutWorkItem = nil
-    let ar = arSession
-    arSession = nil
-    #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
-    let gar = garSession
-    garSession = nil
-    #endif
-    let cb = completion
-    completion = nil
-    imuHeadingProvider = nil
-    bestLock = nil
-    lock.unlock()
 
-    timeout?.cancel()
-    ar?.delegate = nil
-    ar?.pause()
-    #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
-    _ = gar
-    #endif
+      timeout?.cancel()
+      #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
+      future?.cancel()
+      #endif
+      ar?.delegate = nil
+      ar?.pause()
+      #if canImport(ARCoreGARSession) && canImport(ARCoreGeospatial)
+      withExtendedLifetime(gar) {}
+      #endif
+      return callback
+    }
 
     cb?(outcome)
   }
@@ -293,7 +346,7 @@ extension GeospatialBurstLocalizer: ARSessionDelegate {
       finish(
         Outcome(
           lock: nil,
-          permanentFailure: false,
+          permanentFailure: true,
           cancelled: false,
           reason: "earth_resource_exhausted"
         )
@@ -310,6 +363,12 @@ extension GeospatialBurstLocalizer: ARSessionDelegate {
       let transform = earth.cameraGeospatialTransform
     else { return }
 
+    let coord = transform.coordinate
+    guard CLLocationCoordinate2DIsValid(coord),
+      coord.latitude.isFinite,
+      coord.longitude.isFinite
+    else { return }
+
     let q = transform.eastUpSouthQTarget
     guard let orientation = GeospatialPoseMath.fromEastUpSouthQuaternion(
       qx: Double(q.imag.x),
@@ -318,17 +377,22 @@ extension GeospatialBurstLocalizer: ARSessionDelegate {
       qw: Double(q.real)
     ), let headingDeg = orientation.headingDeg else { return }
 
+    guard abs(orientation.pitchDeg) <= Self.maxLockPitchDeg else { return }
+
     let hAcc = transform.horizontalAccuracy
     let yawAcc = transform.orientationYawAccuracy
-    guard hAcc.isFinite, hAcc >= 0.0, yawAcc.isFinite, yawAcc >= 0.0 else { return }
+    guard GeospatialPoseMath.isLockAcceptable(
+      horizontalAccuracyM: hAcc,
+      orientationYawAccuracyDeg: yawAcc
+    ) else { return }
 
     let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000.0)
     let imuHeadingAtLock = imuProvider?()
     let altitude = transform.altitude.isFinite ? transform.altitude : nil
 
     let candidate = GeospatialPoseMath.VpsLock(
-      latitude: transform.coordinate.latitude,
-      longitude: transform.coordinate.longitude,
+      latitude: coord.latitude,
+      longitude: coord.longitude,
       altitudeM: altitude,
       horizontalAccuracyM: hAcc,
       headingDeg: headingDeg,
@@ -338,30 +402,7 @@ extension GeospatialBurstLocalizer: ARSessionDelegate {
       gpsLonAtLock: gpsLon,
       lockedAtMs: nowMs
     )
-
-    if GeospatialPoseMath.isLockAcceptable(
-      horizontalAccuracyM: hAcc,
-      orientationYawAccuracyDeg: yawAcc
-    ) {
-      finish(Outcome(lock: candidate, permanentFailure: false, cancelled: false, reason: "locked"))
-      return
-    }
-
-    // Keep the tightest tracking transform seen during the burst if we fall just shy of the ideal
-    // threshold before the 5s timeout, provided it still meaningfully beats raw GPS.
-    if hAcc <= 15.0 && yawAcc <= 25.0 {
-      lock.lock()
-      if let existing = bestLock {
-        if hAcc < existing.horizontalAccuracyM
-          || (hAcc == existing.horizontalAccuracyM && yawAcc < existing.headingAccuracyDeg)
-        {
-          bestLock = candidate
-        }
-      } else {
-        bestLock = candidate
-      }
-      lock.unlock()
-    }
+    finish(Outcome(lock: candidate, permanentFailure: false, cancelled: false, reason: "locked"))
   }
 
   func session(_ session: ARSession, didFailWithError error: Error) {

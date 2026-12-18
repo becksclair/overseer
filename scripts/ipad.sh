@@ -27,10 +27,11 @@ fi
 
 bun run ios:sync
 arcore_ios_key=$(bun --no-env-file run scripts/release-config.ts --optional OVERSEER_ARCORE_IOS_API_KEY)
-xcconfig_file=$(mktemp "${TMPDIR:-/tmp}/overseer-ipad-arcore.XXXXXX.xcconfig")
-trap 'rm -f "$xcconfig_file"' EXIT
-chmod 600 "$xcconfig_file"
-printf 'OVERSEER_ARCORE_IOS_API_KEY = %s\n' "$arcore_ios_key" > "$xcconfig_file"
+xcconfig_dir=$(mktemp -d "${TMPDIR:-/tmp}/overseer-ipad-arcore.XXXXXX")
+trap 'rm -rf "$xcconfig_dir"' EXIT INT TERM
+chmod 700 "$xcconfig_dir"
+xcconfig_file="$xcconfig_dir/arcore.xcconfig"
+(umask 077 && printf 'OVERSEER_ARCORE_IOS_API_KEY = %s\n' "$arcore_ios_key" > "$xcconfig_file")
 
 destination='generic/platform=iOS'
 if [[ "$mode" == install ]]; then destination="platform=iOS,name=$device"; fi

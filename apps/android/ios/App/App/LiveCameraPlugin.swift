@@ -1,5 +1,6 @@
 import AVFoundation
 import Capacitor
+import CoreLocation
 import UIKit
 
 /// Explicit opt-in live camera plugin for iPadOS voice calls (designed for iPad Mini 8:
@@ -21,6 +22,9 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   @MainActor private var activeOverlay: LiveCameraOverlay?
   @MainActor private var pendingStartCall: CAPPluginCall?
   @MainActor private var awaitingCameraPermission = false
+  @MainActor private var awaitingLocationAccuracyPrompt = false
+  @MainActor private var requestedTempFullAccuracy = false
+  @MainActor private var tempAccuracyManager: CLLocationManager?
   @MainActor private var startToken: Int = 0
   private var lockObserver: NSObjectProtocol?
 
@@ -43,9 +47,13 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   }
 
   /// Called on `sceneWillResignActive`. Immediately stops any live capture, while letting an
-  /// active OS camera-permission prompt finish without cancelling the pending start call.
+  /// active OS camera-permission or temporary precise-location prompt finish without cancelling.
+  /// Genuine backgrounding still stops unconditionally via `sceneDidEnterBackground` -> `stopFromSystem`.
   @MainActor
   func resignActive() {
+    if awaitingLocationAccuracyPrompt {
+      return
+    }
     if activeSession != nil {
       _ = stopInternal(reason: "backgrounded", notifyServer: true, errorMessage: nil)
       return
@@ -142,6 +150,12 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         guard token == self.startToken, self.pendingStartCall === call else { return }
       }
 
+      let requestedFacing = call.getString("facing") == "user" ? "user" : "environment"
+      if requestedFacing == "environment" {
+        await self.requestTemporaryFullAccuracyIfNeeded()
+        guard token == self.startToken, self.pendingStartCall === call else { return }
+      }
+
       guard self.isForegroundActive(), self.audio?.id != nil else {
         self.pendingStartCall = nil
         call.reject("Return to the active voice call to start the camera", "NOT_FOREGROUND")
@@ -162,7 +176,6 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         reason: "restarting", notifyServer: true, errorMessage: nil, cancelPending: false
       )
 
-      let requestedFacing = call.getString("facing") == "user" ? "user" : "environment"
       let affectEnabled = call.getBool("affectEnabled") ?? false
       let recordTrace = call.getBool("recordTrace") ?? false
       let cameraId = UUID().uuidString.lowercased()
@@ -255,6 +268,13 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
         return
       }
       let nextFacing = call.getString("facing") == "user" ? "user" : "environment"
+      if nextFacing == "environment" {
+        let shouldContinue = await self.prepareFullAccuracyForActiveSession(session)
+        guard shouldContinue else {
+          call.reject("Camera stopped during switch", "CANCELLED")
+          return
+        }
+      }
       session.switchFacing(nextFacing) { [weak self] result in
         guard let self, self.activeSession === session else {
           call.reject("Camera stopped during switch", "CANCELLED")
@@ -328,12 +348,80 @@ final class LiveCameraPlugin: CAPPlugin, CAPBridgedPlugin {
   private func flipActive() {
     guard let session = activeSession else { return }
     let nextFacing = session.facing == "user" ? "environment" : "user"
-    session.switchFacing(nextFacing) { [weak self] result in
+    Task { @MainActor [weak self] in
       guard let self, self.activeSession === session else { return }
-      if case .success(let resolvedFacing) = result {
-        self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
-        self.notifyListeners("state", data: Self.statePayload(active: true, session: session, reason: nil))
+      if nextFacing == "environment" {
+        let shouldContinue = await self.prepareFullAccuracyForActiveSession(session)
+        guard shouldContinue else { return }
       }
+      session.switchFacing(nextFacing) { [weak self] result in
+        guard let self, self.activeSession === session else { return }
+        if case .success(let resolvedFacing) = result {
+          self.activeOverlay?.setFacing(resolvedFacing, recordingTrace: session.isRecordingTrace)
+          self.notifyListeners("state", data: Self.statePayload(active: true, session: session, reason: nil))
+        }
+      }
+    }
+  }
+
+  /// Coordinates an on-demand temporary precise-location prompt when flipping an already-active
+  /// session to the rear lens, suppressing `resignActive()` / `camera_interrupted` teardown while
+  /// the OS system sheet is visible while still tearing down if the app is backgrounded or remains
+  /// inactive afterward.
+  @MainActor
+  private func prepareFullAccuracyForActiveSession(_ session: LiveCameraSession) async -> Bool {
+    guard needsTemporaryFullAccuracyPrompt() else { return activeSession === session }
+    session.setPermissionPromptActive(true)
+    await requestTemporaryFullAccuracyIfNeeded()
+    session.setPermissionPromptActive(false)
+    guard activeSession === session else { return false }
+    if !isForegroundActive() {
+      _ = stopInternal(reason: "backgrounded", notifyServer: true, errorMessage: nil)
+      return false
+    }
+    session.refreshLocationAccuracy()
+    return true
+  }
+
+  @MainActor
+  private func needsTemporaryFullAccuracyPrompt() -> Bool {
+    guard GeospatialBurstLocalizer.isConfigured,
+      !requestedTempFullAccuracy,
+      !awaitingLocationAccuracyPrompt
+    else { return false }
+    let manager = CLLocationManager()
+    let auth = manager.authorizationStatus
+    return (auth == .authorizedWhenInUse || auth == .authorizedAlways)
+      && manager.accuracyAuthorization == .reducedAccuracy
+  }
+
+  @MainActor
+  private func requestTemporaryFullAccuracyIfNeeded() async {
+    guard needsTemporaryFullAccuracyPrompt() else { return }
+    let manager = CLLocationManager()
+    requestedTempFullAccuracy = true
+    awaitingLocationAccuracyPrompt = true
+    tempAccuracyManager = manager
+    defer {
+      tempAccuracyManager = nil
+      awaitingLocationAccuracyPrompt = false
+    }
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      var resumed = false
+      manager.requestTemporaryFullAccuracyAuthorization(
+        withPurposeKey: "OverseerGeospatialVPS"
+      ) { _ in
+        DispatchQueue.main.async {
+          guard !resumed else { return }
+          resumed = true
+          continuation.resume()
+        }
+      }
+    }
+
+    if UIApplication.shared.applicationState == .inactive {
+      await waitForApplicationActive(timeoutMs: 1_000)
     }
   }
 

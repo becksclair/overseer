@@ -117,6 +117,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var consecutiveUploadRejections = 0
   private var terminalCallbackSent = false
   private var cameraPausedForBurst = false
+  private var suppressInterruptionDepth = 0
   private var desiredFacingDuringBurst: String?
   private var pendingSwitchCompletions: [@MainActor (Result<String, Error>) -> Void] = []
   private var activeBurst: GeospatialBurstLocalizer?
@@ -134,7 +135,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   private var locationManager: CLLocationManager?
   private var lastLocation: CLLocation?
   private var hasFullLocationAccuracy = false
-  private var requestedTempFullAccuracy = false
 
   // Main-thread UI/Notification resources cleaned up synchronously or via captured references.
   private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
@@ -245,11 +245,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
       pendingUpload = nil
       stateLock.unlock()
       burstToCancel?.cancel()
-      if normalized == "environment" {
-        DispatchQueue.main.async { [weak self] in
-          self?.requestTemporaryFullAccuracyIfNeeded()
-        }
-      }
       return
     }
     if currentFacing == normalized {
@@ -261,12 +256,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     pendingUpload = nil
     stateLock.unlock()
 
-    if normalized == "environment" {
-      DispatchQueue.main.async { [weak self] in
-        self?.requestTemporaryFullAccuracyIfNeeded()
-      }
-    }
-
     sessionQueue.async { [weak self] in
       guard let self else {
         if let completion {
@@ -274,14 +263,41 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         }
         return
       }
-      guard !self.isClosed() else {
+      enum SwitchAction {
+        case closed
+        case deferred(GeospatialBurstLocalizer?)
+        case configure
+      }
+      let action = self.stateLock.withLock { () -> SwitchAction in
+        if self.closed || self.terminalCallbackSent {
+          return .closed
+        }
+        if self.cameraPausedForBurst {
+          self.desiredFacingDuringBurst = normalized
+          if let completion { self.pendingSwitchCompletions.append(completion) }
+          self.pendingUpload = nil
+          return .deferred(normalized == "user" ? self.activeBurst : nil)
+        }
+        return .configure
+      }
+      switch action {
+      case .closed:
         if let completion {
           DispatchQueue.main.async { completion(.failure(DeviceError("Camera is closed", "CANCELLED"))) }
         }
         return
+      case .deferred(let burstToCancel):
+        burstToCancel?.cancel()
+        return
+      case .configure:
+        break
       }
       do {
         try self.configureSession(requestedFacing: normalized)
+        guard !self.isClosed() else { return }
+        if !self.captureSession.isRunning {
+          self.captureSession.startRunning()
+        }
         let resolvedFacing = self.facing
         if let completion {
           DispatchQueue.main.async { completion(.success(resolvedFacing)) }
@@ -575,7 +591,7 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         object: self.captureSession,
         queue: .main
       ) { [weak self] _ in
-        guard let self, !self.isCameraPausedForBurst() else { return }
+        guard let self, !self.isCameraInterruptionSuppressed() else { return }
         self.callbacks.onStoppedByServer("camera_interrupted")
       }
       self.runtimeErrorObserver = NotificationCenter.default.addObserver(
@@ -583,8 +599,9 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
         object: self.captureSession,
         queue: .main
       ) { [weak self] note in
+        guard let self, !self.isCameraInterruptionSuppressed() else { return }
         let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
-        self?.callbacks.onError(err?.localizedDescription ?? "Camera session error")
+        self.callbacks.onError(err?.localizedDescription ?? "Camera session error")
       }
       self.orientationObserver = NotificationCenter.default.addObserver(
         forName: UIDevice.orientationDidChangeNotification,
@@ -679,52 +696,57 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     }
   }
 
+  private static func isLocationAuthorized(_ status: CLAuthorizationStatus) -> Bool {
+    status == .authorizedWhenInUse || status == .authorizedAlways
+  }
+
+  @MainActor
+  func setPermissionPromptActive(_ active: Bool) {
+    if active {
+      stateLock.withLock { suppressInterruptionDepth += 1 }
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.stateLock.withLock {
+          self.suppressInterruptionDepth = max(0, self.suppressInterruptionDepth - 1)
+        }
+      }
+    }
+  }
+
+  @MainActor
+  func refreshLocationAccuracy() {
+    guard !isClosed(), let manager = locationManager else { return }
+    let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
+    let fullAccuracy = authorized && manager.accuracyAuthorization == .fullAccuracy
+    sensorLock.withLock {
+      if !authorized { lastLocation = nil }
+      hasFullLocationAccuracy = fullAccuracy
+    }
+  }
+
   @MainActor
   private func startForegroundLocation() {
     let manager = CLLocationManager()
     manager.delegate = self
     manager.desiredAccuracy = kCLLocationAccuracyBest
     manager.distanceFilter = 1.0
-    let fullAccuracy = manager.accuracyAuthorization == .fullAccuracy
+    let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
+    let fullAccuracy = authorized && manager.accuracyAuthorization == .fullAccuracy
     sensorLock.lock()
     hasFullLocationAccuracy = fullAccuracy
-    if let cached = manager.location,
+    if authorized,
+      let cached = manager.location,
       cached.horizontalAccuracy >= 0,
       abs(cached.timestamp.timeIntervalSinceNow) <= Self.maxCachedLocationAgeSec
     {
       lastLocation = cached
+    } else if !authorized {
+      lastLocation = nil
     }
     sensorLock.unlock()
     manager.startUpdatingLocation()
     locationManager = manager
-    if !fullAccuracy && facing == "environment" {
-      requestTemporaryFullAccuracyIfNeeded()
-    }
-  }
-
-  @MainActor
-  private func requestTemporaryFullAccuracyIfNeeded() {
-    guard !isClosed(),
-      GeospatialBurstLocalizer.isConfigured,
-      let manager = locationManager,
-      manager.accuracyAuthorization == .reducedAccuracy
-    else { return }
-    let shouldAsk = sensorLock.withLock { () -> Bool in
-      if requestedTempFullAccuracy { return false }
-      requestedTempFullAccuracy = true
-      return true
-    }
-    guard shouldAsk else { return }
-    manager.requestTemporaryFullAccuracyAuthorization(withPurposeKey: "OverseerGeospatialVPS") {
-      [weak self] _ in
-      Task { @MainActor [weak self] in
-        guard let self, !self.isClosed(), let current = self.locationManager else { return }
-        let granted = current.accuracyAuthorization == .fullAccuracy
-        self.sensorLock.withLock {
-          self.hasFullLocationAccuracy = granted
-        }
-      }
-    }
   }
 
   private func stopSensorsAndObservers() {
@@ -736,7 +758,6 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     hasGyro = false
     peakAngularVelDegPerSec = 0
     hasFullLocationAccuracy = false
-    requestedTempFullAccuracy = false
     sensorLock.unlock()
 
     let teardown = {
@@ -774,18 +795,28 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
   }
 
   func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-    guard !isClosed(), let fix = locations.last, fix.horizontalAccuracy >= 0 else { return }
+    guard !isClosed() else { return }
+    let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
+    let full = authorized && manager.accuracyAuthorization == .fullAccuracy
     sensorLock.lock()
-    lastLocation = fix
-    hasFullLocationAccuracy = manager.accuracyAuthorization == .fullAccuracy
+    hasFullLocationAccuracy = full
+    if !authorized {
+      lastLocation = nil
+    } else if let fix = locations.last, fix.horizontalAccuracy >= 0 {
+      lastLocation = fix
+    }
     sensorLock.unlock()
   }
 
   func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
     guard !isClosed() else { return }
-    let full = manager.accuracyAuthorization == .fullAccuracy
+    let authorized = Self.isLocationAuthorized(manager.authorizationStatus)
+    let full = authorized && manager.accuracyAuthorization == .fullAccuracy
     sensorLock.lock()
     hasFullLocationAccuracy = full
+    if !authorized {
+      lastLocation = nil
+    }
     sensorLock.unlock()
   }
 
@@ -793,8 +824,8 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
     // Location is optional; never disrupt live camera capture.
   }
 
-  private func isCameraPausedForBurst() -> Bool {
-    stateLock.withLock { cameraPausedForBurst }
+  private func isCameraInterruptionSuppressed() -> Bool {
+    stateLock.withLock { cameraPausedForBurst || suppressInterruptionDepth > 0 }
   }
 
   private func currentImuHeading(facing activeFacing: String) -> Double? {
@@ -838,10 +869,10 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
           return false
         }
         self.cameraPausedForBurst = true
+        self.suppressInterruptionDepth += 1
         self.desiredFacingDuringBurst = nil
         self.activeBurst = burst
         self.bindGeneration += 1
-        self.pendingUpload = nil
         return true
       }
       guard shouldRun else {
@@ -883,16 +914,29 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
 
         self.sessionQueue.async { [weak self] in
           guard let self else { return }
-          let (isSessionClosed, targetFacing, switchCompletions) = self.stateLock.withLock {
-            () -> (Bool, String, [@MainActor (Result<String, Error>) -> Void]) in
-            self.cameraPausedForBurst = false
+          let releaseSuppressionOnMain = { [weak self] in
+            DispatchQueue.main.async {
+              guard let self else { return }
+              self.stateLock.withLock {
+                self.suppressInterruptionDepth = max(0, self.suppressInterruptionDepth - 1)
+              }
+            }
+          }
+
+          let (isSessionClosed, initialTarget) = self.stateLock.withLock { () -> (Bool, String) in
             let desired = self.desiredFacingDuringBurst ?? self.currentFacing
             self.desiredFacingDuringBurst = nil
-            let completions = self.pendingSwitchCompletions
-            self.pendingSwitchCompletions.removeAll()
-            return (self.closed || self.terminalCallbackSent, desired, completions)
+            return (self.closed || self.terminalCallbackSent, desired)
           }
           if isSessionClosed {
+            let switchCompletions = self.stateLock.withLock {
+              () -> [@MainActor (Result<String, Error>) -> Void] in
+              self.cameraPausedForBurst = false
+              let completions = self.pendingSwitchCompletions
+              self.pendingSwitchCompletions.removeAll()
+              return completions
+            }
+            releaseSuppressionOnMain()
             if !switchCompletions.isEmpty {
               DispatchQueue.main.async {
                 let err = DeviceError("Camera is closed", "CANCELLED")
@@ -901,17 +945,69 @@ final class LiveCameraSession: NSObject, CLLocationManagerDelegate, @unchecked S
             }
             return
           }
+
           do {
+            var targetFacing = initialTarget
             try self.configureSession(requestedFacing: targetFacing)
-            guard !self.isClosed() else { return }
+            guard !self.isClosed() else {
+              self.stateLock.withLock { self.cameraPausedForBurst = false }
+              releaseSuppressionOnMain()
+              return
+            }
             self.captureSession.startRunning()
-            let resolved = self.facing
-            if !switchCompletions.isEmpty {
+
+            // Re-check once in case `switchFacing` arrived while `configureSession`/`startRunning`
+            // was still executing with `cameraPausedForBurst == true`.
+            while !self.isClosed() {
+              let lateDesired = self.stateLock.withLock { () -> String? in
+                guard let next = self.desiredFacingDuringBurst, next != targetFacing else {
+                  self.desiredFacingDuringBurst = nil
+                  return nil
+                }
+                self.desiredFacingDuringBurst = nil
+                return next
+              }
+              guard let lateDesired else { break }
+              targetFacing = lateDesired
+              try self.configureSession(requestedFacing: targetFacing)
+              guard !self.isClosed() else { break }
+              if !self.captureSession.isRunning {
+                self.captureSession.startRunning()
+              }
+            }
+
+            let (closedDuringResume, switchCompletions) = self.stateLock.withLock {
+              () -> (Bool, [@MainActor (Result<String, Error>) -> Void]) in
+              self.cameraPausedForBurst = false
+              self.desiredFacingDuringBurst = nil
+              let completions = self.pendingSwitchCompletions
+              self.pendingSwitchCompletions.removeAll()
+              return (self.closed || self.terminalCallbackSent, completions)
+            }
+            releaseSuppressionOnMain()
+            if closedDuringResume {
+              if !switchCompletions.isEmpty {
+                DispatchQueue.main.async {
+                  let err = DeviceError("Camera is closed", "CANCELLED")
+                  for cb in switchCompletions { cb(.failure(err)) }
+                }
+              }
+            } else if !switchCompletions.isEmpty {
+              let resolved = self.facing
               DispatchQueue.main.async {
                 for cb in switchCompletions { cb(.success(resolved)) }
               }
             }
           } catch {
+            let switchCompletions = self.stateLock.withLock {
+              () -> [@MainActor (Result<String, Error>) -> Void] in
+              self.cameraPausedForBurst = false
+              self.desiredFacingDuringBurst = nil
+              let completions = self.pendingSwitchCompletions
+              self.pendingSwitchCompletions.removeAll()
+              return completions
+            }
+            releaseSuppressionOnMain()
             let message = (error as? DeviceError)?.message ?? error.localizedDescription
             DispatchQueue.main.async {
               for cb in switchCompletions { cb(.failure(error)) }

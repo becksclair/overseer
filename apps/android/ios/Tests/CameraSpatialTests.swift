@@ -372,8 +372,108 @@ func testGeospatialPoseMath() {
   )
   check(expired == nil, "lock older than 60s expires")
 
-  // 4. BurstPolicy gates, cooldowns, drift re-burst, and permanent disable.
+  // Roll invariance: rotating around optical Z by ±90° (portrait vs landscape iPad) preserves
+  // optical-axis headingDeg and pitchDeg for non-vertical poses.
+  let yawEast = (qx: 0.0, qy: -sin(Double.pi / 4.0), qz: 0.0, qw: cos(Double.pi / 4.0))
+  let roll90 = (qx: 0.0, qy: 0.0, qz: sin(Double.pi / 4.0), qw: cos(Double.pi / 4.0))
+  let rollNeg90 = (qx: 0.0, qy: 0.0, qz: -sin(Double.pi / 4.0), qw: cos(Double.pi / 4.0))
+  func quatMul(
+    _ a: (qx: Double, qy: Double, qz: Double, qw: Double),
+    _ b: (qx: Double, qy: Double, qz: Double, qw: Double)
+  ) -> (qx: Double, qy: Double, qz: Double, qw: Double) {
+    (
+      qx: a.qw * b.qx + a.qx * b.qw + a.qy * b.qz - a.qz * b.qy,
+      qy: a.qw * b.qy - a.qx * b.qz + a.qy * b.qw + a.qz * b.qx,
+      qz: a.qw * b.qz + a.qx * b.qy - a.qy * b.qx + a.qz * b.qw,
+      qw: a.qw * b.qw - a.qx * b.qx - a.qy * b.qy - a.qz * b.qz
+    )
+  }
+  let eastRollPos = quatMul(yawEast, roll90)
+  let eastRollNeg = quatMul(yawEast, rollNeg90)
+  let eastRollPosPose = GeospatialPoseMath.fromEastUpSouthQuaternion(
+    qx: eastRollPos.qx, qy: eastRollPos.qy, qz: eastRollPos.qz, qw: eastRollPos.qw
+  )
+  let eastRollNegPose = GeospatialPoseMath.fromEastUpSouthQuaternion(
+    qx: eastRollNeg.qx, qy: eastRollNeg.qy, qz: eastRollNeg.qz, qw: eastRollNeg.qw
+  )
+  checkClose(eastRollPosPose?.headingDeg ?? -1, 90.0, eps: 1e-4, "roll +90 preserves East heading")
+  checkClose(eastRollPosPose?.pitchDeg ?? -99, 0.0, eps: 1e-4, "roll +90 preserves level pitch")
+  checkClose(eastRollNegPose?.headingDeg ?? -1, 90.0, eps: 1e-4, "roll -90 preserves East heading")
+  checkClose(eastRollNegPose?.pitchDeg ?? -99, 0.0, eps: 1e-4, "roll -90 preserves level pitch")
+
+  // Near-vertical pose (pointing straight up: +90° around X) reports pitchDeg ~ +90° so
+  // GeospatialBurstLocalizer's |pitch| <= 85° gate rejects it cleanly.
+  let straightUp = GeospatialPoseMath.fromEastUpSouthQuaternion(
+    qx: sin(Double.pi / 4.0), qy: 0, qz: 0, qw: cos(Double.pi / 4.0)
+  )
+  checkClose(straightUp?.pitchDeg ?? 0, 90.0, eps: 1e-4, "straight-up pose reports +90 deg pitch")
+  check(straightUp?.headingDeg != nil, "near-vertical fallback still yields finite heading")
+
+  // 3. IMU bias fusion + GPS baseline drift + expiry + nil fallbacks.
+  let noLiveImu = GeospatialPoseMath.fuseWithImu(
+    lock: lock,
+    liveImuHeadingDeg: nil,
+    liveGpsLat: 39.57540,
+    liveGpsLon: -0.3260,
+    nowMs: 5_000
+  )
+  checkClose(noLiveImu?.headingDeg ?? -1, 10.0, eps: 1e-6, "nil live IMU falls back to lock heading")
+
+  let lockWithoutImuOrGpsBaseline = GeospatialPoseMath.VpsLock(
+    latitude: 39.5750,
+    longitude: -0.3260,
+    altitudeM: nil,
+    horizontalAccuracyM: 1.5,
+    headingDeg: 45.0,
+    headingAccuracyDeg: 5.0,
+    imuHeadingAtLockDeg: nil,
+    gpsLatAtLock: nil,
+    gpsLonAtLock: nil,
+    lockedAtMs: 1_000
+  )
+  let noLockImu = GeospatialPoseMath.fuseWithImu(
+    lock: lockWithoutImuOrGpsBaseline,
+    liveImuHeadingDeg: 120.0,
+    liveGpsLat: 39.57505,
+    liveGpsLon: -0.3260,
+    nowMs: 5_000
+  )
+  checkClose(
+    noLockImu?.headingDeg ?? -1, 45.0, eps: 1e-6,
+    "nil imuHeadingAtLock falls back to lock heading"
+  )
+  let vpsFallbackDrift = GeospatialPoseMath.fuseWithImu(
+    lock: lockWithoutImuOrGpsBaseline,
+    liveImuHeadingDeg: 120.0,
+    liveGpsLat: 39.57535, // ~39m from VPS lat/lon when gpsLatAtLock is nil
+    liveGpsLon: -0.3260,
+    nowMs: 5_000
+  )
+  check(vpsFallbackDrift == nil, "nil gpsLatAtLock falls back to VPS coordinate for >25m drift")
+
+  // 4. BurstPolicy gates, cooldowns, age expiry, cancel, drift re-burst, and permanent disable.
   let policy = GeospatialPoseMath.BurstPolicy()
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: false, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 500, nowMs: 1_000
+    ),
+    "unconfigured ARCore never triggers VPS burst"
+  )
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 150, gpsAgeMs: 500, nowMs: 1_000
+    ),
+    "coarse GPS (>100m) never triggers VPS burst"
+  )
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 31_000, nowMs: 1_000
+    ),
+    "stale GPS (>30s) never triggers VPS burst"
+  )
   check(
     !policy.shouldStartBurst(
       facing: "user", arCoreConfigured: true, fineLocationGranted: true,
@@ -397,6 +497,15 @@ func testGeospatialPoseMath() {
   )
   check(policy.tryBeginBurst(), "tryBeginBurst succeeds once")
   check(!policy.tryBeginBurst(), "tryBeginBurst blocks concurrent burst")
+  policy.recordBurstCancelled()
+  check(
+    policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.575, gpsLon: -0.326, gpsAccuracyM: 12, gpsAgeMs: 500, nowMs: 1_500
+    ),
+    "cancelled burst clears in-progress flag without starting 30s failure cooldown"
+  )
+  check(policy.tryBeginBurst(), "tryBeginBurst succeeds again after cancellation")
   policy.recordBurstSucceeded(lock)
 
   // Within 12s success cooldown, even 35m drift does not immediately re-burst.
@@ -406,6 +515,21 @@ func testGeospatialPoseMath() {
       gpsLat: 39.5758, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 10_000
     ),
     "12s success re-burst cooldown prevents multipath thrashing"
+  )
+  // Stationary before 60s lock expiry does not re-burst; after 60s expiry re-bursts.
+  check(
+    !policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.57540, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 55_000
+    ),
+    "stationary fresh lock (<60s) does not re-burst"
+  )
+  check(
+    policy.shouldStartBurst(
+      facing: "environment", arCoreConfigured: true, fineLocationGranted: true,
+      gpsLat: 39.57540, gpsLon: -0.3260, gpsAccuracyM: 10, gpsAgeMs: 500, nowMs: 62_000
+    ),
+    "lock older than 60s triggers age-based re-burst even when stationary"
   )
   // After 12s cooldown with >25m drift from lock GPS baseline, re-burst triggers.
   check(
