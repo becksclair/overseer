@@ -491,6 +491,16 @@ test("assistant names localize hangup requests without hardcoding Kate", () => {
   expect(isSpokenHangupRequest("Marta, hang up", { assistantName: "Marta" })).toBe(true);
   expect(isSpokenHangupRequest("Kate, hang up", { assistantName: "Marta" })).toBe(false);
   expect(isSpokenHangupRequest("Kate, could you please end this call?")).toBe(true);
+  expect(isSpokenHangupRequest("Okay, can you hang up now?")).toBe(true);
+  expect(isSpokenHangupRequest("All right, can you hang up for me?")).toBe(true);
+  expect(isSpokenHangupRequest("Go ahead and hang up, Kate.")).toBe(true);
+  expect(isSpokenHangupRequest("You can end the voice call now.")).toBe(true);
+  expect(
+    isSpokenHangupRequest("Bueno, puedes colgar ya, por favor.", {
+      locale: "es-ES",
+      assistantName: "Marta",
+    }),
+  ).toBe(true);
 });
 
 test("es-ES explicit hangup works in silence and can still be interrupted", () => {

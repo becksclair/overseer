@@ -45,6 +45,20 @@ export const GEMINI_OPERATOR_TOOLS: JsonValue[] = [
         parameters: { type: "OBJECT", properties: {} },
       },
       {
+        name: "end_voice_call",
+        description:
+          "End the active voice call cleanly once the caller asks to hang up or signs off.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            reason: {
+              type: "STRING",
+              description: "Short reason for ending the voice call.",
+            },
+          },
+        },
+      },
+      {
         name: "submit_task_draft",
         description:
           "Submit a non-authoritative draft for the exact pending task question or approval; never mutates work.",
@@ -247,6 +261,27 @@ export class GeminiLiveRuntime {
             ...base,
             name: call.name,
             arguments: {},
+          });
+          if (message.type !== "gemini.tool.call") throw new Error("Invalid Gemini tool call");
+          this.#pendingCalls.set(call.id, message);
+          this.#sendControl(message);
+        } else if (
+          call.name === "end_voice_call" &&
+          (call.args === undefined ||
+            (typeof call.args === "object" && call.args !== null && !Array.isArray(call.args)))
+        ) {
+          const rawReason =
+            call.args && typeof call.args === "object" && !Array.isArray(call.args)
+              ? call.args.reason
+              : undefined;
+          const reason =
+            typeof rawReason === "string" && rawReason.trim()
+              ? rawReason.trim().slice(0, 240)
+              : undefined;
+          const message = parseGeminiControlClientMessage({
+            ...base,
+            name: call.name,
+            arguments: reason ? { reason } : {},
           });
           if (message.type !== "gemini.tool.call") throw new Error("Invalid Gemini tool call");
           this.#pendingCalls.set(call.id, message);

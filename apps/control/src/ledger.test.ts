@@ -4547,7 +4547,7 @@ describe("SQLite ledger", () => {
       },
     });
     expect(ledger.personaCatalog()).toEqual([
-      expect.objectContaining({ id: "base", revision: 4 }),
+      expect.objectContaining({ id: "base", revision: 5 }),
       expect.objectContaining({
         id: "kate-public",
         revision: 2,
@@ -4561,7 +4561,7 @@ describe("SQLite ledger", () => {
         language: "es-ES",
         audience: "public",
       }),
-      expect.objectContaining({ id: "sky", revision: 10 }),
+      expect.objectContaining({ id: "sky", revision: 11 }),
     ]);
     ledger.database.query("DELETE FROM sessions WHERE session_id = ?").run("legacy-persona");
     expect(
@@ -4623,7 +4623,7 @@ describe("SQLite ledger", () => {
     expect(() => t3Ledger(path, settings)).toThrow("changed without a revision bump");
   });
 
-  test("keeps frozen Base revision 1 snapshots while new sessions adopt revision 4", () => {
+  test("keeps frozen Base revision 1 snapshots while new sessions adopt revision 5", () => {
     const path = databasePath();
     const bundled = loadBundledPersonas();
     const settings = { ...DEFAULT_VOICE_SETTINGS, persona_id: "base" };
@@ -4674,7 +4674,7 @@ describe("SQLite ledger", () => {
     );
     expect(ledger.personaSnapshot("persona-old")).toEqual(oldSnapshot);
     expect(ledger.personaSnapshot("persona-new")).toMatchObject({
-      revision: 4,
+      revision: 5,
       hashes: { package: bundled.get("base").hashes.package },
     });
     ledger.close();

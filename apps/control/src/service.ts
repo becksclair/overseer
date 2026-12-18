@@ -13,6 +13,12 @@ import { Ledger, SessionAuthorizationError, type EventDraft } from "./ledger.ts"
 import type { CameraSettingsRecord } from "./camera-settings.ts";
 import { PhoneLinePassphraseStore, validatePhoneLinePassphrase } from "./phone-line-passphrase.ts";
 import { PhoneLineControlBridge, handlePhoneLineControlRoute } from "./phone-line-control.ts";
+import {
+  placeOutboundPhoneErrandToolName,
+  type OutboundErrandToolBindingFactory,
+  type OwnerChatDeliveryInput,
+  type OwnerChatDeliveryResult,
+} from "./outbound-errand.ts";
 import type { OperatorDriver } from "./operator-drivers.ts";
 import { hindsightToolNames, type HindsightIntegration } from "./hindsight-capture.ts";
 import { fastmailReadToolName, type FastmailReadBinding } from "./fastmail-read.ts";
@@ -222,6 +228,7 @@ import {
   type PhoneAuthState,
   type SessionPlanControlMessage,
   type SettingsCapabilities,
+  type VoiceCallEndedControlMessage,
   type WorkGraphChangedControlMessage,
   type WorkGraphSnapshot,
 } from "@overseer/protocol";
@@ -244,6 +251,13 @@ import {
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
+import {
+  bindVoiceCallTools,
+  endVoiceCallToolName,
+  type VoiceCallEndOutcome,
+  type VoiceCallEndRequest,
+  type VoiceCallToolEvent,
+} from "./voice-call-tools.ts";
 import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
 import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
 import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
@@ -429,6 +443,8 @@ export type ControlServiceOptions = {
   connectorEvents?: ConnectorEventManager;
   /** Marks a session as a SkyPhone phone-call session for conditional plugins and controls. */
   isPhoneCallSession?: (sessionId: string) => boolean;
+  /** Returns the effective trust tier for a session (used to guard owner chat delivery). */
+  sessionTrustTier?: (sessionId: string) => TrustTier;
   /** Whether a phone-call session's call is still active. */
   isPhoneCallActive?: (sessionId: string) => boolean;
   /** Adapter that forwards end_phone_call and send_dtmf to the phone bridge. */
@@ -442,6 +458,14 @@ export type ControlServiceOptions = {
   phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
+  /** Whether a standard Overseer voice call (OpenAI or Gemini) is active for this session. */
+  isVoiceCallActive?: (sessionId: string) => boolean;
+  /** Schedules a graceful end for an active standard Overseer voice call. */
+  requestVoiceCallEnd?: (
+    input: VoiceCallEndRequest,
+  ) => VoiceCallEndOutcome | Promise<VoiceCallEndOutcome>;
+  /** Receives structured voice-call hangup tool events for logging/telemetry. */
+  onVoiceCallToolEvent?: (event: VoiceCallToolEvent) => void;
   /** Receives validated mid-call motion state reports (or null to clear) from the device. */
   onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion | null) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
@@ -468,6 +492,8 @@ export type ControlServiceOptions = {
   personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
   /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
   onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  /** Owner-only autonomous outbound errand tool binding (`place_outbound_phone_errand`). */
+  outboundErrandTool?: OutboundErrandToolBindingFactory;
   /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
   phoneDataScrubber?: AsyncPersonalDataScrubber;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
@@ -1417,6 +1443,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
     };
   }
   const phoneMcp = createPhoneMcpHandler({
+    endVoiceCall: async (threadId, reason) => {
+      const target = actionTarget(threadId);
+      if (!target) {
+        return { ok: false, reason: "No active Overseer session found for this operator." };
+      }
+      if (!options.requestVoiceCallEnd) {
+        return { ok: false, reason: "Ending the active voice call is unavailable on this daemon." };
+      }
+      return await options.requestVoiceCallEnd({
+        sessionId: target.session.sessionId,
+        reason: reason ?? "Assistant ended the voice call",
+      });
+    },
     handoff: async (threadId, action) => {
       const target = actionTarget(threadId);
       if (!target?.socket || target.session.owner !== "desktop")
@@ -4613,6 +4652,25 @@ export function createControlService(options: ControlServiceOptions = {}) {
   routines.recover();
   reminders.start();
 
+  const isEligibleOwnerChatSession = (sessionId: string): boolean =>
+    options.isPhoneCallSession?.(sessionId) !== true &&
+    options.sessionTrustTier?.(sessionId) !== "external_phone";
+
+  const countLiveOwnerChatClients = (sessionId: string, connectionEpoch: number): number => {
+    let count = 0;
+    for (const [socket, data] of clients) {
+      if (
+        (socket as any).readyState === 1 &&
+        data.sessionId === sessionId &&
+        data.epoch === connectionEpoch &&
+        data.sessionChannel !== "phone_call"
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  };
+
   return {
     server,
     ledger,
@@ -4993,7 +5051,9 @@ export function createControlService(options: ControlServiceOptions = {}) {
           name === SESSION_PLAN_READ_TOOL_NAME ||
           name === SESSION_PLAN_UPDATE_TOOL_NAME ||
           name === "end_phone_call" ||
-          name === "send_dtmf",
+          name === "send_dtmf" ||
+          name === placeOutboundPhoneErrandToolName ||
+          name === endVoiceCallToolName,
       )
         ? undefined
         : offered;
@@ -5039,6 +5099,22 @@ export function createControlService(options: ControlServiceOptions = {}) {
               })
             : undefined
         : undefined;
+      const voiceCallAllowed =
+        !lookup &&
+        !ephemeralReplay &&
+        !phoneCallSession &&
+        (trigger === "user" || allowVoicePlugins) &&
+        options.isVoiceCallActive?.(sessionId) === true &&
+        options.requestVoiceCallEnd !== undefined;
+      const voiceCallBinding = voiceCallAllowed
+        ? bindVoiceCallTools({
+            sessionId,
+            isVoiceCallActive: () => options.isVoiceCallActive?.(sessionId) === true,
+            requestEnd: options.requestVoiceCallEnd!,
+            waitForResult: allowVoicePlugins,
+            onEvent: options.onVoiceCallToolEvent,
+          })
+        : undefined;
       // Plugin subagents bind on typed user turns, live voice calls (explicitly opted in via
       // allowVoicePlugins, never attachment-downgraded turns or generic read-only wakes), and
       // Analysis Mode read-only replay.
@@ -5078,6 +5154,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
               allowUpdates: !ephemeralReplay,
             })
           : undefined;
+      const outboundErrandBinding =
+        !lookup &&
+        !ephemeralReplay &&
+        initialTrustTier === "owner" &&
+        (trigger === "user" || allowVoicePlugins) &&
+        options.outboundErrandTool
+          ? options.outboundErrandTool({
+              sessionId,
+              isCurrent,
+              getPolicyContext: () =>
+                readPhoneContext?.() ??
+                (options.isPhoneCallSession?.(sessionId) === true ||
+                options.sessionTrustTier?.(sessionId) === "external_phone"
+                  ? { trustTier: "external_phone", authState: "external_public" }
+                  : { trustTier: initialTrustTier }),
+            })
+          : undefined;
       const registry: OperatorToolBinding = {
         getSkillOverride: () => {
           if (!isCurrentRun() || !sameOwner()) return undefined;
@@ -5104,6 +5197,8 @@ export function createControlService(options: ControlServiceOptions = {}) {
           ...desktopBrainTools.flatMap((group) => group?.tools ?? []),
           ...(subagentBinding?.tools ?? []),
           ...(phoneCallBinding?.tools ?? []),
+          ...(outboundErrandBinding?.tools ?? []),
+          ...(voiceCallBinding?.tools ?? []),
           ...(nodeReplBinding?.tools ?? []),
           ...(sessionPlanBinding?.tools ?? []),
           ...(portable?.tools ?? []),
@@ -5258,6 +5353,27 @@ export function createControlService(options: ControlServiceOptions = {}) {
             if (call.signal?.aborted || !sameOwner()) return denied;
             if (
               name === "end_phone_call" &&
+              result &&
+              typeof result === "object" &&
+              "ok" in result &&
+              (result as { ok?: unknown }).ok === true
+            ) {
+              return result;
+            }
+            return !isCurrent() ? denied : result;
+          }
+          if (outboundErrandBinding?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            if (readPhoneContext && isSandboxedPhoneContext(readPhoneContext())) return denied;
+            const result = await outboundErrandBinding.invoke(name, args, call);
+            return call.signal?.aborted || !isCurrent() ? denied : result;
+          }
+          if (voiceCallBinding?.tools.some((tool) => tool.name === name)) {
+            if (!isCurrent()) return denied;
+            const result = await voiceCallBinding.invoke(name, args, call);
+            if (call.signal?.aborted || !sameOwner()) return denied;
+            if (
+              name === endVoiceCallToolName &&
               result &&
               typeof result === "object" &&
               "ok" in result &&
@@ -5640,6 +5756,126 @@ export function createControlService(options: ControlServiceOptions = {}) {
       for (const [socket, data] of clients) {
         if ((socket as any).readyState !== 1) continue;
         if (data.sessionId !== sessionId) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /**
+     * Delivers a real, visible owner chat message (`AssistantTurnFinal`) to the target owner
+     * session (preferring any live connected non-phone owner session over an offline session).
+     * Never leaks to `phone_call` / `external_phone` sockets and reports `delivered: true` ONLY
+     * when the event is persisted AND at least one live owner WebSocket is attached.
+     */
+    async deliverOwnerChatMessage(input: OwnerChatDeliveryInput): Promise<OwnerChatDeliveryResult> {
+      const findTargetSession = ():
+        | { sessionId: string; connectionEpoch: number; liveClients: number }
+        | undefined => {
+        let offlineOriginating:
+          | { sessionId: string; connectionEpoch: number; liveClients: number }
+          | undefined;
+
+        if (input.sessionId && isEligibleOwnerChatSession(input.sessionId)) {
+          const current = ledger.currentSessionConnection(input.sessionId);
+          if (current) {
+            const live = countLiveOwnerChatClients(input.sessionId, current.connectionEpoch);
+            if (live > 0) {
+              return {
+                sessionId: input.sessionId,
+                connectionEpoch: current.connectionEpoch,
+                liveClients: live,
+              };
+            }
+            offlineOriginating = {
+              sessionId: input.sessionId,
+              connectionEpoch: current.connectionEpoch,
+              liveClients: 0,
+            };
+          }
+        }
+
+        // Prefer another live connected owner session over an offline originating session so
+        // real-time escalations and summaries reach Bex immediately wherever she is connected.
+        for (const [socket, data] of clients) {
+          if (
+            (socket as any).readyState !== 1 ||
+            !data.sessionId ||
+            data.sessionChannel === "phone_call" ||
+            !isEligibleOwnerChatSession(data.sessionId)
+          ) {
+            continue;
+          }
+          const current = ledger.currentSessionConnection(data.sessionId);
+          if (current && current.connectionEpoch === data.epoch) {
+            const live = countLiveOwnerChatClients(data.sessionId, current.connectionEpoch);
+            if (live > 0) {
+              return {
+                sessionId: data.sessionId,
+                connectionEpoch: current.connectionEpoch,
+                liveClients: live,
+              };
+            }
+          }
+        }
+
+        return offlineOriginating;
+      };
+
+      const target = findTargetSession();
+      let persisted = false;
+      const liveClients = target?.liveClients ?? 0;
+      if (target) {
+        try {
+          ledger.appendEvent(
+            target.sessionId,
+            target.connectionEpoch,
+            {
+              eventId: `owner-msg:${crypto.randomUUID()}`,
+              source: "system",
+              ingestionPolicy: "exclude",
+              type: "AssistantTurnFinal",
+              payload: {
+                turnId: input.turnId ?? `owner-errand:${crypto.randomUUID()}`,
+                text: input.text,
+                displayed: true,
+              },
+            },
+            publish,
+          );
+          persisted = true;
+        } catch (error) {
+          options.onError?.(error);
+        }
+      }
+
+      return {
+        delivered: persisted && liveClients > 0,
+        persisted,
+        ...(target ? { sessionId: target.sessionId } : {}),
+        liveClients,
+        pushSent: false,
+      };
+    },
+    /** Notify connected clients that `end_voice_call` ended the active Overseer voice call. */
+    broadcastVoiceCallEnded(
+      sessionId: string,
+      input: { connectionEpoch?: number; reason?: string; waitForPlayback?: boolean } = {},
+    ): void {
+      const message: VoiceCallEndedControlMessage = {
+        type: "voice_call_ended",
+        sessionId,
+        ...(input.connectionEpoch !== undefined ? { connectionEpoch: input.connectionEpoch } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.waitForPlayback ? { waitForPlayback: true } : {}),
+        endedAt: new Date().toISOString(),
+      };
+      const encoded = JSON.stringify(message);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
+        if (input.connectionEpoch !== undefined && data.epoch !== input.connectionEpoch) continue;
         try {
           (socket as any).send(encoded);
         } catch {

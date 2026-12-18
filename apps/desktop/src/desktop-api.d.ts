@@ -199,6 +199,15 @@ interface Window {
       removeMarketplace(id: string): Promise<SettingsResponse>;
       refreshMarketplace(id: string): Promise<SettingsResponse>;
       openAuthorizationUrl(url: string): Promise<void>;
+      listEvents(): Promise<SettingsResponse>;
+      refreshEvents(
+        body?: import("@overseer/protocol").ConnectorEventsRefreshRequest,
+      ): Promise<SettingsResponse>;
+      updateEventSubscription(
+        id: string,
+        body: import("@overseer/protocol").ConnectorEventSubscriptionUpdateRequest,
+      ): Promise<SettingsResponse>;
+      unsubscribeEvent(id: string): Promise<SettingsResponse>;
     };
     onePassword: {
       get(): Promise<SettingsResponse>;

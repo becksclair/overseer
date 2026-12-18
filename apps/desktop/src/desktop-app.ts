@@ -41,6 +41,7 @@ import {
   settingsCapabilitiesSchema,
   SpokenFarewell,
   withOperatorOption,
+  voiceCallEndedControlMessageSchema,
   voiceWorkStatusLabel,
   clearVoiceNativeState,
   consumeVoiceNativeConfirmation,
@@ -509,6 +510,7 @@ let controlCommandTask: Promise<unknown> = Promise.resolve();
 let liveSpeaking: LiveSpeakingState | undefined;
 let liveContext: LiveContextMeter | undefined;
 let farewell: SpokenFarewell | undefined;
+let pendingVoiceEndTimer: number | undefined;
 let voiceNativeState = emptyVoiceNativeState();
 let voiceNativeSpeechEpoch = 0;
 let defaultsRevision = 0;
@@ -2445,6 +2447,24 @@ window.overseer.control.onMessage((raw) => {
         ...(typeof message.reason === "string" ? { reason: message.reason } : {}),
       });
       void queueSessionStop();
+    } else if (message.type === "voice_call_ended") {
+      const parsed = voiceCallEndedControlMessageSchema.parse(message);
+      if (
+        !identity ||
+        parsed.sessionId !== identity.sessionId ||
+        (parsed.connectionEpoch !== undefined &&
+          parsed.connectionEpoch !== identity.connectionEpoch)
+      )
+        return;
+      const endedEvent = {
+        type: "overseer.voice_call.ended",
+        ...(parsed.reason ? { reason: parsed.reason } : {}),
+      };
+      if (parsed.waitForPlayback && voiceProvider === "gemini") {
+        scheduleGeminiVoiceEnd(callGeneration, endedEvent);
+      } else {
+        void queueSessionStop(callGeneration, undefined, endedEvent);
+      }
     } else if (message.type === "event")
       handleControlEvent(message.event as EventEnvelope, message.replay === true);
     else if (message.type === "error") {
@@ -3349,6 +3369,7 @@ async function stopSession() {
   desktopSpeech?.close();
   desktopSpeech = undefined;
   startButtonLabel.textContent = "Start voice";
+  clearPendingVoiceEnd();
   closeFarewell();
   liveSpeaking?.close();
   liveSpeaking = undefined;
@@ -3408,6 +3429,51 @@ function showError(error: unknown) {
   setVoiceStatus("Needs attention");
 }
 
+function clearPendingVoiceEnd() {
+  if (pendingVoiceEndTimer !== undefined) {
+    clearTimeout(pendingVoiceEndTimer);
+    pendingVoiceEndTimer = undefined;
+  }
+}
+
+function scheduleGeminiVoiceEnd(call: number, endedEvent: Record<string, unknown>) {
+  clearPendingVoiceEnd();
+  const startedAt = Date.now();
+  let sawBusy = false;
+  let quietSince: number | undefined;
+  const check = () => {
+    pendingVoiceEndTimer = undefined;
+    if (!running || call !== callGeneration || voiceProvider !== "gemini") return;
+    const now = Date.now();
+    const busy = geminiReplyInProgress || geminiSources.size > 0;
+    if (now - startedAt >= 8_000) {
+      void queueSessionStop(call, undefined, endedEvent);
+      return;
+    }
+    if (busy) {
+      sawBusy = true;
+      quietSince = undefined;
+      pendingVoiceEndTimer = window.setTimeout(check, 100);
+      return;
+    }
+    if (!sawBusy) {
+      if (now - startedAt >= 2_500) {
+        void queueSessionStop(call, undefined, endedEvent);
+        return;
+      }
+      pendingVoiceEndTimer = window.setTimeout(check, 100);
+      return;
+    }
+    quietSince ??= now;
+    if (now - quietSince >= 600) {
+      void queueSessionStop(call, undefined, endedEvent);
+      return;
+    }
+    pendingVoiceEndTimer = window.setTimeout(check, 100);
+  };
+  pendingVoiceEndTimer = window.setTimeout(check, 100);
+}
+
 function closeFarewell() {
   farewell?.close();
   farewell = undefined;
@@ -3427,7 +3493,11 @@ function watchForFarewell(isPlaybackActive: () => boolean) {
   farewell = detector;
 }
 
-function queueSessionStop(call = callGeneration, completedFarewell?: SpokenFarewell) {
+function queueSessionStop(
+  call = callGeneration,
+  completedFarewell?: SpokenFarewell,
+  endedEvent?: Record<string, unknown>,
+) {
   lifecycleTask = lifecycleTask
     .then(async () => {
       if (
@@ -3438,6 +3508,7 @@ function queueSessionStop(call = callGeneration, completedFarewell?: SpokenFarew
         return;
       await stopSession();
       if (completedFarewell) syntheticMicrophone?.record({ type: "overseer.farewell.ended" });
+      if (endedEvent) syntheticMicrophone?.record(endedEvent);
     })
     .catch(showError);
   return lifecycleTask;

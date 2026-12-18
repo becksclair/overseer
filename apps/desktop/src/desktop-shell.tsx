@@ -33,6 +33,8 @@ import {
 } from "@overseer/ui";
 import {
   androidEnrollmentQrResponseSchema,
+  connectorEventSubscriptionSummarySchema,
+  connectorEventsSnapshotSchema,
   monthlyUsageRollupSchema,
   onePasswordSettingsSnapshotSchema,
   onePasswordTestResponseSchema,
@@ -586,6 +588,29 @@ const desktopPluginsApi: PluginsPanelApi = {
       pluginsSnapshotSchema.parse(b),
     ),
   openAuthorizationUrl: (url) => window.overseer.plugins.openAuthorizationUrl(url),
+  listEvents: () =>
+    unwrapPluginResult(window.overseer.plugins.listEvents(), (b) =>
+      connectorEventsSnapshotSchema.parse(b),
+    ),
+  refreshEvents: (request) =>
+    unwrapPluginResult(window.overseer.plugins.refreshEvents(request), (b) =>
+      connectorEventsSnapshotSchema.parse(b),
+    ),
+  updateEventSubscription: (id, request) =>
+    unwrapPluginResult(window.overseer.plugins.updateEventSubscription(id, request), (b) =>
+      connectorEventSubscriptionSummarySchema.parse(b),
+    ),
+  unsubscribeEvent: (id) =>
+    unwrapPluginResult(window.overseer.plugins.unsubscribeEvent(id), (b) => {
+      if (
+        typeof b !== "object" ||
+        b === null ||
+        typeof (b as { removed?: unknown }).removed !== "boolean"
+      ) {
+        throw new Error("Invalid connector event unsubscribe response.");
+      }
+      return { removed: (b as { removed: boolean }).removed };
+    }),
   allowLocalPaths: true,
   subscribeChanged: (listener) => {
     const handler = () => listener();

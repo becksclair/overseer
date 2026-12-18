@@ -1975,6 +1975,18 @@ export const geminiControlClientMessageSchema = z.union([
     .extend({
       type: z.literal("gemini.tool.call"),
       providerCallId: geminiControlIdSchema,
+      name: z.literal("end_voice_call"),
+      arguments: z
+        .object({
+          reason: z.string().trim().min(1).max(240).optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+  geminiControlIdentitySchema
+    .extend({
+      type: z.literal("gemini.tool.call"),
+      providerCallId: geminiControlIdSchema,
       name: z.literal("submit_task_draft"),
       arguments: z
         .object({
@@ -2034,6 +2046,12 @@ export const geminiControlServerMessageSchema = z.union([
     .strict(),
   geminiToolResultIdentitySchema
     .extend({
+      name: z.literal("end_voice_call"),
+      result: z.object({ status: z.literal("ending") }).strict(),
+    })
+    .strict(),
+  geminiToolResultIdentitySchema
+    .extend({
       name: z.literal("submit_task_draft"),
       result: z.object({ status: z.literal("draft_received") }).strict(),
     })
@@ -2042,6 +2060,19 @@ export const geminiControlServerMessageSchema = z.union([
 
 export type GeminiControlClientMessage = z.infer<typeof geminiControlClientMessageSchema>;
 export type GeminiControlServerMessage = z.infer<typeof geminiControlServerMessageSchema>;
+
+export const voiceCallEndedControlMessageSchema = z
+  .object({
+    type: z.literal("voice_call_ended"),
+    sessionId: z.string().min(1),
+    connectionEpoch: z.number().int().positive().optional(),
+    reason: z.string().min(1).max(240).optional(),
+    waitForPlayback: z.boolean().optional(),
+    endedAt: z.string().min(1),
+  })
+  .strict();
+
+export type VoiceCallEndedControlMessage = z.infer<typeof voiceCallEndedControlMessageSchema>;
 
 export function parseGeminiControlClientMessage(input: unknown): GeminiControlClientMessage {
   return geminiControlClientMessageSchema.parse(input);

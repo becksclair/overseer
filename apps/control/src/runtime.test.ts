@@ -10041,7 +10041,10 @@ test.each(["connected", "count-only", "standby", "sideband-timeout", "ambiguous-
         "first-lookup",
       )!;
       expect(runtime.ledger.taskDispatchForCommand(admitted.commandId)?.state).toBe("active");
-      expect(foreground.tools.map(({ name }) => name)).toEqual(["list_watch_rules"]);
+      expect(foreground.tools.map(({ name }) => name)).toEqual([
+        "list_watch_rules",
+        "end_voice_call",
+      ]);
       expect(
         await foreground.invoke(
           "remove_watch_rule",
@@ -16813,6 +16816,325 @@ describe("a typed task's effort choice", () => {
       expect(d.fixture.requests.every((r) => r.reasoningEffort === "low")).toBe(true);
     } finally {
       await d.close();
+    }
+  });
+});
+
+describe("end_voice_call across voice surfaces", () => {
+  test("iPad OpenAI voice call exposes end_voice_call to Brain, broadcasts voice_call_ended, and closes the call", async () => {
+    let voiceTools: OperatorToolBinding | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools) voiceTools = context.tools;
+        return super.dispatch(action);
+      }
+    })();
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    ledger.database.run(
+      `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+       VALUES (?, ?, ?, 'active', ?)`,
+      ["ipad-skadi", "Skadi", "hash-ipad-skadi", new Date().toISOString()],
+    );
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const gateway = new FakeOpenAiRealtime();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "device", deviceId: "ipad-skadi" }),
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    const callId = crypto.randomUUID();
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          owner: "android",
+          sessionId: "voice-1",
+          provider: "openai",
+          voiceCallId: callId,
+          callDevice: { kind: "ipad", name: "Skadi" },
+        }),
+      );
+      const session = await inbox.type("session");
+      const startRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          voiceCallId: callId,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(startRes.ok).toBeTrue();
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegation-hangup",
+        name: "delegate_to_operator",
+        instruction: "Please hang up the voice call.",
+      });
+      await until(() => voiceTools !== undefined);
+      expect(voiceTools!.tools.map((tool) => tool.name)).toContain("end_voice_call");
+      expect(voiceTools!.tools.map((tool) => tool.name)).not.toContain("end_phone_call");
+
+      const endResult = await voiceTools!.invoke(
+        "end_voice_call",
+        { reason: "User asked to hang up on iPad" },
+        { toolCallId: "brain-end-voice" },
+      );
+      expect(endResult).toMatchObject({
+        ok: true,
+        ending: true,
+        reason: "User asked to hang up on iPad",
+      });
+
+      const endedMsg = await inbox.type("voice_call_ended");
+      expect(endedMsg).toMatchObject({
+        type: "voice_call_ended",
+        sessionId: "voice-1",
+        reason: "User asked to hang up on iPad",
+      });
+      expect(
+        gateway.isCallActive({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" }),
+      ).toBe(false);
+      const cleanupRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          voiceCallId: callId,
+        }),
+      });
+      expect(cleanupRes.ok).toBeTrue();
+      const recoveryRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          voiceCallId: callId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(recoveryRes.ok).toBeFalse();
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("Gemini Live end_voice_call tool returns ending status and broadcasts voice_call_ended with waitForPlayback", async () => {
+    const ledger = new Ledger(":memory:");
+    const operator = new FakeOperator();
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      geminiEnabled: true,
+      authenticate: () => ({ kind: "admin" }),
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          owner: "desktop",
+          sessionId: "voice-gemini-end",
+          provider: "gemini",
+        }),
+      );
+      await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.transport.started",
+          logicalCallId: "gem-call-1",
+          generation: 1,
+        }),
+      );
+      await Bun.sleep(20);
+      inbox.socket.send(
+        JSON.stringify({
+          schemaVersion: 1,
+          type: "gemini.tool.call",
+          logicalCallId: "gem-call-1",
+          generation: 1,
+          providerCallId: "gem-end-1",
+          name: "end_voice_call",
+          arguments: { reason: "User asked to hang up" },
+        }),
+      );
+      const toolResult = await inbox.type("gemini.tool.result");
+      expect(toolResult).toMatchObject({
+        type: "gemini.tool.result",
+        name: "end_voice_call",
+        providerCallId: "gem-end-1",
+        result: { status: "ending" },
+      });
+      const endedMsg = await inbox.type("voice_call_ended");
+      expect(endedMsg).toMatchObject({
+        type: "voice_call_ended",
+        sessionId: "voice-gemini-end",
+        waitForPlayback: true,
+        reason: "User asked to hang up",
+      });
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("text-only sessions without an active voice call do not expose end_voice_call", async () => {
+    let toolsSeen: OperatorToolBinding | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools) toolsSeen = context.tools;
+        return super.dispatch(action);
+      }
+    })();
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: new FakeOpenAiRealtime(),
+      authenticate: () => ({ kind: "admin" }),
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          owner: "desktop",
+          sessionId: "text-only-no-voice",
+          provider: "openai",
+        }),
+      );
+      const session = await inbox.type("session");
+      inbox.socket.send(
+        JSON.stringify({
+          protocolVersion: 1,
+          sessionId: "text-only-no-voice",
+          provider: "openai",
+          connectionEpoch: session.connectionEpoch,
+          eventId: crypto.randomUUID(),
+          commandId: "cmd-text-1",
+          taskId: "task-text-1",
+          source: "desktop",
+          ingestionPolicy: "eligible",
+          createdAt: new Date().toISOString(),
+          type: "TaskSteer",
+          payload: { instruction: "Check status" },
+        }),
+      );
+      await until(() => toolsSeen !== undefined);
+      expect(toolsSeen!.tools.map((tool) => tool.name)).not.toContain("end_voice_call");
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
+    }
+  });
+
+  test("media recovery during a pending OpenAI hangup refuses recovery and closes the call cleanly", async () => {
+    let voiceTools: OperatorToolBinding | undefined;
+    const operator = new (class extends FakeOperator {
+      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+        if (context?.tools) voiceTools = context.tools;
+        return super.dispatch(action);
+      }
+    })();
+    const ledger = new Ledger(":memory:");
+    ledger.operatorDriver = "brain";
+    ledger.database.run(
+      `INSERT INTO android_devices (device_id, display_name, credential_hash, status, created_at)
+       VALUES (?, ?, ?, 'active', ?)`,
+      ["ipad-skadi", "Skadi", "hash-ipad-skadi", new Date().toISOString()],
+    );
+    operator.target.projectId = BRAIN_PROJECT_ID;
+    const gateway = Object.assign(new FakeOpenAiRealtime(), {
+      requestCallEnd: () => true,
+    });
+    const runtime = await createOperatorRuntime({
+      ledger,
+      operators: managerFor(operator),
+      openAiRealtime: gateway,
+      authenticate: () => ({ kind: "device", deviceId: "ipad-skadi" }),
+    });
+    const inbox = await Inbox.open(`ws://127.0.0.1:${runtime.port}/v1/control`);
+    const callId = crypto.randomUUID();
+    try {
+      inbox.socket.send(
+        JSON.stringify({
+          type: "start",
+          owner: "android",
+          sessionId: "voice-1",
+          provider: "openai",
+          voiceCallId: callId,
+          callDevice: { kind: "ipad", name: "Skadi" },
+        }),
+      );
+      const session = await inbox.type("session");
+      const startRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          voiceCallId: callId,
+          sdp: "v=0\r\n",
+        }),
+      });
+      expect(startRes.ok).toBeTrue();
+
+      await runtime.handleOpenAiFunctionCall({
+        voiceSessionId: "voice-1",
+        providerSessionId: "rtc_voice_1",
+        providerCallId: "delegation-hangup-drop",
+        name: "delegate_to_operator",
+        instruction: "Hang up.",
+      });
+      await until(() => voiceTools !== undefined);
+
+      expect(
+        await voiceTools!.invoke(
+          "end_voice_call",
+          { reason: "User asked to hang up" },
+          { toolCallId: "brain-end-pending" },
+        ),
+      ).toMatchObject({ ok: true, ending: true });
+
+      const recoveryRes = await fetch(`http://127.0.0.1:${runtime.port}/v1/openai/calls`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: "voice-1",
+          connectionEpoch: session.connectionEpoch,
+          voiceCallId: callId,
+          reason: "media-recovery",
+        }),
+      });
+      expect(recoveryRes.ok).toBeFalse();
+      const endedMsg = await inbox.type("voice_call_ended");
+      expect(endedMsg).toMatchObject({
+        type: "voice_call_ended",
+        sessionId: "voice-1",
+        reason: "User asked to hang up",
+      });
+      expect(
+        gateway.isCallActive({ voiceSessionId: "voice-1", providerSessionId: "rtc_voice_1" }),
+      ).toBe(false);
+    } finally {
+      inbox.socket.close();
+      await runtime.close();
+      ledger.close();
     }
   });
 });

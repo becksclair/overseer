@@ -15,6 +15,7 @@ import {
   type IpcMainInvokeEvent,
 } from "electron";
 import { registerChatAssets } from "./chat-assets.ts";
+import { connectorEventSubscriptionPath } from "./plugin-events-ipc.ts";
 import { handleMediapipeAssetRequest, resolveMediapipeWasmDirs } from "./mediapipe-assets.ts";
 import { handleOnnxAssetRequest, resolveOnnxWasmDirs } from "./onnx-assets.ts";
 import { version as appVersion } from "../../../package.json";
@@ -2134,6 +2135,27 @@ const postPluginJson = (endpoint: string, body: unknown, timeoutMs = 15_000) =>
   });
 
 ipcMain.handle("plugins-list", () => controlHttpRequest("/v1/plugins"));
+ipcMain.handle("plugins-events-list", () => controlHttpRequest("/v1/plugins/events"));
+ipcMain.handle("plugins-events-refresh", (_event, body) =>
+  postPluginJson("/v1/plugins/events/refresh", body ?? {}, PLUGIN_NETWORK_TIMEOUT_MS),
+);
+ipcMain.handle("plugins-events-subscription-update", (_event, id, body) => {
+  const endpoint = connectorEventSubscriptionPath(id);
+  if (!endpoint) return { available: false, reason: "Invalid subscription ID." };
+  return controlHttpRequest(endpoint, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+});
+ipcMain.handle("plugins-events-subscription-delete", (_event, id) => {
+  const endpoint = connectorEventSubscriptionPath(id);
+  if (!endpoint) return { available: false, reason: "Invalid subscription ID." };
+  return controlHttpRequest(endpoint, {
+    method: "DELETE",
+    signal: AbortSignal.timeout(PLUGIN_NETWORK_TIMEOUT_MS),
+  });
+});
 ipcMain.handle("plugins-install", (_event, body) =>
   postPluginJson("/v1/plugins/install", body, PLUGIN_NETWORK_TIMEOUT_MS),
 );
