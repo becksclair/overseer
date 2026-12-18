@@ -180,8 +180,22 @@ import {
   createPhoneTrustGate,
   redactLockedPhoneTranscriptSync,
   shouldExcludePhoneTurnFromHindsight,
+  type PhoneAuthLockoutEvent,
+  type PhoneAuthUpgradeEvent,
   type PhoneTrustGate,
 } from "./phone-trust-gate.ts";
+import {
+  applyPhonePersonaSurname,
+  buildExternalPublicPhoneInstructions,
+  buildOwnerFailedAttemptPrompt,
+  buildOwnerLockedVerificationPrompt,
+  buildOwnerLockoutPrompt,
+  buildOwnerUnlockedHotSwapPrompt,
+  buildPhoneCallContextBlock,
+  formatSkyphoneSkillsPrompt,
+  loadSkyphoneSkills,
+  type LoadedSkyphoneSkill,
+} from "./phone-call-prompt.ts";
 import { fitImage } from "./image-fit.ts";
 import type { WorkGraphForegroundTaskInput } from "./work-graph.ts";
 
@@ -430,6 +444,19 @@ export type OperatorRuntimeOptions = Omit<
     brainCapabilities?(): import("@overseer/protocol").BrainCapabilities;
   };
   t3Inspector?: T3ThreadWatcherOptions["inspector"];
+  /** Optional plugin root override for loading bundled `skyphone` phone-call-only skills. */
+  skyphonePluginRoots?: readonly string[];
+  /** Safe phone auth transition observer (never receives passphrases). */
+  onPhoneAuthEvent?: (event: {
+    type: "phone_auth_unlocked" | "phone_auth_locked_out";
+    sessionId: string;
+    callId: string;
+    authState: PhoneAuthState;
+    trustTier: TrustTier;
+    personaId?: string;
+    reason?: string;
+    timestamp: string;
+  }) => void;
   openAiRealtime?: {
     createCall(input: {
       voiceSessionId: string;
@@ -475,6 +502,19 @@ export type OperatorRuntimeOptions = Omit<
     }): Promise<void>;
     closeCall(voiceSessionId: string): void;
     closeAll(): void;
+    /** Hot-update standing instructions on an active Live call (for owner unlock / lockout). */
+    updateSessionInstructions?(
+      voiceSessionId: string,
+      content: string,
+      options?: { assistantName?: string; language?: VoiceLocale },
+    ): boolean;
+    /** Scrub a buffered in-memory dialogue turn so spoken passphrases never linger. */
+    scrubDialogueTurn?(
+      voiceSessionId: string,
+      startMs: number,
+      scrubbedText: string,
+      role?: "user" | "assistant",
+    ): boolean;
     /** Silent background for the voice model; see `prepare_context`. */
     addBackground?(input: {
       voiceSessionId: string;
@@ -1354,6 +1394,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       activePhoneCalls.delete(event.sessionId);
       const connection = openAiConnections.get(event.sessionId);
       if (connection?.sessionChannel === "phone_call") connection.sessionChannel = "standard";
+      service.broadcastPhoneCallEnded(event.sessionId, event.reason ?? "Call ended");
     }
     try {
       options.onPhoneCallToolEvent?.(event);
@@ -1430,15 +1471,135 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     autoAttached?: boolean;
     /** True once an auto-attached gate has been initialized with explicit caller/direction metadata. */
     hasExplicitCallerMeta?: boolean;
+    /** True once the unlock hot-swap + `phone_auth_unlocked` broadcast have been emitted. */
+    unlockNotified?: boolean;
+    /** True once the permanent lockout update + broadcast have been emitted. */
+    lockoutNotified?: boolean;
+    /** Regular owner persona ID activated upon `owner_locked` -> `owner_unlocked`. */
+    unlockedPersonaId?: string;
   };
   type PhoneCallBootstrapMeta = {
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
+    outboundBrief?: string;
+    skyphoneSkills?: LoadedSkyphoneSkill[];
   };
   const phoneTrustSessions = new Map<string, RegisteredPhoneTrustSession>();
+  const phoneCallMeta = new Map<string, PhoneCallBootstrapMeta>();
   const phoneTurnQueues = new Map<string, Promise<unknown>>();
   const hasExplicitCallerMeta = (meta?: PhoneCallBootstrapMeta): boolean =>
     meta?.callerNumber !== undefined || meta?.callDirection !== undefined;
+  const mergePhoneCallMeta = (
+    sessionId: string,
+    meta?: PhoneCallBootstrapMeta,
+  ): PhoneCallBootstrapMeta => {
+    const existing = phoneCallMeta.get(sessionId);
+    const merged: PhoneCallBootstrapMeta = {
+      ...existing,
+      ...(meta?.callerNumber !== undefined ? { callerNumber: meta.callerNumber } : {}),
+      ...(meta?.callDirection !== undefined ? { callDirection: meta.callDirection } : {}),
+      ...(meta?.outboundBrief !== undefined ? { outboundBrief: meta.outboundBrief } : {}),
+      ...(meta?.skyphoneSkills !== undefined ? { skyphoneSkills: meta.skyphoneSkills } : {}),
+    };
+    phoneCallMeta.set(sessionId, merged);
+    return merged;
+  };
+  const resolveOwnerPersonaForLocale = (locale: VoiceLocale) => {
+    const targetId = locale === "es-ES" ? "marta" : "sky";
+    try {
+      return ledger.personaPackage(targetId);
+    } catch {
+      return ledger.personaPackage("sky");
+    }
+  };
+  const resolveSessionLocale = (sessionId: string): VoiceLocale => sessionLocale(sessionId) ?? "en";
+  const handlePhoneUnlocked = (
+    sessionId: string,
+    entry: RegisteredPhoneTrustSession,
+    upgradeEvent: PhoneAuthUpgradeEvent,
+  ): void => {
+    if (entry.unlockNotified) return;
+    entry.unlockNotified = true;
+    const locale = resolveSessionLocale(sessionId);
+    const ownerPersona = resolveOwnerPersonaForLocale(locale);
+    entry.unlockedPersonaId = ownerPersona.id;
+    // If a pre-unlock `external_phone` operator thread was already created while `owner_locked`,
+    // rotate to a fresh unbound generation so post-unlock dispatches get a true `"owner"` thread.
+    if (ledger.rotateOperatorThreadOnOwnerUnlock(sessionId)) {
+      const previousOperator = sessionOperators.get(sessionId);
+      sessionOperators.delete(sessionId);
+      if (previousOperator) {
+        void options.operators.discard(previousOperator).catch(() => undefined);
+      }
+      const connection = openAiConnections.get(sessionId);
+      const nextGeneration = ledger.operatorGeneration(sessionId);
+      if (connection?.toolContext && nextGeneration) {
+        connection.toolContext = {
+          ...connection.toolContext,
+          threadGeneration: nextGeneration.threadGeneration,
+          contextEpoch: nextGeneration.contextEpoch,
+        };
+      }
+    }
+    options.openAiRealtime?.updateSessionInstructions?.(
+      sessionId,
+      buildOwnerUnlockedHotSwapPrompt({ ownerPersona, locale }),
+      { assistantName: ownerPersona.displayName, language: locale },
+    );
+    const status = {
+      type: "phone_auth_unlocked" as const,
+      callId: upgradeEvent.callId,
+      authState: "owner_unlocked" as const,
+      trustTier: "owner" as const,
+      personaId: ownerPersona.id,
+      timestamp: upgradeEvent.upgradedAt,
+    };
+    note("phone_auth_unlocked", {
+      sessionId,
+      callId: status.callId,
+      personaId: status.personaId,
+      attemptsUsed: upgradeEvent.attemptsUsed,
+    });
+    service.broadcastPhoneAuthStatus(sessionId, status);
+    try {
+      options.onPhoneAuthEvent?.({ ...status, sessionId });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
+  const handlePhoneLockout = (
+    sessionId: string,
+    entry: RegisteredPhoneTrustSession,
+    lockoutEvent: PhoneAuthLockoutEvent,
+  ): void => {
+    if (entry.lockoutNotified) return;
+    entry.lockoutNotified = true;
+    const locale = resolveSessionLocale(sessionId);
+    options.openAiRealtime?.updateSessionInstructions?.(
+      sessionId,
+      buildOwnerLockoutPrompt({ locale, reason: lockoutEvent.reason }),
+    );
+    const status = {
+      type: "phone_auth_locked_out" as const,
+      callId: lockoutEvent.callId,
+      authState: "owner_locked" as const,
+      trustTier: "external_phone" as const,
+      reason: lockoutEvent.reason,
+      timestamp: lockoutEvent.lockedOutAt,
+    };
+    note("phone_auth_locked_out", {
+      sessionId,
+      callId: status.callId,
+      reason: lockoutEvent.reason,
+      attemptsUsed: lockoutEvent.attemptsUsed,
+    });
+    service.broadcastPhoneAuthStatus(sessionId, status);
+    try {
+      options.onPhoneAuthEvent?.({ ...status, sessionId });
+    } catch (error) {
+      options.onError?.(error);
+    }
+  };
   const sessionTrustTier = (sessionId: string): TrustTier => {
     const registered = phoneTrustSessions.get(sessionId);
     if (registered) return registered.gate.trustTier;
@@ -1468,8 +1629,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       ownerPhoneNumbers: phoneLine.ownerPhoneNumbers,
       ownerNumberTestBypass: phoneLine.ownerNumberTestBypass,
       verifier,
-      onAuthUpgrade: (event) => note("phone_trust.upgrade", event),
-      onLockout: (event) => note("phone_trust.lockout", event),
+      onAuthUpgrade: (event) => {
+        note("phone_trust.upgrade", event);
+        const entry = phoneTrustSessions.get(sessionId);
+        if (entry && entry.gate.callId === event.callId) {
+          handlePhoneUnlocked(sessionId, entry, event);
+        }
+      },
+      onLockout: (event) => {
+        note("phone_trust.lockout", event);
+        const entry = phoneTrustSessions.get(sessionId);
+        if (entry && entry.gate.callId === event.callId) {
+          handlePhoneLockout(sessionId, entry, event);
+        }
+      },
     });
   };
   const installAutoPhoneTrustGate = (
@@ -1488,8 +1661,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (existing.gate.authState === "owner_unlocked") return;
       if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
     }
+    const mergedMeta = mergePhoneCallMeta(sessionId, meta);
     phoneTrustSessions.set(sessionId, {
       gate,
+      ...(mergedMeta.callDirection === "outbound" ? { allowOwnerEscalation: true } : {}),
       autoAttached: true,
       hasExplicitCallerMeta: nextHasMeta,
     });
@@ -1498,15 +1673,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     meta?: PhoneCallBootstrapMeta,
   ): Promise<void> => {
+    const mergedMeta = mergePhoneCallMeta(sessionId, meta);
     const existing = phoneTrustSessions.get(sessionId);
     if (existing && !existing.autoAttached) return;
-    const nextHasMeta = hasExplicitCallerMeta(meta);
+    const nextHasMeta = hasExplicitCallerMeta(mergedMeta);
     if (existing?.autoAttached) {
       if (existing.gate.authState === "owner_unlocked") return;
-      if (existing.hasExplicitCallerMeta || !nextHasMeta) return;
+      if (existing.hasExplicitCallerMeta || !nextHasMeta) {
+        if (mergedMeta.callDirection === "outbound") existing.allowOwnerEscalation = true;
+        return;
+      }
     }
-    const gate = await buildAutoPhoneTrustGate(sessionId, meta);
-    installAutoPhoneTrustGate(sessionId, gate, meta);
+    const gate = await buildAutoPhoneTrustGate(sessionId, mergedMeta);
+    installAutoPhoneTrustGate(sessionId, gate, mergedMeta);
   };
   const clearAutoPhoneTrustGate = (sessionId: string): void => {
     const existing = phoneTrustSessions.get(sessionId);
@@ -1514,6 +1693,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       phoneTrustSessions.delete(sessionId);
       phoneTurnQueues.delete(sessionId);
     }
+    phoneCallMeta.delete(sessionId);
   };
   const readLiveExternalPhoneContext =
     (sessionId: string): ExternalPhoneBindOptions["currentContext"] =>
@@ -1960,6 +2140,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const meta: PhoneCallBootstrapMeta = {
         ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
         ...(session.callDirection ? { callDirection: session.callDirection } : {}),
+        ...(session.outboundBrief ? { outboundBrief: session.outboundBrief } : {}),
       };
       const existing = phoneTrustSessions.get(session.sessionId);
       const needsAutoGate =
@@ -1974,6 +2155,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       return {
         commit() {
           phoneCallSessions.add(session.sessionId);
+          mergePhoneCallMeta(session.sessionId, meta);
           if (preparedGate) installAutoPhoneTrustGate(session.sessionId, preparedGate, meta);
         },
         rollback() {},
@@ -2384,11 +2566,9 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       }
       return false;
     }
+    // Flush any open live utterance BEFORE clearing phoneCallSessions / phoneTrustSessions so
+    // hang-up flushes are ALWAYS scrubbed and excluded from Hindsight (never treated as owner).
     connection.state = "closed";
-    if (!recovering) {
-      phoneCallSessions.delete(sessionId);
-      clearAutoPhoneTrustGate(sessionId);
-    }
     desktopAccess?.endCall(sessionId, connection.connectionEpoch);
     connection.screen?.finish();
     delete connection.surroundings;
@@ -2405,6 +2585,10 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     if (recovering) connection.capture = undefined;
     options.openAiRealtime!.closeCall(sessionId);
     connection.capture = undefined;
+    if (!recovering) {
+      phoneCallSessions.delete(sessionId);
+      clearAutoPhoneTrustGate(sessionId);
+    }
     // Buffered words flushed by closeCall still belong to the peer being replaced.
     if (closed.recoveryIntent) closed.originEventSequence = ledger.sessionEventSequence(sessionId);
     connection.pendingMediaReplacement = recovering;
@@ -4512,6 +4696,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             sessionChannel,
             callerNumber,
             callDirection,
+            outboundBrief,
             recordCalls,
             toolContext,
             supportsAnalysisSwap,
@@ -4608,19 +4793,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             const hadActivePhoneConn =
               existingConn?.state === "ready" && existingConn.sessionChannel === "phone_call";
             try {
+              let skyphoneSkills: LoadedSkyphoneSkill[] = [];
               if (!analysisSwap) {
                 if (resolvedSessionChannel === "phone_call") {
                   phoneCallSessions.add(sessionId);
                   await ensureAutoPhoneTrustGate(sessionId, {
                     ...(callerNumber !== undefined ? { callerNumber } : {}),
                     ...(callDirection ? { callDirection } : {}),
+                    ...(outboundBrief ? { outboundBrief } : {}),
                   });
+                  if (sessionAuthState(sessionId) === "external_public") {
+                    skyphoneSkills = await loadSkyphoneSkills({
+                      pluginRoots: options.skyphonePluginRoots,
+                    });
+                    mergePhoneCallMeta(sessionId, { skyphoneSkills });
+                  }
                 } else if (!hadActivePhoneConn) {
                   phoneCallSessions.delete(sessionId);
                   clearAutoPhoneTrustGate(sessionId);
                 }
               }
+              const currentAuthState = sessionAuthState(sessionId);
               const isOwnerSession = sessionTrustTier(sessionId) === "owner";
+              const currentPhoneMeta = phoneCallMeta.get(sessionId);
+              const effectiveCallDirection: PhoneCallDirection =
+                callDirection ?? currentPhoneMeta?.callDirection ?? "inbound";
+              const effectiveOutboundBrief = outboundBrief ?? currentPhoneMeta?.outboundBrief;
               const prefetch =
                 !existingConnection && isOwnerSession ? intent?.localityRequest : undefined;
               const lookup =
@@ -4703,7 +4901,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                 signal: creation.abort.signal,
                 voiceSessionId: sessionId,
                 sessionChannel: resolvedSessionChannel,
-                recordCalls: resolvedSessionChannel === "phone_call" ? false : recordCalls,
+                recordCalls:
+                  resolvedSessionChannel === "phone_call"
+                    ? process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1"
+                      ? recordCalls
+                      : false
+                    : recordCalls,
                 sdp,
                 ...(isOwnerSession && callDevice && { callDevice }),
                 ...(supportsAnalysisSwap || analysisSwap ? { supportsAnalysisSwap: true } : {}),
@@ -4726,6 +4929,40 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                     settings.desired.realtime.voice,
                     { fallbackToDefault: true },
                   );
+                  if (
+                    resolvedSessionChannel === "phone_call" &&
+                    currentAuthState === "owner_locked"
+                  ) {
+                    const lockedName = persona.id === "base" ? "Overseer" : persona.displayName;
+                    return {
+                      effectiveLiveInstructions: buildOwnerLockedVerificationPrompt({
+                        locale,
+                        assistantName: lockedName,
+                      }),
+                      assistantName: lockedName,
+                      voice,
+                      language: locale,
+                    };
+                  }
+                  if (resolvedSessionChannel === "phone_call" && !isOwnerSession) {
+                    const built = buildExternalPublicPhoneInstructions({
+                      persona,
+                      phoneLine: ledger.phoneLineSettings(),
+                      callDirection: effectiveCallDirection,
+                      outboundBrief: effectiveOutboundBrief,
+                      skyphoneSkills,
+                      allowOwnerEscalation: Boolean(
+                        phoneTrustSessions.get(sessionId)?.allowOwnerEscalation ||
+                        effectiveCallDirection === "outbound",
+                      ),
+                    });
+                    return {
+                      effectiveLiveInstructions: built.instructions,
+                      assistantName: built.assistantName,
+                      voice,
+                      language: built.locale,
+                    };
+                  }
                   return {
                     effectiveLiveInstructions: isOwnerSession
                       ? `${persona.raw.live}\n\n${contracts.openAiLiveCallRules}${desktopAccess?.mode(effectiveToolContext) ? `\n\n${contracts.openAiLiveDesktopRules}` : ""}\n\n${contracts.spokenFarewellRule}\n\n${localDeviceContext(service.conversationDeviceContext(sessionId, undefined, callDevice), surroundings, locale)}`
@@ -4963,14 +5200,24 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         : undefined,
       decide,
       onSession: (session) => {
-        if (session.sessionChannel === "phone_call") phoneCallSessions.add(session.sessionId);
-        else if (session.sessionChannel === "standard") {
+        if (session.sessionChannel === "phone_call") {
+          phoneCallSessions.add(session.sessionId);
+          mergePhoneCallMeta(session.sessionId, {
+            ...(session.callerNumber !== undefined ? { callerNumber: session.callerNumber } : {}),
+            ...(session.callDirection ? { callDirection: session.callDirection } : {}),
+            ...(session.outboundBrief ? { outboundBrief: session.outboundBrief } : {}),
+          });
+        } else if (session.sessionChannel === "standard") {
+          const connection = openAiConnections.get(session.sessionId);
           phoneCallSessions.delete(session.sessionId);
           activePhoneCalls.delete(session.sessionId);
-          clearAutoPhoneTrustGate(session.sessionId);
-          const connection = openAiConnections.get(session.sessionId);
-          if (connection?.state === "ready" && connection.sessionChannel === "phone_call")
+          if (connection?.state === "ready" && connection.sessionChannel === "phone_call") {
+            // Explicit standard resume disables live phone-call controls (`send_dtmf`),
+            // while keeping any active `PhoneTrustGate` sandbox latched until the call closes.
             connection.sessionChannel = "standard";
+          } else {
+            clearAutoPhoneTrustGate(session.sessionId);
+          }
         }
         if (session.provider === "openai") {
           const intent = androidCallIntents.get(session.sessionId);
@@ -6920,7 +7167,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       endOffer(connection);
   };
 
-  /** Serializes phone transcript scrubbing across sync `recordVoiceTurn` and async `recordPhoneTurn`. */
+  /** Serializes phone transcript scrubbing & spoken passphrase auth across sync/async voice turns. */
   const enqueueSanitizedPhoneTurn = (turn: {
     voiceSessionId: string;
     providerSessionId: string;
@@ -6937,20 +7184,83 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     const externalAtEnqueue = sessionTrustTier(turn.voiceSessionId) !== "owner";
     const prior = phoneTurnQueues.get(turn.voiceSessionId) ?? Promise.resolve();
     const next = prior.then(async () => {
+      const turnId = voiceTurnId(turn.providerSessionId, turn.role, turn.startMs);
+      const isSameLiveCall = () =>
+        phoneTrustSessions.get(turn.voiceSessionId) === capturedEntry &&
+        openAiConnections.get(turn.voiceSessionId)?.providerSessionId === turn.providerSessionId;
       let sanitizedText: string;
+      let forceExclude = lockedAtEnqueue || externalAtEnqueue || !capturedEntry;
       if (turn.text.trim().length === 0) {
         sanitizedText = "";
+      } else if (
+        turn.role === "user" &&
+        capturedEntry &&
+        capturedEntry.gate.authState === "owner_locked" &&
+        !ledger.hasEvent(turnId)
+      ) {
+        const authResult = await capturedEntry.gate.handleCallerUtterance(turn.text);
+        // Any turn spoken while `owner_locked` MUST stay redacted even if an interleaved unlock
+        // completed ahead of it in the gate's serial queue.
+        sanitizedText = lockedAtEnqueue ? REDACTED_PASSPHRASE_MARKER : authResult.sanitizedText;
+        forceExclude = forceExclude || authResult.excludeFromHindsight;
+        if (isSameLiveCall()) {
+          options.openAiRealtime?.scrubDialogueTurn?.(
+            turn.voiceSessionId,
+            turn.startMs,
+            sanitizedText,
+            turn.role,
+          );
+        }
+        commitVoiceTurn(
+          { ...turn, text: sanitizedText },
+          {
+            preSanitized: true,
+            capturedEntry,
+            forceExclude,
+          },
+        );
+        if (!isSameLiveCall()) return;
+        if (authResult.outcome === "unlocked") {
+          handlePhoneUnlocked(turn.voiceSessionId, capturedEntry, authResult.upgradeEvent);
+        } else if (authResult.outcome === "locked_out") {
+          const snap = capturedEntry.gate.snapshot();
+          handlePhoneLockout(turn.voiceSessionId, capturedEntry, {
+            callId: snap.callId,
+            reason: authResult.lockoutReason,
+            attemptsUsed: authResult.attemptsUsed,
+            maxAttempts: snap.maxAttempts,
+            elapsedMs: 0,
+            lockedOutAt: new Date().toISOString(),
+          });
+        } else if (authResult.outcome === "failed") {
+          options.openAiRealtime?.updateSessionInstructions?.(
+            turn.voiceSessionId,
+            buildOwnerFailedAttemptPrompt({
+              locale: resolveSessionLocale(turn.voiceSessionId),
+              remainingAttempts: authResult.remainingAttempts,
+            }),
+          );
+        }
+        return;
       } else if (lockedAtEnqueue || !capturedEntry) {
         sanitizedText = REDACTED_PASSPHRASE_MARKER;
       } else {
         sanitizedText = await capturedEntry.gate.sanitizeTranscript(turn.text);
+      }
+      if (sanitizedText !== turn.text && isSameLiveCall()) {
+        options.openAiRealtime?.scrubDialogueTurn?.(
+          turn.voiceSessionId,
+          turn.startMs,
+          sanitizedText,
+          turn.role,
+        );
       }
       commitVoiceTurn(
         { ...turn, text: sanitizedText },
         {
           preSanitized: true,
           capturedEntry,
-          forceExclude: lockedAtEnqueue || externalAtEnqueue || !capturedEntry,
+          forceExclude,
         },
       );
     });
@@ -7328,12 +7638,101 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     },
     unregisterPhoneTrustGate(sessionId: string) {
       phoneTrustSessions.delete(sessionId);
+      phoneCallMeta.delete(sessionId);
       phoneTurnQueues.delete(sessionId);
     },
     sessionTrustTier,
     sessionAuthState,
     phoneTrustGate(sessionId: string): PhoneTrustGate | undefined {
       return phoneTrustSessions.get(sessionId)?.gate;
+    },
+    /**
+     * Resolves the effective operator persona snapshot for a session:
+     * - For `owner_unlocked` phone calls, returns the unlocked regular Owner persona (`marta`/`sky`).
+     * - For `external_public` phone calls, applies the configured Phone Line surname (recomputing
+     *   `hashes.operator` if `operator.md` changed) and appends bundled `skyphone` call playbooks +
+     *   call direction/outbound brief to `effective.operator`.
+     * - For ordinary sessions, returns `ledger.personaSnapshot(sessionId)` untouched.
+     */
+    operatorPersonaSnapshot(sessionId: string) {
+      const entry = phoneTrustSessions.get(sessionId);
+      if (entry?.unlockedPersonaId && entry.gate.authState === "owner_unlocked") {
+        try {
+          return ledger.personaPackage(entry.unlockedPersonaId);
+        } catch {
+          // Fall through to the session snapshot if unavailable.
+        }
+      }
+      const snapshot = ledger.personaSnapshot(sessionId);
+      if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
+        return snapshot;
+      }
+      const phoneLine = ledger.phoneLineSettings();
+      const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
+      const meta = phoneCallMeta.get(sessionId);
+      const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
+      const allowOwnerEscalation = Boolean(
+        entry?.allowOwnerEscalation || callDirection === "outbound",
+      );
+      const locale = personaLanguage(snapshot);
+      const contextBlock = buildPhoneCallContextBlock({
+        callDirection,
+        outboundBrief: meta?.outboundBrief,
+        locale,
+        allowOwnerEscalation,
+      });
+      const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
+      const effectiveOperator = [
+        snapshot.effective.operator.replace(snapshot.raw.operator, resolved.operatorPrompt),
+        contextBlock,
+        ...(skillsBlock ? [skillsBlock] : []),
+      ].join("\n\n");
+      return {
+        ...snapshot,
+        displayName: resolved.displayName,
+        raw: {
+          live: resolved.livePrompt,
+          operator: resolved.operatorPrompt,
+        },
+        effective: {
+          ...snapshot.effective,
+          operator: effectiveOperator,
+        },
+        hashes: {
+          ...snapshot.hashes,
+          operator: createHash("sha256").update(resolved.operatorPrompt, "utf8").digest("hex"),
+        },
+      };
+    },
+    /**
+     * Supplies the surname-adjusted operator projection and SkyPhone call playbooks/context for
+     * `brainForegroundPrompt` on `external_phone` threads (which omit private owner rules).
+     */
+    externalPhoneOperatorContext(sessionId: string) {
+      if (!isPhoneCallSessionId(sessionId) || sessionAuthState(sessionId) !== "external_public") {
+        return undefined;
+      }
+      const snapshot = ledger.personaSnapshot(sessionId);
+      const phoneLine = ledger.phoneLineSettings();
+      const resolved = applyPhonePersonaSurname(snapshot, phoneLine);
+      const entry = phoneTrustSessions.get(sessionId);
+      const meta = phoneCallMeta.get(sessionId);
+      const callDirection: PhoneCallDirection = meta?.callDirection ?? "inbound";
+      const allowOwnerEscalation = Boolean(
+        entry?.allowOwnerEscalation || callDirection === "outbound",
+      );
+      const locale = personaLanguage(snapshot);
+      const contextBlock = buildPhoneCallContextBlock({
+        callDirection,
+        outboundBrief: meta?.outboundBrief,
+        locale,
+        allowOwnerEscalation,
+      });
+      const skillsBlock = formatSkyphoneSkillsPrompt(meta?.skyphoneSkills ?? []);
+      return {
+        operatorPromptOverride: resolved.operatorPrompt,
+        extraGuidance: [contextBlock, ...(skillsBlock ? [skillsBlock] : [])].join("\n\n"),
+      };
     },
     /** Async phone-turn transcript recording that scrubs any passphrase material before persistence/publish. */
     async recordPhoneTurn(turn: {
@@ -7347,7 +7746,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     }) {
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
-        isPhoneCallSessionId(turn.voiceSessionId)
+        isPhoneCallSessionId(turn.voiceSessionId) ||
+        openAiConnections.get(turn.voiceSessionId)?.sessionChannel === "phone_call"
       ) {
         await enqueueSanitizedPhoneTurn(turn);
         return;
@@ -7364,10 +7764,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       visual?: boolean;
       analysis?: boolean;
     }) {
-      // Never write unscrubbed text for any phone session (registered gate or phone_call channel).
+      // Never write unscrubbed text for any phone session (registered gate or phone_call channel,
+      // including turns flushed synchronously while closing a phone_call connection).
       if (
         phoneTrustSessions.has(turn.voiceSessionId) ||
-        isPhoneCallSessionId(turn.voiceSessionId)
+        isPhoneCallSessionId(turn.voiceSessionId) ||
+        openAiConnections.get(turn.voiceSessionId)?.sessionChannel === "phone_call"
       ) {
         void enqueueSanitizedPhoneTurn(turn);
         return;
@@ -7664,6 +8066,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       androidCallIntents.clear();
       geminiConnections.clear();
       phoneTrustSessions.clear();
+      phoneCallMeta.clear();
       phoneTurnQueues.clear();
       activePhoneCalls.clear();
       await service.close();

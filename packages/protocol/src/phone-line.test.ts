@@ -146,6 +146,23 @@ describe("phoneLineSettingsSchema", () => {
       expect(result.success).toBe(false);
     }
   });
+
+  test("rejects primary, path-like, and oversized PA calendar settings", () => {
+    for (const badId of ["primary", "PRIMARY", "a/b", "..", "."]) {
+      expect(
+        phoneLineSettingsSchema.safeParse({ ...baseSnapshot, paCalendarId: badId }).success,
+        badId,
+      ).toBe(false);
+    }
+    expect(
+      phoneLineSettingsSchema.safeParse({ ...baseSnapshot, paCalendarName: "a".repeat(121) })
+        .success,
+    ).toBe(false);
+    expect(
+      phoneLineSettingsSchema.safeParse({ ...baseSnapshot, paCalendarName: "a".repeat(120) })
+        .success,
+    ).toBe(true);
+  });
 });
 
 describe("phoneLineSettingsUpdateSchema", () => {
@@ -239,5 +256,26 @@ describe("phoneLineSettingsUpdateSchema", () => {
         ownerPhoneNumbers: ["34669910242"],
       }).success,
     ).toBe(false);
+  });
+
+  test("rejects primary, path-like, and oversized PA calendar settings", () => {
+    for (const badId of ["primary", "PRIMARY", "a/b", "..", "."]) {
+      expect(
+        phoneLineSettingsUpdateSchema.safeParse({ ...baseUpdate, paCalendarId: badId }).success,
+        badId,
+      ).toBe(false);
+    }
+    expect(
+      phoneLineSettingsUpdateSchema.safeParse({
+        ...baseUpdate,
+        paCalendarName: "a".repeat(121),
+      }).success,
+    ).toBe(false);
+    expect(
+      phoneLineSettingsUpdateSchema.safeParse({
+        ...baseUpdate,
+        paCalendarName: "a".repeat(120),
+      }).success,
+    ).toBe(true);
   });
 });

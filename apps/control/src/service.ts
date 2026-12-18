@@ -212,6 +212,7 @@ import {
   type ReminderMoveControlMessage,
   type OperatorModelChoice,
   type PhoneCallDirection,
+  type PhoneAuthState,
   type SessionPlanControlMessage,
   type SettingsCapabilities,
   type WorkGraphChangedControlMessage,
@@ -226,6 +227,7 @@ import {
 import { handleSessionPlanRoute, matchSessionPlanRoute } from "./session-plan-routes.ts";
 import {
   parseOptionalCallerNumber,
+  parseOptionalOutboundBrief,
   parsePhoneCallDirection,
   parseSessionChannel,
   type SessionChannel,
@@ -235,6 +237,16 @@ import {
   type PhoneCallControlAdapter,
   type PhoneCallToolEvent,
 } from "./phone-call-tools.ts";
+import type { PersonalReferenceReadBinding } from "./personal-reference-tool.ts";
+import type { NowFollowupWriteBinding } from "./now-followup-tool.ts";
+import type { PersonalLookupSubagentBinding } from "./personal-lookup-subagent.ts";
+import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
+import {
+  bindOwnerEscalationTool,
+  escalateToOwnerToolName,
+  type OwnerPhoneEscalationHandler,
+} from "./phone-escalation-tool.ts";
+import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 export { Ledger } from "./ledger.ts";
 
 export type CallDevice = {
@@ -288,6 +300,7 @@ export type SessionBootstrap = {
   sessionChannel?: SessionChannel;
   callerNumber?: string | null;
   callDirection?: PhoneCallDirection;
+  outboundBrief?: string;
 };
 export type PreparedSession = {
   commit(): void | Promise<void>;
@@ -304,7 +317,9 @@ export type OpenAiCallRequest = {
   callerNumber?: string | null;
   /** Optional telephony direction (`inbound` or `outbound`) for SkyPhone calls. */
   callDirection?: PhoneCallDirection;
-  /** Per-call audio recording opt-out; always forced `false` for `phone_call` sessions. */
+  /** Optional outbound errand brief for SkyPhone outbound calls. */
+  outboundBrief?: string;
+  /** Per-call audio recording opt-out; always forced `false` for production `phone_call` sessions. */
   recordCalls?: boolean;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
@@ -430,6 +445,22 @@ export type ControlServiceOptions = {
   onOnePasswordSettingsChanged?: () => void | Promise<void>;
   /** Optional unprivileged public-web verification tools for `external_phone` calls. */
   publicWebVerify?: OperatorToolBinding | ((sessionId: string) => OperatorToolBinding | undefined);
+  /** Safe scrubbed Personal Reference reader (Track 1D) for `external_public` phone calls. */
+  personalReference?: (sessionId?: string) => PersonalReferenceReadBinding | undefined;
+  /** Safe append-only `00 System/Now.md` writer (Track 1D) for `external_public` phone calls. */
+  nowFollowup?: (sessionId?: string) => NowFollowupWriteBinding | undefined;
+  /** Safe redacted calendar reader + PA Calendar writer (Track 1D) fed live Phone Line settings. */
+  phoneCalendar?: (
+    sessionId: string,
+    phoneLine: PhoneLineSettingsRecord,
+    isCurrent: () => boolean,
+  ) => OperatorToolBinding | undefined;
+  /** Sandboxed read-only personal lookup subagent (Track 1D) for `external_public` phone calls. */
+  personalLookup?: (sessionId: string) => PersonalLookupSubagentBinding | undefined;
+  /** Outbound errand escalation handler for `escalate_to_owner` (Wave 2 evals & Wave 4). */
+  onOwnerEscalation?: OwnerPhoneEscalationHandler;
+  /** Async passphrase scrubber for outbound phone escalation / safe personal-data outputs. */
+  phoneDataScrubber?: AsyncPersonalDataScrubber;
   /** Mark a voice session + generation excluded from Hindsight capture after secret resolution. */
   excludeSessionFromHindsight?: (sessionId: string, threadGeneration: number) => boolean;
   /** Revision-checked shared plan checklist; defaults to a store on the ledger database. */
@@ -495,6 +526,7 @@ export type ControlServiceOptions = {
     sessionChannel?: SessionChannel;
     callerNumber?: string | null;
     callDirection?: PhoneCallDirection;
+    outboundBrief?: string;
     sessionId: string;
     provider: Provider;
     owner: SessionOwner;
@@ -888,6 +920,7 @@ function bootstrap(input: unknown): SessionBootstrap {
   const sessionChannel = parseSessionChannel(value.sessionChannel ?? payload?.sessionChannel);
   const callerNumber = parseOptionalCallerNumber(value.callerNumber ?? payload?.callerNumber);
   const callDirection = parsePhoneCallDirection(value.callDirection ?? payload?.callDirection);
+  const outboundBrief = parseOptionalOutboundBrief(value.outboundBrief ?? payload?.outboundBrief);
   return {
     mode,
     sessionId: value.sessionId,
@@ -897,6 +930,7 @@ function bootstrap(input: unknown): SessionBootstrap {
     ...(sessionChannel && { sessionChannel }),
     ...(callerNumber !== undefined && { callerNumber }),
     ...(callDirection && { callDirection }),
+    ...(outboundBrief && { outboundBrief }),
   };
 }
 
@@ -3478,9 +3512,16 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const sessionChannel = parseSessionChannel(body.sessionChannel);
           const callerNumber = parseOptionalCallerNumber(body.callerNumber);
           const callDirection = parsePhoneCallDirection(body.callDirection);
+          const outboundBrief = parseOptionalOutboundBrief(body.outboundBrief);
+          const allowPhoneCallRecording =
+            process.env.OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING === "1";
           const recordCalls =
             sessionChannel === "phone_call"
-              ? false
+              ? allowPhoneCallRecording
+                ? body.recordCalls === false
+                  ? false
+                  : undefined
+                : false
               : body.recordCalls === false
                 ? false
                 : undefined;
@@ -3493,6 +3534,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(sessionChannel ? { sessionChannel } : {}),
               ...(callerNumber !== undefined ? { callerNumber } : {}),
               ...(callDirection ? { callDirection } : {}),
+              ...(outboundBrief ? { outboundBrief } : {}),
               ...(recordCalls !== undefined ? { recordCalls } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(body.supportsAnalysisSwap !== undefined
@@ -3837,6 +3879,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(init.sessionChannel && { sessionChannel: init.sessionChannel }),
               ...(init.callerNumber !== undefined && { callerNumber: init.callerNumber }),
               ...(init.callDirection && { callDirection: init.callDirection }),
+              ...(init.outboundBrief && { outboundBrief: init.outboundBrief }),
               sessionId: init.sessionId,
               provider: init.provider,
               owner: init.owner,
@@ -4539,43 +4582,77 @@ export function createControlService(options: ControlServiceOptions = {}) {
         // Hard external-phone tool sandbox: never construct or advertise desktop, daemon,
         // 1Password, coding, memory, node-repl, subagent, or portable MCP tools.
         const denied = { kind: "denied", reason: "Tool binding is no longer active" } as const;
-        const configuredPublicWeb =
-          typeof options.publicWebVerify === "function"
-            ? options.publicWebVerify(sessionId)
-            : options.publicWebVerify;
         const explicitBindings = effectivePhoneTrust.phoneBindings ?? [];
-        const hasExplicitPublicWeb = explicitBindings.some((binding) =>
-          binding?.tools.some(
-            (tool) => tool.name === "public_web_search" || tool.name === "public_web_fetch",
-          ),
-        );
-        const hasExplicitPhoneCall = explicitBindings.some((binding) =>
-          binding?.tools.some(
-            (tool) => tool.name === "end_phone_call" || tool.name === "send_dtmf",
-          ),
-        );
+        const hasExplicitTool = (...names: string[]) =>
+          explicitBindings.some((binding) =>
+            binding?.tools.some((tool) => names.includes(tool.name)),
+          );
+        const isExternalPublic = initialPhoneContext.authState === "external_public";
+        const phoneCallAdapter =
+          options.phoneCallControl ?? options.phoneLineControl?.asPhoneCallControlAdapter();
         const configuredPhoneCall =
-          !hasExplicitPhoneCall &&
+          !hasExplicitTool("end_phone_call", "send_dtmf") &&
           !lookup &&
           !ephemeralReplay &&
           options.isPhoneCallSession?.(sessionId) === true
             ? options.phoneCallBinding
               ? options.phoneCallBinding(sessionId)
-              : options.phoneCallControl
+              : phoneCallAdapter
                 ? bindPhoneCallTools({
                     sessionId,
                     isPhoneCallSession: () => options.isPhoneCallSession?.(sessionId) === true,
                     isCallActive: () =>
                       options.isPhoneCallActive ? options.isPhoneCallActive(sessionId) : true,
-                    adapter: options.phoneCallControl,
+                    adapter: phoneCallAdapter,
                     onEvent: options.onPhoneCallToolEvent,
                   })
                 : undefined
             : undefined;
+        // Track 1D safe personal-data tools, Track 1C public web verify, and outbound owner
+        // escalation are ONLY bound in `external_public` — NEVER in `owner_locked`.
+        const configuredPersonalReference =
+          isExternalPublic && !hasExplicitTool("read_personal_reference")
+            ? options.personalReference?.(sessionId)?.bind(isCurrent)
+            : undefined;
+        const configuredPhoneCalendar =
+          isExternalPublic && !hasExplicitTool("phone_calendar_list", "pa_calendar_create_event")
+            ? options.phoneCalendar?.(sessionId, ledger.phoneLineSettings(), isCurrent)
+            : undefined;
+        const configuredNowFollowup =
+          isExternalPublic && !hasExplicitTool("append_now_followup")
+            ? options.nowFollowup?.(sessionId)?.bind(isCurrent)
+            : undefined;
+        const configuredPersonalLookup =
+          isExternalPublic && !hasExplicitTool("lookup_personal_context")
+            ? options.personalLookup?.(sessionId)?.bind(isCurrent)
+            : undefined;
+        const configuredPublicWeb =
+          isExternalPublic && !hasExplicitTool("public_web_search", "public_web_fetch")
+            ? typeof options.publicWebVerify === "function"
+              ? options.publicWebVerify(sessionId)
+              : options.publicWebVerify
+            : undefined;
+        const configuredOwnerEscalation =
+          isExternalPublic &&
+          initialPhoneContext.allowOwnerEscalation === true &&
+          !hasExplicitTool(escalateToOwnerToolName) &&
+          options.onOwnerEscalation
+            ? bindOwnerEscalationTool({
+                sessionId,
+                isAuthorized: isCurrent,
+                onEscalate: options.onOwnerEscalation,
+                asyncScrubber: options.phoneDataScrubber,
+              })
+            : undefined;
         const combined = combineOperatorToolBindings([
           ...explicitBindings,
           ...(configuredPhoneCall ? [configuredPhoneCall] : []),
-          ...(!hasExplicitPublicWeb && configuredPublicWeb ? [configuredPublicWeb] : []),
+          ...(configuredPersonalReference ? [configuredPersonalReference] : []),
+          ...(configuredPhoneCalendar ? [configuredPhoneCalendar] : []),
+          ...(configuredNowFollowup ? [configuredNowFollowup] : []),
+          ...(configuredPersonalLookup ? [configuredPersonalLookup] : []),
+          ...(configuredPublicWeb ? [configuredPublicWeb] : []),
+          ...(configuredOwnerEscalation ? [configuredOwnerEscalation] : []),
         ]);
         const gated: OperatorToolBinding = {
           get tools() {
@@ -4588,7 +4665,19 @@ export function createControlService(options: ControlServiceOptions = {}) {
             }
             if (!isCurrent()) return denied;
             const result = await combined.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            if (call.signal?.aborted || !sameOwner()) return denied;
+            // `end_phone_call` closes the live provider call synchronously, so `isCallActive()`
+            // inside `isCurrent()` is legitimately false after a successful hangup.
+            if (
+              name === "end_phone_call" &&
+              result &&
+              typeof result === "object" &&
+              "ok" in result &&
+              (result as { ok?: unknown }).ok === true
+            ) {
+              return result;
+            }
+            return !isCurrent() ? denied : result;
           },
         };
         // Latch restricted ceiling so an in-flight pre-auth turn cannot widen mid-run on unlock.
@@ -5041,7 +5130,17 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (phoneCallBinding?.tools.some((tool) => tool.name === name)) {
             if (!isCurrent()) return denied;
             const result = await phoneCallBinding.invoke(name, args, call);
-            return call.signal?.aborted || !isCurrent() ? denied : result;
+            if (call.signal?.aborted || !sameOwner()) return denied;
+            if (
+              name === "end_phone_call" &&
+              result &&
+              typeof result === "object" &&
+              "ok" in result &&
+              (result as { ok?: unknown }).ok === true
+            ) {
+              return result;
+            }
+            return !isCurrent() ? denied : result;
           }
           if (nodeReplBinding?.tools.some((tool) => tool.name === name)) {
             if (!desktopBrainCurrent()) return denied;
@@ -5371,6 +5470,48 @@ export function createControlService(options: ControlServiceOptions = {}) {
         sessionId,
         snapshot,
       } satisfies WorkGraphChangedControlMessage);
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /** Safe phone auth transition broadcast (never contains passphrase material). */
+    broadcastPhoneAuthStatus(
+      sessionId: string,
+      status: {
+        type: "phone_auth_unlocked" | "phone_auth_locked_out";
+        callId: string;
+        authState: PhoneAuthState;
+        trustTier: TrustTier;
+        personaId?: string;
+        reason?: string;
+        timestamp: string;
+      },
+    ): void {
+      const encoded = JSON.stringify({ ...status, sessionId });
+      for (const [socket, data] of clients) {
+        if ((socket as any).readyState !== 1) continue;
+        if (data.sessionId !== sessionId) continue;
+        try {
+          (socket as any).send(encoded);
+        } catch {
+          // A socket closing concurrently must not interrupt remaining broadcasts.
+        }
+      }
+    },
+    /** Notify connected clients that `end_phone_call` terminated the active phone call. */
+    broadcastPhoneCallEnded(sessionId: string, reason: string): void {
+      const encoded = JSON.stringify({
+        type: "phone_call_ended",
+        sessionId,
+        reason,
+        endedAt: new Date().toISOString(),
+      });
       for (const [socket, data] of clients) {
         if ((socket as any).readyState !== 1) continue;
         if (data.sessionId !== sessionId) continue;

@@ -93,6 +93,13 @@ export function brainForegroundPrompt(
   offersProcedures = false,
   offersPlugins = false,
   offersNodeRepl = false,
+  options?: {
+    trustTier?: TrustTier;
+    externalPhoneContext?: {
+      operatorPromptOverride?: string;
+      extraGuidance?: string;
+    };
+  },
 ): string {
   const operator: unknown = persona?.raw?.operator;
   if (
@@ -102,6 +109,19 @@ export function brainForegroundPrompt(
     createHash("sha256").update(operator, "utf8").digest("hex") !== persona?.hashes?.operator
   )
     throw new Error("The session's persona snapshot has no valid operator projection");
+  if (options?.trustTier === "external_phone") {
+    const effectiveOperator =
+      options.externalPhoneContext?.operatorPromptOverride?.trim() || operator;
+    const extraGuidance = options.externalPhoneContext?.extraGuidance?.trim();
+    // Never include private owner rules (`OVERSEER_BRAIN_RULE`), procedure discovery,
+    // general plugin discovery, or privileged `node_repl` prompts in `external_phone` threads.
+    return [
+      BRAIN_SYSTEM_PROMPT,
+      effectiveOperator,
+      ...(extraGuidance ? [extraGuidance] : []),
+      BRAIN_OPERATOR_CONTRACT,
+    ].join("\n\n");
+  }
   return [
     BRAIN_SYSTEM_PROMPT,
     operator,
@@ -201,6 +221,10 @@ export function brainFromEnvironment(
   offersNodeRepl = false,
   /** Optional resolver returning the trust tier for a voice session thread (`owner` by default). */
   resolveTrustTier?: (threadId: string) => TrustTier | undefined,
+  /** Optional resolver supplying surname-adjusted operator projection & skyphone guidance for `external_phone`. */
+  resolveExternalPhoneContext?: (
+    sessionId: string,
+  ) => { operatorPromptOverride?: string; extraGuidance?: string } | undefined,
 ): BrainDriver {
   const fireworksKeyFile = fireworksKeyFromEnvironment(environment, allowFireworksPluginRoute);
   const foregroundFireworks = isForegroundModel(environment.OVERSEER_BRAIN_MODEL);
@@ -211,14 +235,23 @@ export function brainFromEnvironment(
     }),
     systemPrompt: BRAIN_SYSTEM_PROMPT,
     ...(sessionPersona && {
-      foregroundSystemPrompt: (threadId: string) =>
-        brainForegroundPrompt(
-          sessionPersona(parseThreadId(threadId).voiceSessionId),
+      foregroundSystemPrompt: (threadId: string) => {
+        const sessionId = parseThreadId(threadId).voiceSessionId;
+        const trustTier = resolveTrustTier?.(threadId);
+        return brainForegroundPrompt(
+          sessionPersona(sessionId),
           foregroundRule,
           offersProcedures,
           offersPlugins,
           offersNodeRepl,
-        ),
+          {
+            trustTier,
+            ...(trustTier === "external_phone"
+              ? { externalPhoneContext: resolveExternalPhoneContext?.(sessionId) }
+              : {}),
+          },
+        );
+      },
     }),
     projectId: BRAIN_PROJECT_ID,
     transcripts,

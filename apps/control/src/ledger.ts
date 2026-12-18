@@ -2735,6 +2735,46 @@ export class Ledger {
     );
   }
 
+  /**
+   * Advances `operator_thread_bindings` to a fresh unbound generation when a locked phone session
+   * unlocks (`owner_locked` -> `owner_unlocked`) and already had a pre-unlock `external_phone`
+   * operator thread bound, so post-unlock turns get a clean `"owner"` Brain thread instead of
+   * staying pinned to the pre-unlock `external_phone` thread.
+   */
+  rotateOperatorThreadOnOwnerUnlock(voiceSessionId: string): boolean {
+    return this.transaction(() => {
+      const current = this.database
+        .query<
+          { thread_generation: number; context_epoch: number; opencode_session_id: string | null },
+          [string]
+        >(
+          `SELECT thread_generation, context_epoch, opencode_session_id
+           FROM operator_thread_bindings
+           WHERE voice_session_id = ? AND status = 'active'`,
+        )
+        .get(voiceSessionId);
+      if (!current || current.opencode_session_id === null) return false;
+      const now = new Date().toISOString();
+      this.database
+        .query(
+          `UPDATE operator_thread_bindings
+           SET status = 'superseded', updated_at = ?
+           WHERE voice_session_id = ? AND thread_generation = ? AND status = 'active'`,
+        )
+        .run(now, voiceSessionId, current.thread_generation);
+      this.insertOperatorGenerationInside(
+        {
+          voiceSessionId,
+          threadGeneration: current.thread_generation + 1,
+          contextEpoch: current.context_epoch + 1,
+        },
+        this.session(voiceSessionId).last_event_sequence,
+        now,
+      );
+      return true;
+    });
+  }
+
   operatorBindingHistory(voiceSessionId: string): OperatorBindingRecord[] {
     return this.database
       .query<OperatorGenerationRow, [string]>(`

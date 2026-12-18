@@ -4,8 +4,11 @@ import type { OperatorModelSelection, OperatorToolBinding } from "@overseer/oper
 import { z } from "zod";
 import type { ObsidianBindOptions } from "./obsidian-read.ts";
 import {
+  applyAsyncScrubber,
   scrubPersonalData,
   scrubPersonalDataValue,
+  scrubPersonalDataValueAsync,
+  type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
 import { PERSONAL_REFERENCE_NOTE_PATH } from "./personal-reference-tool.ts";
@@ -283,6 +286,7 @@ export type PersonalLookupSubagentOptions = {
   timeoutMs?: number;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
+  asyncScrubber?: AsyncPersonalDataScrubber;
 };
 
 export type BrainLookupFactory = Pick<BrainOperatorManager, "createSubagent" | "discard">;
@@ -518,10 +522,17 @@ export function createPersonalLookupSubagent(options: PersonalLookupSubagentOpti
                 // (regardless of path/arg spelling) can expose Banking/Key Accounts/Vaultwarden/Documents.
                 const stripForbiddenSections =
                   toolName === "obsidian_read_note" || toolName === "read_personal_reference";
-                return scrubPersonalDataValue(rawResult, {
+                const scrubbedSync = scrubPersonalDataValue(rawResult, {
                   ...scrubOptions,
                   stripForbiddenSections,
                 });
+                const scrubbedFinal = options.asyncScrubber
+                  ? await scrubPersonalDataValueAsync(scrubbedSync, options.asyncScrubber)
+                  : scrubbedSync;
+                if (!active()) {
+                  return { kind: "denied", reason: "Personal lookup is no longer active" } as const;
+                }
+                return scrubbedFinal;
               },
             };
 
@@ -536,13 +547,15 @@ export function createPersonalLookupSubagent(options: PersonalLookupSubagentOpti
             if (runSignal.aborted) return unavailable;
 
             // Mandatory server-side scrubbing of the subagent's final output BEFORE returning.
-            const scrubbedAnswer = truncateCodePoints(
-              scrubPersonalData(result.answer ?? "", {
-                ...scrubOptions,
-                stripForbiddenSections: true,
-              }).trim(),
-              MAX_ANSWER_CHARS,
-            );
+            const syncScrubbedAnswer = scrubPersonalData(result.answer ?? "", {
+              ...scrubOptions,
+              stripForbiddenSections: true,
+            });
+            const asyncScrubbedAnswer = options.asyncScrubber
+              ? await applyAsyncScrubber(syncScrubbedAnswer, options.asyncScrubber)
+              : syncScrubbedAnswer;
+            if (!current()) return stale;
+            const scrubbedAnswer = truncateCodePoints(asyncScrubbedAnswer.trim(), MAX_ANSWER_CHARS);
 
             const reportedChecked = (result.sourcesChecked ?? []).filter((src) =>
               activeSources.includes(src),

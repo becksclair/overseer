@@ -24,14 +24,16 @@ const phoneLinePaCalendarNameSchema = z
   .string()
   .trim()
   .min(1)
-  .max(128)
+  .max(120)
   .refine((value) => !hasControlChars(value), "Calendar name must not contain control characters");
 const phoneLinePaCalendarIdSchema = z
   .string()
   .trim()
   .min(1)
   .max(256)
-  .refine((value) => !hasControlChars(value), "Calendar ID must not contain control characters");
+  .regex(/^[^\s\p{Cc}/%]+$/u, "Calendar ID contains unsupported characters")
+  .refine((value) => value !== "." && value !== "..", "Calendar ID must not be a path segment")
+  .refine((value) => value.toLowerCase() !== "primary", "PA Calendar ID must never be primary");
 
 export const e164PhoneNumberSchema = z
   .string()

@@ -38,6 +38,24 @@ export function parseOptionalCallerNumber(value: unknown): string | null | undef
   return phoneCallCallerNumberSchema.parse(value);
 }
 
+const outboundBriefSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(4_000)
+  .refine((value) => !value.includes("\0"), "Outbound brief must not contain NUL bytes")
+  .refine(
+    (value) => !value.toLowerCase().includes("[overseer_context_snapshot"),
+    "Outbound brief contains a reserved delimiter",
+  );
+
+/** Parses an optional outbound errand brief from an untrusted wire payload. */
+export function parseOptionalOutboundBrief(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string" && value.trim().length === 0) return undefined;
+  return outboundBriefSchema.parse(value);
+}
+
 /** True only when a session context explicitly marks a phone-call session. */
 export function isPhoneCallSession(context?: SessionChannelContext | null): boolean {
   return context?.isPhoneCallSession === true || context?.sessionChannel === "phone_call";

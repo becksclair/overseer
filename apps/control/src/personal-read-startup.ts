@@ -12,14 +12,24 @@ import {
 import { googleContactsRead, googleContactsReadToolName } from "./google-contacts-read.ts";
 import { googleDriveRead, type GoogleDriveReadBinding } from "./google-drive-read.ts";
 import { gmailLabelRead, type GmailLabelReadBinding } from "./gmail-label-read.ts";
+import { phoneCalendarTools } from "./phone-calendar-tools.ts";
+import type { PhoneLineSettingsRecord } from "./phone-line-settings.ts";
+import type { AsyncPersonalDataScrubber } from "./personal-data-scrubber.ts";
 
 const fastmailVariable = "OVERSEER_FASTMAIL_READ_CONFIG";
 const calendarVariable = "OVERSEER_GOOGLE_CALENDAR_READ_CONFIG";
+const phoneCalendarVariable = "OVERSEER_PHONE_CALENDAR_CONFIG";
 const contactsVariable = "OVERSEER_GOOGLE_CONTACTS_READ_CONFIG";
 const driveVariable = "OVERSEER_GOOGLE_DRIVE_READ_CONFIG";
 const gmailVariable = "OVERSEER_GOOGLE_GMAIL_READ_CONFIG";
 /** Each Google read holds its own grant; no two may share a refresh token. */
-const googleVariables = [calendarVariable, contactsVariable, driveVariable, gmailVariable] as const;
+const googleVariables = [
+  calendarVariable,
+  phoneCalendarVariable,
+  contactsVariable,
+  driveVariable,
+  gmailVariable,
+] as const;
 /** Files that hold a route's grant. Each personal read's grant must be its own file. */
 const credentialVariables = [
   fastmailVariable,
@@ -70,6 +80,7 @@ const maxGoogleConfigBytes = 8192;
 /** The one Google endpoint for the refresh exchange, and the one scope each grant may hold. */
 const tokenUrl = "https://oauth2.googleapis.com/token";
 const calendarScope = "https://www.googleapis.com/auth/calendar.events.readonly";
+const phoneCalendarScope = "https://www.googleapis.com/auth/calendar";
 const contactsScope = "https://www.googleapis.com/auth/contacts.readonly";
 const driveScope = "https://www.googleapis.com/auth/drive.file";
 const gmailScope = "https://www.googleapis.com/auth/gmail.metadata";
@@ -574,6 +585,94 @@ export function configureGmailLabelRead(
       fetch: dependencies.fetch ?? fetch,
     }),
   );
+}
+
+export type PhoneCalendarStartupBinding = {
+  bind(
+    phoneLine: Pick<PhoneLineSettingsRecord, "paCalendarName" | "paCalendarId">,
+    isAuthorized: () => boolean,
+    asyncScrubber?: AsyncPersonalDataScrubber,
+  ): OperatorToolBinding | undefined;
+};
+
+const phoneCalendarConfigSchema = z.strictObject({
+  ...googleGrant,
+  calendars: z
+    .array(
+      z.strictObject({
+        calendarId: z
+          .string()
+          .trim()
+          .min(1)
+          .max(1024)
+          .regex(/^[^\s\p{Cc}/%]+$/u),
+        isWork: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(16),
+  workCalendarIds: z.array(z.string().trim().min(1).max(1024)).max(16).optional(),
+  workDomains: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  workKeywords: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+  defaultTimeZone: z.string().trim().min(1).max(128).optional(),
+});
+
+/**
+ * SkyPhone calendar read + dedicated PA Calendar write binding (`OVERSEER_PHONE_CALENDAR_CONFIG`).
+ * Dynamically receives `paCalendarName` / `paCalendarId` from Phone Line Settings per call.
+ */
+export function configurePhoneCalendarTools(
+  environment: NodeJS.ProcessEnv,
+  dependencies: GoogleDependencies = {},
+): PhoneCalendarStartupBinding | undefined {
+  const config = ownerConfig(
+    environment,
+    phoneCalendarVariable,
+    phoneCalendarConfigSchema,
+    maxGoogleConfigBytes,
+    (initial, current) =>
+      sameGoogleGrant(initial, current) &&
+      JSON.stringify(initial.calendars) === JSON.stringify(current.calendars),
+  );
+  if (!config) return;
+  refuseSharedGrant(environment, phoneCalendarVariable, config.initial.refreshToken);
+  const { current } = config;
+  const tokens = googleTokens(current, phoneCalendarScope, dependencies);
+  return {
+    bind(phoneLine, isAuthorized, asyncScrubber) {
+      const active = current();
+      if (!active) return undefined;
+      let binding: OperatorToolBinding;
+      try {
+        binding = phoneCalendarTools(
+          {
+            calendars: active.calendars,
+            ...(active.workCalendarIds ? { workCalendarIds: active.workCalendarIds } : {}),
+            ...(active.workDomains ? { workDomains: active.workDomains } : {}),
+            ...(active.workKeywords ? { workKeywords: active.workKeywords } : {}),
+            ...(active.defaultTimeZone ? { defaultTimeZone: active.defaultTimeZone } : {}),
+            paCalendarName: phoneLine.paCalendarName,
+            ...(phoneLine.paCalendarId ? { paCalendarId: phoneLine.paCalendarId } : {}),
+            asyncScrubber,
+          },
+          {
+            accessToken: tokens.accessToken,
+            fetch: dependencies.fetch ?? fetch,
+          },
+        ).bind(() => isAuthorized() === true && current() !== undefined);
+      } catch {
+        return undefined;
+      }
+      return {
+        tools: binding.tools,
+        async invoke(name, args, call) {
+          const result = await binding.invoke(name, args, call);
+          if ((result as { kind?: unknown }).kind === "unavailable") tokens.drop();
+          return result;
+        },
+      };
+    },
+  };
 }
 
 type DispatchRead = GoogleDriveReadBinding | GmailLabelReadBinding;

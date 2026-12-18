@@ -5,11 +5,13 @@ import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
 import { ContainedDirectory } from "./contained-directory.ts";
 import {
+  applyAsyncScrubber,
   findClosedFenceLineIndices,
   isPlainSetextHeadingCandidate,
   normalizeMarkdownHeadingTitle,
   scrubPersonalData,
   SETEXT_UNDERLINE_RE,
+  type AsyncPersonalDataScrubber,
   type PersonalDataScrubOptions,
 } from "./personal-data-scrubber.ts";
 
@@ -145,6 +147,7 @@ export type NowFollowupOptions = {
   timeZone?: string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
+  asyncScrubber?: AsyncPersonalDataScrubber;
 };
 
 function sanitizeInlineFragment(raw: string, options: NowFollowupOptions): string {
@@ -555,7 +558,11 @@ class NowFollowupWriter {
         if (sanitizeInlineFragment(parsed.data.entry, this.options).length === 0) {
           return invalid;
         }
-        const bullet = formatNowFollowupBullet(parsed.data, this.options);
+        const formattedBullet = formatNowFollowupBullet(parsed.data, this.options);
+        const bullet = this.options.asyncScrubber
+          ? await applyAsyncScrubber(formattedBullet, this.options.asyncScrubber)
+          : formattedBullet;
+        if (!current()) return stale;
         const ok = await this.#append(parsed.data.section, bullet, current);
         if (!current()) return stale;
         if (!this.#directory || !ok) return unavailable;

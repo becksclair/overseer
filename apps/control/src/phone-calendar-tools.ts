@@ -1,6 +1,11 @@
 import type { OperatorToolBinding } from "@overseer/operator-contract";
 import { z } from "zod";
-import { scrubPersonalData, type PersonalDataScrubOptions } from "./personal-data-scrubber.ts";
+import {
+  applyAsyncScrubber,
+  scrubPersonalData,
+  type AsyncPersonalDataScrubber,
+  type PersonalDataScrubOptions,
+} from "./personal-data-scrubber.ts";
 
 export const phoneCalendarListToolName = "phone_calendar_list";
 export const paCalendarCreateEventToolName = "pa_calendar_create_event";
@@ -197,6 +202,7 @@ export type PhoneCalendarReadConfig = {
   workKeywords?: readonly string[];
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
+  asyncScrubber?: AsyncPersonalDataScrubber;
 };
 
 export type PaCalendarWriteConfig = {
@@ -207,6 +213,7 @@ export type PaCalendarWriteConfig = {
   defaultTimeZone?: string;
   extraSecrets?: PersonalDataScrubOptions["extraSecrets"];
   extraScrubber?: PersonalDataScrubOptions["extraScrubber"];
+  asyncScrubber?: AsyncPersonalDataScrubber;
 };
 
 export type PhoneCalendarDependencies = {
@@ -678,6 +685,19 @@ export function phoneCalendarList(
               if (sorted.length > maxResults) truncated = true;
               const events = sorted.slice(0, maxResults).map((entry) => entry.event);
 
+              const scrubbedEvents = config.asyncScrubber
+                ? await Promise.all(
+                    events.map(async (event) => ({
+                      ...event,
+                      title: truncateCodePoints(
+                        await applyAsyncScrubber(event.title, config.asyncScrubber),
+                        MAX_TITLE_CHARS,
+                      ),
+                    })),
+                  )
+                : events;
+              if (!current()) return listStale;
+
               return {
                 kind: "untrusted",
                 source: "phone_calendar",
@@ -687,7 +707,7 @@ export function phoneCalendarList(
                   timeMax,
                   timeZone: resolvedTimeZone,
                   truncated,
-                  events,
+                  events: scrubbedEvents,
                   confidentialityNotice: CALENDAR_CONFIDENTIALITY_NOTICE,
                 },
               } as const;
@@ -858,7 +878,7 @@ export function paCalendarCreateEvent(
             extraScrubber: config.extraScrubber,
           };
           const cleanTitle = truncateCodePoints(
-            scrubPersonalData(title, scrubOptions)
+            (await applyAsyncScrubber(scrubPersonalData(title, scrubOptions), config.asyncScrubber))
               .replace(/[\r\n\t\p{Cc}]+/gu, " ")
               .trim(),
             200,
@@ -867,7 +887,12 @@ export function paCalendarCreateEvent(
 
           const cleanLocation = location
             ? truncateCodePoints(
-                scrubPersonalData(location, scrubOptions)
+                (
+                  await applyAsyncScrubber(
+                    scrubPersonalData(location, scrubOptions),
+                    config.asyncScrubber,
+                  )
+                )
                   .replace(/[\r\n\t\p{Cc}]+/gu, " ")
                   .trim(),
                 300,
@@ -876,12 +901,18 @@ export function paCalendarCreateEvent(
 
           const cleanNotes = notes
             ? truncateCodePoints(
-                scrubPersonalData(notes, scrubOptions)
+                (
+                  await applyAsyncScrubber(
+                    scrubPersonalData(notes, scrubOptions),
+                    config.asyncScrubber,
+                  )
+                )
                   .replace(/(?:(?!\n|\r|\t)\p{Cc})+/gu, " ")
                   .trim(),
                 MAX_NOTES_CHARS,
               )
             : undefined;
+          if (!current()) return createStale;
 
           const lifetime = new AbortController();
           const signals = [lifetime.signal, AbortSignal.timeout(DEADLINE_MS)];

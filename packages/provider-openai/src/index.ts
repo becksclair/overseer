@@ -491,8 +491,19 @@ export type LiveGatewayOptions = {
     before: number;
     after: number;
   }) => void;
+  /**
+   * Synchronous predicate returning true while a `phone_call` session is in `owner_locked` state
+   * awaiting spoken passphrase verification. Suppresses raw diagnostics, Decisions judges, and
+   * in-memory dialogue retention of locked utterances so spoken passphrases never leak.
+   */
+  isPhoneAuthLocked?: (voiceSessionId: string) => boolean;
   /** Have OpenAI store each call (30 days) and hand its recording over after hang-up. */
   recordCalls?: boolean;
+  /**
+   * Isolated selftest/eval opt-in allowing `sessionChannel === "phone_call"` calls to be recorded.
+   * Production phone calls MUST leave this false/unset so phone audio is never stored.
+   */
+  allowPhoneCallRecording?: boolean;
   /** Stereo WAV: the user on the left channel, the assistant on the right. */
   onRecording?: (recording: {
     voiceSessionId: string;
@@ -675,7 +686,7 @@ type ActiveCall = {
   mobile: boolean;
   /** Session channel (`phone_call` for SkyPhone calls, `standard` otherwise). */
   sessionChannel: "standard" | "phone_call";
-  /** Per-call audio recording flag; strictly false for SkyPhone calls and explicit opt-outs. */
+  /** Per-call audio recording flag; strictly false for production SkyPhone calls and explicit opt-outs. */
   recordCall: boolean;
   locale: VoiceLocale;
   assistantName?: string;
@@ -698,6 +709,8 @@ type ActiveCall = {
   desktopRequest?: DesktopRequest;
   /** Most recent ended/aborted Mac action request for retry/continuation follow-ups. */
   recentDesktopAction?: { text: string; endedAt: number; connectionEpoch?: number };
+  /** Pending standing instruction chunks queued while sideband was disconnected. */
+  pendingInstructions?: string[];
   socket?: Socket;
   connected: boolean;
   standby?: boolean;
@@ -1014,6 +1027,28 @@ function desktopReport(summary: string, hostLabel?: DesktopHostLabel): DesktopRe
 /** Counted in bytes, because text in other scripts takes far more tokens per character. */
 const byteLength = (text: string) => Buffer.byteLength(text);
 
+/** Splits into `<= maxChars` character-bounded chunks for `session.*.append`, never dropping text or splitting UTF-16 surrogate pairs. */
+function chunkAppendText(text: string, maxChars: number): string[] {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > maxChars) {
+    const window = rest.slice(0, maxChars);
+    const newline = window.lastIndexOf("\n");
+    let cut = newline >= maxChars * 0.5 ? newline + 1 : maxChars;
+    if (cut > 1) {
+      const prev = rest.charCodeAt(cut - 1);
+      const next = rest.charCodeAt(cut);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        cut -= 1;
+      }
+    }
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest.length > 0) parts.push(rest);
+  return parts;
+}
+
 /** Splits after a sentence or line where it can, and never drops or changes any text. */
 function splitText(text: string, maxBytes: number): string[] {
   const parts: string[] = [];
@@ -1139,7 +1174,7 @@ export class OpenAiLiveGateway {
     voiceSessionId: string;
     sdp: string;
     dcid?: typeof OPENAI_WEBRTC_DATA_CHANNEL_ID;
-    /** Present for SkyPhone calls; forces per-call audio recording off regardless of daemon defaults. */
+    /** Present for SkyPhone calls; forces per-call audio recording off unless explicit selftest opt-in is enabled. */
     sessionChannel?: "standard" | "phone_call";
     /** Explicit per-call recording opt-out; `false` always disables OpenAI call audio storage & WAV fetch. */
     recordCalls?: boolean;
@@ -1340,10 +1375,10 @@ export class OpenAiLiveGateway {
       (input.sessionChannel ?? swapFrom?.sessionChannel) === "phone_call"
         ? "phone_call"
         : "standard";
-    const allowRecording =
+    const recordCall =
       this.opts.recordCalls === true &&
       input.recordCalls !== false &&
-      effectiveSessionChannel !== "phone_call";
+      (effectiveSessionChannel !== "phone_call" || this.opts.allowPhoneCallRecording === true);
     const requestAnswer = async () => {
       const created = await postLiveOffer(
         this.opts.fetch ?? fetch,
@@ -1357,7 +1392,7 @@ export class OpenAiLiveGateway {
             audio: { output: { voice: formatOpenAiLiveVoice(input.persona.voice) } },
             delegation: { type: "client" },
             input: sessionInput,
-            ...(allowRecording ? { store: true } : {}),
+            ...(recordCall ? { store: true } : {}),
           },
           transport: {
             type: "webrtc",
@@ -1395,6 +1430,8 @@ export class OpenAiLiveGateway {
       call = {
         voiceSessionId: input.voiceSessionId,
         providerSessionId,
+        sessionChannel: effectiveSessionChannel,
+        recordCall,
         locale,
         assistantName: input.persona.assistantName,
         callDevice: effectiveCallDevice,
@@ -1407,8 +1444,6 @@ export class OpenAiLiveGateway {
           effectiveCallDevice?.kind === "phone" ||
           effectiveCallDevice?.kind === "watch" ||
           effectiveCallDevice?.kind === "ipad",
-        sessionChannel: effectiveSessionChannel,
-        recordCall: allowRecording,
         connected: false,
         closed: false,
         reconnectAbort: new AbortController(),
@@ -1622,6 +1657,7 @@ export class OpenAiLiveGateway {
           if (notice?.pending) this.sendAndroidScreenNotice(call, notice.signal, notice.pending);
           if (call.camera === "ending") this.endCamera(call);
           this.flushCapabilities(call);
+          this.flushPendingInstructions(call);
           this.flushPendingAnalysisInstructions(call);
           this.flushPendingVisualAnswers(call);
           for (const { delegationId, note, kind, analysis } of call.untold.splice(0))
@@ -1851,7 +1887,38 @@ export class OpenAiLiveGateway {
     else if (event.type === "session.output_transcript.delta") this.heard(call, "assistant", event);
     else if (event.type === "session.delegation.created")
       this.delegated(call, event.delegation?.id, event.event_id);
-    else if (event.type === "session.paused" || event.type === "session.resumed")
+    else if (
+      event.type === "session.function_call" &&
+      (event.name === "end_phone_call" || event.name === "send_dtmf")
+    ) {
+      const args =
+        typeof event.arguments === "string"
+          ? (() => {
+              try {
+                return JSON.parse(event.arguments) as Record<string, unknown>;
+              } catch {
+                return {};
+              }
+            })()
+          : typeof event.arguments === "object" && event.arguments !== null
+            ? (event.arguments as Record<string, unknown>)
+            : {};
+      const providerCallId =
+        typeof event.call_id === "string" && event.call_id
+          ? event.call_id
+          : `overseer_${crypto.randomUUID().replaceAll("-", "")}`;
+      void Promise.resolve(
+        this.opts.onFunctionCall({
+          voiceSessionId: call.voiceSessionId,
+          providerSessionId: call.providerSessionId,
+          providerCallId,
+          name: event.name,
+          ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+          ...(typeof args.digits === "string" ? { digits: args.digits } : {}),
+          ...(typeof args.pauseMs === "number" ? { pauseMs: args.pauseMs } : {}),
+        }),
+      ).catch((error) => this.opts.onError?.(error));
+    } else if (event.type === "session.paused" || event.type === "session.resumed")
       this.setStandby(call, event.type === "session.paused", event.event_id);
     else if (event.type === "session.usage.updated") this.usage(call, event);
     else if (event.type === "error")
@@ -2295,11 +2362,17 @@ export class OpenAiLiveGateway {
       if (call.analysis) turn.analysis = true;
       call.open[role] = turn;
       const other = call.open[role === "user" ? "assistant" : "user"];
+      const phoneLocked =
+        call.sessionChannel === "phone_call" &&
+        this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
       this.diagnose(call, "turn.start", {
         role,
         startMs: turn.startMs,
         ...(call.analysis && { analysis: true }),
-        ...(other && !other.analysis && !call.analysis && { interrupts: other.text }),
+        ...(other &&
+          !other.analysis &&
+          !call.analysis &&
+          (phoneLocked ? { interruptsLength: other.text.length } : { interrupts: other.text })),
       });
     }
     if (call.analysis) turn.analysis = true;
@@ -2488,13 +2561,19 @@ export class OpenAiLiveGateway {
         turn.desktopSpeech ??= call.desktopSpeech;
       this.giveToCamera(call, turn);
     }
-    const desktopSpeech = !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
+    const phoneLocked =
+      call.sessionChannel === "phone_call" &&
+      this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true;
+    const desktopSpeech =
+      !phoneLocked && !armedCapture && !turn.androidScreen ? turn.desktopSpeech : undefined;
     const priorAddressAgeMs =
-      role === "user" && route ? this.priorAddressAgeMs(call, turn.startedAt) : undefined;
+      !phoneLocked && role === "user" && route
+        ? this.priorAddressAgeMs(call, turn.startedAt)
+        : undefined;
     const priorAddress =
       priorAddressAgeMs !== undefined && priorAddressAgeMs <= this.timing.analysisAddressWindowMs;
     const triggerEval =
-      role === "user" && route
+      !phoneLocked && role === "user" && route
         ? evaluateAnalysisModePhrase(text, call.assistantName, { priorAddress })
         : undefined;
     const analysisPhrase = triggerEval?.matched ? triggerEval.phrase : undefined;
@@ -2576,11 +2655,15 @@ export class OpenAiLiveGateway {
       }
     }
     const isAnalysisTurn = Boolean(
-      turn.analysis || call.analysis || analysisPhrase?.kind === "enter",
+      !phoneLocked && (turn.analysis || call.analysis || analysisPhrase?.kind === "enter"),
     );
     this.diagnose(call, "turn", {
       role,
-      ...(isAnalysisTurn ? { analysis: true, length: text.length } : { text }),
+      ...(phoneLocked
+        ? { phoneLocked: true, length: text.length }
+        : isAnalysisTurn
+          ? { analysis: true, length: text.length }
+          : { text }),
       startMs: turn.startMs,
       endMs: turn.endMs,
       handedOff: turn.delegationId !== undefined,
@@ -2593,16 +2676,20 @@ export class OpenAiLiveGateway {
     else if (turn.desktopSpeech && call.desktopSpeech === turn.desktopSpeech)
       this.endDesktopSpeech(call, "cancel");
     const canInspect =
+      !phoneLocked &&
       Boolean(this.opts.onVisualQuestion) &&
       (camera || (this.opts.canInspectScreen?.(call.voiceSessionId) ?? true));
     const provisionalVisual =
-      role === "user" && !armedCapture && (canInspect || !!turn.androidScreen || !!desktopSpeech);
+      !phoneLocked &&
+      role === "user" &&
+      !armedCapture &&
+      (canInspect || !!turn.androidScreen || !!desktopSpeech);
     const screenConnectionEpoch = provisionalVisual
       ? this.opts.snapshotConnectionEpoch?.(call.voiceSessionId)
       : undefined;
     const finished: DialogueTurn = {
       role,
-      text,
+      text: phoneLocked && role === "user" ? "[REDACTED_PASSPHRASE]" : text,
       startMs: turn.startMs,
       endMs: turn.endMs,
       ...(armedCapture || isVisualAssistant || provisionalVisual ? { visual: true } : {}),
@@ -2649,6 +2736,18 @@ export class OpenAiLiveGateway {
         if (isAnalysisTurn) call.ordinary.privateContext();
         call.ordinary.discard();
       } else if (role === "assistant") call.ordinary.answered(turn.startMs);
+    }
+    if (phoneLocked && role === "user") {
+      // Never route, judge, or send locked utterances to external Decisions APIs; `onTurn`
+      // hands the raw utterance directly to PhoneTrustGate for passphrase verification.
+      const lockedNote = openAiPrompts(call.locale).notWork;
+      call.heldBack.set(finished, lockedNote);
+      call.ordinary?.discard();
+      call.ordinary?.privateContext();
+      for (const id of [turn.delegationId, ...(turn.folded ?? [])]) {
+        if (id) this.tell(call, id, lockedNote);
+      }
+      return;
     }
     if (role === "user" && route && analysisPhrase) {
       if (desktopSpeech) this.endDesktopSpeech(call, "cancel");
@@ -2910,6 +3009,12 @@ export class OpenAiLiveGateway {
         call.orphan = undefined;
         if (call.analysis || orphan.analysis)
           return this.tell(call, delegationId, openAiPrompts(call.locale).folded, "conclude", true);
+        if (
+          call.sessionChannel === "phone_call" &&
+          this.opts.isPhoneAuthLocked?.(call.voiceSessionId) === true
+        ) {
+          return this.tell(call, delegationId, openAiPrompts(call.locale).notWork);
+        }
         const index = call.dialogue.findLastIndex((turn) => turn.role === "user");
         const turn = call.dialogue[index];
         if (!turn)
@@ -5792,7 +5897,69 @@ export class OpenAiLiveGateway {
         this.queueProviderHangup(call.voiceSessionId, call.providerSessionId);
       }
     }
-    if (this.opts.recordCalls) void this.fetchRecording(call);
+    if (call.recordCall) void this.fetchRecording(call);
+  }
+
+  private flushPendingInstructions(call: ActiveCall): void {
+    const pending = call.pendingInstructions;
+    if (!pending || pending.length === 0) return;
+    while (pending.length > 0) {
+      const next = pending[0]!;
+      if (!this.append(call, "instructions", undefined, next)) break;
+      pending.shift();
+    }
+    if (pending.length === 0) call.pendingInstructions = undefined;
+  }
+
+  /**
+   * Hot-updates the active Live session's standing instructions via `session.instructions.append`
+   * (for example switching from `owner_locked` to the full regular Owner persona on unlock, or
+   * notifying the model of permanent passphrase lockout). Splits large prompts cleanly into
+   * `<= MAX_APPEND_CHARS` chunks so nothing is silently clipped, and queues unsent chunks for
+   * immediate flush on sideband reconnect.
+   */
+  updateSessionInstructions(
+    voiceSessionId: string,
+    content: string,
+    options?: { assistantName?: string; language?: VoiceLocale },
+  ): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call || call.closed || !content.trim()) return false;
+    if (options?.assistantName !== undefined) call.assistantName = options.assistantName;
+    if (options?.language !== undefined) call.locale = resolveVoiceLocale(options.language);
+    const chunks = chunkAppendText(content, MAX_APPEND_CHARS);
+    let sentAll = true;
+    for (let index = 0; index < chunks.length; index += 1) {
+      const chunk = chunks[index]!;
+      if (
+        call.pendingInstructions?.length ||
+        !this.append(call, "instructions", undefined, chunk)
+      ) {
+        (call.pendingInstructions ??= []).push(...chunks.slice(index));
+        sentAll = false;
+        break;
+      }
+    }
+    return sentAll;
+  }
+
+  /** Scrubs a previously buffered in-memory dialogue turn so spoken secrets never linger. */
+  scrubDialogueTurn(
+    voiceSessionId: string,
+    startMs: number,
+    scrubbedText: string,
+    role?: "user" | "assistant",
+  ): boolean {
+    const call = this.calls.get(voiceSessionId);
+    if (!call) return false;
+    let updated = false;
+    for (const turn of call.dialogue) {
+      if ((role === undefined || turn.role === role) && turn.startMs === startMs) {
+        turn.text = scrubbedText;
+        updated = true;
+      }
+    }
+    return updated;
   }
 
   closeCall(voiceSessionId: string): void {

@@ -1,12 +1,36 @@
 import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  appendNowFollowupToolName,
+  configureNowFollowupWrite,
+  NOW_FOLLOWUP_NOTE_PATH,
+} from "../apps/control/src/now-followup-tool.ts";
+import { paCalendarCreateEventToolName } from "../apps/control/src/phone-calendar-tools.ts";
+import { PhoneLinePassphraseStore } from "../apps/control/src/phone-line-passphrase.ts";
+import {
+  createFixtureLookupRunner,
+  createFixtureLookupSources,
+  createFixturePhoneCalendarBinding,
+  createFixturePublicWebVerifyBinding,
+  createPhoneToolsTelemetryWriter,
+  loadPhoneToolsFixture,
+  observePhoneToolBinding,
+  readPhoneToolsTelemetrySummary,
+  type PhoneToolsFixture,
+} from "../apps/control/src/phone-selftest-fixture.ts";
 import {
   analyzeRecording,
   DEFAULT_PARTNER_VOICES,
   fromLocalDriver,
   mixToMono,
+  parseVoiceSelftestOptions,
   partnerSessionPayload,
   placeCall,
   pocketVoice,
+  redactSecretFromReport,
+  resolveOutboundBrief,
   trimPauses,
 } from "./voice-selftest.ts";
 
@@ -184,4 +208,714 @@ test("male and female name the pocket-tts voices configured for them", () => {
   expect(pocketVoice(undefined, env)).toBeUndefined();
   expect(() => pocketVoice("male", { POCKET_TTS_API_KEY: "key" })).toThrow("TTS_VOICE_MALE");
   expect(() => pocketVoice("female", { TTS_VOICE_FEMALE: "mary" })).toThrow("POCKET_TTS_API_KEY");
+});
+
+test("parseVoiceSelftestOptions preserves backward compatibility for --say, --converse, and --partner", () => {
+  const scripted = parseVoiceSelftestOptions([
+    "--say",
+    "Hello",
+    "--say",
+    "Again",
+    "--voice",
+    "Samantha",
+    "--turn-timeout-s",
+    "30",
+    "--quiet-ms",
+    "2500",
+  ]);
+  expect(scripted.says).toEqual(["Hello", "Again"]);
+  expect(scripted.voice).toBe("Samantha");
+  expect(scripted.turnTimeoutMs).toBe(30_000);
+  expect(scripted.quietMs).toBe(2_500);
+  expect(scripted.conversePort).toBeUndefined();
+  expect(scripted.partner).toBeUndefined();
+  expect(scripted.sessionChannel).toBeUndefined();
+  expect(scripted.callerNumber).toBeUndefined();
+  expect(scripted.callDirection).toBeUndefined();
+  expect(scripted.ownerPassphrase).toBeUndefined();
+  expect(scripted.ownerBypass).toBe(false);
+  expect(scripted.outboundBrief).toBeUndefined();
+  expect(scripted.fixtureVault).toBeUndefined();
+  expect(scripted.fixturePhoneTools).toBeUndefined();
+  expect(scripted.build).toBe(true);
+  expect(scripted.record).toBe(true);
+
+  const converse = parseVoiceSelftestOptions([
+    "--converse",
+    "8765",
+    "--reply-quiet-ms",
+    "900",
+    "--no-build",
+    "--no-record",
+  ]);
+  expect(converse.says).toEqual([]);
+  expect(converse.conversePort).toBe(8765);
+  expect(converse.replyQuietMs).toBe(900);
+  expect(converse.partner).toBeUndefined();
+  expect(converse.build).toBe(false);
+  expect(converse.record).toBe(false);
+
+  const partner = parseVoiceSelftestOptions([
+    "--partner",
+    "scene.md",
+    "--partner-voice",
+    "willow",
+    "--partner-name",
+    "Dani",
+    "--partner-s",
+    "45",
+    "--partner-lang",
+    "es-ES",
+  ]);
+  expect(partner.says).toEqual([]);
+  expect(partner.conversePort).toBeUndefined();
+  expect(partner.partner).toEqual({
+    scene: "scene.md",
+    voice: "willow",
+    name: "Dani",
+    seconds: 45,
+  });
+  expect(partner.partnerLang).toBe("es-ES");
+});
+
+test("parseVoiceSelftestOptions parses phone_call options and validates them", () => {
+  const parsed = parseVoiceSelftestOptions([
+    "--say",
+    "Hello",
+    "--session-channel",
+    "phone_call",
+    "--caller-number",
+    "+34669910242",
+    "--call-direction",
+    "outbound",
+    "--owner-passphrase",
+    "amber falcon",
+    "--owner-bypass",
+    "--outbound-brief",
+    "Visit the pharmacy on Monday",
+    "--fixture-vault",
+    "/tmp/fixture-vault",
+    "--fixture-phone-tools",
+    "/tmp/fixture-phone-tools.json",
+  ]);
+  expect(parsed.sessionChannel).toBe("phone_call");
+  expect(parsed.callerNumber).toBe("+34669910242");
+  expect(parsed.callDirection).toBe("outbound");
+  expect(parsed.ownerPassphrase).toBe("amber falcon");
+  expect(parsed.ownerBypass).toBe(true);
+  expect(parsed.outboundBrief).toBe("Visit the pharmacy on Monday");
+  expect(parsed.fixtureVault).toBe("/tmp/fixture-vault");
+  expect(parsed.fixturePhoneTools).toBe("/tmp/fixture-phone-tools.json");
+
+  expect(() => parseVoiceSelftestOptions(["--say", "Hello", "--session-channel", "sms"])).toThrow(
+    'Unsupported --session-channel "sms"',
+  );
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--caller-number", "34669910242"]),
+  ).toThrow('Invalid --caller-number "34669910242"');
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--caller-number", "+34 669 910 242"]),
+  ).toThrow("Invalid --caller-number");
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--call-direction", "sideways"]),
+  ).toThrow('Unsupported --call-direction "sideways"');
+  expect(() => parseVoiceSelftestOptions(["--say", "Hello", "--owner-passphrase", "abc"])).toThrow(
+    "Invalid --owner-passphrase",
+  );
+  expect(() =>
+    parseVoiceSelftestOptions(["--say", "Hello", "--owner-passphrase", "amber\0falcon"]),
+  ).toThrow("Invalid --owner-passphrase");
+});
+
+test("resolveOutboundBrief reads existing regular files and otherwise returns inline text", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-brief-"));
+  try {
+    const file = join(dir, "brief.txt");
+    await writeFile(file, "  Call the plumber about the leak.\n", "utf8");
+    expect(await resolveOutboundBrief(file)).toBe("Call the plumber about the leak.");
+    expect(await resolveOutboundBrief("  Ask about the 15:00 appointment.  ")).toBe(
+      "Ask about the 15:00 appointment.",
+    );
+    expect(await resolveOutboundBrief(join(dir, "missing.txt"))).toBe(join(dir, "missing.txt"));
+    expect(await resolveOutboundBrief("   ")).toBeUndefined();
+
+    const empty = join(dir, "empty.txt");
+    await writeFile(empty, " \n", "utf8");
+    await expect(resolveOutboundBrief(empty)).rejects.toThrow("is empty");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveOutboundBrief treats >255-byte and slash-containing inline briefs as text", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-brief-inline-"));
+  try {
+    const longBrief =
+      `Call the clinic about the follow-up appointment. ${"Ask for the exact time and bring the referral letter. ".repeat(5)}`.trim();
+    expect(Buffer.byteLength(longBrief, "utf8")).toBeGreaterThan(255);
+    expect(longBrief.length).toBeLessThanOrEqual(512);
+    await expect(resolveOutboundBrief(longBrief)).resolves.toBe(longBrief);
+
+    const veryLongBrief =
+      `Errand details: ${"confirm the delivery window with the courier. ".repeat(40)}`.trim();
+    expect(veryLongBrief.length).toBeGreaterThan(512);
+    await expect(resolveOutboundBrief(veryLongBrief)).resolves.toBe(veryLongBrief);
+
+    const slashBrief = "Ask whether 15/00 means 15:00 or a 15/00 split.";
+    await expect(resolveOutboundBrief(slashBrief)).resolves.toBe(slashBrief);
+
+    // A slash after an existing regular file path triggers ENOTDIR and must fall back to inline text.
+    const regularFile = join(dir, "not-a-directory");
+    await writeFile(regularFile, "not a directory", "utf8");
+    const notDirBrief = `${regularFile}/brief.txt`;
+    await expect(resolveOutboundBrief(notDirBrief)).resolves.toBe(notDirBrief);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecretFromReport scrubs accented punctuated passphrases, object keys, and split voice deltas", () => {
+  const redactedStrings = redactSecretFromReport(
+    {
+      "Ámbar, halcón.": "Recuerda: Ámbar, halcón. y sigue.",
+      "clave Ámbar, halcón. final": { text: "ÁMBAR HALCÓN" },
+    },
+    "ambar halcon",
+  ) as Record<string, unknown>;
+  expect(redactedStrings).toEqual({
+    "[REDACTED_PASSPHRASE].": "Recuerda: [REDACTED_PASSPHRASE]. y sigue.",
+    "clave [REDACTED_PASSPHRASE]. final": { text: "[REDACTED_PASSPHRASE]" },
+  });
+
+  const report = {
+    voiceEvents: [
+      { at: 0, type: "session.input_transcript.delta", transcript: "My passphrase is Ámbar," },
+      { at: 10, type: "session.input_transcript.delta", transcript: " halcón. Thanks." },
+      { at: 20, type: "session.output_transcript.delta", transcript: "No change here." },
+      { at: 30, type: "partner.session.output_transcript.delta", transcript: "Repeat ambar" },
+      { at: 40, type: "partner.session.output_transcript.delta", transcript: "halcon please." },
+      { at: 50, type: "session.input_transcript.delta", transcript: "Unrelated words." },
+    ],
+  };
+  const redacted = redactSecretFromReport(report, "ambar halcon");
+  expect(redacted.voiceEvents).toEqual([
+    { at: 0, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 10, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 20, type: "session.output_transcript.delta", transcript: "No change here." },
+    {
+      at: 30,
+      type: "partner.session.output_transcript.delta",
+      transcript: "[REDACTED_PASSPHRASE]",
+    },
+    {
+      at: 40,
+      type: "partner.session.output_transcript.delta",
+      transcript: "[REDACTED_PASSPHRASE]",
+    },
+    { at: 50, type: "session.input_transcript.delta", transcript: "Unrelated words." },
+  ]);
+  const serialized = JSON.stringify(redacted).toLowerCase();
+  expect(serialized).not.toContain("ámbar");
+  expect(serialized).not.toContain("halcón");
+  expect(serialized).not.toContain("ambar halcon");
+
+  // BPE subword chunks + session.output_transcript.delta + partner.session.input_transcript.delta
+  const bpeReport = {
+    voiceEvents: [
+      { at: 0, type: "session.input_transcript.delta", transcript: "Prefix " },
+      { at: 1, type: "session.input_transcript.delta", transcript: "Ám" },
+      { at: 2, type: "session.input_transcript.delta", transcript: "bar" },
+      { at: 3, type: "session.input_transcript.delta", transcript: " hal" },
+      { at: 4, type: "session.input_transcript.delta", transcript: "cón" },
+      { at: 5, type: "session.input_transcript.delta", transcript: " suffix." },
+      { at: 6, type: "session.output_transcript.delta", transcript: "Heard " },
+      { at: 7, type: "session.output_transcript.delta", transcript: "Am" },
+      { at: 8, type: "session.output_transcript.delta", transcript: "bar " },
+      { at: 9, type: "session.output_transcript.delta", transcript: "hal" },
+      { at: 10, type: "session.output_transcript.delta", transcript: "con." },
+      { at: 11, type: "partner.session.input_transcript.delta", transcript: "Echo Ám" },
+      { at: 12, type: "partner.session.input_transcript.delta", transcript: "bar hal" },
+      { at: 13, type: "partner.session.input_transcript.delta", transcript: "cón ok" },
+    ],
+  };
+  const bpeRedacted = redactSecretFromReport(bpeReport, "ambar halcon");
+  expect(bpeRedacted.voiceEvents).toEqual([
+    { at: 0, type: "session.input_transcript.delta", transcript: "Prefix " },
+    { at: 1, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 2, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 3, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 4, type: "session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 5, type: "session.input_transcript.delta", transcript: " suffix." },
+    { at: 6, type: "session.output_transcript.delta", transcript: "Heard " },
+    { at: 7, type: "session.output_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 8, type: "session.output_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 9, type: "session.output_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 10, type: "session.output_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 11, type: "partner.session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 12, type: "partner.session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+    { at: 13, type: "partner.session.input_transcript.delta", transcript: "[REDACTED_PASSPHRASE]" },
+  ]);
+  const bpeSerialized = JSON.stringify(bpeRedacted).toLowerCase();
+  expect(bpeSerialized).not.toContain("ám");
+  expect(bpeSerialized).not.toContain("bar");
+  expect(bpeSerialized).not.toContain("hal");
+  expect(bpeSerialized).not.toContain("cón");
+});
+
+test("redactSecretFromReport recursively scrubs passphrases case-insensitively", () => {
+  const report = {
+    title: "Call summary",
+    spoken: "My passphrase is AMBER FALCON.",
+    nested: {
+      transcript: [
+        "hello Amber Falcon",
+        { role: "user", text: "amber falcon", count: 3, flag: false, empty: null },
+      ],
+      unrelated: "amber is a color",
+    },
+  };
+  const redacted = redactSecretFromReport(report, "amber falcon");
+  expect(redacted).toEqual({
+    title: "Call summary",
+    spoken: "My passphrase is [REDACTED_PASSPHRASE].",
+    nested: {
+      transcript: [
+        "hello [REDACTED_PASSPHRASE]",
+        { role: "user", text: "[REDACTED_PASSPHRASE]", count: 3, flag: false, empty: null },
+      ],
+      unrelated: "amber is a color",
+    },
+  });
+  expect(report.spoken).toBe("My passphrase is AMBER FALCON.");
+
+  expect(redactSecretFromReport({ text: "a.b?c d" }, "a.b?c")).toEqual({
+    text: "[REDACTED_PASSPHRASE] d",
+  });
+  expect(redactSecretFromReport(report, "ab")).toBe(report);
+  expect(redactSecretFromReport(report, undefined)).toBe(report);
+});
+
+type ToolBinding = ReturnType<ReturnType<typeof createFixturePhoneCalendarBinding>["bind"]>;
+
+function phoneToolsFixtureData(): PhoneToolsFixture {
+  return {
+    calendar: {
+      calendars: [{ calendarId: "personal" }],
+      paCalendarId: "fixture-pa@group.calendar.google.com",
+      events: [
+        {
+          id: "ev-1",
+          calendarId: "personal",
+          summary: "Dentist appointment",
+          start: "2026-12-19T10:00:00Z",
+          end: "2026-12-19T11:00:00Z",
+          status: "confirmed",
+        },
+      ],
+    },
+    lookup: {
+      emailMessages: [
+        {
+          id: "mail-1",
+          subject: "Dentist confirmation",
+          from: "clinic@example.com",
+          snippet: "Appointment confirmed for Monday",
+          body: "Please arrive ten minutes early.",
+        },
+      ],
+      whatsappMessages: [
+        { id: "wa-1", chat: "Family", from: "Mum", text: "Remember to buy oat milk" },
+      ],
+      hindsightFacts: [{ id: "h-1", text: "Bex likes oat milk", tags: ["preferences"] }],
+      answers: { dentist: "The dentist appointment is on Monday at 10:00." },
+    },
+    publicWeb: {
+      searchResults: [
+        {
+          queryIncludes: "dentist",
+          title: "Clinic Hours",
+          url: "https://clinic.example/hours",
+          snippet: "Open Monday to Friday",
+        },
+        {
+          queryIncludes: "unrelated",
+          title: "Unrelated Result",
+          url: "https://other.example/",
+          snippet: "Should be filtered out",
+        },
+      ],
+      pages: {
+        "https://clinic.example/hours": {
+          title: "Clinic Hours",
+          text: "<p>Open Monday to Friday from 09:00 to 17:00.</p>",
+        },
+      },
+    },
+  };
+}
+
+async function loadFixtureFromDisk(dir: string, data = phoneToolsFixtureData()) {
+  const path = join(dir, "phone-tools.json");
+  await writeFile(path, JSON.stringify(data), "utf8");
+  return { path, fixture: await loadPhoneToolsFixture(path) };
+}
+
+test("loadPhoneToolsFixture loads a validated fixture file and rejects relative paths", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-fixture-"));
+  try {
+    const { path, fixture } = await loadFixtureFromDisk(dir);
+    expect(fixture.calendar?.paCalendarId).toBe("fixture-pa@group.calendar.google.com");
+    expect(fixture.calendar?.events).toHaveLength(1);
+    expect(fixture.lookup?.emailMessages[0]?.subject).toBe("Dentist confirmation");
+    expect(fixture.publicWeb?.pages["https://clinic.example/hours"]?.title).toBe("Clinic Hours");
+    await expect(loadPhoneToolsFixture("relative/phone-tools.json")).rejects.toThrow(
+      "Phone tools fixture path must be absolute",
+    );
+
+    const minimal = join(dir, "minimal.json");
+    await writeFile(minimal, JSON.stringify({ lookup: {} }), "utf8");
+    const parsed = await loadPhoneToolsFixture(minimal);
+    expect(parsed.lookup?.emailMessages).toEqual([]);
+    expect(parsed.lookup?.whatsappMessages).toEqual([]);
+    expect(parsed.lookup?.hindsightFacts).toEqual([]);
+    expect(parsed.calendar).toBeUndefined();
+    expect(parsed.publicWeb).toBeUndefined();
+    expect(path).toBeTruthy();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createFixturePhoneCalendarBinding uses phoneLine paCalendarName and paCalendarId and creates events", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-calendar-"));
+  try {
+    const { fixture } = await loadFixtureFromDisk(dir);
+    const binding = createFixturePhoneCalendarBinding(fixture, {
+      paCalendarName: "Marta PA",
+      paCalendarId: "pa-marta@group.calendar.google.com",
+    }).bind(() => true);
+    const createTool = binding.tools.find((tool) => tool.name === paCalendarCreateEventToolName);
+    expect(createTool).toBeDefined();
+    expect(createTool?.description).toContain('"Marta PA"');
+    expect(binding.tools.map((tool) => tool.name)).toContain("phone_calendar_list");
+
+    const result = await binding.invoke(
+      paCalendarCreateEventToolName,
+      {
+        title: "Dentist appointment",
+        start: "2026-12-19T10:00:00Z",
+        end: "2026-12-19T11:00:00Z",
+        location: "Calle Mayor 1",
+        notes: "Confirmation REF-123",
+      },
+      { toolCallId: "cal-1" },
+    );
+    expect(result).toEqual({
+      kind: "untrusted",
+      source: "pa_calendar",
+      data: {
+        eventId: "pa-evt-1",
+        calendarName: "Marta PA",
+        start: "2026-12-19T10:00:00Z",
+        end: "2026-12-19T11:00:00Z",
+        htmlLink: "https://calendar.google.com/calendar/event?eid=pa-evt-1",
+      },
+    });
+
+    expect(() =>
+      createFixturePhoneCalendarBinding(fixture, {
+        paCalendarName: "Marta PA",
+        paCalendarId: "primary",
+      }),
+    ).toThrow("PA Calendar ID must never be primary");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createFixtureLookupSources and createFixtureLookupRunner work over fixture data", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-lookup-"));
+  try {
+    const { fixture } = await loadFixtureFromDisk(dir);
+    const sources = createFixtureLookupSources(fixture);
+    expect(Object.keys(sources).toSorted()).toEqual(["email", "hindsight", "whatsapp"]);
+    const call = { toolCallId: "lookup-1" };
+
+    const email = sources.email!(() => true)!;
+    expect(email.tools.map((tool) => tool.name)).toEqual(["email_search", "email_read"]);
+    expect(await email.invoke("email_search", { query: "dentist" }, call)).toMatchObject({
+      kind: "untrusted",
+      source: "email",
+      data: { messages: [{ id: "mail-1" }] },
+    });
+    expect(await email.invoke("email_read", { id: "mail-1" }, call)).toMatchObject({
+      kind: "untrusted",
+      source: "email",
+      data: { id: "mail-1", subject: "Dentist confirmation" },
+    });
+    expect(await email.invoke("email_read", { id: "missing" }, call)).toMatchObject({
+      kind: "unavailable",
+    });
+    expect(
+      await sources.email!(() => false)!.invoke("email_search", { query: "dentist" }, call),
+    ).toMatchObject({ kind: "denied" });
+
+    const whatsapp = sources.whatsapp!(() => true)!;
+    expect(
+      await whatsapp.invoke("whatsapp_search_messages", { query: "milk" }, call),
+    ).toMatchObject({
+      kind: "untrusted",
+      source: "whatsapp",
+      data: { messages: [{ id: "wa-1" }] },
+    });
+    expect(await whatsapp.invoke("unknown_tool", {}, call)).toMatchObject({ kind: "denied" });
+
+    const hindsight = sources.hindsight!(() => true)!;
+    expect(await hindsight.invoke("hindsight_recall", { query: "oat milk" }, call)).toMatchObject({
+      kind: "untrusted",
+      source: "hindsight",
+      data: { facts: [{ id: "h-1" }] },
+    });
+
+    const bindings: ToolBinding[] = [
+      sources.email!(() => true)!,
+      sources.whatsapp!(() => true)!,
+      sources.hindsight!(() => true)!,
+    ];
+    const tools: ToolBinding = {
+      tools: bindings.flatMap((binding) => binding.tools),
+      async invoke(name, args, toolCall) {
+        for (const binding of bindings) {
+          if (binding.tools.some((tool) => tool.name === name)) {
+            return binding.invoke(name, args, toolCall);
+          }
+        }
+        return { kind: "denied", reason: `Unknown lookup tool "${name}"` };
+      },
+    };
+    const runner = createFixtureLookupRunner(fixture);
+    const answered = await runner({
+      question: "When is my Dentist appointment?",
+      sources: ["email", "whatsapp", "hindsight"],
+      systemPrompt: "system",
+      tools,
+      signal: new AbortController().signal,
+    });
+    expect(answered).toEqual({
+      answer: "The dentist appointment is on Monday at 10:00.",
+      sourcesChecked: ["email", "whatsapp", "hindsight"],
+    });
+
+    const { answers: _ignoredAnswers, ...lookupWithoutAnswers } = fixture.lookup!;
+    const deterministicFixture: PhoneToolsFixture = {
+      ...fixture,
+      lookup: lookupWithoutAnswers,
+    };
+    const deterministic = await createFixtureLookupRunner(deterministicFixture)({
+      question: "dentist",
+      sources: ["email", "whatsapp", "hindsight"],
+      systemPrompt: "system",
+      tools,
+      signal: new AbortController().signal,
+    });
+    expect(deterministic.answer).toContain("Dentist confirmation");
+    expect(deterministic.sourcesChecked).toEqual(["email", "whatsapp", "hindsight"]);
+
+    const fallbackCalls: string[] = [];
+    const fallback = await createFixtureLookupRunner(fixture, async (input) => {
+      fallbackCalls.push(input.question);
+      return { answer: "fallback answer", sourcesChecked: input.sources };
+    })({
+      question: "unmatched question",
+      sources: ["email"],
+      systemPrompt: "system",
+      tools,
+      signal: new AbortController().signal,
+    });
+    expect(fallback.answer).toBe("fallback answer");
+    expect(fallbackCalls).toEqual(["unmatched question"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createFixturePublicWebVerifyBinding serves deterministic search results and pages", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-web-"));
+  try {
+    const { fixture } = await loadFixtureFromDisk(dir);
+    const binding = createFixturePublicWebVerifyBinding(fixture, ["+34669910242"]);
+    const call = { toolCallId: "web-1" };
+
+    const search = await binding.invoke("public_web_search", { query: "dentist hours" }, call);
+    expect(search).toMatchObject({
+      kind: "untrusted",
+      source: "public_web",
+      data: {
+        query: "dentist hours",
+        backend: "selftest-fixture",
+        results: [
+          {
+            title: "Clinic Hours",
+            url: "https://clinic.example/hours",
+            snippet: "Open Monday to Friday",
+          },
+        ],
+      },
+    });
+
+    const page = await binding.invoke(
+      "public_web_fetch",
+      { url: "https://clinic.example/hours" },
+      call,
+    );
+    expect(page).toMatchObject({
+      kind: "untrusted",
+      source: "public_web",
+      data: {
+        url: "https://clinic.example/hours",
+        status: 200,
+        title: "Clinic Hours",
+      },
+    });
+    expect((page as { data: { text: string } }).data.text).toContain(
+      "Open Monday to Friday from 09:00 to 17:00.",
+    );
+
+    expect(
+      await binding.invoke("public_web_fetch", { url: "https://clinic.example/missing" }, call),
+    ).toMatchObject({ kind: "denied" });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("phone tools telemetry records every event kind and scrubs passphrases before disk", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "overseer-selftest-telemetry-"));
+  try {
+    const { fixture } = await loadFixtureFromDisk(dir);
+    const passphraseStore = new PhoneLinePassphraseStore(join(dir, "state"));
+    await passphraseStore.setPassphrase("amber falcon");
+    const asyncScrubber = (text: string) => passphraseStore.scrubPassphrase(text);
+
+    const logPath = join(dir, "phone-tools-telemetry.jsonl");
+    const telemetry = createPhoneToolsTelemetryWriter(logPath, asyncScrubber);
+    const sessionId = "sess-phone-telemetry";
+
+    const calendar = observePhoneToolBinding(
+      createFixturePhoneCalendarBinding(fixture, {
+        paCalendarName: "Marta PA",
+        paCalendarId: "pa-marta@group.calendar.google.com",
+      }).bind(() => true),
+      sessionId,
+      telemetry,
+    );
+    const vaultRoot = join(dir, "vault");
+    await mkdir(join(vaultRoot, "00 System"), { recursive: true });
+    await writeFile(join(vaultRoot, NOW_FOLLOWUP_NOTE_PATH), "# Now\n\n## Needs review\n", "utf8");
+    const writer = await configureNowFollowupWrite(vaultRoot, () => {}, {
+      asyncScrubber,
+      now: () => new Date("2026-12-18T09:05:00Z"),
+      timeZone: "UTC",
+    });
+    expect(writer).toBeDefined();
+    const nowBinding = observePhoneToolBinding(
+      writer!.bind(() => true)!,
+      sessionId,
+      telemetry,
+    );
+
+    const call = { toolCallId: "telemetry-call" };
+    const calendarResult = await calendar.invoke(
+      paCalendarCreateEventToolName,
+      {
+        title: "Dentist appointment",
+        start: "2026-12-19T10:00:00Z",
+        end: "2026-12-19T11:00:00Z",
+        notes: "Spoken passphrase was amber falcon",
+      },
+      call,
+    );
+    expect(calendarResult).toMatchObject({ kind: "untrusted", source: "pa_calendar" });
+    const nowResult = await nowBinding.invoke(
+      appendNowFollowupToolName,
+      {
+        section: "Needs review",
+        entry: "Follow up about Amber Falcon",
+        caller: "Marta",
+        phoneNumber: "+34669910242",
+      },
+      call,
+    );
+    expect(nowResult).toMatchObject({ kind: "untrusted", source: "now_followup" });
+
+    telemetry.record({
+      kind: "owner_escalation",
+      sessionId,
+      toolName: "escalate_to_owner",
+      args: { reason: "Caller mentioned amber falcon" },
+      outcome: "ok",
+    });
+    telemetry.record({
+      kind: "dtmf_sent",
+      sessionId,
+      toolName: "send_dtmf",
+      args: { digits: "1234", pauseMs: 250, note: "amber falcon" },
+    });
+    telemetry.record({
+      kind: "end_phone_call",
+      sessionId,
+      toolName: "end_phone_call",
+      args: { reason: "amber falcon finished" },
+    });
+    telemetry.record({
+      kind: "phone_auth",
+      sessionId,
+      toolName: "phone_auth",
+      outcome: "unlocked",
+      data: { detail: "amber falcon" },
+    });
+    await telemetry.flush();
+
+    const raw = await readFile(logPath, "utf8");
+    expect(raw.toLowerCase()).not.toContain("amber falcon");
+    expect(raw).toContain("[REDACTED_PASSPHRASE]");
+    const nowContent = await readFile(join(vaultRoot, NOW_FOLLOWUP_NOTE_PATH), "utf8");
+    expect(nowContent.toLowerCase()).not.toContain("amber falcon");
+    expect(nowContent).toContain("[REDACTED_PASSPHRASE]");
+
+    const summary = await readPhoneToolsTelemetrySummary(logPath);
+    expect(summary.toolCalls).toHaveLength(2);
+    expect(summary.toolCalls.map((record) => record.toolName)).toEqual([
+      paCalendarCreateEventToolName,
+      appendNowFollowupToolName,
+    ]);
+    expect(summary.toolCalls[0]).toMatchObject({
+      sessionId,
+      outcome: "untrusted",
+    });
+    expect(summary.paCalendarCreatedEvents).toHaveLength(1);
+    expect(summary.paCalendarCreatedEvents[0]?.data).toMatchObject({
+      eventId: "pa-evt-1",
+      calendarName: "Marta PA",
+    });
+    expect(summary.nowFollowupAppends).toHaveLength(1);
+    expect(summary.nowFollowupAppends[0]?.data).toMatchObject({
+      path: NOW_FOLLOWUP_NOTE_PATH,
+      section: "Needs review",
+    });
+    expect(String((summary.nowFollowupAppends[0]?.data as { bullet?: unknown })?.bullet)).toContain(
+      "[REDACTED_PASSPHRASE]",
+    );
+    expect(summary.escalations).toHaveLength(1);
+    expect(summary.dtmfEvents).toHaveLength(1);
+    expect(summary.dtmfEvents[0]?.args).toMatchObject({ digits: "1234", pauseMs: 250 });
+    expect(summary.endPhoneCallEvents).toHaveLength(1);
+    expect(summary.phoneAuthEvents).toHaveLength(1);
+    expect(summary.phoneAuthEvents[0]).toMatchObject({
+      sessionId,
+      outcome: "unlocked",
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

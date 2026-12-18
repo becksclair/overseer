@@ -7019,20 +7019,42 @@ describe("sending work back to the operator", () => {
       resolveModel: () => ({ instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] }),
     });
     const bindings: OperatorToolBinding[] = [];
-    const operator = new (class extends FakeOperator {
-      override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
-        if (context?.tools) bindings.push(context.tools);
-        return super.dispatch(action);
+    const makeTrackingOperator = (threadId?: string) => {
+      const tracked = new (class extends FakeOperator {
+        override async dispatch(action: OperatorAction, context?: OperatorDispatchContext) {
+          if (context?.tools) bindings.push(context.tools);
+          return super.dispatch(action);
+        }
+      })(threadId);
+      tracked.target.projectId = BRAIN_PROJECT_ID;
+      return tracked;
+    };
+    const operator = makeTrackingOperator();
+    const operators = new (class extends FakeOperatorManager {
+      override async create(
+        voiceSessionId: string,
+        threadGeneration: number,
+        model: OperatorModelSelection,
+        runtimeMode: OperatorThreadMode,
+      ): Promise<OperatorContract> {
+        if (threadGeneration === 1) {
+          return super.create(voiceSessionId, threadGeneration, model, runtimeMode);
+        }
+        this.created.push({ voiceSessionId, threadGeneration, model, runtimeMode });
+        const rotated = makeTrackingOperator(
+          `operator-session-${voiceSessionId}-g${threadGeneration}`,
+        );
+        this.operators.set(rotated.target.threadId, rotated);
+        return rotated;
       }
-    })();
-    operator.target.projectId = BRAIN_PROJECT_ID;
+    })(operator);
     const ended: Array<{ sessionId: string; reason: string }> = [];
     const dtmf: Array<{ sessionId: string; digits: string; pauseMs: number }> = [];
     const events: Array<{ name: string; outcome: string }> = [];
     const gateway = new FakeOpenAiRealtime();
     const runtime = await createOperatorRuntime({
       ledger,
-      operators: managerFor(operator),
+      operators,
       openAiRealtime: gateway,
       authenticate: () => ({ kind: "admin" }),
       brainSubagents,

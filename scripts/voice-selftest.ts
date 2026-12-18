@@ -40,23 +40,43 @@
  *   --no-build             reuse apps/desktop/dist instead of rebuilding it
  *   --no-record            do not record the call (by default OpenAI stores the call for 30
  *                          days and its audio is saved next to the report as recording.m4a)
+ *   --session-channel <c>  optional session channel: standard (default) or phone_call
+ *   --caller-number <e164> optional E.164 caller ID hint for phone_call evals (e.g. +34669910242)
+ *   --call-direction <dir> optional phone_call direction: inbound (default) or outbound
+ *   --owner-passphrase <s> optional spoken passphrase seeded into the disposable daemon's encrypted
+ *                          PhoneLinePassphraseStore (never logged to daemon.log, report.json, or stdout)
+ *   --owner-bypass         set ownerNumberTestBypass=true on the disposable daemon
+ *   --outbound-brief <v>   optional outbound errand brief (file path or inline text)
+ *   --fixture-vault <dir>  point the disposable daemon's Obsidian root at a synthetic fixture vault
+ *   --fixture-phone-tools <json> deterministic mock backend for calendar / lookup / public web tools
  *
  * Needs T3 Code running and signed in (`bun run t3:sign-in`) and OPENAI_API_KEY (env or .env).
  * The operator runs with full access: keep prompts read-only.
  */
 import { Database } from "bun:sqlite";
-import { cp, mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   SUPPORTED_VOICE_LOCALES,
   defineLocaleCatalog,
+  e164PhoneNumberSchema,
   formatOpenAiLiveVoice,
   forLocale,
+  phoneCallDirectionSchema,
+  phoneLinePassphraseInputSchema,
   resolveVoiceLocale,
+  type PhoneCallDirection,
+  type PhoneLineSettings,
   type VoiceLocale,
 } from "../packages/protocol/src/index.ts";
+import {
+  normalizeSpokenTokens,
+  PhoneLinePassphraseStore,
+} from "../apps/control/src/phone-line-passphrase.ts";
+import { readPhoneToolsTelemetrySummary } from "../apps/control/src/phone-selftest-fixture.ts";
+import { sessionChannelSchema, type SessionChannel } from "../apps/control/src/session-channel.ts";
 
 const projectRoot = resolve(import.meta.dir, "..");
 
@@ -74,14 +94,47 @@ type Snapshot = {
   errors: string[];
 };
 
-function options(argv: string[]) {
+export type VoiceSelftestOptions = {
+  says: string[];
+  voice: string | undefined;
+  turnTimeoutMs: number;
+  quietMs: number;
+  conversePort: number | undefined;
+  replyQuietMs: number;
+  persona: string | undefined;
+  personaVoice: string | undefined;
+  partnerLang: VoiceLocale | undefined;
+  partner:
+    | {
+        scene: string;
+        voice: string | undefined;
+        name: string | undefined;
+        seconds: number;
+      }
+    | undefined;
+  seedPluginsFrom: string | undefined;
+  seedPlugins: string[];
+  build: boolean;
+  record: boolean;
+  sessionChannel: SessionChannel | undefined;
+  callerNumber: string | undefined;
+  callDirection: PhoneCallDirection | undefined;
+  ownerPassphrase: string | undefined;
+  ownerBypass: boolean;
+  outboundBrief: string | undefined;
+  fixtureVault: string | undefined;
+  fixturePhoneTools: string | undefined;
+};
+
+export function parseVoiceSelftestOptions(argv: string[]): VoiceSelftestOptions {
   const says: string[] = [];
   const seedPlugins: string[] = [];
   const values = new Map<string, string>();
   const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
-    if (argument === "--no-build" || argument === "--no-record") flags.add(argument);
+    if (argument === "--no-build" || argument === "--no-record" || argument === "--owner-bypass")
+      flags.add(argument);
     else if (argument === "--say") says.push(argv[++index] ?? "");
     else if (argument === "--seed-plugin") seedPlugins.push(argv[++index] ?? "");
     else if (argument.startsWith("--")) values.set(argument, argv[++index] ?? "");
@@ -101,6 +154,51 @@ function options(argv: string[]) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`${name} needs a number`);
     return value;
   };
+  const rawChannel = values.get("--session-channel");
+  let sessionChannel: SessionChannel | undefined;
+  if (rawChannel !== undefined) {
+    const parsed = sessionChannelSchema.safeParse(rawChannel);
+    if (!parsed.success) {
+      throw new Error(
+        `Unsupported --session-channel "${rawChannel}". Expected one of: standard, phone_call`,
+      );
+    }
+    sessionChannel = parsed.data;
+  }
+  const rawCaller = values.get("--caller-number");
+  let callerNumber: string | undefined;
+  if (rawCaller !== undefined) {
+    const parsed = e164PhoneNumberSchema.safeParse(rawCaller);
+    if (!parsed.success) {
+      throw new Error(
+        `Invalid --caller-number "${rawCaller}". Expected strict E.164 (e.g. +34669910242)`,
+      );
+    }
+    callerNumber = parsed.data;
+  }
+  const rawDirection = values.get("--call-direction");
+  let callDirection: PhoneCallDirection | undefined;
+  if (rawDirection !== undefined) {
+    const parsed = phoneCallDirectionSchema.safeParse(rawDirection);
+    if (!parsed.success) {
+      throw new Error(
+        `Unsupported --call-direction "${rawDirection}". Expected one of: inbound, outbound`,
+      );
+    }
+    callDirection = parsed.data;
+  }
+  const rawPassphrase = values.get("--owner-passphrase");
+  let ownerPassphrase: string | undefined;
+  if (rawPassphrase !== undefined) {
+    const parsed = phoneLinePassphraseInputSchema.safeParse(rawPassphrase);
+    if (!parsed.success) {
+      throw new Error("Invalid --owner-passphrase (must be 4-128 characters without NUL bytes)");
+    }
+    ownerPassphrase = parsed.data;
+  }
+  const outboundBrief = values.get("--outbound-brief")?.trim() || undefined;
+  const fixtureVault = values.get("--fixture-vault")?.trim() || undefined;
+  const fixturePhoneTools = values.get("--fixture-phone-tools")?.trim() || undefined;
   return {
     says,
     voice: values.get("--voice"),
@@ -132,7 +230,209 @@ function options(argv: string[]) {
     seedPlugins: seedPlugins.filter((name) => name.trim().length > 0),
     build: !flags.has("--no-build"),
     record: !flags.has("--no-record"),
+    sessionChannel,
+    callerNumber,
+    callDirection,
+    ownerPassphrase,
+    ownerBypass: flags.has("--owner-bypass"),
+    outboundBrief,
+    fixtureVault,
+    fixturePhoneTools,
   };
+}
+
+const MAX_OUTBOUND_BRIEF_FILE_BYTES = 64 * 1024;
+
+/** Resolves `--outbound-brief` as a UTF-8 file when it points to an existing regular file, else inline text. */
+export async function resolveOutboundBrief(input: string | undefined): Promise<string | undefined> {
+  if (!input) return undefined;
+  const trimmed = input.trim();
+  if (!trimmed) return undefined;
+  if (!/[\r\n\0]/u.test(trimmed) && trimmed.length <= 512) {
+    const candidate = resolve(trimmed);
+    try {
+      const info = await stat(candidate);
+      if (info.isFile()) {
+        if (info.size > MAX_OUTBOUND_BRIEF_FILE_BYTES) {
+          throw new Error(`Outbound brief file "${input}" exceeds 64 KB limit`);
+        }
+        const content = (await readFile(candidate, "utf8")).trim();
+        if (!content) throw new Error(`Outbound brief file "${input}" is empty`);
+        return content;
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENAMETOOLONG" && code !== "ENOTDIR") throw error;
+    }
+  }
+  return trimmed;
+}
+
+function findNormalizedPassphraseSpans(
+  text: string,
+  targetTokens: readonly string[],
+): Array<{ start: number; end: number }> {
+  if (!text || targetTokens.length === 0) return [];
+  const wordTokens: Array<{ start: number; end: number; norm: string }> = [];
+  for (const match of text.matchAll(/[\p{L}\p{M}\p{N}]+/gu)) {
+    const norm = match[0]
+      .normalize("NFD")
+      .replace(/\p{M}+/gu, "")
+      .toLowerCase();
+    if (!norm) continue;
+    wordTokens.push({ start: match.index, end: match.index + match[0].length, norm });
+  }
+  if (wordTokens.length < targetTokens.length) return [];
+  const spans: Array<{ start: number; end: number }> = [];
+  const windowLength = targetTokens.length;
+  for (let index = 0; index <= wordTokens.length - windowLength;) {
+    let equal = true;
+    for (let offset = 0; offset < windowLength; offset += 1) {
+      if (wordTokens[index + offset]!.norm !== targetTokens[offset]) {
+        equal = false;
+        break;
+      }
+    }
+    if (equal) {
+      spans.push({
+        start: wordTokens[index]!.start,
+        end: wordTokens[index + windowLength - 1]!.end,
+      });
+      index += windowLength;
+    } else {
+      index += 1;
+    }
+  }
+  return spans;
+}
+
+function findLiteralSpans(text: string, pattern: RegExp): Array<{ start: number; end: number }> {
+  if (!text) return [];
+  const matcher = new RegExp(pattern.source, pattern.flags);
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(matcher)) {
+    if (match[0].length === 0) continue;
+    spans.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return spans;
+}
+
+function scrubNormalizedPassphraseText(text: string, targetTokens: readonly string[]): string {
+  const spans = findNormalizedPassphraseSpans(text, targetTokens);
+  if (spans.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += text.slice(cursor, span.start);
+    out += "[REDACTED_PASSPHRASE]";
+    cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
+function scrubChunkedVoiceEvents(
+  events: unknown[],
+  targetTokens: readonly string[],
+  literalPattern: RegExp,
+): unknown[] {
+  const result = events.map((entry) =>
+    entry && typeof entry === "object" ? { ...(entry as Record<string, unknown>) } : entry,
+  );
+  const streamsByType = new Map<string, Array<{ eventIndex: number; text: string }>>();
+  for (let index = 0; index < result.length; index += 1) {
+    const entry = result[index];
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.type !== "string" || typeof record.transcript !== "string") continue;
+    const stream = streamsByType.get(record.type);
+    if (stream) {
+      stream.push({ eventIndex: index, text: record.transcript });
+    } else {
+      streamsByType.set(record.type, [{ eventIndex: index, text: record.transcript }]);
+    }
+  }
+
+  const matchedEventIndices = new Set<number>();
+  const scanJoined = (
+    stream: ReadonlyArray<{ eventIndex: number; text: string }>,
+    separator: string,
+  ) => {
+    let joined = "";
+    const eventSpans: Array<{ eventIndex: number; start: number; end: number }> = [];
+    for (let i = 0; i < stream.length; i += 1) {
+      if (i > 0 && separator.length > 0) joined += separator;
+      const start = joined.length;
+      joined += stream[i]!.text;
+      const end = joined.length;
+      if (end > start) {
+        eventSpans.push({ eventIndex: stream[i]!.eventIndex, start, end });
+      }
+    }
+    if (!joined) return;
+    const matchSpans = [
+      ...findLiteralSpans(joined, literalPattern),
+      ...findNormalizedPassphraseSpans(joined, targetTokens),
+    ];
+    if (matchSpans.length === 0) return;
+    for (const eventSpan of eventSpans) {
+      for (const matchSpan of matchSpans) {
+        if (eventSpan.start < matchSpan.end && eventSpan.end > matchSpan.start) {
+          matchedEventIndices.add(eventSpan.eventIndex);
+          break;
+        }
+      }
+    }
+  };
+
+  for (const stream of streamsByType.values()) {
+    // Raw concatenation catches BPE subword splits (e.g., "Ám"+"bar"+" hal"+"cón");
+    // space-joined concatenation catches word-boundary chunks emitted without leading spaces.
+    scanJoined(stream, "");
+    scanJoined(stream, " ");
+  }
+
+  for (const eventIndex of matchedEventIndices) {
+    const record = result[eventIndex] as Record<string, unknown>;
+    record.transcript = "[REDACTED_PASSPHRASE]";
+  }
+  return result;
+}
+
+/**
+ * Recursively redacts any accidental occurrence of the selftest passphrase before writing
+ * `report.json`, including case/diacritic/punctuation variants AND passphrases split across
+ * contiguous `voiceEvents` transcript deltas (including BPE subword chunks).
+ */
+export function redactSecretFromReport<T>(value: T, secret: string | undefined): T {
+  const trimmed = secret?.trim();
+  if (!trimmed || trimmed.length < 4) return value;
+  const targetTokens = normalizeSpokenTokens(trimmed);
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const literalPattern = new RegExp(escaped, "giu");
+  const scrubString = (raw: string) =>
+    scrubNormalizedPassphraseText(
+      raw.replace(literalPattern, "[REDACTED_PASSPHRASE]"),
+      targetTokens,
+    );
+  const walk = (node: unknown, key?: string): unknown => {
+    if (typeof node === "string") return scrubString(node);
+    if (Array.isArray(node)) {
+      const mapped = node.map((item) => walk(item));
+      return key === "voiceEvents"
+        ? scrubChunkedVoiceEvents(mapped, targetTokens, literalPattern)
+        : mapped;
+    }
+    if (node && typeof node === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        out[scrubString(k)] = walk(v, k);
+      }
+      return out;
+    }
+    return node;
+  };
+  return walk(value) as T;
 }
 
 export function freePort(): Promise<number> {
@@ -429,7 +729,7 @@ export async function attach(debugPort: number) {
   };
 }
 
-const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended")`;
+const FAREWELL_ENDED = `!!window.overseerSyntheticMic?.trace.some(event => event.type === "overseer.farewell.ended" || event.type === "overseer.phone_call.ended")`;
 const SNAPSHOT = `({
   farewellEnded: ${FAREWELL_ENDED},
   activity: document.querySelector("#activity-label")?.textContent ?? "",
@@ -595,13 +895,33 @@ export async function placeCall(
   argv: string[],
   direct?: (scene: PartnerScene) => Promise<void>,
 ): Promise<{ evidence: string; report: Record<string, unknown> }> {
-  const selected = options(argv);
+  const selected = parseVoiceSelftestOptions(argv);
+  const resolvedOutboundBrief = await resolveOutboundBrief(selected.outboundBrief);
+  const resolvedFixtureVault = selected.fixtureVault ? resolve(selected.fixtureVault) : undefined;
+  if (resolvedFixtureVault) {
+    const info = await stat(resolvedFixtureVault);
+    if (!info.isDirectory()) {
+      throw new Error(`--fixture-vault "${selected.fixtureVault}" must be a directory`);
+    }
+  }
+  const resolvedFixturePhoneTools = selected.fixturePhoneTools
+    ? resolve(selected.fixturePhoneTools)
+    : undefined;
+  if (resolvedFixturePhoneTools) {
+    const info = await stat(resolvedFixturePhoneTools);
+    if (!info.isFile()) {
+      throw new Error(`--fixture-phone-tools "${selected.fixturePhoneTools}" must be a file`);
+    }
+  }
   // Runs started together get their own folders; the time comes first, so folders sort by it.
   const stamp = `${new Date().toISOString().replace(/[:.]/gu, "-")}-${crypto.randomUUID().slice(0, 8)}`;
   const evidence = join(projectRoot, ".overseer/voice-selftest", stamp);
   const scratch = await mkdtemp(join(tmpdir(), "overseer-voice-selftest-"));
   const database = join(scratch, "ledger.sqlite");
-  await mkdir(evidence, { recursive: true });
+  const phoneToolsLogPath =
+    selected.sessionChannel === "phone_call" || resolvedFixturePhoneTools
+      ? join(scratch, "phone-tools-telemetry.jsonl")
+      : undefined;
   const children: Array<ReturnType<typeof Bun.spawn>> = [];
   const report: Record<string, unknown> = { startedAt: new Date().toISOString(), turns: [] };
   let page: Awaited<ReturnType<typeof attach>> | undefined;
@@ -622,6 +942,13 @@ export async function placeCall(
   };
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onSignal);
   try {
+    await mkdir(evidence, { recursive: true });
+    // Seed the isolated encrypted passphrase store directly on disk (0600 AES-256-GCM) so the
+    // plaintext passphrase NEVER passes through env vars, HTTP logs, daemon.log, report.json, or stdout.
+    if (selected.ownerPassphrase) {
+      const store = new PhoneLinePassphraseStore(scratch);
+      await store.setPassphrase(selected.ownerPassphrase);
+    }
     if (selected.build) {
       const build = Bun.spawnSync(["bun", "run", "--cwd", "apps/desktop", "build"], {
         cwd: projectRoot,
@@ -659,6 +986,14 @@ export async function placeCall(
           OVERSEER_DATABASE: database,
           OVERSEER_CONTROL_TOKEN: token,
           ...(selected.record ? { OVERSEER_RECORD_CALLS_DIR: evidence } : {}),
+          ...(selected.record && selected.sessionChannel === "phone_call"
+            ? { OVERSEER_VOICE_SELFTEST_ALLOW_PHONE_RECORDING: "1" }
+            : {}),
+          ...(resolvedFixtureVault ? { OVERSEER_OBSIDIAN_VAULT_ROOT: resolvedFixtureVault } : {}),
+          ...(resolvedFixturePhoneTools
+            ? { OVERSEER_SELFTEST_PHONE_TOOLS_FIXTURE: resolvedFixturePhoneTools }
+            : {}),
+          ...(phoneToolsLogPath ? { OVERSEER_SELFTEST_PHONE_TOOLS_LOG: phoneToolsLogPath } : {}),
         },
         stdout: daemonOutput.fd,
         stderr: daemonOutput.fd,
@@ -749,6 +1084,43 @@ export async function placeCall(
       };
     }
 
+    if (selected.ownerBypass) {
+      const phoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
+        headers: controlHeaders,
+      });
+      if (!phoneRes.ok) {
+        throw new Error(`GET /v1/settings/phone-line failed: HTTP ${phoneRes.status}`);
+      }
+      const currentPhone = (await phoneRes.json()) as PhoneLineSettings;
+      const { revision: phoneRevision, hasOwnerPassphrase: _ignored, ...restPhone } = currentPhone;
+      const putPhoneRes = await fetch(`http://127.0.0.1:${controlPort}/v1/settings/phone-line`, {
+        method: "PUT",
+        headers: controlHeaders,
+        body: JSON.stringify({
+          expectedRevision: phoneRevision,
+          ...restPhone,
+          ownerNumberTestBypass: true,
+        }),
+      });
+      if (!putPhoneRes.ok) {
+        throw new Error(
+          `PUT /v1/settings/phone-line failed: HTTP ${putPhoneRes.status} ${await putPhoneRes.text()}`,
+        );
+      }
+    }
+    if (selected.sessionChannel === "phone_call") {
+      report.phoneCall = {
+        sessionChannel: selected.sessionChannel,
+        callDirection: selected.callDirection ?? "inbound",
+        ...(selected.callerNumber ? { callerNumber: selected.callerNumber } : {}),
+        ownerBypass: selected.ownerBypass,
+        hasOwnerPassphrase: Boolean(selected.ownerPassphrase),
+        ...(resolvedOutboundBrief ? { hasOutboundBrief: true } : {}),
+        ...(resolvedFixtureVault ? { fixtureVault: resolvedFixtureVault } : {}),
+        ...(resolvedFixturePhoneTools ? { fixturePhoneTools: resolvedFixturePhoneTools } : {}),
+      };
+    }
+
     if (selected.seedPluginsFrom) {
       const headers = controlHeaders;
       const listRes = await fetch(`http://127.0.0.1:${controlPort}/v1/plugins`, { headers });
@@ -808,6 +1180,20 @@ export async function placeCall(
             ELECTRON_RUN_AS_NODE: undefined,
             OVERSEER_CONTROL_URL: `ws://127.0.0.1:${controlPort}/v1/control`,
             OVERSEER_CONTROL_TOKEN: token,
+            ...(selected.sessionChannel === "phone_call"
+              ? {
+                  OVERSEER_SELFTEST_SESSION_CHANNEL: "phone_call",
+                  ...(selected.callerNumber
+                    ? { OVERSEER_SELFTEST_CALLER_NUMBER: selected.callerNumber }
+                    : {}),
+                  ...(selected.callDirection
+                    ? { OVERSEER_SELFTEST_CALL_DIRECTION: selected.callDirection }
+                    : {}),
+                  ...(resolvedOutboundBrief
+                    ? { OVERSEER_SELFTEST_OUTBOUND_BRIEF: resolvedOutboundBrief }
+                    : {}),
+                }
+              : {}),
           },
           stdout: desktopOutput.fd,
           stderr: desktopOutput.fd,
@@ -1111,9 +1497,14 @@ export async function placeCall(
     for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, onSignal);
     page?.close();
     await stopChildren();
+    if (phoneToolsLogPath) {
+      report.phoneTools = await readPhoneToolsTelemetrySummary(phoneToolsLogPath);
+    }
     await rm(scratch, { recursive: true, force: true });
     report.finishedAt = new Date().toISOString();
-    await writeFile(join(evidence, "report.json"), `${JSON.stringify(report, null, 2)}\n`);
+    const safeReport = redactSecretFromReport(report, selected.ownerPassphrase);
+    Object.assign(report, safeReport);
+    await writeFile(join(evidence, "report.json"), `${JSON.stringify(safeReport, null, 2)}\n`);
   }
 
   for (const turn of report.turns as Array<{

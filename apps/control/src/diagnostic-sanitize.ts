@@ -13,7 +13,7 @@ const EVENT_VALUES = 50_000;
 const MAX_DEPTH = 24;
 
 const sensitiveKey =
-  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
+  /^(?:(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookies?|ticket|pairing[-_]?code|dtmf[-_]?digits|digits|blendshapes|owner[-_]?embedding|observable[-_]?cues|facial[-_]?cues|cue[-_]?text|perceived[-_]?state|[\w-]*(?:(?:api|access|private)[-_]?key|password|passwd|passphrase|secret|credentials?|capability|sdp|token))$/iu;
 
 const credentialShapes: [RegExp, string][] = [
   [/\bBearer\s+[\w.~+/=-]{8,}/giu, "Bearer [redacted]"],

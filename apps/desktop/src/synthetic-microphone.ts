@@ -17,6 +17,10 @@ export interface SyntheticMicrophone {
     startMs?: number;
     endMs?: number;
     appendReceipt?: boolean;
+    authState?: string;
+    trustTier?: string;
+    personaId?: string;
+    reason?: string;
   }>;
   record(event: Record<string, unknown>): void;
   /** Listen to the other side of the call, so a driver can tell when she stops speaking. */
@@ -90,6 +94,15 @@ export function createSyntheticMicrophone(): SyntheticMicrophone {
           : {}),
         // Transcript events carry their words in `delta`.
         ...(typeof event.delta === "string" ? { transcript: event.delta } : {}),
+        // Preserve safe non-secret phone auth / call-end metadata for selftest verification.
+        ...((event.type === "overseer.phone_auth_unlocked" ||
+          event.type === "overseer.phone_auth_locked_out" ||
+          event.type === "overseer.phone_call.ended") && {
+          ...(typeof event.authState === "string" ? { authState: event.authState } : {}),
+          ...(typeof event.trustTier === "string" ? { trustTier: event.trustTier } : {}),
+          ...(typeof event.personaId === "string" ? { personaId: event.personaId } : {}),
+          ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
+        }),
       });
     },
     async speak(wavBase64) {
