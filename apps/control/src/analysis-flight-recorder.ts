@@ -63,7 +63,14 @@ type SessionRing = {
 export function categorizeFlightEvent(type: string): FlightRecorderCategory {
   if (type === "judge" || type.startsWith("judge.")) return "judge";
   if (type.startsWith("plugin.") || type.startsWith("subagent.")) return "plugin";
-  if (type === "tool" || type === "tool.start" || type === "tools.bound") return "tool";
+  if (
+    type === "tool" ||
+    type === "tool.start" ||
+    type === "tools.bound" ||
+    type === "voice_call.tool" ||
+    type === "phone_call.tool"
+  )
+    return "tool";
   if (type.startsWith("desktop.") || type === "DESKTOP_EXPIRED") return "desktop";
   if (
     type.startsWith("brain.") ||

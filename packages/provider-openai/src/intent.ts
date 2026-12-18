@@ -31,6 +31,8 @@ export type TurnIntent =
   | "steer"
   /** Stops the work that is running, or the request waiting to run. */
   | "cancel"
+  /** Directly asks the assistant to hang up or end this voice call now, or gives a clear final goodbye with no other work requested. */
+  | "hangup"
   /** Clearly accepts the offer to hold a request for a later attempt. */
   | "queue"
   /** Mentions something the assistant could do on the computer, without asking for it. */
@@ -57,6 +59,8 @@ export type TurnIntentRequest = {
   waitingTask?: WaitingTask;
   /** True only when the owning session offers screen inspection. */
   allowVisual?: boolean;
+  /** True on standard voice calls where the gateway can end the voice call directly. */
+  allowHangup?: boolean;
   /** The user's camera is on. `visual` then means a question about what it shows. */
   cameraOn?: boolean;
   /** The user explicitly offered screen context for this turn. */
@@ -138,6 +142,26 @@ const CAMERA_CHOICE = {
   value: "visual",
   description:
     "Asks about something the camera shows or has shown: what or who is there, where something is or went, what she or someone else is holding, doing or just did, how many, what colour, what a label says, or simply to look (such as 'where did I put the spoon?', 'is the tap still running?' or 'what do you think of this?')",
+};
+
+const HANGUP_MIN_CONFIDENCE = 0.7;
+
+const HANGUP_CHOICE: Choice = {
+  value: "hangup",
+  description:
+    "Directly asks the assistant to hang up or end this voice call right now, or gives a clear final goodbye to end this conversation with no other work requested. Excludes questions about hanging up, quoted speech, farewells to someone else, and requests that also ask for work first (choose delegate for those).",
+};
+
+const ACTIVE_HANGUP_CHOICE: Choice = {
+  value: "hangup",
+  description:
+    "Directly asks the assistant to hang up or end this voice call itself right now (not just stopping or pausing the running work). Excludes questions about hanging up, quoted speech, or requests that want the work finished first.",
+};
+
+const DESKTOP_HANGUP_CHOICE: Choice = {
+  value: "hangup",
+  description:
+    "Directly asks the assistant to hang up or end this voice call itself right now, or gives a clear final goodbye to end this conversation with no other work or Mac action requested. Excludes questions about hanging up, quoted speech, farewells to someone else, cancelling a Mac task, and requests that also ask for work first (choose other_work or desktop for those).",
 };
 
 /** What she can say about a request that could not start, by whether she has said yes to it. */
@@ -262,6 +286,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
     activeTask,
     waitingTask,
     allowVisual,
+    allowHangup,
     cameraOn,
     screenOffered,
     desktopMode,
@@ -277,9 +302,12 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
   }) => {
     if (waitingTask?.state === "offered" && isOfferBackchannel(dialogue.at(-1)?.text ?? ""))
       return "unsure";
-    const activeChoices = allowVisual
-      ? ACTIVE_CHOICES
-      : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual");
+    const activeChoices = [
+      ...(allowVisual
+        ? ACTIVE_CHOICES
+        : ACTIVE_CHOICES.filter((choice) => choice.value !== "visual")),
+      ...(allowHangup ? [ACTIVE_HANGUP_CHOICE] : []),
+    ];
     const idleChoices = [
       ...IDLE_CHOICES.flatMap((choice) => {
         if (choice.value === "visual" && !allowVisual) return [];
@@ -287,6 +315,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           return [{ value: "delegate", description: NEW_WORK }];
         return [choice];
       }),
+      ...(allowHangup ? [HANGUP_CHOICE] : []),
       ...(waitingTask ? WAITING_CHOICES[waitingTask.state] : []),
     ];
     let choices: Choice[] = activeTask ? activeChoices : idleChoices;
@@ -383,6 +412,7 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
           description:
             "Stops, pauses or withdraws a request, including one made earlier in this same utterance.",
         });
+      if (allowHangup) choices.push(DESKTOP_HANGUP_CHOICE);
       choices.push({
         value: "none",
         description:
@@ -523,6 +553,9 @@ export function createDecisionsClassifier(options: DecisionsOptions): TurnClassi
       // Only a choice offered for this turn can reach here. The selected intent
       // routes the words. It cannot grant access, unlock a held task by itself,
       // or bypass the caller and connection checks at dispatch.
+      if (answer.choice === "hangup") {
+        return answer.confidence >= HANGUP_MIN_CONFIDENCE ? "hangup" : "unsure";
+      }
       if (answer.choice === "ambient") return "desktop_comment";
       if (answer.choice === "other_work") return activeTask ? "steer" : "delegate";
       if (desktopMode === "read" && !ordinaryContext && answer.choice === "unsure")

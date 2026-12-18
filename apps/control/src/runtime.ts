@@ -3749,10 +3749,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       const result = { status: "ending" } as const;
       current.calls.get(message.providerCallId)!.result = result;
       sendGeminiResult(input.sessionId, current, message.providerCallId, message.name, result);
-      requestVoiceCallEnd({
+      const reason = message.arguments.reason ?? "Assistant ended the voice call";
+      const outcome = requestVoiceCallEnd({
         sessionId: input.sessionId,
-        reason: message.arguments.reason ?? "Assistant ended the voice call",
+        reason,
         waitForResult: false,
+      });
+      note("voice_call.tool", {
+        session: input.sessionId,
+        name: endVoiceCallToolName,
+        sessionId: input.sessionId,
+        at: new Date().toISOString(),
+        outcome: outcome.ok ? "completed" : "denied",
+        reason,
+        ...(outcome.ok ? {} : { detail: outcome.reason }),
       });
       return;
     }
@@ -4705,7 +4715,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
       isVoiceCallActive,
       requestVoiceCallEnd,
-      onVoiceCallToolEvent: (event) => note("voice_call.tool", event),
+      onVoiceCallToolEvent: (event) =>
+        note("voice_call.tool", { session: event.sessionId, ...event }),
       onCallMotion(sessionId, connectionEpoch, motion) {
         if (sessionTrustTier(sessionId) !== "owner") return;
         const voice = openAiConnections.get(sessionId);
@@ -7157,10 +7168,20 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
       if (externalPhoneSession) {
         throw new Error("end_voice_call is blocked in external_phone sessions");
       }
+      const reason = call.reason ?? call.instruction ?? "Assistant ended the voice call";
       const outcome = requestVoiceCallEnd({
         sessionId: call.voiceSessionId,
-        reason: call.reason ?? call.instruction ?? "Assistant ended the voice call",
+        reason,
         waitForResult: false,
+      });
+      note("voice_call.tool", {
+        session: call.voiceSessionId,
+        name: endVoiceCallToolName,
+        sessionId: call.voiceSessionId,
+        at: new Date().toISOString(),
+        outcome: outcome.ok ? "completed" : "denied",
+        reason,
+        ...(outcome.ok ? {} : { detail: outcome.reason }),
       });
       if (!outcome.ok) throw new Error(outcome.reason);
       return;
@@ -7850,6 +7871,32 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         );
       };
 
+      const inspectNormalSessionToolNames = (): string[] => {
+        const ctx = connection.toolContext;
+        if (!ctx) return [];
+        const scope = {
+          ...ctx,
+          taskId: `analysis-inspect:${sessionId}`,
+          dispatchId: `analysis-inspect:${sessionId}`,
+        };
+        const normalTrigger: DaemonToolTrigger = service.ownsDesktopBrain(scope)
+          ? "user"
+          : "read-only";
+        const normalBinding = service.bindOperatorTools(
+          scope,
+          normalTrigger,
+          Promise.resolve(true),
+          () => !closing && analysisCoordinator.isActive(sessionId),
+          undefined,
+          undefined,
+          false,
+          true,
+          externalPhoneBindOptions(sessionId),
+          { skipDeferredWrap: true },
+        );
+        return [...new Set((normalBinding?.tools ?? []).map((t) => t.name))];
+      };
+
       const getSessionState = async (): Promise<AnalysisSessionStateSnapshot> => {
         const live = options.openAiRealtime?.callStateSnapshot?.(sessionId);
         const mode = connection.toolContext
@@ -7868,6 +7915,12 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         const availableReplayTools = (binding?.tools ?? [])
           .map((t) => t.name)
           .filter((name) => !(/retain/iu.test(name) && /(?:hindsight|memory)/iu.test(name)));
+        const boundSessionTools = inspectNormalSessionToolNames();
+        const voiceCallControls = {
+          endVoiceCallBoundOnOperator: boundSessionTools.includes(endVoiceCallToolName),
+          gatewayHangupRoutingEnabled: !isPhoneCallSessionId(sessionId),
+          spokenFarewellClientActive: true,
+        };
         const pluginSnapshot = options.brainSubagents
           ? {
               enabled: (
@@ -7957,6 +8010,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
             ),
           },
           availableReplayTools,
+          boundSessionTools,
+          voiceCallControls,
           ...(live?.voiceTriggers ? { voiceTriggers: live.voiceTriggers } : {}),
         };
       };

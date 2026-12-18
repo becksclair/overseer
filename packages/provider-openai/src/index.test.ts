@@ -75,6 +75,7 @@ function harness(
   const errors: unknown[] = [];
   const recordings: Array<{ voiceSessionId: string; wav: Uint8Array }> = [];
   const classified: Array<{ activeTask?: string; waitingTask?: WaitingTask; last: string }> = [];
+  const classifiedAllowHangup: boolean[] = [];
   const passedOffers: string[] = [];
   const state: {
     activeTask?: string;
@@ -137,12 +138,13 @@ function harness(
     activeTask: () => state.activeTask,
     waitingTask: () => state.waitingTask,
     offerPassed: (_voiceSessionId, offerId) => passedOffers.push(offerId),
-    classify: async ({ dialogue, activeTask, waitingTask }) => {
+    classify: async ({ dialogue, activeTask, waitingTask, allowHangup }) => {
       classified.push({
         ...(activeTask ? { activeTask } : {}),
         ...(waitingTask ? { waitingTask } : {}),
         last: dialogue.at(-1)!.text,
       });
+      classifiedAllowHangup.push(Boolean(allowHangup));
       await state.classifyGate;
       return state.intent;
     },
@@ -173,6 +175,7 @@ function harness(
     errors,
     recordings,
     classified,
+    classifiedAllowHangup,
     passedOffers,
     state,
     push,
@@ -849,19 +852,75 @@ describe("OpenAiLiveGateway", () => {
   });
 
   test.each([true, false])(
-    "a local hangup starts no operator work (delegated: %s)",
+    "a local hangup emits end_voice_call and starts no operator work (delegated: %s)",
     async (delegated) => {
       const live = harness({ intent: "delegate" });
       await live.start();
       live.say("Okay, hang up");
       if (delegated) live.delegate("item_hangup");
       await Bun.sleep(110);
-      expect(live.calls).toEqual([]);
+      expect(live.calls).toHaveLength(1);
+      expect(live.calls[0]).toMatchObject({
+        voiceSessionId: "voice-1",
+        name: "end_voice_call",
+        reason: "Okay, hang up",
+      });
       expect(live.turns.some((turn) => turn.text === "Okay, hang up")).toBeTrue();
       if (delegated) expect(live.appends("thinking").at(-1)?.delegation_id).toBe("item_hangup");
       live.gateway.closeCall("voice-1");
     },
   );
+
+  test.each([true, false])(
+    "Decisions hangup verdict emits end_voice_call without delegating to operator (delegated: %s)",
+    async (delegated) => {
+      const live = harness({ intent: "hangup" });
+      await live.start();
+      live.say("Alright, I'm heading to bed now, go ahead and drop the call for me");
+      if (delegated) live.delegate("item_hangup_decisions");
+      await Bun.sleep(150);
+      expect(live.classifiedAllowHangup).toContain(true);
+      expect(live.calls).toHaveLength(1);
+      expect(live.calls[0]).toMatchObject({
+        voiceSessionId: "voice-1",
+        name: "end_voice_call",
+        reason: "Alright, I'm heading to bed now, go ahead and drop the call for me",
+      });
+      if (delegated)
+        expect(live.appends("thinking").at(-1)?.delegation_id).toBe("item_hangup_decisions");
+      live.gateway.closeCall("voice-1");
+    },
+  );
+
+  test("Decisions hangup verdict emits end_voice_call via early camera glance when camera is on", async () => {
+    const live = harness({ intent: "hangup" });
+    await live.start();
+    live.gateway.noteCamera("voice-1", { kind: "on" });
+    live.say("I'm super tired, heading off to sleep now, goodnight!");
+    await Bun.sleep(150);
+    expect(live.classifiedAllowHangup).toContain(true);
+    expect(live.calls).toContainEqual(
+      expect.objectContaining({
+        voiceSessionId: "voice-1",
+        name: "end_voice_call",
+      }),
+    );
+    live.gateway.closeCall("voice-1");
+  });
+
+  test("phone_call sessions never offer allowHangup or emit end_voice_call on spoken hangup", async () => {
+    const live = harness({ intent: "none", sessionChannel: "phone_call" });
+    await live.start();
+    live.say("Okay, hang up");
+    await Bun.sleep(110);
+    expect(live.calls).toEqual([]);
+    live.say("Can you drop this call for me now?");
+    await Bun.sleep(150);
+    expect(live.classifiedAllowHangup.length).toBeGreaterThan(0);
+    expect(live.classifiedAllowHangup.every((flag) => flag === false)).toBeTrue();
+    expect(live.calls.some((call) => call.name === "end_voice_call")).toBeFalse();
+    live.gateway.closeCall("voice-1");
+  });
 
   test("creates a Live session with client delegation and a greeting, then attaches to it", async () => {
     const live = harness({ recordCalls: true });

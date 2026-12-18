@@ -124,14 +124,14 @@ const farewellLocalePacks = defineLocaleCatalog<FarewellLocalePack>({
       signoff:
         /^(?:adios|hasta (?:luego|pronto|manana)|nos vemos(?: pronto| luego)?|hablamos(?: pronto| luego)?|chao|chau|me tengo que ir|me voy ya|eso (?:es|seria) todo por ahora|ya esta por ahora|(?:venga|bueno|vale) (?:adios|hasta luego|chao|buenas noches))\b/u,
       courtesy: new RegExp(
-        `^(?:vale|bueno|venga|buenas noches|eso es|genial|perfecto|estupendo|fenomenal|de acuerdo|okay|ok|si|oye|eh|uh|um|ah|oh|por favor|(?:muchas |muchisimas |mil )?gracias(?: otra vez| de nuevo| por todo| por la ayuda| por tu ayuda)?|cuidate|que tengas (?:un buen dia|una buena noche|buen dia|buena noche)|que descanses|un beso|besos|un abrazo|carino|guapa|tia|${assistant})\\b`,
+        `^(?:vale|bueno|venga|buenas noches|eso es|genial|perfecto|estupendo|fenomenal|de acuerdo|okay|ok|si|oye|eh|uh|um|ah|oh|por favor|(?:muchas |muchisimas |mil )?gracias(?: otra vez| de nuevo| por todo| por la ayuda| por tu ayuda)?|cuidate|que tengas (?:un buen dia|una buena noche|buen dia|buena noche)|que descanses|un besito|besitos?|un beso|besos|un abrazo|carino|guapa|tia|${assistant})\\b`,
         "u",
       ),
       decline: /^(?:no hace falta|que va|estoy bien|asi esta bien|no|nada)\b/u,
       completion:
         /^(?:nada mas|eso es todo|ya esta|no necesito nada mas|con eso me vale|con eso vale|ya estaria)\b/u,
       hangupRequest: new RegExp(
-        `^(?:(?:vale|bueno|venga|okay|ok|oye|por favor|porfa|${assistant}) +)*(?:(?:puedes|podrias) +)?(?:(?:colgar|cuelga)(?: +(?:la llamada|esta llamada))?|(?:terminar|termina|corta|cortar) +(?:la llamada|esta llamada))(?: +(?:ya|ahora|por favor|porfa|gracias|${assistant}))*$`,
+        `^(?:(?:vale|bueno|venga|okay|ok|oye|eh|pero|por favor|porfa|${assistant}) +)*(?:(?:puedes|podrias) +)?(?:(?:colgar|cuelga)(?: +(?:la llamada|esta llamada))?|(?:terminar|termina|corta|cortar|cierra|cerrar) +(?:la llamada|esta llamada))(?: +(?:pero +(?:cuelga|colgar)|ya|ahora|por favor|porfa|gracias|mujer|tia|carino|guapa|${assistant}))*$`,
         "u",
       ),
     }),
@@ -169,11 +169,16 @@ function closingKind(
   if (rules.pack.rejectQuotedSpeech && rules.pack.quotedSpeech(text)) return;
   const whole = closingPhrases(text, afterWrapUp, rules);
   if (whole) return whole;
-  // Live transcripts can include a remark before the trailing “Thanks. Bye.”
+  // Live transcripts can include a remark before a trailing “Thanks. Bye.” or final signoff sentence.
   // Keep quoted or dictated speech together, even when it spans several sentences.
-  const thanks = rules.pack.trailingThanks.exec(text);
-  if (thanks && !rules.pack.quotedSpeech(text))
-    return closingPhrases(text.slice(thanks.index + thanks[0].length), false, rules);
+  if (!rules.pack.quotedSpeech(text)) {
+    const thanks = rules.pack.trailingThanks.exec(text);
+    if (thanks) return closingPhrases(text.slice(thanks.index + thanks[0].length), false, rules);
+    for (const match of text.matchAll(/[.!]\s+/gu)) {
+      const tail = text.slice(match.index + match[0].length);
+      if (closingPhrases(tail, false, rules) === "signoff") return "signoff";
+    }
+  }
 }
 
 function closingPhrases(
