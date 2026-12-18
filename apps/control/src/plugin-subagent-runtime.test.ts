@@ -598,3 +598,170 @@ test("PluginSubagentRuntime gates single-skill init override on firstLoad and is
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("PluginSubagentRuntime preloads spawn skill hints on turn 0 and selectively inlines skill tools for large catalogs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "overseer-plugin-rt-large-"));
+  const pluginsRoot = join(root, "plugins");
+  const stateDir = join(root, "plugin-state");
+  const ledger = new Ledger(join(root, "ledger.sqlite"));
+  const grants = new PortableMcpGrants(ledger.database);
+  const sessionId = "session-rt-large";
+  ledger.startSessionConnection(sessionId, "openai", "desktop");
+
+  try {
+    const devDir = join(pluginsRoot, "devspace");
+    mkdirSync(join(devDir, "skills/t3-orchestration"), { recursive: true });
+    mkdirSync(join(devDir, "skills/computer-use"), { recursive: true });
+    writeFileSync(
+      join(devDir, "plugin.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+        name: "devspace",
+        description: "T3 threads and desktop tools",
+      }),
+    );
+    writeFileSync(
+      join(devDir, "mcp.json"),
+      JSON.stringify({
+        $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+        mcpServers: { devspace: { type: "streamable-http", url: "https://example.invalid/mcp" } },
+      }),
+    );
+    writeFileSync(
+      join(devDir, "skills/t3-orchestration/SKILL.md"),
+      [
+        "---",
+        "name: t3-orchestration",
+        "description: T3 Code projects and coding threads.",
+        "model: gpt-6.2-sol",
+        "effort: medium",
+        "---",
+        "Use `t3_thread_list` and `t3_project_list({ limit: 50 })` to inspect active threads.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(devDir, "skills/computer-use/SKILL.md"),
+      "---\nname: computer-use\ndescription: Desktop control.\n---\nUse `browser_open`.\n",
+    );
+
+    // Seed 30 cached tools (> 25 threshold) with many tiny unrelated tools + target T3 tools.
+    const cachedTools = [
+      ...Array.from({ length: 28 }, (_, i) => ({
+        name: `browser_tool_${i}`,
+        description: "Tiny browser helper.",
+        inputSchema: { type: "object", properties: {} },
+      })),
+      {
+        name: "t3_thread_list",
+        description: "List T3 Code threads across machines.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            allProjects: { type: "boolean" },
+            settled: { type: "boolean" },
+            limit: { type: "integer" },
+          },
+        },
+      },
+      {
+        name: "t3_project_list",
+        description: "List T3 Code projects.",
+        inputSchema: { type: "object", properties: { limit: { type: "integer" } } },
+      },
+    ];
+    const resolved = await resolvePortableMcpTarget(
+      { plugin: "devspace", server: "devspace" },
+      stateDir,
+      [pluginsRoot],
+    );
+    grants.enable({ plugin: "devspace", server: "devspace" }, resolved.revision);
+    const grant = grants.get({ plugin: "devspace", server: "devspace" })!;
+    grants.pin({ plugin: "devspace", server: "devspace" }, grant, "rev-1");
+    ledger.plugins.saveCachedTools("devspace", "devspace", "rev-1", cachedTools);
+
+    const pool = new PortableMcpPool({
+      grants,
+      stateStore: ledger.plugins,
+      stateDirectory: stateDir,
+      roots: [pluginsRoot],
+    });
+    const catalog = await discoverPortablePluginPackages([pluginsRoot]);
+
+    // 1. With preloadSkills hint: preloads SKILL.md, arms init override, and inlines ONLY the
+    //    referenced T3 tools (never dumping the 28 unrelated small-schema browser tools).
+    ledger.subagents.create({
+      agentId: "ag_large_hint",
+      voiceSessionId: sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Check coding threads",
+      plugins: ["devspace"],
+      model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+    });
+    const withHint = await createPluginSubagentRuntime({
+      agentId: "ag_large_hint",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      preloadSkills: ["t3-orchestration"],
+      pool,
+      store: ledger.subagents,
+    });
+    try {
+      expect(withHint.loadedSkills()).toEqual(["devspace/t3-orchestration"]);
+      expect(withHint.consumeInitSkillOverride()).toEqual({
+        model: "gpt-6.2-sol",
+        effort: "medium",
+      });
+      expect(withHint.systemPrompt).toContain("## Preloaded Skills");
+      expect(withHint.systemPrompt).toContain("- devspace/t3-orchestration [loaded below]");
+      expect(withHint.systemPrompt).toContain("devspace__t3_thread_list");
+      expect(withHint.systemPrompt).toContain("devspace__t3_project_list");
+      expect(withHint.systemPrompt).not.toContain("devspace__browser_tool_0");
+      expect(withHint.systemPrompt).toContain("150-turn budget");
+      expect(withHint.systemPrompt).toContain("store(key, undefined)");
+      expect(withHint.systemPrompt).toContain("tools.<namespace>__<tool>(args)");
+
+      const loadedEvents = ledger.subagents
+        .listEvents("ag_large_hint")
+        .filter((e) => e.eventType === "skill_loaded");
+      expect(loadedEvents).toHaveLength(1);
+      expect(loadedEvents[0]?.detail).toMatchObject({
+        plugin: "devspace",
+        skill: "t3-orchestration",
+        auto: true,
+        trigger: "spawn_skill_hint",
+      });
+    } finally {
+      await withHint.close();
+    }
+
+    // 2. Without preloadSkills on a >25-tool catalog: omits random small-schema bloat entirely.
+    ledger.subagents.create({
+      agentId: "ag_large_no_hint",
+      voiceSessionId: sessionId,
+      threadGeneration: 1,
+      agentType: "plugin",
+      taskName: "Unscoped devspace",
+      plugins: ["devspace"],
+      model: { instanceId: "openai-codex", model: "gpt-6.1-terra", options: [] },
+    });
+    const withoutHint = await createPluginSubagentRuntime({
+      agentId: "ag_large_no_hint",
+      voiceSessionId: sessionId,
+      plugins: catalog.plugins,
+      pool,
+      store: ledger.subagents,
+    });
+    try {
+      expect(withoutHint.loadedSkills()).toEqual([]);
+      expect(withoutHint.systemPrompt).not.toContain("devspace__browser_tool_0");
+      expect(withoutHint.systemPrompt).toContain("- devspace:");
+    } finally {
+      await withoutHint.close();
+      await pool.close();
+    }
+  } finally {
+    ledger.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

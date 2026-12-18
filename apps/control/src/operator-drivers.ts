@@ -68,10 +68,11 @@ const BRAIN_OPERATOR_CONTRACT = [
   "an inline editor they can submit back.",
 ].join(" ");
 
-/** Static 2-line instruction keeping prompt cacheable while plugins change dynamically mid-session. */
+/** Static prompt keeping prefix cacheable while plugins change dynamically mid-session. */
 export const PLUGIN_DISCOVERY_PROMPT = [
-  "External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, media library, or music connector is unavailable without calling list_plugins first.",
-  "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...]) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
+  "External connectors and plugins can be installed, enabled, or OAuth-connected mid-session. Never assume an external device, coding threads/projects, media library, or music connector is unavailable without calling list_plugins first.",
+  "Delegate connector work to a dedicated plugin subagent via spawn_agent (with plugins: [...] and, when known from list_plugins, skills: [...] to preload the matching skill on turn 0) and reuse active subagents via send_input; inspect subagent activity with read_agent when needed.",
+  "Scope subagent prompts to the output the task actually needs: for interactive checks or broad listings, ask for bounded summaries (counts plus active or recent items) instead of exhaustive raw dumps; keep full or specialized formats when the task warrants them (such as ambient intelligence or explicit exports).",
 ].join("\n");
 
 let cachedNodeReplGuidance: string | undefined;

@@ -20,6 +20,7 @@ import { environmentSecrets, sanitize } from "./diagnostic-sanitize.ts";
 import type { PluginPermissionTier, PluginStateStore } from "./plugin-state-store.ts";
 import {
   createPluginSubagentRuntime,
+  resolveScopedPluginSkill,
   type PluginSubagentRuntime,
 } from "./plugin-subagent-runtime.ts";
 import { getPortableMcpOAuthStatus, type PortableMcpOAuthStatus } from "./portable-mcp-oauth.ts";
@@ -106,6 +107,7 @@ const spawnAgentArgsSchema = z.strictObject({
   message: z.string().trim().min(1).max(16_000),
   agent_type: z.enum(["plugin", "general"]).optional(),
   plugins: z.array(z.string().trim().min(1).max(128)).max(6).optional(),
+  skills: z.array(z.string().trim().min(1).max(256)).max(8).optional(),
   wait: z.boolean().optional(),
   timeout_ms: z.number().int().min(1_000).max(MAX_WAIT_TIMEOUT_MS).optional(),
 });
@@ -196,6 +198,43 @@ function sanitizeRecord<T extends Record<string, unknown>>(value: T): T {
 
 function sanitizeText(text: string): string {
   return sanitizeRecord({ text }).text as string;
+}
+
+function resolveSkillHints(
+  requestedSkills: readonly string[],
+  scopedPackages: readonly DiscoveredPortablePluginPackage[],
+): { ok: true; skills: string[] } | { ok: false; reason: string } {
+  const availableSkills = scopedPackages.flatMap((pkg) =>
+    pkg.components.skills.map((skill) => `${pkg.name}/${skill.name}`),
+  );
+  const availableHint =
+    availableSkills.length > 0
+      ? ` Available skills: ${availableSkills.join(", ")}.`
+      : " No skills are available in the scoped plugins.";
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawSkill of requestedSkills) {
+    const match = resolveScopedPluginSkill(rawSkill, scopedPackages);
+    if (!match.ok) {
+      if (match.kind === "ambiguous") {
+        return {
+          ok: false,
+          reason: `Skill "${rawSkill}" matches multiple scoped plugins (${match.matches!.join(", ")}); specify "plugin/${rawSkill}".`,
+        };
+      }
+      return {
+        ok: false,
+        reason: `Unknown skill "${rawSkill}" in scoped plugins.${availableHint}`,
+      };
+    }
+    const key = `${match.pkg.name}/${match.skillName}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      resolved.push(key);
+    }
+  }
+  return { ok: true, skills: resolved };
 }
 
 function summarizeOAuthStatus(statuses: readonly PortableMcpOAuthStatus[]): PortableMcpOAuthStatus {
@@ -515,7 +554,7 @@ export class BrainSubagentCoordinator {
       {
         name: SPAWN_AGENT_TOOL_NAME,
         description:
-          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent.",
+          "Start a dedicated subagent thread (agent_type='plugin' for connector/code-mode tasks with explicit plugins[], or 'general' for isolated helper work). Pass skills[] (e.g. ['t3-orchestration'] or ['devspace/t3-orchestration']) to preload matching plugin skills on turn 0. Scope the prompt to the output the task needs (bounded summaries for interactive checks or broad listings; full/specialized formats when warranted). Defaults to wait=true so single-step requests return directly; set wait=false to fan out parallel subagents and await them with wait_agent.",
         inputSchema: spawnAgentArgsSchema,
         validateRawArguments: true as const,
       },
@@ -740,6 +779,7 @@ export class BrainSubagentCoordinator {
     }
 
     const requestedPlugins = [...new Set(input.plugins ?? [])];
+    const requestedSkills = [...new Set(input.skills ?? [])];
     const agentType: BrainSubagentType =
       input.agent_type ?? (requestedPlugins.length > 0 ? "plugin" : "general");
     if (agentType === "plugin" && requestedPlugins.length === 0) {
@@ -747,6 +787,12 @@ export class BrainSubagentCoordinator {
         kind: "denied" as const,
         reason:
           'Plugin subagents require at least one enabled plugin name in "plugins". Call list_plugins first.',
+      };
+    }
+    if (agentType !== "plugin" && requestedSkills.length > 0) {
+      return {
+        kind: "denied" as const,
+        reason: 'Plugin "skills" hints require agent_type="plugin" with scoped "plugins".',
       };
     }
 
@@ -781,6 +827,7 @@ export class BrainSubagentCoordinator {
 
     try {
       const scopedPackages: DiscoveredPortablePluginPackage[] = [];
+      const resolvedPreloadSkills: string[] = [];
       if (agentType === "plugin") {
         const discovered = await discoverPortablePluginPackages(this.#options.pluginsRoots, {
           includePhoneCallOnly: true,
@@ -811,6 +858,12 @@ export class BrainSubagentCoordinator {
           }
           scopedPackages.push(pkg);
         }
+
+        const skillCheck = resolveSkillHints(requestedSkills, scopedPackages);
+        if (!skillCheck.ok) {
+          return { kind: "denied" as const, reason: skillCheck.reason };
+        }
+        resolvedPreloadSkills.push(...skillCheck.skills);
       }
 
       agentId = `ag_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -832,6 +885,7 @@ export class BrainSubagentCoordinator {
           agentId,
           voiceSessionId: sessionId,
           plugins: scopedPackages,
+          ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
           session: sessionContext,
           pool: this.#options.pool,
           store: this.#options.store,
@@ -892,6 +946,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         agentType,
         plugins: requestedPlugins,
+        ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
         model: `${model.instanceId}/${model.model}`,
       });
       note("subagent.spawn", {
@@ -900,6 +955,7 @@ export class BrainSubagentCoordinator {
         taskName: input.task_name,
         agentType,
         plugins: requestedPlugins,
+        ...(resolvedPreloadSkills.length > 0 && { preloadSkills: resolvedPreloadSkills }),
         model: `${model.instanceId}/${model.model}`,
       });
 
