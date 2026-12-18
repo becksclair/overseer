@@ -304,4 +304,167 @@ describe("WatchRulesBroker (Phase 3)", () => {
       requests: 0,
     });
   });
+
+  test("preferredDelivery bypasses rules and triage while preserving dedupe, coalescing, unread badges, deliverNudge, and onDeliver", async () => {
+    let triageCalls = 0;
+    const nudged: WatchEventRecord[] = [];
+    const delivered: WatchEventRecord[] = [];
+    let acceptNudge = false;
+    let now = Date.parse("2026-12-18T10:00:00Z");
+
+    const broker = new WatchRulesBroker({
+      readOnlyConnectorLaneAvailable: true,
+      now: () => now,
+      coalesceWindowSeconds: 30,
+      triageAmbiguous: async () => {
+        triageCalls += 1;
+        return "badge";
+      },
+      deliverNudge: (event) => {
+        nudged.push(event);
+        return acceptNudge;
+      },
+      onDeliver: (event) => delivered.push(event),
+    });
+
+    // Deterministic rule that would otherwise force "silent" for all connector events.
+    broker.addRule({
+      name: "Silence connector events",
+      source: "connector",
+      action: "silent",
+    });
+
+    // 1. preferredDelivery: "nudge" when no live call accepts -> stays unread, invokes deliverNudge & onDeliver.
+    const unackedNudge = await broker.ingest({
+      eventId: "conn-nudge-1",
+      source: "connector",
+      subjectId: "whatsapp:chat-1",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "New message from Alice",
+      preferredDelivery: "nudge",
+    });
+    expect(unackedNudge?.delivery).toBe("nudge");
+    expect(unackedNudge?.matchedRuleId).toBeUndefined();
+    expect(triageCalls).toBe(0);
+    expect(nudged).toHaveLength(1);
+    expect(broker.unreadBadges().map((e) => e.eventId)).toEqual(["conn-nudge-1"]);
+    expect(delivered.map((e) => e.eventId)).toEqual(["conn-nudge-1"]);
+
+    // Deduplicate identical eventId.
+    expect(
+      await broker.ingest({
+        eventId: "conn-nudge-1",
+        source: "connector",
+        subjectId: "whatsapp:chat-1",
+        kind: "whatsapp.chat_activity",
+        title: "WhatsApp",
+        summary: "New message from Alice",
+        preferredDelivery: "nudge",
+      }),
+    ).toBeUndefined();
+
+    // Coalesce second alert for the same (source, subjectId) inside coalesceWindowSeconds.
+    now += 5_000;
+    expect(
+      await broker.ingest({
+        eventId: "conn-nudge-2",
+        source: "connector",
+        subjectId: "whatsapp:chat-1",
+        kind: "whatsapp.chat_activity",
+        title: "WhatsApp",
+        summary: "Second message from Alice",
+        preferredDelivery: "nudge",
+      }),
+    ).toBeUndefined();
+
+    // 2. preferredDelivery: "nudge" accepted by live call -> acknowledged unread (not in unreadBadges).
+    now += 35_000;
+    acceptNudge = true;
+    const ackedNudge = await broker.ingest({
+      eventId: "conn-nudge-3",
+      source: "connector",
+      subjectId: "whatsapp:chat-1",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "Follow-up from Alice",
+      preferredDelivery: "nudge",
+    });
+    expect(ackedNudge?.delivery).toBe("nudge");
+    expect(nudged.map((e) => e.eventId)).toEqual(["conn-nudge-1", "conn-nudge-3"]);
+    expect(broker.unreadBadges().map((e) => e.eventId)).toEqual(["conn-nudge-1"]);
+
+    // 3. preferredDelivery: "badge" -> persists unread badge, does not call deliverNudge, calls onDeliver.
+    const badged = await broker.ingest({
+      eventId: "conn-badge-1",
+      source: "connector",
+      subjectId: "whatsapp:chat-2",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "Message from Bob",
+      preferredDelivery: "badge",
+    });
+    expect(badged?.delivery).toBe("badge");
+    expect(nudged).toHaveLength(2);
+    expect(broker.unreadBadges().map((e) => e.eventId)).toEqual(["conn-nudge-1", "conn-badge-1"]);
+
+    // 4. preferredDelivery: "silent" -> overrides default/triage, no badge, no nudge, still invokes onDeliver.
+    const silenced = await broker.ingest({
+      eventId: "conn-silent-1",
+      source: "connector",
+      subjectId: "whatsapp:chat-3",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "Quiet update",
+      preferredDelivery: "silent",
+    });
+    expect(silenced?.delivery).toBe("silent");
+    expect(nudged).toHaveLength(2);
+    expect(broker.unreadBadges().map((e) => e.eventId)).toEqual(["conn-nudge-1", "conn-badge-1"]);
+    expect(delivered.map((e) => e.eventId)).toEqual([
+      "conn-nudge-1",
+      "conn-nudge-3",
+      "conn-badge-1",
+      "conn-silent-1",
+    ]);
+    expect(triageCalls).toBe(0);
+  });
+
+  test("preferredDelivery is included in retry digest consistency check and connector fail-closed still applies", async () => {
+    const closedBroker = new WatchRulesBroker({ readOnlyConnectorLaneAvailable: false });
+    await expect(
+      closedBroker.ingest({
+        eventId: "conn-closed-1",
+        source: "connector",
+        kind: "whatsapp.chat_activity",
+        title: "WhatsApp",
+        summary: "Blocked event",
+        preferredDelivery: "badge",
+      }),
+    ).rejects.toThrow(/fail closed/i);
+
+    const triage = Promise.withResolvers<"badge">();
+    const broker = new WatchRulesBroker({
+      readOnlyConnectorLaneAvailable: true,
+      triageAmbiguous: () => triage.promise,
+    });
+    const first = broker.ingest({
+      eventId: "conn-digest-1",
+      source: "connector",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "Same summary",
+    });
+    const mismatchedRetry = broker.ingest({
+      eventId: "conn-digest-1",
+      source: "connector",
+      kind: "whatsapp.chat_activity",
+      title: "WhatsApp",
+      summary: "Same summary",
+      preferredDelivery: "nudge",
+    });
+    await expect(mismatchedRetry).rejects.toThrow(/different input/i);
+    triage.resolve("badge");
+    expect((await first)?.delivery).toBe("badge");
+  });
 });

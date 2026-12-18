@@ -842,6 +842,25 @@ export class ConnectorEventStore {
     );
   }
 
+  /** Atomically settles a batch of receipts as delivered in one SQLite transaction. */
+  markReceiptsDispatched(
+    subscriptionId: string,
+    webhookIds: readonly string[],
+    now = new Date().toISOString(),
+  ): void {
+    if (webhookIds.length === 0) return;
+    this.#transaction(() => {
+      for (const webhookId of webhookIds) {
+        this.#database.run(
+          `UPDATE connector_event_receipts
+           SET dispatch_state = 'dispatched', dispatch_error = NULL, dispatched_at = ?
+           WHERE subscription_id = ? AND webhook_id = ?`,
+          [now, subscriptionId, webhookId],
+        );
+      }
+    });
+  }
+
   /**
    * Settles a receipt as failed. `dispatchedAt` records when the attempt finished, so a failure is
    * distinguishable from a receipt that is still `pending` after a crash.
@@ -858,6 +877,26 @@ export class ConnectorEventStore {
        WHERE subscription_id = ? AND webhook_id = ?`,
       [error, now, subscriptionId, webhookId],
     );
+  }
+
+  /** Atomically settles a batch of receipts as failed in one SQLite transaction. */
+  markReceiptsFailed(
+    subscriptionId: string,
+    webhookIds: readonly string[],
+    error: string,
+    now = new Date().toISOString(),
+  ): void {
+    if (webhookIds.length === 0) return;
+    this.#transaction(() => {
+      for (const webhookId of webhookIds) {
+        this.#database.run(
+          `UPDATE connector_event_receipts
+           SET dispatch_state = 'failed', dispatch_error = ?, dispatched_at = ?
+           WHERE subscription_id = ? AND webhook_id = ?`,
+          [error, now, subscriptionId, webhookId],
+        );
+      }
+    });
   }
 
   /** Receipts still owed a dispatch, oldest first so crash recovery drains in arrival order. */
