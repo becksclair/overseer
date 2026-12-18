@@ -14,6 +14,7 @@
 		7D1A0000ABC0000000000710 /* CameraPoseMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000720 /* CameraPoseMath.swift */; };
 		7D1A0000ABC0000000000810 /* CameraFrameFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */; };
 		7D1A0000ABC0000000000910 /* LiveCameraOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */; };
+		7D1A0000ABC0000000000F10 /* LiveCameraOverlaySnap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000F20 /* LiveCameraOverlaySnap.swift */; };
 		7D1A0000ABC0000000000B10 /* CameraTraceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */; };
 		7D1A0000ABC0000000000C10 /* LiveCameraSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */; };
 		7D1A0000ABC0000000000D10 /* LiveCameraPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */; };
@@ -39,6 +40,7 @@
 		7D1A0000ABC0000000000720 /* CameraPoseMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraPoseMath.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraFrameFilter.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraOverlay.swift; sourceTree = "<group>"; };
+		7D1A0000ABC0000000000F20 /* LiveCameraOverlaySnap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraOverlaySnap.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraTraceRecorder.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraSession.swift; sourceTree = "<group>"; };
 		7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCameraPlugin.swift; sourceTree = "<group>"; };
@@ -101,6 +103,7 @@
 				7D1A0000ABC0000000000720 /* CameraPoseMath.swift */,
 				7D1A0000ABC0000000000820 /* CameraFrameFilter.swift */,
 				7D1A0000ABC0000000000920 /* LiveCameraOverlay.swift */,
+				7D1A0000ABC0000000000F20 /* LiveCameraOverlaySnap.swift */,
 				7D1A0000ABC0000000000B20 /* CameraTraceRecorder.swift */,
 				7D1A0000ABC0000000000C20 /* LiveCameraSession.swift */,
 				7D1A0000ABC0000000000D20 /* LiveCameraPlugin.swift */,
@@ -207,6 +210,7 @@
 				7D1A0000ABC0000000000710 /* CameraPoseMath.swift in Sources */,
 				7D1A0000ABC0000000000810 /* CameraFrameFilter.swift in Sources */,
 				7D1A0000ABC0000000000910 /* LiveCameraOverlay.swift in Sources */,
+				7D1A0000ABC0000000000F10 /* LiveCameraOverlaySnap.swift in Sources */,
 				7D1A0000ABC0000000000B10 /* CameraTraceRecorder.swift in Sources */,
 				7D1A0000ABC0000000000C10 /* LiveCameraSession.swift in Sources */,
 				7D1A0000ABC0000000000D10 /* LiveCameraPlugin.swift in Sources */,

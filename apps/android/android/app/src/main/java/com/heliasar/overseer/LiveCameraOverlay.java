@@ -1,21 +1,33 @@
 package com.heliasar.overseer;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.camera.view.PreviewView;
 import androidx.coordinatorlayout.widget.CoordinatorLayout;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 /**
- * Visible on-screen live camera preview card with active indicator, lens toggle, and stop control.
+ * Visible on-screen live camera preview card with active indicator, lens toggle, stop control,
+ * soft shadow, and drag-to-reposition with magnetic corner snapping.
  * If this view is detached or cannot be attached, the camera stops immediately.
  */
 final class LiveCameraOverlay {
@@ -25,14 +37,15 @@ final class LiveCameraOverlay {
         void onDetached();
     }
 
-    private final FrameLayout container;
+    private final DraggableOverlayCard container;
     private final PreviewView previewView;
     private final TextView badge;
     private ViewGroup parent;
+    private View.OnLayoutChangeListener parentLayoutListener;
     private boolean detachedNotified;
 
     private LiveCameraOverlay(
-        FrameLayout container,
+        DraggableOverlayCard container,
         PreviewView previewView,
         TextView badge,
         ViewGroup parent
@@ -50,13 +63,10 @@ final class LiveCameraOverlay {
         float density = activity.getResources().getDisplayMetrics().density;
         int widthPx = Math.round(132 * density);
         int heightPx = Math.round(176 * density);
-        int marginPx = Math.round(14 * density);
-        int topMarginPx = Math.round(88 * density);
         float radiusPx = 18 * density;
 
-        FrameLayout card = new FrameLayout(activity);
+        DraggableOverlayCard card = new DraggableOverlayCard(activity, root, widthPx, heightPx, density);
         card.setContentDescription("Live camera preview");
-        card.setElevation(12 * density);
         card.setClipToOutline(true);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor("#181326"));
@@ -120,24 +130,36 @@ final class LiveCameraOverlay {
             Gravity.BOTTOM
         );
         card.addView(actions, actionsLp);
+        card.setControlsContainer(actions);
 
         ViewGroup.LayoutParams lp;
         if (root instanceof CoordinatorLayout) {
             CoordinatorLayout.LayoutParams clp = new CoordinatorLayout.LayoutParams(widthPx, heightPx);
-            clp.gravity = Gravity.TOP | Gravity.END;
-            clp.setMargins(marginPx, topMarginPx, marginPx, marginPx);
+            clp.gravity = Gravity.TOP | Gravity.LEFT;
             lp = clp;
         } else {
-            FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(widthPx, heightPx, Gravity.TOP | Gravity.END);
-            flp.setMargins(marginPx, topMarginPx, marginPx, marginPx);
-            lp = flp;
+            lp = new FrameLayout.LayoutParams(widthPx, heightPx, Gravity.TOP | Gravity.LEFT);
         }
 
         LiveCameraOverlay overlay = new LiveCameraOverlay(card, preview, badge, root);
         overlay.setFacing(initialFacing, false);
+        View.OnLayoutChangeListener layoutListener = (v, l, t, r, b, ol, ot, or, ob) -> {
+            if (!card.hasPlaced || l != ol || t != ot || r != or || b != ob) {
+                card.positionAtSnappedCorner(false);
+            }
+        };
+        overlay.parentLayoutListener = layoutListener;
+        root.addOnLayoutChangeListener(layoutListener);
+
         card.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View v) {}
+            @Override public void onViewAttachedToWindow(View v) {
+                card.positionAtSnappedCorner(false);
+            }
             @Override public void onViewDetachedFromWindow(View v) {
+                if (overlay.parent != null && overlay.parentLayoutListener != null) {
+                    overlay.parent.removeOnLayoutChangeListener(overlay.parentLayoutListener);
+                    overlay.parentLayoutListener = null;
+                }
                 if (!overlay.detachedNotified) {
                     overlay.detachedNotified = true;
                     callbacks.onDetached();
@@ -145,6 +167,7 @@ final class LiveCameraOverlay {
             }
         });
         root.addView(card, lp);
+        card.positionAtSnappedCorner(false);
         return overlay;
     }
 
@@ -175,9 +198,276 @@ final class LiveCameraOverlay {
 
     void detach() {
         detachedNotified = true;
+        container.cancelDrag();
         if (parent != null) {
+            if (parentLayoutListener != null) {
+                parent.removeOnLayoutChangeListener(parentLayoutListener);
+                parentLayoutListener = null;
+            }
             parent.removeView(container);
             parent = null;
+        }
+    }
+
+    private static final class DraggableOverlayCard extends FrameLayout {
+        private static final float LIFTED_SCALE = 1.03f;
+        private static final long SNAP_DURATION_MS = 360L;
+
+        private final ViewGroup host;
+        private final int cardWidthPx;
+        private final int cardHeightPx;
+        private final float horizontalMarginPx;
+        private final float topMarginPx;
+        private final float bottomMarginPx;
+        private final float rubberBandLimitPx;
+        private final float restingElevationPx;
+        private final float liftedElevationPx;
+        private final int touchSlop;
+
+        private View controlsContainer;
+        private LiveCameraOverlaySnap.Corner snappedCorner = LiveCameraOverlaySnap.Corner.TOP_RIGHT;
+        private VelocityTracker velocityTracker;
+        private boolean hasPlaced;
+        private boolean dragging;
+        private boolean ignoreGesture;
+        private float downRawX;
+        private float downRawY;
+        private float startX;
+        private float startY;
+
+        DraggableOverlayCard(
+            Context context,
+            ViewGroup host,
+            int cardWidthPx,
+            int cardHeightPx,
+            float density
+        ) {
+            super(context);
+            this.host = host;
+            this.cardWidthPx = cardWidthPx;
+            this.cardHeightPx = cardHeightPx;
+            this.horizontalMarginPx = 14f * density;
+            this.topMarginPx = 64f * density;
+            this.bottomMarginPx = 92f * density;
+            this.rubberBandLimitPx = 24f * density;
+            this.restingElevationPx = 14f * density;
+            this.liftedElevationPx = 22f * density;
+            this.touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+
+            setElevation(restingElevationPx);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                int shadowTint = Color.rgb(0x0B, 0x07, 0x16);
+                setOutlineAmbientShadowColor(shadowTint);
+                setOutlineSpotShadowColor(shadowTint);
+            }
+        }
+
+        void setControlsContainer(View controlsContainer) {
+            this.controlsContainer = controlsContainer;
+        }
+
+        void cancelDrag() {
+            animate().cancel();
+            dragging = false;
+            recycleVelocityTracker();
+        }
+
+        void positionAtSnappedCorner(boolean animated) {
+            if (dragging || host.getWidth() <= 0 || host.getHeight() <= 0) return;
+            hasPlaced = true;
+            LiveCameraOverlaySnap.Bounds bounds = currentSnapBounds();
+            LiveCameraOverlaySnap.Point target = LiveCameraOverlaySnap.originFor(snappedCorner, bounds);
+            if (animated) {
+                animate()
+                    .x(target.x)
+                    .y(target.y)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(SNAP_DURATION_MS)
+                    .setInterpolator(new OvershootInterpolator(0.85f))
+                    .start();
+                setElevation(restingElevationPx);
+            } else {
+                animate().cancel();
+                setX(target.x);
+                setY(target.y);
+                setScaleX(1f);
+                setScaleY(1f);
+                setElevation(restingElevationPx);
+            }
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    ignoreGesture = isTouchInsideControls(ev.getX(), ev.getY());
+                    if (ignoreGesture) return false;
+                    downRawX = ev.getRawX();
+                    downRawY = ev.getRawY();
+                    startX = getX();
+                    startY = getY();
+                    dragging = false;
+                    resetVelocityTracker(ev);
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (ignoreGesture) return false;
+                    trackMotion(ev);
+                    float dx = ev.getRawX() - downRawX;
+                    float dy = ev.getRawY() - downRawY;
+                    if (Math.hypot(dx, dy) > touchSlop) {
+                        beginDrag(ev.getRawX(), ev.getRawY());
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    ignoreGesture = false;
+                    recycleVelocityTracker();
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (ignoreGesture) return false;
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downRawX = ev.getRawX();
+                    downRawY = ev.getRawY();
+                    startX = getX();
+                    startY = getY();
+                    if (velocityTracker == null) resetVelocityTracker(ev);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    trackMotion(ev);
+                    float dx = ev.getRawX() - downRawX;
+                    float dy = ev.getRawY() - downRawY;
+                    if (!dragging && Math.hypot(dx, dy) > touchSlop) {
+                        beginDrag(ev.getRawX(), ev.getRawY());
+                    }
+                    if (dragging) {
+                        float dragDx = ev.getRawX() - downRawX;
+                        float dragDy = ev.getRawY() - downRawY;
+                        LiveCameraOverlaySnap.Bounds bounds = currentSnapBounds();
+                        LiveCameraOverlaySnap.Point clamped = LiveCameraOverlaySnap.clampedDragOrigin(
+                            startX + dragDx,
+                            startY + dragDy,
+                            host.getWidth(),
+                            host.getHeight(),
+                            cardWidthPx,
+                            cardHeightPx,
+                            bounds,
+                            rubberBandLimitPx
+                        );
+                        setX(clamped.x);
+                        setY(clamped.y);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging) {
+                        finishDrag(ev.getActionMasked() == MotionEvent.ACTION_UP);
+                    } else {
+                        recycleVelocityTracker();
+                    }
+                    return true;
+                default:
+                    return super.onTouchEvent(ev);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            cancelDrag();
+            super.onDetachedFromWindow();
+        }
+
+        private void beginDrag(float rawX, float rawY) {
+            dragging = true;
+            animate().cancel();
+            downRawX = rawX;
+            downRawY = rawY;
+            startX = getX();
+            startY = getY();
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            setElevation(liftedElevationPx);
+            animate()
+                .scaleX(LIFTED_SCALE)
+                .scaleY(LIFTED_SCALE)
+                .setDuration(140L)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        }
+
+        private void finishDrag(boolean useVelocity) {
+            dragging = false;
+            float vx = 0f;
+            float vy = 0f;
+            if (useVelocity && velocityTracker != null) {
+                velocityTracker.computeCurrentVelocity(1000);
+                vx = velocityTracker.getXVelocity();
+                vy = velocityTracker.getYVelocity();
+            }
+            recycleVelocityTracker();
+            LiveCameraOverlaySnap.Bounds bounds = currentSnapBounds();
+            snappedCorner = LiveCameraOverlaySnap.targetCorner(getX(), getY(), vx, vy, bounds);
+            positionAtSnappedCorner(true);
+        }
+
+        private boolean isTouchInsideControls(float x, float y) {
+            if (controlsContainer == null) return false;
+            return x >= controlsContainer.getLeft()
+                && x <= controlsContainer.getRight()
+                && y >= controlsContainer.getTop()
+                && y <= controlsContainer.getBottom();
+        }
+
+        private LiveCameraOverlaySnap.Bounds currentSnapBounds() {
+            WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(host);
+            Insets bars = insets != null
+                ? insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout())
+                : Insets.NONE;
+            float fallbackTop = bars.top > 0 ? topMarginPx : topMarginPx + 24f * getResources().getDisplayMetrics().density;
+            return LiveCameraOverlaySnap.snapBounds(
+                host.getWidth(),
+                host.getHeight(),
+                cardWidthPx,
+                cardHeightPx,
+                bars.left,
+                bars.top,
+                bars.right,
+                bars.bottom,
+                horizontalMarginPx,
+                fallbackTop,
+                bottomMarginPx
+            );
+        }
+
+        private void resetVelocityTracker(MotionEvent ev) {
+            recycleVelocityTracker();
+            velocityTracker = VelocityTracker.obtain();
+            trackMotion(ev);
+        }
+
+        private void trackMotion(MotionEvent ev) {
+            if (velocityTracker == null) return;
+            MotionEvent screenEvent = MotionEvent.obtain(ev);
+            screenEvent.setLocation(ev.getRawX(), ev.getRawY());
+            velocityTracker.addMovement(screenEvent);
+            screenEvent.recycle();
+        }
+
+        private void recycleVelocityTracker() {
+            if (velocityTracker != null) {
+                velocityTracker.recycle();
+                velocityTracker = null;
+            }
         }
     }
 }

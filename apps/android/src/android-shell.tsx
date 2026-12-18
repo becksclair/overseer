@@ -58,10 +58,17 @@ function setPanel(panel?: Panel) {
   document.dispatchEvent(new CustomEvent("overseer-panel-change", { detail: panel }));
 }
 
-function usePanelActive(panel: Panel) {
-  const [active, setActive] = useState(document.documentElement.dataset.panel === panel);
+function readActivePanel(): Panel | undefined {
+  const value = document.documentElement.dataset.panel;
+  return value === "sessions" || value === "settings" || value === "plugins" || value === "usage"
+    ? value
+    : undefined;
+}
+
+function useCurrentPanel(): Panel | undefined {
+  const [current, setCurrent] = useState<Panel | undefined>(readActivePanel);
   useEffect(() => {
-    const sync = () => setActive(document.documentElement.dataset.panel === panel);
+    const sync = () => setCurrent(readActivePanel());
     sync();
     document.addEventListener("overseer-panel-change", sync);
     const observer = new MutationObserver(sync);
@@ -73,8 +80,41 @@ function usePanelActive(panel: Panel) {
       document.removeEventListener("overseer-panel-change", sync);
       observer.disconnect();
     };
-  }, [panel]);
-  return active;
+  }, []);
+  return current;
+}
+
+function usePanelActive(panel: Panel) {
+  return useCurrentPanel() === panel;
+}
+
+function PanelBackdrop() {
+  const active = useCurrentPanel() !== undefined;
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        document.querySelector(
+          'dialog[open], :popover-open, [role="listbox"], [role="menu"], [role="alertdialog"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setPanel();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [active]);
+  if (!active) return null;
+  const host = document.querySelector("#app") ?? document.body;
+  return createPortal(
+    <div className="panel-backdrop" aria-hidden="true" onClick={() => setPanel()} />,
+    host,
+  );
 }
 
 const androidPluginsApi: PluginsPanelApi = {
@@ -150,6 +190,7 @@ function AndroidUsagePanel() {
 function AndroidShell() {
   return (
     <>
+      <PanelBackdrop />
       <AndroidPluginsPanel />
       <AndroidUsagePanel />
       <DropdownMenu>
