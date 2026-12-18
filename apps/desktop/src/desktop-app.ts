@@ -74,6 +74,7 @@ import {
   mountReminderCreateCard,
   mountReminderMoveCard,
   mountPausedReminders,
+  mountPhoneCallPanel,
   mountPlanChecklistPanel,
   mountProblemReporter,
   mountReminderStrip,
@@ -89,6 +90,10 @@ import {
   CONNECTION_CHANGED,
   expireComposerFiles,
 } from "./attachment-policy.ts";
+import {
+  createDesktopPhoneCallLiveApi,
+  startPhoneCallLivePolling,
+} from "./desktop-phone-call-live.ts";
 import { createDesktopCommand, type ControlIdentity } from "./desktop-state.ts";
 import { desktopLookup, desktopWindowLookup, lookupCommand } from "./personal-lookup.ts";
 import {
@@ -430,6 +435,14 @@ const btwClient = createBtwControlClient({
 const btwDrawer = mountBtwDrawer(element("#btw-drawer-root"), {
   ask: (question) => btwClient.ask(question),
   cancel: () => btwClient.cancel(),
+});
+const phoneCallPanel = mountPhoneCallPanel(
+  element("#phone-call-panel-root"),
+  createDesktopPhoneCallLiveApi(window.overseer.phoneLineLive),
+);
+startPhoneCallLivePolling({
+  refresh: () => phoneCallPanel.refresh(),
+  isEnabled: () => !document.hidden,
 });
 let attachmentRoots: Root[] = [];
 // renderAttachments rebuilds every chip; only chips not shown before animate in.

@@ -154,6 +154,11 @@ interface Window {
       phoneLine(): Promise<SettingsResponse>;
       updatePhoneLine(body: unknown): Promise<SettingsResponse>;
     };
+    phoneLineLive: {
+      getActiveCall(): Promise<SettingsResponse>;
+      whisper(body: { instruction: string; sessionId?: string }): Promise<SettingsResponse>;
+      hangup(body?: { reason?: string; sessionId?: string }): Promise<SettingsResponse>;
+    };
     devices: {
       issueEnrollment(): Promise<SettingsResponse>;
       list(): Promise<SettingsResponse>;

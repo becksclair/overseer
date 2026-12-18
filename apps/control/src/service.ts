@@ -76,6 +76,12 @@ import {
   isBtwWsMessage,
   type BtwEndpoint,
 } from "./btw-routes.ts";
+import {
+  handlePhoneLineLiveHttpRequest,
+  handlePhoneLineLiveWsMessage,
+  isPhoneLineLiveWsMessage,
+  type PhoneLineLiveEndpoint,
+} from "./phone-line-live-routes.ts";
 import { ProblemReports, ReportRequestError, type LaunchReport } from "./problem-reports.ts";
 import { AttachmentStore } from "./attachments.ts";
 import { AndroidScreenCapture } from "./android-screen.ts";
@@ -254,6 +260,7 @@ type SocketData = {
   sessionId?: string;
   epoch?: number;
   owner?: SessionOwner;
+  sessionChannel?: SessionChannel;
 };
 export type CommandHandler = (command: CommandEnvelope) => readonly EventDraft[];
 export type AuthPrincipal =
@@ -287,6 +294,8 @@ export type OpenAiCallRequest = {
   callerNumber?: string | null;
   /** Optional telephony direction (`inbound` or `outbound`) for SkyPhone calls. */
   callDirection?: PhoneCallDirection;
+  /** Per-call audio recording opt-out; always forced `false` for `phone_call` sessions. */
+  recordCalls?: boolean;
   /** The authenticated control owner and generation at signaling. */
   toolContext?: Omit<DaemonToolScope, "taskId" | "dispatchId">;
   sdp: string;
@@ -460,6 +469,8 @@ export type ControlServiceOptions = {
   }) => { active: boolean } | Promise<{ active: boolean }>;
   /** Ephemeral `/btw` side questions: never persisted to the main session transcript. */
   btw?: BtwEndpoint;
+  /** Live SkyPhone call monitor, silent whisper-steer, and one-tap hangup endpoint. */
+  phoneLineLive?: PhoneLineLiveEndpoint;
   createGeminiEphemeralToken?: (request: GeminiEphemeralTokenRequest) => Promise<unknown>;
   /** Accept Gemini sessions, tokens and control; off unless the daemon sets the Gemini flag. */
   geminiEnabled?: boolean;
@@ -3263,6 +3274,26 @@ export function createControlService(options: ControlServiceOptions = {}) {
           return requestFailure(error, "invalid_request");
         }
       }
+      if (
+        url.pathname === "/v1/phone-line/active-call" ||
+        url.pathname === "/v1/phone-line/active-call/whisper" ||
+        url.pathname === "/v1/phone-line/active-call/hangup"
+      ) {
+        if (authenticated.kind !== "admin") {
+          return errorResponse(
+            "forbidden",
+            "Live phone-call HTTP controls require admin access",
+            403,
+          );
+        }
+        const phoneLineLiveResponse = await handlePhoneLineLiveHttpRequest({
+          url,
+          request,
+          endpoint: options.phoneLineLive,
+          readBody: readBoundedRequestBody,
+        });
+        if (phoneLineLiveResponse) return phoneLineLiveResponse;
+      }
       const btwMatch = url.pathname.match(/^\/v1\/sessions\/([^/]+)\/btw$/);
       if (btwMatch && request.method === "POST") {
         if (!options.btw)
@@ -3346,6 +3377,12 @@ export function createControlService(options: ControlServiceOptions = {}) {
           const sessionChannel = parseSessionChannel(body.sessionChannel);
           const callerNumber = parseOptionalCallerNumber(body.callerNumber);
           const callDirection = parsePhoneCallDirection(body.callDirection);
+          const recordCalls =
+            sessionChannel === "phone_call"
+              ? false
+              : body.recordCalls === false
+                ? false
+                : undefined;
           return json(
             await options.createOpenAiCall({
               sessionId: body.sessionId,
@@ -3355,6 +3392,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               ...(sessionChannel ? { sessionChannel } : {}),
               ...(callerNumber !== undefined ? { callerNumber } : {}),
               ...(callDirection ? { callDirection } : {}),
+              ...(recordCalls !== undefined ? { recordCalls } : {}),
               ...(body.dcid !== undefined ? { dcid: body.dcid } : {}),
               ...(owner ? { owner } : {}),
               ...(toolContext?.connectionEpoch === body.connectionEpoch ? { toolContext } : {}),
@@ -3686,6 +3724,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
                     }),
                   ),
                 );
+            data.sessionChannel = init.sessionChannel;
             options.onSession?.({
               ...(data.callDevice && { callDevice: data.callDevice }),
               ...(voiceCallId !== undefined ? { voiceCallId } : {}),
@@ -3862,6 +3901,39 @@ export function createControlService(options: ControlServiceOptions = {}) {
                 reason: error instanceof Error ? error.message : "Analysis mode request failed",
               });
             }
+            return;
+          }
+          if (isPhoneLineLiveWsMessage(value)) {
+            await handlePhoneLineLiveWsMessage({
+              endpoint: options.phoneLineLive,
+              value,
+              authorize: () => {
+                if (!data.sessionId || !data.epoch) {
+                  throw new Error("Control session is incomplete");
+                }
+                if (data.sessionChannel === "phone_call") {
+                  throw new Error(
+                    "Live phone-call controls are unavailable from a phone-call session",
+                  );
+                }
+                if (data.principal.kind === "device") {
+                  ledger.assertSessionAuthorized(data.sessionId, data.principal.deviceId);
+                }
+                const current = ledger.currentSessionConnection(data.sessionId);
+                if (!current || current.connectionEpoch !== data.epoch) {
+                  throw new Error("Control session is stale");
+                }
+              },
+              send: (event) => {
+                if (closed || !clients.has(socket)) return false;
+                try {
+                  socket.send(JSON.stringify(event));
+                  return true;
+                } catch {
+                  return false;
+                }
+              },
+            });
             return;
           }
           if (isBtwWsMessage(value)) {

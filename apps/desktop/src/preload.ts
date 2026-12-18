@@ -115,6 +115,11 @@ contextBridge.exposeInMainWorld("overseer", {
     phoneLine: () => ipcRenderer.invoke("settings-phone-line-get"),
     updatePhoneLine: (body: unknown) => ipcRenderer.invoke("settings-phone-line-put", body),
   },
+  phoneLineLive: {
+    getActiveCall: () => ipcRenderer.invoke("phone-line-active-call-get"),
+    whisper: (body: unknown) => ipcRenderer.invoke("phone-line-active-call-whisper", body),
+    hangup: (body?: unknown) => ipcRenderer.invoke("phone-line-active-call-hangup", body),
+  },
   devices: {
     issueEnrollment: () => ipcRenderer.invoke("devices-enrollment-qr"),
     list: () => ipcRenderer.invoke("devices-list"),

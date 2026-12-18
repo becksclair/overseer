@@ -1123,6 +1123,38 @@ function createWindow() {
           reason: "Phone line settings are only available from the desktop window.",
         },
   );
+  window.webContents.ipc.handle("phone-line-active-call-get", (event) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/phone-line/active-call")
+      : {
+          available: false,
+          reason: "Live phone-call monitor is only available from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("phone-line-active-call-whisper", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/phone-line/active-call/whisper", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      : {
+          available: false,
+          reason: "Live phone-call whisper is only available from the desktop window.",
+        },
+  );
+  window.webContents.ipc.handle("phone-line-active-call-hangup", (event, body) =>
+    fromDesktopPage(event)
+      ? controlHttpRequest("/v1/phone-line/active-call/hangup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body ?? {}),
+        })
+      : {
+          available: false,
+          reason: "Live phone-call hangup is only available from the desktop window.",
+        },
+  );
   // A reload or navigation leaves the old page's camera behind unless it is ended here.
   window.webContents.on("did-start-navigation", (navigation) => {
     if (navigation.isMainFrame && !navigation.isSameDocument) void cameraHost.stop("window-closed");

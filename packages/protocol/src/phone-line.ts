@@ -145,3 +145,169 @@ export const phoneLineSettingsUpdateSchema = z
   .strict();
 
 export type PhoneLineSettingsUpdate = z.infer<typeof phoneLineSettingsUpdateSchema>;
+
+export const PHONE_LINE_WHISPER_MAX_CHARS = 1000 as const;
+export const PHONE_LINE_HANGUP_REASON_MAX_CHARS = 240 as const;
+
+export const phoneLineCallPhaseSchema = z.enum(["idle", "ringing", "dialing", "active", "ending"]);
+export type PhoneLineCallPhase = z.infer<typeof phoneLineCallPhaseSchema>;
+
+export const phoneLineAuthStateSchema = z.enum([
+  "external_public",
+  "owner_locked",
+  "owner_unlocked",
+]);
+export type PhoneLineAuthState = z.infer<typeof phoneLineAuthStateSchema>;
+
+const livePhoneCallDirectionSchema = z.enum(["inbound", "outbound"]);
+
+export const phoneLineTranscriptEntrySchema = z
+  .object({
+    id: z.string().min(1).max(160),
+    role: z.enum(["caller", "assistant", "whisper", "system"]),
+    text: z.string().max(8000),
+    createdAt: z.string().min(1).max(64),
+    sequence: z.number().int().min(0).optional(),
+  })
+  .strict();
+export type PhoneLineTranscriptEntry = z.infer<typeof phoneLineTranscriptEntrySchema>;
+
+export const vocalisHealthSummarySchema = z
+  .object({
+    status: z.enum(["connected", "connecting", "reconnecting", "disconnected", "error"]),
+    usbAudioState: z.enum(["idle", "active"]).optional(),
+    usingCachedIp: z.boolean().optional(),
+    reconnectCount: z.number().int().min(0).optional(),
+    lastError: z.string().max(500).nullable().optional(),
+  })
+  .strict();
+export type VocalisHealthSummary = z.infer<typeof vocalisHealthSummarySchema>;
+
+/**
+ * Live phone-call monitoring snapshot returned by `GET /v1/phone-line/active-call` and the
+ * `phone_line.active_call.snapshot` control-socket response.
+ * Transcript entries are already passphrase-scrubbed by `overseerd`, and `recordCalls` is always `false`.
+ */
+export const activePhoneCallSnapshotSchema = z
+  .object({
+    active: z.boolean(),
+    sessionId: z.string().min(1).max(160).nullable(),
+    phase: phoneLineCallPhaseSchema,
+    callerNumber: z.string().max(64).nullable(),
+    callDirection: livePhoneCallDirectionSchema.nullable(),
+    personaId: z.string().max(64).nullable(),
+    personaDisplayName: z.string().max(128).nullable(),
+    authState: phoneLineAuthStateSchema.nullable(),
+    startedAt: z.string().max(64).nullable(),
+    transcript: z.array(phoneLineTranscriptEntrySchema).max(200),
+    vocalis: vocalisHealthSummarySchema,
+    recordCalls: z.literal(false),
+  })
+  .strict();
+export type ActivePhoneCallSnapshot = z.infer<typeof activePhoneCallSnapshotSchema>;
+
+const hasWhisperForbiddenChars = (value: string) => /[\r\n\0\u2028\u2029\p{Cc}\p{Cf}]/u.test(value);
+
+export const phoneLineWhisperRequestSchema = z
+  .object({
+    instruction: z
+      .string()
+      .trim()
+      .min(1, "Whisper instruction must not be empty")
+      .max(PHONE_LINE_WHISPER_MAX_CHARS)
+      .refine(
+        (value) => !hasWhisperForbiddenChars(value),
+        "Whisper instruction must not contain control characters",
+      )
+      .refine(
+        (value) => !hasReservedDelimiter(value),
+        "Whisper instruction contains a reserved delimiter",
+      ),
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineWhisperRequest = z.infer<typeof phoneLineWhisperRequestSchema>;
+
+export const phoneLineWhisperResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    sessionId: z.string().min(1).max(160).optional(),
+    delivered: z.boolean().optional(),
+    reason: z.string().max(500).optional(),
+  })
+  .strict();
+export type PhoneLineWhisperResponse = z.infer<typeof phoneLineWhisperResponseSchema>;
+
+export const phoneLineHangupRequestSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(1)
+      .max(PHONE_LINE_HANGUP_REASON_MAX_CHARS)
+      .refine(
+        (value) => !hasControlChars(value),
+        "Hangup reason must not contain control characters",
+      )
+      .optional(),
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineHangupRequest = z.infer<typeof phoneLineHangupRequestSchema>;
+
+export const phoneLineHangupResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    sessionId: z.string().min(1).max(160).optional(),
+    ended: z.boolean().optional(),
+    reason: z.string().max(500).optional(),
+  })
+  .strict();
+export type PhoneLineHangupResponse = z.infer<typeof phoneLineHangupResponseSchema>;
+
+export const phoneLineLiveWsGetCommandSchema = z
+  .object({
+    type: z.literal("phone_line.active_call.get"),
+    requestId: z.string().trim().min(1).max(128),
+  })
+  .strict();
+export type PhoneLineLiveWsGetCommand = z.infer<typeof phoneLineLiveWsGetCommandSchema>;
+
+export const phoneLineLiveWsWhisperCommandSchema = z
+  .object({
+    type: z.literal("phone_line.active_call.whisper"),
+    requestId: z.string().trim().min(1).max(128),
+    instruction: phoneLineWhisperRequestSchema.shape.instruction,
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineLiveWsWhisperCommand = z.infer<typeof phoneLineLiveWsWhisperCommandSchema>;
+
+export const phoneLineLiveWsHangupCommandSchema = z
+  .object({
+    type: z.literal("phone_line.active_call.hangup"),
+    requestId: z.string().trim().min(1).max(128),
+    reason: phoneLineHangupRequestSchema.shape.reason,
+    sessionId: z.string().trim().min(1).max(160).optional(),
+  })
+  .strict();
+export type PhoneLineLiveWsHangupCommand = z.infer<typeof phoneLineLiveWsHangupCommandSchema>;
+
+export type PhoneLineLiveWsCommand =
+  | PhoneLineLiveWsGetCommand
+  | PhoneLineLiveWsWhisperCommand
+  | PhoneLineLiveWsHangupCommand;
+
+export const phoneLineLiveWsResponseEventSchema = z
+  .object({
+    type: z.literal("phone_line.active_call.response"),
+    requestId: z.string().trim().min(1).max(128),
+    action: z.enum(["get", "whisper", "hangup"]),
+    ok: z.boolean(),
+    snapshot: activePhoneCallSnapshotSchema.optional(),
+    whisper: phoneLineWhisperResponseSchema.optional(),
+    hangup: phoneLineHangupResponseSchema.optional(),
+    reason: z.string().max(500).optional(),
+  })
+  .strict();
+export type PhoneLineLiveWsResponseEvent = z.infer<typeof phoneLineLiveWsResponseEventSchema>;
