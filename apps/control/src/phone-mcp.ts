@@ -11,6 +11,13 @@ import {
 
 type ActionOwner = "android" | "desktop";
 
+export type MotionActivity = "walking" | "running" | "cycling" | "in_vehicle" | "still";
+export type CallMotion = {
+  activity: MotionActivity;
+  since: string; // ISO-8601 UTC timestamp when this continuous activity began
+  observedAt: string; // ISO-8601 UTC timestamp when confirmed/reported
+};
+
 export type PhoneAction =
   | { kind: "open_link"; url: string }
   | { kind: "find_intents"; app: string; query?: string }
@@ -65,6 +72,7 @@ export type PhoneResult = {
   locality?: string;
   observedAt?: string;
   weatherCenter?: { latitude: number; longitude: number };
+  motion?: CallMotion;
   message?: string;
   latitude?: number;
   longitude?: number;

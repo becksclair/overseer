@@ -92,6 +92,24 @@ public final class WearPhoneService extends WearableListenerService {
         }
     }
 
+    static void motionChanged(JSONObject motion) {
+        if (motion == null) return;
+        Network.IO.execute(() -> {
+            Bootstrap active = control;
+            if (active == null || !active.ready || active.socket == null) return;
+            try {
+                JSONObject frame = new JSONObject().put("type", "call.motion")
+                    .put("sessionId", active.session)
+                    .put("connectionEpoch", active.epoch)
+                    .put("motion", motion);
+                if (!active.socket.send(frame.toString()))
+                    Log.w("OverseerWear", "Could not queue watch call motion");
+            } catch (JSONException ignored) {
+                Log.w("OverseerWear", "Could not encode watch call motion");
+            }
+        });
+    }
+
     static void recover(Context c) {
         if (binding(c) == null) return;
         Context app = c.getApplicationContext();
@@ -192,6 +210,7 @@ public final class WearPhoneService extends WearableListenerService {
 
     private static JSONObject offer(Context c, SecureCredentialPlugin.DeviceConfig device, String node,
                                     String session, String call, String sdp) throws Exception {
+        try { CallMotion.syncRegistration(c); } catch (RuntimeException | LinkageError ignored) {}
         if (!SecureCredentialPlugin.isValidOpenAiSdp(sdp)) throw new WristError("Invalid watch audio offer.");
         Task<List<Node>> nodes = Wearable.getNodeClient(c).getConnectedNodes();
         JSONObject item = request(device, "/v1/sessions/" + SecureCredentialPlugin.encodePathComponent(session), "GET", null);
@@ -421,7 +440,8 @@ public final class WearPhoneService extends WearableListenerService {
             try {
                 ws.send(new JSONObject().put("type", "resume").put("provider", "openai").put("owner", "android")
                     .put("callDevice", new JSONObject().put("kind", "watch").put("name", watchName))
-                    .put("voiceCallId", call).put("sessionId", session).put("afterSequence", cursor).toString());
+                    .put("voiceCallId", call).put("sessionId", session).put("afterSequence", cursor)
+                    .put("callLocality", 1).toString());
             } catch (JSONException e) {
                 gate.countDown();
             }
@@ -431,7 +451,8 @@ public final class WearPhoneService extends WearableListenerService {
             if (ready) {
                 try {
                     JSONObject frame = new JSONObject(text);
-                    if ("event".equals(frame.optString("type")) && !frame.optBoolean("replay")) {
+                    String type = frame.optString("type");
+                    if ("event".equals(type) && !frame.optBoolean("replay")) {
                         JSONObject event = frame.optJSONObject("event");
                         if (event != null
                             && session.equals(event.optString("sessionId"))
@@ -442,6 +463,20 @@ public final class WearPhoneService extends WearableListenerService {
                             if (active instanceof Boolean) {
                                 notifyAnalysisMode(context, node, session, call, (Boolean) active);
                             }
+                        }
+                    } else if ("phone.action".equals(type)
+                            && session.equals(frame.optString("sessionId"))
+                            && epoch == frame.optInt("connectionEpoch")) {
+                        JSONObject action = frame.optJSONObject("action");
+                        if (action != null && "local_context".equals(action.optString("kind"))) {
+                            JSONObject motion = CallMotion.currentSnapshot(context);
+                            JSONObject result = motion != null
+                                ? new JSONObject().put("status", "local_context").put("motion", motion)
+                                : PhoneActions.unavailable("Motion context is unavailable.");
+                            ws.send(new JSONObject().put("type", "phone.result")
+                                .put("requestId", frame.optString("requestId"))
+                                .put("sessionId", session).put("connectionEpoch", epoch)
+                                .put("result", result).toString());
                         }
                     }
                 } catch (JSONException ignored) {

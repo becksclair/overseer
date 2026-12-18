@@ -51,7 +51,7 @@ import type {
 } from "@overseer/protocol";
 import type { ServerWebSocket } from "bun";
 import { SQLiteError } from "bun:sqlite";
-import { PhoneActions } from "./phone-actions.ts";
+import { PhoneActions, parseCallMotion } from "./phone-actions.ts";
 import { AndroidHandoffs, type HandoffPush } from "./android-handoffs.ts";
 import {
   ReminderClock,
@@ -68,7 +68,7 @@ import {
 import { routineRunSummary, type RoutineExecutor, type RoutineTandems } from "./routine-runs.ts";
 import type { RoutineOwner } from "./routine-transcripts.ts";
 import { phoneOperatorThread } from "./phone-access.ts";
-import { createPhoneMcpHandler } from "./phone-mcp.ts";
+import { createPhoneMcpHandler, type CallMotion } from "./phone-mcp.ts";
 import {
   BTW_HTTP_BODY_MAX_BYTES,
   handleBtwHttpRequest,
@@ -240,6 +240,13 @@ export type CallDevice = {
   timeZone?: string;
 };
 
+export type CallLocalContext = {
+  locality?: string;
+  observedAt?: string;
+  weatherCenter?: { latitude: number; longitude: number };
+  motion?: CallMotion;
+};
+
 type SocketData = {
   callDevice?: CallDevice;
   useOpenAiNegotiatedChannel: boolean;
@@ -408,6 +415,8 @@ export type ControlServiceOptions = {
   phoneCallBinding?: (sessionId: string) => OperatorToolBinding | undefined;
   /** Receives structured phone-call control events for logging/telemetry. */
   onPhoneCallToolEvent?: (event: PhoneCallToolEvent) => void;
+  /** Receives validated mid-call motion state reports from the device. */
+  onCallMotion?: (sessionId: string, connectionEpoch: number, motion: CallMotion) => void;
   /** Dual-auth 1Password secret plane (`@1password/sdk@0.6.0`). */
   onePassword?: OnePasswordSecretPlane;
   /** Encrypted-at-rest Phone Line spoken owner passphrase store. */
@@ -1307,7 +1316,10 @@ export function createControlService(options: ControlServiceOptions = {}) {
       locale,
     );
   }
-  async function callLocality(sessionId: string, epoch: number) {
+  async function callLocality(
+    sessionId: string,
+    epoch: number,
+  ): Promise<CallLocalContext | undefined> {
     // A device can supply coarse call context without supporting map or intent actions.
     const target = targetFor(ledger.actionSession(sessionId), false);
     if (!target?.socket?.data.callLocality || target.session.epoch !== epoch) return;
@@ -1315,16 +1327,23 @@ export function createControlService(options: ControlServiceOptions = {}) {
       kind: "local_context",
     });
     if (
-      result.status === "local_context" &&
-      result.locality &&
-      result.observedAt &&
-      targetFor(ledger.actionSession(sessionId), false)?.socket === target.socket
+      result.status !== "local_context" ||
+      targetFor(ledger.actionSession(sessionId), false)?.socket !== target.socket
     )
-      return {
-        locality: result.locality,
-        observedAt: result.observedAt,
-        weatherCenter: result.weatherCenter,
-      };
+      return;
+    const location =
+      result.locality && result.observedAt
+        ? {
+            locality: result.locality,
+            observedAt: result.observedAt,
+            weatherCenter: result.weatherCenter,
+          }
+        : undefined;
+    if (!location && !result.motion) return;
+    return {
+      ...location,
+      ...(result.motion ? { motion: result.motion } : {}),
+    };
   }
   const phoneMcp = createPhoneMcpHandler({
     handoff: async (threadId, action) => {
@@ -3646,7 +3665,7 @@ export function createControlService(options: ControlServiceOptions = {}) {
               value.callLocality === 1 &&
               (!!data.actionProvider ||
                 (data.principal.kind === "device" &&
-                  data.callDevice?.kind === "ipad" &&
+                  (data.callDevice?.kind === "ipad" || data.callDevice?.kind === "watch") &&
                   !!voiceCallId));
             if (
               data.principal.kind === "admin" &&
@@ -3850,6 +3869,20 @@ export function createControlService(options: ControlServiceOptions = {}) {
           if (value?.type === "phone.result") {
             if (data.actionProvider || data.callLocality || data.desktopSnapshotActions)
               phoneActions.receive(socket, value);
+            return;
+          }
+          if (value?.type === "call.motion") {
+            if (
+              data.principal.kind !== "device" ||
+              !data.callLocality ||
+              !data.sessionId ||
+              !data.epoch ||
+              value.sessionId !== data.sessionId ||
+              value.connectionEpoch !== data.epoch
+            )
+              return;
+            const motion = parseCallMotion(value.motion);
+            if (motion) options.onCallMotion?.(data.sessionId, data.epoch, motion);
             return;
           }
           if (

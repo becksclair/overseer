@@ -1142,6 +1142,170 @@ describe("control service", () => {
     }
   });
 
+  test("watch calls receive local context and validated mid-call motion updates", async () => {
+    const ledger = new Ledger(":memory:");
+    const deviceId = crypto.randomUUID();
+    enrollTestDevice(ledger, deviceId, "p".repeat(43), "Watch");
+    const motions: Array<{
+      sessionId: string;
+      epoch: number;
+      motion: unknown;
+    }> = [];
+    const service = createControlService({
+      ledger,
+      authenticate: (request) =>
+        request.headers.get("authorization") === "Bearer watch"
+          ? { kind: "device", deviceId }
+          : { kind: "admin" },
+      onCallMotion: (sessionId, connectionEpoch, motion) =>
+        motions.push({ sessionId, epoch: connectionEpoch, motion }),
+      prepareSession: async () => ({ commit() {}, rollback() {} }),
+    });
+    const base = `127.0.0.1:${service.port}`;
+    try {
+      const observedAt = new Date().toISOString();
+      const since = new Date(Date.now() - 12 * 60_000).toISOString();
+      const motion = { activity: "walking" as const, since, observedAt };
+      const voiceCallId = crypto.randomUUID();
+      const watch = await SocketInbox.open(`ws://${base}/v1/control`, {
+        Authorization: "Bearer watch",
+      });
+      watch.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "watch-call",
+          provider: "openai",
+          owner: "android",
+          voiceCallId,
+          callDevice: { kind: "watch", name: "Watch" },
+          callLocality: 1,
+        }),
+      );
+      const session = await watch.next("session");
+      await watch.next("event");
+      const epoch = session.connectionEpoch as number;
+
+      const locality = service.callLocality("watch-call", epoch);
+      const action = await watch.next("phone.action");
+      expect(action.action).toEqual({ kind: "local_context" });
+      watch.socket.send(
+        JSON.stringify({
+          type: "phone.result",
+          sessionId: "watch-call",
+          connectionEpoch: epoch,
+          requestId: action.requestId,
+          result: { status: "local_context", motion },
+        }),
+      );
+      expect(await locality).toEqual({ motion });
+
+      const fence = async (inbox: SocketInbox) => {
+        inbox.socket.send("not-json");
+        await inbox.next("error");
+      };
+      const sendMotion = (inbox: SocketInbox, message: Record<string, unknown>) =>
+        inbox.socket.send(JSON.stringify({ type: "call.motion", ...message }));
+
+      const cycling = { activity: "cycling", since, observedAt };
+      sendMotion(watch, {
+        sessionId: "watch-call",
+        connectionEpoch: epoch,
+        motion: cycling,
+      });
+      await fence(watch);
+      expect(motions).toEqual([
+        {
+          sessionId: "watch-call",
+          epoch,
+          motion: { activity: "cycling", since, observedAt },
+        },
+      ]);
+
+      // Wrong epoch, wrong session, invalid activity, stale/future observations, and a
+      // device-only signal from an admin connection are ignored.
+      sendMotion(watch, {
+        sessionId: "watch-call",
+        connectionEpoch: epoch + 1,
+        motion: motion,
+      });
+      sendMotion(watch, {
+        sessionId: "other-session",
+        connectionEpoch: epoch,
+        motion: motion,
+      });
+      sendMotion(watch, {
+        sessionId: "watch-call",
+        connectionEpoch: epoch,
+        motion: { ...motion, activity: "flying" },
+      });
+      sendMotion(watch, {
+        sessionId: "watch-call",
+        connectionEpoch: epoch,
+        motion: { ...motion, observedAt: new Date(Date.now() + 10 * 60_000).toISOString() },
+      });
+      sendMotion(watch, {
+        sessionId: "watch-call",
+        connectionEpoch: epoch,
+        motion: { ...motion, observedAt: new Date(Date.now() - 45 * 60_000).toISOString() },
+      });
+      await fence(watch);
+
+      const noLocality = await SocketInbox.open(`ws://${base}/v1/control`, {
+        Authorization: "Bearer watch",
+      });
+      noLocality.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "watch-no-locality",
+          provider: "openai",
+          owner: "android",
+        }),
+      );
+      const noLocalitySession = await noLocality.next("session");
+      const noLocalityEpoch = noLocalitySession.connectionEpoch as number;
+      expect(await service.callLocality("watch-no-locality", noLocalityEpoch)).toBeUndefined();
+      sendMotion(noLocality, {
+        sessionId: "watch-no-locality",
+        connectionEpoch: noLocalityEpoch,
+        motion,
+      });
+      await fence(noLocality);
+
+      const desktop = await SocketInbox.open(`ws://${base}/v1/control`);
+      desktop.socket.send(
+        JSON.stringify({
+          type: "start",
+          sessionId: "desktop-motion",
+          provider: "openai",
+          owner: "desktop",
+          desktopMapActions: 1,
+          callLocality: 1,
+        }),
+      );
+      const desktopSession = await desktop.next("session");
+      sendMotion(desktop, {
+        sessionId: "desktop-motion",
+        connectionEpoch: desktopSession.connectionEpoch,
+        motion,
+      });
+      await fence(desktop);
+
+      expect(motions).toEqual([
+        {
+          sessionId: "watch-call",
+          epoch,
+          motion: { activity: "cycling", since, observedAt },
+        },
+      ]);
+      watch.socket.close();
+      noLocality.socket.close();
+      desktop.socket.close();
+    } finally {
+      await service.close();
+      ledger.close();
+    }
+  });
+
   test.each(["android", "desktop"] as const)(
     "delivers MCP actions only to the current capable %s owner",
     async (owner) => {

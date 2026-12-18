@@ -150,11 +150,13 @@ import {
   createControlService,
   type ControlServiceOptions,
   type CallDevice,
+  type CallLocalContext,
   type DesktopLookup,
   type OpenAiCallRequest,
   type PreparedSession,
   type SessionBootstrap,
 } from "./service.ts";
+import type { CallMotion } from "./phone-mcp.ts";
 import {
   applicableCandidates,
   chooseTandem,
@@ -269,6 +271,7 @@ type CallSurroundings = {
   location?: CallLocality;
   weather?: WeatherBrief;
   measured?: CallWeatherSample;
+  motion?: CallMotion;
 };
 
 const voiceTurnId = (providerSessionId: string, role: "user" | "assistant", startMs: number) =>
@@ -288,15 +291,41 @@ function locationBrief(location: CallLocality, locale?: VoiceLocale) {
   );
 }
 
+function motionBrief(motion: CallMotion, locale?: VoiceLocale) {
+  const durationMinutes = Math.max(
+    0,
+    Math.round((Date.parse(motion.observedAt) - Date.parse(motion.since)) / 60_000),
+  );
+  return controlPrompts(locale).motionBrief(
+    motion.activity,
+    durationMinutes,
+    motion.since,
+    motion.observedAt,
+  );
+}
+
+function localContextLocation(context: CallLocalContext): CallLocality | undefined {
+  if (!context.locality || !context.observedAt) return undefined;
+  return {
+    locality: context.locality,
+    observedAt: context.observedAt,
+    ...(context.weatherCenter ? { weatherCenter: context.weatherCenter } : {}),
+  };
+}
+
 function isFreshWeather(weather: WeatherBrief, now = Date.now()) {
   return now - weather.fetchedAt < WEATHER_TTL_MS && isCurrentObservation(weather.observedAt, now);
 }
 
 function localDeviceContext(device: string, surroundings?: CallSurroundings, locale?: VoiceLocale) {
-  if (!surroundings?.location) return device;
-  const weather = surroundings.weather;
-  const facts = [locationBrief(surroundings.location, locale)];
-  if (weather && isFreshWeather(weather)) facts.push(weather.brief);
+  const facts: string[] = [];
+  if (surroundings?.location) {
+    facts.push(locationBrief(surroundings.location, locale));
+    const weather = surroundings.weather;
+    if (weather && isFreshWeather(weather)) facts.push(weather.brief);
+  }
+  if (surroundings?.motion) facts.push(motionBrief(surroundings.motion, locale));
+  if (facts.length === 0) return device;
   return controlPrompts(locale).localFactsBlock(device, JSON.stringify(facts));
 }
 
@@ -1227,8 +1256,8 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
   function requestLocality(sessionId: string, epoch: number) {
     const request: {
       epoch: number;
-      ready?: CallLocality;
-      result: Promise<CallLocality | undefined>;
+      ready?: CallLocalContext;
+      result: Promise<CallLocalContext | undefined>;
     } = {
       epoch,
       // The session-ready event is committed synchronously after the control handshake.
@@ -4194,6 +4223,29 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         return connection ? phoneCallBindingForConnection(sessionId, connection) : undefined;
       },
       onPhoneCallToolEvent: emitPhoneCallToolEvent,
+      onCallMotion(sessionId, connectionEpoch, motion) {
+        if (sessionTrustTier(sessionId) !== "owner") return;
+        const voice = openAiConnections.get(sessionId);
+        if (
+          voice?.state !== "ready" ||
+          voice.connectionEpoch !== connectionEpoch ||
+          !voice.surroundings
+        )
+          return;
+        if (
+          voice.surroundings.motion &&
+          ((voice.surroundings.motion.activity === motion.activity &&
+            voice.surroundings.motion.since === motion.since) ||
+            Date.parse(motion.observedAt) < Date.parse(voice.surroundings.motion.observedAt))
+        )
+          return;
+        voice.surroundings.motion = motion;
+        options.openAiRealtime?.addBackground?.({
+          voiceSessionId: sessionId,
+          providerSessionId: voice.providerSessionId,
+          brief: motionBrief(motion, sessionLocale(sessionId)),
+        });
+      },
       onDesktopEdge(owner, phase) {
         const c = openAiConnections.get(owner.sessionId);
         if (
@@ -4545,12 +4597,16 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
                   : undefined;
               const surroundings: CallSurroundings = existingConnection?.surroundings
                 ? { ...existingConnection.surroundings }
-                : {
-                    location: lookup?.ready,
-                    ...(isOwnerSession && lookup?.ready && options.backgroundChecksEnabled !== false
-                      ? { weather: recentWeather(lookup.ready) }
-                      : {}),
-                  };
+                : {};
+              if (!existingConnection && isOwnerSession && lookup?.ready) {
+                const location = localContextLocation(lookup.ready);
+                if (location) {
+                  surroundings.location = location;
+                  if (options.backgroundChecksEnabled !== false)
+                    surroundings.weather = recentWeather(location);
+                }
+                if (lookup.ready.motion) surroundings.motion = lookup.ready.motion;
+              }
               // Freeze consent and the transcript boundary before the sideband can record speech.
               // Never start owner Hindsight live capture for an external_phone session.
               const capture = existingConnection
@@ -4564,6 +4620,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
               // These facts are embedded directly in the initial instructions.
               const privateStartup = !!(
                 surroundings.location ||
+                surroundings.motion ||
                 callDevice?.name ||
                 callDevice?.timeZone
               );
@@ -6188,32 +6245,41 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
-    lookup: Promise<CallLocality | undefined>,
+    lookup: Promise<CallLocalContext | undefined>,
   ) {
     const current = () => currentSurroundings(sessionId) === surroundings;
-    const location = await lookup;
-    if (!location || !current()) return;
+    const context = await lookup;
+    if (!context || !current()) return;
     const call = { voiceSessionId: sessionId, providerSessionId: connection.providerSessionId };
     const background = (brief: string) =>
       options.openAiRealtime?.addBackground?.({ ...call, brief });
     const locale = sessionLocale(sessionId);
-    if (!surroundings.location) {
+    const location = localContextLocation(context);
+    if (location && !surroundings.location) {
       surroundings.location = location;
       background(locationBrief(location, locale));
     }
+    if (context.motion && !surroundings.motion) {
+      surroundings.motion = context.motion;
+      background(motionBrief(context.motion, locale));
+    }
+    const weatherLocation = location ?? surroundings.location;
     if (
+      !weatherLocation ||
       surroundings.weather ||
       options.backgroundChecksEnabled === false ||
-      !location.weatherCenter
+      !weatherLocation.weatherCenter
     )
       return;
-    const cached = recentWeather(location);
+    const cached = recentWeather(weatherLocation);
     if (cached) {
       surroundings.weather = cached;
       background(cached.brief);
       return;
     }
-    const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(location.weatherCenter);
+    const measured = await (options.fetchLocalWeather ?? fetchLocalWeather)(
+      weatherLocation.weatherCenter,
+    );
     if (!measured || !current()) return;
     const fetchedAt = Date.now();
     if (connection.owner === "desktop" && connection.toolContext && measured.readings)
@@ -6222,19 +6288,19 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
         observedAt: measured.observedAt,
         readings: measured.readings,
       };
-    const prefix = `Weather for ${location.locality} (checked ${new Date(fetchedAt).toISOString()}): `;
+    const prefix = `Weather for ${weatherLocation.locality} (checked ${new Date(fetchedAt).toISOString()}): `;
     const weather = { fetchedAt, observedAt: measured.observedAt, brief: prefix + measured.brief };
     surroundings.weather = weather;
     background(weather.brief);
     // Cache the provider's observation. An operator's wording belongs to its own call.
     for (const [key, entry] of weatherByLocality)
       if (!isFreshWeather(entry, fetchedAt)) weatherByLocality.delete(key);
-    weatherByLocality.set(weatherKey(location), weather);
+    weatherByLocality.set(weatherKey(weatherLocation), weather);
     if (options.backgroundInstance) {
       const result = await runQuietLookup(
         call,
         connection.connectionEpoch,
-        weatherPrompt(location.locality, measured.brief, locale),
+        weatherPrompt(weatherLocation.locality, measured.brief, locale),
         "weather",
       );
       // The voice model already has the source observation. Keep the operator summary
@@ -6306,7 +6372,7 @@ export async function createOperatorRuntime(options: OperatorRuntimeOptions) {
     sessionId: string,
     connection: OpenAiConnection,
     surroundings: CallSurroundings,
-    lookup: Promise<CallLocality | undefined>,
+    lookup: Promise<CallLocalContext | undefined>,
   ) {
     if (sessionTrustTier(sessionId) !== "owner") return;
     await Promise.all([
