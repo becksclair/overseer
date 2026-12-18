@@ -1639,4 +1639,355 @@ describe("OpenAiLiveGateway Analysis Mode", () => {
     gateway.closeCall("sess-reg");
     await expect(inflightBeforeClose).rejects.toThrow();
   });
+
+  test("single-peer mobile/iPad swap survives outgoing session.closed before and during swap POST without stray instructions", async () => {
+    const sockets: FakeSocket[] = [];
+    const postPayloads: Array<Record<string, unknown>> = [];
+    const errors: unknown[] = [];
+    let providerClosedCount = 0;
+    let sessionCounter = 0;
+    let holdNextFetch: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      onError: (error) => errors.push(error),
+      onProviderClosed: () => {
+        providerClosedCount += 1;
+      },
+      timing: {
+        userTurnGapMs: 80,
+        assistantTurnGapMs: 80,
+        orphanDelegationMs: 25,
+        idleNudgeQuietMs: 500,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+        swapParkTimeoutMs: 60,
+      },
+      classify: async () => "none",
+      fetch: async (_url, init) => {
+        if (holdNextFetch) {
+          const gate = holdNextFetch;
+          holdNextFetch = undefined;
+          await Promise.race([
+            gate.promise,
+            new Promise<void>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+                once: true,
+              });
+            }),
+          ]);
+        }
+        postPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const id = `live_ipad_${++sessionCounter}`;
+        return new Response(JSON.stringify({ session: { id }, transport: { sdp: "v=0\r\n" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const persona = {
+      effectiveLiveInstructions: "Eres Marta, cálida y simpática.",
+      voice: "coral",
+      assistantName: "Marta",
+      language: "es-ES" as const,
+    };
+
+    // Initial iPad call with supportsAnalysisSwap: true.
+    await gateway.createCall({
+      voiceSessionId: "sess-ipad",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      callDevice: { kind: "ipad", name: "Skadi" },
+      persona,
+    });
+    await Bun.sleep(10);
+    const socket1 = sockets[0]!;
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: "ev-u1",
+      delta: "Hola Marta, qué tal hoy",
+      start_ms: 100,
+      end_ms: 400,
+    });
+    await Bun.sleep(100);
+    socket1.emit({
+      type: "session.output_transcript.delta",
+      event_id: "ev-a1",
+      delta: "¡Muy bien! Cuéntame.",
+      start_ms: 500,
+      end_ms: 900,
+    });
+    await Bun.sleep(100);
+
+    // Case A: Outgoing peer emits teardown error + session.closed WHILE Enter swap POST is in flight.
+    const sentBeforeEnter = socket1.sent.length;
+    gateway.setAnalysisMode("sess-ipad", true, { source: "ui" });
+    // Tier-2 swap must NOT inject Tier-1 instructions into the outgoing peer being closed.
+    expect(
+      socket1.sent
+        .slice(sentBeforeEnter)
+        .some(
+          (m) => m.type === "session.instructions.append" || m.type === "session.commentary.append",
+        ),
+    ).toBe(false);
+
+    const enterGate = Promise.withResolvers<void>();
+    holdNextFetch = enterGate;
+    const inflightEnter = gateway.createCall({
+      voiceSessionId: "sess-ipad",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 1,
+      callDevice: { kind: "ipad", name: "Skadi" },
+      persona,
+    });
+    await Bun.sleep(15);
+
+    // Simulate OpenAI closing the outgoing session as iPad closes its old WebRTC peer.
+    socket1.emit({
+      type: "error",
+      event_id: "ev-err-teardown",
+      error: { message: "The session closed before the estimated context injection completed." },
+    });
+    socket1.emit({
+      type: "session.closed",
+      event_id: "ev-closed-1",
+      session_id: "live_ipad_1",
+    });
+    await Bun.sleep(15);
+    enterGate.resolve();
+
+    const entered = await inflightEnter;
+    expect(entered.providerSessionId).toBe("live_ipad_2");
+    expect(entered.replacedProviderSessionId).toBe("live_ipad_1");
+    expect(gateway.isAnalysisMode("sess-ipad")).toBe(true);
+    expect(errors).toEqual([]);
+    expect(providerClosedCount).toBe(0);
+    // Already provider-ended outgoing socket must not get a redundant session.close.
+    expect(socket1.sent.some((m) => m.type === "session.close")).toBe(false);
+
+    // Case B: Outgoing bare Dolores peer emits session.closed BEFORE Exit swap POST arrives.
+    const socket2 = sockets[1]!;
+    const sentBeforeExit = socket2.sent.length;
+    gateway.setAnalysisMode("sess-ipad", false, { forget: false, source: "ui" });
+    expect(
+      socket2.sent.slice(sentBeforeExit).some((m) => m.type === "session.instructions.append"),
+    ).toBe(false);
+
+    socket2.emit({
+      type: "session.closed",
+      event_id: "ev-closed-2",
+      session_id: "live_ipad_2",
+    });
+    await Bun.sleep(15);
+    // Socket count must not grow from a bogus sideband reconnect on the parked outgoing peer.
+    expect(sockets).toHaveLength(2);
+    expect(providerClosedCount).toBe(0);
+
+    const exited = await gateway.createCall({
+      voiceSessionId: "sess-ipad",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "exit",
+      swapGeneration: 2,
+      callDevice: { kind: "ipad", name: "Skadi" },
+      persona,
+    });
+    expect(exited.providerSessionId).toBe("live_ipad_3");
+    expect(exited.replacedProviderSessionId).toBe("live_ipad_2");
+    expect(gateway.isAnalysisMode("sess-ipad")).toBe(false);
+    const exitPayload = postPayloads[2] as {
+      session: { instructions: string; input: Array<Record<string, unknown>> };
+    };
+    expect(exitPayload.session.instructions).toContain("Eres Marta");
+    expect(JSON.stringify(exitPayload.session.input)).toContain("Hola Marta, qué tal hoy");
+    expect(JSON.stringify(exitPayload.session.input)).toContain("¡Muy bien! Cuéntame.");
+
+    // Case C: Pre-POST session.closed on Enter also keeps the call parked and succeeds,
+    // and an abandoned parked swap expires cleanly after swapParkTimeoutMs.
+    const socket3 = sockets[2]!;
+    gateway.setAnalysisMode("sess-ipad", true, { source: "ui" });
+    socket3.emit({
+      type: "session.closed",
+      event_id: "ev-closed-3",
+      session_id: "live_ipad_3",
+    });
+    await Bun.sleep(10);
+    const enteredAfterClose = await gateway.createCall({
+      voiceSessionId: "sess-ipad",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 3,
+      callDevice: { kind: "ipad", name: "Skadi" },
+      persona,
+    });
+    expect(enteredAfterClose.providerSessionId).toBe("live_ipad_4");
+    expect(gateway.isAnalysisMode("sess-ipad")).toBe(true);
+
+    // Now abandon a parked swap without sending POST -> expires after swapParkTimeoutMs (60ms).
+    const socket4 = sockets[3]!;
+    gateway.setAnalysisMode("sess-ipad", false, { source: "ui" });
+    socket4.emit({
+      type: "session.closed",
+      event_id: "ev-closed-4",
+      session_id: "live_ipad_4",
+    });
+    expect(
+      gateway.isCallActive({ voiceSessionId: "sess-ipad", providerSessionId: "live_ipad_4" }),
+    ).toBe(true);
+    await Bun.sleep(90);
+    expect(
+      gateway.isCallActive({ voiceSessionId: "sess-ipad", providerSessionId: "live_ipad_4" }),
+    ).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
+  test("Bugbot regressions: failed Desktop swap preserves reconnect, retry refreshes park timer, and voice swap concludes delegations", async () => {
+    const sockets: FakeSocket[] = [];
+    let sessionCounter = 0;
+    let failNextFetchDelayMs: number | undefined;
+
+    const gateway = new OpenAiLiveGateway({
+      apiKey: "test-key",
+      onFunctionCall: () => {},
+      timing: {
+        userTurnGapMs: 80,
+        assistantTurnGapMs: 80,
+        orphanDelegationMs: 25,
+        idleNudgeQuietMs: 500,
+        reconnectMinMs: 10,
+        reconnectMaxMs: 20,
+        swapParkTimeoutMs: 70,
+      },
+      classify: async () => "none",
+      fetch: async () => {
+        if (failNextFetchDelayMs !== undefined) {
+          const delay = failNextFetchDelayMs;
+          failNextFetchDelayMs = undefined;
+          await Bun.sleep(delay);
+          return new Response("upstream error", { status: 502 });
+        }
+        const id = `live_bb_${++sessionCounter}`;
+        return new Response(JSON.stringify({ session: { id }, transport: { sdp: "v=0\r\n" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      socketFactory: async () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        setTimeout(() => socket.onopen?.(), 0);
+        return socket;
+      },
+    });
+
+    const persona = {
+      effectiveLiveInstructions: "Be Kate.",
+      voice: "marin",
+      assistantName: "Kate",
+    };
+
+    // 1) Voice-triggered Tier-2 enter concludes open delegationId on live outgoing peer without sending instructions.
+    await gateway.createCall({
+      voiceSessionId: "sess-bb",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      callDevice: { kind: "desktop", name: "MacBook" },
+      persona,
+    });
+    await Bun.sleep(10);
+    const socket1 = sockets[0]!;
+    const sentBeforeVoiceEnter = socket1.sent.length;
+    socket1.emit({
+      type: "session.input_transcript.delta",
+      event_id: "bb-u1",
+      delta: "Kate, enter analysis mode",
+      start_ms: 100,
+      end_ms: 500,
+    });
+    socket1.emit({
+      type: "session.delegation.created",
+      event_id: "bb-d1",
+      delegation: { id: "del-enter-voice", type: "delegation", target: "client" },
+    });
+    await Bun.sleep(120);
+    const voiceEnterFrames = socket1.sent.slice(sentBeforeVoiceEnter);
+    expect(voiceEnterFrames.some((m) => m.type === "session.instructions.append")).toBe(false);
+    expect(
+      voiceEnterFrames.some(
+        (m) => m.type === "session.commentary.append" && m.delegation_id === "del-enter-voice",
+      ),
+    ).toBe(true);
+
+    // 2) Failed Desktop Enter swap: sideband disconnect on restored outgoing peer must reconnect (not closeCall).
+    failNextFetchDelayMs = 10;
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "sess-bb",
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 1,
+        callDevice: { kind: "desktop", name: "MacBook" },
+        persona,
+      }),
+    ).rejects.toThrow();
+    // Simulate a sideband drop on the still-live restored Desktop peer -> must reconnect after swap window expires.
+    const socketsBeforeDrop = sockets.length;
+    socket1.close();
+    await Bun.sleep(120);
+    expect(
+      gateway.isCallActive({ voiceSessionId: "sess-bb", providerSessionId: "live_bb_1" }),
+    ).toBe(true);
+    expect(sockets.length).toBeGreaterThan(socketsBeforeDrop);
+
+    // 3) Parked outgoing call refreshes swapParkTimeoutMs across a slow failed swap attempt so client retry succeeds.
+    const reconnectedSocket = sockets.at(-1)!;
+    gateway.setAnalysisMode("sess-bb", true, { source: "ui" });
+    reconnectedSocket.emit({
+      type: "session.closed",
+      event_id: "bb-closed-1",
+      session_id: "live_bb_1",
+    });
+    // Wait almost the full 70ms park window, then start a slow failing attempt (50ms).
+    await Bun.sleep(45);
+    failNextFetchDelayMs = 50;
+    await expect(
+      gateway.createCall({
+        voiceSessionId: "sess-bb",
+        sdp: "v=0\r\n",
+        supportsAnalysisSwap: true,
+        analysisSwap: "enter",
+        swapGeneration: 2,
+        callDevice: { kind: "ipad", name: "Skadi" },
+        persona,
+      }),
+    ).rejects.toThrow();
+    // Client retry backoff (40ms) is well past the original 70ms deadline (~135ms elapsed total),
+    // yet succeeds because the failed attempt refreshed swapParkTimeoutMs!
+    await Bun.sleep(40);
+    const retried = await gateway.createCall({
+      voiceSessionId: "sess-bb",
+      sdp: "v=0\r\n",
+      supportsAnalysisSwap: true,
+      analysisSwap: "enter",
+      swapGeneration: 2,
+      callDevice: { kind: "ipad", name: "Skadi" },
+      persona,
+    });
+    expect(retried.providerSessionId).toBe("live_bb_2");
+    expect(gateway.isAnalysisMode("sess-bb")).toBe(true);
+
+    gateway.closeCall("sess-bb");
+  });
 });
