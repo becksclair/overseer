@@ -32,6 +32,7 @@ function makeBridge(options: PhoneLineControlBridgeOptions = {}) {
   const bridge = new PhoneLineControlBridge({
     keepaliveIntervalMs: 0,
     commandTimeoutMs: 500,
+    authorizedDeviceId: DEVICE_ID,
     now: () => now,
     ...options,
   });
@@ -276,6 +277,58 @@ describe("PhoneLineControlBridge call state", () => {
     expect(bridge.isCellularCallInProgress()).toBe(true);
   });
 
+  test("discards stale out-of-order snapshots by sequence", async () => {
+    const { bridge } = makeBridge();
+    const updates: unknown[] = [];
+    bridge.onCallStateChange((next) => {
+      updates.push(next);
+    });
+
+    const newest = callState({ state: "active", sequence: 5 });
+    const stale = callState({ state: "ringing", sequence: 4 });
+
+    const first = await callRoute(bridge, "/v1/phone-line/call-state", { body: newest });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, callState: newest });
+
+    const second = await callRoute(bridge, "/v1/phone-line/call-state", { body: stale });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ ok: true, callState: newest });
+
+    expect(bridge.currentCallState()).toEqual(newest);
+    expect(updates).toEqual([newest]);
+  });
+
+  test("discards stale snapshots by timestamp when sequence is absent", async () => {
+    const { bridge } = makeBridge();
+    const updates: unknown[] = [];
+    bridge.onCallStateChange((next) => {
+      updates.push(next);
+    });
+
+    const newer = callState({
+      state: "active",
+      callId: "call-newer",
+      timestamp: "2026-12-18T10:00:05.000Z",
+    });
+    const older = callState({
+      state: "ringing",
+      callId: "call-older",
+      timestamp: "2026-12-18T10:00:00.000Z",
+    });
+
+    const first = await callRoute(bridge, "/v1/phone-line/call-state", { body: newer });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, callState: newer });
+
+    const second = await callRoute(bridge, "/v1/phone-line/call-state", { body: older });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ ok: true, callState: newer });
+
+    expect(bridge.currentCallState()).toEqual(newer);
+    expect(updates).toEqual([newer]);
+  });
+
   test("isolates a throwing call-state listener and supports unsubscribing", () => {
     const errors: unknown[] = [];
     const { bridge } = makeBridge({ onError: (error) => errors.push(error) });
@@ -393,7 +446,7 @@ describe("PhoneLineControlBridge command stream", () => {
     });
   });
 
-  test("rejects an ack from a different device with 403 without resolving the command", async () => {
+  test("rejects an ack from an unauthorized device with 403 without resolving the command", async () => {
     const { bridge } = makeBridge({ createCommandId: () => "cmd-sec-1" });
     const { sse } = await openStream(bridge);
     await sse.nextEvent();
@@ -420,7 +473,7 @@ describe("PhoneLineControlBridge command stream", () => {
     expect(await forbidden.json()).toEqual({
       error: {
         code: "forbidden",
-        message: "Command acknowledgement does not match the target phone-line device.",
+        message: "This Android device is not authorized for phone-line control.",
       },
     });
     await Promise.resolve();
@@ -432,6 +485,43 @@ describe("PhoneLineControlBridge command stream", () => {
     });
     expect(allowed.status).toBe(200);
     expect(await pending).toEqual(wrongDeviceAck);
+  });
+
+  test("rejects an ack from the pinned device when the pending command targeted admin", async () => {
+    const { bridge } = makeBridge({ createCommandId: () => "cmd-sec-admin" });
+    const adminStream = await callRoute(bridge, "/v1/phone-line/commands/stream", {
+      principal: { kind: "admin" },
+    });
+    expect(adminStream.status).toBe(200);
+    const sse = sseReader(adminStream);
+    expect(await sse.nextEvent()).toEqual({
+      event: "connected",
+      data: { deviceId: "admin", timestamp: TIMESTAMP },
+    });
+
+    const pending = bridge.endCallCommand({ reason: "cleanup", timeoutMs: 1_000 });
+    const command = await readCommandEvent(sse);
+    expect(command.commandId).toBe("cmd-sec-admin");
+
+    const ack = ackBody("cmd-sec-admin");
+    const forbidden = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: ack,
+      principal: { kind: "device", deviceId: DEVICE_ID },
+    });
+    expect(forbidden.status).toBe(403);
+    expect(await forbidden.json()).toEqual({
+      error: {
+        code: "forbidden",
+        message: "Command acknowledgement does not match the target phone-line device.",
+      },
+    });
+
+    const allowed = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      body: ack,
+      principal: { kind: "admin" },
+    });
+    expect(allowed.status).toBe(200);
+    expect(await pending).toEqual(ack);
   });
 
   test("rejects an oversized request body with 413", async () => {
@@ -760,16 +850,58 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
     expect(streamRes.status).toBe(403);
   });
 
-  test("device without ROLE_DIALER cannot hijack active ROLE_DIALER slot or read its caller ID", async () => {
+  test("unpinned daemon strictly fails closed with 403 on every device phone-line route", async () => {
+    const { bridge } = makeBridge({ authorizedDeviceId: undefined });
+    expect(bridge.authorizedDeviceId()).toBeNull();
+    const principal: PhoneLinePrincipal = { kind: "device", deviceId: DEVICE_ID };
+
+    const postState = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal,
+      body: callState({ state: "active", hasDialerRole: true }),
+    });
+    expect(postState.status).toBe(403);
+    expect(await postState.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    const openStreamRes = await callRoute(bridge, "/v1/phone-line/commands/stream", { principal });
+    expect(openStreamRes.status).toBe(403);
+    expect(await openStreamRes.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    const getState = await callRoute(bridge, "/v1/phone-line/call-state", { principal });
+    expect(getState.status).toBe(403);
+    expect(await getState.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    const ack = await callRoute(bridge, "/v1/phone-line/commands/ack", {
+      principal,
+      body: ackBody("cmd-1"),
+    });
+    expect(ack.status).toBe(403);
+    expect(await ack.json()).toMatchObject({ error: { code: "forbidden" } });
+
+    expect(bridge.currentCallState()).toBeNull();
+    const adminSnapshot = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: { kind: "admin" },
+    });
+    expect(adminSnapshot.status).toBe(200);
+    expect(await adminSnapshot.json()).toEqual({
+      connected: false,
+      deviceId: null,
+      callState: null,
+      updatedAt: null,
+    });
+  });
+
+  test("an unpinned second device cannot hijack the active ROLE_DIALER slot or read its caller ID", async () => {
     const { bridge } = makeBridge();
     const redmiPrincipal: PhoneLinePrincipal = { kind: "device", deviceId: DEVICE_ID };
     const personalPrincipal: PhoneLinePrincipal = { kind: "device", deviceId: OTHER_DEVICE_ID };
 
-    await callRoute(bridge, "/v1/phone-line/call-state", {
+    const redmiPost = await callRoute(bridge, "/v1/phone-line/call-state", {
       principal: redmiPrincipal,
       body: callState({ callId: "redmi-1", state: "active", hasDialerRole: true }),
     });
-    await callRoute(bridge, "/v1/phone-line/call-state", {
+    expect(redmiPost.status).toBe(200);
+
+    const personalPost = await callRoute(bridge, "/v1/phone-line/call-state", {
       principal: personalPrincipal,
       body: callState({
         callId: "personal-1",
@@ -778,13 +910,21 @@ describe("PhoneLineControlBridge security & revocation hardening", () => {
         hasDialerRole: false,
       }),
     });
+    expect(personalPost.status).toBe(403);
 
     expect(bridge.currentCallState()?.callId).toBe("redmi-1");
-    // Personal phone reading GET /call-state only sees its own state, never Redmi's callerNumber.
     const personalSnap = await callRoute(bridge, "/v1/phone-line/call-state", {
       principal: personalPrincipal,
     });
-    expect((await personalSnap.json()).callState.callId).toBe("personal-1");
+    expect(personalSnap.status).toBe(403);
+    const adminSnap = await callRoute(bridge, "/v1/phone-line/call-state", {
+      principal: { kind: "admin" },
+    });
+    expect(adminSnap.status).toBe(200);
+    expect((await adminSnap.json()).callState).toMatchObject({
+      callId: "redmi-1",
+      callerNumber: PHONE_NUMBER,
+    });
   });
 
   test("disconnectDevice closes SSE stream, clears state, and rejects pending commands", async () => {

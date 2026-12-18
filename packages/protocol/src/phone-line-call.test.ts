@@ -80,6 +80,22 @@ describe("phoneLineCallStateEventSchema", () => {
     }
   });
 
+  test("accepts optional nonnegative integer sequence and rejects invalid values", () => {
+    for (const sequence of [0, 1, 42]) {
+      const parsed = phoneLineCallStateEventSchema.parse(baseEvent({ sequence }));
+      expect(parsed.sequence, String(sequence)).toBe(sequence);
+    }
+
+    expect(phoneLineCallStateEventSchema.parse(baseEvent()).sequence).toBeUndefined();
+
+    for (const sequence of [-1, 1.5, "1"]) {
+      expect(
+        phoneLineCallStateEventSchema.safeParse(baseEvent({ sequence })).success,
+        String(sequence),
+      ).toBe(false);
+    }
+  });
+
   test("rejects invalid states, directions, timestamps, and extra keys", () => {
     for (const state of ["offhook", "unknown", "connected", ""]) {
       expect(phoneLineCallStateEventSchema.safeParse(baseEvent({ state })).success, state).toBe(

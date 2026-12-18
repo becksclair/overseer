@@ -8,10 +8,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -21,27 +23,23 @@ import androidx.appcompat.app.AppCompatActivity;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
- * Always-accessible native manual in-call screen shown when Overseer holds {@code ROLE_DIALER}.
+ * Always-accessible native manual in-call screen and manual dial confirmation pad shown when
+ * Overseer holds {@code ROLE_DIALER}.
  *
  * Works over the lock screen ({@code setShowWhenLocked(true)} / {@code setTurnScreenOn(true)}) and
  * operates 100% natively through {@link PhoneLineCallController} with zero dependency on the
  * Capacitor WebView or daemon network connectivity — guaranteeing that a crash or offline daemon
- * never strands a live call or blocks manual answer, DTMF, audio route switching, or hangup.
+ * never strands a live call or blocks manual dialing, answer, DTMF, audio route switching, or hangup.
  */
 public final class PhoneLineInCallActivity extends AppCompatActivity {
+    static final String EXTRA_DIAL_NUMBER = "com.heliasar.overseer.extra.DIAL_NUMBER";
+
     private static final long TICK_MS = 250L;
     private static final long AUTO_CLOSE_DELAY_MS = 1_500L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService actionExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "overseer-incall-ui-action");
-        t.setDaemon(true);
-        return t;
-    });
 
     private PhoneLineCallController controller;
     private PhoneLineCallState.Snapshot latestCall;
@@ -51,6 +49,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     private PhoneLineAudioRouteSelector.EndpointInfo latestActiveEndpoint;
 
     private String lastRenderedCallId;
+    private String pendingDialNumber;
     private boolean showDialpad;
     private final StringBuilder dtmfHistory = new StringBuilder();
     private boolean autoCloseScheduled;
@@ -60,8 +59,12 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     private TextView callerSecondary;
     private TextView timerText;
     private TextView disconnectText;
+    private LinearLayout dialConfirmContainer;
+    private EditText dialNumberInput;
+    private TextView dialStatusText;
     private LinearLayout autoAnswerBanner;
     private TextView autoAnswerText;
+    private LinearLayout routeCard;
     private TextView routeTitle;
     private LinearLayout routeButtonsContainer;
     private LinearLayout inCallControlsRow;
@@ -95,6 +98,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
 
     private final Runnable autoCloseRunnable = () -> {
         if (isFinishing() || isDestroyed()) return;
+        if (pendingDialNumber != null) return;
         if (latestCall == null
                 || PhoneLineCallState.STATE_IDLE.equals(latestCall.state())
                 || PhoneLineCallState.STATE_ENDED.equals(latestCall.state())) {
@@ -119,6 +123,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
 
         controller = PhoneLineCallController.getInstance(getApplicationContext());
         setContentView(buildLayout());
+        applyDialIntent(getIntent());
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -136,10 +141,13 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         PhoneLineCallState.Snapshot current = controller.currentCallState();
         if (!Objects.equals(current.callId(), lastRenderedCallId)) {
             resetTransientCallUi(current.callId());
         }
+        applyDialIntent(intent);
+        renderState();
     }
 
     @Override
@@ -160,8 +168,23 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacksAndMessages(null);
-        actionExecutor.shutdownNow();
         super.onDestroy();
+    }
+
+    private void applyDialIntent(Intent intent) {
+        if (intent == null || !intent.hasExtra(EXTRA_DIAL_NUMBER)) return;
+        String raw = intent.getStringExtra(EXTRA_DIAL_NUMBER);
+        pendingDialNumber = raw != null ? raw.trim() : "";
+        if (dialNumberInput != null) {
+            dialNumberInput.setText(pendingDialNumber);
+            dialNumberInput.setSelection(pendingDialNumber.length());
+        }
+        if (dialStatusText != null) {
+            dialStatusText.setText("");
+            dialStatusText.setVisibility(View.GONE);
+        }
+        mainHandler.removeCallbacks(autoCloseRunnable);
+        autoCloseScheduled = false;
     }
 
     private boolean isCallLive() {
@@ -224,6 +247,72 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         disconnectText.setVisibility(View.GONE);
         root.addView(disconnectText, matchWidthParams(0, dp(12)));
 
+        // Manual dial confirmation pad (for ACTION_DIAL / tel: intents when holding ROLE_DIALER)
+        dialConfirmContainer = new LinearLayout(this);
+        dialConfirmContainer.setOrientation(LinearLayout.VERTICAL);
+        dialConfirmContainer.setPadding(dp(16), dp(14), dp(16), dp(14));
+        dialConfirmContainer.setBackground(pillBackground(Color.parseColor("#1C2029"), dp(14)));
+        dialConfirmContainer.setVisibility(View.GONE);
+
+        dialNumberInput = new EditText(this);
+        dialNumberInput.setInputType(InputType.TYPE_CLASS_PHONE);
+        dialNumberInput.setHint("+34669910242");
+        dialNumberInput.setHintTextColor(Color.parseColor("#64748B"));
+        dialNumberInput.setTextColor(Color.WHITE);
+        dialNumberInput.setTextSize(20f);
+        dialNumberInput.setTypeface(Typeface.MONOSPACE);
+        dialNumberInput.setGravity(Gravity.CENTER);
+        dialNumberInput.setPadding(dp(12), dp(10), dp(12), dp(10));
+        dialNumberInput.setBackground(pillBackground(Color.parseColor("#0F1218"), dp(10)));
+        dialConfirmContainer.addView(dialNumberInput, matchWidthParams(0, dp(10)));
+
+        dialStatusText = new TextView(this);
+        dialStatusText.setTextColor(Color.parseColor("#F87171"));
+        dialStatusText.setTextSize(13f);
+        dialStatusText.setGravity(Gravity.CENTER);
+        dialStatusText.setVisibility(View.GONE);
+        dialConfirmContainer.addView(dialStatusText, matchWidthParams(0, dp(10)));
+
+        LinearLayout dialActionRow = new LinearLayout(this);
+        dialActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        dialActionRow.setGravity(Gravity.CENTER);
+
+        Button cancelDialBtn = styledButton("Dismiss", Color.parseColor("#334155"));
+        cancelDialBtn.setOnClickListener(v -> {
+            pendingDialNumber = null;
+            finish();
+        });
+        LinearLayout.LayoutParams dialLp1 = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        dialLp1.setMargins(dp(6), 0, dp(6), 0);
+        dialActionRow.addView(cancelDialBtn, dialLp1);
+
+        Button placeDialBtn = styledButton("Call", Color.parseColor("#16A34A"));
+        placeDialBtn.setTextSize(17f);
+        placeDialBtn.setOnClickListener(v -> {
+            String rawTarget = dialNumberInput.getText() != null
+                ? dialNumberInput.getText().toString().trim()
+                : "";
+            controller.executeControlAsync(() -> {
+                PhoneLineCallController.CommandOutcome outcome = controller.placeCall(rawTarget, true);
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (outcome.ok()) {
+                        pendingDialNumber = null;
+                        dialStatusText.setVisibility(View.GONE);
+                    } else {
+                        dialStatusText.setText(outcome.error() != null ? outcome.error() : "Could not place call");
+                        dialStatusText.setVisibility(View.VISIBLE);
+                    }
+                });
+            });
+        });
+        LinearLayout.LayoutParams dialLp2 = new LinearLayout.LayoutParams(0, dp(52), 1f);
+        dialLp2.setMargins(dp(6), 0, dp(6), 0);
+        dialActionRow.addView(placeDialBtn, dialLp2);
+
+        dialConfirmContainer.addView(dialActionRow, matchWidthParams(0, 0));
+        root.addView(dialConfirmContainer, matchWidthParams(0, dp(16)));
+
         // Auto-answer countdown banner
         autoAnswerBanner = new LinearLayout(this);
         autoAnswerBanner.setOrientation(LinearLayout.HORIZONTAL);
@@ -250,7 +339,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         root.addView(autoAnswerBanner, matchWidthParams(0, dp(16)));
 
         // Audio route card
-        LinearLayout routeCard = new LinearLayout(this);
+        routeCard = new LinearLayout(this);
         routeCard.setOrientation(LinearLayout.VERTICAL);
         routeCard.setPadding(dp(14), dp(12), dp(14), dp(12));
         routeCard.setBackground(pillBackground(Color.parseColor("#1C2029"), dp(14)));
@@ -329,7 +418,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         rejectBtn.setTextSize(17f);
         rejectBtn.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
-            controller.endCall(id, "manual_reject", true);
+            controller.executeControlAsync(() -> controller.endCall(id, "manual_reject", true));
         });
         LinearLayout.LayoutParams ringBtnLp1 = new LinearLayout.LayoutParams(0, dp(58), 1f);
         ringBtnLp1.setMargins(dp(8), 0, dp(8), 0);
@@ -339,7 +428,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         answerBtn.setTextSize(17f);
         answerBtn.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
-            controller.answerCall(id, true);
+            controller.executeControlAsync(() -> controller.answerCall(id, true));
         });
         LinearLayout.LayoutParams ringBtnLp2 = new LinearLayout.LayoutParams(0, dp(58), 1f);
         ringBtnLp2.setMargins(dp(8), 0, dp(8), 0);
@@ -355,7 +444,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         hangLp.setMargins(dp(24), dp(12), dp(24), dp(12));
         hangupButton.setOnClickListener(v -> {
             String id = latestCall != null ? latestCall.callId() : null;
-            controller.endCall(id, "manual_hangup", true);
+            controller.executeControlAsync(() -> controller.endCall(id, "manual_hangup", true));
         });
         root.addView(hangupButton, hangLp);
 
@@ -376,13 +465,33 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
         }
 
         if (call == null || PhoneLineCallState.STATE_IDLE.equals(call.state())) {
+            if (pendingDialNumber != null) {
+                stateBadge.setText("DIAL");
+                stateBadge.setBackground(pillBackground(Color.parseColor("#6D28D9"), dp(99)));
+                callerPrimary.setText("Place Outbound Call");
+                callerSecondary.setText("Confirm or edit E.164 number");
+                callerSecondary.setVisibility(View.VISIBLE);
+                timerText.setVisibility(View.GONE);
+                disconnectText.setVisibility(View.GONE);
+                dialConfirmContainer.setVisibility(View.VISIBLE);
+                autoAnswerBanner.setVisibility(View.GONE);
+                routeCard.setVisibility(View.GONE);
+                inCallControlsRow.setVisibility(View.GONE);
+                dialpadContainer.setVisibility(View.GONE);
+                ringingActionsRow.setVisibility(View.GONE);
+                hangupButton.setVisibility(View.GONE);
+                closeButton.setVisibility(View.GONE);
+                return;
+            }
             stateBadge.setText("ENDED");
             stateBadge.setBackground(pillBackground(Color.parseColor("#7F1D1D"), dp(99)));
             callerPrimary.setText("Call Ended");
             callerSecondary.setText("");
             timerText.setVisibility(View.GONE);
             disconnectText.setVisibility(View.GONE);
+            dialConfirmContainer.setVisibility(View.GONE);
             autoAnswerBanner.setVisibility(View.GONE);
+            routeCard.setVisibility(View.GONE);
             inCallControlsRow.setVisibility(View.GONE);
             dialpadContainer.setVisibility(View.GONE);
             ringingActionsRow.setVisibility(View.GONE);
@@ -392,6 +501,9 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
             return;
         }
 
+        pendingDialNumber = null;
+        dialConfirmContainer.setVisibility(View.GONE);
+        routeCard.setVisibility(View.VISIBLE);
         mainHandler.removeCallbacks(autoCloseRunnable);
         autoCloseScheduled = false;
 
@@ -462,7 +574,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
 
         if (latestEndpoints == null || latestEndpoints.isEmpty()) {
             Button usbFallback = styledButton("USB Headset", Color.parseColor("#2A303D"));
-            usbFallback.setOnClickListener(v -> actionExecutor.execute(() ->
+            usbFallback.setOnClickListener(v -> controller.executeAudioRouteAsync(() ->
                 controller.routeAudio(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET, true)
             ));
             routeButtonsContainer.addView(usbFallback, wrapParams(0, 0));
@@ -477,7 +589,7 @@ public final class PhoneLineInCallActivity extends AppCompatActivity {
                 selected ? Color.parseColor("#DB2777") : Color.parseColor("#2A303D")
             );
             btn.setTextSize(12f);
-            btn.setOnClickListener(v -> actionExecutor.execute(() ->
+            btn.setOnClickListener(v -> controller.executeAudioRouteAsync(() ->
                 controller.selectEndpointById(ep.id(), true)
             ));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(

@@ -42,14 +42,18 @@ import java.util.concurrent.atomic.AtomicReference;
  * on a dedicated phone-line device.
  *
  * Provides authoritative cellular call state, lock-screen answer/disconnect, sequential mid-call
- * DTMF playback, ongoing {@code CallStyle} notification fallback, and USB UAC2
- * {@code VocalisHeadset} audio endpoint switching. Never persists call audio on disk and never
- * uses root or privileged APIs.
+ * DTMF playback, ongoing {@code CallStyle} notification actions (Answer / Decline / Hang Up), and
+ * USB UAC2 {@code VocalisHeadset} audio endpoint switching. Never persists call audio on disk and
+ * never uses root or privileged APIs.
  */
 public final class PhoneLineInCallService extends InCallService {
     private static final String TAG = "PhoneLineInCallService";
     private static final String CALL_NOTIFICATION_CHANNEL_ID = "overseer_phone_line_calls";
     private static final int CALL_NOTIFICATION_ID = 41019;
+    private static final int REQ_OPEN_UI = 41019;
+    private static final int REQ_ACTION_ANSWER = 41020;
+    private static final int REQ_ACTION_DECLINE = 41021;
+    private static final int REQ_ACTION_HANGUP = 41022;
     private static final long ENDPOINT_SWITCH_TIMEOUT_SECONDS = 3L;
 
     private final AtomicInteger idCounter = new AtomicInteger(0);
@@ -232,7 +236,7 @@ public final class PhoneLineInCallService extends InCallService {
         int supported = audioState.getSupportedRouteMask();
         if ((supported & CallAudioState.ROUTE_WIRED_HEADSET) != 0) {
             available.add(new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-wired", "USB / Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
+                "legacy-wired", "Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
             ));
         }
         if ((supported & CallAudioState.ROUTE_EARPIECE) != 0) {
@@ -268,9 +272,9 @@ public final class PhoneLineInCallService extends InCallService {
 
     @SuppressWarnings("deprecation")
     PhoneLineCallController.CommandOutcome endCall(String requestedCallId) {
-        Map.Entry<String, Call> target = resolveCall(requestedCallId, call ->
-            callStateOf(call) != Call.STATE_DISCONNECTED
-        );
+        Map.Entry<String, Call> target = (requestedCallId != null && !requestedCallId.isBlank())
+            ? resolveCall(requestedCallId, call -> callStateOf(call) != Call.STATE_DISCONNECTED)
+            : selectPrimaryCall(true);
         if (target == null) {
             return PhoneLineCallController.CommandOutcome.failure("No active or ringing cellular call available");
         }
@@ -412,7 +416,7 @@ public final class PhoneLineInCallService extends InCallService {
     }
 
     private void publishPrimaryCall() {
-        Map.Entry<String, Call> primary = selectPrimaryCall();
+        Map.Entry<String, Call> primary = selectPrimaryCall(false);
         if (primary == null) {
             cancelCallNotification();
             return;
@@ -448,38 +452,29 @@ public final class PhoneLineInCallService extends InCallService {
             disconnectLabel
         );
 
+        String normalizedCaller = PhoneLineNumberNormalizer.normalizeE164(rawHandle);
         String callerLabel = displayName != null && !displayName.isBlank()
             ? displayName.trim()
-            : PhoneLineNumberNormalizer.normalizeE164(rawHandle) != null
-                ? PhoneLineNumberNormalizer.normalizeE164(rawHandle)
-                : "Private / Unknown Caller";
-        updateCallNotification(state, callerLabel);
+            : normalizedCaller != null ? normalizedCaller : "Private / Unknown Caller";
+        updateCallNotification(callId, state, callerLabel);
     }
 
     /**
-     * Deterministic primary-call selection: prioritizes ACTIVE > DIALING/CONNECTING > RINGING >
-     * HOLDING so a call-waiting RINGING call never overwrites an ongoing ACTIVE call.
+     * Shared deterministic primary-call selector used by BOTH current-state reporting and
+     * omitted-callId {@link #endCall(String)}.
      */
-    private Map.Entry<String, Call> selectPrimaryCall() {
-        Map.Entry<String, Call> active = resolveCall(null, c -> callStateOf(c) == Call.STATE_ACTIVE);
-        if (active != null) return active;
-        Map.Entry<String, Call> dialing = resolveCall(null, c -> {
-            int s = callStateOf(c);
-            return s == Call.STATE_DIALING || s == Call.STATE_CONNECTING;
-        });
-        if (dialing != null) return dialing;
-        Map.Entry<String, Call> ringing = resolveCall(null, c ->
-            callStateOf(c) == Call.STATE_RINGING || callStateOf(c) == Call.STATE_SIMULATED_RINGING
-        );
-        if (ringing != null) return ringing;
-        Map.Entry<String, Call> holding = resolveCall(null, c -> callStateOf(c) == Call.STATE_HOLDING);
-        if (holding != null) return holding;
+    private Map.Entry<String, Call> selectPrimaryCall(boolean excludeDisconnected) {
         synchronized (callsLock) {
+            if (idToCall.isEmpty()) return null;
+            List<PhoneLineCallState.CallEntry> ordered = new ArrayList<>(idToCall.size());
             for (Map.Entry<String, Call> entry : idToCall.entrySet()) {
-                return Map.entry(entry.getKey(), entry.getValue());
+                ordered.add(new PhoneLineCallState.CallEntry(entry.getKey(), callStateOf(entry.getValue())));
             }
+            String selectedId = PhoneLineCallState.selectPrimaryCallId(ordered, excludeDisconnected);
+            if (selectedId == null) return null;
+            Call selectedCall = idToCall.get(selectedId);
+            return selectedCall != null ? Map.entry(selectedId, selectedCall) : null;
         }
-        return null;
     }
 
     private interface CallPredicate {
@@ -507,6 +502,18 @@ public final class PhoneLineInCallService extends InCallService {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
     }
 
+    private PendingIntent buildNotificationActionIntent(String action, int requestCode, String callId) {
+        Intent intent = new Intent(this, PhoneLineCallNotificationReceiver.class)
+            .setAction(action)
+            .putExtra(PhoneLineCallNotificationReceiver.EXTRA_CALL_ID, callId);
+        return PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+    }
+
     private void ensureCallNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -521,7 +528,8 @@ public final class PhoneLineInCallService extends InCallService {
         manager.createNotificationChannel(channel);
     }
 
-    private void updateCallNotification(int callState, String callerLabel) {
+    @SuppressWarnings("deprecation")
+    private void updateCallNotification(String callId, int callState, String callerLabel) {
         if (callState == Call.STATE_DISCONNECTED || callState == Call.STATE_DISCONNECTING) {
             cancelCallNotification();
             return;
@@ -536,9 +544,24 @@ public final class PhoneLineInCallService extends InCallService {
 
         PendingIntent openUiIntent = PendingIntent.getActivity(
             this,
-            0,
+            REQ_OPEN_UI,
             buildInCallActivityIntent(),
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        PendingIntent answerIntent = buildNotificationActionIntent(
+            PhoneLineCallNotificationReceiver.ACTION_ANSWER,
+            REQ_ACTION_ANSWER,
+            callId
+        );
+        PendingIntent declineIntent = buildNotificationActionIntent(
+            PhoneLineCallNotificationReceiver.ACTION_DECLINE,
+            REQ_ACTION_DECLINE,
+            callId
+        );
+        PendingIntent hangupIntent = buildNotificationActionIntent(
+            PhoneLineCallNotificationReceiver.ACTION_HANGUP,
+            REQ_ACTION_HANGUP,
+            callId
         );
 
         boolean ringing = callState == Call.STATE_RINGING || callState == Call.STATE_SIMULATED_RINGING;
@@ -559,9 +582,16 @@ public final class PhoneLineInCallService extends InCallService {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Person caller = new Person.Builder().setName(callerLabel).setImportant(true).build();
             Notification.CallStyle style = ringing
-                ? Notification.CallStyle.forIncomingCall(caller, openUiIntent, openUiIntent)
-                : Notification.CallStyle.forOngoingCall(caller, openUiIntent);
+                ? Notification.CallStyle.forIncomingCall(caller, declineIntent, answerIntent)
+                : Notification.CallStyle.forOngoingCall(caller, hangupIntent);
             builder.setStyle(style);
+        } else {
+            if (ringing) {
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declineIntent);
+                builder.addAction(android.R.drawable.sym_action_call, "Answer", answerIntent);
+            } else {
+                builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Hang Up", hangupIntent);
+            }
         }
 
         try {
@@ -650,7 +680,7 @@ public final class PhoneLineInCallService extends InCallService {
     private static PhoneLineAudioRouteSelector.EndpointInfo legacyActiveEndpoint(int route) {
         return switch (route) {
             case CallAudioState.ROUTE_WIRED_HEADSET -> new PhoneLineAudioRouteSelector.EndpointInfo(
-                "legacy-wired", "USB / Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
+                "legacy-wired", "Wired Headset", PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
             );
             case CallAudioState.ROUTE_SPEAKER -> new PhoneLineAudioRouteSelector.EndpointInfo(
                 "legacy-speaker", "Speaker", PhoneLineAudioRouteSelector.ROUTE_SPEAKER

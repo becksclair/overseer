@@ -11,6 +11,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 import org.junit.Test;
 
@@ -1017,7 +1019,8 @@ public class PhoneLineCallControlTest {
             endpoint("ep-earpiece", "Earpiece", PhoneLineAudioRouteSelector.ROUTE_EARPIECE)
         );
 
-        assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(wired), false));
+        // Ordinary 3.5mm wired headsets must not be classified as USB headsets.
+        assertFalse(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(wired), false));
         assertFalse(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(speakerOnly, false));
         assertFalse(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(), false));
         assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(speakerOnly, true));
@@ -1374,6 +1377,7 @@ public class PhoneLineCallControlTest {
             "audioRoute",
             "hasDialerRole",
             "usbHeadsetConnected",
+            "sequence",
             "timestamp"
         );
         assertEquals(expectedKeys, keys);
@@ -1385,6 +1389,7 @@ public class PhoneLineCallControlTest {
         assertEquals("usb_headset", json.getString("audioRoute"));
         assertTrue(json.getBoolean("hasDialerRole"));
         assertTrue(json.getBoolean("usbHeadsetConnected"));
+        assertEquals(2L, json.getLong("sequence"));
         assertEquals("1970-01-01T00:00:03Z", json.getString("timestamp"));
         assertEquals(3_000L, Instant.parse(json.getString("timestamp")).toEpochMilli());
         assertFalse(json.has("callerDisplayName"));
@@ -1402,7 +1407,16 @@ public class PhoneLineCallControlTest {
             keys.add(it.next());
         }
         assertEquals(
-            Set.of("callId", "state", "direction", "callerNumber", "hasDialerRole", "usbHeadsetConnected", "timestamp"),
+            Set.of(
+                "callId",
+                "state",
+                "direction",
+                "callerNumber",
+                "hasDialerRole",
+                "usbHeadsetConnected",
+                "sequence",
+                "timestamp"
+            ),
             keys
         );
         assertTrue(json.isNull("callId"));
@@ -1412,6 +1426,7 @@ public class PhoneLineCallControlTest {
         assertFalse(json.has("audioRoute"));
         assertFalse(json.getBoolean("hasDialerRole"));
         assertFalse(json.getBoolean("usbHeadsetConnected"));
+        assertEquals(0L, json.getLong("sequence"));
         assertEquals("1970-01-01T00:00:01.234Z", json.getString("timestamp"));
         assertEquals(1_234L, Instant.parse(json.getString("timestamp")).toEpochMilli());
     }
@@ -1518,5 +1533,379 @@ public class PhoneLineCallControlTest {
         );
         assertEquals("telephony-2", tracker.snapshot().callId());
         assertNull(tracker.snapshot().callerNumber());
+    }
+
+    // ---------------------------------------------------------------------
+    // Call-waiting auto-answer re-arm regressions (Finding 4)
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void callWaitingRingIsRearmedWhenActiveCallTransitionsToEnded() {
+        FakeTimerScheduler timer = new FakeTimerScheduler(1_000_000L);
+        List<String> triggered = new ArrayList<>();
+        PhoneLineAutoAnswerScheduler scheduler = new PhoneLineAutoAnswerScheduler(
+            timer,
+            callId -> {
+                triggered.add(callId);
+                return true;
+            },
+            null
+        );
+        scheduler.configure(true, 2);
+        scheduler.onCallStateChanged("call-1", PhoneLineCallState.STATE_ACTIVE, 1_000_000L);
+        scheduler.onCallStateChanged("call-2", PhoneLineCallState.STATE_RINGING, 1_001_000L);
+
+        // Call-waiting ringing call is not armed while Call 1 is active.
+        assertNull(scheduler.snapshot().pendingCallId());
+        assertTrue(timer.scheduled.isEmpty());
+        assertTrue(triggered.isEmpty());
+
+        timer.nowMs = 1_002_000L;
+        scheduler.onCallStateChanged("call-1", PhoneLineCallState.STATE_ENDED, 1_002_000L);
+
+        // Call 2 is automatically re-armed from its original ringing entry time.
+        assertEquals("call-2", scheduler.snapshot().pendingCallId());
+        assertEquals(Long.valueOf(1_008_000L), scheduler.snapshot().scheduledForEpochMs());
+        assertEquals(1, timer.scheduled.size());
+        assertEquals(6_000L, timer.last().delayMs);
+
+        timer.nowMs = 1_008_000L;
+        timer.last().fire();
+        assertEquals(List.of("call-2"), triggered);
+        assertNull(scheduler.snapshot().pendingCallId());
+    }
+
+    @Test
+    public void callWaitingRingIsRearmedWhenActiveCallIsRemoved() {
+        FakeTimerScheduler timer = new FakeTimerScheduler(2_000_000L);
+        List<String> triggered = new ArrayList<>();
+        PhoneLineAutoAnswerScheduler scheduler = new PhoneLineAutoAnswerScheduler(
+            timer,
+            callId -> {
+                triggered.add(callId);
+                return true;
+            },
+            null
+        );
+        scheduler.configure(true, 2);
+        scheduler.onCallStateChanged("call-1", PhoneLineCallState.STATE_ACTIVE, 2_000_000L);
+        scheduler.onCallStateChanged("call-2", PhoneLineCallState.STATE_RINGING, 2_001_000L);
+        assertNull(scheduler.snapshot().pendingCallId());
+        assertTrue(timer.scheduled.isEmpty());
+
+        timer.nowMs = 2_002_000L;
+        scheduler.onCallRemoved("call-1");
+
+        assertEquals("call-2", scheduler.snapshot().pendingCallId());
+        assertEquals(Long.valueOf(2_008_000L), scheduler.snapshot().scheduledForEpochMs());
+        assertEquals(1, timer.scheduled.size());
+        assertEquals(6_000L, timer.last().delayMs);
+
+        timer.nowMs = 2_008_000L;
+        timer.last().fire();
+        assertEquals(List.of("call-2"), triggered);
+    }
+
+    @Test
+    public void manuallyCancelledCallWaitingRingStaysSuppressedWhenActiveCallEndsOrIsRemoved() {
+        FakeTimerScheduler timer = new FakeTimerScheduler(3_000_000L);
+        List<String> triggered = new ArrayList<>();
+        PhoneLineAutoAnswerScheduler scheduler = new PhoneLineAutoAnswerScheduler(
+            timer,
+            callId -> {
+                triggered.add(callId);
+                return true;
+            },
+            null
+        );
+        scheduler.configure(true, 2);
+        scheduler.onCallStateChanged("call-1", PhoneLineCallState.STATE_ACTIVE, 3_000_000L);
+        scheduler.onCallStateChanged("call-2", PhoneLineCallState.STATE_RINGING, 3_001_000L);
+        assertNull(scheduler.snapshot().pendingCallId());
+
+        scheduler.cancelForCall("call-2", "manual_cancel");
+        assertNull(scheduler.snapshot().pendingCallId());
+        assertTrue(timer.scheduled.isEmpty());
+
+        // Even when Call 1 ends, the manually cancelled Call 2 must not be re-armed.
+        timer.nowMs = 3_002_000L;
+        scheduler.onCallStateChanged("call-1", PhoneLineCallState.STATE_ENDED, 3_002_000L);
+        assertNull(scheduler.snapshot().pendingCallId());
+        assertTrue(timer.scheduled.isEmpty());
+
+        // Nor when Call 1 is removed entirely.
+        scheduler.onCallRemoved("call-1");
+        assertNull(scheduler.snapshot().pendingCallId());
+        assertTrue(timer.scheduled.isEmpty());
+        assertTrue(triggered.isEmpty());
+    }
+
+    // ---------------------------------------------------------------------
+    // Monotonic sequence regressions (Finding 6)
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void trackerIncrementsSequenceMonotonicallyAcrossStateAndMetadataUpdates() throws Exception {
+        PhoneLineCallState.Tracker tracker = new PhoneLineCallState.Tracker(1_000L);
+        assertEquals(0L, tracker.snapshot().sequence());
+
+        PhoneLineCallState.Snapshot ringing = tracker.updateFromInCall(
+            "call-1",
+            PhoneLineCallState.TELECOM_STATE_RINGING,
+            PhoneLineCallState.DIRECTION_INBOUND,
+            "+34 669-910-242",
+            "Alice",
+            0L,
+            null,
+            2_000L
+        );
+        assertEquals(1L, ringing.sequence());
+
+        PhoneLineCallState.Snapshot active = tracker.updateFromInCall(
+            "call-1",
+            PhoneLineCallState.TELECOM_STATE_ACTIVE,
+            PhoneLineCallState.DIRECTION_INBOUND,
+            "+34 669-910-242",
+            "Alice",
+            2_500L,
+            null,
+            3_000L
+        );
+        assertEquals(2L, active.sequence());
+        assertEquals(2L, active.toProtocolJson().getLong("sequence"));
+
+        PhoneLineCallState.Snapshot fallback = tracker.updateFromTelephonyFallback(
+            PhoneLineCallState.TELEPHONY_CALL_STATE_RINGING,
+            "call-1",
+            "+34 669-910-242",
+            3_500L
+        );
+        assertEquals(3L, fallback.sequence());
+
+        assertTrue(tracker.updateAudioAndRoleMetadata("usb_headset", true, true, 4_000L));
+        PhoneLineCallState.Snapshot withMetadata = tracker.snapshot();
+        assertEquals(4L, withMetadata.sequence());
+        assertEquals(4L, withMetadata.toProtocolJson().getLong("sequence"));
+
+        // Identical metadata is a no-op and must not advance the sequence.
+        assertFalse(tracker.updateAudioAndRoleMetadata("usb_headset", true, true, 5_000L));
+        assertEquals(4L, tracker.snapshot().sequence());
+
+        PhoneLineCallState.Snapshot cleared = tracker.clearToIdle(6_000L);
+        assertEquals(5L, cleared.sequence());
+        assertEquals(5L, cleared.toProtocolJson().getLong("sequence"));
+    }
+
+    // ---------------------------------------------------------------------
+    // Overlapping DTMF cancellation regressions (Finding 8)
+    // ---------------------------------------------------------------------
+
+    private static final class FakeFuture implements Future<Object> {
+        boolean cancelled;
+        boolean mayInterrupt;
+        int cancelCount;
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            cancelled = true;
+            mayInterrupt = mayInterruptIfRunning;
+            cancelCount++;
+            return true;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled;
+        }
+
+        @Override
+        public boolean isDone() {
+            return cancelled;
+        }
+
+        @Override
+        public Object get() {
+            return null;
+        }
+
+        @Override
+        public Object get(long timeout, TimeUnit unit) {
+            return null;
+        }
+    }
+
+    @Test
+    public void cancellableDtmfTaskCancelBeforeAttachDeliversFailureOnceAndCancelsFuture() {
+        List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
+        PhoneLineCallController.CancellableDtmfTask task =
+            new PhoneLineCallController.CancellableDtmfTask(results::add);
+
+        task.cancel("Cancelled because cellular call ended");
+
+        assertTrue(task.isCancelled());
+        assertEquals(1, results.size());
+        assertFalse(results.get(0).ok());
+        assertEquals("", results.get(0).digitsSent());
+        assertEquals("Cancelled because cellular call ended", results.get(0).error());
+
+        FakeFuture future = new FakeFuture();
+        task.attachFuture(future);
+        assertTrue(future.cancelled);
+        assertTrue(future.mayInterrupt);
+        assertEquals(1, future.cancelCount);
+
+        // Later deliveries and a duplicate cancel must not invoke the callback again.
+        task.deliverOnce(PhoneLineDtmfPlayer.Result.success("123"));
+        task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("123", "late_failure"));
+        task.cancel("second_cancel");
+        assertEquals(1, results.size());
+        assertEquals("Cancelled because cellular call ended", results.get(0).error());
+    }
+
+    @Test
+    public void cancellableDtmfTaskCancelAfterAttachDeliversFailureOnceAndIgnoresLaterDeliveries() {
+        List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
+        PhoneLineCallController.CancellableDtmfTask task =
+            new PhoneLineCallController.CancellableDtmfTask(results::add);
+        FakeFuture future = new FakeFuture();
+        task.attachFuture(future);
+
+        assertFalse(task.isCancelled());
+        assertFalse(future.cancelled);
+
+        task.cancel("hangup");
+
+        assertTrue(task.isCancelled());
+        assertTrue(future.cancelled);
+        assertTrue(future.mayInterrupt);
+        assertEquals(1, future.cancelCount);
+        assertEquals(1, results.size());
+        assertFalse(results.get(0).ok());
+        assertEquals("hangup", results.get(0).error());
+
+        task.deliverOnce(PhoneLineDtmfPlayer.Result.success("5"));
+        task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("5", "duplicate"));
+        assertEquals(1, results.size());
+        assertEquals("hangup", results.get(0).error());
+    }
+
+    @Test
+    public void cancellableDtmfTaskCancelAfterResultDeliveredDoesNotDeliverAgain() {
+        List<PhoneLineDtmfPlayer.Result> results = new ArrayList<>();
+        PhoneLineCallController.CancellableDtmfTask task =
+            new PhoneLineCallController.CancellableDtmfTask(results::add);
+
+        task.deliverOnce(PhoneLineDtmfPlayer.Result.success("123"));
+        task.cancel("Cancelled because cellular call ended");
+
+        assertEquals(1, results.size());
+        assertTrue(results.get(0).ok());
+        assertEquals("123", results.get(0).digitsSent());
+        assertNull(results.get(0).error());
+    }
+
+    // ---------------------------------------------------------------------
+    // Shared primary-call selector regressions (Finding 9)
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void selectPrimaryCallIdHandlesCallWaitingAndExcludesDisconnectedCalls() {
+        var call1Holding = new PhoneLineCallState.CallEntry(
+            "call-1", PhoneLineCallState.TELECOM_STATE_HOLDING);
+        var call1Ringing = new PhoneLineCallState.CallEntry(
+            "call-1", PhoneLineCallState.TELECOM_STATE_RINGING);
+        var call1Disconnected = new PhoneLineCallState.CallEntry(
+            "call-1", PhoneLineCallState.TELECOM_STATE_DISCONNECTED);
+        var call2Active = new PhoneLineCallState.CallEntry(
+            "call-2", PhoneLineCallState.TELECOM_STATE_ACTIVE);
+        var call2Ringing = new PhoneLineCallState.CallEntry(
+            "call-2", PhoneLineCallState.TELECOM_STATE_RINGING);
+
+        assertEquals(
+            "call-2",
+            PhoneLineCallState.selectPrimaryCallId(List.of(call1Holding, call2Active), false)
+        );
+        assertEquals(
+            "call-2",
+            PhoneLineCallState.selectPrimaryCallId(List.of(call1Ringing, call2Active), false)
+        );
+        assertEquals(
+            "call-2",
+            PhoneLineCallState.selectPrimaryCallId(List.of(call1Disconnected, call2Ringing), true)
+        );
+        assertNull(PhoneLineCallState.selectPrimaryCallId(List.of(call1Disconnected), true));
+        assertEquals(
+            "call-1",
+            PhoneLineCallState.selectPrimaryCallId(List.of(call1Disconnected), false)
+        );
+        assertNull(PhoneLineCallState.selectPrimaryCallId(List.of(), true));
+        assertNull(PhoneLineCallState.selectPrimaryCallId(null, false));
+    }
+
+    // ---------------------------------------------------------------------
+    // Strict USB headset classification regressions (Finding 11)
+    // ---------------------------------------------------------------------
+
+    @Test
+    public void isUsbAudioHeadsetDeviceClassifiesOnlyRealUsbHeadsets() {
+        assertTrue(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_USB_HEADSET,
+            "USB Headset",
+            true,
+            true
+        ));
+        assertTrue(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_USB_DEVICE,
+            "VocalisHeadset",
+            true,
+            true
+        ));
+        assertFalse(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_USB_DEVICE,
+            "VocalisHeadset",
+            true,
+            false
+        ));
+        assertFalse(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_USB_DEVICE,
+            "USB Keyboard",
+            true,
+            true
+        ));
+        assertFalse(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_WIRED_HEADSET,
+            "VocalisHeadset",
+            true,
+            true
+        ));
+        assertFalse(PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+            PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_WIRED_HEADSET,
+            "Wired Headset",
+            true,
+            true
+        ));
+    }
+
+    @Test
+    public void isUsbHeadsetConnectedRejectsGenericWiredHeadsetAndAcceptsVocalis() {
+        var genericWired = endpoint(
+            "ep-wired-generic",
+            "Wired Headset",
+            PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
+        );
+        var vocalisWired = endpoint(
+            "ep-wired-vocalis",
+            "VocalisHeadset",
+            PhoneLineAudioRouteSelector.ROUTE_WIRED_HEADSET
+        );
+        var usbHeadset = endpoint(
+            "ep-usb-headset",
+            "Headset",
+            PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET
+        );
+
+        assertFalse(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(genericWired), false));
+        assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(vocalisWired), false));
+        assertTrue(PhoneLineAudioRouteSelector.isUsbHeadsetConnected(List.of(usbHeadset), false));
     }
 }

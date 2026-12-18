@@ -15,9 +15,9 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * Maps {@code answerRingDelay} (default 2 rings -> 7,000 ms, matching verified HyperOS 3.0 2-ring
  * timing; 0 disables auto-answer). Armed ONLY when auto-answer mode is enabled, no other call is
- * already active/dialing/holding, and a cellular call enters "ringing". Guarantees immediate
- * cancellation and per-ringing-episode suppression on manual cancel/answer, hangup, state exit,
- * call removal, superseding ringing call, or config disable.
+ * already active/dialing, and a cellular call is "ringing". Automatically re-arms an eligible
+ * call-waiting ringing call once a blocking active/dialing call ends or is removed, while
+ * guaranteeing per-ringing-episode suppression on manual cancel/answer or prior trigger.
  */
 final class PhoneLineAutoAnswerScheduler {
     static final int DEFAULT_ANSWER_RING_DELAY = 2;
@@ -216,6 +216,18 @@ final class PhoneLineAutoAnswerScheduler {
                     scheduleLocked(callId, stateEnteredAt.getOrDefault(callId, enteredAtMs), delayMs);
                     scheduledCallId = callId;
                 }
+            } else if (!isBusyState(newState)
+                    && enabled
+                    && delayMs > 0L
+                    && pendingCallId == null
+                    && !hasOtherBusyCallLocked(null)) {
+                // When an active/dialing call ends, re-arm any still-ringing eligible call-waiting call.
+                String ringingId = firstEligibleRingingCallIdLocked();
+                if (ringingId != null) {
+                    long ringingEnteredAt = stateEnteredAt.getOrDefault(ringingId, timer.nowMs());
+                    scheduleLocked(ringingId, ringingEnteredAt, delayMs);
+                    scheduledCallId = ringingId;
+                }
             }
             snap = snapshotLocked();
         }
@@ -232,6 +244,7 @@ final class PhoneLineAutoAnswerScheduler {
         if (callId == null) return;
         Snapshot snap;
         String cancelledCallId = null;
+        String scheduledCallId = null;
         synchronized (lock) {
             callStates.remove(callId);
             stateEnteredAt.remove(callId);
@@ -240,10 +253,22 @@ final class PhoneLineAutoAnswerScheduler {
                 cancelledCallId = pendingCallId;
                 clearPendingLocked();
             }
+            long delayMs = delayMsForRings(answerRingDelay);
+            if (enabled && delayMs > 0L && pendingCallId == null && !hasOtherBusyCallLocked(null)) {
+                String ringingId = firstEligibleRingingCallIdLocked();
+                if (ringingId != null) {
+                    long ringingEnteredAt = stateEnteredAt.getOrDefault(ringingId, timer.nowMs());
+                    scheduleLocked(ringingId, ringingEnteredAt, delayMs);
+                    scheduledCallId = ringingId;
+                }
+            }
             snap = snapshotLocked();
         }
         if (cancelledCallId != null) {
             notifyListener(snap, "auto_answer_cancelled", cancelledCallId, "call_removed");
+        }
+        if (scheduledCallId != null) {
+            notifyListener(snap, "auto_answer_scheduled", scheduledCallId, null);
         }
     }
 

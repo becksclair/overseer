@@ -57,6 +57,7 @@ public final class PhoneLineControlPlugin extends Plugin {
 
     private PhoneLineCallController controller;
     private volatile String lastEmittedProtocolKey;
+    private volatile Boolean lastObservedDialerRoleHeld;
 
     private final PhoneLineCallController.StateListener stateListener =
         (callState, autoAnswer, muted, endpoints, activeEndpoint) -> {
@@ -80,8 +81,21 @@ public final class PhoneLineControlPlugin extends Plugin {
     @Override
     public void load() {
         controller = PhoneLineCallController.getInstance(getContext());
+        lastObservedDialerRoleHeld = PhoneLineCallController.isDialerRoleHeld(getContext());
         controller.addListener(stateListener);
         controller.daemonTransport().setObserver(streamObserver);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        if (controller == null) return;
+        boolean heldNow = PhoneLineCallController.isDialerRoleHeld(getContext());
+        if (lastObservedDialerRoleHeld == null || lastObservedDialerRoleHeld != heldNow) {
+            lastObservedDialerRoleHeld = heldNow;
+            controller.onDialerRoleStateChanged();
+            notifyListeners("dialerRoleChanged", dialerRoleStatusObject());
+        }
     }
 
     @Override
@@ -89,7 +103,7 @@ public final class PhoneLineControlPlugin extends Plugin {
         if (controller != null) {
             controller.removeListener(stateListener);
             controller.daemonTransport().setObserver(null);
-            // Keep native daemon transport alive if InCallService is bound on a locked Redmi;
+            // Keep native daemon transport alive if ROLE_DIALER is held on a locked Redmi;
             // only stop it when this device does not hold ROLE_DIALER.
             if (!PhoneLineCallController.isDialerRoleHeld(getContext())) {
                 controller.daemonTransport().stop();
@@ -113,6 +127,7 @@ public final class PhoneLineControlPlugin extends Plugin {
                 return;
             }
             if (PhoneLineCallController.isDialerRoleHeld(getContext())) {
+                controller.onDialerRoleStateChanged();
                 call.resolve(dialerRoleStatusObject());
                 return;
             }
@@ -128,13 +143,11 @@ public final class PhoneLineControlPlugin extends Plugin {
     @ActivityCallback
     private void dialerRoleResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
-        if (PhoneLineCallController.isDialerRoleHeld(getContext())) {
-            controller.ensureTelephonyFallbackRegistered();
-            controller.daemonTransport().start();
-        } else {
-            controller.daemonTransport().stop();
-        }
-        call.resolve(dialerRoleStatusObject());
+        lastObservedDialerRoleHeld = PhoneLineCallController.isDialerRoleHeld(getContext());
+        controller.onDialerRoleStateChanged();
+        JSObject status = dialerRoleStatusObject();
+        notifyListeners("dialerRoleChanged", status);
+        call.resolve(status);
     }
 
     @PluginMethod
@@ -245,7 +258,8 @@ public final class PhoneLineControlPlugin extends Plugin {
     @PluginMethod
     public void routeAudioToUsbHeadset(PluginCall call) {
         String route = call.getString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
-        controller.executeControlAsync(() -> {
+        // Dedicated audio-route executor so 3 s CallEndpoint waits never block endCall/answer.
+        controller.executeAudioRouteAsync(() -> {
             PhoneLineCallController.CommandOutcome outcome = controller.routeAudio(route, false);
             resolveOutcome(call, outcome);
         });
@@ -284,7 +298,9 @@ public final class PhoneLineControlPlugin extends Plugin {
             return;
         }
         controller.daemonTransport().start();
-        call.resolve(new JSObject().put("started", true));
+        // Signal to TypeScript PhoneLineController that native PhoneLineDaemonTransport owns
+        // call-state uploads and command execution so JS never sends duplicate competing POSTs.
+        call.resolve(new JSObject().put("started", true).put("nativeManaged", true));
     }
 
     @PluginMethod

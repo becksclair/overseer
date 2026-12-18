@@ -37,6 +37,8 @@ type Listener = (event: unknown) => void;
 type MockPluginOptions = {
   initialCallState?: PhoneLineCallStateEvent;
   dialerRole?: DialerRoleStatus;
+  connectResult?: { started: boolean; nativeManaged?: boolean };
+  postCallStateFailures?: number;
   outcomes?: Partial<
     Record<
       "answer" | "endCall" | "placeCall" | "sendDtmf" | "routeAudio",
@@ -56,7 +58,9 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     routeAudio: { ok: true } as NativePhoneLineCommandOutcome,
     ...options.outcomes,
   };
-  const dialerRole = options.dialerRole ?? HELD_DIALER_ROLE;
+  let dialerRole = options.dialerRole ?? HELD_DIALER_ROLE;
+  const connectResult = options.connectResult ?? { started: true };
+  let postCallStateFailures = options.postCallStateFailures ?? 0;
   const initialCallState = options.initialCallState ?? callStateEvent();
   const postCallStateCalls: PhoneLineCallStateEvent[] = [];
   const postAckCalls: PhoneLineCallCommandAck[] = [];
@@ -138,6 +142,10 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     },
     async postCallStateToDaemon(state) {
       record("postCallStateToDaemon", state);
+      if (postCallStateFailures > 0) {
+        postCallStateFailures -= 1;
+        throw new Error("Socket timeout");
+      }
       postCallStateCalls.push(state);
       return undefined;
     },
@@ -148,7 +156,7 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     },
     async connectCommandStream() {
       record("connectCommandStream");
-      return { started: true };
+      return connectResult;
     },
     async disconnectCommandStream() {
       record("disconnectCommandStream");
@@ -163,7 +171,16 @@ function createMockPlugin(options: MockPluginOptions = {}) {
     postCallStateCalls,
     postAckCalls,
     configureAutoAnswerCalls,
-    emit(eventName: "callStateChanged" | "daemonCommand" | "commandStreamStatus", event: unknown) {
+    setDialerRole(role: DialerRoleStatus) {
+      dialerRole = role;
+    },
+    failNextPostCallState(count = 1) {
+      postCallStateFailures += count;
+    },
+    emit(
+      eventName: "callStateChanged" | "daemonCommand" | "commandStreamStatus" | "dialerRoleChanged",
+      event: unknown,
+    ) {
       for (const listener of Array.from(listeners.get(eventName) ?? [])) listener(event);
     },
     listenerCount(eventName: string) {
@@ -230,12 +247,13 @@ describe("PhoneLineController.start", () => {
     expect(mock.listenerCount("callStateChanged")).toBe(1);
     expect(mock.listenerCount("daemonCommand")).toBe(1);
     expect(mock.listenerCount("commandStreamStatus")).toBe(1);
+    expect(mock.listenerCount("dialerRoleChanged")).toBe(1);
     expect(
       mock
         .callsFor("addListener")
         .map((args) => args[0])
         .toSorted(),
-    ).toEqual(["callStateChanged", "commandStreamStatus", "daemonCommand"]);
+    ).toEqual(["callStateChanged", "commandStreamStatus", "daemonCommand", "dialerRoleChanged"]);
     expect(mock.callCount("getCallState")).toBe(1);
     expect(mock.callCount("connectCommandStream")).toBe(1);
     expect(mock.postCallStateCalls).toEqual([initial]);
@@ -576,6 +594,190 @@ describe("PhoneLineController.syncSettings", () => {
       answerRingDelay: 2,
     });
   });
+
+  test("re-syncs auto-answer when requestDialerRole grants ROLE_DIALER", async () => {
+    const UNHELD: DialerRoleStatus = { available: true, held: false, inCallServiceBound: false };
+    const mock = createMockPlugin({ dialerRole: UNHELD });
+    const controller = new PhoneLineController({
+      plugin: mock.plugin,
+      now: () => new Date(TIMESTAMP),
+    });
+
+    await controller.syncSettings({ answerRingDelay: 2 });
+    expect(mock.configureAutoAnswerCalls).toEqual([{ enabled: false, answerRingDelay: 2 }]);
+
+    mock.setDialerRole(HELD_DIALER_ROLE);
+    expect(await controller.requestDialerRole()).toEqual(HELD_DIALER_ROLE);
+    expect(mock.configureAutoAnswerCalls).toEqual([
+      { enabled: false, answerRingDelay: 2 },
+      { enabled: true, answerRingDelay: 2 },
+    ]);
+    await controller.stop();
+  });
+
+  test("re-syncs auto-answer when dialerRoleChanged grants ROLE_DIALER", async () => {
+    const UNHELD: DialerRoleStatus = { available: true, held: false, inCallServiceBound: false };
+    const mock = createMockPlugin({ dialerRole: UNHELD });
+    const controller = new PhoneLineController({
+      plugin: mock.plugin,
+      now: () => new Date(TIMESTAMP),
+    });
+    await controller.start();
+    await flushAsync();
+
+    await controller.syncSettings({ answerRingDelay: 2 });
+    expect(mock.configureAutoAnswerCalls).toEqual([{ enabled: false, answerRingDelay: 2 }]);
+
+    mock.setDialerRole(HELD_DIALER_ROLE);
+    mock.emit("dialerRoleChanged", HELD_DIALER_ROLE);
+    await waitFor(() => mock.configureAutoAnswerCalls.length === 2);
+    expect(mock.configureAutoAnswerCalls).toEqual([
+      { enabled: false, answerRingDelay: 2 },
+      { enabled: true, answerRingDelay: 2 },
+    ]);
+    await controller.stop();
+  });
+
+  test("re-syncs auto-answer when refreshRoleAndSync observes ROLE_DIALER", async () => {
+    const UNHELD: DialerRoleStatus = { available: true, held: false, inCallServiceBound: false };
+    const mock = createMockPlugin({ dialerRole: UNHELD });
+    const controller = new PhoneLineController({
+      plugin: mock.plugin,
+      now: () => new Date(TIMESTAMP),
+    });
+
+    await controller.syncSettings({ answerRingDelay: 2 });
+    expect(mock.configureAutoAnswerCalls).toEqual([{ enabled: false, answerRingDelay: 2 }]);
+
+    mock.setDialerRole(HELD_DIALER_ROLE);
+    expect(await controller.refreshRoleAndSync()).toEqual(HELD_DIALER_ROLE);
+    expect(mock.configureAutoAnswerCalls).toEqual([
+      { enabled: false, answerRingDelay: 2 },
+      { enabled: true, answerRingDelay: 2 },
+    ]);
+    await controller.stop();
+  });
+});
+
+describe("PhoneLineController native-managed uploads", () => {
+  test("does not duplicate call-state uploads when connectCommandStream reports nativeManaged", async () => {
+    const initial = callStateEvent({
+      state: "idle",
+      callId: null,
+      direction: null,
+      callerNumber: null,
+    });
+    const { mock, controller, errors } = await startController({
+      pluginOptions: {
+        initialCallState: initial,
+        connectResult: { started: true, nativeManaged: true },
+      },
+    });
+
+    expect(mock.callCount("postCallStateToDaemon")).toBe(0);
+    expect(mock.postCallStateCalls).toEqual([]);
+    expect(controller.status().callState).toEqual(initial);
+
+    const updated = callStateEvent({ state: "active", callId: "call-2", direction: "inbound" });
+    mock.emit("callStateChanged", updated);
+    await flushAsync();
+    expect(controller.status().callState).toEqual(updated);
+    expect(mock.callCount("postCallStateToDaemon")).toBe(0);
+    expect(mock.postCallStateCalls).toEqual([]);
+    expect(errors).toEqual([]);
+    await controller.stop();
+  });
+});
+
+describe("PhoneLineController call-state upload retries", () => {
+  test("retains a failed snapshot, retries after backoff, and restores connected status", async () => {
+    const initial = callStateEvent({
+      state: "idle",
+      callId: null,
+      direction: null,
+      callerNumber: null,
+    });
+    const { mock, controller, errors } = await startController({
+      pluginOptions: { initialCallState: initial },
+      initialReconnectDelayMs: 20,
+      maxReconnectDelayMs: 100,
+    });
+
+    mock.emit("commandStreamStatus", { state: "connected" });
+    await flushAsync();
+    expect(controller.status().connectionState).toBe("connected");
+
+    mock.failNextPostCallState(1);
+    const active = callStateEvent({ state: "active", callId: "call-2", direction: "inbound" });
+    mock.emit("callStateChanged", active);
+    await waitFor(() => controller.status().connectionState === "local_failsafe");
+    expect(controller.status()).toMatchObject({
+      connectionState: "local_failsafe",
+      lastError: "Socket timeout",
+      callState: active,
+    });
+    expect(mock.postCallStateCalls.at(-1)).toEqual(initial);
+
+    await waitFor(() => mock.postCallStateCalls.at(-1)?.callId === "call-2");
+    expect(controller.status()).toMatchObject({
+      connectionState: "connected",
+      lastError: null,
+      callState: active,
+    });
+    expect(mock.postCallStateCalls).toEqual([initial, initial, active]);
+    expect(mock.callCount("postCallStateToDaemon")).toBe(4);
+    expect(
+      errors.some((error) => error instanceof Error && error.message === "Socket timeout"),
+    ).toBe(true);
+    await controller.stop();
+  });
+
+  test("uploads the newer idle snapshot instead of stale active when it arrives before retry", async () => {
+    const initial = callStateEvent({
+      state: "idle",
+      callId: null,
+      direction: null,
+      callerNumber: null,
+    });
+    const { mock, controller, errors } = await startController({
+      pluginOptions: { initialCallState: initial },
+      initialReconnectDelayMs: 100,
+      maxReconnectDelayMs: 1_000,
+    });
+
+    mock.emit("commandStreamStatus", { state: "connected" });
+    await flushAsync();
+    expect(controller.status().connectionState).toBe("connected");
+
+    mock.failNextPostCallState(1);
+    const active = callStateEvent({ state: "active", callId: "call-2", direction: "inbound" });
+    mock.emit("callStateChanged", active);
+    await waitFor(() => controller.status().connectionState === "local_failsafe");
+    const attemptsAfterFailure = mock.callCount("postCallStateToDaemon");
+
+    const newerIdle = callStateEvent({
+      state: "idle",
+      callId: null,
+      direction: null,
+      callerNumber: null,
+      timestamp: "2026-12-18T10:00:05.000Z",
+    });
+    mock.emit("callStateChanged", newerIdle);
+    await waitFor(() => controller.status().connectionState === "connected");
+
+    expect(controller.status().callState).toEqual(newerIdle);
+    expect(mock.postCallStateCalls).toEqual([initial, initial, newerIdle]);
+    expect(mock.postCallStateCalls.some((state) => state.state === "active")).toBe(false);
+    expect(mock.callCount("postCallStateToDaemon")).toBe(attemptsAfterFailure + 1);
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    expect(mock.postCallStateCalls).toEqual([initial, initial, newerIdle]);
+    expect(mock.callCount("postCallStateToDaemon")).toBe(attemptsAfterFailure + 1);
+    expect(
+      errors.filter((error) => error instanceof Error && error.message === "Socket timeout"),
+    ).toHaveLength(1);
+    await controller.stop();
+  });
 });
 
 describe("PhoneLineController.stop", () => {
@@ -586,6 +788,7 @@ describe("PhoneLineController.stop", () => {
     expect(mock.listenerCount("callStateChanged")).toBe(1);
     expect(mock.listenerCount("daemonCommand")).toBe(1);
     expect(mock.listenerCount("commandStreamStatus")).toBe(1);
+    expect(mock.listenerCount("dialerRoleChanged")).toBe(1);
     expect(mock.callCount("connectCommandStream")).toBe(1);
 
     mock.emit("commandStreamStatus", { state: "closed", reason: "lost" });
@@ -600,7 +803,8 @@ describe("PhoneLineController.stop", () => {
     expect(mock.listenerCount("callStateChanged")).toBe(0);
     expect(mock.listenerCount("daemonCommand")).toBe(0);
     expect(mock.listenerCount("commandStreamStatus")).toBe(0);
-    expect(mock.callsFor("removeListener")).toHaveLength(3);
+    expect(mock.listenerCount("dialerRoleChanged")).toBe(0);
+    expect(mock.callsFor("removeListener")).toHaveLength(4);
     expect(mock.callCount("disconnectCommandStream")).toBe(1);
     expect(controller.status()).toMatchObject({
       connectionState: "stopped",

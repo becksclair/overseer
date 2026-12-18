@@ -67,6 +67,8 @@ export const phoneLineCallStateEventSchema = z
     audioRoute: phoneLineAudioRouteFieldSchema.optional(),
     hasDialerRole: z.boolean(),
     usbHeadsetConnected: z.boolean(),
+    /** Optional monotonic per-device sequence number used to discard out-of-order uploads. */
+    sequence: z.number().int().nonnegative().optional(),
     timestamp: z.iso.datetime({ offset: true }),
   })
   .strict();

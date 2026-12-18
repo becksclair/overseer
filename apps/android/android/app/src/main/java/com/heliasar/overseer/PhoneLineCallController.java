@@ -26,11 +26,13 @@ import androidx.annotation.RequiresApi;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -44,7 +46,7 @@ import java.util.function.Consumer;
 final class PhoneLineCallController {
     private static final String TAG = "PhoneLineCallController";
     private static final String PREFS_NAME = "overseer-phone-line-control";
-    private static final String PREF_AUTO_ANSWER_ENABLED = "auto_answer_enabled";
+    private static final String PREF_AUTO_ANSWER_DESIRED = "auto_answer_desired";
     private static final String PREF_ANSWER_RING_DELAY = "answer_ring_delay";
 
     interface StateListener {
@@ -74,6 +76,48 @@ final class PhoneLineCallController {
         String defaultDialerPackage
     ) {}
 
+    /**
+     * Tracks a single queued or running DTMF task so overlapping DTMF requests on the same call
+     * are ALL cancelled cleanly on hangup/disconnect and every cancelled task delivers exactly
+     * one failure ack.
+     */
+    static final class CancellableDtmfTask {
+        private final Consumer<PhoneLineDtmfPlayer.Result> callback;
+        private final AtomicBoolean delivered = new AtomicBoolean(false);
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private volatile Future<?> future;
+
+        CancellableDtmfTask(Consumer<PhoneLineDtmfPlayer.Result> callback) {
+            this.callback = callback;
+        }
+
+        void attachFuture(Future<?> future) {
+            this.future = future;
+            if (cancelled.get() && future != null) {
+                future.cancel(true);
+            }
+        }
+
+        boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        void cancel(String reason) {
+            cancelled.set(true);
+            Future<?> current = future;
+            if (current != null) {
+                current.cancel(true);
+            }
+            deliverOnce(PhoneLineDtmfPlayer.Result.failure("", reason));
+        }
+
+        void deliverOnce(PhoneLineDtmfPlayer.Result result) {
+            if (delivered.compareAndSet(false, true) && callback != null) {
+                callback.accept(result);
+            }
+        }
+    }
+
     private static volatile PhoneLineCallController instance;
 
     static PhoneLineCallController getInstance(Context context) {
@@ -94,13 +138,20 @@ final class PhoneLineCallController {
         t.setDaemon(true);
         return t;
     });
+    // Dedicated audio-route executor so API 34 CallEndpoint waits (up to 3 s) never block end_call.
+    private final ExecutorService audioRouteExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "overseer-phone-line-route");
+        t.setDaemon(true);
+        return t;
+    });
     // Dedicated DTMF executor so urgent end_call/answer/route commands never block behind DTMF sleeps.
     private final ExecutorService dtmfExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "overseer-phone-line-dtmf");
         t.setDaemon(true);
         return t;
     });
-    private final ConcurrentHashMap<String, Future<?>> activeDtmfFutures = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Set<CancellableDtmfTask>> activeDtmfTasks =
+        new ConcurrentHashMap<>();
     private final AtomicInteger fallbackCallSeq = new AtomicInteger(0);
     private final CopyOnWriteArrayList<StateListener> listeners = new CopyOnWriteArrayList<>();
 
@@ -132,21 +183,10 @@ final class PhoneLineCallController {
         );
         this.daemonTransport = new PhoneLineDaemonTransport(appContext, this);
 
-        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean roleHeld = isDialerRoleHeld(appContext);
-        boolean savedEnabled = roleHeld && prefs.getBoolean(PREF_AUTO_ANSWER_ENABLED, false);
-        int savedRings = prefs.getInt(
-            PREF_ANSWER_RING_DELAY,
-            PhoneLineAutoAnswerScheduler.DEFAULT_ANSWER_RING_DELAY
-        );
-        if (!roleHeld && prefs.getBoolean(PREF_AUTO_ANSWER_ENABLED, false)) {
-            prefs.edit().putBoolean(PREF_AUTO_ANSWER_ENABLED, false).apply();
-        }
-        autoAnswerScheduler.configure(savedEnabled, savedRings);
-
+        syncAutoAnswerFromPreferences();
         refreshAudioAndRoleMetadata();
         registerAudioDeviceWatcher();
-        if (roleHeld) {
+        if (isDialerRoleHeld(appContext)) {
             ensureTelephonyFallbackRegistered();
         }
     }
@@ -159,6 +199,10 @@ final class PhoneLineCallController {
         controlExecutor.execute(task);
     }
 
+    void executeAudioRouteAsync(Runnable task) {
+        audioRouteExecutor.execute(task);
+    }
+
     void executeDtmfAsync(
         String callId,
         String digits,
@@ -168,32 +212,49 @@ final class PhoneLineCallController {
         String key = (callId != null && !callId.isBlank())
             ? callId
             : (stateTracker.snapshot().callId() != null ? stateTracker.snapshot().callId() : "_primary");
+        CancellableDtmfTask task = new CancellableDtmfTask(callback);
+        Set<CancellableDtmfTask> bucket = activeDtmfTasks.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
+        bucket.add(task);
+
         Future<?> future = dtmfExecutor.submit(() -> {
             try {
+                if (task.isCancelled()) {
+                    task.deliverOnce(PhoneLineDtmfPlayer.Result.failure("", "Cancelled because cellular call ended"));
+                    return;
+                }
                 PhoneLineDtmfPlayer.Result result = sendDtmf(callId, digits, pauseMs);
-                callback.accept(result);
+                task.deliverOnce(result);
             } finally {
-                activeDtmfFutures.remove(key);
+                bucket.remove(task);
+                if (bucket.isEmpty()) {
+                    activeDtmfTasks.remove(key, bucket);
+                }
             }
         });
-        Future<?> previous = activeDtmfFutures.put(key, future);
-        if (previous != null && !previous.isDone()) {
-            // Do not cancel previous (per-call lock serializes); keep latest tracked.
-        }
+        task.attachFuture(future);
     }
 
     private void cancelActiveDtmf(String callId) {
+        String reason = "Cancelled because cellular call ended";
         if (callId == null || callId.isBlank()) {
-            for (Future<?> future : activeDtmfFutures.values()) {
-                future.cancel(true);
+            for (String key : new ArrayList<>(activeDtmfTasks.keySet())) {
+                Set<CancellableDtmfTask> removed = activeDtmfTasks.remove(key);
+                if (removed != null) {
+                    for (CancellableDtmfTask task : removed) {
+                        task.cancel(reason);
+                    }
+                }
             }
-            activeDtmfFutures.clear();
             return;
         }
-        Future<?> specific = activeDtmfFutures.remove(callId);
-        if (specific != null) specific.cancel(true);
-        Future<?> primary = activeDtmfFutures.remove("_primary");
-        if (primary != null) primary.cancel(true);
+        for (String targetKey : List.of(callId, "_primary")) {
+            Set<CancellableDtmfTask> removed = activeDtmfTasks.remove(targetKey);
+            if (removed != null) {
+                for (CancellableDtmfTask task : removed) {
+                    task.cancel(reason);
+                }
+            }
+        }
     }
 
     void addListener(StateListener listener) {
@@ -237,16 +298,47 @@ final class PhoneLineCallController {
         return boundService != null;
     }
 
-    PhoneLineAutoAnswerScheduler.Snapshot configureAutoAnswer(boolean enabled, int answerRingDelay) {
+    /**
+     * Persists desired auto-answer settings and applies them immediately when {@code ROLE_DIALER}
+     * is held. When {@code ROLE_DIALER} is not yet held, the ring delay / desired preference is
+     * stored safely while the runtime scheduler stays disarmed until {@code ROLE_DIALER} is granted.
+     */
+    PhoneLineAutoAnswerScheduler.Snapshot configureAutoAnswer(boolean desiredEnabled, int answerRingDelay) {
         int clamped = PhoneLineAutoAnswerScheduler.clampRingDelay(answerRingDelay);
-        // Never arm auto-answer on a phone that does not hold ROLE_DIALER.
-        boolean effectiveEnabled = enabled && isDialerRoleHeld(appContext) && clamped > 0;
+        boolean effectiveDesired = desiredEnabled && clamped > 0;
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(PREF_AUTO_ANSWER_ENABLED, effectiveEnabled)
+            .putBoolean(PREF_AUTO_ANSWER_DESIRED, effectiveDesired)
             .putInt(PREF_ANSWER_RING_DELAY, clamped)
             .apply();
-        return autoAnswerScheduler.configure(effectiveEnabled, clamped);
+        boolean runtimeEnabled = effectiveDesired && isDialerRoleHeld(appContext);
+        return autoAnswerScheduler.configure(runtimeEnabled, clamped);
+    }
+
+    /** Re-evaluates runtime auto-answer and daemon transport after ROLE_DIALER grant/revocation. */
+    void onDialerRoleStateChanged() {
+        boolean roleHeld = isDialerRoleHeld(appContext);
+        syncAutoAnswerFromPreferences();
+        if (roleHeld) {
+            ensureTelephonyFallbackRegistered();
+            daemonTransport.start();
+        } else {
+            autoAnswerScheduler.cancelForCall(null, "dialer_role_revoked");
+            daemonTransport.stop();
+        }
+        refreshAudioAndRoleMetadata();
+        notifyListeners(true);
+    }
+
+    private void syncAutoAnswerFromPreferences() {
+        SharedPreferences prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        int savedRings = prefs.getInt(
+            PREF_ANSWER_RING_DELAY,
+            PhoneLineAutoAnswerScheduler.DEFAULT_ANSWER_RING_DELAY
+        );
+        boolean desired = prefs.getBoolean(PREF_AUTO_ANSWER_DESIRED, savedRings > 0);
+        boolean runtimeEnabled = desired && savedRings > 0 && isDialerRoleHeld(appContext);
+        autoAnswerScheduler.configure(runtimeEnabled, savedRings);
     }
 
     void cancelAutoAnswer(String callId, String reason) {
@@ -255,6 +347,7 @@ final class PhoneLineCallController {
 
     void attachInCallService(PhoneLineInCallService service) {
         this.boundService = service;
+        syncAutoAnswerFromPreferences();
         refreshAudioAndRoleMetadata();
         if (isDialerRoleHeld(appContext)) {
             daemonTransport.start();
@@ -268,10 +361,6 @@ final class PhoneLineCallController {
             cancelActiveDtmf(null);
             autoAnswerScheduler.cancelForCall(null, "incall_service_unbound");
             if (!isDialerRoleHeld(appContext)) {
-                appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean(PREF_AUTO_ANSWER_ENABLED, false)
-                    .apply();
                 autoAnswerScheduler.configure(false, autoAnswerScheduler.snapshot().answerRingDelay());
                 daemonTransport.stop();
             }
@@ -456,12 +545,30 @@ final class PhoneLineCallController {
         AudioManager audioManager = appContext.getSystemService(AudioManager.class);
         if (audioManager == null) return false;
         AudioDeviceInfo[] devices = audioManager.getDevices(AudioManager.GET_DEVICES_ALL);
+
+        // Track USB_DEVICE entries by product name because Android exposes sink & source separately.
+        java.util.Set<String> usbSinks = new java.util.HashSet<>();
+        java.util.Set<String> usbSources = new java.util.HashSet<>();
         for (AudioDeviceInfo device : devices) {
             int type = device.getType();
-            if (type == AudioDeviceInfo.TYPE_USB_DEVICE
-                    || type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                        && type == AudioDeviceInfo.TYPE_USB_HEADSET)) {
+            CharSequence product = device.getProductName();
+            String name = product != null ? product.toString() : "";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                return true;
+            }
+            if (type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                if (device.isSink()) usbSinks.add(name);
+                if (device.isSource()) usbSources.add(name);
+            }
+        }
+        for (String name : usbSinks) {
+            if (usbSources.contains(name)
+                    && PhoneLineAudioRouteSelector.isUsbAudioHeadsetDevice(
+                        PhoneLineAudioRouteSelector.AUDIO_DEVICE_TYPE_USB_DEVICE,
+                        name,
+                        true,
+                        true
+                    )) {
                 return true;
             }
         }
@@ -500,7 +607,8 @@ final class PhoneLineCallController {
                 isAudioManagerUsbHeadsetPresent())) {
             return;
         }
-        controlExecutor.execute(() -> {
+        // Run on dedicated audioRouteExecutor so it never blocks remote endCall/answer on controlExecutor.
+        audioRouteExecutor.execute(() -> {
             PhoneLineInCallService current = boundService;
             if (current != null) {
                 current.requestAudioRoute(PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);

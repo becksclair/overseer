@@ -32,7 +32,17 @@ export type PhoneLineCallStateListener = (
 export type PhoneLineControlBridgeOptions = {
   commandTimeoutMs?: number;
   keepaliveIntervalMs?: number;
-  /** Optional pinned Android device ID authorized to act as the Redmi phone-line bridge. */
+  /**
+   * Explicitly pinned Android device ID authorized to operate the Redmi phone-line endpoints
+   * (`OVERSEER_PHONE_LINE_DEVICE_ID`).
+   *
+   * Strict fail-closed pinning invariant:
+   * - Device principals (`principal.kind === "device"`) are rejected with HTTP 403 unless
+   *   `authorizedDeviceId` is explicitly configured AND matches `principal.deviceId`.
+   * - Client-supplied `hasDialerRole: true` is never trusted from an unpinned or non-matching
+   *   device.
+   * - Remote commands are only routed to the explicitly pinned `authorizedDeviceId` (or `admin`).
+   */
   authorizedDeviceId?: string;
   now?: () => Date;
   createCommandId?: () => string;
@@ -79,6 +89,22 @@ function formatSseEvent(event: string, data: unknown, id?: string): string {
   lines.push(`event: ${event}`);
   lines.push(`data: ${JSON.stringify(data)}`);
   return `${lines.join("\n")}\n\n`;
+}
+
+function isStaleEvent(
+  incoming: PhoneLineCallStateEvent,
+  existing: PhoneLineCallStateEvent | undefined,
+): boolean {
+  if (!existing) return false;
+  if (incoming.sequence !== undefined && existing.sequence !== undefined) {
+    return incoming.sequence < existing.sequence;
+  }
+  const incomingMs = Date.parse(incoming.timestamp);
+  const existingMs = Date.parse(existing.timestamp);
+  if (Number.isFinite(incomingMs) && Number.isFinite(existingMs) && incomingMs < existingMs) {
+    return true;
+  }
+  return false;
 }
 
 async function readBoundedJson(request: Request, maxBytes: number): Promise<unknown> {
@@ -131,15 +157,6 @@ async function readBoundedJson(request: Request, maxBytes: number): Promise<unkn
 
 /**
  * Self-contained daemon bridge for Redmi phone-line call state streaming and remote call control.
- *
- * - Receives authoritative cellular call state events from the authorized Redmi Android client
- *   (`POST /v1/phone-line/call-state`) and fans them out to listeners (`onCallStateChange`) so
- *   Wave 3C's audio bridge can gate strictly on cellular call state.
- * - Streams remote call commands (`answer`, `end_call`, `place_call`, `send_dtmf`, `route_audio`)
- *   over an authenticated SSE channel (`GET /v1/phone-line/commands/stream`) and awaits explicit
- *   acks (`POST /v1/phone-line/commands/ack`) with bounded timeouts.
- * - Implements `PhoneCallControlAdapter` so `end_phone_call` and `send_dtmf` forward directly to
- *   the Redmi `InCallService`.
  */
 export class PhoneLineControlBridge {
   readonly #commandTimeoutMs: number;
@@ -169,16 +186,36 @@ export class PhoneLineControlBridge {
   /** Restricts device-scoped phone-line control routes to a single designated Android device ID. */
   setAuthorizedDeviceId(deviceId: string | null): void {
     this.#authorizedDeviceId = deviceId?.trim() || null;
+    if (this.#authorizedDeviceId && this.#activeDeviceId !== this.#authorizedDeviceId) {
+      this.#activeDeviceId = null;
+    }
   }
 
   authorizedDeviceId(): string | null {
     return this.#authorizedDeviceId;
   }
 
-  /** Checks whether a principal is permitted to operate the phone-line device endpoints. */
+  /** Explicitly releases the bound first-claim phone-line device slot. */
+  clearActiveDevice(): void {
+    this.#activeDeviceId = null;
+  }
+
+  /**
+   * Strictly fail-closed device authorization check:
+   * Rejects every `device` principal with HTTP 403 unless `authorizedDeviceId` is explicitly
+   * configured (`OVERSEER_PHONE_LINE_DEVICE_ID` or constructor/`setAuthorizedDeviceId`) AND
+   * matches `principal.deviceId`. Never trusts client-supplied `hasDialerRole: true` when unpinned.
+   */
   assertDeviceAuthorized(principal: PhoneLinePrincipal): void {
     if (principal.kind === "admin") return;
-    if (this.#authorizedDeviceId && principal.deviceId !== this.#authorizedDeviceId) {
+    if (!this.#authorizedDeviceId) {
+      throw new PhoneLineControlError(
+        "forbidden",
+        "Phone-line control requires an explicitly pinned authorizedDeviceId (OVERSEER_PHONE_LINE_DEVICE_ID).",
+        403,
+      );
+    }
+    if (principal.deviceId !== this.#authorizedDeviceId) {
       throw new PhoneLineControlError(
         "forbidden",
         "This Android device is not authorized for phone-line control.",
@@ -239,7 +276,10 @@ export class PhoneLineControlBridge {
     };
   }
 
-  /** Records an authoritative cellular call state event reported by the authorized Redmi client. */
+  /**
+   * Records an authoritative cellular call state event reported by the authorized Redmi client.
+   * Discards stale out-of-order snapshots (by monotonic `sequence` when present, else `timestamp`).
+   */
   recordCallState(
     rawEvent: unknown,
     deviceId: string,
@@ -256,35 +296,21 @@ export class PhoneLineControlBridge {
       );
     }
     const event = parsed.data;
+    const existingForDevice = this.#deviceStates.get(deviceId)?.event;
+    if (isStaleEvent(event, existingForDevice)) {
+      return existingForDevice!;
+    }
+
     const updatedAt = this.#now().toISOString();
     const previousActive = this.currentCallState();
     this.#deviceStates.set(deviceId, { event, updatedAt });
 
-    const currentActiveEntry = this.#activeDeviceId
-      ? this.#deviceStates.get(this.#activeDeviceId)
-      : undefined;
-    const currentActiveHoldsRole = currentActiveEntry?.event.hasDialerRole === true;
-    const currentActiveConnected =
-      this.#activeDeviceId !== null && this.#subscribers.has(this.#activeDeviceId);
-
-    // Never allow a device without ROLE_DIALER to steal the active phone-line slot from a
-    // device holding ROLE_DIALER, and never promote an unpinned non-dialer device unless it is
-    // already the active device or explicitly pinned via authorizedDeviceId.
     const isPinnedDevice =
       this.#authorizedDeviceId !== null && this.#authorizedDeviceId === deviceId;
-    const canOccupySlot =
-      isPinnedDevice ||
-      deviceId === "admin" ||
-      event.hasDialerRole ||
-      this.#activeDeviceId === deviceId;
-    const shouldPromote =
-      canOccupySlot &&
-      (this.#activeDeviceId === null ||
-        this.#activeDeviceId === deviceId ||
-        isPinnedDevice ||
-        (event.hasDialerRole && (!currentActiveHoldsRole || !currentActiveConnected)));
+    const isAdmin = deviceId === "admin";
+    const canOccupySlot = isPinnedDevice || isAdmin;
 
-    if (shouldPromote) {
+    if (canOccupySlot) {
       this.#activeDeviceId = deviceId;
       for (const listener of Array.from(this.#listeners)) {
         try {
@@ -662,39 +688,19 @@ export class PhoneLineControlBridge {
   #resolvedLineDeviceId(): string | null {
     if (this.#authorizedDeviceId) return this.#authorizedDeviceId;
     if (this.#activeDeviceId) return this.#activeDeviceId;
-    return this.#selectSubscriber()?.deviceId ?? null;
+    return null;
   }
 
-  #isEligibleSubscriber(subscriber: Subscriber): boolean {
-    if (this.#authorizedDeviceId) {
-      return subscriber.deviceId === this.#authorizedDeviceId || subscriber.deviceId === "admin";
-    }
-    const state = this.#deviceStates.get(subscriber.deviceId)?.event;
-    // Refuse to route commands to a non-dialer Android phone once it has reported hasDialerRole=false.
-    if (state && !state.hasDialerRole && subscriber.deviceId !== "admin") {
-      return false;
-    }
-    return true;
-  }
-
+  /**
+   * Strict fail-closed command target selection:
+   * - If `authorizedDeviceId` is pinned, ONLY that device (or `admin`) may receive commands.
+   * - When unpinned, only `admin` is eligible — never any unpinned Android device.
+   */
   #selectSubscriber(): Subscriber | undefined {
     if (this.#authorizedDeviceId) {
       return this.#subscribers.get(this.#authorizedDeviceId) ?? this.#subscribers.get("admin");
     }
-    if (this.#activeDeviceId) {
-      const preferred = this.#subscribers.get(this.#activeDeviceId);
-      if (preferred && this.#isEligibleSubscriber(preferred)) return preferred;
-    }
-    let best: Subscriber | undefined;
-    for (const subscriber of this.#subscribers.values()) {
-      if (!this.#isEligibleSubscriber(subscriber)) continue;
-      const state = this.#deviceStates.get(subscriber.deviceId)?.event;
-      if (state?.hasDialerRole) return subscriber;
-      if (!best || subscriber.connectedAtMs >= best.connectedAtMs) {
-        best = subscriber;
-      }
-    }
-    return best;
+    return this.#subscribers.get("admin");
   }
 
   #defaultTimeoutFor(command: PhoneLineCallCommand): number {

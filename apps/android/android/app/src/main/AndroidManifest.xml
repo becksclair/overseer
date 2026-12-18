@@ -90,6 +90,10 @@
             </intent-filter>
         </service>
 
+        <receiver
+            android:name=".PhoneLineCallNotificationReceiver"
+            android:exported="false" />
+
         <service android:name=".OverseerVoiceInteractionService"
             android:enabled="@bool/voice_interaction_enabled"
             android:exported="true" android:permission="android.permission.BIND_VOICE_INTERACTION">

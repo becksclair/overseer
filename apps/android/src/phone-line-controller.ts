@@ -68,7 +68,7 @@ export type NativePhoneLineControlPlugin = {
   }): Promise<NativePhoneLineCommandOutcome>;
   postCallStateToDaemon(state: PhoneLineCallStateEvent): Promise<unknown>;
   postCommandAckToDaemon(ack: PhoneLineCallCommandAck): Promise<unknown>;
-  connectCommandStream(): Promise<{ started: boolean }>;
+  connectCommandStream(): Promise<{ started: boolean; nativeManaged?: boolean }>;
   disconnectCommandStream(): Promise<{ stopped: boolean }>;
   addListener(
     eventName: "callStateChanged",
@@ -81,6 +81,10 @@ export type NativePhoneLineControlPlugin = {
   addListener(
     eventName: "commandStreamStatus",
     listener: (event: CommandStreamStatusEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "dialerRoleChanged",
+    listener: (event: DialerRoleStatus) => void,
   ): Promise<PluginListenerHandle>;
 };
 
@@ -129,6 +133,8 @@ function isTerminalStreamError(reason: string | undefined): boolean {
     reason === "HTTP_401" ||
     reason === "HTTP_403" ||
     reason === "DIALER_ROLE_REQUIRED" ||
+    reason.includes("HTTP_401") ||
+    reason.includes("HTTP_403") ||
     reason.includes("Enrollment is required")
   );
 }
@@ -137,9 +143,13 @@ function isTerminalStreamError(reason: string | undefined): boolean {
  * TypeScript controller bridging Android's native `PhoneLineControl` Capacitor plugin with
  * Overseer daemon `/v1/phone-line/call-state` and `/v1/phone-line/commands/*`.
  *
- * Automatically reconnects on transient network drops, coalesces call-state uploads, deduplicates
- * command IDs, and falls back to `"local_failsafe"` mode without ever disrupting native
- * `PhoneLineInCallService` or `PhoneLineInCallActivity`.
+ * - Automatically avoids duplicate call-state POSTs when native `PhoneLineDaemonTransport`
+ *   reports `nativeManaged: true`.
+ * - Retries transient call-state upload failures with bounded exponential backoff while retaining
+ *   the latest unsent snapshot.
+ * - Re-syncs auto-answer settings immediately whenever `ROLE_DIALER` is newly granted.
+ * - Deduplicates inbound `commandId`s and falls back to `"local_failsafe"` without ever
+ *   disrupting native `PhoneLineInCallService` or `PhoneLineInCallActivity`.
  */
 export class PhoneLineController {
   readonly #plugin: NativePhoneLineControlPlugin;
@@ -153,14 +163,18 @@ export class PhoneLineController {
   #started = false;
   #startEpoch = 0;
   #streamConnected = false;
+  #nativeManagedUploads = false;
   #connectionState: PhoneLineBridgeConnectionState = "stopped";
   #lastError: string | null = null;
   #lastCallState: PhoneLineCallStateEvent | null = null;
+  #lastSyncedSettings: Pick<PhoneLineSettings, "answerRingDelay"> | null = null;
   #reconnectAttempt = 0;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
   #pendingStateUpload: PhoneLineCallStateEvent | null = null;
   #uploadingState = false;
+  #stateUploadRetryAttempt = 0;
+  #stateUploadRetryTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #seenCommands = new Map<string, PhoneLineCallCommandAck | null>();
 
   constructor(options: PhoneLineControllerOptions = {}) {
@@ -185,8 +199,10 @@ export class PhoneLineController {
     return this.#plugin.getDialerRoleStatus();
   }
 
-  requestDialerRole(): Promise<DialerRoleStatus> {
-    return this.#plugin.requestDialerRole();
+  async requestDialerRole(): Promise<DialerRoleStatus> {
+    const status = await this.#plugin.requestDialerRole();
+    await this.#applyDialerRoleChange(status);
+    return status;
   }
 
   openDefaultAppsSettings(): Promise<DialerRoleStatus> {
@@ -201,10 +217,27 @@ export class PhoneLineController {
     return this.#plugin.requestPhonePermissions();
   }
 
+  /**
+   * Re-checks `ROLE_DIALER` status (e.g. after returning from Android Default Apps settings or
+   * role prompt), starts/stops the bridge accordingly, and immediately re-syncs auto-answer
+   * settings so granting `ROLE_DIALER` activates auto-answer without another manual save.
+   */
+  async refreshRoleAndSync(
+    settings?: Pick<PhoneLineSettings, "answerRingDelay">,
+  ): Promise<DialerRoleStatus> {
+    if (settings) {
+      this.#lastSyncedSettings = { answerRingDelay: settings.answerRingDelay };
+    }
+    const role = await this.#plugin.getDialerRoleStatus();
+    await this.#applyDialerRoleChange(role);
+    return role;
+  }
+
   async syncSettings(
     settings: Pick<PhoneLineSettings, "answerRingDelay">,
     options: { enabled?: boolean } = {},
   ): Promise<AutoAnswerStatus> {
+    this.#lastSyncedSettings = { answerRingDelay: settings.answerRingDelay };
     const role = await this.#plugin.getDialerRoleStatus().catch(() => ({
       available: false,
       held: false,
@@ -222,7 +255,9 @@ export class PhoneLineController {
     this.#started = true;
     const epoch = ++this.#startEpoch;
     this.#reconnectAttempt = 0;
+    this.#stateUploadRetryAttempt = 0;
     this.#streamConnected = false;
+    this.#nativeManagedUploads = false;
     this.#setStatus("connecting", null);
 
     const handles = await Promise.all([
@@ -235,6 +270,9 @@ export class PhoneLineController {
       this.#plugin.addListener("commandStreamStatus", (event) => {
         this.#handleStreamStatus(event);
       }),
+      this.#plugin.addListener("dialerRoleChanged", (role) => {
+        void this.#applyDialerRoleChange(role);
+      }),
     ]);
 
     // Guard against concurrent stop() while addListener promises were in flight.
@@ -244,6 +282,9 @@ export class PhoneLineController {
     }
     this.#handles = handles;
 
+    await this.#connectStream();
+    if (!this.#started || this.#startEpoch !== epoch) return;
+
     try {
       const initial = await this.#plugin.getCallState();
       if (!this.#started || this.#startEpoch !== epoch) return;
@@ -251,9 +292,6 @@ export class PhoneLineController {
     } catch (error) {
       this.#onError?.(error);
     }
-
-    if (!this.#started || this.#startEpoch !== epoch) return;
-    await this.#connectStream();
   }
 
   async stop(): Promise<void> {
@@ -261,14 +299,35 @@ export class PhoneLineController {
     this.#started = false;
     this.#startEpoch += 1;
     this.#streamConnected = false;
+    this.#nativeManagedUploads = false;
     this.#pendingStateUpload = null;
     this.#clearReconnectTimer();
+    this.#clearStateUploadRetryTimer();
     const handles = this.#handles;
     this.#handles = [];
     await Promise.allSettled(handles.map((handle) => handle.remove()));
     await this.#plugin.disconnectCommandStream().catch(() => undefined);
     this.#reconnectAttempt = 0;
+    this.#stateUploadRetryAttempt = 0;
     this.#setStatus("stopped", null);
+  }
+
+  async #applyDialerRoleChange(role: DialerRoleStatus): Promise<void> {
+    if (role.held) {
+      if (this.#lastSyncedSettings) {
+        await this.#plugin
+          .configureAutoAnswer({
+            enabled: this.#lastSyncedSettings.answerRingDelay > 0,
+            answerRingDelay: this.#lastSyncedSettings.answerRingDelay,
+          })
+          .catch((error) => this.#onError?.(error));
+      }
+      if (!this.#started) {
+        await this.start().catch((error) => this.#onError?.(error));
+      }
+    } else if (this.#started) {
+      await this.stop().catch((error) => this.#onError?.(error));
+    }
   }
 
   #handleNativeCallState(rawEvent: unknown): void {
@@ -279,10 +338,11 @@ export class PhoneLineController {
     }
     this.#lastCallState = parsed.data;
     this.#emitStatus();
-    if (!this.#started) return;
+    if (!this.#started || this.#nativeManagedUploads) return;
 
     // Coalesce queued uploads to the latest authoritative cellular state snapshot.
     this.#pendingStateUpload = parsed.data;
+    this.#clearStateUploadRetryTimer();
     if (this.#uploadingState) return;
     void this.#drainStateUploads();
   }
@@ -290,23 +350,62 @@ export class PhoneLineController {
   async #drainStateUploads(): Promise<void> {
     this.#uploadingState = true;
     try {
-      while (this.#started && this.#pendingStateUpload) {
+      while (this.#started && !this.#nativeManagedUploads && this.#pendingStateUpload) {
         const next = this.#pendingStateUpload;
         this.#pendingStateUpload = null;
         try {
           await this.#plugin.postCallStateToDaemon(next);
+          this.#stateUploadRetryAttempt = 0;
           if (this.#started && this.#streamConnected && this.#connectionState !== "connected") {
             this.#setStatus("connected", null);
           }
         } catch (error) {
           this.#onError?.(error);
+          const reason = sanitizeAckError(error);
           if (this.#started) {
-            this.#setStatus("local_failsafe", sanitizeAckError(error));
+            this.#setStatus("local_failsafe", reason);
+            if (!isTerminalStreamError(reason)) {
+              // Retain latest unsent snapshot and schedule bounded exponential-backoff retry.
+              if (this.#pendingStateUpload === null) {
+                this.#pendingStateUpload = next;
+              }
+              this.#scheduleStateUploadRetry();
+            }
           }
+          return;
         }
       }
     } finally {
       this.#uploadingState = false;
+    }
+  }
+
+  #scheduleStateUploadRetry(): void {
+    if (!this.#started || this.#nativeManagedUploads || this.#stateUploadRetryTimer !== undefined) {
+      return;
+    }
+    const delayMs = Math.min(
+      this.#initialReconnectDelayMs * 2 ** this.#stateUploadRetryAttempt,
+      this.#maxReconnectDelayMs,
+    );
+    this.#stateUploadRetryAttempt += 1;
+    this.#stateUploadRetryTimer = setTimeout(() => {
+      this.#stateUploadRetryTimer = undefined;
+      if (
+        this.#started &&
+        !this.#nativeManagedUploads &&
+        this.#pendingStateUpload &&
+        !this.#uploadingState
+      ) {
+        void this.#drainStateUploads();
+      }
+    }, delayMs);
+  }
+
+  #clearStateUploadRetryTimer(): void {
+    if (this.#stateUploadRetryTimer !== undefined) {
+      clearTimeout(this.#stateUploadRetryTimer);
+      this.#stateUploadRetryTimer = undefined;
     }
   }
 
@@ -427,10 +526,12 @@ export class PhoneLineController {
     if (!this.#started) return;
     if (event.state === "connected") {
       this.#clearReconnectTimer();
+      this.#clearStateUploadRetryTimer();
       this.#reconnectAttempt = 0;
+      this.#stateUploadRetryAttempt = 0;
       this.#streamConnected = true;
       this.#setStatus("connected", null);
-      if (this.#lastCallState) {
+      if (this.#lastCallState && !this.#nativeManagedUploads) {
         this.#handleNativeCallState(this.#lastCallState);
       }
       return;
@@ -450,7 +551,8 @@ export class PhoneLineController {
     if (!this.#started) return;
     this.#setStatus("connecting", this.#lastError);
     try {
-      await this.#plugin.connectCommandStream();
+      const result = await this.#plugin.connectCommandStream();
+      this.#nativeManagedUploads = result.nativeManaged === true;
     } catch (error) {
       this.#onError?.(error);
       const reason = sanitizeAckError(error);

@@ -304,6 +304,18 @@ const phoneLineController =
   Capacitor.getPlatform() === "android"
     ? new PhoneLineController({ onError: () => undefined })
     : undefined;
+let latestPhoneLineSettings: PhoneLineSettings | undefined;
+async function refreshPhoneLineRoleAndSync(): Promise<void> {
+  if (!enrolled || !phoneLineController) return;
+  try {
+    const settings =
+      latestPhoneLineSettings ?? (await Native.getPhoneLineSettings().catch(() => undefined));
+    if (settings) latestPhoneLineSettings = settings;
+    await phoneLineController.refreshRoleAndSync(settings);
+  } catch {
+    // Phone-line sync is best-effort and never blocks regular Android app startup.
+  }
+}
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const enrollment = $("#enrollment");
 const voice = $("#voice");
@@ -3374,11 +3386,13 @@ async function loadSettings() {
     personas: capabilities.personas,
     get: async () => {
       const settings = await Native.getPhoneLineSettings();
+      latestPhoneLineSettings = settings;
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
     put: async (body) => {
       const settings = await Native.putPhoneLineSettings(body);
+      latestPhoneLineSettings = settings;
       void phoneLineController?.syncSettings(settings).catch(() => undefined);
       return settings;
     },
@@ -3570,12 +3584,11 @@ async function displayApp(status: EnrollmentStatus) {
   settingsPanel.hidden = !status.enrolled;
   serviceOrigin = enrolled ? status.origin : undefined;
   if (enrolled && phoneLineController) {
-    // Only connect the phone-line bridge on dedicated devices holding ROLE_DIALER.
-    void phoneLineController
-      .getDialerRoleStatus()
-      .then((role) => (role.held ? phoneLineController.start() : phoneLineController.stop()))
-      .catch(() => undefined);
+    // Only connect the phone-line bridge on dedicated devices holding ROLE_DIALER,
+    // and re-sync answerRingDelay immediately when the role is held.
+    void refreshPhoneLineRoleAndSync();
   } else {
+    latestPhoneLineSettings = undefined;
     void phoneLineController?.stop().catch(() => undefined);
   }
   syncHealthPolling();
@@ -3994,6 +4007,7 @@ void Native.addListener("foregroundReady", (event) => {
     void refreshMusicPlaybackAccess().catch(showError);
     void refreshDefaultAssistantAccess().catch(showError);
     void refreshScreen().catch(showError);
+    void refreshPhoneLineRoleAndSync();
   }
   syncHealthPolling();
   if (event.assistantLaunch) {

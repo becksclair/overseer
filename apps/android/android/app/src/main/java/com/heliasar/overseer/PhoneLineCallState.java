@@ -1,12 +1,14 @@
 package com.heliasar.overseer;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Authoritative cellular call state model and fail-safe state tracker.
+ * Authoritative cellular call state model, deterministic primary-call selector, and fail-safe
+ * state tracker with monotonic sequence numbers.
  *
  * CRITICAL GATE (#19/#20): Cellular call state transitions ONLY from Android {@code InCallService}
  * or {@code TelephonyCallback} cellular call lifecycle events — NEVER from USB audio endpoint or
@@ -42,6 +44,8 @@ final class PhoneLineCallState {
     static final int TELEPHONY_CALL_STATE_RINGING = 1;
     static final int TELEPHONY_CALL_STATE_OFFHOOK = 2;
 
+    record CallEntry(String callId, int telecomState) {}
+
     record Snapshot(
         String callId,
         String state,
@@ -53,6 +57,7 @@ final class PhoneLineCallState {
         boolean usbHeadsetConnected,
         long connectTimeMillis,
         String disconnectCauseLabel,
+        long sequence,
         long timestampMs
     ) {
         /** Serializes strictly to the protocol {@code phoneLineCallStateEventSchema} shape. */
@@ -67,11 +72,12 @@ final class PhoneLineCallState {
             }
             obj.put("hasDialerRole", hasDialerRole);
             obj.put("usbHeadsetConnected", usbHeadsetConnected);
+            obj.put("sequence", sequence);
             obj.put("timestamp", Instant.ofEpochMilli(timestampMs).toString());
             return obj;
         }
 
-        /** Stable key of protocol fields (excluding timestamp) used to deduplicate uploads/events. */
+        /** Stable key of protocol fields (excluding timestamp/sequence) used to deduplicate uploads/events. */
         String protocolContentKey() {
             return String.valueOf(callId)
                 + "|" + state
@@ -106,6 +112,41 @@ final class PhoneLineCallState {
     }
 
     /**
+     * Shared deterministic primary-call selector used by BOTH current-state reporting and
+     * omitted-callId {@code endCall}: prioritizes ACTIVE > DIALING/CONNECTING > RINGING > HOLDING,
+     * optionally excluding already-disconnected calls.
+     */
+    static String selectPrimaryCallId(List<CallEntry> orderedCalls, boolean excludeDisconnected) {
+        if (orderedCalls == null || orderedCalls.isEmpty()) return null;
+        String activeId = null;
+        String dialingId = null;
+        String ringingId = null;
+        String holdingId = null;
+        String fallbackId = null;
+
+        for (CallEntry entry : orderedCalls) {
+            if (entry == null || entry.callId() == null) continue;
+            int s = entry.telecomState();
+            if (excludeDisconnected && s == TELECOM_STATE_DISCONNECTED) continue;
+            if (fallbackId == null) fallbackId = entry.callId();
+            if (s == TELECOM_STATE_ACTIVE && activeId == null) {
+                activeId = entry.callId();
+            } else if ((s == TELECOM_STATE_DIALING || s == TELECOM_STATE_CONNECTING) && dialingId == null) {
+                dialingId = entry.callId();
+            } else if ((s == TELECOM_STATE_RINGING || s == TELECOM_STATE_SIMULATED_RINGING) && ringingId == null) {
+                ringingId = entry.callId();
+            } else if (s == TELECOM_STATE_HOLDING && holdingId == null) {
+                holdingId = entry.callId();
+            }
+        }
+        if (activeId != null) return activeId;
+        if (dialingId != null) return dialingId;
+        if (ringingId != null) return ringingId;
+        if (holdingId != null) return holdingId;
+        return fallbackId;
+    }
+
+    /**
      * Tracks authoritative cellular call state separately from USB audio/role metadata so
      * audio route updates can never fabricate or override cellular call state.
      */
@@ -120,6 +161,7 @@ final class PhoneLineCallState {
         private boolean usbHeadsetConnected;
         private long connectTimeMillis;
         private String disconnectCauseLabel;
+        private long sequence = 0L;
         private long timestampMs;
 
         Tracker(long initialTimestampMs) {
@@ -138,6 +180,7 @@ final class PhoneLineCallState {
                 usbHeadsetConnected,
                 connectTimeMillis,
                 disconnectCauseLabel,
+                sequence,
                 timestampMs
             );
         }
@@ -162,6 +205,7 @@ final class PhoneLineCallState {
                 : null;
             this.connectTimeMillis = nextConnectTimeMillis;
             this.disconnectCauseLabel = nextDisconnectCauseLabel;
+            this.sequence++;
             this.timestampMs = nowMs;
             return snapshot();
         }
@@ -175,6 +219,7 @@ final class PhoneLineCallState {
             this.callerDisplayName = null;
             this.connectTimeMillis = 0L;
             this.disconnectCauseLabel = null;
+            this.sequence++;
             this.timestampMs = nowMs;
             return snapshot();
         }
@@ -193,6 +238,7 @@ final class PhoneLineCallState {
             if (STATE_IDLE.equals(mapped)) {
                 if (STATE_RINGING.equals(this.state) || STATE_ACTIVE.equals(this.state) || STATE_DIALING.equals(this.state)) {
                     this.state = STATE_ENDED;
+                    this.sequence++;
                     this.timestampMs = nowMs;
                     return snapshot();
                 }
@@ -216,6 +262,7 @@ final class PhoneLineCallState {
             if (normalized != null) {
                 this.callerNumber = normalized;
             }
+            this.sequence++;
             this.timestampMs = nowMs;
             return snapshot();
         }
@@ -237,6 +284,7 @@ final class PhoneLineCallState {
             this.audioRoute = nextAudioRoute;
             this.usbHeadsetConnected = nextUsbHeadsetConnected;
             this.hasDialerRole = nextHasDialerRole;
+            this.sequence++;
             this.timestampMs = nowMs;
             return true;
         }

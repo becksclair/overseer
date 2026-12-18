@@ -26,9 +26,10 @@ import org.json.JSONObject;
  * Process-level native HTTP+SSE daemon transport for the dedicated Redmi phone-line device.
  *
  * Runs completely independently of Capacitor WebView / {@link MainActivity} lifecycle so that
- * locked-screen or backgrounded calls continue streaming authoritative cellular call states and
- * receiving/acking remote call commands (`answer`, `end_call`, `place_call`, `send_dtmf`,
- * `route_audio`) even if the WebView is frozen or destroyed.
+ * locked-screen or backgrounded calls continue streaming authoritative cellular call states
+ * (with bounded exponential-backoff retry on transient upload failure) and receiving/acking
+ * remote call commands (`answer`, `end_call`, `place_call`, `send_dtmf`, `route_audio`) even if
+ * the WebView is frozen or destroyed.
  */
 final class PhoneLineDaemonTransport {
     private static final String TAG = "PhoneLineDaemonTransport";
@@ -94,6 +95,8 @@ final class PhoneLineDaemonTransport {
     private PhoneLineCallState.Snapshot pendingStateUpload;
     private String lastUploadedContentKey;
     private boolean stateUploadInFlight;
+    private int stateUploadRetryAttempt;
+    private ScheduledFuture<?> stateUploadRetryFuture;
 
     private final Object dedupLock = new Object();
     private final Map<String, JSONObject> seenCommands = new LinkedHashMap<>(64, 0.75f, false) {
@@ -139,6 +142,14 @@ final class PhoneLineDaemonTransport {
             reconnectAttempt = 0;
             cancelActiveStreamLocked();
         }
+        synchronized (stateUploadLock) {
+            pendingStateUpload = null;
+            stateUploadRetryAttempt = 0;
+            if (stateUploadRetryFuture != null) {
+                stateUploadRetryFuture.cancel(false);
+                stateUploadRetryFuture = null;
+            }
+        }
     }
 
     void queueCallStateUpload(PhoneLineCallState.Snapshot snapshot, boolean force) {
@@ -150,6 +161,10 @@ final class PhoneLineDaemonTransport {
                 return;
             }
             pendingStateUpload = snapshot;
+            if (stateUploadRetryFuture != null) {
+                stateUploadRetryFuture.cancel(false);
+                stateUploadRetryFuture = null;
+            }
             if (stateUploadInFlight) return;
             stateUploadInFlight = true;
         }
@@ -171,11 +186,46 @@ final class PhoneLineDaemonTransport {
                 postCallStateSync(next.toProtocolJson());
                 synchronized (stateUploadLock) {
                     lastUploadedContentKey = next.protocolContentKey();
+                    stateUploadRetryAttempt = 0;
                 }
             } catch (Exception error) {
                 Log.w(TAG, "Failed uploading phone-line call state: " + error.getMessage());
+                boolean terminal = isTerminalHttpError(error);
+                synchronized (stateUploadLock) {
+                    stateUploadInFlight = false;
+                    if (!terminal && isRunning()) {
+                        // Preserve latest unsent snapshot so a transient error never leaves the daemon stale.
+                        if (pendingStateUpload == null) {
+                            pendingStateUpload = next;
+                        }
+                        int attempt = stateUploadRetryAttempt++;
+                        long delayMs = Math.min(INITIAL_RECONNECT_MS << Math.min(attempt, 4), MAX_RECONNECT_MS);
+                        if (stateUploadRetryFuture != null) {
+                            stateUploadRetryFuture.cancel(false);
+                        }
+                        stateUploadRetryFuture = reconnectExecutor.schedule(this::triggerRetryUpload, delayMs, TimeUnit.MILLISECONDS);
+                    }
+                }
+                return;
             }
         }
+    }
+
+    private void triggerRetryUpload() {
+        synchronized (stateUploadLock) {
+            stateUploadRetryFuture = null;
+            if (!isRunning() || pendingStateUpload == null || stateUploadInFlight) return;
+            stateUploadInFlight = true;
+        }
+        stateHttpExecutor.execute(this::drainStateUploads);
+    }
+
+    private static boolean isTerminalHttpError(Exception error) {
+        if (error instanceof IllegalStateException) return true;
+        if (error instanceof SecureCredentialPlugin.HttpStatusException http) {
+            return http.code == 401 || http.code == 403;
+        }
+        return false;
     }
 
     JSONObject postCallStateSync(JSONObject body) throws Exception {
@@ -378,7 +428,6 @@ final class PhoneLineDaemonTransport {
                 if (cachedAck != null) postCommandAckAsync(cachedAck);
                 return;
             }
-            // Insert placeholder immediately to block concurrent duplicate dispatch.
             seenCommands.put(commandId, null);
         }
 
@@ -393,6 +442,17 @@ final class PhoneLineDaemonTransport {
             return;
         }
 
+        if ("route_audio".equals(type)) {
+            String route = cmd.optString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET);
+            // Dedicated audio-route executor so 3 s CallEndpoint waits never block end_call/answer.
+            controller.executeAudioRouteAsync(() -> {
+                PhoneLineCallController.CommandOutcome outcome = controller.routeAudio(route, false);
+                JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
+                cacheAndSendAck(commandId, ack);
+            });
+            return;
+        }
+
         controller.executeControlAsync(() -> {
             PhoneLineCallController.CommandOutcome outcome = switch (type) {
                 case "answer" -> controller.answerCall(optNullableString(cmd, "callId"), false);
@@ -402,10 +462,6 @@ final class PhoneLineDaemonTransport {
                     false
                 );
                 case "place_call" -> controller.placeCall(cmd.optString("phoneNumber", ""), false);
-                case "route_audio" -> controller.routeAudio(
-                    cmd.optString("route", PhoneLineAudioRouteSelector.ROUTE_USB_HEADSET),
-                    false
-                );
                 default -> PhoneLineCallController.CommandOutcome.failure("Unsupported command type: " + type);
             };
             JSONObject ack = buildAckJson(commandId, outcome.ok(), outcome.error(), null);
