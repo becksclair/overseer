@@ -1063,6 +1063,7 @@ describe("parseBridgeCliEnv", () => {
       bearerToken: "bridge-token",
       overseerUrl: "http://127.0.0.1:43123",
       sni: "vocalis.local",
+      callStatePollMs: 250,
     });
     expect("ipv4CachePath" in config).toBe(false);
   });
@@ -1083,6 +1084,7 @@ describe("parseBridgeCliEnv", () => {
       overseerUrl: "http://127.0.0.1:45555",
       ipv4CachePath: "/tmp/vocalis-cache.json",
       sni: "vocalis.test",
+      callStatePollMs: 250,
     });
   });
 

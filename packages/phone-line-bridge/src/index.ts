@@ -96,4 +96,18 @@ export {
   type WebRtcAudioPeerFactory,
 } from "./bridge.ts";
 
-export { parseBridgeCliEnv, type BridgeCliConfig } from "./cli.ts";
+export {
+  createOverseerCallStateSubscriber,
+  createOverseerControlSessionAllocator,
+  createStandalonePhoneLineBridge,
+  DEFAULT_CALL_STATE_POLL_MS,
+  DEFAULT_OVERSEER_CONTROL_URL,
+  parseBridgeCliEnv,
+  runPhoneLineBridgeCli,
+  type BridgeCliConfig,
+  type OverseerCallStateSubscriber,
+  type OverseerCallStateSubscriberOptions,
+  type RunPhoneLineBridgeCliOptions,
+  type StandalonePhoneLineBridge,
+  type StandalonePhoneLineBridgeOptions,
+} from "./cli.ts";
