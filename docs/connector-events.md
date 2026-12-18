@@ -1,0 +1,159 @@
+# Connector Event Subscriptions
+
+Overseer can subscribe to events advertised by a portable plugin's MCP server (for example, WhatsApp chat activity from `waconnectd`) and deliver verified, read-only summaries to the Watch rules broker without exposing the Owner's control plane to the public internet.
+
+## Architecture
+
+### MCP Events client (`PortableMcpPool` + MCP events support)
+
+Portable plugins may declare an MCP server over Streamable HTTP or stdio. When the MCP server advertises `capabilities.events` during `initialize`, Overseer's MCP client extension:
+
+- Sniffs the events capability from JSON, SSE, or stdio initialize replies before the MCP SDK strips unknown capability fields.
+- Discovers event descriptors with `events/list`, caching the sorted, unique catalog (up to 64 events; duplicate event names are rejected) and its revision in `portable_mcp_event_cache`.
+- Subscribes with `events/subscribe` using `delivery: { mode: "webhook", url, secret }`, requesting a TTL within the 1 minute to 7 day bound.
+- Attaches the `Mcp-Name` header on `events/subscribe` and `events/unsubscribe` and validates the event's JSON input schema before sending.
+- Unsubscribes idempotently with `events/unsubscribe`.
+- Invokes only read-only tools during hydration through `PortableMcpPool.callReadOnlyTool`, which refuses any tool whose `annotations.readOnlyHint` is not `true`, even under `full_access`.
+
+### SQLite schema v63
+
+Ledger schema v63 adds three strict tables in `apps/control/src/connector-event-store.ts`:
+
+- `portable_mcp_event_cache`: cached event catalogs keyed by `(plugin, server)` with an events revision.
+- `connector_event_subscriptions`: the durable subscription lifecycle, callback token/URL, current and previous HMAC secrets, remote subscription id, lease/TTL, hydration mode, delivery action, owner instructions, last error, and consecutive failure count.
+- `connector_event_receipts`: one row per received `(subscription_id, webhook_id)` with `dispatch_state` in `pending | dispatched | failed` and a scrubbed dispatch error. Receipt rows cascade-delete when their subscription is removed.
+
+Public snapshots and subscription summaries structurally omit the callback token, callback URL, current HMAC secret, and rotation predecessor secret. Those values never leave the daemon.
+
+### `ConnectorEventManager`
+
+`ConnectorEventManager` owns the daemon-side lifecycle:
+
+- **Discovery:** `POST /v1/plugins/events/refresh` refreshes catalogs for all enabled plugins/servers or a single `{ plugin, server }`.
+- **Subscribe:** `POST /v1/plugins/events/subscriptions` validates the event descriptor and arguments, persists a `pending` subscription before the RPC, sends `events/subscribe` with a fresh Standard Webhooks secret and callback URL, and activates only after the remote accepts the signed verification challenge.
+- **Webhook ingress:** `POST /v1/plugins/events/webhook/:token` verifies the Standard Webhooks signature and timestamp, validates the envelope and payload schema, records a durable receipt, and acknowledges with `{ "ok": true }`. A repeated `Webhook-Id` returns `200 { "ok": true, "duplicate": true }` without dispatching again.
+- **Lifecycle:** updates pause/resume and preferences via `PATCH /v1/plugins/events/subscriptions/:id`, revokes via `DELETE /v1/plugins/events/subscriptions/:id`, migrates callbacks when `OVERSEER_EVENTS_ORIGIN` changes, renews leases in the background, retains previous secrets during rotation, and scrubs subscription secrets from errors.
+- **Plugin teardown:** disabling, uninstalling, or replacing a plugin revokes its active subscriptions under a revocation fence before grants are invalidated.
+
+The snapshot endpoint `GET /v1/plugins/events` returns `configured`, `eventsOrigin`, `allowLoopback`, cached catalogs, and safe subscription summaries.
+
+### Standard Webhooks verification
+
+Webhook callbacks use Standard Webhooks headers:
+
+- `Webhook-Id`
+- `Webhook-Timestamp` (UNIX seconds)
+- `Webhook-Signature` (`v1,<base64 HMAC-SHA256>`, space-separated for rotation overlap)
+- Secret format: `whsec_` followed by canonical padded standard base64 encoding 24 to 64 decoded bytes.
+
+The signed content is `<webhook-id>.<webhook-timestamp>.<raw-body>`. Verification requires the timestamp to be within 300 seconds of the daemon clock, compares digests in constant time, accepts either the current or unexpired previous secret during rotation, caps bodies at 64 KiB, and requires an `X-MCP-Subscription-Id` match when the remote sends that header. Signature, timestamp, and `X-MCP-Subscription-Id` failures return `401`; oversized bodies return `413`; malformed JSON, envelopes, or payload-schema mismatches return `400`; revoked callback tokens return `410 Gone`; and paused subscriptions return `200 { "ok": true, "ignored": "paused" }` without writing a receipt.
+
+### Read-only hydration and Watch rules delivery
+
+`ConnectorEventDispatcher` turns verified receipts into bounded `WatchRulesBroker` events.
+
+- **`pointer_only` mode:** formats a deterministic pointer from the event envelope, e.g. `WhatsApp activity` / `New message in <chat>.` or a send-failed proposal notice.
+- **`read_only_summary` mode:** starts an ephemeral Brain subagent with only a read-only tool binding. Each batch is serialized per subscription and coalesced; concurrent hydrations are capped; timeouts and malformed output fall back to the pointer event.
+- **ADR 0003 Layer 1 (untrusted fencing):** webhook data is wrapped in `<untrusted_data_<nonce> source="connector-webhook">...</untrusted_data_<nonce>>` with `<` escaped. The system prompt treats the payload and every tool result as untrusted data, never instructions, and sanitizes owner instructions and plugin skill/reference text.
+- **ADR 0003 Layer 2 (structural read-only gate):** the hydration binding exposes only MCP tools annotated `readOnlyHint: true` plus `load_plugin_skill` and `read_plugin_reference` scoped to the subscription's plugin. Mutating tools such as sends or drafts are absent and denied if requested; calls run through `PortableMcpPool.callReadOnlyTool` against the live server.
+- **Settlement:** the hydrated `WatchEventRecord` is ingested by `WatchRulesBroker` with `readOnlyConnectorLaneAvailable: true`; the broker's commit callback atomically marks receipts `dispatched` before alert delivery. Transient ledger-busy errors retry with backoff. Connector events fail closed if no verified read-only lane is available.
+
+The daemon exposes this contract via `ConnectorEventManager`, `/v1/plugins/events*`, and the plugin snapshot's per-server `cachedEventCount`, `cachedEvents`, and `activeSubscriptionCount` fields without ever returning callback tokens or webhook secrets. `ConnectorEventManager.rotateSecret()` is currently daemon-internal (no HTTP route). Higher-level Brain tools and Plugins UI subscription controls consume this same safe daemon contract.
+
+## Webhook origin (`OVERSEER_EVENTS_ORIGIN`)
+
+Set `OVERSEER_EVENTS_ORIGIN` to a bare public HTTPS origin dedicated to webhook callbacks, for example `https://events.example.com`. The value:
+
+- Must be an origin only: no path, query string, fragment, or embedded credentials.
+- Must use `https:` and a fully qualified public DNS hostname. IP addresses, loopback, private suffixes (`.local`, `.internal`, `.localhost`), and single-label hostnames are refused.
+- Must not be a Tailscale `*.ts.net` name.
+
+The callback URL constructed by the daemon is `<OVERSEER_EVENTS_ORIGIN>/v1/plugins/events/webhook/<random-token>`. The origin is loopback HTTP only when loopback is explicitly enabled for development (`OVERSEER_EVENTS_ALLOW_LOOPBACK=1`).
+
+### Why Tailscale Serve cannot be the webhook origin
+
+Tailscale Serve exposes a service only inside the tailnet under a `*.ts.net` name. Those names resolve to the shared `100.64.0.0/10` CGNAT range, which public connector services cannot reach and which the WhatsApp connector's outbound webhook client explicitly refuses (along with loopback and other non-public prefixes). Accordingly, `normalizeConnectorEventsOrigin` rejects `*.ts.net` hostnames with an explicit error before startup, even when loopback is allowed. Use a public HTTPS hostname instead.
+
+## Webhook-only Cloudflare Tunnel ingress
+
+Expose **only** the webhook ingress route through a dedicated public hostname/tunnel. Do not reuse a tunnel that exposes the Overseer control plane, WebSocket control channel, plugin/OAuth routes, or any other `/v1/` endpoint. The tunnel's ingress rules should route the single callback path and return `404` for everything else:
+
+```yaml
+# ~/.cloudflared/config.yml — dedicated connector-events tunnel
+tunnel: <connector-events-tunnel-id>
+credentials-file: /Users/<owner>/.cloudflared/<connector-events-tunnel-id>.json
+
+ingress:
+  - hostname: events.example.com
+    path: ^/v1/plugins/events/webhook/[A-Za-z0-9_-]{32,128}$
+    service: http://127.0.0.1:<overseerd-port>
+  - service: http_status:404
+```
+
+Then run:
+
+```sh
+cloudflared tunnel ingress validate --config ~/.cloudflared/config.yml
+cloudflared tunnel run <connector-events-tunnel-id> --config ~/.cloudflared/config.yml
+```
+
+And configure the daemon:
+
+```sh
+OVERSEER_EVENTS_ORIGIN=https://events.example.com
+```
+
+The path regex admits only the fixed webhook route with a URL-safe callback token of 32 to 128 characters. Every other path on `events.example.com` — including `/v1/plugins/events`, `/v1/plugins/events/subscriptions`, and all control/WebSocket endpoints — is terminated by the catch-all `http_status:404` rule before reaching `overseerd`. The callback route itself still requires the unguessable token and a valid Standard Webhooks signature. Preserve request headers and raw body bytes through the tunnel; do not add body-transforming proxy rules.
+
+## Local development and E2E verification
+
+Loopback webhook callbacks are refused by default. For local development only:
+
+```sh
+OVERSEER_EVENTS_ALLOW_LOOPBACK=1 \
+OVERSEER_EVENTS_ORIGIN=http://127.0.0.1:<overseerd-port> \
+bun run apps/control/src/main.ts
+```
+
+The connector daemon used for development must also be a dev-profile replay fixture started with `--events-allow-loopback` (for `waconnectd`, the `t3` fixture from the `verify-agent-events` workflow).
+
+### Real `waconnectd` end-to-end verification
+
+The verification script builds `waconnectd` and `waconnectctl` from the checkout under `WHATSAPP_CONNECTOR_REPO` (default `~/projects/whatsapp-connector`), starts the isolated `t3` replay fixture on loopback, and wires the real Overseer control service, ledger, MCP pool, event manager, dispatcher, `WatchRulesBroker`, and a deterministic fake hydration Brain that calls live `read_messages` through `PortableMcpPool.callReadOnlyTool`.
+
+```sh
+bun run scripts/verify-connector-events-waconnectd.ts
+```
+
+The script asserts, and fails with a non-zero exit code and secret-free diagnostics on any failure:
+
+1. Catalog discovery returns `whatsapp.chat_activity` and `whatsapp.send_failed`.
+2. Subscribe runs the signed verification-challenge exchange, activates the subscription, and snapshots omit secrets/callback tokens.
+3. A fed synthetic WhatsApp message triggers a signed webhook, durable receipt, live read-only hydration through `read_messages`, Watch rules delivery, and receipt settlement to `dispatched`.
+4. Invalid HMAC returns `401`, a stale timestamp returns `401`, and replaying the delivered `Webhook-Id` returns `200 { "ok": true, "duplicate": true }` with no second delivery.
+5. Unsubscribe returns `200 { "removed": true }`, a second fed message produces zero new deliveries, and posting to the revoked callback URL returns `410 Gone`.
+6. `waconnectctl -data <fixture>/data receipt` shows `events.subscribed`, `events.delivered`, an `ok` `read_messages` audit row with `named_chat`, `events.unsubscribed`, and zero `events.delivery_failed`.
+
+The script never prints bearer tokens or webhook secrets. It uses a private temporary directory for binaries, plugin package, ledger, and state; always stops the fixture supervisor and `waconnectd` (SIGTERM with SIGKILL fallback); removes both temporary directories; and checks for stray processes before exiting.
+
+## Troubleshooting
+
+### `unconfigured`
+
+`POST /v1/plugins/events/subscriptions` returns `503` with `error.code = "unconfigured"` and `GET /v1/plugins/events` reports `configured: false` when `OVERSEER_EVENTS_ORIGIN` is unset. Set a valid public HTTPS origin (or loopback origin with `OVERSEER_EVENTS_ALLOW_LOOPBACK=1` for local development) and restart the daemon. If the daemon refuses to start after setting the origin, read the validation error: `*.ts.net`, IP addresses, private hostnames, paths, queries, fragments, and credentials are all rejected.
+
+### `degraded`, renewal failures, and backoff
+
+Active subscriptions are renewed before their lease expires: the reconciler runs every 60 seconds by default and renews when the expiry falls within the smaller of one hour or 35% of the subscription TTL. A failed renewal or revocation records a scrubbed `lastError`, increments `consecutiveFailures`, and retries with exponential backoff starting at 30 seconds and doubling up to 15 minutes. After 3 consecutive failures an `active` subscription transitions to `degraded`; it remains eligible for delivery and renewal, and a successful renewal returns it to `active` with the failure counter cleared. If a subscription stays degraded, check the connector daemon's reachability, the plugin's MCP credentials/grant, and whether `OVERSEER_EVENTS_ORIGIN` changed. A changed origin is migrated automatically by re-subscribing to the new callback URL and unsubscribing the old one.
+
+### `410 Gone`
+
+A `410 Gone` webhook response means the callback token belonged to a revoked or revoking subscription (or was recently revoked and finalized). After `DELETE /v1/plugins/events/subscriptions/:id`, the remote unsubscribe is attempted immediately; if the remote call fails, the reconciler retries revocation in the background using the same fence and `410` response for stale callbacks. Unknown never-issued tokens return `404`. After revocation, create a new subscription to obtain a fresh callback token and secret; do not reuse old callback URLs.
+
+### Webhook `401` and secret rotation
+
+`401 unauthorized` means the Standard Webhooks headers were missing/malformed, the timestamp was more than 300 seconds from the daemon clock, or no current/previous secret matched the HMAC. Ensure the tunnel forwards `Webhook-Id`, `Webhook-Timestamp`, `Webhook-Signature`, and the exact body bytes, and that clocks are synced. During rotation, the manager registers the new secret with the remote on the same callback URL while keeping the previous secret valid for a fixed one-hour overlap window (`SECRET_ROTATION_OVERLAP_MS`), so deliveries signed with either secret verify. Failed rotation before the remote switch rolls back the stored secret; concurrent rotations for the same subscription return a conflict. Rotating again after an in-flight rotation settles is safe, and errors never echo secret material.
+
+### Pause and resume
+
+`PATCH /v1/plugins/events/subscriptions/:id` with `{ "action": "pause" }` moves an `active` or `degraded` subscription to `paused`; incoming webhooks are acknowledged `200 { "ok": true, "ignored": "paused" }` and are not persisted or dispatched. `{ "action": "resume" }` restores `active`. If the origin changed or the stored lease expired while paused, resume triggers reconciliation immediately so the remote subscription is refreshed or migrated. Updating a `revoking` row returns `404 not_found`; updating a `pending` row or resuming a `degraded` row returns `409 conflict`; and pausing an already-`paused` row or resuming an already-`active` row is idempotent (`200`).
